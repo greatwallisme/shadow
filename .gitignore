@@ -5,3 +5,6 @@
 .agent-spec/trace/
 .agent-spec/worktrees/
 .agent-spec/wiki/
+
+# Rust build artifacts
+/target/

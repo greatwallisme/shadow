@@ -1,0 +1,16 @@
+[package]
+name = "shadow-sanitize"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Prompt injection sanitization and boundary isolation."
+keywords = ["agent", "harness"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true

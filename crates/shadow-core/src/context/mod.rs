@@ -1,0 +1,378 @@
+//! Context / cache discipline (contract 005).
+//!
+//! Prefix-stability is the first law: the system prompt is frozen per session,
+//! the tool schema is serialized once and cached, sent assistant messages are
+//! immutable, and mutable flags are latched until `/clear` or `/compact`.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, Utc};
+use shadow_provider::ChatMessage;
+use thiserror::Error;
+
+/// Context reserved for the compaction summary (contract 005).
+pub const RESERVED_FOR_SUMMARY: u64 = 20_000;
+/// Guard below the effective window that triggers auto-compaction.
+pub const AUTOCOMPACT_GUARD: u64 = 13_000;
+/// Output tokens reserved per request.
+pub const OUTPUT_RESERVE: u64 = 4_000;
+
+/// Context window budgeting (contract 005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudget {
+    pub context_window: u64,
+    pub effective_window: u64,
+    pub autocompact_threshold: u64,
+    pub output_reserve: u64,
+}
+
+impl ContextBudget {
+    /// Builds a budget for a model context window.
+    #[must_use]
+    pub fn new(context_window: u64) -> Self {
+        let reserved = RESERVED_FOR_SUMMARY.min(context_window);
+        let effective_window = context_window.saturating_sub(reserved);
+        Self {
+            context_window,
+            effective_window,
+            autocompact_threshold: effective_window.saturating_sub(AUTOCOMPACT_GUARD),
+            output_reserve: OUTPUT_RESERVE,
+        }
+    }
+
+    /// True when the used tokens sit at or above the auto-compaction threshold.
+    #[must_use]
+    pub fn over_threshold(&self, used_tokens: u64) -> bool {
+        used_tokens >= self.autocompact_threshold
+    }
+}
+
+/// A latch: the first value written for a key sticks until reset.
+#[derive(Debug, Default)]
+pub struct Latch {
+    values: RwLock<BTreeMap<String, String>>,
+}
+
+impl Latch {
+    /// Returns the value for `key`, locking in `value` on first write.
+    #[must_use]
+    pub fn lock(&self, key: &str, value: &str) -> String {
+        let mut values = self.values.write().expect("latch lock not poisoned");
+        values
+            .entry(key.to_owned())
+            .or_insert_with(|| value.to_owned())
+            .clone()
+    }
+
+    /// The current value for `key`, if latched.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.values
+            .read()
+            .expect("latch lock not poisoned")
+            .get(key)
+            .cloned()
+    }
+
+    /// Resets all latched flags (`/clear` / `/compact`).
+    pub fn reset(&self) {
+        self.values
+            .write()
+            .expect("latch lock not poisoned")
+            .clear();
+    }
+}
+
+/// Errors from message immutability enforcement.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ImmutabilityError {
+    #[error("assistant message {index} is already sent and cannot be mutated")]
+    SentMessageImmutable { index: usize },
+    #[error("message index {index} out of range")]
+    OutOfRange { index: usize },
+}
+
+/// Conversation storage enforcing assistant-message immutability after send.
+#[derive(Debug, Clone, Default)]
+pub struct MessageStore {
+    messages: Vec<ChatMessage>,
+    /// Messages at indices below this boundary are frozen.
+    sent_count: usize,
+}
+
+impl MessageStore {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a message.
+    pub fn push(&mut self, message: ChatMessage) {
+        self.messages.push(message);
+    }
+
+    /// Freezes every already-stored message.
+    pub fn mark_sent(&mut self) {
+        self.sent_count = self.messages.len();
+    }
+
+    /// Attempts to mutate a stored assistant message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message is frozen or the index is out of range.
+    pub fn try_mutate(&mut self, index: usize, content: String) -> Result<(), ImmutabilityError> {
+        let message = self
+            .messages
+            .get_mut(index)
+            .ok_or(ImmutabilityError::OutOfRange { index })?;
+        if index < self.sent_count {
+            return Err(ImmutabilityError::SentMessageImmutable { index });
+        }
+        message.content = content;
+        Ok(())
+    }
+
+    /// The stored messages.
+    #[must_use]
+    pub fn get(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+}
+
+/// Manages prefix stability, latches and budgeting for one session.
+#[derive(Debug)]
+pub struct ContextManager {
+    system_prompt: Arc<RwLock<Option<String>>>,
+    current_date: DateTime<Utc>,
+    schema_cache: Arc<RwLock<Option<Vec<u8>>>>,
+    latches: Latch,
+    budget: ContextBudget,
+}
+
+impl ContextManager {
+    /// Creates a manager for a model context window, pinning `current_date`.
+    #[must_use]
+    pub fn new(context_window: u64) -> Self {
+        Self {
+            system_prompt: Arc::new(RwLock::new(None)),
+            current_date: Utc::now(),
+            schema_cache: Arc::new(RwLock::new(None)),
+            latches: Latch::default(),
+            budget: ContextBudget::new(context_window),
+        }
+    }
+
+    /// Freezes the system prompt. A second call is a no-op: the prompt is
+    /// session-frozen (contract 005).
+    pub fn set_system_prompt(&self, prompt: String) {
+        let mut slot = self
+            .system_prompt
+            .write()
+            .expect("prompt lock not poisoned");
+        if slot.is_none() {
+            *slot = Some(prompt);
+        }
+    }
+
+    /// Rebuilds the system prompt after a toolset change, replacing it.
+    pub fn rebuild_system_prompt(&self, prompt: String) {
+        *self
+            .system_prompt
+            .write()
+            .expect("prompt lock not poisoned") = Some(prompt);
+    }
+
+    /// The frozen system prompt, if set.
+    #[must_use]
+    pub fn system_prompt(&self) -> Option<String> {
+        self.system_prompt
+            .read()
+            .expect("prompt lock not poisoned")
+            .clone()
+    }
+
+    /// The session-frozen current date; never drifts across turns.
+    #[must_use]
+    pub fn current_date(&self) -> DateTime<Utc> {
+        self.current_date
+    }
+
+    /// Returns the byte-stable tool schema, computing it once per toolset.
+    ///
+    /// A changed toolset (new `schema` bytes) invalidates the cache.
+    #[must_use]
+    pub fn tool_schema(&self, schema: &[u8]) -> Vec<u8> {
+        let mut cache = self.schema_cache.write().expect("schema lock not poisoned");
+        match cache.as_deref() {
+            Some(cached) if cached == schema => cached.to_vec(),
+            _ => {
+                *cache = Some(schema.to_vec());
+                schema.to_vec()
+            }
+        }
+    }
+
+    /// The byte-stable request prefix: system prompt + current date + tool
+    /// schema. Identical across turns while nothing changes (contract 005).
+    #[must_use]
+    pub fn wire_prefix(&self, schema: &[u8]) -> Vec<u8> {
+        let mut prefix = Vec::new();
+        if let Some(prompt) = self.system_prompt() {
+            prefix.extend_from_slice(prompt.as_bytes());
+        }
+        prefix.extend_from_slice(self.current_date.to_rfc3339().as_bytes());
+        prefix.extend_from_slice(&self.tool_schema(schema));
+        prefix
+    }
+
+    /// Locks a mutable flag (feature switches, beta headers).
+    #[must_use]
+    pub fn latch(&self, key: &str, value: &str) -> String {
+        self.latches.lock(key, value)
+    }
+
+    /// The latched value for `key`, if any.
+    #[must_use]
+    pub fn latched(&self, key: &str) -> Option<String> {
+        self.latches.get(key)
+    }
+
+    /// Resets all latched flags (`/clear` / `/compact`).
+    pub fn reset_latches(&self) {
+        self.latches.reset();
+    }
+
+    /// The configured budget.
+    #[must_use]
+    pub fn budget(&self) -> ContextBudget {
+        self.budget
+    }
+
+    /// True when `used_tokens` crosses the auto-compaction threshold.
+    #[must_use]
+    pub fn over_threshold(&self, used_tokens: u64) -> bool {
+        self.budget.over_threshold(used_tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContextBudget, ContextManager, ImmutabilityError, Latch, MessageStore};
+    use shadow_provider::ChatMessage;
+
+    fn sample_schema() -> Vec<u8> {
+        serde_json::json!({
+            "tools": [ { "type": "function", "function": { "name": "read" } } ]
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn test_wire_prefix_bytes_stable_across_turns() {
+        let manager = ContextManager::new(128_000);
+        manager.set_system_prompt("You are shadow.".to_owned());
+        let schema = sample_schema();
+        let a = manager.wire_prefix(&schema);
+        let b = manager.wire_prefix(&schema);
+        let c = manager.wire_prefix(&schema);
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+    }
+
+    #[test]
+    fn test_system_prompt_frozen_in_session() {
+        let manager = ContextManager::new(128_000);
+        manager.set_system_prompt("v1".to_owned());
+        // A second set is a no-op.
+        manager.set_system_prompt("v2".to_owned());
+        assert_eq!(manager.system_prompt().as_deref(), Some("v1"));
+        // currentDate does not drift across turns of the same manager.
+        let d1 = manager.current_date();
+        let d2 = manager.current_date();
+        assert_eq!(d1, d2);
+    }
+
+    #[test]
+    fn test_toolset_change_rebuilds_prefix() {
+        let manager = ContextManager::new(128_000);
+        manager.set_system_prompt("You are shadow.".to_owned());
+        let schema_a = sample_schema();
+        let prefix_a = manager.wire_prefix(&schema_a);
+        // A changed toolset produces a different schema → rebuilt prefix.
+        let schema_b = serde_json::json!({ "tools": [ { "type": "function", "function": { "name": "edit" } } ] })
+            .to_string()
+            .into_bytes();
+        let prefix_b = manager.wire_prefix(&schema_b);
+        assert_ne!(prefix_a, prefix_b);
+    }
+
+    #[test]
+    fn test_latch_locks_flags() {
+        let latch = Latch::default();
+        assert_eq!(latch.lock("beta.header", "on"), "on");
+        // A flip attempt is ignored.
+        assert_eq!(latch.lock("beta.header", "off"), "on");
+        assert_eq!(latch.get("beta.header").as_deref(), Some("on"));
+        // /clear /compact reset.
+        latch.reset();
+        assert_eq!(latch.lock("beta.header", "off"), "off");
+    }
+
+    #[test]
+    fn test_tool_schema_serialized_once() {
+        let manager = ContextManager::new(128_000);
+        let schema = sample_schema();
+        let a = manager.tool_schema(&schema);
+        let b = manager.tool_schema(&schema);
+        assert_eq!(a, b);
+        // JSON key order is fixed by construction.
+        let text = String::from_utf8(a).expect("utf8");
+        assert!(text.contains("\"tools\""));
+    }
+
+    #[test]
+    fn test_assistant_message_immutable() {
+        let mut store = MessageStore::new();
+        store.push(ChatMessage {
+            role: "user".to_owned(),
+            content: "hi".to_owned(),
+        });
+        store.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: "hello".to_owned(),
+        });
+        store.mark_sent();
+        let err = store
+            .try_mutate(1, "mutated".to_owned())
+            .expect_err("frozen");
+        assert!(matches!(
+            err,
+            ImmutabilityError::SentMessageImmutable { .. }
+        ));
+        assert_eq!(store.get()[1].content, "hello");
+    }
+
+    #[test]
+    fn test_context_over_threshold_compacts() {
+        let manager = ContextManager::new(128_000);
+        let budget = manager.budget();
+        // effective = 128k - 20k = 108k; threshold = 108k - 13k = 95k.
+        assert_eq!(budget.effective_window, 108_000);
+        assert_eq!(budget.autocompact_threshold, 95_000);
+        assert!(!manager.over_threshold(94_000));
+        assert!(manager.over_threshold(95_000));
+        assert!(manager.over_threshold(200_000));
+    }
+
+    #[test]
+    fn test_budget_constants() {
+        let budget = ContextBudget::new(64_000);
+        assert!(budget.effective_window < 64_000);
+        assert!(budget.autocompact_threshold < budget.effective_window);
+        assert_eq!(budget.output_reserve, super::OUTPUT_RESERVE);
+    }
+}

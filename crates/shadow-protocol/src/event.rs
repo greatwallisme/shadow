@@ -1,0 +1,134 @@
+//! Typed event stream (HLD §2.2 / §2.3).
+//!
+//! Every event carries an append-ordered `seq`, an RFC3339 `ts` and a `turn_id`
+//! linking it to the agent turn that produced it. The [`EventKind`] enum carries
+//! the variant payload; the `type` discriminator is derived from the variant
+//! name in snake_case (e.g. `TextDelta` → `text_delta`).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// A single event in the session stream.
+///
+/// One JSON object per line in a `.jsonl` session file; also the unit streamed
+/// to TUI / SDK / remote consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Monotonic append order within the session file (1-based).
+    pub seq: u64,
+    /// RFC3339 timestamp of emission.
+    pub ts: DateTime<Utc>,
+    /// Id of the turn that produced this event.
+    pub turn_id: String,
+    /// Variant payload. `type` tag is produced by internal tagging.
+    pub kind: EventKind,
+}
+
+/// Discriminated event payload (HLD §2.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    /// A turn started for the given model/provider.
+    TurnStarted { model: String, provider: String },
+    /// A streaming text block; `index` increments per turn and may be used to
+    /// aggregate or replay deltas in order.
+    TextDelta { index: u32, text: String },
+    /// The model requested a tool invocation.
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: serde_json::Value,
+    },
+    /// The result of a tool invocation.
+    ToolResult {
+        call_id: String,
+        ok: bool,
+        /// Budget disposition: `inline` or `spilled` (result exceeded the
+        /// single-result budget and was written to disk).
+        budget_kind: Option<String>,
+        /// Inline content or a `file://` preview path when spilled.
+        reference: ToolResultRef,
+    },
+    /// A permission decision was requested (decision ∈ allow/deny/ask).
+    PermissionRequest {
+        permission_kind: String,
+        tool: String,
+        decision: String,
+    },
+    /// A permission request was denied.
+    PermissionDenied {
+        permission_kind: String,
+        tool: String,
+        reason: String,
+    },
+    /// A user message entering the session (audit of "messages").
+    UserPrompt { text: String },
+    /// A compaction round (reason ∈ threshold/session_memory/manual).
+    Compaction {
+        reason: String,
+        strategy: String,
+        tokens_before: u64,
+        tokens_after: u64,
+    },
+    /// A memory sink operation.
+    MemoryUpdated { action: String, memory_path: String },
+    /// A nested subagent was spawned.
+    SubagentStart {
+        agent_name: String,
+        subagent_id: String,
+    },
+    /// A nested subagent finished.
+    SubagentStop { subagent_id: String, ok: bool },
+    /// A provider / tool / hook error surfaced into the stream.
+    Error { kind: String, message: String },
+}
+
+impl EventKind {
+    /// The `type` discriminator value (e.g. `"text_delta"`).
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::TurnStarted { .. } => "turn_started",
+            Self::TextDelta { .. } => "text_delta",
+            Self::ToolCall { .. } => "tool_call",
+            Self::ToolResult { .. } => "tool_result",
+            Self::PermissionRequest { .. } => "permission_request",
+            Self::PermissionDenied { .. } => "permission_denied",
+            Self::UserPrompt { .. } => "user_prompt",
+            Self::Compaction { .. } => "compaction",
+            Self::MemoryUpdated { .. } => "memory_updated",
+            Self::SubagentStart { .. } => "subagent_start",
+            Self::SubagentStop { .. } => "subagent_stop",
+            Self::Error { .. } => "error",
+        }
+    }
+}
+
+/// Result content for a [`EventKind::ToolResult`].
+///
+/// `inline` holds the full text; `spilled` carries a `file://` preview path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolResultRef {
+    /// Inline result text (under the single-result budget).
+    Inline(String),
+    /// `file://` preview path to a spilled result.
+    Spilled { path: String },
+}
+
+impl ToolResultRef {
+    /// True when the result was spilled to disk instead of inlined.
+    #[must_use]
+    pub fn is_spilled(&self) -> bool {
+        matches!(self, Self::Spilled { .. })
+    }
+
+    /// Returns the inline text, if any.
+    #[must_use]
+    pub fn as_inline(&self) -> Option<&str> {
+        match self {
+            Self::Inline(text) => Some(text),
+            Self::Spilled { .. } => None,
+        }
+    }
+}

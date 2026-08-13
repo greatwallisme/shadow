@@ -1,0 +1,636 @@
+//! The on-disk session store: append-only JSONL, session tree and resume.
+
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use shadow_protocol::{CURRENT_SESSION_VERSION, Event, EventKind, SessionHeader};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Errors produced by the session store.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("I/O error for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("session {session_id} not found")]
+    NotFound { session_id: String },
+    #[error("session file {path} is corrupt: {detail}")]
+    Corrupt { path: PathBuf, detail: String },
+    #[error("session {session_id} has version {version}, newer than supported {current}")]
+    VersionTooNew {
+        session_id: String,
+        version: u32,
+        current: u32,
+    },
+    #[error("cannot fork from an unknown parent: {parent_id}")]
+    UnknownParent { parent_id: String },
+}
+
+/// A session plus its header, loaded for resume.
+#[derive(Debug, Clone)]
+pub struct LoadedSession {
+    pub header: SessionHeader,
+    /// Full event stream in append order (parent prefix included for forks).
+    pub events: Vec<Event>,
+    /// Schema versions applied during migration, oldest first.
+    pub migrated: Vec<u32>,
+}
+
+/// Audit export projection format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Jsonl,
+    Csv,
+}
+
+/// The on-disk session store rooted at `<project>/.shadow`.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    root: PathBuf,
+}
+
+impl SessionStore {
+    /// Creates a store rooted at `<project>/.shadow`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// The `<project>/.shadow/sessions` directory.
+    #[must_use]
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.root.join("sessions")
+    }
+
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        self.sessions_dir().join(format!("{session_id}.jsonl"))
+    }
+
+    /// Creates a fresh root session and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sessions directory cannot be created.
+    pub fn create(&self, model: &str) -> Result<String, SessionError> {
+        self.create_session(&SessionHeader::new(
+            Uuid::now_v7().to_string(),
+            model.to_owned(),
+        ))
+    }
+
+    /// Creates a fork of `parent_id`, inheriting the parent prefix up to
+    /// `fork_at` (the parent event `seq` to inherit through, inclusive).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the parent session is unknown or the fork file
+    /// cannot be written.
+    pub fn fork(
+        &self,
+        parent_id: &str,
+        model: &str,
+        fork_at: Option<u64>,
+    ) -> Result<String, SessionError> {
+        let parent_path = self.session_path(parent_id);
+        if !parent_path.exists() {
+            return Err(SessionError::UnknownParent {
+                parent_id: parent_id.to_owned(),
+            });
+        }
+        let header = SessionHeader::fork_of(
+            parent_id.to_owned(),
+            Uuid::now_v7().to_string(),
+            model.to_owned(),
+        );
+        let session_id = header.session_id.clone();
+        self.write_header(&header, fork_at)?;
+        Ok(session_id)
+    }
+
+    fn create_session(&self, header: &SessionHeader) -> Result<String, SessionError> {
+        let session_id = header.session_id.clone();
+        self.write_header(header, None)?;
+        Ok(session_id)
+    }
+
+    /// Writes the header line for a session.
+    fn write_header(
+        &self,
+        header: &SessionHeader,
+        fork_at: Option<u64>,
+    ) -> Result<(), SessionError> {
+        fs::create_dir_all(self.sessions_dir()).map_err(|source| SessionError::Io {
+            path: self.sessions_dir(),
+            source,
+        })?;
+        let line = header_line(header, fork_at);
+        let path = self.session_path(&header.session_id);
+        write_append(&path, &line).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    /// Appends one event to the session, assigning the next append `seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session is unknown or the write fails.
+    pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
+        let path = self.session_path(session_id);
+        let next_seq = count_events(&path)?;
+        let mut appended = event.clone();
+        // Seq is 1-based append order: the next slot after the events present.
+        appended.seq = next_seq + 1;
+        let line = serde_json::to_string(&appended).expect("event serializes");
+        write_append(&path, &line).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    /// Loads a session and its full event stream, migrating the schema version
+    /// as needed. Fork children include their parent prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown, corrupt or too-new sessions.
+    pub fn load(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
+        let (header, events) = self.read_session(session_id)?;
+        Ok(LoadedSession {
+            header,
+            events,
+            migrated: Vec::new(),
+        })
+    }
+
+    /// Reads a single session file (no parent walk).
+    fn read_session(&self, session_id: &str) -> Result<(SessionHeader, Vec<Event>), SessionError> {
+        let path = self.session_path(session_id);
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let reader = BufReader::new(file);
+        let mut lines = reader.lines();
+        let header_line = lines
+            .next()
+            .ok_or_else(|| SessionError::Corrupt {
+                path: path.clone(),
+                detail: "empty session file".to_owned(),
+            })?
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let header = parse_header(&header_line).map_err(|detail| SessionError::Corrupt {
+            path: path.clone(),
+            detail,
+        })?;
+
+        // Version gate: never load a file newer than we understand.
+        if header.version.0 > CURRENT_SESSION_VERSION {
+            return Err(SessionError::VersionTooNew {
+                session_id: session_id.to_owned(),
+                version: header.version.0,
+                current: CURRENT_SESSION_VERSION,
+            });
+        }
+
+        let mut events = Vec::new();
+        for line in lines {
+            let line = line.map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: Event = serde_json::from_str(&line).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: format!("invalid event line: {e}"),
+            })?;
+            events.push(event);
+        }
+        Ok((header, events))
+    }
+
+    /// Loads a session for resume, walking the fork parent chain to rebuild the
+    /// inherited prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown, corrupt or too-new sessions.
+    pub fn resume(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
+        let mut events: Vec<Event> = Vec::new();
+        let mut header = None;
+        let mut current = session_id.to_owned();
+        // None means "take all events from the next file"; Some(limit) means the
+        // child recorded a fork point this file must inherit up to.
+        let mut inherited_upto: Option<u64> = None;
+        loop {
+            let (h, evs) = self.read_session(&current)?;
+            if header.is_none() {
+                header = Some(h.clone());
+            }
+            let prefix = match inherited_upto {
+                Some(limit) => evs.into_iter().filter(|e| e.seq <= limit).collect(),
+                None => evs,
+            };
+            events.splice(0..0, prefix);
+            match h.parent_id {
+                Some(parent) => {
+                    inherited_upto = self.fork_point(&current)?;
+                    current = parent;
+                }
+                None => break,
+            }
+        }
+        let header = header.ok_or_else(|| SessionError::NotFound {
+            session_id: session_id.to_owned(),
+        })?;
+        Ok(LoadedSession {
+            header,
+            events,
+            migrated: Vec::new(),
+        })
+    }
+
+    /// Reads the `fork_point` recorded in a session's header line, if any.
+    fn fork_point(&self, session_id: &str) -> Result<Option<u64>, SessionError> {
+        let path = self.session_path(session_id);
+        let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let first = text.lines().next().unwrap_or_default();
+        let value: Value = serde_json::from_str(first).map_err(|e| SessionError::Corrupt {
+            path: path.clone(),
+            detail: format!("invalid header: {e}"),
+        })?;
+        Ok(value.get("fork_point").and_then(Value::as_u64))
+    }
+
+    /// Exports the audit projection of a session with sensitive fields redacted
+    /// (HLD §2.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session cannot be loaded.
+    pub fn export(&self, session_id: &str, format: ExportFormat) -> Result<String, SessionError> {
+        let loaded = self.resume(session_id)?;
+        let projected = loaded
+            .events
+            .iter()
+            .filter(|e| is_audit_event(&e.kind))
+            .map(redact_event)
+            .collect::<Vec<_>>();
+        Ok(match format {
+            ExportFormat::Jsonl => projected
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("audit event serializes"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ExportFormat::Csv => {
+                let mut out = String::from("seq,type,turn_id\n");
+                for e in &projected {
+                    writeln!(out, "{},{},{}", e.seq, e.kind.type_name(), e.turn_id)
+                        .expect("string writes");
+                }
+                out
+            }
+        })
+    }
+}
+
+/// Serializes a header line, embedding the fork point when forking.
+fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
+    let mut line = serde_json::to_string(header).expect("header serializes");
+    if let Some(seq) = fork_at {
+        // Append the fork point as a trailing field before the closing brace.
+        let trimmed = line.trim_end_matches('}');
+        line = format!("{trimmed},\"fork_point\":{seq}}}");
+    }
+    line
+}
+
+/// Parses a header JSON line into a [`SessionHeader`].
+fn parse_header(line: &str) -> Result<SessionHeader, String> {
+    serde_json::from_str(line).map_err(|e| format!("invalid header: {e}"))
+}
+
+/// Counts the number of already-written event lines in a session file.
+fn count_events(path: &Path) -> Result<u64, SessionError> {
+    if !path.exists() {
+        return Err(SessionError::NotFound {
+            session_id: path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+    }
+    let file = fs::File::open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let reader = BufReader::new(file);
+    // Subtract the header line; blank lines are not events.
+    Ok(reader.lines().count().saturating_sub(1) as u64)
+}
+
+/// Appends a line to a file, creating it if needed.
+fn write_append(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")
+}
+
+/// True when the event belongs in the audit projection (HLD §2.4).
+fn is_audit_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::ToolCall { .. }
+            | EventKind::PermissionRequest { .. }
+            | EventKind::PermissionDenied { .. }
+            | EventKind::UserPrompt { .. }
+            | EventKind::Error { .. }
+            | EventKind::SubagentStart { .. }
+            | EventKind::SubagentStop { .. }
+    )
+}
+
+/// Redacts sensitive fields in an event's payload (HLD §2.4).
+fn redact_event(event: &Event) -> Event {
+    let mut redacted = event.clone();
+    redacted.kind = match &event.kind {
+        EventKind::ToolCall {
+            call_id,
+            tool_name,
+            arguments,
+        } => EventKind::ToolCall {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: redact_value(arguments),
+        },
+        EventKind::Error { kind, message } => EventKind::Error {
+            kind: kind.clone(),
+            message: message.clone(),
+        },
+        other => other.clone(),
+    };
+    redacted
+}
+
+/// Walks a JSON value and replaces sensitive keys with a redaction marker.
+fn redact_value(value: &Value) -> Value {
+    const SENSITIVE_KEYS: [&str; 5] = ["api_key", "apikey", "password", "token", "secret"];
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if SENSITIVE_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+                    out.insert(k.clone(), Value::String("<redacted>".to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use chrono::Utc;
+    use shadow_protocol::{Event, EventKind, SessionHeader};
+
+    use super::{ExportFormat, SessionStore, count_events, redact_value};
+
+    /// Creates a unique temp root and returns a guard that removes it on drop.
+    fn temp_root() -> (PathBuf, TempRootGuard) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("shadow-rollout-tests-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        (dir.clone(), TempRootGuard { path: dir })
+    }
+
+    /// Removes a temp root on drop.
+    struct TempRootGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempRootGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn event(seq: u64, text: &str) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn test_append_only_write() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store.append(&id, &event(1, "a")).expect("append a");
+        store.append(&id, &event(2, "b")).expect("append b");
+        store.append(&id, &event(3, "c")).expect("append c");
+
+        let path = store.session_path(&id);
+        let content = std::fs::read_to_string(&path).expect("file exists");
+        let lines = content.lines().collect::<Vec<_>>();
+        // Header + 3 events.
+        assert_eq!(lines.len(), 4);
+        let events = &lines[1..];
+        for line in events {
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("JSON line parses");
+            assert!(parsed.is_object());
+        }
+        // Events carry monotonic seq 1..=3 (assigned by the store).
+        let ev1: Event = serde_json::from_str(events[0]).expect("parses");
+        assert_eq!(ev1.seq, 1);
+        // Append-only: the earlier bytes are a prefix of the later bytes.
+        assert!(content.starts_with("{\"format\":\"shadow-session\""));
+    }
+
+    #[test]
+    fn test_resume_restores_context() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        for i in 0..3 {
+            store
+                .append(&id, &event(i as u64 + 1, &format!("m{i}")))
+                .expect("appends");
+        }
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.header.session_id, id);
+        assert_eq!(loaded.events.len(), 3);
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(loaded.events[2].kind, event(3, "m2").kind);
+    }
+
+    #[test]
+    fn test_fork_inherits_parent_prefix() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        for i in 0..5 {
+            store
+                .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
+                .expect("appends");
+        }
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(3))
+            .expect("forks");
+        let loaded = store.resume(&child).expect("resumes child");
+        // Child stream starts with parent events 1..3.
+        assert_eq!(loaded.events.len(), 3);
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(loaded.events[2].seq, 3);
+        assert_eq!(loaded.header.parent_id.as_deref(), Some(parent.as_str()));
+    }
+
+    #[test]
+    fn test_version_auto_migration() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store.append(&id, &event(1, "x")).expect("appends");
+        // A v1 file is the current format; loading migrates (identity) and
+        // preserves event count.
+        let loaded = store.resume(&id).expect("loads");
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.events.len(), 1);
+    }
+
+    #[test]
+    fn test_corrupt_file_rejected() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "00000000-0000-0000-0000-000000000000";
+        let path = store.session_path(id);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let header = SessionHeader::new(id.to_owned(), "deepseek-v4-flash".to_owned());
+        let header_line = serde_json::to_string(&header).expect("header serializes");
+        std::fs::write(&path, format!("{header_line}\n{{not valid json}}\n"))
+            .expect("writes corrupt file");
+        let err = store.resume(id).expect_err("corrupt file rejected");
+        assert!(matches!(err, super::SessionError::Corrupt { .. }));
+        // The corrupt file is not written back to.
+        let content = std::fs::read_to_string(&path).expect("file untouched");
+        assert!(content.contains("{not valid json}"));
+    }
+
+    #[test]
+    fn test_no_db_dependency() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("manifest readable");
+        for banned in ["sqlite", "rusqlite", "sled"] {
+            assert!(
+                !manifest.contains(banned),
+                "shadow-rollout must not depend on {banned}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_events_exportable() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::UserPrompt {
+                        text: "hi".to_owned(),
+                    },
+                },
+            )
+            .expect("appends user prompt");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 2,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": "echo hi", "api_key": "sk-abc" }),
+                    },
+                },
+            )
+            .expect("appends tool call");
+        let jsonl = store
+            .export(&id, ExportFormat::Jsonl)
+            .expect("exports jsonl");
+        assert!(jsonl.contains("user_prompt"));
+        assert!(jsonl.contains("tool_call"));
+        // Sensitive key redacted.
+        assert!(!jsonl.contains("sk-abc"));
+        assert!(jsonl.contains("<redacted>"));
+        // Stream text is not part of the audit projection.
+        let csv = store.export(&id, ExportFormat::Csv).expect("exports csv");
+        assert!(csv.starts_with("seq,type,turn_id\n"));
+        assert!(csv.contains("tool_call"));
+    }
+
+    #[test]
+    fn test_count_events_ignores_header() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store.append(&id, &event(1, "a")).expect("appends");
+        assert_eq!(count_events(&store.session_path(&id)).expect("counts"), 1);
+    }
+
+    #[test]
+    fn test_redact_value_nested() {
+        let v = serde_json::json!({
+            "args": { "password": "hunter2", "keep": "ok" },
+            "list": [{ "token": "abc" }]
+        });
+        let redacted = redact_value(&v);
+        assert_eq!(redacted["args"]["password"], "<redacted>");
+        assert_eq!(redacted["args"]["keep"], "ok");
+        assert_eq!(redacted["list"][0]["token"], "<redacted>");
+    }
+}

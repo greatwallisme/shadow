@@ -1,0 +1,16 @@
+[package]
+name = "shadow-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Cross-session structured memory and auto-dream."
+keywords = ["agent", "harness"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true

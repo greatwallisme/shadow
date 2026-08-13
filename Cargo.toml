@@ -1,0 +1,131 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shadow-agents",
+    "crates/shadow-audit",
+    "crates/shadow-cli",
+    "crates/shadow-commands",
+    "crates/shadow-config",
+    "crates/shadow-contract",
+    "crates/shadow-core",
+    "crates/shadow-execpolicy",
+    "crates/shadow-flags",
+    "crates/shadow-hooks",
+    "crates/shadow-instructions",
+    "crates/shadow-lua",
+    "crates/shadow-mcp",
+    "crates/shadow-memory",
+    "crates/shadow-provider",
+    "crates/shadow-protocol",
+    "crates/shadow-rollout",
+    "crates/shadow-sandbox",
+    "crates/shadow-sanitize",
+    "crates/shadow-sdk",
+    "crates/shadow-server",
+    "crates/shadow-skills",
+    "crates/shadow-ssh",
+    "crates/shadow-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/shadow-agent-harness/shadow"
+homepage = "https://github.com/shadow-agent-harness/shadow"
+readme = "README.md"
+rust-version = "1.96"
+authors = ["greatwallisme"]
+
+[workspace.dependencies]
+serde = { version = "1.0.215", features = ["derive"] }
+serde_json = "1.0.150"
+thiserror = "1.0.69"
+toml = "1.1.2"
+regex = "1.13.1"
+tracing = "0.1"
+chrono = { version = "0.4.44", features = ["serde"] }
+uuid = { version = "1.24.0", features = ["v7", "serde"] }
+indexmap = "2.14.0"
+futures = "0.3.33"
+tokio = { version = "1.53.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "io-util",
+    "io-std",
+    "process",
+    "sync",
+    "net",
+    "fs",
+    "signal",
+] }
+clap = { version = "4.6.1", features = ["derive"] }
+reqwest = { version = "0.12.28", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+ratatui = "0.29.0"
+crossterm = "0.28.1"
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+
+# Restriction lints preventing specific anti-patterns.
+allow_attributes_without_reason = "warn"
+as_pointer_underscore = "warn"
+assertions_on_result_states = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+semicolon_outside_block = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+
+# Structured logging uses formatting-style macros; keep formatting args literal.
+literal_string_with_formatting_args = "allow"
+# The codebase names many third-party products in prose (DeepSeek, OpenAI,
+# Anthropic, ratatui, crossterm); backticking every occurrence adds noise.
+doc_markdown = "allow"
+# Error semantics are documented on the Error enums; a `# Errors` section on
+# every fallible method would duplicate that guidance.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Transitive dependency duplicates (e.g. two `syn` major versions from
+# different proc-macro crates) are outside our control; pinning them would
+# fork the tree further.
+multiple_crate_versions = "allow"
+# Numeric code (token budgets, byte limits, timers) casts intentionally and
+# provably safely; the `cast_*` family would require an allow on every site.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"

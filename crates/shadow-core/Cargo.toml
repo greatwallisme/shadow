@@ -1,0 +1,32 @@
+[package]
+name = "shadow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Agent core: main loop, context/cache discipline, tool registry and orchestration."
+keywords = ["agent", "harness", "core", "loop"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+futures = { workspace = true }
+indexmap = { workspace = true }
+chrono = { workspace = true }
+glob = "0.3"
+shadow-protocol = { path = "../shadow-protocol" }
+shadow-provider = { path = "../shadow-provider" }
+shadow-execpolicy = { path = "../shadow-execpolicy" }
+
+[lints]
+workspace = true

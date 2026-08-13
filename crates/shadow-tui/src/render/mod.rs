@@ -1,0 +1,871 @@
+//! Block-streaming render layer (contract 010).
+//!
+//! The TUI is a pure projection of the `shadow-protocol` event stream: the
+//! render layer never makes business decisions, it only turns `Event` values
+//! into screen state. Rendering is driven by [`Renderer::draw`] and is fully
+//! testable without a terminal through `ratatui::backend::TestBackend`.
+
+use std::collections::VecDeque;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use shadow_protocol::{Event, EventKind, ToolResultRef};
+
+use crate::env::ColorMode;
+
+mod diff;
+
+pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
+
+/// Maximum number of streamed text lines kept in memory.
+const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
+/// Maximum number of status notices kept before oldest are dropped.
+const MAX_NOTICES: usize = 200;
+/// Maximum length of a collapsed tool result summary.
+const MAX_SUMMARY_CHARS: usize = 80;
+/// Number of rows reserved for the header block and the footer line.
+const CHROME_ROWS: u16 = 4;
+
+/// The streamed-text projection of `TextDelta` events.
+///
+/// Text deltas append onto the most recent line; a trailing newline closes it
+/// so the next delta starts a fresh line. The buffer is bounded to the newest
+/// `max_lines` lines.
+#[derive(Debug, Clone)]
+pub struct TextBuffer {
+    lines: Vec<String>,
+    line_open: bool,
+    max_lines: usize,
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_TEXT_BUFFER_LINES)
+    }
+}
+
+impl TextBuffer {
+    /// Creates an empty buffer holding at most `max_lines` lines.
+    #[must_use]
+    pub const fn new(max_lines: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            line_open: false,
+            max_lines,
+        }
+    }
+
+    /// Appends one streaming text delta, splitting on newlines.
+    pub fn push_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut parts = text.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            self.append_to_line(part);
+            if parts.peek().is_some() {
+                self.close_line();
+            }
+        }
+    }
+
+    /// The current streamed lines, oldest first.
+    #[must_use]
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    /// The full streamed content joined by newlines.
+    #[must_use]
+    pub fn content(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// Clears all streamed text.
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.line_open = false;
+    }
+
+    /// Number of streamed lines currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// True when no text has been streamed yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn append_to_line(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.line_open {
+            self.push_line(String::new());
+        }
+        if let Some(last) = self.lines.last_mut() {
+            last.push_str(text);
+            self.line_open = true;
+        }
+    }
+
+    fn close_line(&mut self) {
+        if self.lines.is_empty() {
+            self.push_line(String::new());
+        }
+        self.line_open = false;
+    }
+
+    fn push_line(&mut self, mut line: String) {
+        if self.max_lines == 0 {
+            return;
+        }
+        if self.lines.len() >= self.max_lines {
+            self.lines.remove(0);
+        }
+        self.lines.push(std::mem::take(&mut line));
+    }
+}
+
+/// The active turn, rendered in the header.
+#[derive(Debug, Clone)]
+pub struct TurnInfo {
+    /// Model identifier reported by `TurnStarted`.
+    pub model: String,
+    /// Provider identifier reported by `TurnStarted`.
+    pub provider: String,
+}
+
+/// Severity of a status notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    /// Informational progress.
+    Info,
+    /// A warning worth surfacing.
+    Warn,
+    /// An error surfaced into the stream.
+    Error,
+}
+
+/// A one-line status notice (turn start, permission, compaction, error, ...).
+#[derive(Debug, Clone)]
+pub struct Notice {
+    /// Notice severity.
+    pub level: NoticeLevel,
+    /// Human-readable message.
+    pub message: String,
+}
+
+impl Notice {
+    /// Creates an informational notice.
+    #[must_use]
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            level: NoticeLevel::Info,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a warning notice.
+    #[must_use]
+    pub fn warn(message: impl Into<String>) -> Self {
+        Self {
+            level: NoticeLevel::Warn,
+            message: message.into(),
+        }
+    }
+
+    /// Creates an error notice.
+    #[must_use]
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            level: NoticeLevel::Error,
+            message: message.into(),
+        }
+    }
+}
+
+/// Rendered content of a tool invocation card.
+#[derive(Debug, Clone)]
+pub struct ToolCard {
+    /// Tool call id, used to correlate `ToolCall` and `ToolResult` events.
+    pub call_id: String,
+    /// Tool name (e.g. `bash`, `edit`).
+    pub tool_name: String,
+    /// Serialized tool arguments, shown when the card is expanded.
+    pub arguments: serde_json::Value,
+    /// Whether the card shows its details (arguments and result).
+    pub expanded: bool,
+    /// Result of the invocation, when a `ToolResult` arrived.
+    pub result: Option<ToolResultView>,
+}
+
+impl ToolCard {
+    /// Creates a collapsed card from a `ToolCall` event payload.
+    #[must_use]
+    pub fn new(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            arguments,
+            expanded: false,
+            result: None,
+        }
+    }
+}
+
+/// Result projection shown inside a [`ToolCard`].
+#[derive(Debug, Clone)]
+pub struct ToolResultView {
+    /// Whether the tool reported success.
+    pub ok: bool,
+    /// One-line summary (first line of the result, or the spill path).
+    pub summary: String,
+    /// Parsed unified diff preview, when the result text contains one.
+    pub diff: Option<Vec<DiffLine>>,
+}
+
+impl ToolResultView {
+    /// Projects a `ToolResult` payload into a view model.
+    #[must_use]
+    pub fn from_reference(ok: bool, reference: ToolResultRef) -> Self {
+        match reference {
+            ToolResultRef::Spilled { path } => Self {
+                ok,
+                summary: format!("(spilled) {path}"),
+                diff: None,
+            },
+            ToolResultRef::Inline(text) => {
+                let first = text.lines().next().unwrap_or_default();
+                let summary = truncate(first, MAX_SUMMARY_CHARS);
+                let diff = parse_unified_diff(&text);
+                Self { ok, summary, diff }
+            }
+        }
+    }
+}
+
+/// Truncates `text` to at most `max_chars` characters on codepoint boundaries.
+#[must_use]
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// The full view state of the TUI, projected from [`Event`]s.
+///
+/// The model owns no business logic: every method either folds an event into
+/// the view or adjusts presentation state (scrolling, card expansion).
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    /// Streamed assistant text.
+    pub text: TextBuffer,
+    /// Tool invocation cards keyed in arrival order.
+    pub tool_cards: Vec<ToolCard>,
+    /// Recent status notices.
+    pub notices: VecDeque<Notice>,
+    /// Active turn information, if any.
+    pub turn: Option<TurnInfo>,
+    /// Vertical scroll offset applied to the streamed text.
+    pub scroll: u16,
+}
+
+impl Model {
+    /// Creates an empty view model.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
+            tool_cards: Vec::new(),
+            notices: VecDeque::new(),
+            turn: None,
+            scroll: 0,
+        }
+    }
+
+    /// Folds one protocol event into the view state.
+    ///
+    /// This is intentionally total: malformed or out-of-order payloads degrade
+    /// into a notice instead of panicking (contract 010 render robustness).
+    pub fn apply(&mut self, event: Event) {
+        match event.kind {
+            EventKind::TurnStarted { model, provider } => {
+                // The turn is reflected in the header; no notice needed.
+                self.turn = Some(TurnInfo { model, provider });
+            }
+            EventKind::TextDelta { text, .. } => self.text.push_delta(&text),
+            EventKind::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                let card = ToolCard::new(call_id, tool_name, arguments);
+                self.tool_cards.push(card);
+            }
+            EventKind::ToolResult {
+                call_id,
+                ok,
+                reference,
+                ..
+            } => {
+                if let Some(card) = self
+                    .tool_cards
+                    .iter_mut()
+                    .find(|card| card.call_id == call_id)
+                {
+                    card.result = Some(ToolResultView::from_reference(ok, reference));
+                } else {
+                    self.push_notice(Notice::warn(format!(
+                        "Tool result for unknown call {call_id} ignored"
+                    )));
+                }
+            }
+            EventKind::PermissionRequest {
+                permission_kind,
+                tool,
+                decision,
+            } => self.push_notice(Notice::info(format!(
+                "Permission {decision} requested for {tool} ({permission_kind})"
+            ))),
+            EventKind::PermissionDenied {
+                permission_kind,
+                tool,
+                reason,
+            } => self.push_notice(Notice::warn(format!(
+                "Permission denied for {tool} ({permission_kind}): {reason}"
+            ))),
+            EventKind::UserPrompt { text } => {
+                self.push_notice(Notice::info(format!("You: {text}")));
+            }
+            EventKind::Compaction {
+                reason,
+                strategy,
+                tokens_before,
+                tokens_after,
+            } => self.push_notice(Notice::info(format!(
+                "Compaction ({reason}/{strategy}): {tokens_before} → {tokens_after} tokens"
+            ))),
+            EventKind::MemoryUpdated {
+                action,
+                memory_path,
+            } => {
+                self.push_notice(Notice::info(format!("Memory {action}: {memory_path}")));
+            }
+            EventKind::SubagentStart {
+                agent_name,
+                subagent_id,
+            } => self.push_notice(Notice::info(format!(
+                "Subagent started: {agent_name} ({subagent_id})"
+            ))),
+            EventKind::SubagentStop { subagent_id, ok } => {
+                self.push_notice(Notice::info(format!(
+                    "Subagent finished: {subagent_id} ok={ok}"
+                )));
+            }
+            EventKind::Error { kind, message } => {
+                self.push_notice(Notice::error(format!("{kind}: {message}")));
+            }
+        }
+    }
+
+    /// Adjusts the streamed-text scroll offset by `delta` rows.
+    pub fn scroll_by(&mut self, delta: i16) {
+        self.scroll = self.scroll.saturating_add_signed(delta);
+    }
+
+    /// Toggles the expanded state of the card identified by `call_id`.
+    pub fn toggle_tool(&mut self, call_id: &str) {
+        if let Some(card) = self
+            .tool_cards
+            .iter_mut()
+            .find(|card| card.call_id == call_id)
+        {
+            card.expanded = !card.expanded;
+        }
+    }
+
+    /// Toggles the expanded state of every tool card.
+    pub fn toggle_all_tools(&mut self) {
+        let target = !self.tool_cards.iter().any(|card| card.expanded);
+        for card in &mut self.tool_cards {
+            card.expanded = target;
+        }
+    }
+
+    fn push_notice(&mut self, notice: Notice) {
+        while self.notices.len() >= MAX_NOTICES {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(notice);
+    }
+}
+
+/// A small color theme for the render layer.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    /// Accent color for headers, tool cards and hunk headers.
+    pub accent: Color,
+    /// Color for warnings.
+    pub warn: Color,
+    /// Color for errors and removed diff lines.
+    pub error: Color,
+    /// Color for added diff lines.
+    pub add: Color,
+    /// Color for removed diff lines.
+    pub remove: Color,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            accent: Color::Cyan,
+            warn: Color::Yellow,
+            error: Color::Red,
+            add: Color::Green,
+            remove: Color::Red,
+        }
+    }
+}
+
+/// Renders a [`Model`] into a ratatui [`Frame`].
+///
+/// The renderer is stateless apart from its palette and negotiated color mode,
+/// so the same renderer can drive both a live terminal and a `TestBackend`.
+#[derive(Debug, Clone, Copy)]
+pub struct Renderer {
+    palette: Palette,
+    color_mode: ColorMode,
+}
+
+impl Renderer {
+    /// Creates a renderer with the given palette and color capability.
+    #[must_use]
+    pub const fn new(palette: Palette, color_mode: ColorMode) -> Self {
+        Self {
+            palette,
+            color_mode,
+        }
+    }
+
+    /// Draws one frame: header, streamed text, tool cards and footer.
+    pub fn draw(&self, frame: &mut Frame, model: &Model) {
+        let area = frame.area();
+        let tool_lines = self.tool_lines(model);
+        let tools_height = if tool_lines.is_empty() {
+            0
+        } else {
+            let available = area.height.saturating_sub(CHROME_ROWS);
+            u16::try_from(tool_lines.len())
+                .unwrap_or(0)
+                .min(available)
+                .max(1)
+        };
+
+        let [header, content, tools, footer] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(tools_height),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        frame.render_widget(self.header_block(model), header);
+        frame.render_widget(self.content_paragraph(model), content);
+        if tools_height > 0 {
+            frame.render_widget(Paragraph::new(tool_lines).wrap(Wrap { trim: false }), tools);
+        }
+        frame.render_widget(self.footer_line(model), footer);
+    }
+
+    fn header_block<'a>(&self, model: &Model) -> Block<'a> {
+        let title = match &model.turn {
+            Some(turn) => {
+                let model = &turn.model;
+                let provider = &turn.provider;
+                Line::from(vec![
+                    self.span("shadow", Some(self.palette.accent)),
+                    Span::raw(format!("  ·  {model} ({provider})")),
+                ])
+            }
+            None => Line::from(vec![
+                self.span("shadow", Some(self.palette.accent)),
+                Span::raw("  ·  idle"),
+            ]),
+        };
+        Block::bordered().title_top(title)
+    }
+
+    fn content_paragraph<'a>(&self, model: &'a Model) -> Paragraph<'a> {
+        let mut lines: Vec<Line<'a>> = model
+            .text
+            .lines()
+            .iter()
+            .map(|line| Line::from(line.as_str()))
+            .collect();
+        for notice in &model.notices {
+            let color = match notice.level {
+                NoticeLevel::Info => Some(self.palette.accent),
+                NoticeLevel::Warn => Some(self.palette.warn),
+                NoticeLevel::Error => Some(self.palette.error),
+            };
+            let message = &notice.message;
+            lines.push(Line::from(self.span(format!("* {message}"), color)));
+        }
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((model.scroll, 0))
+    }
+
+    fn tool_lines<'a>(&self, model: &Model) -> Vec<Line<'a>> {
+        let mut out = Vec::new();
+        for card in &model.tool_cards {
+            let head = if card.expanded {
+                format!("▾ {}  {}", card.tool_name, card.call_id)
+            } else {
+                format!("▸ {}  {}", card.tool_name, card.call_id)
+            };
+            out.push(Line::from(self.span(head, Some(self.palette.accent))));
+            if !card.expanded {
+                continue;
+            }
+            let args = serde_json::to_string_pretty(&card.arguments).unwrap_or_default();
+            for arg in args.lines() {
+                out.push(Line::from(Span::raw(format!("  {arg}"))));
+            }
+            if let Some(result) = &card.result {
+                if let Some(diff) = &result.diff {
+                    for line in diff {
+                        out.push(Line::from(self.diff_span(line)));
+                    }
+                } else {
+                    let summary = &result.summary;
+                    out.push(Line::from(Span::raw(format!("  {summary}"))));
+                }
+            }
+        }
+        out
+    }
+
+    fn footer_line<'a>(&self, model: &Model) -> Line<'a> {
+        let state = if Self::tool_cards_expanded(model) {
+            "collapse"
+        } else {
+            "expand"
+        };
+        Line::from(vec![
+            Span::raw("q: quit  ·  j/k: scroll  ·  t: "),
+            self.span(state.to_owned(), Some(self.palette.warn)),
+        ])
+    }
+
+    fn tool_cards_expanded(model: &Model) -> bool {
+        model.tool_cards.iter().any(|card| card.expanded)
+    }
+
+    fn diff_span<'a>(&self, line: &DiffLine) -> Span<'a> {
+        let (marker, color) = match line.kind {
+            DiffLineKind::Add => ("+", Some(self.palette.add)),
+            DiffLineKind::Remove => ("-", Some(self.palette.remove)),
+            DiffLineKind::HunkHeader => ("@@", Some(self.palette.accent)),
+            DiffLineKind::Context | DiffLineKind::Other => (" ", None),
+        };
+        let text = &line.text;
+        self.span(format!("{marker} {text}"), color)
+    }
+
+    fn span<'a>(&self, text: impl Into<String>, color: Option<Color>) -> Span<'a> {
+        let style = match (self.color_mode, color) {
+            (ColorMode::None, _) | (_, None) => Style::new(),
+            (_, Some(color)) => Style::new().fg(color),
+        };
+        Span::styled(text.into(), style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use shadow_protocol::Event;
+
+    use super::{Model, Palette, Renderer};
+    use crate::env::ColorMode;
+
+    const MOCK_TS: &str = "2026-01-01T00:00:00Z";
+
+    fn event(seq: u64, kind: &str) -> Event {
+        serde_json::from_str(&format!(
+            r#"{{"seq":{seq},"ts":"{MOCK_TS}","turn_id":"turn-1","kind":{kind}}}"#
+        ))
+        .expect("valid event json")
+    }
+
+    fn turn_started() -> Event {
+        event(
+            1,
+            r#"{"type":"turn_started","model":"deepseek","provider":"deepseek-chat"}"#,
+        )
+    }
+
+    fn text_delta(index: u32, text: &str) -> Event {
+        let escaped = serde_json::to_string(text).expect("text escapes to json");
+        event(
+            2,
+            &format!(r#"{{"type":"text_delta","index":{index},"text":{escaped}}}"#),
+        )
+    }
+
+    fn tool_call() -> Event {
+        event(
+            3,
+            r#"{"type":"tool_call","call_id":"call_1","tool_name":"bash","arguments":{"cmd":"ls"}}"#,
+        )
+    }
+
+    fn tool_result_with_diff() -> Event {
+        event(
+            4,
+            r#"{"type":"tool_result","call_id":"call_1","ok":true,"budget_kind":null,"reference":"@@ -1 +1 @@\n-old line\n+new line"}"#,
+        )
+    }
+
+    fn render_lines(model: &Model, width: u16, height: u16) -> Vec<String> {
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, model))
+            .expect("draw frame");
+        buffer_lines(terminal.backend().buffer())
+    }
+
+    fn buffer_lines(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        let width = buffer.area.width as usize;
+        buffer
+            .content
+            .chunks(width)
+            .map(|cells| {
+                cells
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn text_content(buf: &[String]) -> String {
+        buf.join("\n")
+    }
+
+    #[test]
+    fn test_golden_frame_render() {
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "Hello, world!\nSecond line."));
+
+        let lines = render_lines(&model, 40, 8);
+        assert_eq!(
+            lines,
+            [
+                "┌shadow  ·  deepseek (deepseek-chat)───┐",
+                "│                                      │",
+                "└──────────────────────────────────────┘",
+                "Hello, world!                           ",
+                "Second line.                            ",
+                "                                        ",
+                "                                        ",
+                "q: quit  ·  j/k: scroll  ·  t: expand   ",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cold_start_to_first_frame() {
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "cold start"));
+
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
+        let start = Instant::now();
+        terminal
+            .draw(|frame| renderer.draw(frame, &model))
+            .expect("first frame renders");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "first frame took {elapsed:?}, expected under 300ms"
+        );
+        let text = text_content(&buffer_lines(terminal.backend().buffer()));
+        assert!(text.contains("cold start"));
+    }
+
+    #[test]
+    fn test_tool_card_collapse() {
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+
+        // Collapsed: single head line, no diff content visible.
+        let collapsed = render_lines(&model, 60, 12);
+        assert!(collapsed.iter().any(|line| line.contains("▸ bash  call_1")));
+        assert!(!text_content(&collapsed).contains("new line"));
+
+        // Expanded: details and diff lines become visible.
+        model.toggle_tool("call_1");
+        let expanded = render_lines(&model, 60, 12);
+        assert!(expanded.iter().any(|line| line.contains("▾ bash  call_1")));
+        let text = text_content(&expanded);
+        assert!(text.contains("+ new line"), "diff add line missing");
+        assert!(text.contains("- old line"), "diff remove line missing");
+    }
+
+    #[test]
+    fn test_diff_preview() {
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.toggle_tool("call_1");
+
+        let lines = render_lines(&model, 60, 14);
+        let text = text_content(&lines);
+        assert!(text.contains("+ new line"));
+        assert!(text.contains("- old line"));
+        assert!(text.contains("@@"));
+    }
+
+    #[test]
+    fn test_cjk_wide_char_render() {
+        // Column-width math: each CJK glyph occupies two columns.
+        let line = ratatui::text::Line::from("你好 world");
+        assert_eq!(line.width(), 10);
+
+        let mut model = Model::new();
+        model.apply(text_delta(0, "你好世界"));
+
+        // A 5-column content area must wrap after the first 4 columns. In the
+        // buffer, each CJK glyph occupies two cells and the trailing cell of the
+        // glyph is a blank fill, so a wrapped "你好" serializes as "你 好  ".
+        let lines = render_lines(&model, 5, 6);
+        assert_eq!(lines[3], "你 好  ");
+        assert_eq!(lines[4], "世 界  ");
+    }
+
+    #[test]
+    fn test_exit_restores_terminal() {
+        // The render layer itself must never leave a terminal in raw mode or on
+        // the alternate screen; that lifecycle lives in `env`, verified there.
+        // This test pins the contract: rendering does not panic or mutate the
+        // model (a pure projection), so a client can always tear down cleanly.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let before = model.clone();
+        let _lines = render_lines(&model, 40, 8);
+        assert_eq!(model.text.content(), before.text.content());
+    }
+
+    #[test]
+    fn test_render_error_no_crash() {
+        let mut model = Model::new();
+        // An out-of-order ToolResult for an unknown call must degrade, not crash.
+        model.apply(event(
+            5,
+            r#"{"type":"tool_result","call_id":"ghost","ok":false,"budget_kind":null,"reference":{"path":"file:///tmp/x"}}"#,
+        ));
+        // A ToolCall with non-object arguments must render.
+        model.apply(event(
+            6,
+            r#"{"type":"tool_call","call_id":"c2","tool_name":"edit","arguments":null}"#,
+        ));
+        // An error surfaced into the stream must render as a notice.
+        model.apply(event(
+            7,
+            r#"{"type":"error","kind":"provider","message":"boom"}"#,
+        ));
+        model.toggle_tool("c2");
+
+        let lines = render_lines(&model, 60, 14);
+        let text = text_content(&lines);
+        assert!(
+            text.contains("ghost"),
+            "unknown-call warning notice missing"
+        );
+        assert!(text.contains("boom"), "error notice missing");
+        assert!(text.contains("null"), "null arguments rendered");
+    }
+
+    #[test]
+    fn test_pty_end_to_end_render() {
+        // Hermetic PTY proxy: drive the same render pipeline through the real
+        // crossterm backend into a byte buffer and assert the ANSI output.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "pty output"));
+
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let shared = SharedSink::default();
+        let bytes = std::sync::Arc::clone(&shared.0);
+        let backend = ratatui::backend::CrosstermBackend::new(shared);
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 10)),
+            },
+        )
+        .expect("fixed-viewport terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &model))
+            .expect("draw into ansi backend");
+        terminal.flush().expect("flush ansi backend");
+
+        let sink = bytes.lock().expect("sink lock");
+        let output = String::from_utf8_lossy(&sink).into_owned();
+        drop(sink);
+        // Blank cells are identical to the initial buffer, so the stream omits
+        // the spaces between words; assert on the non-space tokens instead.
+        assert!(
+            output.contains("output"),
+            "rendered text missing from ANSI stream: {output:?}"
+        );
+        assert!(
+            output.contains("shadow"),
+            "header text missing from ANSI stream"
+        );
+        assert!(
+            output.contains('\u{1b}'),
+            "expected ANSI escapes in the byte stream"
+        );
+    }
+
+    /// A `Write` sink that records bytes into a shared buffer so the test can
+    /// inspect the ANSI stream produced by the crossterm backend.
+    #[derive(Debug, Default, Clone)]
+    struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+}

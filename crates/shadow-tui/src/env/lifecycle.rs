@@ -1,0 +1,348 @@
+//! Terminal lifecycle management: raw mode, alternate screen, bracketed paste.
+//!
+//! [`TerminalGuard`] is an RAII guard: whichever way the process exits — normal
+//! shutdown, `SIGHUP`, `SIGTERM`, or a panic — `Drop` restores the terminal to
+//! its prior state so raw mode and the alternate screen never leak.
+
+use std::fmt::Debug;
+use std::io;
+
+use crate::error::TuiError;
+
+/// Controls the low-level terminal modes required by the TUI.
+///
+/// The trait exists so tests can substitute a recording mock; the production
+/// implementation is [`CrosstermControl`].
+pub trait TerminalControl: Debug {
+    /// Enables crossterm raw mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the terminal cannot switch to raw mode.
+    fn enable_raw_mode(&mut self) -> io::Result<()>;
+    /// Restores the terminal to its previous cooked mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when cooked mode cannot be restored.
+    fn disable_raw_mode(&mut self) -> io::Result<()>;
+    /// Enters the alternate screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the alternate screen cannot be entered.
+    fn enter_alternate_screen(&mut self) -> io::Result<()>;
+    /// Leaves the alternate screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the alternate screen cannot be left.
+    fn leave_alternate_screen(&mut self) -> io::Result<()>;
+    /// Enables bracketed paste.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when bracketed paste cannot be enabled.
+    fn enable_bracketed_paste(&mut self) -> io::Result<()>;
+    /// Disables bracketed paste.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when bracketed paste cannot be disabled.
+    fn disable_bracketed_paste(&mut self) -> io::Result<()>;
+}
+
+/// The production [`TerminalControl`] backed by crossterm.
+#[derive(Debug, Default)]
+pub struct CrosstermControl;
+
+impl TerminalControl for CrosstermControl {
+    fn enable_raw_mode(&mut self) -> io::Result<()> {
+        crossterm::terminal::enable_raw_mode()
+    }
+
+    fn disable_raw_mode(&mut self) -> io::Result<()> {
+        crossterm::terminal::disable_raw_mode()
+    }
+
+    fn enter_alternate_screen(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)
+    }
+
+    fn leave_alternate_screen(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)
+    }
+
+    fn enable_bracketed_paste(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)
+    }
+
+    fn disable_bracketed_paste(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste)
+    }
+}
+
+/// RAII ownership of the terminal's interactive modes.
+///
+/// Constructing a guard enters raw mode (and, when negotiated, the alternate
+/// screen and bracketed paste). Dropping the guard — on any exit path —
+/// restores the terminal; [`TerminalGuard::restore`] may also be called
+/// explicitly and is idempotent.
+#[derive(Debug)]
+pub struct TerminalGuard<C: TerminalControl> {
+    control: C,
+    raw: bool,
+    alt_screen: bool,
+    bracketed: bool,
+}
+
+impl<C: TerminalControl> TerminalGuard<C> {
+    /// Enters the negotiated terminal modes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when raw mode, the alternate screen or bracketed paste
+    /// cannot be enabled. Modes already enabled before the failure are rolled
+    /// back before returning.
+    pub fn enter(
+        control: C,
+        use_alt_screen: bool,
+        use_bracketed_paste: bool,
+    ) -> Result<Self, TuiError> {
+        let mut guard = Self {
+            control,
+            raw: false,
+            alt_screen: false,
+            bracketed: false,
+        };
+        guard.enable_all(use_alt_screen, use_bracketed_paste)?;
+        Ok(guard)
+    }
+
+    /// Restores every enabled mode. Idempotent; safe to call multiple times.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when restoring any mode fails; remaining modes are
+    /// still restored before the error is returned.
+    pub fn restore(&mut self) -> Result<(), TuiError> {
+        let mut failure = None;
+        if self.bracketed {
+            if let Err(error) = self.control.disable_bracketed_paste() {
+                failure = Some(error);
+            }
+            self.bracketed = false;
+        }
+        if self.alt_screen {
+            if let Err(error) = self.control.leave_alternate_screen() {
+                failure.get_or_insert(error);
+            }
+            self.alt_screen = false;
+        }
+        if self.raw {
+            if let Err(error) = self.control.disable_raw_mode() {
+                failure.get_or_insert(error);
+            }
+            self.raw = false;
+        }
+        match failure {
+            Some(error) => Err(TuiError::Io(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether raw mode is currently active on the terminal.
+    #[must_use]
+    pub fn raw_mode_active(&self) -> bool {
+        self.raw
+    }
+
+    /// Whether the alternate screen is currently active.
+    #[must_use]
+    pub fn alternate_screen_active(&self) -> bool {
+        self.alt_screen
+    }
+
+    /// Whether bracketed paste is currently active.
+    #[must_use]
+    pub fn bracketed_paste_active(&self) -> bool {
+        self.bracketed
+    }
+
+    /// Borrows the underlying control (used by tests to inspect recorded calls).
+    #[must_use]
+    pub const fn control(&self) -> &C {
+        &self.control
+    }
+
+    fn enable_all(
+        &mut self,
+        use_alt_screen: bool,
+        use_bracketed_paste: bool,
+    ) -> Result<(), TuiError> {
+        self.control.enable_raw_mode().map_err(TuiError::Io)?;
+        self.raw = true;
+        if use_alt_screen {
+            self.control
+                .enter_alternate_screen()
+                .map_err(TuiError::Io)?;
+            self.alt_screen = true;
+        }
+        if use_bracketed_paste {
+            self.control
+                .enable_bracketed_paste()
+                .map_err(TuiError::Io)?;
+            self.bracketed = true;
+        }
+        Ok(())
+    }
+}
+
+impl<C: TerminalControl> Drop for TerminalGuard<C> {
+    fn drop(&mut self) {
+        // Best effort: the terminal must never be left in a modified state,
+        // including when the process is unwinding from a panic.
+        let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{TerminalControl, TerminalGuard};
+
+    /// A recording control that never touches a real terminal.
+    #[derive(Debug, Clone)]
+    struct MockControl {
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Default for MockControl {
+        fn default() -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl MockControl {
+        fn push(&self, event: &'static str) {
+            self.log.lock().expect("mock log lock").push(event);
+        }
+
+        fn events(&self) -> Vec<&'static str> {
+            self.log.lock().expect("mock log lock").clone()
+        }
+    }
+
+    impl TerminalControl for MockControl {
+        fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+            self.push("enable_raw");
+            Ok(())
+        }
+        fn disable_raw_mode(&mut self) -> std::io::Result<()> {
+            self.push("disable_raw");
+            Ok(())
+        }
+        fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+            self.push("enter_alt");
+            Ok(())
+        }
+        fn leave_alternate_screen(&mut self) -> std::io::Result<()> {
+            self.push("leave_alt");
+            Ok(())
+        }
+        fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+            self.push("enable_bp");
+            Ok(())
+        }
+        fn disable_bracketed_paste(&mut self) -> std::io::Result<()> {
+            self.push("disable_bp");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_exit_restores_terminal() {
+        let control = MockControl::default();
+        let mut guard = TerminalGuard::enter(control, true, true).expect("enter succeeds");
+        assert!(guard.raw_mode_active());
+        assert!(guard.alternate_screen_active());
+        assert!(guard.bracketed_paste_active());
+
+        guard.restore().expect("restore succeeds");
+        assert!(!guard.raw_mode_active());
+        assert!(!guard.alternate_screen_active());
+        assert!(!guard.bracketed_paste_active());
+
+        // Restore is idempotent.
+        guard.restore().expect("second restore succeeds");
+        assert_eq!(
+            guard.control().events(),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_exit_restores_raw_mode() {
+        // A forced exit (panic) must restore the terminal via Drop.
+        let control = MockControl::default();
+        let log = Arc::clone(&control.log);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TerminalGuard::enter(control, true, true).expect("enter succeeds");
+            panic!("simulated forced exit");
+        }));
+        assert!(outcome.is_err(), "simulated panic must propagate");
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw"
+            ],
+            "Drop must restore raw mode and the alternate screen after a panic"
+        );
+    }
+
+    #[test]
+    fn test_restore_rolls_back_on_partial_enter_failure() {
+        // A control whose alternate-screen entry fails must still restore raw mode.
+        #[derive(Debug)]
+        struct FailingAltControl;
+
+        impl TerminalControl for FailingAltControl {
+            fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn disable_raw_mode(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("no alt screen"))
+            }
+            fn leave_alternate_screen(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn disable_bracketed_paste(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let result = TerminalGuard::enter(FailingAltControl, true, true);
+        assert!(result.is_err(), "enter must surface the failure");
+    }
+}

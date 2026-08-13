@@ -1,0 +1,351 @@
+//! Tool system (contract 006): tool definitions, registry and orchestration.
+
+pub mod orchestrator;
+
+pub use orchestrator::{ResultLimits, ToolOrchestrator};
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use shadow_execpolicy::PermissionVerdict;
+use thiserror::Error;
+
+/// Interrupt behavior of a tool call when it overruns its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InterruptBehavior {
+    /// Cancel the call and backfill an error.
+    Cancel,
+    /// Block further calls until the outstanding call resolves or times out.
+    Block,
+}
+
+/// Static description of a tool, exposed to the model as part of the tool table.
+#[derive(Debug, Clone)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    /// Read-only tools may run in parallel; state-changing tools serialize.
+    pub is_concurrency_safe: bool,
+    pub interrupt_behavior: InterruptBehavior,
+}
+
+/// Errors produced while running a tool.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("tool {tool} not found in registry")]
+    NotFound { tool: String },
+    #[error("invalid arguments for tool {tool}: {detail}")]
+    InvalidArguments { tool: String, detail: String },
+    #[error("tool {tool} failed: {message}")]
+    Execution { tool: String, message: String },
+    #[error("tool {tool} requires permission: {reason}")]
+    PermissionRequired { tool: String, reason: String },
+    #[error("tool {tool} timed out")]
+    TimedOut { tool: String },
+    #[error("subagent executor not configured")]
+    SubagentUnavailable,
+}
+
+/// The result of running a tool.
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    /// Builds a successful output.
+    #[must_use]
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    /// Builds an error output.
+    #[must_use]
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Permission gate consulted by state-changing tools (bash / write).
+pub trait PermissionGate: Send + Sync + std::fmt::Debug {
+    /// Evaluates a command through the execution policy.
+    fn evaluate(&self, command: &str) -> PermissionVerdict;
+}
+
+/// Runs a nested subagent turn for the `task` tool.
+pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
+    /// Runs one nested turn with the given prompt and returns the final text.
+    fn run(
+        &self,
+        prompt: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>;
+}
+
+/// Shared context handed to every tool invocation.
+#[derive(Debug)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub spill_dir: PathBuf,
+    pub permission: Option<Arc<dyn PermissionGate>>,
+    pub subagent: Option<Arc<dyn SubagentRunner>>,
+    /// Per-call execution timeout.
+    pub timeout: std::time::Duration,
+}
+
+impl ToolContext {
+    /// Builds a context rooted at `cwd`.
+    #[must_use]
+    pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
+        Self {
+            cwd,
+            spill_dir,
+            permission: None,
+            subagent: None,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// A runnable tool.
+pub trait Tool: Send + Sync + std::fmt::Debug {
+    /// The tool's static definition.
+    fn definition(&self) -> &ToolDefinition;
+
+    /// Executes the tool with parsed `args`.
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        args: serde_json::Value,
+    ) -> BoxFuture<'a, Result<ToolOutput, ToolError>>;
+}
+
+/// A registry of tools with a fixed insertion order (contract 006 §7.1).
+#[derive(Debug, Default)]
+pub struct ToolRegistry {
+    tools: indexmap::IndexMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a tool, preserving insertion order.
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.insert(tool.definition().name.clone(), tool);
+    }
+
+    /// Looks up a tool by name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(name)
+    }
+
+    /// True when a tool with `name` is registered.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    /// The registered tool names in insertion order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tools.keys().map(String::as_str)
+    }
+
+    /// The number of registered tools.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// True when no tools are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Serializes the tool table to an OpenAI-compatible `tools` array.
+    ///
+    /// Key order is fixed by construction (struct field order), making the
+    /// serialization byte-stable across turns (contract 005).
+    #[must_use]
+    pub fn schema(&self) -> Vec<serde_json::Value> {
+        self.tools
+            .values()
+            .map(|tool| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.definition().name,
+                        "description": tool.definition().description,
+                        "parameters": tool.definition().input_schema,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Byte-stable JSON representation of the tool table.
+    #[must_use]
+    pub fn schema_json(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.schema()).expect("tool schema serializes")
+    }
+}
+
+/// A single tool call requested by the model.
+#[derive(Debug, Clone)]
+pub struct ToolCallRequest {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    /// Position in the original request; results backfill in this order.
+    pub original_order: usize,
+}
+
+/// The resolved outcome of one tool call.
+#[derive(Debug, Clone)]
+pub struct ToolCallOutcome {
+    pub call_id: String,
+    pub ok: bool,
+    /// Inline text, or `file://` preview path when spilled.
+    pub reference: shadow_protocol::ToolResultRef,
+    pub budget_kind: String,
+}
+
+/// Default single-result spill threshold (contract 006).
+pub const SINGLE_RESULT_LIMIT_CHARS: usize = 50_000;
+/// Default per-turn aggregate result budget (contract 006).
+pub const AGGREGATE_LIMIT_CHARS: usize = 200_000;
+
+/// Computes a spill file path inside the spill directory.
+fn spill_path(spill_dir: &std::path::Path, call_id: &str) -> std::path::PathBuf {
+    spill_dir.join(format!("{call_id}.result.txt"))
+}
+
+/// Writes an oversized result to disk and returns a `file://` preview path.
+pub fn spill_result(
+    spill_dir: &std::path::Path,
+    call_id: &str,
+    text: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(spill_dir)?;
+    let path = spill_path(spill_dir, call_id);
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// Builds a [`shadow_protocol::ToolResultRef`] according to the single-result
+/// budget: inline under the limit, spilled to disk over it (contract 006).
+#[must_use]
+pub fn materialize_result(
+    spill_dir: &std::path::Path,
+    call_id: &str,
+    text: &str,
+) -> shadow_protocol::ToolResultRef {
+    materialize_result_limited(spill_dir, call_id, text, SINGLE_RESULT_LIMIT_CHARS)
+}
+
+/// Like [`materialize_result`] but honors a caller-supplied limit (the
+/// orchestrator uses its configured
+/// [`crate::tools::orchestrator::ResultLimits`]).
+#[must_use]
+pub fn materialize_result_limited(
+    spill_dir: &std::path::Path,
+    call_id: &str,
+    text: &str,
+    limit: usize,
+) -> shadow_protocol::ToolResultRef {
+    if text.chars().count() <= limit {
+        return shadow_protocol::ToolResultRef::Inline(text.to_owned());
+    }
+    let path = spill_result(spill_dir, call_id, text).expect("spill writes");
+    shadow_protocol::ToolResultRef::Spilled {
+        path: format!("file://{}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::{SINGLE_RESULT_LIMIT_CHARS, materialize_result};
+    use shadow_protocol::ToolResultRef;
+
+    #[test]
+    fn test_result_inline_under_limit() {
+        let dir = std::env::temp_dir().join("shadow-tools-inline");
+        let text = "x".repeat(100);
+        let r = materialize_result(&dir, "c1", &text);
+        assert!(matches!(r, ToolResultRef::Inline(_)));
+        assert_eq!(r.as_inline().map(str::len), Some(100));
+    }
+
+    #[test]
+    fn test_result_spilled_over_limit() {
+        let dir = std::env::temp_dir().join(format!("shadow-tools-spill-{}", std::process::id()));
+        let text = "y".repeat(SINGLE_RESULT_LIMIT_CHARS + 1);
+        let r = materialize_result(&dir, "c2", &text);
+        assert!(r.is_spilled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_registry_insertion_order() {
+        use std::sync::Arc;
+
+        use super::{
+            InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+            ToolRegistry,
+        };
+
+        #[derive(Debug)]
+        struct StaticTool {
+            def: ToolDefinition,
+        }
+        impl Tool for StaticTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.def
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move { Ok(ToolOutput::ok("static")) })
+            }
+        }
+        fn static_tool(name: &str) -> Arc<dyn Tool> {
+            Arc::new(StaticTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                },
+            })
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register(static_tool("read"));
+        registry.register(static_tool("grep"));
+        registry.register(static_tool("edit"));
+        let names: Vec<&str> = registry.names().collect();
+        assert_eq!(names, vec!["read", "grep", "edit"]);
+        // Byte-stable schema across serializations.
+        let a = registry.schema_json();
+        let b = registry.schema_json();
+        assert_eq!(a, b);
+    }
+}

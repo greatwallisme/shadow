@@ -1,0 +1,1061 @@
+//! Configuration layer: `shadow.toml`, layered merge, security-key whitelist
+//! and trust gating (contract 008).
+//!
+//! Merge precedence (lowest to highest):
+//! `default -> managed/policy -> global -> project -> local -> env`.
+//! The project layer may never override security-sensitive keys
+//! (`provider.*.api_key*`, `telemetry.*`, `audit.*`, `sandbox.force`,
+//! `permissions.autoMode`); only the trusted gitignored `.shadow.local/`
+//! layer and the managed, global and environment layers may set them.
+//! Before a project is trusted (`projectTrust`) its instructions are never
+//! exposed and its sensitive content is not read.
+//!
+//! The primary format is TOML (`shadow.toml`); the environment layer is fed
+//! by `SHADOW_*` variables and always stays above the project layer.
+
+mod layers;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use thiserror::Error;
+use toml::{Table, Value};
+
+pub use layers::{Layer, is_security_key};
+
+/// Redaction marker substituted for security-key values in serialized output.
+pub const REDACTED: &str = "<redacted>";
+
+/// Prefix selecting environment variables that feed the environment layer.
+pub const ENV_PREFIX: &str = "SHADOW_";
+
+/// Maximum `[include]` nesting depth.
+const MAX_INCLUDE_DEPTH: usize = 4;
+
+/// Top-level sections covered by the layered merge (contract 008).
+pub const MERGE_SCOPE: [&str; 9] = [
+    "permissions",
+    "plugins",
+    "skills",
+    "agents",
+    "provider",
+    "hooks",
+    "modes",
+    "sandbox",
+    "telemetry",
+];
+
+/// Errors produced while loading configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The configuration file could not be read.
+    #[error("I/O error reading {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The configuration file is not valid TOML.
+    #[error("invalid TOML in {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    /// An `[include]` cycle was detected.
+    #[error("include cycle detected while loading {path}")]
+    IncludeCycle { path: PathBuf },
+    /// The `[include]` nesting depth exceeded the limit.
+    #[error("include depth exceeded while loading {path}")]
+    IncludeDepth { path: PathBuf },
+}
+
+/// A security-key override rejected while merging the project layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityViolation {
+    /// The layer that attempted the override (always [`Layer::Project`]).
+    pub layer: Layer,
+    /// The dotted key path that was rejected, e.g.
+    /// `provider.deepseek.api_key`.
+    pub key: String,
+    /// The configuration file that carried the rejected key, when known.
+    pub path: Option<PathBuf>,
+}
+
+/// Where a provider's credential lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// No credential configured.
+    None,
+    /// A plaintext `api_key` literal in a trusted layer (discouraged).
+    Inline(String),
+    /// The name of an environment variable holding the key.
+    EnvVar(String),
+    /// A path to an auth file.
+    File(String),
+    /// A keyring entry name.
+    Keyring(String),
+}
+
+/// A network destination the effective configuration would contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outbound {
+    /// Telemetry endpoint.
+    Telemetry,
+    /// Crash-report endpoint.
+    CrashReport,
+    /// Model catalog download.
+    ModelCatalog,
+}
+
+/// A source of environment variables, injectable for hermetic tests.
+pub trait EnvSource: fmt::Debug + Send + Sync {
+    /// Reads a single environment variable.
+    fn get(&self, name: &str) -> Option<String>;
+    /// All environment entries.
+    fn entries(&self) -> Vec<(String, String)>;
+}
+
+/// The process environment.
+#[derive(Debug)]
+pub struct SystemEnv;
+
+impl EnvSource for SystemEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect()
+    }
+}
+
+impl EnvSource for BTreeMap<String, String> {
+    fn get(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        self.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+}
+
+/// The effective configuration after all layers have been merged.
+#[derive(Debug, Clone)]
+pub struct Config {
+    data: Table,
+    trusted: bool,
+    env: Arc<dyn EnvSource>,
+    violations: Vec<SecurityViolation>,
+}
+
+impl Config {
+    /// Whether the current project has been explicitly trusted
+    /// (`projectTrust`). While untrusted, project instructions are never
+    /// exposed and sensitive project content is never read.
+    #[must_use]
+    pub fn project_trusted(&self) -> bool {
+        self.trusted
+    }
+
+    /// Security-key overrides rejected while merging the project layer.
+    #[must_use]
+    pub fn violations(&self) -> &[SecurityViolation] {
+        &self.violations
+    }
+
+    /// Reads the merged value at a dotted key path, e.g.
+    /// `"provider.deepseek.api_key"`.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        let parts = key.split('.').collect::<Vec<_>>();
+        get_path(&self.data, &parts)
+    }
+
+    /// Reads a merged string value at a dotted key path.
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Value::as_str)
+    }
+
+    /// Reads a merged boolean at a dotted key path. String values are
+    /// accepted (`true`/`yes`/`on`/`1`, `false`/`no`/`off`/`0`).
+    #[must_use]
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key) {
+            Some(Value::Boolean(value)) => Some(*value),
+            Some(Value::String(value)) => parse_bool(value),
+            _ => None,
+        }
+    }
+
+    /// Reads a merged string or array-of-strings at a dotted key path.
+    #[must_use]
+    pub fn get_string_array(&self, key: &str) -> Vec<String> {
+        match self.get(key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::String(value)) => vec![value.clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Reads a merged table at a dotted key path.
+    #[must_use]
+    pub fn get_table(&self, key: &str) -> Option<&Table> {
+        self.get(key).and_then(Value::as_table)
+    }
+
+    /// The project display name, if declared.
+    #[must_use]
+    pub fn project_name(&self) -> Option<&str> {
+        self.get_str("project.name")
+    }
+
+    /// Project instruction lines. Empty while the project is untrusted.
+    #[must_use]
+    pub fn project_instructions(&self) -> Vec<&str> {
+        if !self.trusted {
+            return Vec::new();
+        }
+        match self.get("project.instructions") {
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+            Some(Value::String(value)) => vec![value.as_str()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The default provider name, if configured.
+    #[must_use]
+    pub fn default_provider(&self) -> Option<&str> {
+        self.get_str("provider.default")
+    }
+
+    /// The names of configured providers (excluding the `default` marker).
+    #[must_use]
+    pub fn provider_names(&self) -> Vec<String> {
+        match self.get_table("provider") {
+            Some(table) => table
+                .keys()
+                .filter(|key| key.as_str() != "default")
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The model configured for a provider.
+    #[must_use]
+    pub fn provider_model(&self, provider: &str) -> Option<&str> {
+        self.get_str(&format!("provider.{provider}.model"))
+    }
+
+    /// How a provider's credential is stored.
+    #[must_use]
+    pub fn credential_source(&self, provider: &str) -> CredentialSource {
+        let base = format!("provider.{provider}");
+        if let Some(name) = self.get_str(&format!("{base}.keyring")) {
+            return CredentialSource::Keyring(name.to_owned());
+        }
+        if let Some(file) = self.get_str(&format!("{base}.auth_file")) {
+            return CredentialSource::File(file.to_owned());
+        }
+        if let Some(env) = self.get_str(&format!("{base}.api_key_env")) {
+            return CredentialSource::EnvVar(env.to_owned());
+        }
+        if let Some(key) = self.get_str(&format!("{base}.api_key")) {
+            return CredentialSource::Inline(key.to_owned());
+        }
+        CredentialSource::None
+    }
+
+    /// The resolved API key for a provider.
+    ///
+    /// Only credentials resolved from the environment or an inline literal
+    /// are available at this layer. Keyring and auth-file credentials are
+    /// resolved by the provider crate (contract 021) so that plaintext never
+    /// reaches configuration or session output.
+    #[must_use]
+    pub fn api_key(&self, provider: &str) -> Option<String> {
+        match self.credential_source(provider) {
+            CredentialSource::EnvVar(name) => self.env.get(&name),
+            CredentialSource::Inline(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Whether telemetry is enabled (default: off).
+    #[must_use]
+    pub fn telemetry_enabled(&self) -> bool {
+        self.get_bool("telemetry.enabled").unwrap_or_default()
+    }
+
+    /// Whether crash reports are opted in (default: off).
+    #[must_use]
+    pub fn crash_reports_enabled(&self) -> bool {
+        self.get_bool("telemetry.crash_reports").unwrap_or_default()
+    }
+
+    /// Whether the Linux sandbox is enabled (default: off).
+    #[must_use]
+    pub fn sandbox_enabled(&self) -> bool {
+        self.get_bool("sandbox.enabled").unwrap_or_default()
+    }
+
+    /// The `sandbox.force` flag (RCE-risk key, never set by the project layer).
+    #[must_use]
+    pub fn sandbox_force(&self) -> bool {
+        self.get_bool("sandbox.force").unwrap_or_default()
+    }
+
+    /// The permission mode: `allow`, `ask` or `never` (default: `ask`).
+    #[must_use]
+    pub fn permission_mode(&self) -> &str {
+        self.get_str("permissions.mode").unwrap_or("ask")
+    }
+
+    /// The default effort level (default: `medium`).
+    #[must_use]
+    pub fn effort_default(&self) -> &str {
+        self.get_str("effort.default").unwrap_or("medium")
+    }
+
+    /// Network destinations the current configuration would contact.
+    #[must_use]
+    pub fn outbound(&self) -> Vec<Outbound> {
+        let mut destinations = Vec::new();
+        if self.telemetry_enabled() {
+            destinations.push(Outbound::Telemetry);
+        }
+        if self.crash_reports_enabled() {
+            destinations.push(Outbound::CrashReport);
+        }
+        if self.get_str("model.catalog_url").is_some() {
+            destinations.push(Outbound::ModelCatalog);
+        }
+        destinations
+    }
+
+    /// A JSON projection of the effective configuration with every
+    /// security-key value redacted, suitable for session logs and audit
+    /// output.
+    #[must_use]
+    pub fn redacted_json(&self) -> serde_json::Value {
+        let redacted = redact_security(&self.data);
+        serde_json::to_value(&redacted).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+impl fmt::Display for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = redact_security(&self.data);
+        match toml::to_string(&redacted) {
+            Ok(serialized) => f.write_str(&serialized),
+            Err(_) => Err(fmt::Error),
+        }
+    }
+}
+
+/// Loads and merges the configuration layers.
+#[derive(Debug)]
+pub struct ConfigLoader {
+    env: Arc<dyn EnvSource>,
+    default: Table,
+    managed: Option<Table>,
+    managed_path: Option<PathBuf>,
+    global: Option<Table>,
+    global_path: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    local: Option<Table>,
+    local_path: Option<PathBuf>,
+    trusted: bool,
+}
+
+impl ConfigLoader {
+    /// Creates a loader with an injectable environment source.
+    ///
+    /// The environment source is used both for the `SHADOW_*` environment
+    /// layer and for resolving `api_key_env` references.
+    #[must_use]
+    pub fn new(env: Arc<dyn EnvSource>) -> Self {
+        Self {
+            env,
+            default: default_layer(),
+            managed: None,
+            managed_path: None,
+            global: None,
+            global_path: None,
+            project_dir: None,
+            local: None,
+            local_path: None,
+            trusted: false,
+        }
+    }
+
+    /// Creates a loader bound to the process environment with platform
+    /// default paths for the global configuration and an optional
+    /// `SHADOW_POLICY_FILE` for the managed layer.
+    #[must_use]
+    pub fn system() -> Self {
+        let env = Arc::new(SystemEnv);
+        let global_path = platform_global_config(env.as_ref());
+        let managed_path = env.get("SHADOW_POLICY_FILE").map(PathBuf::from);
+        let mut loader = Self::new(env);
+        loader.global_path = global_path;
+        loader.managed_path = managed_path;
+        loader
+    }
+
+    /// Replaces the built-in defaults with the given table.
+    #[must_use]
+    pub fn with_default(mut self, table: Table) -> Self {
+        self.default = table;
+        self
+    }
+
+    /// Adds an inline managed/policy layer.
+    #[must_use]
+    pub fn with_managed(mut self, table: Table) -> Self {
+        self.managed = Some(table);
+        self
+    }
+
+    /// Adds a managed/policy file layer.
+    #[must_use]
+    pub fn with_managed_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.managed_path = Some(path.into());
+        self
+    }
+
+    /// Adds an inline global layer.
+    #[must_use]
+    pub fn with_global(mut self, table: Table) -> Self {
+        self.global = Some(table);
+        self
+    }
+
+    /// Adds a global configuration file layer.
+    #[must_use]
+    pub fn with_global_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.global_path = Some(path.into());
+        self
+    }
+
+    /// Sets the project directory, reading `<dir>/shadow.toml` and its
+    /// `[include]` files. Also defaults the local layer to
+    /// `<dir>/.shadow.local/shadow.toml` unless already configured.
+    #[must_use]
+    pub fn with_project_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        let dir = path.into();
+        if self.local_path.is_none() {
+            self.local_path = Some(dir.join(".shadow.local").join("shadow.toml"));
+        }
+        self.project_dir = Some(dir);
+        self
+    }
+
+    /// Adds an inline local layer.
+    #[must_use]
+    pub fn with_local(mut self, table: Table) -> Self {
+        self.local = Some(table);
+        self
+    }
+
+    /// Overrides the local layer file path.
+    #[must_use]
+    pub fn with_local_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.local_path = Some(path.into());
+        self
+    }
+
+    /// Sets whether the project is trusted (`projectTrust`). Defaults to
+    /// false; untrusted projects never expose instructions or sensitive
+    /// content.
+    #[must_use]
+    pub fn with_project_trust(mut self, trusted: bool) -> Self {
+        self.trusted = trusted;
+        self
+    }
+
+    /// Merges all configured layers and returns the effective configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any present configuration file fails to parse,
+    /// cannot be read, or contains an include cycle.
+    pub fn load(self) -> Result<Config, ConfigError> {
+        let mut acc = Table::new();
+        let mut violations = Vec::new();
+
+        layers::deep_merge(&mut acc, self.default);
+
+        if let Some(table) = self.managed {
+            merge_layer(&mut acc, Layer::Managed, table, None, &mut violations);
+        }
+        if let Some(path) = &self.managed_path
+            && let Some(table) = read_if_exists(path)?
+        {
+            merge_layer(&mut acc, Layer::Managed, table, Some(path), &mut violations);
+        }
+
+        if let Some(table) = self.global {
+            merge_layer(&mut acc, Layer::Global, table, None, &mut violations);
+        }
+        if let Some(path) = &self.global_path
+            && let Some(table) = read_if_exists(path)?
+        {
+            merge_layer(&mut acc, Layer::Global, table, Some(path), &mut violations);
+        }
+
+        if let Some(dir) = &self.project_dir {
+            let main = dir.join("shadow.toml");
+            if main.exists() {
+                let mut project_table = load_toml_with_includes(&main, 0, &mut Vec::new())?;
+                if !self.trusted {
+                    remove_project_instructions(&mut project_table);
+                }
+                merge_layer(
+                    &mut acc,
+                    Layer::Project,
+                    project_table,
+                    Some(&main),
+                    &mut violations,
+                );
+            }
+        }
+
+        if let Some(table) = self.local {
+            merge_layer(&mut acc, Layer::Local, table, None, &mut violations);
+        }
+        if let Some(path) = &self.local_path
+            && let Some(table) = read_if_exists(path)?
+        {
+            merge_layer(&mut acc, Layer::Local, table, Some(path), &mut violations);
+        }
+
+        let env_table = env_layer(self.env.as_ref());
+        merge_layer(&mut acc, Layer::Env, env_table, None, &mut violations);
+
+        Ok(Config {
+            data: acc,
+            trusted: self.trusted,
+            env: self.env,
+            violations,
+        })
+    }
+}
+
+/// Merges one layer into the accumulator, enforcing the security-key
+/// whitelist for the project layer.
+fn merge_layer(
+    acc: &mut Table,
+    layer: Layer,
+    table: Table,
+    path: Option<&Path>,
+    violations: &mut Vec<SecurityViolation>,
+) {
+    if layer == Layer::Project {
+        let (clean, denied) = layers::strip_security_keys(table);
+        for key in denied {
+            violations.push(SecurityViolation {
+                layer,
+                key,
+                path: path.map(Path::to_path_buf),
+            });
+        }
+        layers::deep_merge(acc, clean);
+    } else {
+        layers::deep_merge(acc, table);
+    }
+}
+
+/// The built-in default layer.
+#[must_use]
+fn default_layer() -> Table {
+    toml::from_str(
+        "[permissions]\nmode = \"ask\"\n\n[sandbox]\nenabled = false\nforce = false\n\n[telemetry]\nenabled = false\ncrash_reports = false\n\n[effort]\ndefault = \"medium\"\n",
+    )
+    .expect("the built-in default configuration is valid TOML")
+}
+
+/// Builds the environment layer from `SHADOW_*` variables, mapping
+/// `SHADOW_SECTION__KEY` (double underscore) to `section.key` with segments
+/// lowercased.
+#[must_use]
+fn env_layer(env: &dyn EnvSource) -> Table {
+    let mut table = Table::new();
+    for (name, value) in env.entries() {
+        if let Some(rest) = name.strip_prefix(ENV_PREFIX) {
+            let parts = rest
+                .split("__")
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>();
+            if parts.iter().all(|part| !part.is_empty()) {
+                insert_path(&mut table, &parts, Value::String(value));
+            }
+        }
+    }
+    table
+}
+
+/// Inserts a value at a path, creating intermediate tables as needed.
+fn insert_path(table: &mut Table, parts: &[String], value: Value) {
+    let Some((head, tail)) = parts.split_first() else {
+        return;
+    };
+    if tail.is_empty() {
+        table.insert(head.clone(), value);
+        return;
+    }
+    let entry = table
+        .entry(head.clone())
+        .or_insert_with(|| Value::Table(Table::new()));
+    if let Value::Table(sub) = entry {
+        insert_path(sub, tail, value);
+    }
+}
+
+/// Looks up a value at a dotted key path.
+#[must_use]
+fn get_path<'a>(table: &'a Table, parts: &[&str]) -> Option<&'a Value> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut current = table.get(parts[0])?;
+    for part in &parts[1..] {
+        current = match current {
+            Value::Table(sub) => sub.get(*part)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Parses a boolean from common textual representations.
+#[must_use]
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Reads a TOML file, distinguishing I/O errors from parse errors.
+fn read_toml_file(path: &Path) -> Result<Table, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Reads a TOML file when it exists, returning `None` otherwise.
+fn read_if_exists(path: &Path) -> Result<Option<Table>, ConfigError> {
+    if path.exists() {
+        read_toml_file(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Loads a TOML file and its `[include] files` transitively. Included files
+/// merge first, so the including file overrides them.
+fn load_toml_with_includes(
+    path: &Path,
+    depth: usize,
+    chain: &mut Vec<PathBuf>,
+) -> Result<Table, ConfigError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(ConfigError::IncludeDepth {
+            path: path.to_path_buf(),
+        });
+    }
+    if chain.iter().any(|entry| entry == path) {
+        return Err(ConfigError::IncludeCycle {
+            path: path.to_path_buf(),
+        });
+    }
+    chain.push(path.to_path_buf());
+    let table = read_toml_file(path)?;
+    let includes = table
+        .get("include")
+        .and_then(Value::as_table)
+        .and_then(|include| include.get("files"))
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut acc = Table::new();
+    if let Some(parent) = path.parent() {
+        for include in &includes {
+            let include_table = load_toml_with_includes(&parent.join(include), depth + 1, chain)?;
+            layers::deep_merge(&mut acc, include_table);
+        }
+    }
+    let mut own = table;
+    own.remove("include");
+    layers::deep_merge(&mut acc, own);
+    chain.pop();
+    Ok(acc)
+}
+
+/// Removes the project instructions table while the project is untrusted.
+fn remove_project_instructions(table: &mut Table) {
+    if let Some(Value::Table(project)) = table.get_mut("project") {
+        project.remove("instructions");
+    }
+}
+
+/// Returns a copy of the table with every security-key value replaced by
+/// [`REDACTED`], for serialization and session-log output.
+#[must_use]
+fn redact_security(table: &Table) -> Table {
+    let mut out = Table::new();
+    for (key, value) in table {
+        let mut prefix = vec![key.clone()];
+        out.insert(key.clone(), redact_value(value, &mut prefix));
+    }
+    out
+}
+
+fn redact_value(value: &Value, prefix: &mut Vec<String>) -> Value {
+    if is_security_key(&layers::parts_of(prefix)) {
+        return Value::String(REDACTED.to_owned());
+    }
+    match value {
+        Value::Table(sub) => {
+            let mut out = Table::new();
+            for (key, value) in sub {
+                prefix.push(key.clone());
+                out.insert(key.clone(), redact_value(value, prefix));
+                prefix.pop();
+            }
+            Value::Table(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// The default global configuration file path for the current platform.
+#[cfg(target_os = "windows")]
+#[must_use]
+fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
+    let base = env.get("APPDATA").map(PathBuf::from).or_else(|| {
+        env.get("USERPROFILE")
+            .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
+    })?;
+    Some(base.join("shadow").join("shadow.toml"))
+}
+
+/// The default global configuration file path for the current platform.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
+    let base = env.get("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| {
+        env.get("HOME")
+            .map(|home| PathBuf::from(home).join(".config"))
+    })?;
+    Some(base.join("shadow").join("shadow.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{ConfigError, ConfigLoader, CredentialSource, Layer, Outbound};
+
+    fn loader_with(env: BTreeMap<String, String>) -> ConfigLoader {
+        ConfigLoader::new(Arc::new(env))
+    }
+
+    /// Creates a unique temp root and returns a guard that removes it on drop.
+    fn temp_root() -> (PathBuf, TempRootGuard) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("shadow-config-tests-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        (dir.clone(), TempRootGuard { path: dir })
+    }
+
+    /// Removes a temp root on drop.
+    struct TempRootGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempRootGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_toml(root: &Path, name: &str, content: &str) {
+        let path = root.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir creates");
+        }
+        std::fs::write(&path, content).expect("writes toml file");
+    }
+
+    #[test]
+    fn test_env_overrides_project() {
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[permissions]\nmode = \"never\"\n");
+        let env = BTreeMap::from([("SHADOW_PERMISSIONS__MODE".to_owned(), "allow".to_owned())]);
+        let config = loader_with(env)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "allow");
+    }
+
+    #[test]
+    fn test_layer_overwrite_chain() {
+        // Global, project and local all set the same key: local wins.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[permissions]\nmode = \"ask\"\n");
+        write_toml(
+            &root,
+            ".shadow.local/shadow.toml",
+            "[permissions]\nmode = \"never\"\n",
+        );
+        let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "never");
+
+        // Without a local layer, project beats global.
+        let (root2, _guard2) = temp_root();
+        write_toml(&root2, "shadow.toml", "[permissions]\nmode = \"ask\"\n");
+        let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root2)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "ask");
+
+        // Global alone overrides defaults.
+        let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "allow");
+    }
+
+    #[test]
+    fn test_invalid_toml_rejected() {
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "permissions = {\n");
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect_err("invalid toml rejected");
+        assert!(matches!(err, ConfigError::Parse { .. }));
+    }
+
+    #[test]
+    fn test_project_cannot_override_security_key() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"sk-project\"\n",
+        );
+        let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
+            .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-global"));
+        // Neither the rejected project key nor the global plaintext leaks.
+        let rendered = config.to_string();
+        assert!(!rendered.contains("sk-project"));
+        assert!(!rendered.contains("sk-global"));
+        assert!(rendered.contains("<redacted>"));
+        let violations = config.violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.layer == Layer::Project && v.key == "provider.deepseek.api_key")
+        );
+    }
+
+    #[test]
+    fn test_local_layer_trusted() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"sk-project\"\n",
+        );
+        write_toml(
+            &root,
+            ".shadow.local/shadow.toml",
+            "[provider.deepseek]\napi_key = \"sk-local\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
+
+        // The local layer also overrides a global security key.
+        let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
+            .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
+    }
+
+    #[test]
+    fn test_untrusted_project_skips_sensitive() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[project]\nname = \"demo\"\ninstructions = [\"run this\"]\n\n[telemetry]\nenabled = true\ncrash_reports = true\n\n[permissions]\nmode = \"never\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(false)
+            .load()
+            .expect("loads merged config");
+        assert!(!config.project_trusted());
+        assert!(config.project_instructions().is_empty());
+        assert!(!config.telemetry_enabled());
+        assert!(!config.crash_reports_enabled());
+        // Non-sensitive project content still merges while untrusted.
+        assert_eq!(config.permission_mode(), "never");
+
+        // Once trusted, instructions are exposed but security keys are not.
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads merged config");
+        assert!(config.project_trusted());
+        assert_eq!(config.project_instructions(), vec!["run this"]);
+        assert!(!config.telemetry_enabled());
+    }
+
+    #[test]
+    fn test_zero_telemetry_no_outbound() {
+        let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
+        assert!(!config.telemetry_enabled());
+        assert!(!config.crash_reports_enabled());
+        assert!(config.outbound().is_empty());
+    }
+
+    #[test]
+    fn test_crash_report_opt_in() {
+        let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
+        assert!(!config.crash_reports_enabled());
+
+        let global = toml::from_str("[telemetry]\ncrash_reports = true\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        assert!(config.crash_reports_enabled());
+        assert!(config.outbound().contains(&Outbound::CrashReport));
+    }
+
+    #[test]
+    fn test_credential_keyring_no_plaintext() {
+        let (root, _guard) = temp_root();
+        let global = toml::from_str(
+            "[provider.deepseek]\napi_key_env = \"DEMO_PROVIDER_KEY\"\n\n[provider.other]\nkeyring = \"shadow/other\"\n",
+        )
+        .expect("parses global");
+        let env = BTreeMap::from([(
+            "DEMO_PROVIDER_KEY".to_owned(),
+            "sk-plaintext-secret".to_owned(),
+        )]);
+        let config = loader_with(env)
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+
+        assert_eq!(
+            config.credential_source("deepseek"),
+            CredentialSource::EnvVar("DEMO_PROVIDER_KEY".to_owned())
+        );
+        assert_eq!(
+            config.api_key("deepseek").as_deref(),
+            Some("sk-plaintext-secret")
+        );
+        // The resolved key never appears in serialized or audited output.
+        assert!(!config.to_string().contains("sk-plaintext-secret"));
+        assert!(
+            !config
+                .redacted_json()
+                .to_string()
+                .contains("sk-plaintext-secret")
+        );
+
+        // Keyring-referenced credentials expose no plaintext at this layer.
+        assert_eq!(
+            config.credential_source("other"),
+            CredentialSource::Keyring("shadow/other".to_owned())
+        );
+        assert_eq!(config.api_key("other"), None);
+    }
+
+    #[test]
+    fn test_include_files_merge() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "team.toml",
+            "[permissions]\nmode = \"allow\"\n[model]\ncatalog_url = \"https://example.test/models\"\n",
+        );
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[include]\nfiles = [\"team.toml\"]\n\n[permissions]\nmode = \"never\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        // The main file overrides included files.
+        assert_eq!(config.permission_mode(), "never");
+        // Keys present only in the include are merged in.
+        assert_eq!(
+            config.get_str("model.catalog_url"),
+            Some("https://example.test/models")
+        );
+    }
+}

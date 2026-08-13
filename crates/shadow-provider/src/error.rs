@@ -1,0 +1,35 @@
+//! Provider error taxonomy (contract 004 reliability semantics).
+
+use thiserror::Error;
+
+use crate::credential::CredentialError;
+
+/// Errors surfaced by provider adapters.
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    /// Authentication failed (HTTP 401) — never retried.
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    /// Rate limited (HTTP 429) or service unavailable (HTTP 503) — retried with
+    /// exponential backoff + jitter.
+    #[error("rate limited (HTTP {status}): {message}")]
+    RateLimited { status: u16, message: String },
+    /// A non-retryable upstream HTTP error.
+    #[error("upstream error (HTTP {status}): {message}")]
+    Upstream { status: u16, message: String },
+    /// A transport / connection error; retried for idempotent requests.
+    #[error("network error: {0}")]
+    Network(#[from] reqwest::Error),
+    /// The stream ended without delivering a usage chunk.
+    #[error("stream ended without usage")]
+    MissingUsage,
+    /// The circuit breaker is open; the request was rejected before dispatch.
+    #[error("circuit breaker open (cooling down)")]
+    CircuitOpen,
+    /// The request was malformed.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// Credential resolution failed.
+    #[error("credential error: {0}")]
+    Credential(#[from] CredentialError),
+}

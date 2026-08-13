@@ -1,0 +1,10 @@
+//! `shadow-rollout` — session persistence (contract 003 / REQ-SHADOW-011).
+//!
+//! Sessions are append-only JSONL event logs under `<project>/.shadow/sessions/`
+//! (HLD §2). The first line is a [`shadow_protocol::SessionHeader`]; every
+//! following line is one [`shadow_protocol::Event`]. Zero database
+//! dependencies: the file *is* the state.
+
+pub mod store;
+
+pub use store::{ExportFormat, LoadedSession, SessionError, SessionStore};

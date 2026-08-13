@@ -1,0 +1,16 @@
+[package]
+name = "shadow-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Lua 5.4 sandbox runtime and stdlib."
+keywords = ["agent", "harness"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "shadow-rollout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Session persistence: append-only JSONL event logs, session tree and resume."
+keywords = ["agent", "session", "jsonl", "persistence"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[lints]
+workspace = true

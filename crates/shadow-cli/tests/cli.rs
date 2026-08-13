@@ -1,0 +1,149 @@
+//! Contract 009 CLI mode verification tests.
+//!
+//! These spawn the real `shadow` binary and drive its three modes: one-shot
+//! `run`, programmatic `rpc` and session `resume`.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use shadow_protocol::{Event, EventKind};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_shadow")
+}
+
+fn temp_root() -> (PathBuf, TempGuard) {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("shadow-cli-tests-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    (dir.clone(), TempGuard { path: dir })
+}
+
+struct TempGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A one-turn transcript fixture: one turn with a single text chunk.
+fn write_fixture(dir: &Path) -> PathBuf {
+    let path = dir.join("transcript.json");
+    std::fs::write(&path, r#"[[{"type":"text","text":"hello from fixture"}]]"#)
+        .expect("fixture writes");
+    path
+}
+
+#[test]
+fn test_run_json_structured_output() {
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .args(["run", "读取 README", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(output.status.success(), "exit code 0");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["text"], "hello from fixture");
+}
+
+#[test]
+fn test_plain_stdout_clean() {
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .args(["run", "hi", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(output.status.success(), "exit code 0");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    // stdout carries the assistant text, not a JSON wrapper.
+    assert!(stdout.contains("hello from fixture"));
+    assert!(
+        !stdout.trim_start().starts_with('{'),
+        "no JSON wrapper on plain stdout"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("turn completed"), "progress goes to stderr");
+}
+
+#[test]
+fn test_invalid_flag_rejected() {
+    let output = Command::new(binary())
+        .arg("--definitely-not-a-real-flag")
+        .output()
+        .expect("shadow spawns");
+    assert!(!output.status.success(), "invalid flag exits non-zero");
+}
+
+#[test]
+fn test_rpc_over_stdio() {
+    let mut child = Command::new(binary())
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("shadow rpc spawns");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = child.stdout.take().expect("child stdout");
+    stdin
+        .write_all(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#.as_slice())
+        .expect("writes request");
+    stdin.write_all(b"\n").expect("writes newline");
+    // Close stdin so the server reaches EOF and exits after replying.
+    drop(stdin);
+    let mut response = String::new();
+    stdout
+        .read_to_string(&mut response)
+        .expect("reads response");
+    let _ = child.wait();
+    let line = response.lines().next().expect("a response line");
+    let value: serde_json::Value = serde_json::from_str(line).expect("response is JSON");
+    assert_eq!(value["id"], 7);
+    assert_eq!(value["result"]["ok"], true);
+}
+
+#[test]
+fn test_cli_resume_session() {
+    let (dir, _guard) = temp_root();
+    // Persist a session with one event under <dir>/.shadow.
+    let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+    let session_id = store.create("deepseek-v4-flash").expect("session creates");
+    store
+        .append(
+            &session_id,
+            &Event {
+                seq: 1,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::TextDelta {
+                    index: 0,
+                    text: "restored".to_owned(),
+                },
+            },
+        )
+        .expect("event appends");
+
+    let output = Command::new(binary())
+        .arg("--resume")
+        .arg(&session_id)
+        .current_dir(&dir)
+        .output()
+        .expect("shadow resume spawns");
+    assert!(output.status.success(), "resume exits 0 in non-TTY");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("\"type\":\"text_delta\""),
+        "restored history is emitted to stdout"
+    );
+}

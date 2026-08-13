@@ -1,0 +1,43 @@
+[package]
+name = "shadow-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "shadow binary entry point: interactive TUI / one-shot run / programmatic rpc modes."
+keywords = ["agent", "cli", "harness"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "shadow"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+shadow-core = { path = "../shadow-core" }
+shadow-provider = { path = "../shadow-provider" }
+shadow-rollout = { path = "../shadow-rollout" }
+shadow-protocol = { path = "../shadow-protocol" }
+shadow-config = { path = "../shadow-config" }
+shadow-tui = { path = "../shadow-tui" }
+shadow-execpolicy = { path = "../shadow-execpolicy" }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+glob = "0.3"
+
+[lints]
+workspace = true

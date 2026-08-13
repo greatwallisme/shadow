@@ -1,0 +1,24 @@
+[package]
+name = "shadow-execpolicy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Three-layer permission model: explicit rules, heuristic classification and approval policy."
+keywords = ["agent", "security", "permission", "policy"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+tracing = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[lints]
+workspace = true

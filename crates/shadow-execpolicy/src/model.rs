@@ -1,0 +1,318 @@
+//! Three-layer permission model: rules → heuristic classification → policy.
+
+use regex::Regex;
+
+use super::rules::RuleFile;
+use crate::rules::matches_prefix;
+
+/// Approval policy (AskForApproval).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalPolicy {
+    /// Never ask; auto-approve (explicit `permissions.autoMode`, a security key).
+    Never,
+    /// Ask for dangerous / unknown operations (default).
+    #[default]
+    Ask,
+    /// Ask per-operation class with finer control.
+    Granular,
+}
+
+/// A permission decision for one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny,
+    Ask,
+}
+
+/// Heuristic classification of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Classification {
+    Safe,
+    Dangerous,
+    Unknown,
+}
+
+/// What kind of operation is being gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    Command,
+    Network,
+    FileSystem,
+}
+
+/// The outcome of evaluating one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionVerdict {
+    pub decision: Decision,
+    pub kind: PermissionKind,
+}
+
+impl PermissionVerdict {
+    /// The event `permission_kind` string for this verdict.
+    #[must_use]
+    pub fn permission_kind(&self) -> &'static str {
+        match self.kind {
+            PermissionKind::Command => "command",
+            PermissionKind::Network => "network",
+            PermissionKind::FileSystem => "filesystem",
+        }
+    }
+}
+
+/// A permission model holding rules, policy and the session allowlist.
+#[derive(Debug, Clone)]
+pub struct PermissionModel {
+    policy: ApprovalPolicy,
+    rules: RuleFile,
+    /// Command prefixes appended after user approval (session-scoped).
+    allowlist: Vec<String>,
+    dangerous: Vec<Regex>,
+    safe: Vec<Regex>,
+    network: Vec<Regex>,
+}
+
+/// Heuristic dangerous-command patterns (contract 007).
+const DANGEROUS_PATTERNS: [&str; 11] = [
+    r"^\s*rm\s+-[a-z]*r[a-z]*f",
+    r"^\s*dd\s+.*of\s*=\s*/dev/",
+    r"^\s*mkfs",
+    r"^\s*(shutdown|reboot|poweroff|halt)",
+    r"^\s*sudo\s+dd",
+    r"^\s*(chmod\s+-R\s+777\s+/|chown\s+-R)",
+    r"^\s*(>|>>)\s*/dev/",
+    r"^\s*(deluser|userdel)\s",
+    r":\(\)",
+    r"^\s*(rm\s+(-[a-z]*\s+)*(/|\.|~))",
+    r"^\s*(mv|cp)\s+.*\s+/\s*$",
+];
+
+/// Heuristic known-safe command patterns.
+const SAFE_PATTERNS: [&str; 3] = [
+    r"^\s*(git\s+(status|diff|log|show|branch|remote|stash|tag))",
+    r"^\s*(ls|pwd|echo|cat|head|tail|grep|find|whoami|env|date|printenv|true|false)\s",
+    r"^\s*(printf|read)\s",
+];
+
+/// Network egress patterns → `PermissionKind::Network`.
+const NETWORK_PATTERNS: [&str; 3] = [
+    r"^\s*(curl|wget)\b",
+    r"^\s*(nc|netcat|telnet)\b",
+    r"^\s*ssh\b",
+];
+
+impl Default for PermissionModel {
+    fn default() -> Self {
+        Self::new(ApprovalPolicy::Ask, RuleFile::default())
+    }
+}
+
+impl PermissionModel {
+    /// Builds a model with the given policy and explicit rules.
+    #[must_use]
+    pub fn new(policy: ApprovalPolicy, rules: RuleFile) -> Self {
+        Self {
+            policy,
+            rules,
+            allowlist: Vec::new(),
+            dangerous: compile(&DANGEROUS_PATTERNS),
+            safe: compile(&SAFE_PATTERNS),
+            network: compile(&NETWORK_PATTERNS),
+        }
+    }
+
+    /// Evaluates a command through the three layers.
+    ///
+    /// Deny rules always win; then allow rules / session allowlist; then
+    /// heuristic classification; dangerous and unknown default to `ask`.
+    #[must_use]
+    pub fn evaluate(&self, command: &str) -> PermissionVerdict {
+        if self.rules.matches_deny(command) {
+            return PermissionVerdict {
+                decision: Decision::Deny,
+                kind: kind_of(command, &self.network),
+            };
+        }
+        if self.rules.matches_allow(command) || self.allowlist_matches(command) {
+            return PermissionVerdict {
+                decision: Decision::Allow,
+                kind: kind_of(command, &self.network),
+            };
+        }
+        match self.classify(command) {
+            Classification::Safe => PermissionVerdict {
+                decision: Decision::Allow,
+                kind: kind_of(command, &self.network),
+            },
+            Classification::Dangerous | Classification::Unknown => {
+                let decision = match self.policy {
+                    ApprovalPolicy::Never => Decision::Allow,
+                    ApprovalPolicy::Ask | ApprovalPolicy::Granular => Decision::Ask,
+                };
+                PermissionVerdict {
+                    decision,
+                    kind: kind_of(command, &self.network),
+                }
+            }
+        }
+    }
+
+    /// Classifies a command heuristically.
+    #[must_use]
+    pub fn classify(&self, command: &str) -> Classification {
+        if self.dangerous.iter().any(|re| re.is_match(command)) {
+            Classification::Dangerous
+        } else if self.safe.iter().any(|re| re.is_match(command)) {
+            Classification::Safe
+        } else {
+            Classification::Unknown
+        }
+    }
+
+    /// Appends an approved command prefix to the session allowlist.
+    pub fn approve(&mut self, command: &str) {
+        let trimmed = command.trim();
+        if !trimmed.is_empty() && !self.allowlist_matches(trimmed) {
+            self.allowlist.push(trimmed.to_owned());
+        }
+    }
+
+    /// True when the command matches the session allowlist.
+    #[must_use]
+    pub fn allowlist_matches(&self, command: &str) -> bool {
+        self.allowlist.iter().any(|p| matches_prefix(command, p))
+    }
+
+    /// The current session allowlist.
+    #[must_use]
+    pub fn allowlist(&self) -> &[String] {
+        &self.allowlist
+    }
+
+    /// The configured policy.
+    #[must_use]
+    pub fn policy(&self) -> ApprovalPolicy {
+        self.policy
+    }
+
+    /// The explicit rules.
+    #[must_use]
+    pub fn rules(&self) -> &RuleFile {
+        &self.rules
+    }
+}
+
+fn compile(patterns: &[&str]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).expect("static pattern compiles"))
+        .collect()
+}
+
+fn kind_of(command: &str, network: &[Regex]) -> PermissionKind {
+    if network.iter().any(|re| re.is_match(command)) {
+        PermissionKind::Network
+    } else {
+        PermissionKind::Command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rules::RuleFile;
+
+    use super::{ApprovalPolicy, Classification, Decision, PermissionKind, PermissionModel};
+
+    fn model() -> PermissionModel {
+        PermissionModel::new(ApprovalPolicy::Ask, RuleFile::default())
+    }
+
+    #[test]
+    fn test_dangerous_ops_default_ask() {
+        let model = model();
+        let verdict = model.evaluate("rm -rf /");
+        assert_eq!(verdict.decision, Decision::Ask);
+        // The event stream carries a permission_request for ask decisions.
+        assert_eq!(verdict.permission_kind(), "command");
+    }
+
+    #[test]
+    fn test_allow_rule_passes() {
+        let rules = RuleFile {
+            allow: vec!["git status".to_owned()],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("git status --short").decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_deny_rule_blocks() {
+        let rules = RuleFile {
+            deny: vec!["curl".to_owned()],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("curl -s https://evil").decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_dangerous_command_heuristic() {
+        let model = model();
+        assert_eq!(
+            model.classify("sudo dd of=/dev/sda"),
+            Classification::Dangerous
+        );
+        assert_eq!(
+            model.evaluate("sudo dd of=/dev/sda").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_unknown_command_classified() {
+        let model = model();
+        assert_eq!(
+            model.classify("some-unknown-tool --flag"),
+            Classification::Unknown
+        );
+        // Unknown enters approval rather than being allowed directly.
+        assert_eq!(
+            model.evaluate("some-unknown-tool --flag").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_approval_appends_allow_prefix() {
+        let mut model = model();
+        assert_eq!(model.evaluate("npm install lodash").decision, Decision::Ask);
+        model.approve("npm install");
+        assert_eq!(
+            model.evaluate("npm install lodash").decision,
+            Decision::Allow
+        );
+        assert_eq!(model.allowlist(), &["npm install".to_owned()]);
+    }
+
+    #[test]
+    fn test_network_kind_detected() {
+        let model = model();
+        let verdict = model.evaluate("curl https://example.com");
+        assert_eq!(verdict.kind, PermissionKind::Network);
+        assert_eq!(verdict.permission_kind(), "network");
+    }
+
+    #[test]
+    fn test_safe_command_allowed() {
+        let model = model();
+        assert_eq!(model.evaluate("git status").decision, Decision::Allow);
+        assert_eq!(model.evaluate("ls -la").decision, Decision::Allow);
+    }
+}
