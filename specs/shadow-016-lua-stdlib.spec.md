@@ -1,0 +1,84 @@
+spec: task
+name: "shadow-016-lua-stdlib"
+inherits: project
+tags: [m2, lua, stdlib]
+depends: [shadow-015-lua-runtime]
+estimate: 5d
+satisfies: [REQ-SHADOW-012]
+---
+## 意图
+
+实现跨平台标准库（stdlib）14 模块：同一 Lua 脚本三平台行为一致，零平台特定依赖。
+脚本 ↔ 界面经 `shadow.terminal` 桥接，为唯一通道。
+
+## 已定决策
+
+- 模块清单：`shadow.fs` / `shadow.path` / `shadow.process` / `shadow.http` / `shadow.json` / `shadow.regex` / `shadow.glob` / `shadow.time` / `shadow.env` / `shadow.terminal` / `shadow.hashing` / `shadow.strings` / `shadow.compression` / `shadow.os`
+- 跨平台一致：同一脚本在 linux / macOS / windows 行为一致
+- 平台抽象：`shadow.process` 统一 cmd-vs-sh 抽象；`shadow.path` 处理路径分隔符
+- 安全边界：`shadow.*` 唯一白名单入口
+- 三平台 CI 跑同一测试集
+
+## 边界
+
+### 允许修改
+- crates/shadow-lua/stdlib/**
+
+### 禁止做
+- 不暴露 `shadow.*` 之外的系统通道
+- 不引入平台特定依赖进入 stdlib 公共面
+- 不把 `shadow.terminal` 之外通道接入 TUI
+
+## 完成条件
+
+### Rule: module-surface — 模块面
+
+场景: 14 模块全部可用（critical）
+  标签: critical
+  测试:
+    过滤: test_all_stdlib_modules_available
+    层级: 集成
+  假设 装载沙箱
+  当 逐一加载 `shadow.*` 下 `shadow.fs` 至 `shadow.os` 共 14 个模块
+  那么 全部加载成功且可调用
+
+场景: shadow.fs 读写
+  测试:
+    过滤: test_shadow_fs_read_write
+    层级: 集成
+  假设 一个临时目录
+  当 经 `shadow.fs` 写文件再读回
+  那么 内容一致且清理临时目录
+
+### Rule: cross-platform — 跨平台
+
+场景: 同一脚本三平台一致
+  测试:
+    过滤: test_same_script_three_platforms
+    层级: 集成
+  假设 一个调用 `shadow.fs` 与 `shadow.path` 的脚本
+  当 在 linux / macOS / windows 三平台执行同一测试集
+  那么 结果一致
+
+场景: 平台特定依赖缺席
+  测试:
+    过滤: test_no_platform_specific_dep
+    层级: 单元
+  假设 stdlib 公共 API
+  当 检索平台特定命令或路径假设
+  那么 不存在硬编码平台分支
+
+### Rule: process-timeout — 进程与超时
+
+场景: shadow.process 超时中止
+  测试:
+    过滤: test_shadow_process_timeout
+    层级: 集成
+  假设 一个超时的子进程调用
+  当 经 `shadow.process` 执行
+  那么 超时后中止且返回明确错误
+
+## 排除范围
+
+- Lua 沙箱运行时本身（合约 015）
+- skills / agents 解析（合约 017 / 018）

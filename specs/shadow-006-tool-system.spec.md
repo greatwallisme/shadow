@@ -1,0 +1,128 @@
+spec: task
+name: "shadow-006-tool-system"
+inherits: project
+tags: [m1, tools, orchestration]
+depends: [shadow-002-core-loop, shadow-007-permission-model]
+estimate: 6d
+satisfies: [REQ-SHADOW-019]
+---
+## 意图
+
+实现工具系统：内建工具集 + 工具 schema + 编排四层执行 + 并行准入门控 + 结果预算。
+工具是 agent 与本地环境交互的唯一通道，必须保证注册顺序字节稳定（§7.1）与并行安全。
+
+## 已定决策
+
+- 内建工具集与固定插入序：`read` / `ls` / `grep` / `glob` / `edit` / `write` / `apply_patch` / `bash` / `task` / `todo`
+- 注册顺序：内建 → 扩展 → MCP，会话内固定，不随轮次变化
+- 编排四层：`registry` → `router` → `orchestrator` → 执行器
+- 并行准入门控：`isConcurrencySafe` 为真才并行；写/状态改变工具串行
+- 保序回填：并行工具结果按原始调用顺序回填（`original_order`）
+- 结果预算：单结果 ≤ 50K 字符超限落盘 + 路径预览；每轮聚合 ≤ 200K 字符；绝对上限 100K tokens
+- 中断行为：`interruptBehavior`（`cancel` / `block`），超时中止并回填错误
+
+## 边界
+
+### 允许修改
+- crates/shadow-core/src/tools/**
+- crates/shadow-core/src/tooling/**
+
+### 禁止做
+- 不破坏工具注册插入序（前缀字节稳定纪律）
+- 不绕过并行准入门控执行写工具
+- 不把超过绝对上限的结果直接注入模型
+
+## 完成条件
+
+### Rule: tool-registry — 注册与 schema
+
+场景: 内建工具集注册（critical）
+  标签: critical
+  测试:
+    过滤: test_builtin_tools_registered
+    层级: 单元
+  假设 一个新建的 ToolRegistry
+  当 完成默认激活集注册
+  那么 注册顺序为 `read`、`grep`、`edit`、`bash` 等在列且插入序固定
+
+场景: 注册顺序跨轮稳定
+  测试:
+    过滤: test_registration_order_stable
+    层级: 单元
+  假设 同一会话连续两轮
+  当 序列化工具表
+  那么 字节逐一相同（内建 → 扩展 → MCP）
+
+场景: 读改验证闭环
+  测试:
+    过滤: test_read_edit_verify_loop
+    层级: 集成
+  假设 模型依次请求 `read` → `edit` → `bash` 验证
+  当 工具系统执行三步
+  那么 每步 `tool_result` 正确回填且闭环完成
+
+### Rule: tool-orchestration — 编排
+
+场景: 并行准入门控
+  测试:
+    过滤: test_concurrency_admission_gate
+    层级: 单元
+  假设 模型请求并行调用一个 `isConcurrencySafe` 只读工具与一个写工具
+  当 `orchestrator` 层执行
+  那么 只读工具并行、写工具串行
+
+场景: 保序回填
+  测试:
+    过滤: test_ordered_result_backfill
+    层级: 单元
+  假设 并行发出 3 个工具调用
+  当 结果就绪
+  那么 按 `original_order` 回填，而非完成顺序
+
+场景: 写工具串行
+  测试:
+    过滤: test_write_tools_serialized
+    层级: 单元
+  假设 两个写工具并发触发
+  当 经串行队列执行
+  那么 任一时刻仅一个写工具在运行
+
+### Rule: tool-limits — 预算与中断
+
+场景: 单结果超限落盘
+  测试:
+    过滤: test_single_result_over_limit
+    层级: 单元
+  假设 一个输出 60K 字符的工具
+  当 处理其结果
+  那么 内容落盘到临时目录且回填路径预览
+
+场景: 聚合超限降级
+  测试:
+    过滤: test_aggregate_over_limit
+    层级: 单元
+  假设 一轮内多个工具结果合计超 200K 字符
+  当 聚合
+  那么 触发降级且不越过绝对上限
+
+场景: 取消超时中止
+  测试:
+    过滤: test_interrupt_timeout_aborts
+    层级: 单元
+  假设 一个超过超时阈值的工具调用且 `interruptBehavior` 为 `block`
+  当 超时触发
+  那么 调用中止且错误回填事件流
+
+场景: 未知工具调用被拒绝
+  测试:
+    过滤: test_unknown_tool_rejected
+    层级: 单元
+  假设 模型请求一个未注册的工具名
+  当 `router` 路由
+  那么 返回错误且不执行任何处理器
+
+## 排除范围
+
+- MCP 工具接入（合约 012）
+- Lua 扩展工具（合约 015）
+- 权限审批细节（合约 007）

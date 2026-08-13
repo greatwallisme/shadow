@@ -1,0 +1,102 @@
+# shadow 开发计划（Development Plan）
+
+| 字段 | 内容 |
+| --- | --- |
+| 文档版本 | v0.1 |
+| 作者 | greatwallisme |
+| 创建日期 | 2026-08-13 |
+| 依据 | `doc/prd.md`（§15 路线图 + REQ-SHADOW-001..026） |
+| 合约目录 | `specs/`（文件命名 `shadow-<全局序号>-<slug>.spec.md`） |
+| 需求目录 | `knowledge/requirements/req-*.md` |
+
+> 本计划将 PRD §15 的里程碑路线图展开为 **34 个开发合约**，全局序号即合约文件名中的编号。
+> 里程碑顺序：M1 核心循环 → M2 扩展层 → M3 智能层 → M4 远程与企业。
+> 合约之间的依赖通过 frontmatter `depends` 表达，`agent-spec graph --spec-dir specs` 可绘制依赖 DAG 与关键路径。
+
+## 里程碑与合约编号
+
+| 全局序号 | 合约文件 | 里程碑 | 满足需求 | 说明 |
+| --- | --- | --- | --- | --- |
+| 001 | `shadow-001-workspace.spec.md` | M1 | REQ-SHADOW-003, REQ-SHADOW-005 | Rust workspace + crate 划分 + 单二进制骨架（含空闲内存基线） |
+| 002 | `shadow-002-core-loop.spec.md` | M1 | REQ-SHADOW-001, REQ-SHADOW-002 | core 主循环 + 类型化事件流 + 控制面 |
+| 003 | `shadow-003-session-persistence.spec.md` | M1 | REQ-SHADOW-011 | JSONL 事件日志 + 会话树 + resume + 版本迁移 |
+| 004 | `shadow-004-provider-deepseek.spec.md` | M1 | REQ-SHADOW-007, REQ-SHADOW-021 | provider 能力模型 + DeepSeek 适配器（API-key 基线/凭据解析/keyring/模型目录） |
+| 005 | `shadow-005-cache-discipline.spec.md` | M1 | REQ-SHADOW-008, REQ-SHADOW-006 | 前缀稳定纪律 + 上下文预算 |
+| 006 | `shadow-006-tool-system.spec.md` | M1 | REQ-SHADOW-019 | 内建工具集 + schema + 编排 + 并行准入 + 结果预算 |
+| 007 | `shadow-007-permission-model.spec.md` | M1 | REQ-SHADOW-010 | 三层权限 + 危险命令启发式 + 审批 |
+| 008 | `shadow-008-config-layer.spec.md` | M1 | REQ-SHADOW-010, REQ-SHADOW-018 | shadow.toml + 5 层配置 + 安全键白名单（含零遥测/keyring） |
+| 009 | `shadow-009-cli-modes.spec.md` | M1 | REQ-SHADOW-002 | CLI 三模式 + headless run --json |
+| 010 | `shadow-010-tui-framework.spec.md` | M1 | REQ-SHADOW-009, REQ-SHADOW-004 | ratatui TUI 框架 + 流式 + 工具卡片 + diff（含冷启动首帧） |
+| 011 | `shadow-011-tui-env-adaptation.spec.md` | M1 | REQ-SHADOW-009 | TUI 环境适配（TTY/TERM/SSH/tmux/退出清理） |
+| 012 | `shadow-012-mcp-client.spec.md` | M2 | REQ-SHADOW-013 | MCP 客户端（stdio + streamable HTTP + SSE） |
+| 013 | `shadow-013-hooks-system.spec.md` | M2 | REQ-SHADOW-020 | Hooks（28 事件 + 四类命令 + 决策/失败语义） |
+| 014 | `shadow-014-slash-commands.spec.md` | M2 | REQ-SHADOW-012 | Slash commands（内建 + 自定义） |
+| 015 | `shadow-015-lua-runtime.spec.md` | M2 | REQ-SHADOW-012 | Lua 5.4 + mlua 沙箱 + shadow.* 白名单 |
+| 016 | `shadow-016-lua-stdlib.spec.md` | M2 | REQ-SHADOW-012 | 跨平台 stdlib（14 模块） |
+| 017 | `shadow-017-skills.spec.md` | M2 | REQ-SHADOW-012 | Agent Skills 规范 + skill_listing 增量注入 |
+| 018 | `shadow-018-agents.spec.md` | M2 | REQ-SHADOW-012, REQ-SHADOW-015 | 自定义 agent 定义 + 优先级 |
+| 019 | `shadow-019-config-hot-reload.spec.md` | M2 | REQ-SHADOW-012 | 配置热加载（watch + /reload 双触发 + 缓存联动） |
+| 020 | `shadow-020-cache-diagnostics.spec.md` | M2 | REQ-SHADOW-006, REQ-SHADOW-008 | 命中率度量 + 破缓存诊断 + CI 守卫 |
+| 021 | `shadow-021-provider-openai.spec.md` | M2 | REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025 | OpenAI/兼容适配器（Chat Completions + API-key）+ 推理控制 |
+| 022 | `shadow-022-sdk.spec.md` | M2 | REQ-SHADOW-017 | SDK（协议规范 + Rust 客户端 + conformance 套件） |
+| 023 | `shadow-023-project-instruction-files.spec.md` | M2 | REQ-SHADOW-024 | 项目指令文件覆盖层（AGENTS.md/CLAUDE.md） |
+| 024 | `shadow-024-feature-flags.spec.md` | M2 | REQ-SHADOW-026 | Feature Flags（构建期 + 运行期两级门控） |
+| 025 | `shadow-025-auto-memory.spec.md` | M3 | REQ-SHADOW-014 | 跨会话记忆（MEMORY.md + 主题文件 + auto-dream） |
+| 026 | `shadow-026-subagents.spec.md` | M3 | REQ-SHADOW-015 | 嵌套子代理（task 工具 + 结果 cap） |
+| 027 | `shadow-027-compaction.spec.md` | M3 | REQ-SHADOW-008 | 上下文压缩（fork 共享 + 微压缩） |
+| 028 | `shadow-028-provider-anthropic.spec.md` | M3 | REQ-SHADOW-007 | Anthropic 适配器（显式断点 + 预热） |
+| 029 | `shadow-029-remote-server.spec.md` | M4 | REQ-SHADOW-016 | serve + WS + 内建 Web UI |
+| 030 | `shadow-030-ssh-remote.spec.md` | M4 | REQ-SHADOW-016 | SSH 远程环境操作 |
+| 031 | `shadow-031-auth-audit.spec.md` | M4 | REQ-SHADOW-016 | token 认证 + 审计日志 |
+| 032 | `shadow-032-linux-sandbox.spec.md` | M4 | REQ-SHADOW-010 | Linux 沙箱（bwrap/容器/seccomp） |
+| 033 | `shadow-033-prompt-injection-defense.spec.md` | M4 | REQ-SHADOW-022 | 提示注入防御（Unicode 清洗 + 边界隔离） |
+| 034 | `shadow-034-contract-stability.spec.md` | M4 | REQ-SHADOW-023 | 契约稳定性 + 上游兼容 + 版本化迁移 |
+
+## 合约依赖（关键路径）
+
+- 001 → 002 →（003 会话 / 004 provider / 006 工具 / 008 配置）→ 009 CLI → 010 TUI → 011 环境适配
+- 004 → 005 缓存纪律 → 020 缓存诊断 / 021 OpenAI / 028 Anthropic
+- 006 → 012 MCP / 015 Lua → 016 stdlib / 017 skills / 018 agents
+- 007 权限 + 006 工具 → 032 沙箱 / 033 注入防御
+- 008 配置 → 013 hooks → 014 slash / 019 热加载 / 023 指令文件 / 024 flags
+- 026 子代理 → 025 记忆 / 027 压缩
+- 009 + 002 → 022 SDK；029 远程 → 031 认证审计
+- 003 + 022 + 008 → 034 契约稳定性
+
+**实测关键路径**（`agent-spec graph --spec-dir specs` 红色粗边，共 8 条边 9 节点）：
+`001-workspace → 002-core-loop → 007-permission-model → 006-tool-system → 015-lua-runtime → 017-skills → 018-agents → 026-subagents → 025-auto-memory`
+
+依赖图共 62 条边，可通过 `agent-spec graph --spec-dir specs` 生成 DOT。
+
+## 合约评审记录
+
+| 里程碑 | 状态 | 日期 | 备注 |
+| --- | --- | --- | --- |
+| M1 核心循环（001-011） | **通过（锁定为实现基线）** | 2026-08-13 | 11 合约 86 验收场景全量评审通过，lint 零警告；待定实现 |
+| M2 扩展层（012-024） | **通过（锁定为实现基线）** | 2026-08-13 | 13 合约全量评审通过 |
+| M3 智能层（025-028） | **通过（锁定为实现基线）** | 2026-08-13 | 4 合约全量评审通过 |
+| M4 远程与企业（029-034） | **通过（锁定为实现基线）** | 2026-08-13 | 6 合约全量评审通过 |
+
+> **v1 全部 34 合约评审通过，已锁定为实现基线。** 实现阶段按里程碑推进，每合约实现后绑定 `测试:` 选择器并跑 `lifecycle` 验证。
+
+## 校验状态（2026-08-13）
+
+| 检查 | 结果 |
+| --- | --- |
+| 34 个合约 `agent-spec lint --min-score 0.7` | 全部通过，Quality 100%，零警告零错误 |
+| `agent-spec lint-knowledge --knowledge knowledge --gate` | 26 docs，0 findings，exit 0 |
+| `agent-spec requirements graph --gate` | exit 0 |
+| `agent-spec requirements plan --gate` | exit 0 |
+| `agent-spec guard --spec-dir specs` | lint 全过；测试验证为 skip（尚未实现代码绑定测试，属预期） |
+
+> 合约当前为**实现前评审产物**（draft）：`lifecycle` / `guard` 的测试验证会显示 skip，
+> 直到实现阶段把 `测试:` 选择器绑定到真实测试函数（`agent-spec` 标准流程：草稿 → 评审 → 实现绑定 → lifecycle 通过）。
+
+## 排期
+
+| 里程碑 | 合约 | 相对周期（参考，PRD §15） |
+| --- | --- | --- |
+| M1 核心循环 | 001-011 | 0-6 周 |
+| M2 扩展层 | 012-024 | 6-14 周 |
+| M3 智能层 | 025-028 | 14-20 周 |
+| M4 远程与企业 | 029-034 | 20-26 周 |

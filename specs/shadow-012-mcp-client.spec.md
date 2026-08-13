@@ -1,0 +1,85 @@
+spec: task
+name: "shadow-012-mcp-client"
+inherits: project
+tags: [m2, mcp, transport]
+depends: [shadow-006-tool-system, shadow-007-permission-model]
+estimate: 5d
+satisfies: [REQ-SHADOW-013]
+---
+## 意图
+
+实现 MCP 客户端，支持 stdio + streamable HTTP + SSE 三种传输；MCP 工具与内建工具同 schema、同审批管线，
+并按来源可信度分级处理。
+
+## 已定决策
+
+- 三种传输：`stdio` / `streamable HTTP` / `SSE`
+- MCP 工具经 ToolRegistry 注册，与内建工具同 schema、同审批管线
+- MCP server 来源可信度分级，不可信 server 返回内容强制清洗
+- 会话内工具表包含 MCP 工具，注册序固定（内建 → 扩展 → MCP）
+- 传输层错误（断连/`timeout`）进入会话事件流
+
+## 边界
+
+### 允许修改
+- crates/shadow-mcp/**
+
+### 禁止做
+- 不绕过审批管线直接放行 MCP 工具
+- 不把不可信 server 内容未经清洗注入模型上下文
+- 不把 MCP 传输细节写入 core
+
+## 完成条件
+
+### Rule: transport — 传输
+
+场景: stdio 传输连接（critical）
+  标签: critical
+  测试:
+    过滤: test_stdio_transport_connect
+    层级: 集成
+  假设 一个 `stdio` 型 MCP server 配置
+  当 客户端连接并调用一个工具
+  那么 返回工具结果且无传输错误
+
+场景: streamable HTTP 连接
+  测试:
+    过滤: test_streamable_http_connect
+    层级: 集成
+  假设 一个 `streamable HTTP` 型 MCP server
+  当 客户端连接并调用一个工具
+  那么 返回工具结果
+
+场景: SSE 连接
+  测试:
+    过滤: test_sse_connect
+    层级: 集成
+  假设 一个 `SSE` 型 MCP server
+  当 客户端连接并调用一个工具
+  那么 返回工具结果
+
+### Rule: tool-integration — 工具集成
+
+场景: MCP 工具同审批管线
+  测试:
+    过滤: test_mcp_tool_uses_permission_pipeline
+    层级: 单元
+  假设 一个声明破坏性的 MCP 工具且未获批准
+  当 agent 调用该工具
+  那么 决策为 `ask` 且工具被阻断
+
+场景: 不可信 server 强制清洗
+  测试:
+    过滤: test_untrusted_server_sanitized
+    层级: 单元
+  假设 一个不可信 MCP server 返回含不可见字符的内容
+  当 注入模型上下文
+  那么 内容经清洗后以数据边界注入
+
+场景: server 连接失败
+  测试:
+    过滤: test_mcp_connect_failure
+    层级: 单元
+  假设 MCP server 不可达或断连（`timeout`）
+  当 发起连接
+  那么 返回明确错误且错误进入会话事件流

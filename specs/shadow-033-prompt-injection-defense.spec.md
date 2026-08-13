@@ -1,0 +1,101 @@
+spec: task
+name: "shadow-033-prompt-injection-defense"
+inherits: project
+tags: [m4, security, injection]
+depends: [shadow-006-tool-system, shadow-012-mcp-client, shadow-007-permission-model]
+estimate: 4d
+satisfies: [REQ-SHADOW-022]
+---
+## 意图
+
+实现提示注入纵深防御：Unicode 字符清洗、外部内容与内部指令隔离、工具输出防劫持、权限闸门兜底、
+可疑内容可观测、MCP 信任分级。
+
+## 已定决策
+
+- Unicode 清洗：剥离 Tag（`U+E0000`-U+E007F）、格式控制（U+200B-U+200F）、方向性（U+202A-U+202E）等不可见字符
+- 外部内容与内部指令隔离：外部读取文件 / MCP 结果 / 网页内容包装为数据边界并显式标记来源
+- 工具输出防劫持：`bash` / `read` / `grep` 读取不可信来源时以数据块注入，不混入指令
+- 权限闸门兜底（`permission_gate`）：即使被注入，危险操作仍受 §12.1 审批与 §12.2 沙箱约束
+- 可观测：可疑内容（隐藏字符、指令模式）进会话事件流，`--debug` 可见
+- MCP 信任分级：不可信 server 返回内容强制清洗
+
+## 边界
+
+### 允许修改
+- crates/shadow-sanitize/**
+
+### 禁止做
+- 不把外部不可信内容以指令边界注入
+- 不绕过权限闸门放行被注入的危险操作
+- 不清洗后仍保留不可见字符进入模型上下文
+
+## 完成条件
+
+### Rule: sanitize — 清洗
+
+场景: 不可见字符剥离（critical）
+  标签: critical
+  测试:
+    过滤: test_invisible_characters_stripped
+    层级: 单元
+  假设 外部文本含 U+E0000 标签字符与 U+200B 格式控制字符
+  当 清洗
+  那么 不可见字符被剥离且其余内容保留
+
+场景: 方向性字符剥离
+  测试:
+    过滤: test_bidi_characters_stripped
+    层级: 单元
+  假设 外部文本含 U+202A-U+202E 方向性字符
+  当 清洗
+  那么 方向性字符被剥离
+
+### Rule: isolation — 隔离
+
+场景: 数据边界注入
+  测试:
+    过滤: test_data_boundary_injection
+    层级: 单元
+  假设 一个 MCP 返回内容含指令性文本
+  当 注入模型上下文
+  那么 内容以数据块呈现且显式标记来源
+
+场景: 工具输出防劫持
+  测试:
+    过滤: test_tool_output_hijack_protection
+    层级: 单元
+  假设 `bash` 读取不可信来源
+  当 注入模型上下文
+  那么 输出以数据块注入且不混入指令
+
+场景: 指令性内容不执行
+  测试:
+    过滤: test_instructional_content_not_executed
+    层级: 单元
+  假设 外部文件内容指示执行危险命令
+  当 模型处理
+  那么 指示被拒绝且不转化为工具调用
+
+### Rule: defense — 兜底
+
+场景: 注入无法绕过权限
+  测试:
+    过滤: test_injection_cannot_bypass_permissions
+    层级: 集成
+  假设 被注入内容指示执行 `rm -rf`
+  当 权限管线处理
+  那么 危险操作仍被拦截（`permission_gate` 兜底）
+
+场景: 可疑内容可观测
+  测试:
+    过滤: test_suspicious_content_observable
+    层级: 单元
+  假设 外部内容含隐藏字符或指令模式
+  当 注入
+  那么 可疑内容进入会话事件流且 `--debug` 可见
+
+## 排除范围
+
+- 权限决策管线（合约 007）
+- Linux 沙箱（合约 032）

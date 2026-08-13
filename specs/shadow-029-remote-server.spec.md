@@ -1,0 +1,95 @@
+spec: task
+name: "shadow-029-remote-server"
+inherits: project
+tags: [m4, remote, websocket]
+depends: [shadow-002-core-loop, shadow-003-session-persistence]
+estimate: 6d
+satisfies: [REQ-SHADOW-016]
+---
+## 意图
+
+实现远程服务：`shadow serve` 暴露 WS + JSON 协议与内建 Web UI，浏览器 / CLI 远程 / SDK 均可连接驱动会话。
+本地优先，单二进制，WS 双向流式。
+
+## 已定决策
+
+- 命令：`shadow serve [--addr :PORT]`
+- 协议：`WebSocket` + `JSON`（双向、流式友好、浏览器可直接连）
+- 默认本地直连，`--addr` 指定监听地址
+- 客户端形态：内建 Web UI（浏览器直连）、CLI 远程模式、SDK / API（第三方按协议）
+- 认证：WS 握手校验 `token`（合约 031）
+- 会话事件流经 WS 双向推送到客户端（`text_delta`）
+
+## 边界
+
+### 允许修改
+- crates/shadow-server/**
+- crates/shadow-webui/**
+
+### 禁止做
+- 不把业务决策逻辑写入 server 层
+- 不绕过 token 认证暴露会话
+- 不引入非 WS 的主传输
+
+## 完成条件
+
+### Rule: serve-up — 服务
+
+场景: serve 启动监听（critical）
+  标签: critical
+  测试:
+    过滤: test_serve_listens_on_addr
+    层级: 集成
+  假设 执行 `shadow serve --addr :127.0.0.1:PORT`
+  当 检查端口监听
+  那么 端口处于监听状态
+
+场景: WS 双向流式
+  测试:
+    过滤: test_ws_bidirectional_streaming
+    层级: 集成
+  假设 已认证的 `WebSocket` 客户端连接（`JSON` 协议）
+  当 发送一条消息
+  那么 收到 `text_delta` 事件回显且流式连续
+
+### Rule: webui — Web UI
+
+场景: 浏览器远程驱动
+  测试:
+    过滤: test_webui_remote_drive
+    层级: 集成
+  假设 serve 已启动且已认证
+  当 浏览器连接 Web UI 并发起一条消息
+  那么 远端会话产生事件且 UI 收到回显
+
+场景: Web UI 资源加载失败
+  测试:
+    过滤: test_webui_asset_load_failure
+    层级: 单元
+  假设 Web UI 静态资源缺失
+  当 浏览器请求
+  那么 返回错误响应且服务不崩溃
+
+### Rule: serve-safe — 安全
+
+场景: 未认证握手被拒
+  测试:
+    过滤: test_unauthenticated_handshake_rejected
+    层级: 集成
+  假设 无 token 或 token 无效
+  当 WS 握手
+  那么 连接被拒绝
+
+场景: 无效 WS 帧
+  测试:
+    过滤: test_invalid_ws_frame
+    层级: 单元
+  假设 客户端发送非法 WS 帧
+  当 处理
+  那么 连接关闭且错误进入会话事件流
+
+## 排除范围
+
+- token 认证与审计日志（合约 031）
+- SSH 远程操作（合约 030）
+- SDK 协议规范（合约 022）

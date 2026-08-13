@@ -1,0 +1,94 @@
+spec: task
+name: "shadow-003-session-persistence"
+inherits: project
+tags: [m1, session, jsonl]
+depends: [shadow-002-core-loop]
+estimate: 4d
+satisfies: [REQ-SHADOW-011]
+---
+## 意图
+
+实现会话的纯文件化持久化：JSONL 事件日志 + 会话树（branch/fork）+ resume + 版本自动迁移。
+会话文件既是运行数据，也是审计日志的来源，零数据库依赖。
+
+## 已定决策
+
+- 存储：`<project>/.shadow/sessions/<session_id>.jsonl`，`append-only`
+- 事件序列化：每行一个事件对象，`serde_json` 编码，UTF-8
+- 会话树：父/分支关系以字段记录，`fork` 子分支继承父前缀事件
+- 版本迁移：文件头带 `version` 字段，加载时按迁移链自动升到当前版本
+- `--resume <session_id>` 加载已有事件流并续接上下文
+- `session_id` 采用 uuidv7 格式，可跨 `--resume` 复用为缓存锚点
+
+## 边界
+
+### 允许修改
+- crates/shadow-rollout/**
+
+### 禁止做
+- 不引入 SQLite / 任何嵌入式数据库
+- 不覆盖既有事件（`append-only`）
+- 不在会话文件中记录明文凭据
+
+## 完成条件
+
+### Rule: session-write — 写入与恢复
+
+场景: 事件 append-only 写入（critical）
+  标签: critical
+  测试:
+    过滤: test_append_only_write
+    层级: 集成
+  假设 一个进行中的会话
+  当 产生 3 个事件并落盘到 `.jsonl` 文件
+  那么 文件含 3 行 UTF-8 JSON、每行可被 `serde_json` 解析，且后续写入为 `append-only` 追加
+
+场景: resume 恢复
+  测试:
+    过滤: test_resume_restores_context
+    层级: 集成
+  假设 已持久化的会话 A 且已知其 `session_id`
+  当 以 `--resume <session_id>` 启动
+  那么 加载全部历史事件且上下文续接
+
+场景: fork 继承父前缀
+  测试:
+    过滤: test_fork_inherits_parent_prefix
+    层级: 单元
+  假设 会话含事件 1..5
+  当 在事件 3 处 `fork` 出子分支
+  那么 子分支事件流以事件 1..3 开头
+
+### Rule: session-integrity — 完整性与约束
+
+场景: 版本自动迁移
+  测试:
+    过滤: test_version_auto_migration
+    层级: 单元
+  假设 旧版本会话文件（v1 格式）
+  当 加载
+  那么 按 `version` 迁移链自动升到当前版本且事件数量不变
+
+场景: 损坏文件拒绝加载
+  测试:
+    过滤: test_corrupt_file_rejected
+    层级: 单元
+  假设 一个含非法 JSON 行的会话文件
+  当 加载
+  那么 返回明确错误且不写回损坏文件
+
+场景: 无数据库依赖
+  测试:
+    过滤: test_no_db_dependency
+    层级: 单元
+  假设 shadow-rollout 的 Cargo.toml
+  当 检索 sqlite / rusqlite / sled 依赖
+  那么 不存在对应依赖
+
+场景: 事件导出供审计
+  测试:
+    过滤: test_session_events_exportable
+    层级: 集成
+  假设 含多条事件的会话
+  当 导出事件流
+  那么 输出每条事件记录且可被审计复用

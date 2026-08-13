@@ -1,3 +1,7 @@
 .codegraph/
 .claude/
 
+.agent-spec/runs/
+.agent-spec/trace/
+.agent-spec/worktrees/
+.agent-spec/wiki/

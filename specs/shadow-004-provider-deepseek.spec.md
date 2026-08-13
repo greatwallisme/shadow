@@ -1,0 +1,109 @@
+spec: task
+name: "shadow-004-provider-deepseek"
+inherits: project
+tags: [m1, provider, deepseek]
+depends: [shadow-001-workspace, shadow-002-core-loop]
+estimate: 5d
+satisfies: [REQ-SHADOW-007, REQ-SHADOW-021]
+---
+## 意图
+
+建立 provider 能力抽象，并实现 DeepSeek 适配器（v1 首要）。核心循环只依赖能力模型，不感知厂商差异；
+DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
+
+## 已定决策
+
+- 能力模型字段：`controlMethod`（explicit/automatic）/ `minCacheableTokens` / `ttlPolicies` / `warmUpSupported` / `usageFieldMapping` / `invalidationCauses`
+- DeepSeek 能力：`controlMethod`=automatic、`minCacheableTokens`=64、`warmUpSupported`=false、usage 字段 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
+- 默认模型：`deepseek-v4-flash`（可配 `deepseek-v4-pro`）
+- 传输：Chat Completions 兼容流式；不支持 Responses API
+- 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（按解析顺序）
+- 错误处理：`429`/503 指数退避 + 抖动重试；网络错误对幂等请求自动重试
+
+## 边界
+
+### 允许修改
+- crates/shadow-provider/src/deepseek/**
+- crates/shadow-provider/src/capability.rs
+- crates/shadow-provider/src/credential.rs
+
+### 禁止做
+- 不把 DeepSeek 特定逻辑写入 core
+- 不实现 Responses API /v1/responses 传输
+- 不把 API key 写入日志或事件流
+
+## 完成条件
+
+### Rule: deepseek-stream — DeepSeek 流式
+
+场景: 流式请求成功（critical）
+  标签: critical
+  测试:
+    过滤: test_deepseek_streaming_request
+    层级: 集成
+  假设 DeepSeek API key 已配置且模型为 `deepseek-v4-flash`
+  当 发起流式请求
+  那么 返回流式文本块且 usage 含 `prompt_cache_hit_tokens` 与 `prompt_cache_miss_tokens`
+
+场景: 能力模型驱动核心
+  测试:
+    过滤: test_capability_model_drives_loop
+    层级: 单元
+  假设 同一 core 挂载 DeepSeek 能力对象
+  当 主循环处理请求
+  那么 core 仅依据 `controlMethod` 等能力字段决策，无厂商分支
+
+### Rule: provider-reliability — 可靠性
+
+场景: 429 退避重试成功
+  测试:
+    过滤: test_429_exponential_backoff
+    层级: 单元
+  假设 provider 先返回 `429` 错误再返回 200
+  当 发起请求
+  那么 自动重试且最终成功，重试间隔含退避
+
+场景: 401 认证失败
+  测试:
+    过滤: test_401_auth_failure
+    层级: 单元
+  假设 API key 无效
+  当 发起请求
+  那么 返回认证错误且不重试
+
+场景: 凭据解析顺序
+  测试:
+    过滤: test_credential_resolution_order
+    层级: 单元
+  假设 环境变量、auth 文件、keyring 三处均配置了 API key
+  当 解析凭据
+  那么 环境变量优先于 auth 文件优先于 keyring
+
+场景: 凭据不落日志
+  测试:
+    过滤: test_credential_not_in_logs
+    层级: 单元
+  假设 已配置 API key
+  当 检查会话事件流与日志
+  那么 不存在 key 明文
+
+场景: 非 Responses API
+  测试:
+    过滤: test_no_responses_api
+    层级: 单元
+  假设 shadow-provider 代码
+  当 检索 `/v1/responses` 端点
+  那么 不存在对应实现
+
+场景: 模型目录离线缓存
+  测试:
+    过滤: test_model_catalog_offline_cache
+    层级: 单元
+  假设 模型目录已刷新一次
+  当 离线检查模型目录
+  那么 目录可离线读取且无需网络
+
+## 排除范围
+
+- OpenAI / Anthropic 适配器（合约 021 / 028）
+- provider 生态：OAuth 订阅 / 自定义 provider（Lua）/ 网络代理（roadmap）
