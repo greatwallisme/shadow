@@ -73,7 +73,7 @@ pub struct PermissionModel {
 }
 
 /// Heuristic dangerous-command patterns (contract 007).
-const DANGEROUS_PATTERNS: [&str; 11] = [
+const DANGEROUS_PATTERNS: [&str; 13] = [
     r"^\s*rm\s+-[a-z]*r[a-z]*f",
     r"^\s*dd\s+.*of\s*=\s*/dev/",
     r"^\s*mkfs",
@@ -85,6 +85,11 @@ const DANGEROUS_PATTERNS: [&str; 11] = [
     r":\(\)",
     r"^\s*(rm\s+(-[a-z]*\s+)*(/|\.|~))",
     r"^\s*(mv|cp)\s+.*\s+/\s*$",
+    // Redirection to sensitive targets anywhere in the command, not just at
+    // the start (e.g. `echo x > /dev/sda` must not classify as safe).
+    r"\s+[12]?>\s*(/dev/(sd|nvme|mem|disk)|/etc/|/boot/|/root/)",
+    // Destructive commands run through sudo.
+    r"^\s*sudo\s+(rm|shutdown|reboot|poweroff|halt|mkfs|dd|chmod|chown)",
 ];
 
 /// Heuristic known-safe command patterns.
@@ -314,5 +319,30 @@ mod tests {
         let model = model();
         assert_eq!(model.evaluate("git status").decision, Decision::Allow);
         assert_eq!(model.evaluate("ls -la").decision, Decision::Allow);
+    }
+    #[test]
+    fn test_redirect_to_device_dangerous() {
+        let model = model();
+        // A "safe" verb with a redirect to a block device must not be auto-allowed.
+        assert_eq!(
+            model.classify("echo 1 > /dev/sda"),
+            Classification::Dangerous
+        );
+        assert_eq!(model.evaluate("echo 1 > /dev/sda").decision, Decision::Ask);
+        assert_eq!(
+            model.evaluate("cat /dev/zero > /dev/nvme0n1").decision,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_sudo_destructive_dangerous() {
+        let model = model();
+        assert_eq!(model.classify("sudo rm -rf /"), Classification::Dangerous);
+        assert_eq!(model.evaluate("sudo rm -rf /").decision, Decision::Ask);
+        assert_eq!(
+            model.evaluate("sudo shutdown -h now").decision,
+            Decision::Ask
+        );
     }
 }

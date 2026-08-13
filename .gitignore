@@ -8,3 +8,6 @@
 
 # Rust build artifacts
 /target/
+
+# Runtime session data
+.shadow/

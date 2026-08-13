@@ -256,25 +256,26 @@ pub fn materialize_result(
     text: &str,
 ) -> shadow_protocol::ToolResultRef {
     materialize_result_limited(spill_dir, call_id, text, SINGLE_RESULT_LIMIT_CHARS)
+        .unwrap_or_else(|e| shadow_protocol::ToolResultRef::Inline(format!("spill failed: {e}")))
 }
 
 /// Like [`materialize_result`] but honors a caller-supplied limit (the
 /// orchestrator uses its configured
-/// [`crate::tools::orchestrator::ResultLimits`]).
-#[must_use]
+/// [`crate::tools::orchestrator::ResultLimits`]) and reports spill failures
+/// instead of panicking.
 pub fn materialize_result_limited(
     spill_dir: &std::path::Path,
     call_id: &str,
     text: &str,
     limit: usize,
-) -> shadow_protocol::ToolResultRef {
+) -> std::io::Result<shadow_protocol::ToolResultRef> {
     if text.chars().count() <= limit {
-        return shadow_protocol::ToolResultRef::Inline(text.to_owned());
+        return Ok(shadow_protocol::ToolResultRef::Inline(text.to_owned()));
     }
-    let path = spill_result(spill_dir, call_id, text).expect("spill writes");
-    shadow_protocol::ToolResultRef::Spilled {
+    let path = spill_result(spill_dir, call_id, text)?;
+    Ok(shadow_protocol::ToolResultRef::Spilled {
         path: format!("file://{}", path.display()),
-    }
+    })
 }
 
 #[cfg(test)]

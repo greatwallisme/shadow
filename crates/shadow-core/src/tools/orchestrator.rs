@@ -82,7 +82,12 @@ impl ToolOrchestrator {
             }
         }
 
-        // Read-only tools run concurrently on the runtime.
+        // Read-only tools run concurrently on the runtime. Record each spawned
+        // call's id so a panicking task can still be backfilled with an error.
+        let parallel_ids: Vec<(usize, String)> = parallel
+            .iter()
+            .map(|(c, _)| (c.original_order, c.call_id.clone()))
+            .collect();
         let mut join = JoinSet::new();
         for (call, tool) in parallel {
             let ctx = Arc::clone(&ctx);
@@ -95,6 +100,18 @@ impl ToolOrchestrator {
         while let Some(joined) = join.join_next().await {
             if let Ok((order, outcome)) = joined {
                 outcomes[order] = Some(outcome);
+            }
+        }
+        // A panicked parallel tool leaves its slot empty; backfill it so the
+        // result vector never shrinks (which would misattribute call ids).
+        for (order, call_id) in parallel_ids {
+            if outcomes[order].is_none() {
+                outcomes[order] = Some(ToolCallOutcome {
+                    call_id,
+                    ok: false,
+                    reference: ToolResultRef::Inline("tool panicked".to_owned()),
+                    budget_kind: "error".to_owned(),
+                });
             }
         }
 
@@ -138,18 +155,26 @@ async fn run_one(
     let executed = tokio::time::timeout(timeout, tool.run(ctx.as_ref(), call.arguments)).await;
     let outcome = match executed {
         Ok(Ok(output)) => {
-            let reference =
-                materialize_result_limited(&ctx.spill_dir, &call_id, &output.text, single_limit);
-            let budget_kind = if reference.is_spilled() {
-                "spilled".to_owned()
-            } else {
-                "inline".to_owned()
-            };
-            ToolCallOutcome {
-                call_id: call_id.clone(),
-                ok: !output.is_error,
-                reference,
-                budget_kind,
+            match materialize_result_limited(&ctx.spill_dir, &call_id, &output.text, single_limit) {
+                Ok(reference) => {
+                    let budget_kind = if reference.is_spilled() {
+                        "spilled".to_owned()
+                    } else {
+                        "inline".to_owned()
+                    };
+                    ToolCallOutcome {
+                        call_id: call_id.clone(),
+                        ok: !output.is_error,
+                        reference,
+                        budget_kind,
+                    }
+                }
+                Err(e) => ToolCallOutcome {
+                    call_id: call_id.clone(),
+                    ok: false,
+                    reference: ToolResultRef::Inline(format!("spill failed: {e}")),
+                    budget_kind: "error".to_owned(),
+                },
             }
         }
         Ok(Err(error)) => ToolCallOutcome {

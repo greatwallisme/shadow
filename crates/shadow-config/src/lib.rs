@@ -1058,4 +1058,27 @@ mod tests {
             Some("https://example.test/models")
         );
     }
+    #[test]
+    fn test_project_cannot_override_lowercase_security_keys() {
+        // Case-insensitive + 2-segment variants must be stripped too.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[permissions]\nautoMode = true\n[provider]\napi_key = \"sk-project\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        let rendered = config.to_string();
+        assert!(
+            !rendered.contains("sk-project"),
+            "2-segment api_key stripped"
+        );
+        assert!(
+            !rendered.contains("autoMode = true"),
+            "lowercase automode stripped"
+        );
+    }
 }

@@ -22,7 +22,9 @@ pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,
 };
 pub use error::ProviderError;
-pub use provider::{ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming};
+pub use provider::{
+    ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming, ToolCall, ToolCallFunction,
+};
 
 #[cfg(test)]
 mod tests {

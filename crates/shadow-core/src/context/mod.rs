@@ -131,7 +131,7 @@ impl MessageStore {
         if index < self.sent_count {
             return Err(ImmutabilityError::SentMessageImmutable { index });
         }
-        message.content = content;
+        message.content = Some(content);
         Ok(())
     }
 
@@ -337,14 +337,8 @@ mod tests {
     #[test]
     fn test_assistant_message_immutable() {
         let mut store = MessageStore::new();
-        store.push(ChatMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        });
-        store.push(ChatMessage {
-            role: "assistant".to_owned(),
-            content: "hello".to_owned(),
-        });
+        store.push(ChatMessage::text("user", "hi"));
+        store.push(ChatMessage::text("assistant", "hello"));
         store.mark_sent();
         let err = store
             .try_mutate(1, "mutated".to_owned())
@@ -353,7 +347,11 @@ mod tests {
             err,
             ImmutabilityError::SentMessageImmutable { .. }
         ));
-        assert_eq!(store.get()[1].content, "hello");
+        assert_eq!(
+            store.get()[1].content.as_deref(),
+            Some("hello"),
+            "frozen content unchanged"
+        );
     }
 
     #[test]

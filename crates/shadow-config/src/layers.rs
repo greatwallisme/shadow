@@ -28,11 +28,20 @@ pub enum Layer {
 /// sandbox force flag and the auto-mode classifier.
 #[must_use]
 pub fn is_security_key(parts: &[&str]) -> bool {
-    match parts {
-        ["provider", _, key] => matches!(*key, "api_key" | "api_key_env" | "auth_file" | "keyring"),
-        ["telemetry" | "audit", ..] | ["sandbox", "force"] | ["permissions", "autoMode"] => true,
-        _ => false,
-    }
+    let key = parts.join(".").to_ascii_lowercase();
+    let last = parts.last().map(|s| s.to_ascii_lowercase());
+    let provider_credential = parts.first() == Some(&"provider")
+        && last.is_some_and(|l| {
+            matches!(
+                l.as_str(),
+                "api_key" | "api_key_env" | "auth_file" | "keyring"
+            )
+        });
+    provider_credential
+        || key.starts_with("telemetry.")
+        || key.starts_with("audit.")
+        || key == "sandbox.force"
+        || key == "permissions.automode"
 }
 
 /// Deep-merges `overlay` into `base`: nested tables recurse, and any other

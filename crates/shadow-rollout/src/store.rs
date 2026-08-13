@@ -141,15 +141,19 @@ impl SessionStore {
 
     /// Appends one event to the session, assigning the next append `seq`.
     ///
+    /// A forked session continues numbering after its inherited parent prefix
+    /// (`fork_point`), so the concatenated resume stream stays seq-unique.
+    ///
     /// # Errors
     ///
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id);
-        let next_seq = count_events(&path)?;
+        let own_events = count_events(&path)?;
+        let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let mut appended = event.clone();
-        // Seq is 1-based append order: the next slot after the events present.
-        appended.seq = next_seq + 1;
+        // Seq continues after the inherited prefix plus the child's own events.
+        appended.seq = inherited + own_events + 1;
         let line = serde_json::to_string(&appended).expect("event serializes");
         write_append(&path, &line).map_err(|source| SessionError::Io {
             path: path.clone(),
@@ -632,5 +636,28 @@ mod tests {
         assert_eq!(redacted["args"]["password"], "<redacted>");
         assert_eq!(redacted["args"]["keep"], "ok");
         assert_eq!(redacted["list"][0]["token"], "<redacted>");
+    }
+    #[test]
+    fn test_fork_child_seq_continues() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        for i in 0..3 {
+            store
+                .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
+                .expect("appends");
+        }
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(3))
+            .expect("forks");
+        for i in 0..2 {
+            store
+                .append(&child, &event(i as u64 + 1, &format!("c{}", i + 1)))
+                .expect("child appends");
+        }
+        let loaded = store.resume(&child).expect("resumes child");
+        // Parent prefix seq 1..3 then child seq 4..5: no collisions.
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
     }
 }

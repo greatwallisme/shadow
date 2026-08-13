@@ -355,35 +355,41 @@ impl Tool for ApplyPatchTool {
 }
 
 /// Applies `-`/`+` patch lines to `content`.
+///
+/// Patch directives are applied in order against the file: `-line` removes the
+/// next matching line, `+line` inserts at the current position, so additions
+/// land where the patch places them rather than at EOF. Hunk headers (`@@`) and
+/// blank separators are ignored.
 fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
-    let mut lines: Vec<&str> = content.lines().collect();
-    let mut removals = Vec::new();
-    let mut additions = Vec::new();
+    let file: Vec<&str> = content.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut fi = 0usize;
     for line in patch.lines() {
         if let Some(removed) = line.strip_prefix('-') {
-            removals.push(removed);
+            let pos = file[fi..]
+                .iter()
+                .position(|l| *l == removed)
+                .ok_or_else(|| ToolError::Execution {
+                    tool: "apply_patch".to_owned(),
+                    message: format!("line not found: {removed}"),
+                })?;
+            out.extend_from_slice(&file[fi..fi + pos]);
+            fi += pos + 1; // skip the removed line
         } else if let Some(added) = line.strip_prefix('+') {
-            additions.push(added);
+            out.push(added);
+        } else if line.starts_with("@@") || line.trim().is_empty() {
+            // Hunk header / blank separator.
+        } else {
+            // Context line: kept in place.
+            out.push(line.trim_start());
         }
     }
-    for removed in removals {
-        let idx = lines
-            .iter()
-            .position(|l| *l == removed)
-            .ok_or_else(|| ToolError::Execution {
-                tool: "apply_patch".to_owned(),
-                message: format!("line not found: {removed}"),
-            })?;
-        lines.remove(idx);
-    }
-    if !additions.is_empty() {
-        lines.extend(additions);
-    }
-    let mut out = lines.join("\n");
+    out.extend_from_slice(&file[fi..]);
+    let mut result = out.join("\n");
     if content.ends_with('\n') {
-        out.push('\n');
+        result.push('\n');
     }
-    Ok(out)
+    Ok(result)
 }
 
 /// `bash` — runs a shell command with permission gating.
@@ -691,5 +697,16 @@ mod tests {
             read_pos < edit_pos && edit_pos < bash_pos,
             "insertion order preserved"
         );
+    }
+    #[test]
+    fn test_apply_line_patch_ordered() {
+        // Additions land at their patch position, not at EOF.
+        let applied = super::apply_line_patch("a\nb\nc\n", "-b\n+b2\n").expect("applies");
+        assert_eq!(applied, "a\nb2\nc\n");
+        // Pure insertion at the top.
+        let inserted = super::apply_line_patch("a\nb\n", "+x\n").expect("applies");
+        assert_eq!(inserted, "x\na\nb\n");
+        // Missing line errors rather than silently succeeding.
+        let _ = super::apply_line_patch("a\n", "-z\n").expect_err("missing line errors");
     }
 }

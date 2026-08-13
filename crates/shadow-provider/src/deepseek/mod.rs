@@ -188,13 +188,19 @@ impl Provider for DeepSeekProvider {
             }
             let mut backoff = ExponentialBackoff::new();
             let mut response = None;
-            for attempt in 0..=self.config.max_retries {
+            // HLD §7: at most `max_retries` total attempts (default 3).
+            for attempt in 0..self.config.max_retries {
+                // Re-check the breaker before every dispatch so an open breaker
+                // stops even in-flight retry loops.
+                if self.breaker_is_open() {
+                    return Err(ProviderError::CircuitOpen);
+                }
                 match self.attempt_once(&request).await {
                     Ok(resp) => {
                         response = Some(resp);
                         break;
                     }
-                    Err(e) if is_retryable(&e) && attempt < self.config.max_retries => {
+                    Err(e) if is_retryable(&e) && attempt + 1 < self.config.max_retries => {
                         self.record_failure();
                         let wait = backoff.next_interval();
                         tracing::warn!(
@@ -340,10 +346,7 @@ mod tests {
     fn mock_request() -> ChatRequest {
         ChatRequest {
             model: "deepseek-v4-flash".to_owned(),
-            messages: vec![ChatMessage {
-                role: "user".to_owned(),
-                content: "hi".to_owned(),
-            }],
+            messages: vec![ChatMessage::text("user", "hi")],
             tools: None,
             max_tokens: None,
             stream: true,

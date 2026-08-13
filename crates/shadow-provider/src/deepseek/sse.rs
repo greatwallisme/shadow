@@ -105,9 +105,19 @@ where
     }
 }
 
-/// Finds the index of the first blank-line separator.
+/// Finds the index of the blank-line separator (LF or CRLF framed).
+///
+/// Returns the index of the last separator byte so the caller can drain the
+/// whole separator.
 fn find_event_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(2).position(|w| w == b"\n\n").map(|i| i + 1)
+    let lf = buffer.windows(2).position(|w| w == b"\n\n");
+    let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n");
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.min(b) + 1),
+        (Some(a), None) => Some(a + 1),
+        (None, Some(b)) => Some(b + 3),
+        (None, None) => None,
+    }
 }
 
 /// Extracts the `data:` line value from an SSE event.
@@ -175,22 +185,28 @@ fn parse_data(
     data: &str,
     tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
 ) -> Vec<ParsedChunk> {
-    if data.is_empty() || data == "[DONE]" {
+    if data.is_empty() {
         return Vec::new();
+    }
+    // The `[DONE]` marker is the only terminal: finish_reason chunks do not end
+    // the stream, so a trailing usage chunk is still delivered.
+    if data == "[DONE]" {
+        return vec![ParsedChunk::Done];
     }
     let chunk: SseChunk = match serde_json::from_str(data) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
 
+    let mut out = Vec::new();
+    // Usage may share a chunk with the finish_reason (include_usage).
     if let Some(usage) = chunk.usage {
-        return vec![ParsedChunk::Usage(
+        out.push(ParsedChunk::Usage(
             usage.prompt_cache_hit_tokens,
             usage.prompt_cache_miss_tokens,
-        )];
+        ));
     }
 
-    let mut out = Vec::new();
     for choice in chunk.choices {
         // Tool call fragments accumulate until a finish marker arrives.
         if !choice.delta.tool_calls.is_empty() {
@@ -224,7 +240,6 @@ fn parse_data(
                     arguments: args,
                 }));
             }
-            out.push(ParsedChunk::Done);
         }
     }
     out
@@ -302,5 +317,58 @@ mod tests {
         assert_eq!(call_id, "call_1");
         assert_eq!(tool_name, "read");
         assert_eq!(arguments["path"], "a.txt");
+    }
+    #[tokio::test]
+    async fn test_crlf_framing() {
+        // CRLF-framed SSE events must split and parse like LF ones.
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        ];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let super::ProviderChunk::Text { text } = item.expect("parse succeeds")
+                && !text.is_empty()
+            {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, vec!["one".to_owned(), "two".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn test_usage_after_finish_reason() {
+        // finish_reason must not swallow a trailing usage chunk (cache metrics),
+        // and a chunk carrying both finish_reason and usage must still flush
+        // tool calls.
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_cache_hit_tokens\":3,\"prompt_cache_miss_tokens\":7}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut tool = None;
+        let mut usage = None;
+        while let Some(item) = stream.next().await {
+            match item.expect("parse succeeds") {
+                super::ProviderChunk::ToolCall {
+                    call_id, tool_name, ..
+                } => {
+                    tool = Some((call_id, tool_name));
+                }
+                super::ProviderChunk::Usage {
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                } => {
+                    usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens));
+                }
+                super::ProviderChunk::Text { .. } => {}
+            }
+        }
+        assert_eq!(tool, Some(("call_1".to_owned(), "read".to_owned())));
+        assert_eq!(usage, Some((3, 7)), "usage survives a prior finish_reason");
     }
 }

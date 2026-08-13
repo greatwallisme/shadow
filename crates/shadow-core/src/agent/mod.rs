@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::{
-    ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError, Streaming,
+    ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError,
+    Streaming, ToolCall, ToolCallFunction,
 };
 use thiserror::Error;
 
@@ -78,6 +79,12 @@ pub struct AgentLoop {
     turn_counter: usize,
 }
 
+/// Result of one provider request phase.
+struct ProviderPhase {
+    tool_calls: Vec<ToolCallRequest>,
+    assistant_text: Option<String>,
+}
+
 impl AgentLoop {
     /// Creates a loop over a provider and tool registry.
     #[must_use]
@@ -124,10 +131,7 @@ impl AgentLoop {
         if message.trim().is_empty() {
             return Err(LoopError::InvalidInject("message is empty".to_owned()));
         }
-        self.messages.push(ChatMessage {
-            role: "user".to_owned(),
-            content: message.to_owned(),
-        });
+        self.messages.push(ChatMessage::text("user", message));
         Ok(())
     }
 
@@ -145,10 +149,10 @@ impl AgentLoop {
         if instruction.trim().is_empty() {
             return Err(LoopError::InvalidInject("instruction is empty".to_owned()));
         }
-        self.messages.push(ChatMessage {
-            role: "user".to_owned(),
-            content: format!("[system instruction] {instruction}"),
-        });
+        self.messages.push(ChatMessage::text(
+            "user",
+            format!("[system instruction] {instruction}"),
+        ));
         Ok(())
     }
 
@@ -188,17 +192,18 @@ impl AgentLoop {
             },
         });
 
+        let mut text_index = 0u32;
         for _iteration in 0..MAX_TOOL_ITERATIONS {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
-            let tool_calls = match tokio::time::timeout(
+            let phase = match tokio::time::timeout(
                 self.turn_timeout,
-                self.run_provider_phase(&turn_id, &mut events),
+                self.run_provider_phase(&turn_id, &mut events, &mut text_index),
             )
             .await
             {
-                Ok(Ok(calls)) => calls,
+                Ok(Ok(phase)) => phase,
                 Ok(Err(LoopError::Cancelled)) => return Err(LoopError::Cancelled),
                 Ok(Err(error)) => return Err(error),
                 Err(_) => {
@@ -214,10 +219,31 @@ impl AgentLoop {
                     return Err(LoopError::TimedOut);
                 }
             };
-            if tool_calls.is_empty() {
+            if phase.tool_calls.is_empty() {
+                // Pure-text turn: persist the assistant reply for multi-turn context.
+                if let Some(text) = phase.assistant_text {
+                    self.messages.push(ChatMessage::text("assistant", text));
+                }
                 break;
             }
-            self.execute_tool_calls(&turn_id, tool_calls, &mut events)
+            // Assistant message announcing the tool invocations must precede the
+            // tool-result messages (OpenAI-compatible tool-call contract).
+            let assistant_tool_calls = phase
+                .tool_calls
+                .iter()
+                .map(|call| ToolCall {
+                    id: call.call_id.clone(),
+                    function: ToolCallFunction {
+                        name: call.tool_name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                })
+                .collect();
+            self.messages.push(ChatMessage::assistant_tool_calls(
+                phase.assistant_text,
+                assistant_tool_calls,
+            ));
+            self.execute_tool_calls(&turn_id, phase.tool_calls, &mut events)
                 .await?;
         }
 
@@ -229,11 +255,12 @@ impl AgentLoop {
         &mut self,
         turn_id: &str,
         events: &mut Vec<Event>,
-    ) -> Result<Vec<ToolCallRequest>, LoopError> {
+        text_index: &mut u32,
+    ) -> Result<ProviderPhase, LoopError> {
         let request = self.build_request();
         let stream = self.provider.stream_chat(request).await?;
         let mut tool_calls = Vec::new();
-        let mut text_index = 0u32;
+        let mut assistant_text = String::new();
         let mut stream = Box::pin(stream);
         loop {
             if self.is_cancelled() {
@@ -249,11 +276,12 @@ impl AgentLoop {
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TextDelta {
-                            index: text_index,
-                            text,
+                            index: *text_index,
+                            text: text.clone(),
                         },
                     });
-                    text_index += 1;
+                    *text_index += 1;
+                    assistant_text.push_str(&text);
                 }
                 Some(Ok(ProviderChunk::ToolCall {
                     call_id,
@@ -272,7 +300,10 @@ impl AgentLoop {
                 None => break,
             }
         }
-        Ok(tool_calls)
+        Ok(ProviderPhase {
+            tool_calls,
+            assistant_text: (!assistant_text.is_empty()).then_some(assistant_text),
+        })
     }
 
     /// Executes collected tool calls and backfills `tool_call` / `tool_result`
@@ -299,7 +330,7 @@ impl AgentLoop {
             .orchestrator
             .execute(Arc::clone(&self.context), tool_calls.clone())
             .await;
-        for (call, outcome) in tool_calls.iter().zip(outcomes) {
+        for outcome in outcomes {
             events.push(Event {
                 seq: events.len() as u64 + 1,
                 ts: self.clock.now(),
@@ -311,11 +342,15 @@ impl AgentLoop {
                     reference: outcome.reference.clone(),
                 },
             });
-            let text = outcome.reference.as_inline().unwrap_or("").to_owned();
-            self.messages.push(ChatMessage {
-                role: "tool".to_owned(),
-                content: format!("[{} → {}]\n{}", call.tool_name, outcome.call_id, text),
-            });
+            // Spilled results carry their file:// path so the model can follow up.
+            let text = match &outcome.reference {
+                shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
+                shadow_protocol::ToolResultRef::Spilled { path } => {
+                    format!("[result spilled to {path}]")
+                }
+            };
+            self.messages
+                .push(ChatMessage::tool_result(outcome.call_id.clone(), text));
         }
         Ok(())
     }
@@ -581,7 +616,12 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("hello there").expect("injects");
         assert_eq!(loop_.messages().len(), 1);
-        assert!(loop_.messages()[0].content.contains("hello there"));
+        assert!(
+            loop_.messages()[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("hello there"))
+        );
         loop_.run_turn().await.expect("turn succeeds");
         let _ = std::fs::remove_dir_all(&cwd);
     }

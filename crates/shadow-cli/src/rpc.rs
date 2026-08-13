@@ -5,20 +5,26 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use shadow_core::agent::{AgentLoop, ScriptedProvider};
+use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
 use shadow_core::tools::ToolContext;
-use shadow_provider::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::out;
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
 pub async fn run() -> ExitCode {
+    let config = shadow_config::ConfigLoader::system().load().ok();
+    let provider = match crate::run::build_provider(None, config.as_ref()) {
+        Ok(provider) => provider,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("rpc", Vec::new()));
     let mut agent = AgentLoop::new(provider, registry, context);
 
     let stdin = tokio::io::stdin();
@@ -90,8 +96,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::handle;
-    use crate::rpc::ScriptedProvider;
-    use shadow_core::agent::AgentLoop;
+    use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
     use shadow_provider::Provider;
