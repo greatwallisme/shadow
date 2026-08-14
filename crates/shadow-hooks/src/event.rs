@@ -1,0 +1,191 @@
+//! Hook event vocabulary and command kinds (contract 013).
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// A lifecycle event a hook can be attached to (contract 013 v1 core set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    /// A session began.
+    SessionStart,
+    /// A session ended.
+    SessionEnd,
+    /// A user prompt was submitted.
+    UserPromptSubmit,
+    /// A user prompt was expanded.
+    UserPromptExpansion,
+    /// A tool is about to run.
+    PreToolUse,
+    /// A tool finished successfully.
+    PostToolUse,
+    /// A tool finished with a failure.
+    PostToolUseFailure,
+    /// A permission decision is requested.
+    PermissionRequest,
+    /// A permission decision was denied.
+    PermissionDenied,
+    /// A compaction is about to run.
+    PreCompact,
+    /// A compaction finished.
+    PostCompact,
+    /// A subagent started.
+    SubagentStart,
+    /// A subagent stopped.
+    SubagentStop,
+    /// The agent is stopping.
+    Stop,
+    /// The agent failed to stop.
+    StopFailure,
+    /// The configuration changed.
+    ConfigChange,
+}
+
+impl HookEvent {
+    /// The snake_case wire name, e.g. `user_prompt_submit`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionStart => "session_start",
+            Self::SessionEnd => "session_end",
+            Self::UserPromptSubmit => "user_prompt_submit",
+            Self::UserPromptExpansion => "user_prompt_expansion",
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+            Self::PostToolUseFailure => "post_tool_use_failure",
+            Self::PermissionRequest => "permission_request",
+            Self::PermissionDenied => "permission_denied",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::SubagentStart => "subagent_start",
+            Self::SubagentStop => "subagent_stop",
+            Self::Stop => "stop",
+            Self::StopFailure => "stop_failure",
+            Self::ConfigChange => "config_change",
+        }
+    }
+
+    /// All v1 core events in declaration order.
+    #[must_use]
+    pub fn all() -> [Self; 16] {
+        [
+            Self::SessionStart,
+            Self::SessionEnd,
+            Self::UserPromptSubmit,
+            Self::UserPromptExpansion,
+            Self::PreToolUse,
+            Self::PostToolUse,
+            Self::PostToolUseFailure,
+            Self::PermissionRequest,
+            Self::PermissionDenied,
+            Self::PreCompact,
+            Self::PostCompact,
+            Self::SubagentStart,
+            Self::SubagentStop,
+            Self::Stop,
+            Self::StopFailure,
+            Self::ConfigChange,
+        ]
+    }
+}
+
+impl std::str::FromStr for HookEvent {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::all()
+            .into_iter()
+            .find(|event| event.as_str() == value)
+            .ok_or_else(|| format!("unknown hook event `{value}`"))
+    }
+}
+
+/// The four hook command kinds (contract 013).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookCommand {
+    /// Run a command (`argv`), passing the hook context on stdin.
+    Command(Vec<String>),
+    /// Run a prompt-producing command; its stdout is the expanded prompt.
+    Prompt(Vec<String>),
+    /// Make an HTTP request.
+    Http(HttpHook),
+    /// Spawn a named subagent with a prompt.
+    Agent { name: String, prompt: String },
+}
+
+impl HookCommand {
+    /// The kind label (`command` / `prompt` / `http` / `agent`).
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Command(_) => "command",
+            Self::Prompt(_) => "prompt",
+            Self::Http(_) => "http",
+            Self::Agent { .. } => "agent",
+        }
+    }
+}
+
+/// An outbound HTTP hook request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHook {
+    /// Absolute URL.
+    pub url: String,
+    /// HTTP method, e.g. `GET`.
+    pub method: String,
+    /// Header pairs.
+    pub headers: Vec<(String, String)>,
+    /// Optional request body.
+    pub body: Option<String>,
+}
+
+/// Whether a hook runs inline or in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookMode {
+    /// Await the hook result before continuing.
+    #[default]
+    Sync,
+    /// Fire the hook in the background without blocking the flow.
+    Async,
+    /// Fire in the background and re-invoke the flow when it finishes.
+    AsyncRewake,
+}
+
+/// What happens when a hook command fails (non-zero exit / spawn error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailurePolicy {
+    /// The operation continues and later hooks still run.
+    #[default]
+    FailedContinue,
+    /// The operation aborts and later hooks do not run.
+    FailedAbort,
+}
+
+/// What happens when a hook exceeds its per-hook `timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeoutPolicy {
+    /// The operation proceeds; the timeout is recorded as an error.
+    #[default]
+    Pass,
+    /// The operation is blocked.
+    Block,
+}
+
+/// Context handed to a hook run.
+#[derive(Debug, Clone, Default)]
+pub struct HookContext {
+    /// The tool about to run / that ran (pre/post tool events).
+    pub tool_name: Option<String>,
+    /// The tool input JSON (pre_tool_use; a hook may rewrite it).
+    pub tool_input: Option<serde_json::Value>,
+    /// The user prompt or message (user_prompt_* events).
+    pub message: Option<String>,
+    /// The command being audited (permission events).
+    pub command: Option<String>,
+    /// Working directory for spawned hook processes.
+    pub cwd: PathBuf,
+}
