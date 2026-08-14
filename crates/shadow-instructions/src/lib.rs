@@ -1,2 +1,14 @@
-//! Workspace member reserved for a later milestone (see `doc/dev-plan.md`);
-//! present from day one so the crate graph stays stable.
+//! Project instruction file override layer (contract 023).
+//!
+//! Discovers `AGENTS.md` / `CLAUDE.md` instruction files and builds the stable
+//! system-prompt prefix (HLD §7.1). See [`loader`] for the discovery and
+//! precedence semantics.
+
+mod loader;
+
+pub use loader::{
+    InstructionDoc, InstructionError, InstructionLoader, InstructionSet, InstructionTier,
+};
+
+#[cfg(test)]
+mod tests;
