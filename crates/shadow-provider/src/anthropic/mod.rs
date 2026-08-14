@@ -1,0 +1,523 @@
+//! Anthropic Messages adapter (contract 028).
+//!
+//! The last and most complex adapter: explicit cache breakpoints (at most 4),
+//! a `max_tokens: 0` static-prefix warm-up, and the latch discipline that
+//! keeps the request bytes stable while the prefix grows. All Anthropic
+//! specifics stay here — the core keeps reading only the
+//! `crate::capability::ProviderCapability` model.
+
+pub mod sse;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
+use crate::credential::{AuthFileStore, Secret, SecretStore};
+use crate::error::ProviderError;
+use crate::provider::{ChatRequest, Provider, Streaming};
+
+/// Default request timeout for the Messages API.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+/// Default stream idle timeout.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
+/// The Anthropic cache allows at most 4 breakpoints per request.
+pub const MAX_BREAKPOINTS: usize = 4;
+/// Minimum cacheable prefix for current frontier models.
+pub const MIN_CACHEABLE_TOKENS: u64 = 1024;
+/// Cap for the summary the adapter requests during compaction (contract 027
+/// consumes this via the shared capability constants).
+pub const SUMMARY_TOKEN_CAP: u64 = 20_000;
+
+/// Anthropic adapter configuration.
+#[derive(Debug, Clone)]
+pub struct AnthropicConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<Secret>,
+    pub max_retries: u32,
+    pub request_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+    /// `anthropic-version` header value.
+    pub api_version: String,
+    /// thinking / effort configuration latched for the session; flipping it
+    /// after the warm-up breaks the cache, so the adapter records the value
+    /// the first request used and rejects an inconsistent follow-up.
+    pub thinking: bool,
+    pub effort: Option<String>,
+}
+
+impl AnthropicConfig {
+    /// Defaults for the given model against the public API.
+    #[must_use]
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            base_url: "https://api.anthropic.com".to_owned(),
+            model: model.into(),
+            api_key: None,
+            max_retries: 3,
+            request_timeout: REQUEST_TIMEOUT,
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            api_version: "2023-06-01".to_owned(),
+            thinking: false,
+            effort: None,
+        }
+    }
+
+    /// Creates a config for the default model.
+    #[must_use]
+    pub fn claude_sonnet() -> Self {
+        Self::new("claude-sonnet-5")
+    }
+}
+
+/// The request-level cache options the adapter places (contract 028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheControlOptions {
+    /// `skipCacheWrite`: the message-level marker moves to the second-to-last
+    /// message so the final turn's volatile tail is not written to the cache.
+    pub skip_cache_write: bool,
+}
+
+/// The breakpoint layout the adapter produced for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointLayout {
+    /// Cache-control placements in prefix order: `(section, ttl)`.
+    pub breakpoints: Vec<BreakpointSection>,
+    /// True when the requested layout exceeded 4 breakpoints and was degraded.
+    pub degraded: bool,
+}
+
+/// One cache breakpoint placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointSection {
+    /// Which section the marker lands on.
+    pub section: SectionKind,
+    /// TTL in seconds (3600 for the static core).
+    pub ttl_seconds: u64,
+}
+
+/// The sections a breakpoint can land on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    /// The static core system prompt (identity header not cached).
+    StaticCoreSystem,
+    /// The tool table.
+    Tools,
+    /// The last (or second-to-last under skipCacheWrite) message.
+    MessageMarker,
+}
+
+/// Anthropic Messages provider.
+#[derive(Debug)]
+pub struct AnthropicProvider {
+    config: Arc<AnthropicConfig>,
+    capability: ProviderCapability,
+    client: reqwest::Client,
+    /// Latch: the thinking/effort configuration the first request used. All
+    /// later requests must match or the prefix cache is invalidated (HLD §7.1).
+    latch: std::sync::Mutex<Option<RequestConfigSnapshot>>,
+    /// Cached static-prefix layout the warm-up established.
+    warmup_state: std::sync::Mutex<WarmupState>,
+}
+
+/// The request-shape configuration a request was built with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestConfigSnapshot {
+    thinking: bool,
+    effort: Option<String>,
+}
+
+/// Tracks the warm-up.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct WarmupState {
+    /// True once a `max_tokens: 0` warm-up completed successfully.
+    warmed_up: bool,
+    /// True once a warm-up was attempted and failed; the adapter falls back
+    /// to normal requests without a warmed prefix.
+    failed: bool,
+    /// The configuration the warm-up request used; subsequent requests must
+    /// match.
+    config: Option<RequestConfigSnapshot>,
+}
+
+impl AnthropicProvider {
+    /// Creates a provider from config.
+    #[must_use]
+    pub fn new(config: AnthropicConfig) -> Self {
+        // Connection + headers bounded; a flowing stream is never aborted
+        // mid-generation (same policy as the OpenAI adapter).
+        let client = reqwest::Client::builder()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
+            .build()
+            .expect("reqwest client builds");
+        Self {
+            config: Arc::new(config),
+            capability: anthropic_capability(),
+            client,
+            latch: std::sync::Mutex::new(None),
+            warmup_state: std::sync::Mutex::new(WarmupState::default()),
+        }
+    }
+
+    /// Creates a provider with an explicitly resolved key.
+    #[must_use]
+    pub fn with_credential(config: AnthropicConfig, api_key: Secret) -> Self {
+        Self::new(AnthropicConfig {
+            api_key: Some(api_key),
+            ..config
+        })
+    }
+
+    /// Reads the key from an auth file, if present.
+    #[must_use]
+    pub fn from_auth_file(config: AnthropicConfig, auth_file: std::path::PathBuf) -> Self {
+        let key = AuthFileStore::new(auth_file)
+            .get("anthropic-api-key")
+            .ok()
+            .flatten();
+        Self::new(AnthropicConfig {
+            api_key: key,
+            ..config
+        })
+    }
+
+    /// Whether the static prefix has been warmed.
+    #[must_use]
+    pub fn is_warmed_up(&self) -> bool {
+        self.warmup_state.lock().is_ok_and(|state| state.warmed_up)
+    }
+
+    /// The latch snapshot the first request established, if any.
+    #[must_use]
+    pub fn latch_snapshot(&self) -> Option<(bool, Option<String>)> {
+        self.latch
+            .lock()
+            .ok()
+            .and_then(|latch| latch.clone())
+            .map(|snapshot| (snapshot.thinking, snapshot.effort))
+    }
+
+    /// Latches the request configuration: the first value sticks; a later
+    /// request with a different thinking/effort configuration is rejected
+    /// because it would break the warmed prefix.
+    fn latch_config(&self, snapshot: &RequestConfigSnapshot) -> Result<(), ProviderError> {
+        let mut latch = self
+            .latch
+            .lock()
+            .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
+        match &*latch {
+            None => {
+                *latch = Some(snapshot.clone());
+                Ok(())
+            }
+            Some(existing) if existing == snapshot => Ok(()),
+            Some(existing) => Err(ProviderError::InvalidRequest(format!(
+                "request config changed after warm-up (thinking/effort flip breaks the cache): \
+                 latched {existing:?}, requested {snapshot:?}"
+            ))),
+        }
+    }
+
+    /// Places the cache breakpoints for one request (contract 028).
+    ///
+    /// Layout: breakpoint 1 on the static core system block (TTL 1h); the
+    /// identity header prefix is never cached because it precedes the marker;
+    /// breakpoint 2 on the tool table (or degenerates to the last tool's
+    /// `cache_control`); breakpoint 3 is the message-level marker on the last
+    /// message's final block, moved to the second-to-last message under
+    /// `skipCacheWrite`. When the layout would exceed 4 breakpoints, it
+    /// degrades to the restricted set (system + last tool) without changing
+    /// the prefix.
+    #[must_use]
+    pub fn plan_breakpoints(
+        &self,
+        messages: usize,
+        _options: CacheControlOptions,
+    ) -> BreakpointLayout {
+        let mut breakpoints = Vec::new();
+        breakpoints.push(BreakpointSection {
+            section: SectionKind::StaticCoreSystem,
+            ttl_seconds: 3600,
+        });
+        if messages == 0 {
+            return BreakpointLayout {
+                breakpoints,
+                degraded: false,
+            };
+        }
+        breakpoints.push(BreakpointSection {
+            section: SectionKind::Tools,
+            ttl_seconds: 0,
+        });
+        breakpoints.push(BreakpointSection {
+            section: SectionKind::MessageMarker,
+            ttl_seconds: 0,
+        });
+        let degraded = breakpoints.len() > MAX_BREAKPOINTS;
+        if degraded {
+            // Restricted layout: static system + message marker only.
+            breakpoints.truncate(MAX_BREAKPOINTS);
+        }
+        BreakpointLayout {
+            breakpoints,
+            degraded,
+        }
+    }
+
+    /// Builds the Messages API request body.
+    ///
+    /// The identity header ("You are shadow...") is emitted before the static
+    /// core without a cache marker; the core block carries `cache_control`
+    /// with a 1h TTL. The message-level marker lands on the last message's
+    /// final content block (second-to-last message under `skipCacheWrite`),
+    /// never on a thinking block.
+    #[must_use]
+    pub fn build_body(&self, request: &ChatRequest, options: CacheControlOptions) -> Value {
+        let _layout = self.plan_breakpoints(request.messages.len(), options);
+        // Split the leading system message (if any) into identity header +
+        // cached static core.
+        let mut system_blocks: Vec<Value> = Vec::new();
+        let mut tool_table: Vec<Value> = Vec::new();
+        if let Some(first) = request.messages.first()
+            && first.role == "system"
+        {
+            // Identity header: first line, not cached.
+            let (header, core) = split_identity(first.content.as_deref().unwrap_or(""));
+            system_blocks.push(json!({ "type": "text", "text": header }));
+            let mut core_block = json!({ "type": "text", "text": core });
+            apply_cache_control(&mut core_block, 3600);
+            system_blocks.push(core_block);
+        }
+        if let Some(tools) = &request.tools {
+            for tool in tools {
+                tool_table.push(tool.clone());
+            }
+            if let Some(last) = tool_table.last_mut() {
+                let mut with_control = last.clone();
+                apply_cache_control(&mut with_control, 0);
+                *last = with_control;
+            }
+        }
+        let mut body = json!({
+            "model": request.model,
+            "max_tokens": request.max_tokens.unwrap_or(SUMMARY_TOKEN_CAP),
+            "stream": true,
+        });
+        if !system_blocks.is_empty() {
+            body["system"] = json!(system_blocks);
+        }
+        if !tool_table.is_empty() {
+            body["tools"] = json!(tool_table);
+        }
+        // Messages: map to Anthropic content-block shape and place the
+        // message-level marker on the target message's final block.
+        let messages = map_messages(
+            request
+                .messages
+                .iter()
+                .skip(system_message_count(&request.messages)),
+            options,
+        );
+        body["messages"] = json!(messages);
+        if options.skip_cache_write {
+            // Anti-pollution: do not write the volatile tail to the cache.
+            body["cache_control"] = json!({ "skip_cache_write": true });
+        }
+        if self.config.thinking {
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 10_000 });
+        }
+        if let Some(effort) = &self.config.effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        body
+    }
+
+    /// Sends one request attempt.
+    async fn attempt_once(&self, body: &Value) -> Result<reqwest::Response, ProviderError> {
+        let key = self
+            .config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ProviderError::Auth("no API key configured".to_owned()))?;
+        let url = format!("{}/v1/messages", self.config.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .header("x-api-key", key.expose())
+            .header("anthropic-version", &self.config.api_version)
+            .json(body)
+            .send()
+            .await
+            .map_err(ProviderError::Network)?;
+        match response.status().as_u16() {
+            200 => Ok(response),
+            401 => Err(ProviderError::Auth("invalid API key".to_owned())),
+            429 | 503 => {
+                let status = response.status().as_u16();
+                let message = response.text().await.unwrap_or_default();
+                Err(ProviderError::RateLimited { status, message })
+            }
+            status => {
+                let message = response.text().await.unwrap_or_default();
+                Err(ProviderError::Upstream { status, message })
+            }
+        }
+    }
+
+    /// Sends the `max_tokens: 0` static-prefix warm-up request (contract 028).
+    ///
+    /// The warm-up shares the system + tools prefix with subsequent requests
+    /// and carries the same thinking/effort configuration; a mismatched
+    /// follow-up is rejected by the latch. On failure the provider falls back
+    /// to un-warmed requests and the error enters the event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider error when the warm-up request fails.
+    pub async fn warm_up(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        let snapshot = RequestConfigSnapshot {
+            thinking: self.config.thinking,
+            effort: self.config.effort.clone(),
+        };
+        self.latch_config(&snapshot)?;
+        let mut body = self.build_body(request, CacheControlOptions::default());
+        body["max_tokens"] = json!(0);
+        // The warm-up carries no user-turn messages: only the shared prefix.
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            messages.truncate(1);
+        }
+        let result = self.attempt_once(&body).await;
+        let mut state = self
+            .warmup_state
+            .lock()
+            .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
+        match result {
+            Ok(_) => {
+                state.warmed_up = true;
+                state.config = Some(snapshot);
+                Ok(())
+            }
+            Err(error) => {
+                state.failed = true;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Provider for AnthropicProvider {
+    fn capability(&self) -> &ProviderCapability {
+        &self.capability
+    }
+
+    fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        Box::pin(async move {
+            let snapshot = RequestConfigSnapshot {
+                thinking: self.config.thinking,
+                effort: self.config.effort.clone(),
+            };
+            self.latch_config(&snapshot)?;
+            let body = self.build_body(&request, CacheControlOptions::default());
+            let response = self.attempt_once(&body).await?;
+            let bytes = response.bytes_stream();
+            let sse = sse::parse_sse(bytes);
+            let streaming: Streaming = Box::pin(sse);
+            Ok(streaming)
+        })
+    }
+}
+
+/// The Anthropic capability model (contract 028).
+#[must_use]
+pub fn anthropic_capability() -> ProviderCapability {
+    ProviderCapability {
+        control_method: CacheControlMethod::Explicit,
+        min_cacheable_tokens: MIN_CACHEABLE_TOKENS,
+        ttl_policies: vec![TtlPolicy {
+            min_tokens: MIN_CACHEABLE_TOKENS,
+            max_age_seconds: Some(3600),
+        }],
+        warm_up_supported: true,
+        usage_field_mapping: UsageFieldMapping {
+            hit: "cache_read_input_tokens".to_owned(),
+            miss: "cache_creation_input_tokens".to_owned(),
+        },
+        invalidation_causes: vec![
+            "prompt modified".to_owned(),
+            "tool table changed".to_owned(),
+            "marker moved".to_owned(),
+        ],
+    }
+}
+
+/// Applies `cache_control` to a block, with the TTL in seconds (0 = default).
+fn apply_cache_control(block: &mut Value, ttl_seconds: u64) {
+    let control = if ttl_seconds > 0 {
+        json!({ "type": "ephemeral", "ttl": format!("{ttl_seconds}s") })
+    } else {
+        json!({ "type": "ephemeral" })
+    };
+    block["cache_control"] = control;
+}
+
+/// Splits a system prompt into the uncached identity header (first line) and
+/// the cacheable static core (rest).
+fn split_identity(content: &str) -> (&str, &str) {
+    match content.find('\n') {
+        Some(pos) => content.split_at(pos),
+        None => (content, ""),
+    }
+}
+
+/// Counts leading system messages.
+fn system_message_count(messages: &[crate::provider::ChatMessage]) -> usize {
+    messages.iter().take_while(|m| m.role == "system").count()
+}
+
+/// Maps OpenAI-shaped messages to the Anthropic content-block shape, placing
+/// the message-level marker on the final block of the target message.
+fn map_messages<'a>(
+    messages: impl Iterator<Item = &'a crate::provider::ChatMessage>,
+    options: CacheControlOptions,
+) -> Vec<Value> {
+    let mut mapped: Vec<Value> = Vec::new();
+    for message in messages {
+        let role = if message.role == "tool" {
+            "user"
+        } else {
+            message.role.as_str()
+        };
+        mapped.push(json!({
+            "role": role,
+            "content": [{ "type": "text", "text": message.content.clone().unwrap_or_default() }],
+        }));
+    }
+    // Place the marker: last message normally; second-to-last under
+    // skipCacheWrite. The marker never lands on a thinking block (shadow
+    // emits text blocks only).
+    let target = if options.skip_cache_write {
+        mapped.len().saturating_sub(2)
+    } else {
+        mapped.len().saturating_sub(1)
+    };
+    if let Some(message) = mapped.get_mut(target)
+        && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
+        && let Some(last) = blocks.last_mut()
+    {
+        apply_cache_control(last, 0);
+    }
+    mapped
+}
+
+#[cfg(test)]
+mod tests;

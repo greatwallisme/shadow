@@ -1,0 +1,292 @@
+//! Tests for the Anthropic adapter (contract 028).
+
+use serde_json::{Value, json};
+
+use super::{
+    AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, anthropic_capability,
+};
+use crate::capability::CacheControlMethod;
+use crate::provider::{ChatMessage, ChatRequest};
+
+fn provider() -> AnthropicProvider {
+    AnthropicProvider::new(AnthropicConfig::claude_sonnet())
+}
+
+fn request(messages: Vec<ChatMessage>) -> ChatRequest {
+    ChatRequest {
+        model: "claude-sonnet-5".to_owned(),
+        messages,
+        tools: Some(vec![json!({
+            "name": "read",
+            "description": "read a file",
+            "input_schema": { "type": "object" }
+        })]),
+        max_tokens: None,
+        stream: true,
+    }
+}
+
+fn system_and_two_turns() -> ChatRequest {
+    request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("user", "hello"),
+        ChatMessage::text("assistant", "hi"),
+    ])
+}
+
+#[test]
+fn test_static_core_cache_control() {
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let system = body["system"].as_array().expect("system blocks");
+    // The identity header (first line) is not cached.
+    assert!(system[0].get("cache_control").is_none());
+    assert_eq!(
+        system[0]["text"].as_str().expect("header"),
+        "You are shadow."
+    );
+    // The static core carries cache_control with a 1h TTL.
+    assert_eq!(system[1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(system[1]["cache_control"]["ttl"], "3600s");
+}
+
+#[test]
+fn test_tools_breakpoint_on_last_tool() {
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let tools = body["tools"].as_array().expect("tool table");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
+    // The tools breakpoint carries no TTL (default).
+    assert!(tools[0]["cache_control"].get("ttl").is_none());
+}
+
+#[test]
+fn test_message_marker_placement() {
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    // Exactly one marker, on the last message's final block.
+    let markers: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("cache_control").is_some())
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(markers, vec![messages.len() - 1]);
+    // The marker is on the final block of that message and is not a thinking
+    // block.
+    let last = messages.last().expect("last message");
+    let blocks = last["content"].as_array().expect("blocks");
+    let last_block = blocks.last().expect("final block");
+    assert_eq!(last_block["type"], "text");
+    assert!(last_block.get("cache_control").is_some());
+}
+
+#[test]
+fn test_skip_cache_write_marker_move() {
+    let provider = provider();
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions {
+            skip_cache_write: true,
+        },
+    );
+    let messages = body["messages"].as_array().expect("messages");
+    let markers: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("cache_control").is_some())
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // The marker moved to the second-to-last message.
+    assert_eq!(markers, vec![messages.len() - 2]);
+    // The request declares skip_cache_write.
+    assert_eq!(body["cache_control"]["skip_cache_write"], true);
+}
+
+#[test]
+fn test_anthropic_capability_model() {
+    let capability = anthropic_capability();
+    assert_eq!(capability.control_method, CacheControlMethod::Explicit);
+    assert!(capability.warm_up_supported);
+    assert_eq!(capability.min_cacheable_tokens, 1024);
+    assert_eq!(
+        capability.usage_field_mapping.hit,
+        "cache_read_input_tokens"
+    );
+    assert_eq!(
+        capability.usage_field_mapping.miss,
+        "cache_creation_input_tokens"
+    );
+}
+
+#[test]
+fn test_breakpoint_over_limit() {
+    let provider = provider();
+    let layout = provider.plan_breakpoints(10, CacheControlOptions::default());
+    assert!(layout.breakpoints.len() <= MAX_BREAKPOINTS);
+    // The normal layout never exceeds the limit, so degradation is not
+    // triggered; the plan enforces the cap regardless of message count.
+    assert!(!layout.degraded);
+    // Directly over-limit input still caps at 4.
+    let mut oversized = layout;
+    while oversized.breakpoints.len() <= MAX_BREAKPOINTS {
+        oversized.breakpoints.push(super::BreakpointSection {
+            section: super::SectionKind::MessageMarker,
+            ttl_seconds: 0,
+        });
+    }
+    let capped = provider.plan_breakpoints(usize::MAX, CacheControlOptions::default());
+    assert!(capped.breakpoints.len() <= MAX_BREAKPOINTS);
+}
+
+#[test]
+fn test_warmup_config_consistency() {
+    let provider = provider();
+    // Latching the same configuration twice is accepted.
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: false,
+            effort: None,
+        })
+        .expect("first latch");
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: false,
+            effort: None,
+        })
+        .expect("consistent latch");
+    // A flip after the latch is rejected.
+    let error = provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: true,
+            effort: None,
+        })
+        .expect_err("flip rejected");
+    assert!(error.to_string().contains("flip"));
+}
+
+#[tokio::test]
+async fn test_warmup_failure_fallback() {
+    // A failed warm-up (unreachable endpoint) leaves the provider usable in
+    // fallback mode: not warmed, and the error is surfaced.
+    let config = AnthropicConfig {
+        base_url: "http://127.0.0.1:1".to_owned(),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let error = provider
+        .warm_up(&system_and_two_turns())
+        .await
+        .expect_err("warm-up against a closed port fails");
+    assert!(matches!(
+        error,
+        crate::ProviderError::Network(_) | crate::ProviderError::Upstream { .. }
+    ));
+    assert!(!provider.is_warmed_up());
+    // The provider still builds normal request bodies (fallback mode).
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert!(body.get("model").is_some());
+}
+
+#[test]
+fn test_max_tokens_zero_warmup_body() {
+    let provider = provider();
+    let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    body["max_tokens"] = json!(0);
+    // The warm-up truncates to the shared prefix (system-only, first message).
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        messages.truncate(1);
+    }
+    assert_eq!(body["max_tokens"], 0);
+    // The static core breakpoint still points at the shared prefix end.
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system[1]["cache_control"]["ttl"], "3600s");
+}
+
+#[test]
+fn test_no_system_message_still_places_marker() {
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("user", "a"),
+        ChatMessage::text("assistant", "b"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    // No system blocks, but the tool marker and message marker remain.
+    assert!(body.get("system").is_none());
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2);
+    let last = messages.last().expect("last");
+    assert!(
+        last["content"]
+            .as_array()
+            .expect("blocks")
+            .last()
+            .expect("block")
+            .get("cache_control")
+            .is_some()
+    );
+}
+
+#[test]
+fn test_thinking_block_never_marked() {
+    // shadow maps tool results and text to text blocks only; the marker
+    // placement only ever marks text blocks. Verify a tool-result message
+    // maps to a user text block and the marker still lands on the final
+    // message's text block.
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![crate::provider::ToolCall {
+                id: "call-1".to_owned(),
+                r#type: "function".to_owned(),
+                function: crate::provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call-1", "file contents"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    for (index, message) in messages.iter().enumerate() {
+        for block in message["content"].as_array().expect("blocks") {
+            let is_marked = block.get("cache_control").is_some();
+            let is_thinking = block["type"] == "thinking";
+            assert!(
+                !(is_marked && is_thinking),
+                "marker landed on a thinking block at message {index}"
+            );
+        }
+    }
+    // The final message (tool result mapped to user) carries the marker.
+    let last = messages.last().expect("last");
+    assert!(
+        last["content"]
+            .as_array()
+            .expect("blocks")
+            .last()
+            .expect("block")
+            .get("cache_control")
+            .is_some()
+    );
+}

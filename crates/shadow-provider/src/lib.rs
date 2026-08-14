@@ -11,6 +11,7 @@
 //! `explicit`) so the core can decide whether to emit cache-control markers and
 //! how to read `usage` fields for hit/miss accounting.
 
+pub mod anthropic;
 pub mod capability;
 pub mod credential;
 pub mod deepseek;
