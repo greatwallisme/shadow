@@ -10,6 +10,11 @@ mod register;
 mod sandbox;
 mod tool;
 
+/// Cross-platform `shadow.*` stdlib modules (contract 016), kept outside `src/`
+/// per the contract's allowed-change boundary.
+#[path = "../stdlib/mod.rs"]
+mod stdlib;
+
 pub use register::{
     RegisteredCommand, RegisteredHook, RegisteredTool, RegistrationSummary, Registrations,
 };

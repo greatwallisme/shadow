@@ -27,6 +27,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 futures = { workspace = true }
+regex = { workspace = true }
+chrono = { workspace = true }
+glob = "0.3"
+flate2 = { workspace = true }
 mlua = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 

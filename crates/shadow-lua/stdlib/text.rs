@@ -1,0 +1,152 @@
+//! `shadow.json` / `shadow.regex` / `shadow.glob` / `shadow.hashing` /
+//! `shadow.strings` / `shadow.compression` — pure-data helpers (contract 016).
+
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mlua::{Lua, LuaSerdeExt, Table};
+
+use crate::sandbox::SandboxError;
+
+/// Installs the `shadow.json` module table.
+pub(super) fn install_json(lua: &Lua) -> Result<Table, SandboxError> {
+    let json = lua.create_table()?;
+    json.set(
+        "encode",
+        lua.create_function(move |lua, value: mlua::Value| {
+            let rust: serde_json::Value = lua.from_value(value).map_err(mlua::Error::external)?;
+            serde_json::to_string(&rust).map_err(mlua::Error::external)
+        })?,
+    )?;
+    json.set(
+        "decode",
+        lua.create_function(move |lua, text: String| {
+            let rust: serde_json::Value =
+                serde_json::from_str(&text).map_err(mlua::Error::external)?;
+            lua.to_value(&rust).map_err(mlua::Error::external)
+        })?,
+    )?;
+    Ok(json)
+}
+
+/// Installs the `shadow.regex` module table.
+pub(super) fn install_regex(lua: &Lua) -> Result<Table, SandboxError> {
+    let regex = lua.create_table()?;
+    regex.set(
+        "is_match",
+        lua.create_function(|_lua, (pattern, text): (String, String)| {
+            let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+            Ok(re.is_match(&text))
+        })?,
+    )?;
+    regex.set(
+        "find",
+        lua.create_function(|_lua, (pattern, text): (String, String)| {
+            let re = regex::Regex::new(&pattern).map_err(mlua::Error::external)?;
+            Ok(re.find(&text).map(|m| m.as_str().to_owned()))
+        })?,
+    )?;
+    Ok(regex)
+}
+
+/// Installs the `shadow.glob` module table (patterns resolved under the root).
+pub(super) fn install_glob(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxError> {
+    let glob = lua.create_table()?;
+    let root = Arc::clone(root);
+    glob.set(
+        "expand",
+        lua.create_function(move |_lua, pattern: String| {
+            let full = root.as_ref().join(&pattern);
+            let mut matches = Vec::new();
+            for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
+                if let Ok(path) = entry
+                    && let Ok(relative) = path.strip_prefix(root.as_ref())
+                {
+                    matches.push(relative.to_string_lossy().into_owned());
+                }
+            }
+            matches.sort();
+            Ok(matches)
+        })?,
+    )?;
+    Ok(glob)
+}
+
+/// Installs the `shadow.hashing` module table (FNV-1a hex digests).
+pub(super) fn install_hashing(lua: &Lua) -> Result<Table, SandboxError> {
+    let hashing = lua.create_table()?;
+    hashing.set(
+        "fnv1a",
+        lua.create_function(|_lua, text: String| Ok(format!("{:016x}", fnv1a(text.as_bytes()))))?,
+    )?;
+    Ok(hashing)
+}
+
+/// Installs the `shadow.strings` module table.
+pub(super) fn install_strings(lua: &Lua) -> Result<Table, SandboxError> {
+    let strings = lua.create_table()?;
+    strings.set(
+        "upper",
+        lua.create_function(|_lua, text: String| Ok(text.to_uppercase()))?,
+    )?;
+    strings.set(
+        "lower",
+        lua.create_function(|_lua, text: String| Ok(text.to_lowercase()))?,
+    )?;
+    strings.set(
+        "trim",
+        lua.create_function(|_lua, text: String| Ok(text.trim().to_owned()))?,
+    )?;
+    strings.set(
+        "split",
+        lua.create_function(|_lua, (text, sep): (String, String)| {
+            Ok(text.split(&sep).map(str::to_owned).collect::<Vec<_>>())
+        })?,
+    )?;
+    strings.set(
+        "join",
+        lua.create_function(|_lua, (parts, sep): (Vec<String>, String)| Ok(parts.join(&sep)))?,
+    )?;
+    Ok(strings)
+}
+
+/// Installs the `shadow.compression` module table (gzip).
+pub(super) fn install_compression(lua: &Lua) -> Result<Table, SandboxError> {
+    let compression = lua.create_table()?;
+    compression.set(
+        "gzip_compress",
+        lua.create_function(|_lua, text: String| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder
+                .write_all(text.as_bytes())
+                .map_err(mlua::Error::external)?;
+            let bytes = encoder.finish().map_err(mlua::Error::external)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })?,
+    )?;
+    compression.set(
+        "gzip_decompress",
+        lua.create_function(|_lua, text: String| {
+            let mut decoder = flate2::read::GzDecoder::new(text.as_bytes());
+            let mut out = String::new();
+            decoder
+                .read_to_string(&mut out)
+                .map_err(|e| mlua::Error::RuntimeError(format!("invalid gzip data: {e}")))?;
+            Ok(out)
+        })?,
+    )?;
+    Ok(compression)
+}
+
+/// The FNV-1a 64-bit hash, exposed as a stable hex digest.
+#[must_use]
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}

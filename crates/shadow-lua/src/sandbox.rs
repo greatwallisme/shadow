@@ -7,7 +7,7 @@
 //! sources are trust-tiered: a project-tier sandbox only installs the safe
 //! whitelist modules, while a global-tier sandbox also gets the privileged ones.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -283,126 +283,10 @@ fn install_shadow(
         globals.set(name, mlua::Nil)?;
     }
     let shadow = lua.create_table()?;
-    let root_for_fs = Arc::new(root.to_path_buf());
-    shadow.set("fs", install_fs(lua, &root_for_fs)?)?;
-    shadow.set("path", install_path(lua)?)?;
-    if tier == SandboxTier::Global {
-        shadow.set("process", install_process(lua)?)?;
-    }
+    crate::stdlib::install_shadow_modules(lua, tier, root, &shadow)?;
     install_registrars(lua, &shadow, registrations)?;
     globals.set("shadow", shadow)?;
     Ok(())
-}
-
-/// `shadow.fs` — file reads/writes confined to the sandbox root.
-fn install_fs(lua: &Lua, root: &Arc<PathBuf>) -> Result<mlua::Table, SandboxError> {
-    let fs = lua.create_table()?;
-    let read_root = Arc::clone(root);
-    fs.set(
-        "read_file",
-        lua.create_function(move |_lua, path: String| {
-            let target = resolve(&read_root, &path)?;
-            std::fs::read_to_string(&target)
-                .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))
-        })?,
-    )?;
-    let write_root = Arc::clone(root);
-    fs.set(
-        "write_file",
-        lua.create_function(move |_lua, (path, content): (String, String)| {
-            let target = resolve(&write_root, &path)?;
-            std::fs::write(&target, &content)
-                .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
-            Ok(())
-        })?,
-    )?;
-    let list_root = Arc::clone(root);
-    fs.set(
-        "list_dir",
-        lua.create_function(move |_lua, path: String| {
-            let target = resolve(&list_root, &path)?;
-            let entries = std::fs::read_dir(&target)
-                .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", target.display())))?;
-            let mut names = Vec::new();
-            for entry in entries {
-                names.push(
-                    entry
-                        .map_err(mlua::Error::external)?
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            names.sort();
-            Ok(names)
-        })?,
-    )?;
-    Ok(fs)
-}
-
-/// `shadow.path` — cross-platform path helpers.
-fn install_path(lua: &Lua) -> Result<mlua::Table, SandboxError> {
-    let path = lua.create_table()?;
-    path.set(
-        "join",
-        lua.create_function(|_lua, parts: mlua::Variadic<String>| {
-            let joined: PathBuf = parts.iter().map(|p| PathBuf::from(p.as_str())).collect();
-            Ok(joined.to_string_lossy().into_owned())
-        })?,
-    )?;
-    path.set(
-        "basename",
-        lua.create_function(|_lua, p: String| {
-            Ok(Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default())
-        })?,
-    )?;
-    path.set(
-        "dirname",
-        lua.create_function(|_lua, p: String| {
-            Ok(Path::new(&p)
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_default())
-        })?,
-    )?;
-    Ok(path)
-}
-
-/// `shadow.process` — platform-shell process execution (global tier only).
-fn install_process(lua: &Lua) -> Result<mlua::Table, SandboxError> {
-    let process = lua.create_table()?;
-    process.set(
-        "run",
-        lua.create_function(|_lua, command: String| {
-            let output = run_shell(&command)?;
-            let text = String::from_utf8_lossy(&output.stdout).into_owned();
-            Ok(text)
-        })?,
-    )?;
-    Ok(process)
-}
-
-/// Runs `command` through the platform shell, capturing stdout/stderr.
-fn run_shell(command: &str) -> Result<std::process::Output, mlua::Error> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg(command)
-            .output()
-            .map_err(mlua::Error::external)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .map_err(mlua::Error::external)
-    }
 }
 
 /// Installs the `shadow.register_*` entry points.
@@ -476,23 +360,6 @@ fn install_registrars(
         })?,
     )?;
     Ok(())
-}
-
-/// Resolves a script-supplied path against the sandbox root, rejecting
-/// escapes (absolute paths, parent traversal, drive prefixes).
-fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
-    let escapes = Path::new(input).components().any(|component| {
-        matches!(
-            component,
-            Component::RootDir | Component::ParentDir | Component::Prefix(_)
-        )
-    });
-    if escapes {
-        return Err(mlua::Error::RuntimeError(format!(
-            "path `{input}` escapes the sandbox root"
-        )));
-    }
-    Ok(root.join(input))
 }
 
 /// Installs the instruction hook that enforces the deadline.
