@@ -1,0 +1,179 @@
+//! Slash command dispatch (contract 014).
+//!
+//! Built-in commands (`/status`, `/help`) plus user commands implemented as
+//! markdown bodies or Lua scripts. Plugin-provided commands are isolated under
+//! a `plugin:<name>:<cmd>` namespace so two plugins never collide. An unknown
+//! command yields an [`CommandError::UnknownCommand`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use shadow_lua::{LuaSandbox, RegisteredCommand};
+use thiserror::Error;
+
+/// The `plugin:<name>:<cmd>` separator.
+pub const PLUGIN_SEPARATOR: &str = ":";
+
+/// Errors produced while dispatching a slash command.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum CommandError {
+    /// The command name is not registered.
+    #[error("unknown command `/{}`", name)]
+    UnknownCommand { name: String },
+    /// The command body could not run.
+    #[error("command `/{}` failed: {message}", name)]
+    Execution { name: String, message: String },
+}
+
+/// The outcome of one dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandResult {
+    /// The command produced output.
+    Output(String),
+    /// The command failed.
+    Error(CommandError),
+}
+
+impl CommandResult {
+    /// The output text, if the command succeeded.
+    #[must_use]
+    pub fn output(&self) -> Option<&str> {
+        match self {
+            Self::Output(text) => Some(text),
+            Self::Error(_) => None,
+        }
+    }
+}
+
+/// A runnable command body.
+#[derive(Debug)]
+pub enum Command {
+    /// A built-in handler.
+    Builtin(&'static str),
+    /// A markdown body echoed verbatim.
+    Markdown(String),
+    /// A Lua script function executed in a shared sandbox.
+    Lua {
+        sandbox: Arc<LuaSandbox>,
+        function: mlua::RegistryKey,
+    },
+}
+
+/// A slash-command dispatcher with built-ins and layered registrations.
+#[derive(Debug, Default)]
+pub struct CommandDispatcher {
+    commands: BTreeMap<String, Command>,
+}
+
+impl CommandDispatcher {
+    /// A dispatcher with the built-in commands registered.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut dispatcher = Self::default();
+        dispatcher.register("status", Command::Builtin("status"));
+        dispatcher.register("help", Command::Builtin("help"));
+        dispatcher
+    }
+
+    /// Registers a top-level command.
+    pub fn register(&mut self, name: impl Into<String>, command: Command) {
+        self.commands.insert(name.into(), command);
+    }
+
+    /// Registers a plugin command under the `plugin:<name>:<cmd>` namespace.
+    pub fn register_plugin(
+        &mut self,
+        plugin: impl Into<String>,
+        name: impl Into<String>,
+        command: Command,
+    ) {
+        let key = format!(
+            "plugin{PLUGIN_SEPARATOR}{}{PLUGIN_SEPARATOR}{}",
+            plugin.into(),
+            name.into()
+        );
+        self.commands.insert(key, command);
+    }
+
+    /// The registered command names.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.commands.keys().map(String::as_str)
+    }
+
+    /// Parses and dispatches a full command line (`/name [args]`).
+    #[must_use]
+    pub fn dispatch_line(&self, line: &str) -> CommandResult {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('/') else {
+            return CommandResult::Error(CommandError::Execution {
+                name: String::new(),
+                message: "expected a `/command` line".to_owned(),
+            });
+        };
+        let (name, args) = rest.split_once(' ').map_or((rest, ""), |(n, a)| (n, a));
+        self.dispatch(name, args)
+    }
+
+    /// Dispatches `/name args`.
+    #[must_use]
+    pub fn dispatch(&self, name: &str, args: &str) -> CommandResult {
+        match self.commands.get(name) {
+            None => CommandResult::Error(CommandError::UnknownCommand {
+                name: name.to_owned(),
+            }),
+            Some(Command::Builtin(kind)) => self.run_builtin(kind, args),
+            Some(Command::Markdown(body)) => CommandResult::Output(body.clone()),
+            Some(Command::Lua { sandbox, function }) => {
+                let args = serde_json::json!({ "args": args });
+                match sandbox.json_to_lua(&args) {
+                    Ok(value) => match sandbox.call(function, value) {
+                        Ok(result) => CommandResult::Output(lua_text(result)),
+                        Err(error) => CommandResult::Error(CommandError::Execution {
+                            name: name.to_owned(),
+                            message: error.to_string(),
+                        }),
+                    },
+                    Err(error) => CommandResult::Error(CommandError::Execution {
+                        name: name.to_owned(),
+                        message: error.to_string(),
+                    }),
+                }
+            }
+        }
+    }
+
+    fn run_builtin(&self, kind: &str, _args: &str) -> CommandResult {
+        match kind {
+            "status" => CommandResult::Output(format!(
+                "shadow status: ready ({} command(s) available)",
+                self.commands.len()
+            )),
+            "help" => {
+                let names = self.names().collect::<Vec<_>>().join(", ");
+                CommandResult::Output(format!("commands: {names}"))
+            }
+            other => CommandResult::Error(CommandError::Execution {
+                name: other.to_owned(),
+                message: "unhandled built-in".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Converts a registered Lua command into a dispatcher entry.
+#[must_use]
+pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Command {
+    Command::Lua {
+        sandbox,
+        function: command.function,
+    }
+}
+
+/// Renders a Lua call result as command output text.
+fn lua_text(value: mlua::Value) -> String {
+    match value {
+        mlua::Value::String(text) => text.to_string_lossy(),
+        mlua::Value::Nil => String::new(),
+        other => other.to_string().unwrap_or_default(),
+    }
+}

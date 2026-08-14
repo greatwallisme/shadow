@@ -1481,6 +1481,12 @@ dependencies = [
 [[package]]
 name = "shadow-commands"
 version = "0.1.0"
+dependencies = [
+ "mlua",
+ "serde_json",
+ "shadow-lua",
+ "thiserror 1.0.69",
+]
 
 [[package]]
 name = "shadow-config"

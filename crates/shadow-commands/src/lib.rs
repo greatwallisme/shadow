@@ -1,2 +1,10 @@
-//! Workspace member reserved for a later milestone (see `doc/dev-plan.md`);
-//! present from day one so the crate graph stays stable.
+//! Slash command system (contract 014).
+
+mod commands;
+
+pub use commands::{
+    Command, CommandDispatcher, CommandError, CommandResult, PLUGIN_SEPARATOR, lua_command,
+};
+
+#[cfg(test)]
+mod tests;
