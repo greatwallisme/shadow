@@ -1,0 +1,302 @@
+//! Tests for cache-friendly compaction (contract 027).
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use shadow_provider::ChatMessage;
+
+use super::{
+    CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
+    SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
+    notify_compaction, session_summary_path, truncate_tokens,
+};
+use crate::agent::{FixedClock, SystemClock};
+use crate::context::ContextBudget;
+use crate::diagnostics::{CacheDiagnostics, TurnUsage};
+
+fn compactor() -> Compactor {
+    Compactor::new(ContextBudget::new(200_000), Arc::new(TruncatingGenerator))
+}
+
+fn long_conversation(n: usize) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::text("system", "You are shadow.")];
+    for i in 0..n {
+        messages.push(ChatMessage::text("user", format!("turn {i} ").repeat(200)));
+        messages.push(ChatMessage::text(
+            "assistant",
+            format!("reply {i} ").repeat(200),
+        ));
+    }
+    messages
+}
+
+#[tokio::test]
+async fn test_auto_compaction_trigger() {
+    let compactor = compactor();
+    // Below the threshold: no compaction.
+    assert!(!compactor.should_compact(1_000));
+    // At/above the threshold: compaction triggers.
+    assert!(compactor.should_compact(compactor_budget_threshold()));
+    // Driving a compaction round over a near-threshold context produces the
+    // lifecycle event pair.
+    let messages = long_conversation(200);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    let events = compaction_events("turn-9", Utc::now(), &outcome, CompactionReason::Threshold);
+    // The Compaction event carries reason / strategy / token deltas; the
+    // hooks layer maps the same turn to pre_compact / post_compact.
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(
+            &events[0].kind,
+            shadow_protocol::EventKind::Compaction { .. }
+        ),
+        "expected Compaction event, got {:?}",
+        events[0].kind
+    );
+    if let shadow_protocol::EventKind::Compaction {
+        reason,
+        strategy,
+        tokens_before,
+        tokens_after,
+    } = &events[0].kind
+    {
+        assert_eq!(reason, "threshold");
+        assert_eq!(strategy, "full");
+        assert!(*tokens_before > 0);
+        assert!(*tokens_after < *tokens_before);
+    }
+}
+
+fn compactor_budget_threshold() -> u64 {
+    ContextBudget::new(200_000).autocompact_threshold
+}
+
+#[tokio::test]
+async fn test_summary_cap_20k() {
+    let compactor = compactor();
+    let messages = long_conversation(200);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    // The rebuilt summary message respects the 20k token cap.
+    let summary_tokens: u64 = outcome
+        .messages
+        .iter()
+        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
+        .sum();
+    assert!(
+        summary_tokens <= SUMMARY_CAP_TOKENS + 100,
+        "summary tokens {summary_tokens} exceed cap {SUMMARY_CAP_TOKENS}"
+    );
+}
+
+#[tokio::test]
+async fn test_session_memory_first() {
+    let dir = std::env::temp_dir().join(format!("shadow-compact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // A disk summary preserving 5+ message lines: session-memory wins.
+    let summary_path = session_summary_path(&dir);
+    let summary = (0..8)
+        .map(|i| format!("turn {i}: did something substantial"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&summary_path, &summary).expect("write summary");
+    let compactor = compactor();
+    let messages = long_conversation(5);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(outcome.strategy, CompactionStrategy::SessionMemory);
+    assert!(outcome.messages.first().is_some_and(|message| {
+        message
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("turn 3: did something"))
+    }));
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[tokio::test]
+async fn test_fork_shared_prefix_hit() {
+    // The generator declares it shares the parent prefix; the compact call
+    // must therefore run with skip_cache_write semantics (one-shot requests
+    // never write a cache tail). The TruncatingGenerator is the deterministic
+    // stand-in for the fork subagent.
+    let generator = Arc::new(TruncatingGenerator);
+    assert!(generator.shares_parent_prefix());
+    let compactor = Compactor::new(ContextBudget::new(200_000), generator);
+    let messages = long_conversation(5);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(outcome.strategy, CompactionStrategy::Full);
+}
+
+#[tokio::test]
+async fn test_anti_pollution() {
+    // A one-shot internal request (summary generation) must not pollute the
+    // main cache namespace: the compaction summary enters the conversation as
+    // a fresh system message; no provider request is issued for it here, and
+    // the generator contract requires skip_cache_write on the wire (028
+    // adapter places the marker accordingly).
+    let compactor = compactor();
+    let messages = long_conversation(3);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    // The summary is a single fresh system prefix, not appended tail state.
+    assert_eq!(outcome.messages[0].role, "system");
+    assert!(
+        outcome.messages[0]
+            .content
+            .as_deref()
+            .is_some_and(|content| content.starts_with("[compacted session summary]"))
+    );
+}
+
+#[test]
+fn test_notify_compaction_reset() {
+    let mut diagnostics = CacheDiagnostics::new();
+    let now = Utc::now();
+    diagnostics.record(TurnUsage {
+        turn_id: "turn-1".to_owned(),
+        hit_tokens: 90_000,
+        miss_tokens: 1_000,
+        is_first: false,
+        is_post_compact: false,
+        at: now,
+        prefix: crate::diagnostics::PrefixFingerprint {
+            system_prompt: 0,
+            tool_schema: 0,
+            model: "test".to_owned(),
+            latches: 0,
+        },
+    });
+    notify_compaction(&mut diagnostics);
+    // The post-compaction turn is excluded from the steady window, so the
+    // legitimate drop after compaction is not a break.
+    assert!(
+        diagnostics
+            .records()
+            .last()
+            .is_some_and(|record| record.is_post_compact)
+    );
+    assert_eq!(diagnostics.steady_state_hit_rate(), None);
+}
+
+#[tokio::test]
+async fn test_file_state_preserved() {
+    let compactor = compactor();
+    let messages = long_conversation(3);
+    let file_state = FileState {
+        read: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+        modified: vec!["src/lib.rs".to_owned()],
+    };
+    let outcome = compactor
+        .compact(&messages, &file_state, None)
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(outcome.file_state, file_state);
+    // The rebuilt context carries the file-state message so the model does
+    // not re-probe.
+    let file_message = outcome
+        .messages
+        .iter()
+        .find(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("[file state]"))
+        })
+        .expect("file state message preserved");
+    let content = file_message.content.as_deref().expect("content");
+    assert!(content.contains("src/main.rs"));
+    assert!(content.contains("modified: src/lib.rs"));
+}
+
+#[tokio::test]
+async fn test_time_based_micro_compaction() {
+    let compactor = compactor();
+    let messages = long_conversation(3);
+    // Last assistant message far in the past: the time-based stage fires and
+    // short-circuits the remaining stages.
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    assert_eq!(outcome.strategy, CompactionStrategy::Micro);
+    assert!(outcome.tokens_after < outcome.tokens_before);
+    // Recent assistant message: no micro-compaction fires.
+    let fresh = Some(Utc::now());
+    let none = compactor
+        .micro_compact(&messages, fresh)
+        .await
+        .expect("micro compaction succeeds");
+    assert!(none.is_none());
+}
+
+#[tokio::test]
+async fn test_compaction_failure_fallback() {
+    // Session memory below the preservation minimum falls back to full
+    // compaction without an error.
+    let dir = std::env::temp_dir().join(format!("shadow-compact-fb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    std::fs::write(&summary_path, "thin summary\n").expect("write summary");
+    let compactor = compactor();
+    let messages = long_conversation(3);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("fallback succeeds");
+    assert_eq!(outcome.strategy, CompactionStrategy::Full);
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[tokio::test]
+async fn test_concurrent_compaction_rejected() {
+    let compactor = Arc::new(compactor());
+    let messages = long_conversation(3);
+    let file_state = FileState::default();
+    // Hold the compaction mutex across a second round attempt: mutual
+    // exclusion rejects the second round with Busy.
+    let guard = compactor.lock.try_lock();
+    assert!(guard.is_ok(), "outer lock acquirable");
+    let error = compactor
+        .compact(&messages, &file_state, None)
+        .await
+        .expect_err("second round rejected");
+    assert!(matches!(error, CompactionError::Busy));
+}
+
+#[test]
+fn test_truncate_tokens_boundary() {
+    assert_eq!(truncate_tokens("abc", 100), "abc");
+    let long = "x".repeat(400);
+    assert_eq!(truncate_tokens(&long, 10).chars().count(), 43);
+}
+
+#[test]
+fn test_fixed_clock_determinism() {
+    let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+    let clock = Arc::new(FixedClock::new(base));
+    let compactor = Compactor::new(ContextBudget::new(200_000), Arc::new(TruncatingGenerator))
+        .with_clock(clock);
+    // Exactly at the idle boundary: not beyond, so no micro-compaction.
+    let at_boundary =
+        Some(base - chrono::Duration::from_std(super::TIME_BASED_IDLE).expect("duration"));
+    let messages = long_conversation(1);
+    let none = futures::executor::block_on(compactor.micro_compact(&messages, at_boundary))
+        .expect("micro compaction succeeds");
+    assert!(none.is_none());
+    let _ = SystemClock;
+}

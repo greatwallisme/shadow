@@ -173,8 +173,8 @@ impl SubagentRuntime {
             let Some(registered) = self.registry.get(tool) else {
                 continue;
             };
-            let allowed = spec.allowed_tools.is_empty()
-                || spec.allowed_tools.iter().any(|name| name == tool);
+            let allowed =
+                spec.allowed_tools.is_empty() || spec.allowed_tools.iter().any(|name| name == tool);
             let denied = spec.disallowed_tools.iter().any(|name| name == tool);
             if allowed && !denied {
                 child.register(Arc::clone(registered));
@@ -229,10 +229,7 @@ impl SubagentRuntime {
             seq: events.len() as u64 + 1,
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
-            kind: EventKind::SubagentStop {
-                subagent_id,
-                ok,
-            },
+            kind: EventKind::SubagentStop { subagent_id, ok },
         });
         Ok((events, final_text))
     }
@@ -249,16 +246,13 @@ impl SubagentRuntime {
             self.context.permission.clone(),
             &spec.permission_mode,
         ));
-        let mut child_context = ToolContext::new(
-            self.context.cwd.clone(),
-            self.context.spill_dir.clone(),
-        );
+        let mut child_context =
+            ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
         child_context.permission = Some(gate);
         child_context.timeout = self.context.timeout;
         let child_context = Arc::new(child_context);
-        let mut child =
-            AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
-                .with_clock(Arc::clone(&self.clock));
+        let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
+            .with_clock(Arc::clone(&self.clock));
         child
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
@@ -365,13 +359,14 @@ impl SubagentRunner for TaskRunner {
                 }
                 Err(_) => (default_spec, prompt.clone()),
             };
-            let (produced, result) = runtime
-                .run(&name, &payload)
-                .await
-                .map_err(|e| ToolError::Execution {
-                    tool: "task".to_owned(),
-                    message: e.to_string(),
-                })?;
+            let (produced, result) =
+                runtime
+                    .run(&name, &payload)
+                    .await
+                    .map_err(|e| ToolError::Execution {
+                        tool: "task".to_owned(),
+                        message: e.to_string(),
+                    })?;
             if let Ok(mut sink) = events.lock() {
                 sink.extend(produced);
             }

@@ -11,6 +11,7 @@
 //! - `tooling` — built-in tool implementations (006)
 
 pub mod agent;
+pub mod compaction;
 pub mod context;
 pub mod diagnostics;
 pub mod subagent;

@@ -11,9 +11,7 @@ use shadow_provider::{
 use super::{
     RestrictedGate, SubagentRuntime, SubagentSpec, TaskRunner, cap_result, result_message,
 };
-use crate::tools::{
-    PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry,
-};
+use crate::tools::{PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry};
 
 /// A scripted provider echoing the last user message as assistant text.
 #[derive(Debug, Default)]
@@ -80,9 +78,7 @@ fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let registry = Arc::new(ToolRegistry::new());
     let context = temp_context();
-    Arc::new(
-        SubagentRuntime::new(provider, registry, context).with_specs(specs),
-    )
+    Arc::new(SubagentRuntime::new(provider, registry, context).with_specs(specs))
 }
 
 #[tokio::test]
@@ -109,9 +105,9 @@ async fn test_subagent_stop_event() {
         .run("worker", "do work")
         .await
         .expect("spawn succeeds");
-    let stop = events.iter().any(|event| {
-        matches!(&event.kind, EventKind::SubagentStop { ok: true, .. })
-    });
+    let stop = events
+        .iter()
+        .any(|event| matches!(&event.kind, EventKind::SubagentStop { ok: true, .. }));
     assert!(stop, "events must contain subagent_stop with ok=true");
 }
 
@@ -138,7 +134,10 @@ fn test_result_message_user_role() {
 async fn test_subagent_error_handled() {
     let runtime = runtime_with(vec![SubagentSpec::new("boom")]);
     // Unknown name surfaces an error, not a panic.
-    let error = runtime.run("missing", "anything").await.expect_err("unknown agent");
+    let error = runtime
+        .run("missing", "anything")
+        .await
+        .expect_err("unknown agent");
     assert!(error.to_string().contains("missing"));
 }
 
@@ -149,7 +148,10 @@ fn test_restricted_permission_blocks() {
     assert_eq!(verdict.decision, shadow_execpolicy::Decision::Deny);
     // `ask` and `allow` defer to the parent; without a parent they deny.
     let ask = RestrictedGate::new(None, "ask");
-    assert_eq!(ask.evaluate("ls").decision, shadow_execpolicy::Decision::Deny);
+    assert_eq!(
+        ask.evaluate("ls").decision,
+        shadow_execpolicy::Decision::Deny
+    );
 }
 
 #[test]
@@ -196,9 +198,11 @@ async fn test_task_runner_caps_and_events() {
     // The runner returns the child's final assistant text, not the prompt.
     assert_eq!(result, "first reply");
     let events = runner.take_events();
-    assert!(events.iter().any(|event| {
-        matches!(event.kind, EventKind::SubagentStart { .. })
-    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| { matches!(event.kind, EventKind::SubagentStart { .. }) })
+    );
     // A second call does not replay the drained events.
     assert!(runner.take_events().is_empty());
 }
@@ -271,8 +275,12 @@ impl Tool for StaticTool {
 #[test]
 fn test_collect_final_text_concatenates() {
     let chunks = vec![
-        Ok(ProviderChunk::Text { text: "a".to_owned() }),
-        Ok(ProviderChunk::Text { text: "b".to_owned() }),
+        Ok(ProviderChunk::Text {
+            text: "a".to_owned(),
+        }),
+        Ok(ProviderChunk::Text {
+            text: "b".to_owned(),
+        }),
         Ok(ProviderChunk::Usage {
             prompt_cache_hit_tokens: 1,
             prompt_cache_miss_tokens: 1,
