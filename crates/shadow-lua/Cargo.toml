@@ -14,3 +14,21 @@ categories = ["development-tools"]
 
 [lints]
 workspace = true
+
+[features]
+default = ["vendored"]
+# Compile the embedded Lua 5.4 sources (mlua `vendored`) instead of linking a
+# system Lua development library, so all three platforms share the same runtime
+# (contract 015).
+vendored = ["mlua/vendored"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+futures = { workspace = true }
+mlua = { workspace = true }
+shadow-core = { path = "../shadow-core" }
+
+[dev-dependencies]
+tokio = { workspace = true }

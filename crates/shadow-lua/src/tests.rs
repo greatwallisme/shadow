@@ -1,0 +1,230 @@
+//! Tests for the Lua sandbox runtime (contract 015).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+use shadow_core::tools::{ToolContext, ToolRegistry};
+
+use crate::{LUA_VENDORED, LuaSandbox, SandboxLimits, SandboxTier, register_lua_tools};
+
+/// Creates a unique temp root and returns a guard that removes it on drop.
+fn temp_root() -> (PathBuf, TempRootGuard) {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("shadow-lua-unit-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    (dir.clone(), TempRootGuard { path: dir })
+}
+
+/// Removes a temp root on drop.
+struct TempRootGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn project_sandbox() -> (LuaSandbox, TempRootGuard) {
+    let (root, guard) = temp_root();
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("sandbox builds");
+    (sandbox, guard)
+}
+
+#[test]
+fn test_shadow_dot_whitelist_entry() {
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(r#"shadow.fs.write_file("hello.txt", "hi")"#)
+        .expect("writes through shadow.fs");
+    let value = sandbox
+        .eval(r#"shadow.fs.read_file("hello.txt")"#)
+        .expect("reads back through shadow.fs");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "hi"),
+        "read value: {value:?}"
+    );
+    // A script using only shadow.* never needs a non-whitelist API.
+    sandbox
+        .eval(r#"shadow.path.join("a", "b")"#)
+        .expect("whitelist module works");
+}
+
+#[test]
+fn test_direct_syscall_rejected() {
+    let (sandbox, _guard) = project_sandbox();
+    let error = sandbox
+        .exec(r#"os.execute("echo hi")"#)
+        .expect_err("os.execute is rejected");
+    assert!(
+        error.to_string().contains("attempt to index") || error.to_string().contains("nil"),
+        "os.execute rejected: {error}"
+    );
+    let error = sandbox
+        .exec(r#"io.open("x", "w")"#)
+        .expect_err("io.open is rejected");
+    assert!(
+        error.to_string().contains("attempt to index") || error.to_string().contains("nil"),
+        "io.open rejected: {error}"
+    );
+}
+
+#[test]
+fn test_resource_limit_aborts() {
+    // A tight memory ceiling trips the memory guard.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        memory_bytes: 256 * 1024,
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    let error = sandbox
+        .exec(r#"local t = {}; for i = 1, 200000 do t[i] = string.rep("x", 100) end"#)
+        .expect_err("memory limit aborts the script");
+    assert!(
+        error.to_string().contains("not enough memory") || error.to_string().contains("limit"),
+        "memory guard fires: {error}"
+    );
+    drop(guard);
+
+    // An infinite loop trips the instruction-hook deadline.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    let error = sandbox
+        .exec("while true do end")
+        .expect_err("timeout aborts the infinite loop");
+    assert!(
+        error.to_string().contains("timed out"),
+        "deadline fires: {error}"
+    );
+    drop(guard);
+}
+
+#[tokio::test]
+async fn test_lua_registers_tool() {
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(
+            r#"
+            shadow.register_tool(
+                "greet",
+                "Greet someone",
+                { type = "object", properties = { name = { type = "string" } } },
+                function(args) return "hello " .. args.name end
+            )
+            "#,
+        )
+        .expect("tool registers");
+    let summary = sandbox.registration_summary();
+    assert_eq!(summary.tool_names, vec!["greet".to_owned()]);
+    let tools = sandbox.take_registrations().tools;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "greet");
+
+    // The registered tool enters the ToolRegistry and is callable.
+    let mut registry = ToolRegistry::new();
+    let sandbox = Arc::new(sandbox);
+    register_lua_tools(&mut registry, &sandbox, tools);
+    let tool = registry.get("greet").expect("tool registered");
+    let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    let output = tool
+        .run(&context, json!({ "name": "world" }))
+        .await
+        .expect("lua tool runs");
+    assert_eq!(output.text, "hello world");
+}
+
+#[tokio::test]
+async fn test_lua_registers_hook() {
+    let (sandbox, _guard) = project_sandbox();
+    sandbox
+        .exec(
+            r#"
+            shadow.register_hook("user_prompt_submit", function() return "first" end)
+            shadow.register_hook("user_prompt_submit", function() return "second" end)
+            "#,
+        )
+        .expect("hooks register");
+    let summary = sandbox.registration_summary();
+    assert_eq!(
+        summary.hook_events,
+        vec!["user_prompt_submit".to_owned(); 2]
+    );
+    let hooks = sandbox.take_registrations().hooks;
+    assert_eq!(hooks.len(), 2);
+    // Hooks are retained in registration order.
+    assert_eq!(hooks[0].event, "user_prompt_submit");
+    let first = sandbox
+        .call(&hooks[0].function, mlua::Value::Nil)
+        .expect("callable");
+    let second = sandbox
+        .call(&hooks[1].function, mlua::Value::Nil)
+        .expect("callable");
+    assert!(
+        matches!(&first, mlua::Value::String(v) if v.to_string_lossy() == "first"),
+        "first hook result: {first:?}"
+    );
+    assert!(
+        matches!(&second, mlua::Value::String(v) if v.to_string_lossy() == "second"),
+        "second hook result: {second:?}"
+    );
+}
+
+/// Guards the default vendored build (contract 015). Kept as a helper so the
+/// constant assertion carries an explicit reason instead of a bare `assert!`.
+#[expect(
+    clippy::assertions_on_constants,
+    reason = "the vendored build guarantee is a compile-time configuration"
+)]
+fn assert_vendored_build() {
+    assert!(
+        LUA_VENDORED,
+        "the vendored Lua feature is the default build"
+    );
+}
+
+#[test]
+fn test_vendored_runtime_consistent() {
+    assert_vendored_build();
+    let (sandbox, _guard) = project_sandbox();
+    let version = sandbox.eval("_VERSION").expect("version readable");
+    assert!(
+        matches!(&version, mlua::Value::String(v) if v.to_string_lossy() == "Lua 5.4"),
+        "Lua 5.4 runtime: {version:?}"
+    );
+}
+
+#[test]
+fn test_plugin_source_trust_tiering() {
+    let (root, guard) = temp_root();
+    let project = LuaSandbox::new(SandboxTier::Project, &root, SandboxLimits::default())
+        .expect("project sandbox builds");
+    let global = LuaSandbox::new(SandboxTier::Global, &root, SandboxLimits::default())
+        .expect("global sandbox builds");
+
+    // The safe whitelist module is available at both tiers.
+    project
+        .eval(r#"shadow.fs.write_file("x", "1")"#)
+        .expect("whitelist module available at both tiers");
+    // The privileged module only exists at the global tier.
+    project
+        .eval(r#"shadow.process.run("echo hi")"#)
+        .expect_err("project-tier sandbox lacks the privileged process module");
+    let output = global
+        .eval(r#"shadow.process.run("printf hello")"#)
+        .expect("global-tier sandbox can run the process module");
+    assert!(
+        matches!(&output, mlua::Value::String(v) if v.to_string_lossy() == "hello"),
+        "global tier runs the process module: {output:?}"
+    );
+    drop(guard);
+}
