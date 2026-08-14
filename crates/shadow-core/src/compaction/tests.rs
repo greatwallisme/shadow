@@ -136,6 +136,9 @@ async fn test_fork_shared_prefix_hit() {
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::Full);
+    // The generator's anti-pollution flag travels on the outcome so the
+    // fork integration applies it to the one-shot provider request.
+    assert!(outcome.skip_cache_write);
 }
 
 #[tokio::test]
@@ -165,6 +168,12 @@ async fn test_anti_pollution() {
 fn test_notify_compaction_reset() {
     let mut diagnostics = CacheDiagnostics::new();
     let now = Utc::now();
+    let fingerprint = crate::diagnostics::PrefixFingerprint {
+        system_prompt: 0,
+        tool_schema: 0,
+        model: "test".to_owned(),
+        latches: 0,
+    };
     diagnostics.record(TurnUsage {
         turn_id: "turn-1".to_owned(),
         hit_tokens: 90_000,
@@ -172,23 +181,37 @@ fn test_notify_compaction_reset() {
         is_first: false,
         is_post_compact: false,
         at: now,
-        prefix: crate::diagnostics::PrefixFingerprint {
-            system_prompt: 0,
-            tool_schema: 0,
-            model: "test".to_owned(),
-            latches: 0,
-        },
+        prefix: fingerprint.clone(),
     });
     notify_compaction(&mut diagnostics);
-    // The post-compaction turn is excluded from the steady window, so the
-    // legitimate drop after compaction is not a break.
+    // The pre-compaction turn already ran as a normal steady turn: it stays
+    // in the steady window...
+    assert!(
+        !diagnostics
+            .records()
+            .last()
+            .is_some_and(|record| record.is_post_compact)
+    );
+    assert_eq!(diagnostics.steady_state_hit_rate(), Some(90.0 / 91.0));
+    // ...and the NEXT turn (the cold-cache re-warm of the compacted context)
+    // is the one excluded.
+    diagnostics.record(TurnUsage {
+        turn_id: "turn-2".to_owned(),
+        hit_tokens: 0,
+        miss_tokens: 100_000,
+        is_first: false,
+        is_post_compact: false,
+        at: now,
+        prefix: fingerprint,
+    });
     assert!(
         diagnostics
             .records()
             .last()
             .is_some_and(|record| record.is_post_compact)
     );
-    assert_eq!(diagnostics.steady_state_hit_rate(), None);
+    // The re-warm's massive miss does not drag the steady rate down.
+    assert_eq!(diagnostics.steady_state_hit_rate(), Some(90.0 / 91.0));
 }
 
 #[tokio::test]
@@ -261,6 +284,51 @@ async fn test_time_based_micro_compaction() {
         .await
         .expect("micro compaction succeeds");
     assert!(none.is_none());
+}
+
+#[tokio::test]
+async fn test_micro_compaction_never_orphans_tool_results() {
+    // A tool exchange at the tail boundary: keeping the tool result while
+    // dropping the assistant tool_calls message would send an orphaned tool
+    // message to the provider (an API 400). The tail start advances past the
+    // tool run so the pair survives together or is dropped together.
+    let compactor = compactor();
+    let messages = vec![
+        ChatMessage::text("system", "You are shadow."),
+        ChatMessage::text("user", "read the file"),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![shadow_provider::ToolCall {
+                id: "call-1".to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call-1", "file contents"),
+        ChatMessage::text("assistant", "done reading"),
+    ];
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    // No kept tool message may lack a preceding assistant tool_calls message.
+    let mut saw_tool_announce = false;
+    for message in &outcome.messages {
+        match message.role.as_str() {
+            "tool" => assert!(
+                saw_tool_announce,
+                "orphaned tool result survived: {:?}",
+                outcome.messages
+            ),
+            "assistant" if message.tool_calls.is_some() => saw_tool_announce = true,
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test]

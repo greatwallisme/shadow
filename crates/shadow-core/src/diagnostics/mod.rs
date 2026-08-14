@@ -113,6 +113,10 @@ pub struct CacheBreakAlert {
 #[derive(Debug, Clone, Default)]
 pub struct CacheDiagnostics {
     records: Vec<TurnUsage>,
+    /// Set by `mark_post_compact` and consumed by the next `record`: the turn
+    /// to exclude is the first request built from the compacted context (the
+    /// cold-cache re-warm), not the pre-compaction turn that already ran.
+    post_compact_pending: bool,
 }
 
 impl CacheDiagnostics {
@@ -123,7 +127,11 @@ impl CacheDiagnostics {
     }
 
     /// Appends one turn's usage to the rolling window.
-    pub fn record(&mut self, usage: TurnUsage) {
+    pub fn record(&mut self, mut usage: TurnUsage) {
+        if self.post_compact_pending {
+            usage.is_post_compact = true;
+            self.post_compact_pending = false;
+        }
         self.records.push(usage);
     }
 
@@ -133,13 +141,12 @@ impl CacheDiagnostics {
         &self.records
     }
 
-    /// Flags the most recent turn as post-compaction in place: the legitimate
-    /// hit drop after a compaction round is excluded from the steady-state
+    /// Flags the NEXT recorded turn as post-compaction: the legitimate hit
+    /// drop on the first request after a compaction round (the cold-cache
+    /// re-warm of the compacted context) is excluded from the steady-state
     /// window (`notifyCompaction` equivalent, contract 027).
     pub fn mark_post_compact(&mut self) {
-        if let Some(last) = self.records.last_mut() {
-            last.is_post_compact = true;
-        }
+        self.post_compact_pending = true;
     }
 
     /// The number of recorded turns.

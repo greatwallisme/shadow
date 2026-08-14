@@ -9,8 +9,7 @@
 
 /// The byte length of the leading `---` frontmatter line plus its terminator,
 /// tolerating CRLF line endings so a Windows checkout parses identically.
-#[must_use]
-pub fn open_len(content: &str) -> Option<usize> {
+fn open_len(content: &str) -> Option<usize> {
     let after = content.strip_prefix("---")?;
     if after.starts_with('\n') {
         Some(3 + 1)
@@ -25,8 +24,7 @@ pub fn open_len(content: &str) -> Option<usize> {
 /// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
 /// final line without a trailing newline still closes the block (an optional
 /// CR may precede the EOF).
-#[must_use]
-pub fn find_close(rest: &str) -> Option<(usize, usize)> {
+fn find_close(rest: &str) -> Option<(usize, usize)> {
     if let Some(pos) = rest.find("\n---\n") {
         return Some((pos, "\n---\n".len()));
     }

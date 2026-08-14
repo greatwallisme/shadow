@@ -29,6 +29,7 @@ where
         buffer: Vec::new(),
         pending: std::collections::VecDeque::new(),
         tool_use: std::collections::BTreeMap::new(),
+        usage_emitted: false,
         saw_stream_data: false,
         terminated: false,
     };
@@ -45,7 +46,7 @@ where
                     if !data.is_empty() {
                         state.saw_stream_data = true;
                     }
-                    match parse_data(&data, &mut state.tool_use) {
+                    match parse_data(&data, &mut state.tool_use, &mut state.usage_emitted) {
                         Ok(chunks) => {
                             for chunk in chunks {
                                 state.pending.push_back(chunk);
@@ -86,6 +87,11 @@ struct SseState<S> {
     /// Tool-use fragments by content-block index, flushed on
     /// `content_block_stop` (mirrors the OpenAI adapter's accumulator).
     tool_use: std::collections::BTreeMap<usize, ToolUseAccumulator>,
+    /// Whether a Usage chunk was already emitted for this stream: the core
+    /// loop records one `TurnUsage` per Usage chunk, so at most one may be
+    /// emitted per turn (the `message_start` frame is authoritative; a full
+    /// usage restatement in `message_delta` must not double-count).
+    usage_emitted: bool,
     saw_stream_data: bool,
     terminated: bool,
 }
@@ -94,10 +100,12 @@ struct SseState<S> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum AnthropicEvent {
-    /// The initial frame's usage is intentionally ignored: the terminal
-    /// `message_delta` usage is the only one emitted (see `parse_data`).
+    /// `message_start.message.usage` is the authoritative input-side frame:
+    /// it carries `input_tokens` / `cache_read_input_tokens` /
+    /// `cache_creation_input_tokens` (the terminal `message_delta` usage only
+    /// carries `output_tokens` on standard streams — see `parse_data`).
     #[serde(rename = "message_start")]
-    MessageStart,
+    MessageStart { message: Option<MessageBody> },
     #[serde(rename = "content_block_start")]
     ContentBlockStart {
         index: usize,
@@ -117,6 +125,14 @@ enum AnthropicEvent {
     ErrorEvent { error: Option<Value> },
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// The nested `message` object of a `message_start` event; only its `usage`
+/// matters to the provider stream.
+#[derive(Debug, Default, Deserialize)]
+struct MessageBody {
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
 }
 
 /// A `content_block_start` block header. Only `tool_use` blocks carry state;
@@ -162,11 +178,22 @@ struct AnthropicUsage {
     cache_creation: u64,
 }
 
+impl AnthropicUsage {
+    /// Whether any input-side field is populated. Standard streams carry only
+    /// `output_tokens` in `message_delta`; server-tool streams restate the
+    /// full usage object there.
+    fn has_input_fields(&self) -> bool {
+        self.input > 0 || self.cache_read > 0 || self.cache_creation > 0
+    }
+}
+
 /// Parses one SSE `data:` payload into provider chunks. `tool_use` carries
-/// the cross-event tool-call accumulators (keyed by content-block index).
+/// the cross-event tool-call accumulators (keyed by content-block index);
+/// `usage_emitted` enforces the one-Usage-chunk-per-stream invariant.
 fn parse_data(
     data: &str,
     tool_use: &mut std::collections::BTreeMap<usize, ToolUseAccumulator>,
+    usage_emitted: &mut bool,
 ) -> Result<Vec<ProviderChunk>, ProviderError> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -189,6 +216,16 @@ fn parse_data(
         .map_err(|e| ProviderError::BadFrame(format!("malformed Anthropic event: {e}")))?;
     let mut out = Vec::new();
     match event {
+        AnthropicEvent::MessageStart { message } => {
+            // The input-side usage is authoritative here: on standard streams
+            // the terminal `message_delta` usage only carries output tokens.
+            if let Some(usage) = message.and_then(|body| body.usage)
+                && usage.has_input_fields()
+            {
+                out.push(usage_chunk(&usage));
+                *usage_emitted = true;
+            }
+        }
         AnthropicEvent::ContentBlockStart {
             index,
             content_block,
@@ -207,11 +244,12 @@ fn parse_data(
                 out.push(ProviderChunk::Text { text });
             }
             if let Some(partial) = delta.partial_json {
-                tool_use
-                    .entry(index)
-                    .or_default()
-                    .arguments
-                    .push_str(&partial);
+                // Only accumulate fragments for blocks whose
+                // `content_block_start` declared a tool use; a delta without
+                // a start carries no tool identity to flush later.
+                if let Some(acc) = tool_use.get_mut(&index) {
+                    acc.arguments.push_str(&partial);
+                }
             }
         }
         AnthropicEvent::ContentBlockStop { index } => {
@@ -220,14 +258,27 @@ fn parse_data(
             }
         }
         AnthropicEvent::MessageDelta { usage } => {
-            if let Some(usage) = usage {
+            // Server-tool streams restate the full usage (including the
+            // input-side cache fields) here. The restatement only becomes a
+            // chunk when no earlier frame carried the input side — the core
+            // loop records one TurnUsage per Usage chunk, so a second chunk
+            // would double-count the turn.
+            if let Some(usage) = usage
+                && usage.has_input_fields()
+                && !*usage_emitted
+            {
                 out.push(usage_chunk(&usage));
+                *usage_emitted = true;
             }
         }
-        // The initial `message_start` (whose usage would double-count the
-        // turn — see the terminal `message_delta` arm above), `message_stop`
-        // and `ping` carry nothing the provider stream needs.
-        AnthropicEvent::MessageStart | AnthropicEvent::MessageStop | AnthropicEvent::Ping => {}
+        // `message_stop` flushes any tool blocks still open when a stream is
+        // truncated before their `content_block_stop`; `ping` carries nothing
+        // the provider stream needs.
+        AnthropicEvent::MessageStop | AnthropicEvent::Ping => {
+            for (index, acc) in std::mem::take(tool_use) {
+                out.push(tool_call_chunk(acc, index)?);
+            }
+        }
         AnthropicEvent::Unknown(raw) => {
             // Unknown event types (e.g. future block kinds) are dropped with
             // a breadcrumb instead of silently, so a degraded stream is
@@ -305,14 +356,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_anthropic_usage_mapping() {
-        // A realistic stream: message_start carries an initial usage, the
-        // terminal message_delta carries the final one. Only the terminal
-        // usage becomes a chunk (the core loop records one TurnUsage per
-        // Usage chunk; echoing both would double-count the turn).
+        // A realistic standard stream (per the official streaming docs): the
+        // input/cache fields live in message_start.message.usage; the terminal
+        // message_delta usage only carries output_tokens. Exactly one Usage
+        // chunk is emitted from the input-side frame (the core loop records
+        // one TurnUsage per Usage chunk).
         let payloads = [
-            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":50}}}"#,
+            r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":1}}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-            r#"{"type":"message_delta","usage":{"input_tokens":20,"cache_read_input_tokens":980,"cache_creation_input_tokens":0}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
             r#"{"type":"message_stop"}"#,
         ];
         let chunks: Vec<_> = parse_sse(stream_from(&payloads))
@@ -329,8 +381,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(usage.len(), 1, "only the terminal usage is emitted");
-        assert_eq!(usage[0], (980, 20));
+        assert_eq!(usage.len(), 1, "exactly one usage chunk per turn");
+        assert_eq!(usage[0], (900, 150), "hit=cache_read, miss=creation+input");
         assert!(
             chunks
                 .iter()
@@ -339,16 +391,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_server_tool_message_delta_full_usage_not_duplicated() {
+        // Server-tool streams restate the full usage in message_delta; the
+        // restatement must not produce a second Usage chunk.
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":2679,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10682,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":510}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        let usage: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| matches!(chunk, ProviderChunk::Usage { .. }))
+            .collect();
+        assert_eq!(usage.len(), 1, "message_start usage only, no duplicate");
+    }
+
+    #[tokio::test]
     async fn test_tool_use_blocks_emit_tool_call_chunks() {
         // content_block_start(tool_use) + input_json_delta fragments +
         // content_block_stop flush one ToolCall chunk with parsed arguments.
         let payloads = [
-            r#"{"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}"#,
             r#"{"type":"content_block_stop","index":0}"#,
-            r#"{"type":"message_delta","usage":{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":5}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":89}}"#,
             r#"{"type":"message_stop"}"#,
         ];
         let chunks: Vec<_> = parse_sse(stream_from(&payloads))
@@ -413,5 +485,91 @@ mod tests {
                 .iter()
                 .any(|chunk| matches!(chunk, ProviderChunk::Text { text } if text == "ok"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_truncated_stream_flushes_open_tool_blocks_at_message_stop() {
+        // A stream cut before content_block_stop still flushes the
+        // accumulated tool call at message_stop instead of silently dropping
+        // it (truncated arguments surface as BadFrame per tool_call_chunk).
+        let payloads = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_3","name":"bash"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let result: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        assert!(
+            result.iter().any(|chunk| matches!(
+                chunk,
+                Ok(ProviderChunk::ToolCall {
+                    tool_name,
+                    arguments,
+                    ..
+                }) if tool_name == "bash" && *arguments == serde_json::json!({"cmd": "ls"})
+            )),
+            "open tool block flushed at message_stop, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_without_start_is_dropped() {
+        // An input_json_delta for an index with no preceding tool_use
+        // content_block_start must not create a nameless accumulator; the
+        // fragment is dropped instead of flushing a zombie tool call.
+        let payloads = [
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, ProviderChunk::ToolCall { .. })),
+            "no zombie tool call from delta-without-start, got {chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_interleaved_tool_blocks_accumulate_independently() {
+        // Interleaved blocks (start 0, start 1, delta 0, delta 1, stop 0,
+        // stop 1) accumulate per index and flush with their own arguments.
+        let payloads = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"read"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_b","name":"edit"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"b.rs\",\""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"old\":\"x\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        let calls: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ProviderChunk::ToolCall {
+                    call_id, arguments, ..
+                } => Some((call_id.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "both interleaved calls flush, got {calls:?}"
+        );
+        assert!(calls.contains(&("toolu_a".to_owned(), serde_json::json!({"path": "a.rs"}))));
+        assert!(calls.contains(&(
+            "toolu_b".to_owned(),
+            serde_json::json!({"path": "b.rs", "old": "x"})
+        )));
     }
 }

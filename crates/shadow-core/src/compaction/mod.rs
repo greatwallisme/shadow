@@ -127,6 +127,12 @@ pub struct CompactionOutcome {
     pub messages: Vec<ChatMessage>,
     /// The preserved file state.
     pub file_state: FileState,
+    /// Whether the generating request must go out with `skip_cache_write`
+    /// (fork generators reusing the parent prefix). The fork integration
+    /// reads this when building its one-shot provider request, so the
+    /// anti-pollution contract travels with the outcome instead of relying
+    /// on each generator remembering it (contract 027).
+    pub skip_cache_write: bool,
 }
 
 /// Generates a compaction summary from the conversation.
@@ -279,8 +285,8 @@ impl Compactor {
         {
             kept.push(system.clone());
         }
-        let tail_start = messages.len().saturating_sub(2).max(system_end(messages));
-        kept.extend_from_slice(&messages[tail_start.min(messages.len())..]);
+        let tail_start = tail_start(messages);
+        kept.extend_from_slice(&messages[tail_start..]);
         let tokens_after = estimate_tokens_messages(&kept);
         CompactionOutcome {
             strategy: CompactionStrategy::Micro,
@@ -288,6 +294,8 @@ impl Compactor {
             tokens_after,
             messages: kept,
             file_state: FileState::default(),
+            // Micro-compaction issues no provider request.
+            skip_cache_write: false,
         }
     }
 
@@ -318,7 +326,10 @@ impl Compactor {
         // Full compaction: the generator (a fork subagent in production)
         // reuses the parent prefix; the one-shot request must not write a
         // cache tail (anti-pollution). The async mutex is held across the
-        // await: at most one compaction round runs at a time.
+        // await: at most one compaction round runs at a time. The generator's
+        // anti-pollution flag travels on the outcome so the fork integration
+        // applies it when building the one-shot provider request.
+        let skip_cache_write = self.generator.skip_cache_write();
         let summary = self
             .generator
             .generate(messages, SUMMARY_CAP_TOKENS)
@@ -331,6 +342,7 @@ impl Compactor {
             CompactionStrategy::Full,
             file_state,
             tokens_before,
+            skip_cache_write,
         ))
     }
 
@@ -351,6 +363,8 @@ impl Compactor {
                     CompactionStrategy::SessionMemory,
                     file_state,
                     tokens_before,
+                    // The disk summary issues no provider request.
+                    false,
                 )
             })
     }
@@ -361,6 +375,7 @@ impl Compactor {
         strategy: CompactionStrategy,
         file_state: &FileState,
         tokens_before: u64,
+        skip_cache_write: bool,
     ) -> CompactionOutcome {
         let mut messages = Vec::new();
         messages.push(ChatMessage::text(
@@ -384,6 +399,9 @@ impl Compactor {
             tokens_after,
             messages,
             file_state: file_state.clone(),
+            // Consumed from the generator so the fork integration reads the
+            // anti-pollution flag from the outcome (contract 027).
+            skip_cache_write,
         }
     }
 
@@ -428,6 +446,21 @@ pub fn notify_compaction(diagnostics: &mut CacheDiagnostics) {
 /// The index after any leading system messages.
 fn system_end(messages: &[ChatMessage]) -> usize {
     messages.iter().take_while(|m| m.role == "system").count()
+}
+
+/// The tail-start index for micro-compaction: at least the last two
+/// messages, advanced past any `role: "tool"` run so that a kept tool result
+/// is never separated from the assistant `tool_calls` message that announced
+/// it (an orphaned tool message is rejected by the provider APIs with a 400).
+fn tail_start(messages: &[ChatMessage]) -> usize {
+    let mut start = messages.len().saturating_sub(2).max(system_end(messages));
+    while messages
+        .get(start)
+        .is_some_and(|message| message.role == "tool")
+    {
+        start += 1;
+    }
+    start.min(messages.len())
 }
 
 /// Estimates the token count of a string (4 chars/token approximation).

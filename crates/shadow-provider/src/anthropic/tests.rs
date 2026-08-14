@@ -201,6 +201,37 @@ async fn test_warmup_failure_fallback() {
     assert!(body.get("model").is_some());
 }
 
+#[tokio::test]
+async fn test_failed_warmup_releases_latch_for_config_retry() {
+    // A failed warm-up must release the latch: the user correcting the
+    // thinking/effort configuration and retrying is the expected recovery —
+    // a failed attempt never established a warmed prefix to protect.
+    let config = AnthropicConfig {
+        base_url: "http://127.0.0.1:1".to_owned(),
+        thinking: true,
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let _error = provider
+        .warm_up(&system_and_two_turns())
+        .await
+        .expect_err("first warm-up fails against a closed port");
+    assert!(
+        provider.latch_snapshot().is_none(),
+        "latch released on failure"
+    );
+    // A changed configuration latches cleanly after the failure.
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: false,
+            effort: None,
+        })
+        .expect("corrected config latches after failed warm-up");
+}
+
 #[test]
 fn test_max_tokens_zero_warmup_body() {
     let provider = provider();
@@ -325,4 +356,48 @@ fn test_tool_messages_map_to_anthropic_blocks() {
     assert_eq!(result_blocks[0]["type"], "tool_result");
     assert_eq!(result_blocks[0]["tool_use_id"], "call-9");
     assert_eq!(result_blocks[0]["content"], "file contents here");
+}
+
+#[test]
+fn test_parallel_tool_results_merge_into_single_user_message() {
+    // The Messages API tool contract: ALL tool_result blocks for one
+    // assistant turn ride in ONE user message. A parallel tool turn yields
+    // consecutive role:"tool" messages; the mapping must merge them instead
+    // of emitting consecutive separate user messages (an API 400).
+    let provider = provider();
+    let tool_call = |id: &str, name: &str| crate::provider::ToolCall {
+        id: id.to_owned(),
+        r#type: "function".to_owned(),
+        function: crate::provider::ToolCallFunction {
+            name: name.to_owned(),
+            arguments: "{}".to_owned(),
+        },
+    };
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "read both files"),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![tool_call("call-a", "read"), tool_call("call-b", "read")],
+        ),
+        ChatMessage::tool_result("call-a", "contents a"),
+        ChatMessage::tool_result("call-b", "contents b"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    // user, assistant(tool_use x2), user(tool_result x2) = 3 messages total.
+    assert_eq!(messages.len(), 3, "merged: {messages:?}");
+    let result = messages.last().expect("result message");
+    assert_eq!(result["role"], "user");
+    let blocks = result["content"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2, "both results in one message");
+    assert_eq!(blocks[0]["tool_use_id"], "call-a");
+    assert_eq!(blocks[1]["tool_use_id"], "call-b");
+    // No two consecutive user messages anywhere in the mapping.
+    for pair in messages.windows(2) {
+        assert!(
+            !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
+            "consecutive user messages: {messages:?}"
+        );
+    }
 }

@@ -8,9 +8,7 @@ use shadow_provider::{
     ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError, Streaming,
 };
 
-use super::{
-    RestrictedGate, SubagentRuntime, SubagentSpec, TaskRunner, cap_result, result_message,
-};
+use super::{RestrictedGate, SubagentRuntime, SubagentSpec, TaskRunner, result_message};
 use crate::tools::{PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry};
 
 /// A scripted provider echoing the last user message as assistant text.
@@ -113,21 +111,23 @@ async fn test_subagent_stop_event() {
 
 #[test]
 fn test_result_capped_1000() {
-    // 5000 chars approximates 1250 tokens; the cap must truncate.
+    // 5000 chars approximates 1250 tokens; the shared budget must truncate
+    // the final text.
     let long = "x".repeat(5000);
-    let capped = cap_result(&long);
-    // (1000 - 100) tokens * 4 chars/token = 3600 chars + "..." suffix.
-    assert_eq!(capped.chars().count(), 3603);
-    assert!(capped.ends_with("..."));
-    // A short result passes through unchanged.
-    assert_eq!(cap_result("short"), "short");
+    let capped = super::ResultBudget::new().cap_string(long);
+    // (1000 - 100) tokens * 4 chars/token = 3600 chars.
+    assert_eq!(capped.chars().count(), 3600);
+    // A short result passes through with the budget barely consumed.
+    let mut budget = super::ResultBudget::new();
+    let short = budget.cap_string("short".to_owned());
+    assert_eq!(short, "short");
 }
 
 #[test]
 fn test_event_text_capped_to_result_budget() {
     // The event stream cannot bypass the 1000-token result cap: TextDelta
     // payloads past the budget are dropped (contract 026 — the result never
-    // re-enters the parent uncapped, on any surface).
+    // re-ents the parent uncapped, on any surface).
     let over = "y".repeat(5000);
     let mut events = vec![shadow_protocol::Event {
         seq: 1,
@@ -138,8 +138,8 @@ fn test_event_text_capped_to_result_budget() {
             text: over,
         },
     }];
-    let mut budget = 900 * 4;
-    super::cap_event_text(&mut events, &mut budget);
+    let mut budget = super::ResultBudget::new();
+    budget.cap_events(&mut events);
     let clipped = events[0]
         .kind
         .text_delta_text()
@@ -155,12 +155,64 @@ fn test_event_text_capped_to_result_budget() {
             text: "more".to_owned(),
         },
     }];
-    super::cap_event_text(&mut second, &mut budget);
+    budget.cap_events(&mut second);
     let later = second[0]
         .kind
         .text_delta_text()
         .expect("test constructs a TextDelta event");
     assert!(later.is_empty(), "budget exhausted: later delta dropped");
+}
+
+#[test]
+fn test_error_and_tool_payloads_share_result_budget() {
+    // Error messages and tool-call arguments are parent-visible payloads:
+    // they draw from the SAME budget as the text deltas and final text, so a
+    // large error trace cannot bypass the cap (contract 026).
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::Error {
+            kind: "tool".to_owned(),
+            message: "e".repeat(5000),
+        },
+    }];
+    let mut budget = super::ResultBudget::new();
+    budget.cap_events(&mut events);
+    if let EventKind::Error { message, .. } = &events[0].kind {
+        assert_eq!(message.chars().count(), 3600, "error text capped");
+    } else {
+        assert!(
+            matches!(&events[0].kind, EventKind::Error { .. }),
+            "test constructs an Error event"
+        );
+    }
+    // With the budget spent, the final text gets nothing.
+    let final_text = budget.cap_string("result".to_owned());
+    assert!(final_text.is_empty(), "final text shares the spent budget");
+}
+
+#[test]
+fn test_events_and_final_text_share_one_budget() {
+    // Combined re-entry (events + final text) never exceeds the single
+    // 1000-token budget: half spent on deltas leaves half for the result.
+    let mut budget = super::ResultBudget::new();
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 0,
+            text: "d".repeat(1800),
+        },
+    }];
+    budget.cap_events(&mut events);
+    let final_text = budget.cap_string("r".repeat(5000));
+    assert_eq!(
+        final_text.chars().count(),
+        1800,
+        "only the other half remains"
+    );
 }
 
 #[test]

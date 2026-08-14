@@ -233,7 +233,7 @@ fn flush_tool_fragments(
                 })?
             };
             Ok(ParsedChunk::Emit(ProviderChunk::ToolCall {
-                call_id: acc.id.unwrap_or_else(|| format!("call-{index}")),
+                call_id: acc.id.unwrap_or_else(|| format!("call_{index}")),
                 tool_name: acc.name,
                 arguments: args,
             }))

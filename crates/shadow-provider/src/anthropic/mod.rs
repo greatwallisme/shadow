@@ -369,7 +369,10 @@ impl AnthropicProvider {
     /// The warm-up shares the system + tools prefix with subsequent requests
     /// and carries the same thinking/effort configuration; a mismatched
     /// follow-up is rejected by the latch. On failure the provider falls back
-    /// to un-warmed requests and the error enters the event stream.
+    /// to un-warmed requests, the error enters the event stream, and the
+    /// latch is released — a failed attempt must not pin the configuration
+    /// (the user correcting thinking/effort and retrying is the expected
+    /// recovery, not a cache-breaking flip).
     ///
     /// # Errors
     ///
@@ -398,6 +401,11 @@ impl AnthropicProvider {
             }
             Err(error) => {
                 *state = WarmupState::Failed;
+                // Release the latch: no warmed prefix exists to protect, and
+                // keeping it would reject the corrected-config retry.
+                if let Ok(mut latch) = self.latch.lock() {
+                    *latch = None;
+                }
                 Err(error)
             }
         }
@@ -489,18 +497,25 @@ fn map_messages<'a>(
     options: CacheControlOptions,
 ) -> Vec<Value> {
     let mut mapped: Vec<Value> = Vec::new();
+    // Tool results for one assistant turn are merged into a single user
+    // message (the Messages API tool contract): a parallel tool turn yields
+    // consecutive `role: "tool"` messages that must become one message with
+    // one `tool_result` block per call.
+    let mut pending_tool_results: Vec<Value> = Vec::new();
     for message in messages {
         if message.role == "tool" {
-            // Tool results are user-role tool_result blocks keyed by call id.
-            mapped.push(json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": message.content.clone().unwrap_or_default(),
-                }],
+            pending_tool_results.push(json!({
+                "type": "tool_result",
+                "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                "content": message.content.clone().unwrap_or_default(),
             }));
             continue;
+        }
+        if !pending_tool_results.is_empty() {
+            mapped.push(json!({
+                "role": "user",
+                "content": std::mem::take(&mut pending_tool_results),
+            }));
         }
         if let Some(tool_calls) = &message.tool_calls {
             // An assistant message announcing tool invocations: optional text
@@ -526,6 +541,12 @@ fn map_messages<'a>(
         mapped.push(json!({
             "role": message.role.as_str(),
             "content": [{ "type": "text", "text": message.content.clone().unwrap_or_default() }],
+        }));
+    }
+    if !pending_tool_results.is_empty() {
+        mapped.push(json!({
+            "role": "user",
+            "content": pending_tool_results,
         }));
     }
     // Place the marker: last message normally; second-to-last under

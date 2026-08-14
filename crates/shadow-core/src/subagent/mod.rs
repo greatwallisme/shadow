@@ -9,12 +9,12 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use shadow_protocol::{Event, EventKind};
+use shadow_protocol::{Event, EventKind, ToolResultRef};
 use shadow_provider::{ChatMessage, Provider, ProviderChunk, ProviderError};
 use thiserror::Error;
 
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
-use crate::compaction::{CHARS_PER_TOKEN, truncate_chars};
+use crate::compaction::CHARS_PER_TOKEN;
 use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
 
 /// Result budget for a subagent's final text (contract 026): 1000 tokens,
@@ -259,17 +259,14 @@ impl SubagentRuntime {
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
         let max_turns = spec.max_turns.unwrap_or(1);
         let mut final_text = String::new();
-        // The result budget bounds every surface the parent can read: the
-        // injected final text AND the event stream (contract 026: the result
-        // never re-enters the parent conversation uncapped).
-        let budget_chars = RESULT_TOKEN_CAP
-            .saturating_sub(WRAPPER_RESERVE_TOKENS)
-            .saturating_mul(CHARS_PER_TOKEN as usize);
-        let mut event_text_budget = budget_chars;
+        // ONE result budget bounds every surface the parent can read — the
+        // event stream payloads AND the injected final text share it, so the
+        // combined re-entry never exceeds the 1000-token cap (contract 026).
+        let mut budget = ResultBudget::new();
         for _ in 0..max_turns {
             match child.run_turn().await {
                 Ok(mut turn_events) => {
-                    cap_event_text(&mut turn_events, &mut event_text_budget);
+                    budget.cap_events(&mut turn_events);
                     events.extend(turn_events);
                     final_text = child
                         .messages()
@@ -285,40 +282,75 @@ impl SubagentRuntime {
                 Err(error) => return Err(SubagentError::Failed(error.to_string())),
             }
         }
-        Ok(final_text)
+        Ok(budget.cap_string(final_text))
     }
 }
 
-/// Bounds the assistant text carried by `TextDelta` events to the remaining
-/// result budget: deltas past the budget are dropped (the injected final text
-/// is capped separately by [`cap_result`]), so the event stream cannot bypass
-/// the 1000-token result cap (contract 026).
-fn cap_event_text(events: &mut [Event], budget: &mut usize) {
-    for event in events {
-        if let EventKind::TextDelta { text, .. } = &mut event.kind {
-            if *budget == 0 {
-                text.clear();
-                continue;
-            }
-            if text.chars().count() > *budget {
-                let kept: String = text.chars().take(*budget).collect();
-                *text = kept;
-                *budget = 0;
-            } else {
-                *budget -= text.chars().count();
+/// The single 1000-token result budget shared by every surface a subagent
+/// result reaches in the parent: event payloads of all kinds (text deltas,
+/// tool arguments, tool results, error messages) and the injected final
+/// text. Text past the remaining budget is truncated; the cap reserves
+/// wrapper tokens so the parent's surrounding framing stays within budget.
+struct ResultBudget {
+    remaining_chars: usize,
+}
+
+impl ResultBudget {
+    /// The full budget: `(cap - reserve) * chars-per-token`.
+    fn new() -> Self {
+        Self {
+            remaining_chars: RESULT_TOKEN_CAP
+                .saturating_sub(WRAPPER_RESERVE_TOKENS)
+                .saturating_mul(CHARS_PER_TOKEN as usize),
+        }
+    }
+
+    /// Takes text through the budget, truncating to what remains.
+    fn take(&mut self, text: &mut String) {
+        if self.remaining_chars == 0 {
+            text.clear();
+            return;
+        }
+        if text.chars().count() > self.remaining_chars {
+            let kept: String = text.chars().take(self.remaining_chars).collect();
+            *text = kept;
+            self.remaining_chars = 0;
+        } else {
+            self.remaining_chars -= text.chars().count();
+        }
+    }
+
+    /// Caps every text-bearing event payload (all event kinds, so a large
+    /// tool-call argument or error message cannot bypass the budget).
+    fn cap_events(&mut self, events: &mut [Event]) {
+        for event in events {
+            match &mut event.kind {
+                EventKind::TextDelta { text, .. }
+                | EventKind::ToolResult {
+                    reference: ToolResultRef::Inline(text),
+                    ..
+                } => self.take(text),
+                EventKind::ToolCall { arguments, .. } => {
+                    let mut rendered = arguments.to_string();
+                    self.take(&mut rendered);
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&rendered) {
+                        *arguments = parsed;
+                    } else if rendered.is_empty() {
+                        *arguments = serde_json::Value::Null;
+                    }
+                }
+                EventKind::Error { message, .. } => self.take(message),
+                _ => {}
             }
         }
     }
-}
 
-/// Caps a subagent result to the contract budget: 1000 tokens total including
-/// a 100-token wrapper reserve, at the shared chars-per-token approximation.
-#[must_use]
-pub fn cap_result(text: &str) -> String {
-    let budget_chars = RESULT_TOKEN_CAP
-        .saturating_sub(WRAPPER_RESERVE_TOKENS)
-        .saturating_mul(CHARS_PER_TOKEN as usize);
-    truncate_chars(text, budget_chars)
+    /// Caps the final injected text through the same shared budget.
+    fn cap_string(&mut self, text: String) -> String {
+        let mut owned = text;
+        self.take(&mut owned);
+        owned
+    }
 }
 
 /// Adapts [`SubagentRuntime`] to the `task` tool's [`SubagentRunner`] slot,
@@ -393,7 +425,8 @@ impl SubagentRunner for TaskRunner {
             if let Ok(mut sink) = events.lock() {
                 sink.extend(produced);
             }
-            Ok(cap_result(&result))
+            // `run` already capped the result through the shared budget.
+            Ok(result)
         })
     }
 }

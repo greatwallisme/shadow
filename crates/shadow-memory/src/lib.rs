@@ -383,6 +383,11 @@ pub struct DreamReport {
 /// the local-timezone date of `now`, not the UTC date (a user writing
 /// "yesterday" late in the evening in a western timezone would otherwise
 /// get the wrong absolute date).
+///
+/// The timezone is the machine's local zone — correct for the local CLI
+/// where dream passes run on the user's host. A remote-serve deployment
+/// (M4) must thread the *user's* timezone through explicitly instead of
+/// relying on this implicit resolution.
 #[must_use]
 pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
     let today = now.with_timezone(&chrono::Local).date_naive();
