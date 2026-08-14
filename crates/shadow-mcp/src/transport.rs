@@ -5,6 +5,7 @@
 //! [`crate::McpError::Transport`] and map to session error events.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -48,8 +49,14 @@ impl StdioTransport {
     /// Returns a transport error when the process cannot be spawned or its
     /// stdio pipes are unavailable.
     pub fn spawn(server: &str, argv: &[String]) -> Result<Self, McpError> {
-        let mut child = tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
+        let Some((program, program_args)) = argv.split_first() else {
+            return Err(McpError::Transport {
+                server: server.to_owned(),
+                message: "stdio server command array is empty".to_owned(),
+            });
+        };
+        let mut child = tokio::process::Command::new(program)
+            .args(program_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -100,14 +107,16 @@ impl StdioTransport {
         })?;
         loop {
             let mut line_buf = String::new();
-            let read =
-                self.stdout
-                    .read_line(&mut line_buf)
-                    .await
-                    .map_err(|e| McpError::Transport {
-                        server: server.to_owned(),
-                        message: format!("read failed: {e}"),
-                    })?;
+            let read = read_line_limited(&mut self.stdout, &mut line_buf)
+                .await
+                .map_err(|e| McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!("read failed: {e}"),
+                })?
+                .map_err(|message| McpError::Transport {
+                    server: server.to_owned(),
+                    message,
+                })?;
             if read == 0 {
                 return Err(McpError::Transport {
                     server: server.to_owned(),
@@ -123,7 +132,12 @@ impl StdioTransport {
                     server: server.to_owned(),
                     message: format!("malformed response: {e}"),
                 })?;
-            if response.id.as_u64() != Some(id) {
+            // A notification (no id) is not a response; skip it instead of
+            // failing the pending request.
+            let Some(response_id) = response.id.as_u64() else {
+                continue;
+            };
+            if response_id != id {
                 continue;
             }
             if let Some(error) = response.error {
@@ -219,20 +233,37 @@ impl JsonRpcTransport for HttpTransport {
 #[derive(Debug)]
 pub struct SseTransport {
     message_url: String,
-    responses: mpsc::Receiver<(u64, Result<Value, String>)>,
+    responses: mpsc::Receiver<(u64, Result<Value, McpError>)>,
     next_id: u64,
 }
 
 impl SseTransport {
-    /// Connects to `base_url`, discovering the message endpoint from the
-    /// initial SSE `endpoint` event, and spawns a background reader for the
-    /// response stream.
+    /// Connects to `base_url` (bounded by `timeout`), discovering the message
+    /// endpoint from the initial SSE `endpoint` event, and spawns a background
+    /// reader for the response stream.
     ///
     /// # Errors
     ///
-    /// Returns a transport error when the connection fails or the endpoint
-    /// event is not delivered.
-    pub async fn connect(server: &str, base_url: &str) -> Result<Self, McpError> {
+    /// Returns a transport error when the connection fails, the server stalls
+    /// past `timeout` before delivering the endpoint event, or the endpoint
+    /// event is malformed.
+    pub async fn connect(
+        server: &str,
+        base_url: &str,
+        timeout: Duration,
+    ) -> Result<Self, McpError> {
+        let connect = Self::connect_unbounded(server, base_url);
+        tokio::time::timeout(timeout, connect)
+            .await
+            .map_err(|_elapsed| McpError::Transport {
+                server: server.to_owned(),
+                message: format!(
+                    "{base_url}: SSE connect (endpoint event) timed out after {timeout:?}"
+                ),
+            })?
+    }
+
+    async fn connect_unbounded(server: &str, base_url: &str) -> Result<Self, McpError> {
         let (host, port, path) = parse_http_url(base_url)?;
         let mut stream = TcpStream::connect((host.as_str(), port))
             .await
@@ -309,9 +340,9 @@ impl SseTransport {
             if response_id != id {
                 continue;
             }
-            return result.map_err(|message| McpError::Transport {
+            return result.map_err(|error| McpError::Transport {
                 server: server.to_owned(),
-                message,
+                message: error.to_string(),
             });
         }
     }
@@ -349,12 +380,16 @@ fn extract_result(server: &str, text: &str) -> Result<Value, McpError> {
 
 /// Reads the initial SSE `endpoint` event and returns the message path.
 async fn read_endpoint_event(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
-    // Consume the HTTP response head first.
+    // Consume the HTTP response head first. A server that closes the socket
+    // mid-head (read == 0) is an error, not a byte to re-append forever.
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     let mut saw_head_end = false;
     while !saw_head_end {
-        reader.read(&mut byte).await.map_err(|e| e.to_string())?;
+        let read = reader.read(&mut byte).await.map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Err("server closed the connection before the HTTP head".to_owned());
+        }
         head.push(byte[0]);
         if head.ends_with(b"\r\n\r\n") {
             saw_head_end = true;
@@ -365,10 +400,11 @@ async fn read_endpoint_event(reader: &mut BufReader<TcpStream>) -> Result<String
     let mut data_line = String::new();
     loop {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
+        let n = match read_line_limited(reader, &mut line).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(oversized)) => return Err(oversized),
+            Err(e) => return Err(e.to_string()),
+        };
         if n == 0 {
             break;
         }
@@ -389,33 +425,93 @@ async fn read_endpoint_event(reader: &mut BufReader<TcpStream>) -> Result<String
     endpoint.ok_or_else(|| "server never sent an `endpoint` event".to_owned())
 }
 
-/// Background loop: parse SSE `data:` frames and forward matching responses.
+/// Upper bound on a single SSE/JSON-RPC line: a peer streaming an endless
+/// line without a newline must not grow client memory without limit.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads one newline-terminated line, erroring when a single line exceeds
+/// [`MAX_LINE_BYTES`] without a terminator. Only the bytes up to and including
+/// the newline are consumed, so following lines stay buffered for the next
+/// call.
+async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+) -> Result<Result<usize, String>, std::io::Error> {
+    let mut bytes = Vec::new();
+    loop {
+        // Copy out of the borrow before consuming, so the buffer slice does
+        // not overlap the consume call.
+        let (chunk, consume) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                // EOF: whatever remains is the final unterminated line.
+                let read = bytes.len();
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                return Ok(Ok(read));
+            }
+            match available.iter().position(|b| *b == b'\n') {
+                Some(newline) => (available[..=newline].to_vec(), newline + 1),
+                None => (available.to_vec(), available.len()),
+            }
+        };
+        let found_newline = consume <= chunk.len() && chunk.last() == Some(&b'\n');
+        bytes.extend_from_slice(&chunk);
+        reader.consume(consume);
+        if found_newline {
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            return Ok(Ok(bytes.len()));
+        }
+        if bytes.len() > MAX_LINE_BYTES {
+            return Ok(Err(format!(
+                "a single line exceeded {MAX_LINE_BYTES} bytes without a terminator"
+            )));
+        }
+    }
+}
+
+/// Background loop: parse SSE events (multi-line `data:` reassembled per the
+/// spec) and forward responses; a structured JSON-RPC error keeps its code so
+/// the caller classifies it as a protocol error, not a transport failure.
 async fn read_sse_loop(
     mut reader: BufReader<TcpStream>,
-    tx: mpsc::Sender<(u64, Result<Value, String>)>,
+    tx: mpsc::Sender<(u64, Result<Value, McpError>)>,
 ) {
+    let mut data_lines: Vec<String> = Vec::new();
     loop {
         let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
+        match read_line_limited(&mut reader, &mut line).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Err(_oversized)) => break,
+            Ok(Ok(_)) => {
                 let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
-                if let Some(data) = trimmed.strip_prefix("data:") {
-                    let text = data.trim();
-                    if let Ok(response) = serde_json::from_str::<RpcResponse>(text)
-                        && let Some(id) = response.id.as_u64()
-                    {
-                        let result = if let Some(error) = response.error {
-                            Err(format!("{} ({})", error.message, error.code))
-                        } else {
-                            response
-                                .result
-                                .ok_or_else(|| "response carried no result".to_owned())
-                        };
-                        if tx.send((id, result)).await.is_err() {
-                            break;
+                if trimmed.is_empty() {
+                    // Event boundary: reassemble the collected data lines.
+                    if !data_lines.is_empty() {
+                        let text = data_lines.join("\n");
+                        data_lines.clear();
+                        if let Ok(response) = serde_json::from_str::<RpcResponse>(&text) {
+                            let Some(id) = response.id.as_u64() else {
+                                continue;
+                            };
+                            let result = if let Some(error) = response.error {
+                                Err(McpError::Protocol {
+                                    server: String::new(),
+                                    code: error.code,
+                                    message: error.message,
+                                })
+                            } else {
+                                response.result.ok_or_else(|| McpError::Handshake {
+                                    server: String::new(),
+                                    message: "response carried no result".to_owned(),
+                                })
+                            };
+                            if tx.send((id, result)).await.is_err() {
+                                break;
+                            }
                         }
                     }
+                } else if let Some(data) = trimmed.strip_prefix("data:") {
+                    data_lines.push(data.trim().to_owned());
                 }
             }
         }
@@ -463,7 +559,7 @@ async fn post_json(server: &str, url: &str, body: &str) -> Result<String, McpErr
     Ok(body_part.to_owned())
 }
 
-/// Parses `http://host[:port]/path`.
+/// Parses `http://host[:port]/path`, including bracketed IPv6 literals.
 fn parse_http_url(url: &str) -> Result<(String, u16, String), McpError> {
     let rest = url
         .strip_prefix("http://")
@@ -475,14 +571,32 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), McpError> {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => match port.parse::<u16>() {
-            Ok(port) => (host.to_owned(), port),
-            Err(_) => (authority.to_owned(), 80),
-        },
-        None => (authority.to_owned(), 80),
+    let bad_port = |port: &str, error: std::num::ParseIntError| McpError::Transport {
+        server: url.to_owned(),
+        message: format!("invalid port `{port}` ({error})"),
     };
-    Ok((host, port, path))
+    // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((host, port)) = bracketed.split_once("]:") {
+            let parsed = port.parse::<u16>().map_err(|error| bad_port(port, error))?;
+            return Ok((host.to_owned(), parsed, path));
+        }
+        if let Some(host) = bracketed.strip_suffix(']') {
+            return Ok((host.to_owned(), 80, path));
+        }
+        return Err(McpError::Transport {
+            server: url.to_owned(),
+            message: format!("malformed host `{authority}`"),
+        });
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let parsed = port.parse::<u16>().map_err(|error| bad_port(port, error))?;
+            (host.to_owned(), Some(parsed))
+        }
+        None => (authority.to_owned(), None),
+    };
+    Ok((host, port.unwrap_or(80), path))
 }
 
 /// The wire protocol version advertised during `initialize`.

@@ -71,15 +71,37 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
         "ping" => Ok(json!({ "ok": true })),
         "agent.inject" => {
             let message = params.get("message").and_then(Value::as_str).unwrap_or("");
-            agent
-                .inject(message)
-                .map(|()| json!({ "ok": true }))
-                .map_err(|e| e.to_string())
+            if agent.is_cancelled() {
+                // Protocol (docs/protocol/protocol.md): inject after cancel is
+                // rejected until reset — the same semantics the SDK harness
+                // implements, so both transports of the shared wire contract
+                // behave identically.
+                Err("cannot inject after cancel; call reset first".to_owned())
+            } else {
+                agent
+                    .inject(message)
+                    .map(|()| json!({ "ok": true }))
+                    .map_err(|e| e.to_string())
+            }
         }
-        "agent.run" => match agent.run_turn().await {
-            Ok(events) => Ok(json!({ "ok": true, "events": events })),
-            Err(e) => Err(e.to_string()),
-        },
+        "agent.run" => {
+            if agent.is_cancelled() {
+                // A pre-cancelled run must not drive the provider: return the
+                // interrupt marker per the protocol, not a -32000 error.
+                Ok(json!({
+                    "ok": true,
+                    "events": [interrupt_event()],
+                }))
+            } else {
+                match agent.run_turn().await {
+                    Ok(events) => Ok(json!({ "ok": true, "events": events })),
+                    Err(shadow_core::agent::LoopError::Cancelled) => {
+                        Ok(json!({ "ok": false, "interrupted": true }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
         "agent.cancel" => {
             agent.cancel();
             Ok(json!({ "ok": true }))
@@ -100,6 +122,15 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
         })
         .to_string(),
     }
+}
+
+/// The interrupt-marker event reported for a run after cancel (protocol.md).
+fn interrupt_event() -> Value {
+    json!({
+        "turn_id": "interrupt",
+        "kind": "error",
+        "error": { "kind": "interrupted", "message": "turn cancelled by user" },
+    })
 }
 
 #[cfg(test)]
@@ -161,5 +192,57 @@ mod tests {
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32000);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_post_cancel_semantics_match_protocol() {
+        // After agent.cancel: run returns the interrupt marker without
+        // driving the provider, and inject is rejected until reset
+        // (protocol.md / cases.jsonl `inject-after-cancel-rejected`).
+        let mut agent = agent();
+        let cancel = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+        )
+        .await;
+        let value: serde_json::Value =
+            serde_json::from_str(&cancel).expect("cancel response is JSON");
+        assert_eq!(value["result"]["ok"], true);
+        let run = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&run).expect("run response is JSON");
+        assert_eq!(
+            value["result"]["ok"], true,
+            "a pre-cancelled run is ok:true with the interrupt marker: {value}"
+        );
+        assert_eq!(value["result"]["events"][0]["error"]["kind"], "interrupted");
+        let inject = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
+        )
+        .await;
+        let value: serde_json::Value =
+            serde_json::from_str(&inject).expect("inject response is JSON");
+        assert_eq!(
+            value["error"]["code"], -32000,
+            "inject after cancel is rejected: {value}"
+        );
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("cannot inject after cancel")),
+            "names the protocol message: {value}"
+        );
+        let reset = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":4,"method":"agent.reset"}"#,
+        )
+        .await;
+        let value: serde_json::Value =
+            serde_json::from_str(&reset).expect("reset response is JSON");
+        assert_eq!(value["result"]["ok"], true);
     }
 }

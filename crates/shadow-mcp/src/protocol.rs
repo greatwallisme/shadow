@@ -41,6 +41,9 @@ impl RpcRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RpcResponse {
     pub jsonrpc: String,
+    /// `null` when the message is a server-to-client notification (no id);
+    /// transports skip those instead of treating them as malformed.
+    #[serde(default)]
     pub id: Value,
     #[serde(default)]
     pub result: Option<Value>,

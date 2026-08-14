@@ -147,12 +147,15 @@ impl OpenAIProvider {
     /// Creates a provider from config.
     #[must_use]
     pub fn new(config: OpenAIProviderConfig) -> Self {
-        // Only connection establishment is bounded by the client: a completion
-        // may legitimately stream for minutes, and a stalled body is already
-        // bounded by the caller's per-chunk idle timeout, so a total request
-        // deadline here would abort every long stream mid-generation.
+        // Connection establishment AND the wait for response headers are
+        // bounded (a gateway that accepts the TCP connection but never sends
+        // headers must fail at request_timeout, not stall the turn). The body
+        // itself is not under a total deadline: a completion may legitimately
+        // stream for minutes, and each read may take up to request_timeout,
+        // so a flowing stream is never aborted mid-generation.
         let client = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
             .build()
             .expect("reqwest client builds");
         Self {
@@ -282,11 +285,17 @@ impl Provider for OpenAIProvider {
 }
 
 /// Builds a stable, model-scoped `prompt_cache_key` clamped to 64 characters.
+///
+/// The clamp is char-boundary safe: truncating at a fixed byte index would
+/// panic when the index lands inside a multi-byte UTF-8 character of a
+/// config-supplied model name.
 #[must_use]
 pub fn cache_key(model: &str) -> String {
-    let mut key = format!("shadow:{model}");
-    key.truncate(CACHE_KEY_MAX_CHARS);
-    key
+    let key = format!("shadow:{model}");
+    match key.char_indices().nth(CACHE_KEY_MAX_CHARS) {
+        Some((byte_index, _)) => key[..byte_index].to_owned(),
+        None => key,
+    }
 }
 
 #[cfg(test)]

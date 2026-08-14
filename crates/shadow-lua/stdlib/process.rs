@@ -3,119 +3,155 @@
 //! The only platform-specific branch in the stdlib: `cmd /C` on windows, `sh
 //! -c` elsewhere. Callers use the same API on every platform.
 
-use std::io::Read as _;
+use std::io::Read;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use mlua::{Lua, Table};
 
 use crate::sandbox::SandboxError;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+
+/// How often the child's exit status is polled while draining pipes.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Grace period for the pipe readers to observe EOF after a tree kill.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
 /// Installs the `shadow.process` module table (global tier only).
-pub(super) fn install(lua: &Lua) -> Result<Table, SandboxError> {
+///
+/// Both `run` and `run_with_timeout` bound execution by a wall-clock deadline,
+/// so a blocking subprocess cannot outlive the sandbox's own timeout (the
+/// instruction-hook watchdog cannot interrupt a native call).
+pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, SandboxError> {
     let process = lua.create_table()?;
     process.set(
         "run",
-        lua.create_function(|_lua, command: String| {
-            let output = run_shell(&command)?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                return Err(mlua::Error::RuntimeError(if detail.is_empty() {
-                    format!(
-                        "process exited with status {}",
-                        output.status.code().unwrap_or(-1)
-                    )
-                } else {
-                    format!(
-                        "process exited with status {}: {detail}",
-                        output.status.code().unwrap_or(-1)
-                    )
-                }));
-            }
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        })?,
+        lua.create_function(move |_lua, command: String| run(&command, sandbox_timeout))?,
     )?;
     process.set(
         "run_with_timeout",
         lua.create_function(|_lua, (command, timeout_secs): (String, f64)| {
-            run_shell_timeout(&command, timeout_secs)
+            run(&command, duration_from_secs(timeout_secs))
         })?,
     )?;
     Ok(process)
 }
 
-/// Runs `command` through the platform shell, capturing stdout/stderr.
-fn run_shell(command: &str) -> Result<std::process::Output, mlua::Error> {
-    let child = shell_command(command)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(mlua::Error::external)?;
-    child.wait_with_output().map_err(mlua::Error::external)
-}
-
-/// Runs `command` through the platform shell, aborting after `timeout_secs`.
+/// Runs `command` through the platform shell, aborting after `timeout`
+/// (`Duration::ZERO` = unbounded, matching `SandboxLimits::timeout`).
 ///
-/// The stdout/stderr pipes are drained by reader threads while the child runs,
-/// so a command that produces more than the pipe buffer finishes normally
-/// instead of blocking on a full pipe and being killed as a false timeout.
-fn run_shell_timeout(command: &str, timeout_secs: f64) -> Result<String, mlua::Error> {
+/// The whole call — child execution AND pipe draining — is bounded by the
+/// deadline: a backgrounded grandchild inherits the stdout pipe and would
+/// otherwise keep the reader threads blocked long after the shell exits. On
+/// timeout the whole process tree is killed, so pipe writers die and the
+/// readers observe EOF instead of wedging the sandbox.
+fn run(command: &str, timeout: Duration) -> Result<String, mlua::Error> {
+    let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
     let mut child = shell_command(command)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(mlua::Error::external)?;
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = pipe.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = pipe.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs.max(0.0));
+    // The child leads its own process group (see `shell_command`), so the
+    // group id is the child's pid even after the child itself is reaped.
+    let pgid = child.id();
+    let stdout_rx = spawn_reader(child.stdout.take());
+    let stderr_rx = spawn_reader(child.stderr.take());
+
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(mlua::Error::external)? {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             timed_out = true;
-            // Best-effort kill (the child may already be exiting); wait for the
-            // reaped status so the pipe-reader threads observe EOF.
-            let _ = child.kill();
-            let status = child.wait().map_err(mlua::Error::external)?;
-            break status;
+            kill_tree(pgid);
+            break child.wait().map_err(mlua::Error::external)?;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(POLL_INTERVAL);
     };
-    let stdout = stdout_reader
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
-    if timed_out {
+
+    let (stdout, stdout_late) = collect_reader(stdout_rx, deadline, pgid);
+    let (stderr, stderr_late) = collect_reader(stderr_rx, deadline, pgid);
+    if timed_out || stdout_late || stderr_late {
         return Err(mlua::Error::RuntimeError("process timed out".to_owned()));
     }
     if status.success() {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     } else {
         let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
-        Err(mlua::Error::RuntimeError(if detail.is_empty() {
-            format!("process exited with status {}", status.code().unwrap_or(-1))
-        } else {
-            format!(
-                "process exited with status {}: {detail}",
-                status.code().unwrap_or(-1)
-            )
-        }))
+        Err(exit_error(status.code(), &detail))
     }
+}
+
+/// Drains one pipe on a reader thread, reporting the buffer over a channel so
+/// the caller can bound how long it waits for EOF.
+fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> Option<Receiver<Vec<u8>>> {
+    let mut pipe = pipe?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        let _ = tx.send(buffer);
+    });
+    Some(rx)
+}
+
+/// Collects a reader's buffer, waiting at most until `deadline`. If the pipe
+/// is still open at the deadline (a surviving grandchild holds the write end),
+/// the tree is killed to force EOF; returns whether that late kill happened.
+fn collect_reader(
+    rx: Option<Receiver<Vec<u8>>>,
+    deadline: Option<Instant>,
+    pgid: u32,
+) -> (Vec<u8>, bool) {
+    let Some(rx) = rx else {
+        return (Vec::new(), false);
+    };
+    let budget = match deadline {
+        Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+        None => rx.recv().map_err(|recv_error| {
+            let _ = recv_error;
+            RecvTimeoutError::Disconnected
+        }),
+    };
+    match budget {
+        Ok(buffer) => (buffer, false),
+        Err(RecvTimeoutError::Timeout) => {
+            kill_tree(pgid);
+            let drained = rx.recv_timeout(DRAIN_GRACE);
+            match drained {
+                Ok(buffer) => (buffer, true),
+                Err(_) => (Vec::new(), true),
+            }
+        }
+        // The reader thread always sends before exiting, so a disconnect
+        // without a message means the thread died; treat as empty output.
+        Err(RecvTimeoutError::Disconnected) => (Vec::new(), false),
+    }
+}
+
+/// Builds a non-zero-exit error message, embedding stderr when present.
+fn exit_error(code: Option<i32>, detail: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(if detail.is_empty() {
+        format!("process exited with status {}", code.unwrap_or(-1))
+    } else {
+        format!(
+            "process exited with status {}: {detail}",
+            code.unwrap_or(-1)
+        )
+    })
+}
+
+/// Builds a finite duration from a script-supplied number of seconds, clamping
+/// negative / NaN / infinite values to zero so a hostile script cannot panic
+/// the host with an out-of-range `Duration`.
+fn duration_from_secs(secs: f64) -> Duration {
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    Duration::from_secs_f64(secs)
 }
 
 /// Builds the platform shell command for `command`.
@@ -130,6 +166,36 @@ fn shell_command(command: &str) -> std::process::Command {
     {
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(command);
+        // Run the shell in its own process group so a timeout can kill the
+        // whole tree — including backgrounded grandchildren that would
+        // otherwise keep the stdout pipe open and wedge the pipe readers.
+        cmd.process_group(0);
         cmd
+    }
+}
+
+/// Kills the process tree rooted at `pgid`, so pipe writers die and the reader
+/// threads reach EOF instead of blocking forever on a surviving grandchild.
+fn kill_tree(pgid: u32) {
+    #[cfg(unix)]
+    {
+        // The tree shares the child's process group (see `shell_command`), so
+        // a group-kill reaches every descendant, living or orphaned.
+        let pgid = pgid as i32;
+        // SAFETY: `libc::kill` only inspects the integer process-group id, and
+        // the group belongs to a child this host spawned; the id can only be
+        // recycled after the whole group was reaped, at which point it no
+        // longer designates our tree.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        // `cmd /C` may spawn its own children; taskkill /T removes the tree.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pgid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }

@@ -96,11 +96,13 @@ pub struct AgentDefinition {
 }
 
 impl AgentDefinition {
-    /// The effective permission mode (`ask` default).
+    /// The effective permission mode (`ask` default). Values are validated at
+    /// parse time, so the coercion here only covers a default-constructed
+    /// definition that skipped parsing.
     #[must_use]
     pub fn permission_mode(&self) -> &str {
         match self.permission_mode.as_str() {
-            "allow" | "never" => self.permission_mode.as_str(),
+            "allow" | "ask" | "never" => self.permission_mode.as_str(),
             _ => "ask",
         }
     }
@@ -187,11 +189,24 @@ pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentE
         .get("model")
         .cloned()
         .unwrap_or_else(|| "inherit".to_owned());
-    let permission_mode = fields
+    let permission_mode = match fields
         .get("permissionMode")
         .or_else(|| fields.get("permission_mode"))
-        .cloned()
-        .unwrap_or_else(|| "ask".to_owned());
+    {
+        Some(value) => {
+            // Validate at parse time so a typo (e.g. `nerver` for `never`)
+            // fails loudly instead of silently relaxing to `ask`.
+            if !matches!(value.as_str(), "allow" | "ask" | "never") {
+                return Err(AgentError::InvalidValue {
+                    path: path.to_path_buf(),
+                    field: "permissionMode".to_owned(),
+                    detail: format!("expected allow/ask/never, got `{value}`"),
+                });
+            }
+            value.clone()
+        }
+        None => "ask".to_owned(),
+    };
     let memory = match fields.get("memory") {
         Some(value) => match value.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => true,

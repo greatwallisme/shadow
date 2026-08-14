@@ -69,16 +69,25 @@ impl Skill {
 }
 
 /// True when `candidate` matches a gitignore-style scope `pattern`.
+///
+/// A bare prefix matches its entry, its subtree, and — per the documented
+/// gitignore convention — any same-named directory at ANY depth (`paths:
+/// [docs]` activates for `docs/guide.md` and for `src/docs/guide.md` alike).
 fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
     let pattern = pattern.trim_end_matches('/');
     if pattern.is_empty() {
         return false;
     }
-    // A bare prefix has no glob metacharacters: match the entry and its
-    // subtree (`docs` ⇒ `docs` and `docs/**`).
+    // A bare prefix has no glob metacharacters: match the entry, its subtree,
+    // and a same-named component at any depth.
     if !pattern.contains(['*', '?', '[', ']', '{', '}']) {
         let scope = Path::new(pattern);
-        return candidate == scope || candidate.starts_with(scope);
+        if candidate == scope || candidate.starts_with(scope) {
+            return true;
+        }
+        return candidate
+            .components()
+            .any(|component| component.as_os_str() == scope);
     }
     glob::Pattern::new(pattern).is_ok_and(|p| p.matches_path(candidate))
 }
@@ -166,11 +175,23 @@ fn frontmatter_open_len(content: &str) -> Option<usize> {
 }
 
 /// Finds the closing `---` line in the frontmatter body, returning its start
-/// offset and the terminator length (`\n` or `\r\n`).
+/// offset and the terminator length (`\n` or `\r\n`). A closing `---` on the
+/// final line without a trailing newline still closes the block.
 fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    rest.find("\n---\n")
-        .map(|pos| (pos, "\n---\n".len()))
-        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
+    if let Some(pos) = rest.find("\n---\n") {
+        return Some((pos, "\n---\n".len()));
+    }
+    if let Some(pos) = rest.find("\n---\r\n") {
+        return Some((pos, "\n---\r\n".len()));
+    }
+    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
+    // optional CR may precede the EOF).
+    let trimmed = rest.trim_end_matches('\r');
+    if trimmed.ends_with("\n---") {
+        let start = trimmed.len() - "\n---".len();
+        return Some((start, trimmed.len() - start));
+    }
+    None
 }
 
 /// Parses `key: value` frontmatter lines into metadata.
@@ -224,10 +245,20 @@ fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError>
 /// Parses a comma / bracket / space separated list.
 #[must_use]
 fn parse_list(value: &str) -> Vec<String> {
-    value
+    let inner = value
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim();
+    // Whitespace-separated entries need no commas at all (`[src lib]`).
+    if !inner.contains(',') {
+        return inner
+            .split_whitespace()
+            .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    inner
         .split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())

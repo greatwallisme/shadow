@@ -2,10 +2,12 @@
 //!
 //! The sandbox exposes exactly one whitelist entry point — the `shadow.*`
 //! table — and hides every dangerous standard global (`os`, `io`, `package`,
-//! `require`, `dofile`, `loadfile`, `load`, `debug`). Resource limits (memory
-//! ceiling, instruction-hook deadline, stack depth) bound every script. Plugin
-//! sources are trust-tiered: a project-tier sandbox only installs the safe
-//! whitelist modules, while a global-tier sandbox also gets the privileged ones.
+//! `require`, `dofile`, `loadfile`, `load`, `debug`, and the `print` escape to
+//! host stdout, which must route through `shadow.terminal.write`). Resource
+//! limits (memory ceiling, instruction-hook deadline, stack depth) bound every
+//! script. Plugin sources are trust-tiered: a project-tier sandbox only installs
+//! the safe whitelist modules, while a global-tier sandbox also gets the
+//! privileged ones.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,10 +60,17 @@ pub enum SandboxError {
     Path(String),
 }
 
+/// The instruction-hook timeout message, recognized so a deadline kill maps to
+/// `Limit` while genuine Lua runtime errors (nil index, `error(...)`) map to
+/// `Script`. The message is the sandbox's private sentinel, never produced by
+/// user scripts.
+const TIMEOUT_MESSAGE: &str = "script timed out";
+
 impl From<mlua::Error> for SandboxError {
     fn from(error: mlua::Error) -> Self {
         match error {
-            mlua::Error::MemoryError(message) | mlua::Error::RuntimeError(message) => {
+            mlua::Error::MemoryError(message) => Self::Limit(message),
+            mlua::Error::RuntimeError(message) if message == TIMEOUT_MESSAGE => {
                 Self::Limit(message)
             }
             other => Self::Script(other.to_string()),
@@ -106,7 +115,7 @@ impl LuaSandbox {
         let registrations = Arc::new(Mutex::new(Registrations::default()));
         let deadline = Arc::new(AtomicBool::new(false));
         let escalated = Arc::new(AtomicBool::new(false));
-        install_shadow(&lua, tier, &root, &registrations)?;
+        install_shadow(&lua, tier, &root, &registrations, &limits)?;
         if limits.memory_bytes > 0 {
             lua.set_memory_limit(limits.memory_bytes)?;
         }
@@ -298,16 +307,18 @@ fn install_shadow(
     tier: SandboxTier,
     root: &Path,
     registrations: &Arc<Mutex<Registrations>>,
+    limits: &SandboxLimits,
 ) -> Result<(), SandboxError> {
     let globals = lua.globals();
-    // Hide the system channels: scripts must go through `shadow.*`.
+    // Hide the system channels: scripts must go through `shadow.*`. `print` is
+    // removed too so host stdout is only reachable via `shadow.terminal.write`.
     for name in [
-        "os", "io", "package", "require", "dofile", "loadfile", "load", "debug",
+        "os", "io", "package", "require", "dofile", "loadfile", "load", "debug", "print",
     ] {
         globals.set(name, mlua::Nil)?;
     }
     let shadow = lua.create_table()?;
-    crate::stdlib::install_shadow_modules(lua, tier, root, &shadow)?;
+    crate::stdlib::install_shadow_modules(lua, tier, root, &shadow, limits)?;
     install_registrars(lua, &shadow, registrations)?;
     globals.set("shadow", shadow)?;
     Ok(())
@@ -411,15 +422,13 @@ fn install_hooks(
                         mlua::HookTriggers::new().every_nth_instruction(1),
                         move |_lua, _debug| {
                             if deadline_again.load(Ordering::Relaxed) {
-                                return Err(mlua::Error::RuntimeError(
-                                    "script timed out".to_owned(),
-                                ));
+                                return Err(mlua::Error::RuntimeError(TIMEOUT_MESSAGE.to_owned()));
                             }
                             Ok(mlua::VmState::Continue)
                         },
                     );
                 }
-                return Err(mlua::Error::RuntimeError("script timed out".to_owned()));
+                return Err(mlua::Error::RuntimeError(TIMEOUT_MESSAGE.to_owned()));
             }
             Ok(mlua::VmState::Continue)
         },

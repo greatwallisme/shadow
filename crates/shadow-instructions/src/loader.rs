@@ -83,15 +83,35 @@ pub struct InstructionDoc {
 
 impl InstructionDoc {
     /// True when `candidate` is inside the doc's declared path scope (an empty
-    /// scope matches everything).
+    /// scope matches everything). Scope semantics match `shadow-skills`:
+    /// gitignore-style globs (`src/**`), a bare prefix matching the entry and
+    /// its subtree at any depth.
     #[must_use]
     pub fn matches_scope(&self, candidate: &Path) -> bool {
         self.paths.is_empty()
             || self
                 .paths
                 .iter()
-                .any(|scope| candidate.starts_with(Path::new(scope)))
+                .any(|scope| path_matches(scope, candidate))
     }
+}
+
+/// True when `candidate` matches one scope pattern (gitignore-style).
+fn path_matches(scope: &str, candidate: &Path) -> bool {
+    let scope = scope.trim_end_matches('/');
+    if scope.is_empty() {
+        return false;
+    }
+    if !scope.contains(['*', '?', '[', ']', '{', '}']) {
+        let prefix = Path::new(scope);
+        if candidate == prefix || candidate.starts_with(prefix) {
+            return true;
+        }
+        return candidate
+            .components()
+            .any(|component| component.as_os_str() == prefix);
+    }
+    glob::Pattern::new(scope).is_ok_and(|pattern| pattern.matches_path(candidate))
 }
 
 /// The merged, precedence-resolved instruction set for one session.
@@ -384,7 +404,11 @@ fn expand_imports(
             continue;
         }
         if !in_fence && let Some(import) = line.strip_prefix("@import ") {
-            let target = base_dir.join(import.trim());
+            let joined = base_dir.join(import.trim());
+            // Canonicalize for the cycle check so equivalent spellings of the
+            // same file (`./a.md` vs `a.md`, or `..` segments) are recognized
+            // as a cycle instead of recursing to the depth cap.
+            let target = std::fs::canonicalize(&joined).unwrap_or(joined);
             if chain.contains(&target) {
                 return Err(InstructionError::ImportCycle { path: target });
             }

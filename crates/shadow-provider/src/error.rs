@@ -23,6 +23,11 @@ pub enum ProviderError {
     /// The stream ended without delivering a usage chunk.
     #[error("stream ended without usage")]
     MissingUsage,
+    /// A stream frame could not be parsed (e.g. truncated tool-call JSON);
+    /// distinct from an upstream-reported error so callers can tell a broken
+    /// stream apart from a server error payload.
+    #[error("malformed stream frame: {0}")]
+    BadFrame(String),
     /// The circuit breaker is open; the request was rejected before dispatch.
     #[error("circuit breaker open (cooling down)")]
     CircuitOpen,

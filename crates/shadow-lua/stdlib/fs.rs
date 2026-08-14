@@ -90,17 +90,23 @@ fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
 fn canonical_within(real_root: &Path, input: &Path) -> bool {
     let mut cursor = real_root.to_path_buf();
     for component in input.components() {
-        cursor.push(component.as_os_str());
-        match std::fs::symlink_metadata(&cursor) {
+        let candidate = cursor.join(component.as_os_str());
+        match std::fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // A symlink must resolve fully; a dangling symlink (which a
-                // later write would follow) is rejected, not skipped.
-                return match std::fs::canonicalize(&cursor) {
-                    Ok(real) => real.starts_with(real_root),
-                    Err(_) => false,
+                // Resolve the link and continue the walk from its real target,
+                // so a link that itself resolves in-bounds cannot hide an
+                // out-of-bounds entry beneath it (e.g. root/vendor/a -> real,
+                // with real/leak -> /etc). A dangling symlink (which a later
+                // write would follow) is rejected, not skipped.
+                let Ok(real) = std::fs::canonicalize(&candidate) else {
+                    return false;
                 };
+                if !real.starts_with(real_root) {
+                    return false;
+                }
+                cursor = real;
             }
-            Ok(_) => {}
+            Ok(_) => cursor = candidate,
             Err(_) => {
                 // The component does not exist; nothing beneath it can be a
                 // filesystem entry, so the verified in-bounds prefix stands.
@@ -108,7 +114,7 @@ fn canonical_within(real_root: &Path, input: &Path) -> bool {
             }
         }
     }
-    true
+    cursor.starts_with(real_root)
 }
 
 fn escape_error(input: &str) -> mlua::Error {

@@ -485,3 +485,84 @@ fn test_http_hook_kind_label() {
         "agent"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_signal_killed_hook_is_failure_not_success() {
+    // A hook that dies to a signal (exit code None) must surface as a failure
+    // so `FailedAbort` semantics can actually fire, not as a successful run.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Command(shell_argv("kill -9 $$")),
+        )
+        .failure(FailurePolicy::FailedAbort),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("dispatches");
+    assert!(
+        summary.has_errors(),
+        "signal-killed hook is an error: {:?}",
+        summary.executions
+    );
+    assert_eq!(
+        summary.decision,
+        HookDecision::Block,
+        "FailedAbort blocks on a crashed hook"
+    );
+}
+
+#[tokio::test]
+async fn test_empty_command_array_errors_not_panics() {
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(Vec::new()),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("dispatches without panicking");
+    assert!(
+        summary.has_errors(),
+        "empty argv is a failed hook: {:?}",
+        summary.executions
+    );
+}
+
+#[tokio::test]
+async fn test_hook_matcher_narrows_even_without_caller_candidate() {
+    // A tool-scoped hook (matching("read")) must NOT run when the caller
+    // supplies no candidate (e.g. a non-tool event dispatch): the hook's own
+    // matcher narrows instead of silently widening to match-everything.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Command(shell_argv("echo guard")),
+        )
+        .matching("read"),
+    ));
+    let narrowed = registry.hooks_for(HookEvent::PreToolUse, None);
+    assert!(
+        narrowed.is_empty(),
+        "matcher-scoped hook skips a candidate-less dispatch"
+    );
+    let matched = registry.hooks_for(HookEvent::PreToolUse, Some("read"));
+    assert_eq!(matched.len(), 1, "matching candidate still runs");
+    // An unscoped hook still runs for every dispatch.
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv("echo any")),
+    )));
+    assert_eq!(
+        registry.hooks_for(HookEvent::PreToolUse, None).len(),
+        1,
+        "only the unscoped hook runs without a candidate"
+    );
+}

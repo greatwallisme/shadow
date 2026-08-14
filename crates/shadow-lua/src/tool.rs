@@ -63,7 +63,16 @@ impl Tool for LuaTool {
             let text = match result {
                 mlua::Value::String(value) => value.to_string_lossy(),
                 mlua::Value::Nil => String::new(),
-                other => other.to_string().unwrap_or_default(),
+                // Structured results (tables, numbers, booleans) are
+                // JSON-serialized so the model receives usable data instead
+                // of Lua's `table: 0x…` pointer string.
+                other => {
+                    let fallback = other.to_string().unwrap_or_default();
+                    match self.sandbox.value_to_json(other) {
+                        Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
+                        Err(_) => fallback,
+                    }
+                }
             };
             Ok(ToolOutput::ok(text))
         })

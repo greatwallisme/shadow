@@ -137,22 +137,35 @@ pub fn compute_changes(
         .map(|(name, op)| ReloadChange {
             kind,
             op,
+            scope: classify_scope(kind, &name),
             name,
-            scope: classify_scope(kind),
         })
         .collect()
 }
 
-/// Classifies a change's reload scope.
+/// Classifies a change's reload scope (contract 019 作用域三分).
+///
+/// Permission keys apply to the next permission decision immediately. Settings
+/// keys split by name: security keys (`provider.*.api_key` etc.) and sandbox
+/// init require a restart; everything else (and every extension kind) hot
+/// reloads.
 #[must_use]
-pub fn classify_scope(kind: ReloadKind) -> ReloadScope {
+pub fn classify_scope(kind: ReloadKind, key: &str) -> ReloadScope {
     match kind {
         // Permission keys apply to the next permission decision immediately.
         ReloadKind::Permission => ReloadScope::Immediate,
-        // Security / provider keys require a restart; the caller marks those
-        // paths separately.
+        ReloadKind::Settings if requires_restart(key) => ReloadScope::Restart,
         _ => ReloadScope::HotReload,
     }
+}
+
+/// True when a settings key can only take effect after a restart: provider
+/// credentials (security keys) and sandbox initialization (contract 019).
+fn requires_restart(key: &str) -> bool {
+    let key = key.trim();
+    key.starts_with("provider.") && (key.ends_with(".api_key") || key.ends_with(".api_key_file"))
+        || key == "sandbox"
+        || key.starts_with("sandbox.")
 }
 
 /// The FNV-1a 64-bit hash used as an entry content fingerprint.
@@ -182,10 +195,9 @@ pub fn reload_skills(
         // The announced content is the name + description + body; fingerprint
         // the same fields as the SkillManager so a reload that only edits a
         // description is still detected as a change.
-        new_entries.push((
-            skill.name,
-            fingerprint(format!("{}|{}", skill.description, skill.body).as_bytes()),
-        ));
+        let fingerprint =
+            fingerprint(format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes());
+        new_entries.push((skill.name, fingerprint));
     }
     let changes = compute_changes(ReloadKind::Skill, old, &new_entries);
     Ok((new_entries, ReloadReport { changes }))

@@ -284,3 +284,109 @@ fn test_unknown_name_not_model_invocable() {
     );
     assert!(manager.model_can_invoke("known"));
 }
+
+#[test]
+fn test_project_skill_wins_over_global_same_name() {
+    // Discovery collects project dirs first, so the project tier wins for a
+    // same-name skill and its disable-model-invocation gate is honoured.
+    let (root, _guard) = temp_root();
+    let global_dir = root.join("global");
+    std::fs::create_dir_all(global_dir.join("review")).expect("global skill dir");
+    std::fs::write(
+        global_dir.join("review").join("SKILL.md"),
+        "---\nname: review\ndescription: global invocable\n---\nbody",
+    )
+    .expect("global skill writes");
+    let project_dir = root.join("proj");
+    std::fs::create_dir_all(project_dir.join(".shadow").join("skills").join("review"))
+        .expect("project skill dir");
+    std::fs::write(
+        project_dir
+            .join(".shadow")
+            .join("skills")
+            .join("review")
+            .join("SKILL.md"),
+        "---\nname: review\ndescription: project locked\ndisable-model-invocation: true\n---\nbody",
+    )
+    .expect("project skill writes");
+    let loader = crate::discovery::SkillLoader::new(&project_dir, &global_dir, true);
+    let (skills, errors) = loader.discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    let manager = crate::manager::SkillManager::new(skills);
+    let skill = manager.get("review").expect("skill resolves");
+    assert_eq!(
+        skill.description, "project locked",
+        "the project tier wins for a same-name skill"
+    );
+    assert!(
+        !manager.model_can_invoke("review"),
+        "the project gate is honoured, not bypassed by the global twin"
+    );
+}
+
+#[test]
+fn test_rename_reannounces_skill() {
+    // The fingerprint includes the name, so a frontmatter-only rename (same
+    // description and body) still re-announces the skill.
+    let skill = |name: &str| crate::skill::Skill {
+        name: name.to_owned(),
+        description: "same description".to_owned(),
+        when_to_use: None,
+        version: None,
+        allowed_tools: Vec::new(),
+        paths: Vec::new(),
+        user_invocable: true,
+        disable_model_invocation: false,
+        source_path: std::path::PathBuf::from("/tmp/SKILL.md"),
+        body: "same body".to_owned(),
+    };
+    let mut manager = crate::manager::SkillManager::new(vec![skill("greet")]);
+    let first = manager.inject_skill_listing();
+    assert_eq!(first.names, vec!["greet".to_owned()]);
+    let unchanged = manager.inject_skill_listing();
+    assert!(unchanged.names.is_empty(), "no change, no re-announce");
+    manager.replace(vec![skill("greeting")]);
+    let renamed = manager.inject_skill_listing();
+    assert_eq!(
+        renamed.names,
+        vec!["greeting".to_owned()],
+        "a rename re-announces under the new name"
+    );
+}
+
+#[test]
+fn test_frontmatter_close_at_eof_without_trailing_newline() {
+    // A SKILL.md whose closing `---` is the final line (no trailing newline)
+    // must parse instead of being rejected as missing frontmatter.
+    let content = "---\nname: x\ndescription: y\n---";
+    let skill = crate::skill::parse_skill(std::path::Path::new("/tmp/SKILL.md"), content)
+        .expect("parses without a trailing newline");
+    assert_eq!(skill.name, "x");
+    assert_eq!(skill.description, "y");
+    assert!(skill.body.is_empty(), "no body after the close");
+}
+
+#[test]
+fn test_bare_scope_matches_any_depth_and_space_list_parses() {
+    // `paths: [docs]` matches a docs dir at any depth (gitignore convention),
+    // and a space-separated list parses into separate patterns.
+    let skill = crate::skill::parse_skill(
+        std::path::Path::new("/tmp/SKILL.md"),
+        "---\nname: s\ndescription: d\npaths: [src lib]\n---\n",
+    )
+    .expect("parses");
+    assert_eq!(skill.paths, vec!["src".to_owned(), "lib".to_owned()]);
+    assert!(skill.active_for(std::path::Path::new("src/main.rs")));
+    assert!(skill.active_for(std::path::Path::new("lib/a.rs")));
+    assert!(!skill.active_for(std::path::Path::new("test.rs")));
+    let docs = crate::skill::parse_skill(
+        std::path::Path::new("/tmp/SKILL.md"),
+        "---\nname: d\ndescription: d\npaths: [docs]\n---\n",
+    )
+    .expect("parses");
+    assert!(docs.active_for(std::path::Path::new("docs/guide.md")));
+    assert!(
+        docs.active_for(std::path::Path::new("src/docs/guide.md")),
+        "a bare `docs` matches a docs dir at any depth"
+    );
+}

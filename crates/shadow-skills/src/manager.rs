@@ -71,8 +71,11 @@ impl SkillManager {
         let mut names = Vec::new();
         for skill in &self.skills {
             // The announced content is the name + description + body; any of
-            // them changing re-announces the skill.
-            let fingerprint = fingerprint(&format!("{}|{}", skill.description, skill.body));
+            // them changing (a rename included) re-announces the skill.
+            let fingerprint = fingerprint(&format!(
+                "{}|{}|{}",
+                skill.name, skill.description, skill.body
+            ));
             if self.sent.get(&skill.source_path).copied() == Some(fingerprint) {
                 continue;
             }

@@ -38,8 +38,12 @@ impl DebouncedWatcher {
             // pending list cannot grow unbounded.
             let mut batch_start: Option<Instant> = None;
             // Poll in small steps so a full batch flushes within `debounce` of
-            // its first event even while the filesystem keeps emitting.
-            let tick = debounce.min(Duration::from_millis(50));
+            // its first event even while the filesystem keeps emitting. The
+            // floor keeps a `ZERO` debounce from busy-spinning: recv_timeout(0)
+            // returns immediately, which would peg a core with no event.
+            let tick = debounce
+                .min(Duration::from_millis(50))
+                .max(Duration::from_millis(1));
             loop {
                 match event_rx.recv_timeout(tick) {
                     Ok(Ok(event)) => {

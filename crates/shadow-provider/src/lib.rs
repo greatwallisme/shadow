@@ -17,6 +17,7 @@ pub mod deepseek;
 pub mod error;
 pub mod openai;
 pub mod provider;
+pub mod sse_frame;
 
 pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
 pub use credential::{

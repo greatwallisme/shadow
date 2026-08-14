@@ -245,6 +245,7 @@ impl HookRunner {
                 context,
                 self.env.as_ref(),
                 &spec.allowed_env_vars,
+                spec.timeout,
                 self.agent_runner.as_deref(),
             ),
         )
@@ -289,13 +290,15 @@ impl HookRunner {
 }
 
 /// Runs one command kind to completion, returning its exit code, stdout and
-/// stderr.
+/// stderr. `timeout` is the hook's configured budget, applied to the HTTP
+/// client too so a per-hook timeout above the old 30s default is honoured.
 async fn run_command_kind(
     command: &HookCommand,
     event: HookEvent,
     context: &HookContext,
     env: &dyn EnvSource,
     allowed_env_vars: &[String],
+    timeout: std::time::Duration,
     agent_runner: Option<&dyn AgentHookRunner>,
 ) -> Result<(Option<i32>, String, String), HookError> {
     match command {
@@ -308,18 +311,29 @@ async fn run_command_kind(
                 &request.method,
                 &request.headers,
                 request.body.as_deref(),
-                std::time::Duration::from_secs(30),
+                timeout,
             )
             .await
             .map_err(|message| HookError::Http {
                 url: request.url.clone(),
                 message,
             })?;
-            Ok((
-                None,
-                format!("{} {}", response.status, response.body),
-                String::new(),
-            ))
+            // An HTTP status line carries the outcome; a non-2xx response is
+            // a failed hook, not a successful run.
+            let ok = response
+                .status
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|code| code.starts_with('2'));
+            let stdout = format!("{} {}", response.status, response.body);
+            if ok {
+                Ok((Some(0), stdout, String::new()))
+            } else {
+                Err(HookError::Http {
+                    url: request.url.clone(),
+                    message: format!("non-2xx response: {}", response.status),
+                })
+            }
         }
         HookCommand::Agent { name, prompt } => {
             let runner = agent_runner.ok_or(HookError::NoAgentRunner)?;
@@ -335,6 +349,10 @@ async fn run_command_kind(
 /// exit code 2 for `config_change` and the stdout decision contract. Stderr is
 /// never mixed into the stdout announcement (mixing would corrupt the JSON
 /// decision parse); it is surfaced only in the failure message.
+///
+/// A missing exit code means the hook process died to a signal (SIGSEGV /
+/// SIGKILL / SIGABRT) on unix, or was lost on windows: that is a failure, not
+/// a successful run, so `FailedAbort` semantics can actually fire.
 fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &str) -> HookStatus {
     if exit_code == Some(2) && event == HookEvent::ConfigChange {
         return HookStatus::Blocked;
@@ -347,7 +365,17 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
         }
     }
     match exit_code {
-        Some(0) | None => HookStatus::Ran { exit_code, stdout },
+        Some(0) => HookStatus::Ran { exit_code, stdout },
+        None => {
+            let detail = stderr.trim();
+            HookStatus::Failed {
+                message: if detail.is_empty() {
+                    "hook process died to a signal (no exit code)".to_owned()
+                } else {
+                    format!("hook process died to a signal (no exit code): {detail}")
+                },
+            }
+        }
         Some(code) => {
             let detail = stderr.trim();
             HookStatus::Failed {
@@ -419,9 +447,14 @@ async fn run_process(
     env: &dyn EnvSource,
     allowed_env_vars: &[String],
 ) -> Result<(Option<i32>, String, String), HookError> {
-    let mut command = Command::new(&argv[0]);
+    let Some((program, rest)) = argv.split_first() else {
+        return Err(HookError::CommandSpawn(
+            "hook command array is empty".to_owned(),
+        ));
+    };
+    let mut command = Command::new(program);
     command
-        .args(&argv[1..])
+        .args(rest)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -458,15 +491,22 @@ async fn run_process(
     });
     let mut child = command
         .spawn()
-        .map_err(|e| HookError::CommandSpawn(format!("{}: {e}", argv[0])))?;
+        .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;
+    // Write stdin on a separate task, concurrently with the drain below: a
+    // child that ignores stdin and floods stdout would otherwise deadlock the
+    // parent on the pipe buffer (parent blocked writing stdin, child blocked
+    // writing stdout) until the timeout kills both.
     if let Some(mut stdin) = child.stdin.take() {
-        // Best-effort: a hook that already exited fails the write harmlessly.
-        let _ = stdin.write_all(context_json.to_string().as_bytes()).await;
+        let payload = context_json.to_string();
+        tokio::spawn(async move {
+            // Best-effort: a hook that already exited fails the write harmlessly.
+            let _ = stdin.write_all(payload.as_bytes()).await;
+        });
     }
     let output = child
         .wait_with_output()
         .await
-        .map_err(|e| HookError::CommandSpawn(format!("{}: {e}", argv[0])))?;
+        .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok((output.status.code(), stdout, stderr))
@@ -505,6 +545,7 @@ impl AsyncTask {
                 &context,
                 env,
                 &self.allowed_env_vars,
+                self.timeout,
                 self.agent_runner.as_deref(),
             ),
         )

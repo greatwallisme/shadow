@@ -45,6 +45,15 @@ pub async fn request(
         payload.len()
     );
     for (name, value) in headers {
+        // The framing headers are already set from the actual request; a hook
+        // config repeating them would emit duplicate/conflicting values on the
+        // wire (two Content-Lengths are rejected by RFC-compliant servers).
+        let managed = ["host", "content-length", "connection"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        if managed {
+            continue;
+        }
         let _ = write!(request_head, "{name}: {value}\r\n");
     }
     request_head.push_str("\r\n");
@@ -83,8 +92,8 @@ pub async fn request(
     })
 }
 
-/// Parses `http(s)://host[:port]/path` into connect parts. Port 80/443 is
-/// defaulted; TLS is not attempted (hook endpoints are plaintext in v1).
+/// Parses `http://host[:port]/path` into connect parts, including bracketed
+/// IPv6 literals. TLS is not attempted (hook endpoints are plaintext in v1).
 fn parse_url(url: &str) -> Result<(String, u16, String), String> {
     let rest = url
         .strip_prefix("http://")
@@ -93,12 +102,26 @@ fn parse_url(url: &str) -> Result<(String, u16, String), String> {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
     };
+    // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((host, port)) = bracketed.split_once("]:") {
+            return Ok((host.to_owned(), parse_port(port, url)?, path));
+        }
+        if let Some(host) = bracketed.strip_suffix(']') {
+            return Ok((host.to_owned(), 80, path));
+        }
+        return Err(format!("{url}: malformed host `{authority}`"));
+    }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => match port.parse::<u16>() {
-            Ok(port) => (host.to_owned(), port),
-            Err(_) => (authority.to_owned(), 80),
-        },
-        None => (authority.to_owned(), 80),
+        Some((host, port)) => (host, Some(parse_port(port, url)?)),
+        None => (authority, None),
     };
-    Ok((host, port, path))
+    Ok((host.to_owned(), port.unwrap_or(80), path))
+}
+
+/// Parses a port, surfacing a clear error instead of silently keeping the
+/// malformed authority as the hostname.
+fn parse_port(port: &str, url: &str) -> Result<u16, String> {
+    port.parse::<u16>()
+        .map_err(|error| format!("{url}: invalid port `{port}` ({error})"))
 }

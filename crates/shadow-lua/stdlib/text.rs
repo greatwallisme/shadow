@@ -57,11 +57,39 @@ pub(super) fn install_glob(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, Sand
     glob.set(
         "expand",
         lua.create_function(move |_lua, pattern: String| {
+            // Reject absolute / parent-traversal patterns up front, matching
+            // `shadow.fs`, so the traversal itself never leaves the root.
+            let escapes = std::path::Path::new(&pattern)
+                .components()
+                .any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::RootDir
+                            | std::path::Component::ParentDir
+                            | std::path::Component::Prefix(_)
+                    )
+                });
+            if escapes {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "path `{pattern}` escapes the sandbox root"
+                )));
+            }
             let full = root.as_ref().join(&pattern);
+            let real_root = std::fs::canonicalize(root.as_ref()).map_err(|e| {
+                mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}"))
+            })?;
             let mut matches = Vec::new();
             for entry in glob::glob(&full.to_string_lossy()).map_err(mlua::Error::external)? {
-                if let Ok(path) = entry
-                    && let Ok(relative) = path.strip_prefix(root.as_ref())
+                let Ok(path) = entry else { continue };
+                let Ok(relative) = path.strip_prefix(root.as_ref()) else {
+                    continue;
+                };
+                // The glob walker follows symlinks while listing literal
+                // components, so a link inside the root can point outside it.
+                // Only keep a match whose real path stays under the root, so
+                // the boundary holds through links.
+                if let Ok(real) = std::fs::canonicalize(&path)
+                    && real.starts_with(&real_root)
                 {
                     matches.push(relative.to_string_lossy().into_owned());
                 }

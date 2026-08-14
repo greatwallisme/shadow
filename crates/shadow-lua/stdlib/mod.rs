@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use mlua::{Lua, Table};
 
-use crate::sandbox::{SandboxError, SandboxTier};
+use crate::sandbox::{SandboxError, SandboxLimits, SandboxTier};
 
 /// Installs every tier-appropriate module into the `shadow` table.
 pub(crate) fn install_shadow_modules(
@@ -30,6 +30,7 @@ pub(crate) fn install_shadow_modules(
     tier: SandboxTier,
     root: &Path,
     shadow: &Table,
+    limits: &SandboxLimits,
 ) -> Result<(), SandboxError> {
     let root = Arc::new(root.to_path_buf());
     shadow.set("fs", fs::install(lua, &root)?)?;
@@ -45,8 +46,11 @@ pub(crate) fn install_shadow_modules(
     shadow.set("compression", text::install_compression(lua)?)?;
     shadow.set("os", util::install_os(lua)?)?;
     if tier == SandboxTier::Global {
-        shadow.set("process", process::install(lua)?)?;
-        shadow.set("http", http::install(lua)?)?;
+        // The privileged modules are bounded by the sandbox timeout too, so a
+        // blocking subprocess or HTTP call cannot outlive the script deadline
+        // (the instruction-hook watchdog cannot interrupt a native call).
+        shadow.set("process", process::install(lua, limits.timeout)?)?;
+        shadow.set("http", http::install(lua, limits.timeout)?)?;
     }
     Ok(())
 }

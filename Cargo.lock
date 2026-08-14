@@ -1644,6 +1644,7 @@ dependencies = [
 name = "shadow-instructions"
 version = "0.1.0"
 dependencies = [
+ "glob",
  "thiserror 1.0.69",
 ]
 
@@ -1655,6 +1656,7 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
+ "libc",
  "mlua",
  "regex",
  "serde",

@@ -123,6 +123,98 @@ fn test_shadow_fs_symlink_escape_rejected() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_shadow_fs_nested_symlink_escape_rejected() {
+    // A symlink chain where the first link resolves IN-bounds but a link
+    // beneath its target escapes: the walk must verify the remaining
+    // components, not stop at the first in-bounds link.
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let root = sandbox.root().to_path_buf();
+    let outside = std::env::temp_dir().join(format!("shadow-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).expect("outside dir creates");
+    std::fs::write(outside.join("passwd"), "secret").expect("secret writes");
+    std::fs::create_dir_all(root.join("vendor/real")).expect("vendor dir creates");
+    // vendor/a -> vendor/real (in-bounds), vendor/real/leak -> outside.
+    std::os::unix::fs::symlink(root.join("vendor/real"), root.join("vendor/a"))
+        .expect("in-bounds link creates");
+    std::os::unix::fs::symlink(&outside, root.join("vendor/real/leak"))
+        .expect("escaping link creates");
+    let error = sandbox
+        .eval(r#"shadow.fs.read_file("vendor/a/leak/passwd")"#)
+        .expect_err("nested symlink read rejected");
+    assert!(
+        error.to_string().contains("escapes"),
+        "rejects the nested escape: {error}"
+    );
+    let error = sandbox
+        .eval(r#"shadow.fs.write_file("vendor/a/leak/pwn", "x")"#)
+        .expect_err("nested symlink write rejected");
+    assert!(
+        error.to_string().contains("escapes"),
+        "rejects the nested write escape: {error}"
+    );
+    assert!(
+        !outside.join("pwn").exists(),
+        "outside file untouched through the link chain"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_shadow_glob_symlink_leak_rejected() {
+    // glob.expand must not list the entries of an outside directory reached
+    // through an in-root symlink (the walker follows links while listing).
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let root = sandbox.root().to_path_buf();
+    let outside = std::env::temp_dir().join(format!("shadow-glob-leak-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).expect("outside dir creates");
+    std::fs::write(outside.join("secret.txt"), "s").expect("secret writes");
+    std::os::unix::fs::symlink(&outside, root.join("link")).expect("link creates");
+    let value = sandbox
+        .eval(r#"shadow.glob.expand("link/*")"#)
+        .expect("glob returns a value");
+    assert!(
+        matches!(value, mlua::Value::Table(_)),
+        "glob returns a table: {value:?}"
+    );
+    let matches = match value {
+        mlua::Value::Table(table) => table
+            .sequence_values::<String>()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert!(
+        !matches.iter().any(|m| m.contains("secret")),
+        "no outside entries leak through the link: {matches:?}"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_shadow_process_grandchild_killed_on_timeout() {
+    // A backgrounded grandchild holds the stdout pipe after sh exits; the
+    // timeout must kill the whole tree so the call returns instead of
+    // blocking on the pipe readers forever.
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    let start = std::time::Instant::now();
+    let error = sandbox
+        .exec(r#"shadow.process.run_with_timeout("sleep 30 &", 0.3)"#)
+        .expect_err("grandchild-holding command times out");
+    assert!(
+        error.to_string().contains("timed out"),
+        "timeout error surfaces: {error}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "the call returns promptly instead of blocking on the pipe: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn test_same_script_three_platforms() {
     // The script uses only the cross-platform abstractions (`shadow.fs` and
     // `shadow.path`); it produces the same result on linux / macOS / windows.

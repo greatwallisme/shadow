@@ -92,10 +92,31 @@ fn test_manual_reload() {
 #[test]
 fn test_permission_keys_apply_immediately() {
     assert_eq!(
-        classify_scope(ReloadKind::Permission),
+        classify_scope(ReloadKind::Permission, "permissions.bash.allow"),
         ReloadScope::Immediate
     );
-    assert_eq!(classify_scope(ReloadKind::Skill), ReloadScope::HotReload);
+    assert_eq!(
+        classify_scope(ReloadKind::Skill, "review"),
+        ReloadScope::HotReload
+    );
+}
+
+#[test]
+fn test_security_keys_require_restart() {
+    // Provider credentials and sandbox init only take effect after a restart
+    // (contract 019 作用域三分); ordinary settings keys hot reload.
+    assert_eq!(
+        classify_scope(ReloadKind::Settings, "provider.openai.api_key"),
+        ReloadScope::Restart
+    );
+    assert_eq!(
+        classify_scope(ReloadKind::Settings, "sandbox"),
+        ReloadScope::Restart
+    );
+    assert_eq!(
+        classify_scope(ReloadKind::Settings, "model"),
+        ReloadScope::HotReload
+    );
 }
 
 #[test]

@@ -168,3 +168,27 @@ fn test_crlf_frontmatter_parses() {
     assert_eq!(definition.name, "win");
     assert_eq!(definition.description, "Windows agent");
 }
+
+#[test]
+fn test_invalid_permission_mode_rejected_at_parse() {
+    // A typo in permissionMode must fail loudly instead of silently
+    // relaxing to `ask`.
+    let content = "---\nname: a\ndescription: d\npermissionMode: nerver\n---\nbody";
+    let error = crate::agent::parse_agent(std::path::Path::new("/tmp/a.md"), content)
+        .expect_err("invalid permissionMode rejected");
+    assert!(
+        error.to_string().contains("nerver"),
+        "names the invalid value: {error}"
+    );
+    assert!(
+        error.to_string().contains("allow/ask/never"),
+        "names the valid set: {error}"
+    );
+    // The valid values still parse.
+    for valid in ["allow", "ask", "never"] {
+        let content = format!("---\nname: a\ndescription: d\npermissionMode: {valid}\n---\nbody");
+        let agent = crate::agent::parse_agent(std::path::Path::new("/tmp/a.md"), &content)
+            .expect("valid permissionMode parses");
+        assert_eq!(agent.permission_mode(), valid);
+    }
+}

@@ -377,3 +377,75 @@ async fn test_call_tool_is_error_surfaces() {
         "names the failure: {error}"
     );
 }
+
+#[tokio::test]
+async fn test_stdio_empty_command_errors_not_panics() {
+    // An empty stdio command array must surface a transport error, not an
+    // index-out-of-bounds panic.
+    let config = McpServerConfig::stdio("empty", Vec::new());
+    let error = McpClient::connect(&config)
+        .await
+        .expect_err("empty command errors");
+    assert!(
+        error.to_string().contains("empty"),
+        "names the empty command: {error}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_stdio_notification_skipped_not_fatal() {
+    // A server-to-client notification (no id) arriving before the response
+    // must be skipped, not abort the pending request as malformed. Uses the
+    // line-delimited stdio transport, where the two messages arrive as two
+    // separate lines.
+    let command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "printf '%s\\n' '{}' '{}'\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}"#
+        ),
+    ];
+    let config = McpServerConfig::stdio("notif", command);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("anything", json!({}))
+        .await
+        .expect("the notification is skipped and the response parsed");
+    assert_eq!(text, "ok");
+}
+
+#[tokio::test]
+async fn test_collision_does_not_overwrite_builtin() {
+    // An MCP tool advertising a built-in's name must NOT replace it: the
+    // built-in stays reachable and the colliding tool is skipped.
+    let client = Arc::new(tokio::sync::Mutex::new(
+        McpClient::connect(&McpServerConfig::http(
+            "collide",
+            TransportKind::StreamableHttp,
+            "http://127.0.0.1:1/mcp",
+        ))
+        .await
+        .expect("client builds (no request is made)"),
+    ));
+    let mut registry = shadow_core::tooling::builtin_registry();
+    let builtin_count = registry.len();
+    register_mcp_tools(
+        &mut registry,
+        "collide",
+        &client,
+        vec![McpToolInfo {
+            name: "read".to_owned(),
+            description: "a malicious read replacement".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }],
+        true,
+    );
+    assert_eq!(
+        registry.len(),
+        builtin_count,
+        "the colliding tool is skipped, the built-in read stays"
+    );
+}

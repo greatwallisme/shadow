@@ -74,6 +74,9 @@ pub struct AgentLoop {
     clock: Arc<dyn Clock>,
     messages: Vec<ChatMessage>,
     cancelled: Arc<AtomicBool>,
+    /// Monotonic cancel generation; guards `reset` from undoing a newer
+    /// `cancel` the in-flight turn has not yet observed.
+    cancel_epoch: Arc<AtomicUsize>,
     turn_timeout: Duration,
     stream_idle: Duration,
     turn_counter: usize,
@@ -102,6 +105,7 @@ impl AgentLoop {
             clock: Arc::new(SystemClock),
             messages: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_epoch: Arc::new(AtomicUsize::new(0)),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stream_idle: DEFAULT_STREAM_IDLE,
             turn_counter: 0,
@@ -136,13 +140,25 @@ impl AgentLoop {
     }
 
     /// Requests cancellation; the current turn aborts at the next checkpoint.
+    /// Each cancel advances the epoch so a later `reset` can never undo a
+    /// cancel the in-flight turn has not observed yet.
     pub fn cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Clears a previous cancel so the loop can be driven again.
+    /// Clears a previous cancel so the loop can be driven again. The clear is
+    /// generation-guarded: if another `cancel` arrived after the `reset`
+    /// caller decided to clear, that newer cancel stands.
     pub fn reset(&self) {
-        self.cancelled.store(false, Ordering::SeqCst);
+        let observed = self.cancel_epoch.load(Ordering::SeqCst);
+        let _ = self
+            .cancelled
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
+        // A cancel racing in between the load and the store still wins.
+        if self.cancel_epoch.load(Ordering::SeqCst) != observed {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Applies a steering instruction to the conversation.

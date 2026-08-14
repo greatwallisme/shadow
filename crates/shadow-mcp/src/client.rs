@@ -103,7 +103,7 @@ impl McpClient {
                     server: name.clone(),
                     message: "SSE config requires a url".to_owned(),
                 })?;
-                Box::new(SseTransport::connect(&name, &url).await?)
+                Box::new(SseTransport::connect(&name, &url, config.timeout).await?)
             }
         };
         Ok(Self {

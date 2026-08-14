@@ -26,11 +26,14 @@ impl SkillLoader {
 
     /// Discovers skills, returning each parsed skill plus any parse errors
     /// (invalid frontmatter is reported, not silently dropped).
+    ///
+    /// Collection order makes project skills win over global ones for the same
+    /// name: `SkillManager::get` resolves the first same-name match, so the
+    /// project tier (the most specific scope) is collected first.
     #[must_use]
     pub fn discover(&self) -> (Vec<Skill>, Vec<String>) {
         let mut skills = Vec::new();
         let mut errors = Vec::new();
-        collect_dir(&self.global_dir, &mut skills, &mut errors);
         if self.trusted {
             let root = git_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
             let mut dir = Some(self.cwd.as_path());
@@ -46,6 +49,7 @@ impl SkillLoader {
                 dir = current.parent();
             }
         }
+        collect_dir(&self.global_dir, &mut skills, &mut errors);
         (skills, errors)
     }
 }

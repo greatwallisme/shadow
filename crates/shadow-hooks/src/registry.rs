@@ -200,16 +200,20 @@ impl HookRegistry {
 
     /// The hooks that should run for `event` (and `matcher`, when the event is
     /// tool/permission scoped), excluding exhausted `once` hooks.
+    ///
+    /// A hook's own matcher always narrows: when the caller supplies no
+    /// candidate (`matcher: None`, e.g. a non-tool event), a tool-scoped hook
+    /// does not silently widen to match-everything — it only runs when it
+    /// declared no matcher itself.
     #[must_use]
     pub fn hooks_for(&self, event: HookEvent, matcher: Option<&str>) -> Vec<&Hook> {
         self.hooks()
             .into_iter()
             .filter(|hook| hook.spec.event == event)
-            .filter(|hook| {
-                hook.spec
-                    .matcher
-                    .as_deref()
-                    .is_none_or(|m| matcher.is_none_or(|candidate| matches_wildcard(m, candidate)))
+            .filter(|hook| match (hook.spec.matcher.as_deref(), matcher) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(pattern), Some(candidate)) => matches_wildcard(pattern, candidate),
             })
             .filter(|hook| !hook.exhausted())
             .collect()

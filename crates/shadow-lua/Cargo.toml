@@ -34,5 +34,9 @@ flate2 = { workspace = true }
 mlua = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 
+[target.'cfg(unix)'.dependencies]
+# Process-group kill for `shadow.process` timeouts (unix only).
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true }

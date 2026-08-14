@@ -166,8 +166,12 @@ impl CacheDiagnostics {
     }
 
     /// Detects a cache break by comparing the latest steady turn against the
-    /// previous steady turn, emitting an alert with attribution when the drop
-    /// exceeds both thresholds.
+    /// best steady turn since the last alert-worthy break, emitting an alert
+    /// with attribution when the drop exceeds both thresholds.
+    ///
+    /// The baseline is the peak rate of the window, not just the immediately
+    /// preceding turn: a sustained break (miss, miss, miss…) must keep
+    /// alerting, not fire once and go quiet while the provider stays evicted.
     #[must_use]
     pub fn detect_cache_break(&self) -> Option<CacheBreakAlert> {
         let steady = self
@@ -178,14 +182,26 @@ impl CacheDiagnostics {
         if steady.len() < 2 {
             return None;
         }
-        let prev = *steady.get(steady.len() - 2)?;
         let curr = *steady.last()?;
-        let prev_rate = turn_rate(prev);
+        // Walk back to the baseline: the most recent turn whose rate exceeds
+        // the current one by the alert threshold (falling back to the best
+        // turn in the window when every recent turn is degraded).
+        let mut baseline = *steady.first()?;
+        for candidate in steady.iter().rev().skip(1) {
+            if turn_rate(candidate) - turn_rate(curr) > ALERT_DROP_POINTS {
+                baseline = *candidate;
+                break;
+            }
+            if turn_rate(candidate) > turn_rate(baseline) {
+                baseline = *candidate;
+            }
+        }
+        let prev_rate = turn_rate(baseline);
         let curr_rate = turn_rate(curr);
         if prev_rate - curr_rate <= ALERT_DROP_POINTS {
             return None;
         }
-        let drop_tokens = prev.hit_tokens.saturating_sub(curr.hit_tokens);
+        let drop_tokens = baseline.hit_tokens.saturating_sub(curr.hit_tokens);
         if drop_tokens < ALERT_ABS_TOKENS {
             return None;
         }
@@ -193,7 +209,7 @@ impl CacheDiagnostics {
             from_hit_rate: prev_rate,
             to_hit_rate: curr_rate,
             drop_tokens,
-            cause: attribute(prev, curr),
+            cause: attribute(baseline, curr),
         })
     }
 
@@ -446,6 +462,26 @@ mod tests {
         quiet.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
         quiet.record(steady_turn("turn-2", 99_000, 1_000, fixed_at(1)));
         assert!(quiet.detect_cache_break().is_none());
+    }
+
+    #[test]
+    fn test_sustained_cache_break_keeps_alerting() {
+        // A break that persists (two or more consecutive misses) must keep
+        // reporting, not fire once and go quiet while the entry stays evicted.
+        let mut diagnostics = CacheDiagnostics::new();
+        diagnostics.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
+        diagnostics.record(steady_turn("turn-2", 100_000, 0, fixed_at(1)));
+        diagnostics.record(steady_turn("turn-3", 0, 100_000, fixed_at(2)));
+        let first = diagnostics.detect_cache_break().expect("first miss alerts");
+        assert!(first.drop_tokens >= 2_000);
+        diagnostics.record(steady_turn("turn-4", 0, 100_000, fixed_at(3)));
+        let second = diagnostics
+            .detect_cache_break()
+            .expect("sustained miss still alerts");
+        assert!(
+            second.from_hit_rate - second.to_hit_rate > 0.05,
+            "baseline stays at the pre-break peak: {second:?}"
+        );
     }
 
     #[test]

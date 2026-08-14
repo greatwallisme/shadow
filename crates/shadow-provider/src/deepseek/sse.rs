@@ -2,14 +2,16 @@
 //!
 //! Consumes `data:` payloads from the Chat Completions SSE stream and emits
 //! [`crate::provider::ProviderChunk`] values, accumulating fragmented tool-call
-//! arguments and capturing the final usage chunk.
+//! arguments and capturing the final usage chunk. Wire framing (event
+//! boundaries, multi-line `data:` reassembly, UTF-8 strictness, buffer cap)
+//! lives in [`crate::sse_frame`], shared with the OpenAI adapter.
 
-use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::ProviderError;
 use crate::provider::ProviderChunk;
+use crate::sse_frame;
 
 /// A stream of SSE data payloads converted into provider chunks.
 pub fn parse_sse<S>(
@@ -42,14 +44,25 @@ where
                     ParsedChunk::Done => return None,
                 }
             }
-            match read_event(&mut state.bytes, &mut state.buffer).await {
+            match sse_frame::read_event(&mut state.bytes, &mut state.buffer).await {
                 Ok(Some(data)) => {
                     let parsed = parse_data(&data, &mut state.tool_fragments);
                     for chunk in parsed {
                         state.pending.push_back(chunk);
                     }
                 }
-                Ok(None) => return None,
+                Ok(None) => {
+                    // The stream closed without a finish_reason: flush any
+                    // accumulated tool-call fragments so the model's requested
+                    // call is not silently lost.
+                    let leftover = flush_tool_fragments(&mut state.tool_fragments);
+                    if leftover.is_empty() {
+                        return None;
+                    }
+                    for chunk in leftover {
+                        state.pending.push_back(chunk);
+                    }
+                }
                 Err(e) => return Some((Err(e), state)),
             }
         }
@@ -78,58 +91,6 @@ struct ToolCallAccumulator {
     id: Option<String>,
     name: String,
     arguments: String,
-}
-
-async fn read_event<S>(bytes: &mut S, buffer: &mut Vec<u8>) -> Result<Option<String>, ProviderError>
-where
-    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
-{
-    loop {
-        // Look for the double newline separating SSE events.
-        if let Some(pos) = find_event_end(buffer) {
-            let event: Vec<u8> = buffer.drain(..=pos).collect();
-            return Ok(Some(extract_data(&event)));
-        }
-        match bytes.next().await {
-            Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
-            Some(Err(e)) => return Err(ProviderError::Network(e)),
-            None => {
-                if buffer.is_empty() {
-                    return Ok(None);
-                }
-                // Flush a trailing event if the stream closed mid-event.
-                let event: Vec<u8> = std::mem::take(buffer);
-                return Ok(Some(extract_data(&event)));
-            }
-        }
-    }
-}
-
-/// Finds the index of the blank-line separator (LF or CRLF framed).
-///
-/// Returns the index of the last separator byte so the caller can drain the
-/// whole separator.
-fn find_event_end(buffer: &[u8]) -> Option<usize> {
-    let lf = buffer.windows(2).position(|w| w == b"\n\n");
-    let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n");
-    match (lf, crlf) {
-        // Whichever separator comes first wins; return its LAST byte index so
-        // the caller drains the whole separator (`+1` for LF, `+3` for CRLF).
-        (Some(a), Some(b)) if a <= b => Some(a + 1),
-        (_, Some(b)) => Some(b + 3),
-        (Some(a), None) => Some(a + 1),
-        (None, None) => None,
-    }
-}
-
-/// Extracts the `data:` line value from an SSE event.
-fn extract_data(event: &[u8]) -> String {
-    let text = String::from_utf8_lossy(event);
-    text.lines()
-        .find_map(|line| line.strip_prefix("data:"))
-        .unwrap_or("")
-        .trim()
-        .to_owned()
 }
 
 /// Minimal OpenAI-compatible streaming chunk shape.
@@ -191,9 +152,13 @@ fn parse_data(
         return Vec::new();
     }
     // The `[DONE]` marker is the only terminal: finish_reason chunks do not end
-    // the stream, so a trailing usage chunk is still delivered.
+    // the stream, so a trailing usage chunk is still delivered. Any tool-call
+    // fragments a server left without a finish_reason are flushed first so the
+    // requested call is not silently lost.
     if data == "[DONE]" {
-        return vec![ParsedChunk::Done];
+        let mut out = flush_tool_fragments(tool_fragments);
+        out.push(ParsedChunk::Done);
+        return out;
     }
     let chunk: SseChunk = match serde_json::from_str(data) {
         Ok(c) => c,
@@ -231,20 +196,34 @@ fn parse_data(
         }
         if choice.finish_reason.is_some() {
             // Flush accumulated tool calls in index order.
-            for (index, acc) in std::mem::take(tool_fragments) {
-                let args: Value = match serde_json::from_str(&acc.arguments) {
-                    Ok(v) => v,
-                    Err(_) => Value::Null,
-                };
-                out.push(ParsedChunk::Emit(ProviderChunk::ToolCall {
-                    call_id: acc.id.unwrap_or_else(|| format!("call-{index}")),
-                    tool_name: acc.name.clone(),
-                    arguments: args,
-                }));
-            }
+            out.extend(flush_tool_fragments(tool_fragments));
         }
     }
     out
+}
+
+/// Converts accumulated tool-call fragments into emitted tool-call chunks.
+/// Empty accumulated arguments mean a no-argument call and dispatch as JSON
+/// null; truncated non-empty JSON degrades to null rather than aborting the
+/// call (the DeepSeek contract keeps the stream tolerant of partial frames).
+fn flush_tool_fragments(
+    tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
+) -> Vec<ParsedChunk> {
+    std::mem::take(tool_fragments)
+        .into_iter()
+        .map(|(index, acc)| {
+            let args: Value = if acc.arguments.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&acc.arguments).unwrap_or(Value::Null)
+            };
+            ParsedChunk::Emit(ProviderChunk::ToolCall {
+                call_id: acc.id.unwrap_or_else(|| format!("call-{index}")),
+                tool_name: acc.name,
+                arguments: args,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

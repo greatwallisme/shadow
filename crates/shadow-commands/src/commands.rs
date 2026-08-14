@@ -49,7 +49,7 @@ impl CommandResult {
 #[derive(Debug)]
 pub enum Command {
     /// A built-in handler.
-    Builtin(&'static str),
+    Builtin(Builtin),
     /// A markdown body echoed verbatim.
     Markdown(String),
     /// A Lua script function executed in a shared sandbox.
@@ -57,6 +57,16 @@ pub enum Command {
         sandbox: Arc<LuaSandbox>,
         function: mlua::RegistryKey,
     },
+}
+
+/// The exhaustive set of built-in commands: adding one is a compile error
+/// until it is handled, instead of a runtime "unhandled built-in" error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    /// `/status`: a one-line readiness summary.
+    Status,
+    /// `/help`: list the registered command names.
+    Help,
 }
 
 /// A slash-command dispatcher with built-ins and layered registrations.
@@ -70,8 +80,8 @@ impl CommandDispatcher {
     #[must_use]
     pub fn new() -> Self {
         let mut dispatcher = Self::default();
-        dispatcher.register("status", Command::Builtin("status"));
-        dispatcher.register("help", Command::Builtin("help"));
+        dispatcher.register("status", Command::Builtin(Builtin::Status));
+        dispatcher.register("help", Command::Builtin(Builtin::Help));
         dispatcher
     }
 
@@ -121,13 +131,13 @@ impl CommandDispatcher {
             None => CommandResult::Error(CommandError::UnknownCommand {
                 name: name.to_owned(),
             }),
-            Some(Command::Builtin(kind)) => self.run_builtin(kind, args),
+            Some(Command::Builtin(kind)) => self.run_builtin(*kind, args),
             Some(Command::Markdown(body)) => CommandResult::Output(body.clone()),
             Some(Command::Lua { sandbox, function }) => {
                 let args = serde_json::json!({ "args": args });
                 match sandbox.json_to_lua(&args) {
                     Ok(value) => match sandbox.call(function, value) {
-                        Ok(result) => CommandResult::Output(lua_text(result)),
+                        Ok(result) => CommandResult::Output(lua_text(sandbox, result)),
                         Err(error) => CommandResult::Error(CommandError::Execution {
                             name: name.to_owned(),
                             message: error.to_string(),
@@ -142,20 +152,16 @@ impl CommandDispatcher {
         }
     }
 
-    fn run_builtin(&self, kind: &str, _args: &str) -> CommandResult {
+    fn run_builtin(&self, kind: Builtin, _args: &str) -> CommandResult {
         match kind {
-            "status" => CommandResult::Output(format!(
+            Builtin::Status => CommandResult::Output(format!(
                 "shadow status: ready ({} command(s) available)",
                 self.commands.len()
             )),
-            "help" => {
+            Builtin::Help => {
                 let names = self.names().collect::<Vec<_>>().join(", ");
                 CommandResult::Output(format!("commands: {names}"))
             }
-            other => CommandResult::Error(CommandError::Execution {
-                name: other.to_owned(),
-                message: "unhandled built-in".to_owned(),
-            }),
         }
     }
 }
@@ -169,11 +175,19 @@ pub fn lua_command(sandbox: Arc<LuaSandbox>, command: RegisteredCommand) -> Comm
     }
 }
 
-/// Renders a Lua call result as command output text.
-fn lua_text(value: mlua::Value) -> String {
+/// Renders a Lua call result as command output text. Structured results
+/// (tables, numbers, booleans) are JSON-serialized so the output carries the
+/// data instead of Lua's `table: 0x…` pointer string.
+fn lua_text(sandbox: &LuaSandbox, value: mlua::Value) -> String {
     match value {
         mlua::Value::String(text) => text.to_string_lossy(),
         mlua::Value::Nil => String::new(),
-        other => other.to_string().unwrap_or_default(),
+        other => {
+            let fallback = other.to_string().unwrap_or_default();
+            match sandbox.value_to_json(other) {
+                Ok(json) => serde_json::to_string(&json).unwrap_or(fallback),
+                Err(_) => fallback,
+            }
+        }
     }
 }
