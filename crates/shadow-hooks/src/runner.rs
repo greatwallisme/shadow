@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use thiserror::Error;
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 use crate::event::{FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, TimeoutPolicy};
@@ -226,13 +227,15 @@ impl HookRunner {
         Ok(summary)
     }
 
-    /// Runs one hook synchronously with its timeout.
+    /// Runs one hook synchronously with its timeout. A `once` hook is marked
+    /// as run here so the registry removes it after a single Sync execution.
     async fn run_sync(
         &self,
         hook: &Hook,
         event: HookEvent,
         context: &HookContext,
     ) -> Result<HookExecution, HookError> {
+        hook.mark_run();
         let spec = &hook.spec;
         let result = tokio::time::timeout(
             spec.timeout,
@@ -247,7 +250,7 @@ impl HookRunner {
         )
         .await;
         let status = match result {
-            Ok(Ok((code, stdout))) => interpret(event, code, stdout),
+            Ok(Ok((code, stdout, stderr))) => interpret(event, code, stdout, &stderr),
             Ok(Err(error)) => HookStatus::Failed {
                 message: error.to_string(),
             },
@@ -276,6 +279,7 @@ impl HookRunner {
             allowed_env_vars: hook.spec.allowed_env_vars.clone(),
             timeout: hook.spec.timeout,
             command_kind: hook.spec.command.clone(),
+            agent_runner: self.agent_runner.clone(),
         };
         let env = Arc::clone(&self.env);
         let _task = tokio::spawn(async move {
@@ -284,7 +288,8 @@ impl HookRunner {
     }
 }
 
-/// Runs one command kind to completion, returning its exit code and output.
+/// Runs one command kind to completion, returning its exit code, stdout and
+/// stderr.
 async fn run_command_kind(
     command: &HookCommand,
     event: HookEvent,
@@ -292,7 +297,7 @@ async fn run_command_kind(
     env: &dyn EnvSource,
     allowed_env_vars: &[String],
     agent_runner: Option<&dyn AgentHookRunner>,
-) -> Result<(Option<i32>, String), HookError> {
+) -> Result<(Option<i32>, String, String), HookError> {
     match command {
         HookCommand::Command(argv) | HookCommand::Prompt(argv) => {
             run_process(argv, event, context, env, allowed_env_vars).await
@@ -310,21 +315,27 @@ async fn run_command_kind(
                 url: request.url.clone(),
                 message,
             })?;
-            Ok((None, format!("{} {}", response.status, response.body)))
+            Ok((
+                None,
+                format!("{} {}", response.status, response.body),
+                String::new(),
+            ))
         }
         HookCommand::Agent { name, prompt } => {
             let runner = agent_runner.ok_or(HookError::NoAgentRunner)?;
             runner
                 .spawn(name, prompt)
-                .map(|_| (Some(0), String::new()))
+                .map(|_| (Some(0), String::new(), String::new()))
                 .map_err(HookError::AgentSpawn)
         }
     }
 }
 
 /// Interprets a hook's exit code and stdout into a status, honouring the veto
-/// exit code 2 for `config_change` and the stdout decision contract.
-fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String) -> HookStatus {
+/// exit code 2 for `config_change` and the stdout decision contract. Stderr is
+/// never mixed into the stdout announcement (mixing would corrupt the JSON
+/// decision parse); it is surfaced only in the failure message.
+fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &str) -> HookStatus {
     if exit_code == Some(2) && event == HookEvent::ConfigChange {
         return HookStatus::Blocked;
     }
@@ -337,9 +348,16 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String) -> HookSt
     }
     match exit_code {
         Some(0) | None => HookStatus::Ran { exit_code, stdout },
-        Some(code) => HookStatus::Failed {
-            message: format!("hook exited with status {code}"),
-        },
+        Some(code) => {
+            let detail = stderr.trim();
+            HookStatus::Failed {
+                message: if detail.is_empty() {
+                    format!("hook exited with status {code}")
+                } else {
+                    format!("hook exited with status {code}: {detail}")
+                },
+            }
+        }
     }
 }
 
@@ -390,21 +408,25 @@ fn parse_rewrite(stdout: &str, context: &HookContext) -> Option<serde_json::Valu
     announcement.input.or_else(|| context.tool_input.clone())
 }
 
-/// Runs a command hook with the env whitelist applied.
+/// Runs a command hook with the env whitelist applied. The hook context is
+/// written to the child's stdin as JSON (then closed) and mirrored as
+/// `SHADOW_*` environment variables. Stdout and stderr are returned separately
+/// so a JSON announcement on stdout is never corrupted by stderr traffic.
 async fn run_process(
     argv: &[String],
     event: HookEvent,
     context: &HookContext,
     env: &dyn EnvSource,
     allowed_env_vars: &[String],
-) -> Result<(Option<i32>, String), HookError> {
+) -> Result<(Option<i32>, String, String), HookError> {
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .current_dir(&context.cwd);
     // Inject the shadow-provided context variables (never secrets).
     command.env("SHADOW_EVENT", event.as_str());
@@ -426,17 +448,28 @@ async fn run_process(
             command.env(name, value);
         }
     }
-    let output = command
-        .output()
+    let context_json = serde_json::json!({
+        "event": event.as_str(),
+        "tool_name": context.tool_name,
+        "tool_input": context.tool_input,
+        "message": context.message,
+        "command": context.command,
+        "cwd": context.cwd,
+    });
+    let mut child = command
+        .spawn()
+        .map_err(|e| HookError::CommandSpawn(format!("{}: {e}", argv[0])))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Best-effort: a hook that already exited fails the write harmlessly.
+        let _ = stdin.write_all(context_json.to_string().as_bytes()).await;
+    }
+    let output = child
+        .wait_with_output()
         .await
         .map_err(|e| HookError::CommandSpawn(format!("{}: {e}", argv[0])))?;
-    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !stderr.is_empty() {
-        stdout.push('\n');
-        stdout.push_str(&stderr);
-    }
-    Ok((output.status.code(), stdout))
+    Ok((output.status.code(), stdout, stderr))
 }
 
 /// A detached background hook task (async / asyncRewake).
@@ -451,6 +484,7 @@ struct AsyncTask {
     allowed_env_vars: Vec<String>,
     timeout: std::time::Duration,
     command_kind: HookCommand,
+    agent_runner: Option<Arc<dyn AgentHookRunner>>,
 }
 
 impl AsyncTask {
@@ -471,7 +505,7 @@ impl AsyncTask {
                 &context,
                 env,
                 &self.allowed_env_vars,
-                None,
+                self.agent_runner.as_deref(),
             ),
         )
         .await;

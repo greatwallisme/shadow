@@ -21,8 +21,11 @@ pub struct SkillListing {
 #[derive(Debug, Clone)]
 pub struct SkillManager {
     skills: Vec<Skill>,
-    /// Skill name → body fingerprint of the last announced version.
-    sent: BTreeMap<String, u64>,
+    /// Skill source path → body fingerprint of the last announced version.
+    /// Keyed by the on-disk path (not the name) so two skills that share a
+    /// name across tiers (global vs project) do not fight over one entry and
+    /// re-announce each other every turn.
+    sent: BTreeMap<std::path::PathBuf, u64>,
 }
 
 impl SkillManager {
@@ -48,8 +51,14 @@ impl SkillManager {
     }
 
     /// Replaces the skill set (hot reload). The next injection announces only
-    /// skills whose content changed.
+    /// skills whose content changed; sent state for skills no longer present
+    /// is pruned so a removed-then-re-added skill is announced again.
     pub fn replace(&mut self, skills: Vec<Skill>) {
+        let active: std::collections::BTreeSet<std::path::PathBuf> = skills
+            .iter()
+            .map(|skill| skill.source_path.clone())
+            .collect();
+        self.sent.retain(|path, _| active.contains(path));
         self.skills = skills;
     }
 
@@ -64,10 +73,10 @@ impl SkillManager {
             // The announced content is the name + description + body; any of
             // them changing re-announces the skill.
             let fingerprint = fingerprint(&format!("{}|{}", skill.description, skill.body));
-            if self.sent.get(&skill.name).copied() == Some(fingerprint) {
+            if self.sent.get(&skill.source_path).copied() == Some(fingerprint) {
                 continue;
             }
-            self.sent.insert(skill.name.clone(), fingerprint);
+            self.sent.insert(skill.source_path.clone(), fingerprint);
             lines.push(format!("- {}: {}", skill.name, skill.description));
             names.push(skill.name.clone());
         }
@@ -87,10 +96,11 @@ impl SkillManager {
 
     /// True when the model may auto-invoke `name` (dual gating: a skill with
     /// `disable-model-invocation` is only reachable through an explicit
-    /// `/skill-name` call).
+    /// `/skill-name` call). A name that is not currently managed — including a
+    /// skill filtered out by hot reload or a typo — is never auto-invocable.
     #[must_use]
     pub fn model_can_invoke(&self, name: &str) -> bool {
-        self.get(name).is_none_or(Skill::model_invocable)
+        self.get(name).is_some_and(Skill::model_invocable)
     }
 }
 

@@ -42,13 +42,28 @@ where
                 };
             }
             match read_event(&mut state.bytes, &mut state.buffer).await {
-                Ok(Some(data)) => {
-                    let parsed = parse_data(&data, &mut state.tool_fragments);
-                    for chunk in parsed {
-                        state.pending.push_back(chunk);
+                Ok(Some(data)) => match parse_data(&data, &mut state.tool_fragments) {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            state.pending.push_back(chunk);
+                        }
                     }
+                    Err(e) => return Some((Err(e), state)),
+                },
+                Ok(None) => {
+                    // The stream ended without an explicit `finish_reason`
+                    // (e.g. a server that sends `[DONE]` without one, or just
+                    // closes): flush any accumulated tool-call fragments so the
+                    // requested call is not silently lost.
+                    let leftover = flush_tool_fragments(&mut state.tool_fragments);
+                    if !leftover.is_empty() {
+                        for chunk in leftover {
+                            state.pending.push_back(chunk);
+                        }
+                        continue;
+                    }
+                    return None;
                 }
-                Ok(None) => return None,
                 Err(e) => return Some((Err(e), state)),
             }
         }
@@ -182,20 +197,43 @@ struct SsePromptDetails {
     cached_tokens: u64,
 }
 
+/// Parses one SSE `data:` payload into provider chunks.
+///
+/// # Errors
+///
+/// Returns an upstream error when the payload is malformed JSON or an upstream
+/// error object (e.g. `{"error": {...}}` delivered over an HTTP 200), so a
+/// gateway failure is surfaced instead of producing an empty successful stream.
 fn parse_data(
     data: &str,
     tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
-) -> Vec<ParsedChunk> {
+) -> Result<Vec<ParsedChunk>, ProviderError> {
     if data.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if data == "[DONE]" {
-        return vec![ParsedChunk::Done];
+        // Flush any tool-call fragments a server left without a finish_reason.
+        let mut out = flush_tool_fragments(tool_fragments);
+        out.push(ParsedChunk::Done);
+        return Ok(out);
     }
-    let chunk: SseChunk = match serde_json::from_str(data) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+    let value: Value = serde_json::from_str(data).map_err(|e| ProviderError::Upstream {
+        status: 200,
+        message: format!("malformed SSE payload: {data} ({e})"),
+    })?;
+    if value.get("error").is_some() {
+        return Err(ProviderError::Upstream {
+            status: 200,
+            message: value.get("error").map_or_else(
+                || "upstream reported an error".to_owned(),
+                ToString::to_string,
+            ),
+        });
+    }
+    let chunk: SseChunk = serde_json::from_value(value).map_err(|e| ProviderError::Upstream {
+        status: 200,
+        message: format!("malformed SSE chunk: {e}"),
+    })?;
 
     let mut out = Vec::new();
     // Map OpenAI cache metrics: hit = cached_tokens, miss = total - cached.
@@ -225,18 +263,105 @@ fn parse_data(
             out.push(ParsedChunk::Emit(ProviderChunk::Text { text }));
         }
         if choice.finish_reason.is_some() {
-            for (index, acc) in std::mem::take(tool_fragments) {
-                let args: Value = match serde_json::from_str(&acc.arguments) {
-                    Ok(v) => v,
-                    Err(_) => Value::Null,
-                };
-                out.push(ParsedChunk::Emit(ProviderChunk::ToolCall {
-                    call_id: acc.id.unwrap_or_else(|| format!("call_{index}")),
-                    tool_name: acc.name,
-                    arguments: args,
-                }));
-            }
+            out.extend(flush_tool_fragments(tool_fragments));
         }
     }
-    out
+    Ok(out)
+}
+
+/// Converts accumulated tool-call fragments into emitted tool-call chunks.
+fn flush_tool_fragments(
+    tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
+) -> Vec<ParsedChunk> {
+    std::mem::take(tool_fragments)
+        .into_iter()
+        .map(|(index, acc)| {
+            let args: Value = match serde_json::from_str(&acc.arguments) {
+                Ok(v) => v,
+                Err(_) => Value::Null,
+            };
+            ParsedChunk::Emit(ProviderChunk::ToolCall {
+                call_id: acc.id.unwrap_or_else(|| format!("call_{index}")),
+                tool_name: acc.name,
+                arguments: args,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use futures::StreamExt;
+
+    use super::parse_sse;
+    use crate::error::ProviderError;
+    use crate::provider::ProviderChunk;
+
+    /// Feeds complete SSE events (`data: <payload>\n\n`) into the parser and
+    /// collects every produced chunk.
+    async fn collect_sse(payloads: &[&str]) -> Vec<Result<ProviderChunk, ProviderError>> {
+        let events: Vec<Result<Bytes, reqwest::Error>> = payloads
+            .iter()
+            .map(|p| Ok(Bytes::from(format!("data: {p}\n\n"))))
+            .collect();
+        let mut sse = Box::pin(parse_sse(futures::stream::iter(events)));
+        let mut out = Vec::new();
+        while let Some(item) = sse.next().await {
+            out.push(item);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn test_upstream_error_surfaces() {
+        // A gateway returning 200 with `data: {"error": {...}}` must surface
+        // the failure instead of producing an empty successful stream.
+        let chunks = collect_sse(&[r#"{"error":{"message":"model not found"}}"#]).await;
+        assert_eq!(chunks.len(), 1);
+        let error = chunks[0].as_ref().expect_err("error object surfaces");
+        assert!(
+            error.to_string().contains("model not found"),
+            "names the upstream error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_malformed_payload_surfaces() {
+        let chunks = collect_sse(&["not-json"]).await;
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].is_err(), "malformed payload errors");
+    }
+
+    #[tokio::test]
+    async fn test_tool_call_flushed_without_finish_reason() {
+        // A server streams the tool-call deltas and ends with [DONE] without a
+        // finish_reason chunk; the accumulated call must still be emitted.
+        let chunks = collect_sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"echo","arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+        let tool_calls = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::ToolCall {
+                    call_id,
+                    tool_name,
+                    arguments,
+                } => Some((call_id.clone(), tool_name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "the tool call is emitted despite no finish_reason"
+        );
+        assert_eq!(tool_calls[0].0, "call_1");
+        assert_eq!(tool_calls[0].1, "echo");
+        assert_eq!(tool_calls[0].2, serde_json::json!({"x": 1}));
+    }
 }

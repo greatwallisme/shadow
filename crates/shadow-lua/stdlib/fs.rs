@@ -54,7 +54,17 @@ pub(super) fn install(lua: &Lua, root: &Arc<PathBuf>) -> Result<Table, SandboxEr
 }
 
 /// Resolves a script-supplied path against the sandbox root, rejecting
-/// escapes (absolute paths, parent traversal, drive prefixes).
+/// escapes: absolute paths, parent traversal, drive prefixes, and — by
+/// symlink-resolving each component — any path that leaves the root through a
+/// link (e.g. `<root>/leak -> /etc/passwd`).
+///
+/// The check walks from the canonical root through each component; a symlink
+/// component is canonicalized and must stay under the root, and a component
+/// that does not exist (a not-yet-created `write_file` target) stops the walk
+/// once its existing prefix has been verified. This closes the obvious escape;
+/// an attacker with write access to the sandbox root could still swap a link
+/// between the check and the read (TOCTOU), which is out of scope for the
+/// in-process v1 sandbox.
 fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
     let escapes = Path::new(input).components().any(|component| {
         matches!(
@@ -63,9 +73,44 @@ fn resolve(root: &Path, input: &str) -> Result<PathBuf, mlua::Error> {
         )
     });
     if escapes {
-        return Err(mlua::Error::RuntimeError(format!(
-            "path `{input}` escapes the sandbox root"
-        )));
+        return Err(escape_error(input));
+    }
+    let real_root = std::fs::canonicalize(root)
+        .map_err(|e| mlua::Error::RuntimeError(format!("sandbox root is not readable: {e}")))?;
+    if !canonical_within(&real_root, Path::new(input)) {
+        return Err(escape_error(input));
     }
     Ok(root.join(input))
+}
+
+/// True when `input` (a validated relative path) resolves to a real path that
+/// stays inside `real_root`. Each component is walked from the canonical root;
+/// symlinks are canonicalized and must remain in-bounds, and the first missing
+/// component stops the walk with its existing prefix already verified.
+fn canonical_within(real_root: &Path, input: &Path) -> bool {
+    let mut cursor = real_root.to_path_buf();
+    for component in input.components() {
+        cursor.push(component.as_os_str());
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // A symlink must resolve fully; a dangling symlink (which a
+                // later write would follow) is rejected, not skipped.
+                return match std::fs::canonicalize(&cursor) {
+                    Ok(real) => real.starts_with(real_root),
+                    Err(_) => false,
+                };
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // The component does not exist; nothing beneath it can be a
+                // filesystem entry, so the verified in-bounds prefix stands.
+                return true;
+            }
+        }
+    }
+    true
+}
+
+fn escape_error(input: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("path `{input}` escapes the sandbox root"))
 }

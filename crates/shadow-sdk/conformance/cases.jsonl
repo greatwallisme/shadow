@@ -4,3 +4,6 @@
 {"name":"parse-error-on-garbage","request":"{not json","expect":"error","code":-32700}
 {"name":"run-returns-event-stream","request":"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"agent.run\"}","expect":"result","result_field":"events"}
 {"name":"cancel-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"agent.cancel\"}","expect":"result"}
+{"name":"inject-after-cancel-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"agent.inject\",\"params\":{\"message\":\"after\"}}","expect":"error","code":-32000}
+{"name":"reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent.reset\"}","expect":"result"}
+{"name":"inject-after-reset-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"agent.inject\",\"params\":{\"message\":\"back\"}}","expect":"result"}

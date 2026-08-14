@@ -49,14 +49,16 @@ pub struct Skill {
 
 impl Skill {
     /// True when `candidate` is inside the skill's declared path scope (an
-    /// empty scope matches everything).
+    /// empty scope matches everything). Paths follow gitignore conventions: a
+    /// bare prefix such as `docs` matches the entry itself and everything
+    /// beneath it, so `paths: [docs]` activates for `docs/guide.md`.
     #[must_use]
     pub fn active_for(&self, candidate: &Path) -> bool {
         self.paths.is_empty()
             || self
                 .paths
                 .iter()
-                .any(|pattern| glob::Pattern::new(pattern).is_ok_and(|p| p.matches_path(candidate)))
+                .any(|pattern| path_in_scope(pattern, candidate))
     }
 
     /// True when the model may auto-invoke this skill (dual gating).
@@ -64,6 +66,21 @@ impl Skill {
     pub fn model_invocable(&self) -> bool {
         !self.disable_model_invocation
     }
+}
+
+/// True when `candidate` matches a gitignore-style scope `pattern`.
+fn path_in_scope(pattern: &str, candidate: &Path) -> bool {
+    let pattern = pattern.trim_end_matches('/');
+    if pattern.is_empty() {
+        return false;
+    }
+    // A bare prefix has no glob metacharacters: match the entry and its
+    // subtree (`docs` ⇒ `docs` and `docs/**`).
+    if !pattern.contains(['*', '?', '[', ']', '{', '}']) {
+        let scope = Path::new(pattern);
+        return candidate == scope || candidate.starts_with(scope);
+    }
+    glob::Pattern::new(pattern).is_ok_and(|p| p.matches_path(candidate))
 }
 
 /// The metadata fields parsed from a SKILL.md frontmatter block.
@@ -116,21 +133,44 @@ pub fn parse_skill(path: &Path, content: &str) -> Result<Skill, SkillError> {
 }
 
 /// Extracts the frontmatter block and body, returning the parsed metadata.
+/// The `---` delimiters tolerate CRLF line endings (`---\r\n`) so a file
+/// checked out with Windows line endings parses identically to a Unix one.
 fn parse_frontmatter(path: &Path, content: &str) -> Result<(SkillMeta, String), SkillError> {
-    let Some(rest) = content.strip_prefix("---\n") else {
+    let Some(open_len) = frontmatter_open_len(content) else {
         return Err(SkillError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
-    let Some(end) = rest.find("\n---\n") else {
+    let rest = &content[open_len..];
+    let Some((end, sep_len)) = find_frontmatter_close(rest) else {
         return Err(SkillError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
     let frontmatter = &rest[..end];
-    let body = rest[end + "\n---\n".len()..].to_owned();
+    let body = rest[end + sep_len..].to_owned();
     let meta = parse_fields(path, frontmatter)?;
     Ok((meta, body))
+}
+
+/// The byte length of the opening `---` line plus its terminator.
+fn frontmatter_open_len(content: &str) -> Option<usize> {
+    let after = content.strip_prefix("---")?;
+    if after.starts_with('\n') {
+        Some(3 + 1)
+    } else if after.starts_with("\r\n") {
+        Some(3 + 2)
+    } else {
+        None
+    }
+}
+
+/// Finds the closing `---` line in the frontmatter body, returning its start
+/// offset and the terminator length (`\n` or `\r\n`).
+fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
+    rest.find("\n---\n")
+        .map(|pos| (pos, "\n---\n".len()))
+        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
 }
 
 /// Parses `key: value` frontmatter lines into metadata.

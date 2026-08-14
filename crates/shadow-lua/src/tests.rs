@@ -109,6 +109,58 @@ fn test_resource_limit_aborts() {
     drop(guard);
 }
 
+#[test]
+fn test_timeout_not_bypassable_by_pcall() {
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    // An adversarial script catches the hook's timeout with xpcall and restarts
+    // the loop. The deadline escalation to an every-instruction hook must abort
+    // even the pcall error handler, so the timeout still escapes the chunk.
+    let error = sandbox
+        .exec(r"while true do xpcall(function() while true do end end, function() end) end")
+        .expect_err("pcall cannot bypass the deadline");
+    assert!(
+        error.to_string().contains("timed out"),
+        "deadline fires through pcall: {error}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_call_enforces_deadline() {
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    sandbox
+        .exec(
+            r#"shadow.register_tool("loop", "loops forever", {}, function() while true do end end)"#,
+        )
+        .expect("tool registers");
+    let tool = sandbox
+        .take_registrations()
+        .tools
+        .into_iter()
+        .next()
+        .expect("one registered tool");
+    // Invoking a registered tool goes through `call`, which must enforce the
+    // same deadline as `exec`.
+    let error = sandbox
+        .call(&tool.function, mlua::Value::Nil)
+        .expect_err("call respects the deadline");
+    assert!(
+        error.to_string().contains("timed out"),
+        "deadline fires on call: {error}"
+    );
+    drop(guard);
+}
+
 #[tokio::test]
 async fn test_lua_registers_tool() {
     let (sandbox, _guard) = project_sandbox();

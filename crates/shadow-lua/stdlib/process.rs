@@ -16,6 +16,20 @@ pub(super) fn install(lua: &Lua) -> Result<Table, SandboxError> {
         "run",
         lua.create_function(|_lua, command: String| {
             let output = run_shell(&command)?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(mlua::Error::RuntimeError(if detail.is_empty() {
+                    format!(
+                        "process exited with status {}",
+                        output.status.code().unwrap_or(-1)
+                    )
+                } else {
+                    format!(
+                        "process exited with status {}: {detail}",
+                        output.status.code().unwrap_or(-1)
+                    )
+                }));
+            }
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         })?,
     )?;
@@ -39,34 +53,68 @@ fn run_shell(command: &str) -> Result<std::process::Output, mlua::Error> {
 }
 
 /// Runs `command` through the platform shell, aborting after `timeout_secs`.
+///
+/// The stdout/stderr pipes are drained by reader threads while the child runs,
+/// so a command that produces more than the pipe buffer finishes normally
+/// instead of blocking on a full pipe and being killed as a false timeout.
 fn run_shell_timeout(command: &str, timeout_secs: f64) -> Result<String, mlua::Error> {
     let mut child = shell_command(command)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(mlua::Error::external)?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs.max(0.0));
-    loop {
+    let mut timed_out = false;
+    let status = loop {
         if let Some(status) = child.try_wait().map_err(mlua::Error::external)? {
-            // The process finished; collect any remaining output.
-            let mut stdout = String::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_string(&mut stdout);
-            }
-            if status.success() {
-                break Ok(stdout);
-            }
-            break Err(mlua::Error::RuntimeError(format!(
-                "process exited with status {}",
-                status.code().unwrap_or(-1)
-            )));
+            break status;
         }
         if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            // Best-effort kill (the child may already be exiting); wait for the
+            // reaped status so the pipe-reader threads observe EOF.
             let _ = child.kill();
-            return Err(mlua::Error::RuntimeError("process timed out".to_owned()));
+            let status = child.wait().map_err(mlua::Error::external)?;
+            break status;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = stdout_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    if timed_out {
+        return Err(mlua::Error::RuntimeError("process timed out".to_owned()));
+    }
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        Err(mlua::Error::RuntimeError(if detail.is_empty() {
+            format!("process exited with status {}", status.code().unwrap_or(-1))
+        } else {
+            format!(
+                "process exited with status {}: {detail}",
+                status.code().unwrap_or(-1)
+            )
+        }))
     }
 }
 

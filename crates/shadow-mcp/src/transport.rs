@@ -181,15 +181,24 @@ impl HttpTransport {
         let text = post_json(server, &self.url, &body).await?;
         let trimmed = text.trim_start();
         if trimmed.starts_with("data:") {
-            // SSE response: the first data frame holds the JSON-RPC envelope.
+            // SSE response: collect the whole first event. SSE concatenates
+            // consecutive `data:` lines of one event with a single `\n`, so a
+            // JSON envelope split across frames is reassembled rather than
+            // truncated to its first line.
             let frame = trimmed
                 .lines()
-                .find_map(|line| line.strip_prefix("data:"))
-                .ok_or_else(|| McpError::Transport {
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| line.strip_prefix("data:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let frame = frame.trim();
+            if frame.is_empty() {
+                return Err(McpError::Transport {
                     server: server.to_owned(),
                     message: "empty SSE response".to_owned(),
-                })?;
-            return extract_result(server, frame.trim());
+                });
+            }
+            return extract_result(server, frame);
         }
         extract_result(server, trimmed)
     }

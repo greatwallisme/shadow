@@ -80,6 +80,14 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
             Ok(events) => Ok(json!({ "ok": true, "events": events })),
             Err(e) => Err(e.to_string()),
         },
+        "agent.cancel" => {
+            agent.cancel();
+            Ok(json!({ "ok": true }))
+        }
+        "agent.reset" => {
+            agent.reset();
+            Ok(json!({ "ok": true }))
+        }
         other => Err(format!("unknown method: {other}")),
     };
 

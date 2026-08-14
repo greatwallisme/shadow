@@ -80,8 +80,14 @@ pub struct LuaSandbox {
     root: PathBuf,
     limits: SandboxLimits,
     deadline: Arc<AtomicBool>,
+    /// Set once the deadline has already fired; the instruction hook escalates
+    /// to every-instruction mode to defeat pcall-based timeout evasion.
+    escalated: Arc<AtomicBool>,
     registrations: Arc<Mutex<Registrations>>,
 }
+
+/// A running watchdog: its join handle and the cancel flag that stops it early.
+type Watchdog = Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>;
 
 impl LuaSandbox {
     /// Creates a fresh sandbox for `tier`, rooted at `root`, with `limits`.
@@ -99,17 +105,19 @@ impl LuaSandbox {
         let root: PathBuf = root.into();
         let registrations = Arc::new(Mutex::new(Registrations::default()));
         let deadline = Arc::new(AtomicBool::new(false));
+        let escalated = Arc::new(AtomicBool::new(false));
         install_shadow(&lua, tier, &root, &registrations)?;
         if limits.memory_bytes > 0 {
             lua.set_memory_limit(limits.memory_bytes)?;
         }
-        install_hooks(&lua, &deadline)?;
+        install_hooks(&lua, &deadline, &escalated)?;
         Ok(Self {
             lua: Mutex::new(lua),
             tier,
             root,
             limits,
             deadline,
+            escalated,
             registrations,
         })
     }
@@ -132,12 +140,11 @@ impl LuaSandbox {
     ///
     /// Returns a script or limit error when the chunk fails.
     pub fn exec(&self, code: &str) -> Result<(), SandboxError> {
-        self.deadline.store(false, Ordering::SeqCst);
-        let watchdog = self.spawn_watchdog();
         let lua = self
             .lua
             .lock()
             .map_err(|_poisoned| SandboxError::Script("sandbox lock poisoned".to_owned()))?;
+        let watchdog = self.arm_run(&lua)?;
         let result = lua.load(code).exec().map_err(SandboxError::from);
         self.finish_watchdog(watchdog);
         result
@@ -149,12 +156,11 @@ impl LuaSandbox {
     ///
     /// Returns a script or limit error when the expression fails.
     pub fn eval(&self, expression: &str) -> Result<Value, SandboxError> {
-        self.deadline.store(false, Ordering::SeqCst);
-        let watchdog = self.spawn_watchdog();
         let lua = self
             .lua
             .lock()
             .map_err(|_poisoned| SandboxError::Script("sandbox lock poisoned".to_owned()))?;
+        let watchdog = self.arm_run(&lua)?;
         let value = lua.load(expression).eval().map_err(SandboxError::from);
         self.finish_watchdog(watchdog);
         value
@@ -190,7 +196,8 @@ impl LuaSandbox {
         std::mem::take(&mut *guard)
     }
 
-    /// Calls a registered Lua function by its registry key.
+    /// Calls a registered Lua function by its registry key, under the same
+    /// resource limits as `exec`/`eval`.
     ///
     /// # Errors
     ///
@@ -200,8 +207,13 @@ impl LuaSandbox {
             .lua
             .lock()
             .map_err(|_poisoned| SandboxError::Script("sandbox lock poisoned".to_owned()))?;
-        let function: mlua::Function = lua.registry_value(key)?;
-        function.call(args).map_err(SandboxError::from)
+        let watchdog = self.arm_run(&lua)?;
+        let result = (|| {
+            let function: mlua::Function = lua.registry_value(key)?;
+            function.call(args).map_err(SandboxError::from)
+        })();
+        self.finish_watchdog(watchdog);
+        result
     }
 
     /// Converts a Lua value to JSON (used by tool bridges).
@@ -232,9 +244,21 @@ impl LuaSandbox {
             .map_err(|e| SandboxError::Script(e.to_string()))
     }
 
+    /// Arms the deadline for one run: resets the shared flags, restores the
+    /// cheap instruction hook (a previous run may have escalated it), and
+    /// starts a watchdog when a timeout is configured. Must be called while
+    /// holding the Lua lock, so a queued caller cannot clear or re-arm the
+    /// running script's deadline.
+    fn arm_run(&self, lua: &Lua) -> Result<Watchdog, SandboxError> {
+        self.deadline.store(false, Ordering::SeqCst);
+        self.escalated.store(false, Ordering::SeqCst);
+        install_hooks(lua, &self.deadline, &self.escalated)?;
+        Ok(self.spawn_watchdog())
+    }
+
     /// Arms a cancellable thread that flips the deadline after the timeout.
     /// Returns the join handle and a cancel flag.
-    fn spawn_watchdog(&self) -> Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)> {
+    fn spawn_watchdog(&self) -> Watchdog {
         if self.limits.timeout.is_zero() {
             return None;
         }
@@ -259,7 +283,7 @@ impl LuaSandbox {
         Some((handle, cancel))
     }
 
-    fn finish_watchdog(&self, watchdog: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>) {
+    fn finish_watchdog(&self, watchdog: Watchdog) {
         self.deadline.store(false, Ordering::SeqCst);
         if let Some((handle, cancel)) = watchdog {
             cancel.store(true, Ordering::SeqCst);
@@ -363,12 +387,38 @@ fn install_registrars(
 }
 
 /// Installs the instruction hook that enforces the deadline.
-fn install_hooks(lua: &Lua, deadline: &Arc<AtomicBool>) -> Result<(), SandboxError> {
+///
+/// The hook fires every 256 instructions normally. On the first deadline
+/// firing it escalates to an every-instruction hook: a Lua error raised from a
+/// hook is an ordinary catchable error, so a script could otherwise swallow the
+/// timeout with `pcall`/`xpcall` and resume past the deadline. With a
+/// per-instruction hook even the pcall error handler is aborted, so the
+/// timeout error escapes every protected call and the chunk.
+fn install_hooks(
+    lua: &Lua,
+    deadline: &Arc<AtomicBool>,
+    escalated: &Arc<AtomicBool>,
+) -> Result<(), SandboxError> {
     let deadline = Arc::clone(deadline);
+    let escalated = Arc::clone(escalated);
     lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(256),
-        move |_lua, _debug| {
+        move |lua, _debug| {
             if deadline.load(Ordering::Relaxed) {
+                if !escalated.swap(true, Ordering::SeqCst) {
+                    let deadline_again = Arc::clone(&deadline);
+                    let _ = lua.set_hook(
+                        mlua::HookTriggers::new().every_nth_instruction(1),
+                        move |_lua, _debug| {
+                            if deadline_again.load(Ordering::Relaxed) {
+                                return Err(mlua::Error::RuntimeError(
+                                    "script timed out".to_owned(),
+                                ));
+                            }
+                            Ok(mlua::VmState::Continue)
+                        },
+                    );
+                }
                 return Err(mlua::Error::RuntimeError("script timed out".to_owned()));
             }
             Ok(mlua::VmState::Continue)

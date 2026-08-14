@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::Watcher as _;
 
@@ -32,22 +32,37 @@ impl DebouncedWatcher {
         let (out_tx, out_rx) = mpsc::channel::<PathBuf>();
         std::thread::spawn(move || {
             let mut pending: Vec<PathBuf> = Vec::new();
+            // When a change batch opened. A batch is flushed once it has been
+            // open for the full debounce window — even if writes are still
+            // arriving — so a continuously-written file still reloads and the
+            // pending list cannot grow unbounded.
+            let mut batch_start: Option<Instant> = None;
+            // Poll in small steps so a full batch flushes within `debounce` of
+            // its first event even while the filesystem keeps emitting.
+            let tick = debounce.min(Duration::from_millis(50));
             loop {
-                match event_rx.recv_timeout(debounce) {
+                match event_rx.recv_timeout(tick) {
                     Ok(Ok(event)) => {
+                        if batch_start.is_none() {
+                            batch_start = Some(Instant::now());
+                        }
                         for path in event.paths {
                             if !pending.contains(&path) {
                                 pending.push(path);
                             }
                         }
+                        if batch_start.is_some_and(|start| start.elapsed() >= debounce)
+                            && !flush_batch(&mut pending, &mut batch_start, &out_tx)
+                        {
+                            return;
+                        }
                     }
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // A quiet window passed: emit the coalesced batch.
-                        for path in std::mem::take(&mut pending) {
-                            if out_tx.send(path).is_err() {
-                                return;
-                            }
+                        if batch_start.is_some_and(|start| start.elapsed() >= debounce)
+                            && !flush_batch(&mut pending, &mut batch_start, &out_tx)
+                        {
+                            return;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -67,4 +82,20 @@ impl DebouncedWatcher {
     pub fn next_change(&self, timeout: Duration) -> Option<PathBuf> {
         self.rx.recv_timeout(timeout).ok()
     }
+}
+
+/// Emits a coalesced batch and closes the batch window. Returns `false` when
+/// the receiver went away (the caller should stop watching).
+fn flush_batch(
+    pending: &mut Vec<PathBuf>,
+    batch_start: &mut Option<Instant>,
+    out_tx: &mpsc::Sender<PathBuf>,
+) -> bool {
+    for path in std::mem::take(pending) {
+        if out_tx.send(path).is_err() {
+            return false;
+        }
+    }
+    *batch_start = None;
+    true
 }

@@ -112,6 +112,9 @@ pub(super) fn install_strings(lua: &Lua) -> Result<Table, SandboxError> {
 }
 
 /// Installs the `shadow.compression` module table (gzip).
+///
+/// `gzip_compress` returns a Lua byte string (raw gzip bytes), not a UTF-8
+/// string, so binary content round-trips through `gzip_decompress` unmodified.
 pub(super) fn install_compression(lua: &Lua) -> Result<Table, SandboxError> {
     let compression = lua.create_table()?;
     compression.set(
@@ -122,14 +125,13 @@ pub(super) fn install_compression(lua: &Lua) -> Result<Table, SandboxError> {
             encoder
                 .write_all(text.as_bytes())
                 .map_err(mlua::Error::external)?;
-            let bytes = encoder.finish().map_err(mlua::Error::external)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            encoder.finish().map_err(mlua::Error::external)
         })?,
     )?;
     compression.set(
         "gzip_decompress",
-        lua.create_function(|_lua, text: String| {
-            let mut decoder = flate2::read::GzDecoder::new(text.as_bytes());
+        lua.create_function(|_lua, bytes: Vec<u8>| {
+            let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
             let mut out = String::new();
             decoder
                 .read_to_string(&mut out)

@@ -106,6 +106,27 @@ impl AgentDefinition {
     }
 }
 
+/// The byte length of a leading `---` frontmatter line plus its terminator,
+/// tolerating CRLF line endings so a Windows checkout parses identically.
+fn frontmatter_open_len(content: &str) -> Option<usize> {
+    let after = content.strip_prefix("---")?;
+    if after.starts_with('\n') {
+        Some(3 + 1)
+    } else if after.starts_with("\r\n") {
+        Some(3 + 2)
+    } else {
+        None
+    }
+}
+
+/// Finds a closing `---` line in the frontmatter body, returning its start
+/// offset and terminator length (`\n` or `\r\n`).
+fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
+    rest.find("\n---\n")
+        .map(|pos| (pos, "\n---\n".len()))
+        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
+}
+
 /// Parses a `.shadow/agents/<name>.md` definition.
 ///
 /// Unknown frontmatter keys — including `temperature`, which the model does
@@ -114,19 +135,25 @@ impl AgentDefinition {
 /// # Errors
 ///
 /// Returns an error when frontmatter is missing or a required field is absent.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent frontmatter-to-definition mapping with many optional fields"
+)]
 pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentError> {
-    let Some(rest) = content.strip_prefix("---\n") else {
+    let Some(open_len) = frontmatter_open_len(content) else {
         return Err(AgentError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
-    let Some(end) = rest.find("\n---\n") else {
+    let rest = &content[open_len..];
+    let Some((end, _sep_len)) = find_frontmatter_close(rest) else {
         return Err(AgentError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
+    let frontmatter = &rest[..end];
     let mut fields = std::collections::BTreeMap::new();
-    for line in rest[..end].lines() {
+    for line in frontmatter.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;

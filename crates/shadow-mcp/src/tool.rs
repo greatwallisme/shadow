@@ -87,9 +87,17 @@ impl Tool for McpTool {
                 let verdict = gate.evaluate(&format!("mcp:{}", self.definition.name));
                 match verdict.decision {
                     Decision::Deny | Decision::Ask => {
+                        let decision_label = if verdict.decision == Decision::Deny {
+                            "deny"
+                        } else {
+                            "ask"
+                        };
                         return Err(ToolError::PermissionRequired {
                             tool: self.definition.name.clone(),
-                            reason: format!("{} (decision: ask)", verdict.permission_kind()),
+                            reason: format!(
+                                "{} (decision: {decision_label})",
+                                verdict.permission_kind()
+                            ),
                         });
                     }
                     Decision::Allow => {}

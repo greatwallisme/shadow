@@ -104,7 +104,10 @@ impl std::str::FromStr for HookEvent {
 /// The four hook command kinds (contract 013).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookCommand {
-    /// Run a command (`argv`), passing the hook context on stdin.
+    /// Run a command (`argv`). The hook context (event / tool name / tool
+    /// input / message / command / cwd) is written to the child's stdin as one
+    /// JSON document (then the pipe is closed) and mirrored as `SHADOW_*`
+    /// environment variables.
     Command(Vec<String>),
     /// Run a prompt-producing command; its stdout is the expanded prompt.
     Prompt(Vec<String>),

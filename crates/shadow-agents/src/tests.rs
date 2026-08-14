@@ -155,3 +155,16 @@ fn test_file_wins_over_toml() {
         "the .md file wins over the shadow.toml fallback"
     );
 }
+
+#[test]
+fn test_crlf_frontmatter_parses() {
+    // A Windows-checked-out agent.md (CRLF line endings) parses identically.
+    let path = PathBuf::from("win/agent.md");
+    let definition = parse_agent(
+        &path,
+        "---\r\nname: win\r\ndescription: Windows agent\r\n---\r\nbody\r\n",
+    )
+    .expect("CRLF frontmatter parses");
+    assert_eq!(definition.name, "win");
+    assert_eq!(definition.description, "Windows agent");
+}

@@ -189,3 +189,98 @@ fn test_invalid_frontmatter_rejected() {
     .expect_err("invalid boolean");
     assert!(matches!(error, crate::SkillError::InvalidValue { .. }));
 }
+
+#[test]
+fn test_crlf_frontmatter_parses() {
+    // A Windows-checked-out SKILL.md (CRLF line endings) parses identically.
+    let path = PathBuf::from("win/SKILL.md");
+    let content = "---\r\nname: win\r\ndescription: Windows skill\r\n---\r\nbody\r\n";
+    let skill = parse_skill(&path, content).expect("CRLF frontmatter parses");
+    assert_eq!(skill.name, "win");
+    assert_eq!(skill.description, "Windows skill");
+    assert_eq!(skill.body, "body\r\n");
+}
+
+#[test]
+fn test_bare_prefix_path_matches_subtree() {
+    // gitignore-style `paths: [docs]` activates for files under docs/.
+    let path = PathBuf::from("d/SKILL.md");
+    let skill = parse_skill(
+        &path,
+        "---\nname: docs\ndescription: Docs skill\npaths: [docs]\n---\nbody\n",
+    )
+    .expect("skill parses");
+    assert!(
+        skill.active_for(Path::new("docs/guide.md")),
+        "docs subtree matched"
+    );
+    assert!(
+        skill.active_for(Path::new("docs")),
+        "the dir itself matches"
+    );
+    assert!(
+        !skill.active_for(Path::new("src/main.rs")),
+        "unrelated path not matched"
+    );
+}
+
+#[test]
+fn test_same_name_different_source_not_reannounced() {
+    // Two skills with the same name from different tiers (global + project)
+    // are keyed by source path, so both are announced once and stay announced.
+    let mut manager = SkillManager::new(vec![
+        parse_skill(
+            &PathBuf::from("global/SKILL.md"),
+            &sample_skill("review", "Global review"),
+        )
+        .expect("global skill"),
+        parse_skill(
+            &PathBuf::from("project/SKILL.md"),
+            &sample_skill("review", "Project review"),
+        )
+        .expect("project skill"),
+    ]);
+    let first = manager.inject_skill_listing();
+    assert_eq!(first.names.len(), 2, "both tiers announced once");
+    let second = manager.inject_skill_listing();
+    assert!(
+        second.text.is_empty(),
+        "no re-announce churn: {:?}",
+        second.text
+    );
+}
+
+#[test]
+fn test_replace_prunes_sent() {
+    let mut manager = SkillManager::new(vec![
+        parse_skill(&PathBuf::from("a/SKILL.md"), &sample_skill("fmt", "v1")).expect("skill"),
+    ]);
+    let _ = manager.inject_skill_listing();
+    // Hot reload removes the skill, then re-adds it with identical content.
+    manager.replace(vec![]);
+    manager.replace(vec![
+        parse_skill(&PathBuf::from("a/SKILL.md"), &sample_skill("fmt", "v1")).expect("skill"),
+    ]);
+    let listing = manager.inject_skill_listing();
+    assert_eq!(
+        listing.names,
+        vec!["fmt".to_owned()],
+        "re-added skill is announced again"
+    );
+}
+
+#[test]
+fn test_unknown_name_not_model_invocable() {
+    let manager = SkillManager::new(vec![
+        parse_skill(
+            &PathBuf::from("a/SKILL.md"),
+            &sample_skill("known", "Known"),
+        )
+        .expect("skill"),
+    ]);
+    assert!(
+        !manager.model_can_invoke("nope"),
+        "missing names are never auto-invocable"
+    );
+    assert!(manager.model_can_invoke("known"));
+}

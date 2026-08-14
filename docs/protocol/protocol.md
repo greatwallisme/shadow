@@ -44,6 +44,7 @@
 | `agent.inject` | `{ "message": "..." }` | `{ "ok": true }` | 注入用户提示 |
 | `agent.run` | — | `{ "ok": true, "events": [ ... ] }` | 驱动一个回合，返回类型化事件流 |
 | `agent.cancel` | — | `{ "ok": true }` | 取消在飞回合 |
+| `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
 
 未知方法必须返回 `-32000` 错误且进程保持存活（contract 022 非法消息拒绝）。
 
@@ -60,8 +61,10 @@
 | `tool_result` | `call_id`, `ok`, `budget_kind`, `reference` | 工具结果 |
 | `error` | `kind`, `message` | 中断 / 故障 |
 
-`agent.cancel` 后下一次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`
-（事件流含 `error/interrupted` 标记）。
+`agent.cancel` 之后：
+- 若取消落在在飞回合上，该次 `agent.run` 返回 `{ "ok": false, "interrupted": true }`（事件流含 `error/interrupted` 标记）。
+- 取消后的下一次 `agent.run` 不驱动 provider 请求，直接返回 `{ "ok": true, "events": [error/interrupted 标记] }`；`agent.inject` 返回 `-32000` 错误（`cannot inject after cancel; call reset first`）。
+- `agent.reset` 清除取消状态；此后 `agent.inject` / `agent.run` 恢复正常。
 
 ## 一致性（Conformance）
 

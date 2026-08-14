@@ -258,12 +258,13 @@ pub struct CiReport {
 /// Returns an error (the guard's non-zero exit) when the prefix drifts across
 /// turns or the steady-state hit rate is below `threshold`.
 pub fn run_ci_guard(fixture: &CiFixture, threshold: f64) -> Result<CiReport, String> {
-    let prefix_consistent = fixture.turns.first().is_none_or(|first| {
-        fixture
-            .turns
-            .iter()
-            .all(|turn| turn.prefix_bytes == first.prefix_bytes)
-    });
+    // An empty transcript is not a passing run: a recording pipeline that
+    // silently produced no turns must fail the gate, not report green.
+    if fixture.turns.is_empty() {
+        return Err("cache CI guard failed: empty transcript (no turns recorded)".to_owned());
+    }
+    let first = &fixture.turns[0].prefix_bytes;
+    let prefix_consistent = fixture.turns.iter().all(|turn| turn.prefix_bytes == *first);
     if !prefix_consistent {
         return Err("cache CI guard failed: wire prefix bytes differ across turns".to_owned());
     }
@@ -276,18 +277,20 @@ pub fn run_ci_guard(fixture: &CiFixture, threshold: f64) -> Result<CiReport, Str
         hit += turn.hit_tokens;
         miss += turn.miss_tokens;
     }
-    let steady_hit_rate = if hit + miss == 0 {
-        None
-    } else {
-        Some(hit as f64 / (hit as f64 + miss as f64))
+    // An unverified hit rate is not a pass: every recorded turn was excluded
+    // (first / post-compaction) or carried zero tokens, so there is nothing to
+    // gate on.
+    let Some(rate) = (hit + miss > 0).then(|| hit as f64 / (hit as f64 + miss as f64)) else {
+        return Err(
+            "cache CI guard failed: no steady-state turns to verify (all first / post-compaction)"
+                .to_owned(),
+        );
     };
     let report = CiReport {
         prefix_consistent,
-        steady_hit_rate,
+        steady_hit_rate: Some(rate),
     };
-    if let Some(rate) = steady_hit_rate
-        && rate < threshold
-    {
+    if rate < threshold {
         return Err(format!(
             "cache CI guard failed: steady-state hit rate {rate:.4} < {threshold}"
         ));
@@ -516,6 +519,18 @@ mod tests {
         assert!(
             error.contains("0.99"),
             "non-zero guard failure names the threshold: {error}"
+        );
+    }
+
+    #[test]
+    fn test_empty_transcript_fails_guard() {
+        // An empty transcript is not a passing run: a recording pipeline that
+        // produced no data must fail the gate, not report green.
+        let error = run_ci_guard(&CiFixture::default(), STEADY_STATE_THRESHOLD)
+            .expect_err("empty transcript fails the guard");
+        assert!(
+            error.contains("empty"),
+            "names the empty transcript: {error}"
         );
     }
 }

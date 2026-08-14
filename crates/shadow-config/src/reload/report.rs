@@ -68,12 +68,17 @@ impl ReloadReport {
     }
 
     /// True when the reload affects the system prompt / toolset, so the next
-    /// request must rebuild its cache prefix.
+    /// request must rebuild its cache prefix. Skills (injected into the system
+    /// prompt) and plugins (their tools / commands enter the toolset) count,
+    /// as do agent definitions and settings keys.
     #[must_use]
     pub fn prefix_rebuild(&self) -> bool {
-        self.changes
-            .iter()
-            .any(|change| matches!(change.kind, ReloadKind::Agent | ReloadKind::Settings))
+        self.changes.iter().any(|change| {
+            matches!(
+                change.kind,
+                ReloadKind::Skill | ReloadKind::Agent | ReloadKind::Plugin | ReloadKind::Settings
+            )
+        })
     }
 
     /// The changed entry names, for cache-break attribution.
@@ -98,23 +103,23 @@ impl ReloadReport {
     }
 }
 
-/// Diffs two fingerprinted entry sets into a sequence of change operations.
+/// Diffs two fingerprinted entry sets into a sequence of `(name, op)` pairs.
 ///
 /// An entry is identified by name; the fingerprint is a content hash. Entries
-/// present in both with equal fingerprints are unchanged.
+/// present in both with equal fingerprints are unchanged and omitted.
 #[must_use]
-pub fn diff_named(old: &[(String, u64)], new: &[(String, u64)]) -> Vec<ChangeOp> {
+pub fn diff_named(old: &[(String, u64)], new: &[(String, u64)]) -> Vec<(String, ChangeOp)> {
     let mut ops = Vec::new();
     for (name, old_fingerprint) in old {
         match new.iter().find(|(n, _)| n == name) {
             Some((_, new_fingerprint)) if new_fingerprint == old_fingerprint => {}
-            Some(_) => ops.push(ChangeOp::Modified),
-            None => ops.push(ChangeOp::Deleted),
+            Some(_) => ops.push((name.clone(), ChangeOp::Modified)),
+            None => ops.push((name.clone(), ChangeOp::Deleted)),
         }
     }
     for (name, _) in new {
         if !old.iter().any(|(n, _)| n == name) {
-            ops.push(ChangeOp::Added);
+            ops.push((name.clone(), ChangeOp::Added));
         }
     }
     ops
@@ -129,8 +134,7 @@ pub fn compute_changes(
 ) -> Vec<ReloadChange> {
     diff_named(old, new)
         .into_iter()
-        .zip(entry_names(old, new))
-        .map(|(op, name)| ReloadChange {
+        .map(|(name, op)| ReloadChange {
             kind,
             op,
             name,
@@ -149,18 +153,6 @@ pub fn classify_scope(kind: ReloadKind) -> ReloadScope {
         // paths separately.
         _ => ReloadScope::HotReload,
     }
-}
-
-/// The names of the entries a change list refers to, in diff order (old then
-/// newly added).
-fn entry_names(old: &[(String, u64)], new: &[(String, u64)]) -> Vec<String> {
-    let mut names = old.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-    for (name, _) in new {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    names
 }
 
 /// The FNV-1a 64-bit hash used as an entry content fingerprint.
@@ -187,7 +179,13 @@ pub fn reload_skills(
     let mut new_entries = Vec::new();
     for (path, content) in candidates {
         let skill = shadow_skills::parse_skill(path, content).map_err(|e| e.to_string())?;
-        new_entries.push((skill.name, fingerprint(skill.body.as_bytes())));
+        // The announced content is the name + description + body; fingerprint
+        // the same fields as the SkillManager so a reload that only edits a
+        // description is still detected as a change.
+        new_entries.push((
+            skill.name,
+            fingerprint(format!("{}|{}", skill.description, skill.body).as_bytes()),
+        ));
     }
     let changes = compute_changes(ReloadKind::Skill, old, &new_entries);
     Ok((new_entries, ReloadReport { changes }))

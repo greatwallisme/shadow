@@ -147,8 +147,12 @@ impl OpenAIProvider {
     /// Creates a provider from config.
     #[must_use]
     pub fn new(config: OpenAIProviderConfig) -> Self {
+        // Only connection establishment is bounded by the client: a completion
+        // may legitimately stream for minutes, and a stalled body is already
+        // bounded by the caller's per-chunk idle timeout, so a total request
+        // deadline here would abort every long stream mid-generation.
         let client = reqwest::Client::builder()
-            .timeout(config.request_timeout)
+            .connect_timeout(config.request_timeout)
             .build()
             .expect("reqwest client builds");
         Self {
@@ -194,13 +198,22 @@ impl OpenAIProvider {
         if let Some(tools) = &request.tools {
             body["tools"] = json!(tools);
         }
+        // The caller's output-token cap must reach the wire, or the endpoint
+        // applies its (possibly unbounded) default budget instead.
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
         // Explicit cache control: exact full-auto cache prefix with a stable
         // key (clamped to 64 chars) and 24h retention for supporting models.
         body["prompt_cache_key"] = json!(cache_key(&request.model));
         body["prompt_cache_retention"] = json!("24h");
         // Reasoning control (session-latched; flipping it changes request bytes
-        // so the cache-break diagnostics can attribute the flip).
-        body["reasoning_effort"] = json!(self.config.effort.reasoning_effort());
+        // so the cache-break diagnostics can attribute the flip). The default
+        // level is omitted so endpoints without a `reasoning_effort` parameter
+        // are not rejected, while an explicit level is still sent.
+        if self.config.effort != EffortLevel::default() {
+            body["reasoning_effort"] = json!(self.config.effort.reasoning_effort());
+        }
         if self.config.fast {
             body["reasoning"] = json!({ "fast": true });
         }
@@ -554,13 +567,34 @@ mod tests {
         let provider = provider_at("http://127.0.0.1:1".to_owned());
         let body = provider.build_body(&mock_request());
         assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
-        // CLI override: constructing with an explicit effort wins over default.
+        // The default level is omitted from the wire so endpoints without a
+        // `reasoning_effort` parameter are not rejected; an explicit level is
+        // still sent (and flipping it still changes the request bytes).
         let default_provider = OpenAIProvider::new(
             OpenAIProviderConfig::new("gpt-5").base_url("http://127.0.0.1:1".to_owned()),
         );
+        assert!(
+            default_provider
+                .build_body(&mock_request())
+                .get("reasoning_effort")
+                .is_none(),
+            "the default effort is omitted from the request body"
+        );
+    }
+
+    #[test]
+    fn test_max_tokens_serialized() {
+        let provider = provider_at("http://127.0.0.1:1".to_owned());
+        let mut request = mock_request();
+        assert!(
+            provider.build_body(&request).get("max_tokens").is_none(),
+            "absent cap is not serialized"
+        );
+        request.max_tokens = Some(200);
         assert_eq!(
-            default_provider.build_body(&mock_request())["reasoning_effort"],
-            serde_json::json!("medium")
+            provider.build_body(&request)["max_tokens"],
+            serde_json::json!(200),
+            "a caller-specified cap reaches the wire"
         );
     }
 

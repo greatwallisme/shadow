@@ -125,3 +125,53 @@ fn test_untrusted_project_not_loaded() {
         "no project instructions are injected while untrusted"
     );
 }
+
+#[test]
+fn test_crlf_frontmatter_parsed() {
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        "AGENTS.md",
+        "---\r\ntopic: deploy\r\npaths: [src]\r\n---\r\nbody\r\n",
+    );
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let set = loader.discover().expect("loads");
+    let doc = set
+        .docs()
+        .iter()
+        .find(|d| d.source_path.ends_with("AGENTS.md"))
+        .expect("instruction found");
+    assert!(
+        !doc.content.contains("topic: deploy"),
+        "CRLF frontmatter parsed out, not injected: {}",
+        doc.content
+    );
+    assert!(doc.content.contains("body"), "body kept");
+}
+
+#[test]
+fn test_import_inside_code_block_not_expanded() {
+    let (root, _guard) = temp_root();
+    // A fenced code block and an indented example document `@import missing.md`;
+    // neither may be treated as a real import (which would fail on the file).
+    write(
+        &root,
+        "AGENTS.md",
+        "```\n@import missing.md\n```\n    @import missing.md\nreal\n",
+    );
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let set = loader
+        .discover()
+        .expect("code-block imports are documentation, not directives");
+    let doc = set
+        .docs()
+        .iter()
+        .find(|d| d.source_path.ends_with("AGENTS.md"))
+        .expect("instruction found");
+    assert!(
+        doc.content.contains("@import missing.md"),
+        "examples preserved verbatim: {}",
+        doc.content
+    );
+    assert!(doc.content.contains("real"), "real content kept");
+}

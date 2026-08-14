@@ -140,6 +140,11 @@ impl AgentLoop {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
+    /// Clears a previous cancel so the loop can be driven again.
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
     /// Applies a steering instruction to the conversation.
     ///
     /// # Errors

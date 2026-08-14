@@ -84,6 +84,12 @@ impl AgentHarness {
         self.agent.cancel();
     }
 
+    /// Clears a previous cancel so `inject` / `start` work again.
+    pub fn reset(&mut self) {
+        self.cancelled = false;
+        self.agent.reset();
+    }
+
     /// Drives one turn, returning the typed event stream.
     ///
     /// # Errors

@@ -165,3 +165,49 @@ fn test_invalid_change_rejected() {
     // The old skill set is unchanged.
     assert_eq!(old[0].1, fingerprint(b"old"));
 }
+
+#[test]
+fn test_modified_change_attributes_correct_name() {
+    // Only the second entry changes; the change must be attributed to `b`,
+    // not left-shifted onto the first unchanged entry.
+    let old_skills = vec![
+        ("a".to_owned(), fingerprint(b"v1")),
+        ("b".to_owned(), fingerprint(b"v1")),
+    ];
+    let new_skills = vec![
+        ("a".to_owned(), fingerprint(b"v1")),
+        ("b".to_owned(), fingerprint(b"v2")),
+    ];
+    let changes = compute_changes(ReloadKind::Skill, &old_skills, &new_skills);
+    assert_eq!(changes.len(), 1, "only one change: {changes:?}");
+    assert_eq!(changes[0].op, ChangeOp::Modified);
+    assert_eq!(changes[0].name, "b", "attributed to the changed entry");
+}
+
+#[test]
+fn test_skill_and_plugin_changes_rebuild_prefix() {
+    // Skills are injected into the system prompt and plugins add tools, so
+    // either kind must flag a cache-prefix rebuild (contract 019).
+    let skill_report = ReloadReport {
+        changes: compute_changes(
+            ReloadKind::Skill,
+            &[("s".to_owned(), fingerprint(b"v1"))],
+            &[("s".to_owned(), fingerprint(b"v2"))],
+        ),
+    };
+    assert!(
+        skill_report.prefix_rebuild(),
+        "a skill change rebuilds the prefix"
+    );
+    let plugin_report = ReloadReport {
+        changes: compute_changes(
+            ReloadKind::Plugin,
+            &[("p".to_owned(), fingerprint(b"v1"))],
+            &[("p".to_owned(), fingerprint(b"v2"))],
+        ),
+    };
+    assert!(
+        plugin_report.prefix_rebuild(),
+        "a plugin change rebuilds the prefix"
+    );
+}

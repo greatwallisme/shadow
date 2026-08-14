@@ -89,6 +89,40 @@ fn test_shadow_fs_read_write() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_shadow_fs_symlink_escape_rejected() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let root = sandbox.root().to_path_buf();
+    // A secret file outside the sandbox root, and an in-root symlink to it.
+    let secret = std::env::temp_dir().join(format!("shadow-secret-{}", std::process::id()));
+    std::fs::write(&secret, "secret-content").expect("secret writes");
+    let link = root.join("leak");
+    std::os::unix::fs::symlink(&secret, &link).expect("symlink creates");
+    // Reading through the link must not return the outside content.
+    let error = sandbox
+        .eval(r#"shadow.fs.read_file("leak")"#)
+        .expect_err("symlink read rejected");
+    assert!(
+        error.to_string().contains("escapes"),
+        "rejects the read escape: {error}"
+    );
+    // Writing through the link must not write the outside target.
+    let error = sandbox
+        .eval(r#"shadow.fs.write_file("leak", "pwned")"#)
+        .expect_err("symlink write rejected");
+    assert!(
+        error.to_string().contains("escapes"),
+        "rejects the write escape: {error}"
+    );
+    assert_ne!(
+        std::fs::read_to_string(&secret).expect("secret unchanged"),
+        "pwned",
+        "outside file untouched"
+    );
+    let _ = std::fs::remove_file(&secret);
+}
+
+#[test]
 fn test_same_script_three_platforms() {
     // The script uses only the cross-platform abstractions (`shadow.fs` and
     // `shadow.path`); it produces the same result on linux / macOS / windows.
@@ -147,4 +181,68 @@ fn test_shadow_process_timeout() {
         error.to_string().contains("timed out"),
         "clear timeout error: {error}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_shadow_process_run_failure_surfaces() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    // A non-zero exit is an error, consistent with run_with_timeout.
+    let error = sandbox
+        .exec(r#"shadow.process.run("false")"#)
+        .expect_err("failing command errors");
+    assert!(
+        error.to_string().contains("exited with status"),
+        "names the exit status: {error}"
+    );
+    // A failing command's stderr is surfaced too.
+    let error = sandbox
+        .exec(r#"shadow.process.run("echo boom >&2; exit 3")"#)
+        .expect_err("failing command with stderr errors");
+    assert!(
+        error.to_string().contains("boom") && error.to_string().contains("status 3"),
+        "includes stderr and status: {error}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_shadow_process_timeout_not_false_positive() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    // Output beyond the ~64KB pipe buffer must not stall the child into a
+    // false "timed out": the pipes are drained while the process runs.
+    let value = sandbox
+        .eval(r#"shadow.process.run_with_timeout("yes | head -c 200000", 5)"#)
+        .expect("large output completes");
+    let text = match value {
+        mlua::Value::String(text) => Some(text),
+        _ => None,
+    }
+    .expect("string result");
+    assert_eq!(text.to_string_lossy().len(), 200_000);
+}
+
+#[test]
+fn test_shadow_compression_round_trip() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    // ASCII and non-ASCII content both round-trip through gzip; the compressed
+    // value is a byte string, so no lossy UTF-8 corruption can occur.
+    for (input, expected) in [
+        ("hello world", "hello world"),
+        (
+            "中文内容 with \u{1F600} emoji and binary-safe bytes",
+            "中文内容 with \u{1F600} emoji and binary-safe bytes",
+        ),
+    ] {
+        let value = sandbox
+            .eval(&format!(
+                r#"shadow.compression.gzip_decompress(shadow.compression.gzip_compress("{}"))"#,
+                input.replace('"', "\\\"")
+            ))
+            .expect("gzip round-trips");
+        assert!(
+            matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == expected),
+            "round trip: {value:?}"
+        );
+    }
 }

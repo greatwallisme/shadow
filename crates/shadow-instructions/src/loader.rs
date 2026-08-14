@@ -305,17 +305,20 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     }
 }
 
-/// Parses an optional `---` frontmatter block for `topic` and `paths`.
+/// Parses an optional `---` frontmatter block for `topic` and `paths`. The
+/// delimiters tolerate CRLF line endings so a Windows checkout parses
+/// identically to a Unix one.
 #[must_use]
 fn parse_frontmatter(content: &str) -> (Option<String>, Vec<String>, String) {
-    let Some(rest) = content.strip_prefix("---\n") else {
+    let Some(open_len) = frontmatter_open_len(content) else {
         return (None, Vec::new(), content.to_owned());
     };
-    let Some(end) = rest.find("\n---\n") else {
+    let rest = &content[open_len..];
+    let Some((end, sep_len)) = find_frontmatter_close(rest) else {
         return (None, Vec::new(), content.to_owned());
     };
     let frontmatter = &rest[..end];
-    let body = &rest[end + "\n---\n".len()..];
+    let body = &rest[end + sep_len..];
     let mut topic = None;
     let mut paths = Vec::new();
     for line in frontmatter.lines() {
@@ -336,7 +339,30 @@ fn parse_frontmatter(content: &str) -> (Option<String>, Vec<String>, String) {
     (topic, paths, body.to_owned())
 }
 
-/// Expands `@import <path>` references transitively.
+/// The byte length of a leading `---` frontmatter line plus its terminator,
+/// tolerating CRLF line endings.
+fn frontmatter_open_len(content: &str) -> Option<usize> {
+    let after = content.strip_prefix("---")?;
+    if after.starts_with('\n') {
+        Some(3 + 1)
+    } else if after.starts_with("\r\n") {
+        Some(3 + 2)
+    } else {
+        None
+    }
+}
+
+/// Finds a closing `---` line in the frontmatter body, returning its start
+/// offset and terminator length (`\n` or `\r\n`).
+fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
+    rest.find("\n---\n")
+        .map(|pos| (pos, "\n---\n".len()))
+        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
+}
+
+/// Expands `@import <path>` references transitively. A line is only a real
+/// import when it is a column-zero `@import ` directive outside a fenced or
+/// indented code block; documentation examples are passed through verbatim.
 fn expand_imports(
     content: &str,
     base_dir: &Path,
@@ -349,37 +375,43 @@ fn expand_imports(
         });
     }
     let mut out = String::new();
+    let mut in_fence = false;
     for line in content.lines() {
-        let trimmed = line.trim();
-        let Some(import) = trimmed.strip_prefix("@import ") else {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
             out.push_str(line);
             out.push('\n');
             continue;
-        };
-        let target = base_dir.join(import.trim());
-        if chain.contains(&target) {
-            return Err(InstructionError::ImportCycle { path: target });
         }
-        let text = match std::fs::read_to_string(&target) {
-            Ok(text) => text,
-            Err(_source) if !target.exists() => {
-                return Err(InstructionError::MissingImport { path: target });
+        if !in_fence && let Some(import) = line.strip_prefix("@import ") {
+            let target = base_dir.join(import.trim());
+            if chain.contains(&target) {
+                return Err(InstructionError::ImportCycle { path: target });
             }
-            Err(source) => {
-                return Err(InstructionError::Io {
-                    path: target,
-                    source,
-                });
+            let text = match std::fs::read_to_string(&target) {
+                Ok(text) => text,
+                Err(_source) if !target.exists() => {
+                    return Err(InstructionError::MissingImport { path: target });
+                }
+                Err(source) => {
+                    return Err(InstructionError::Io {
+                        path: target,
+                        source,
+                    });
+                }
+            };
+            chain.push(target.clone());
+            let expanded =
+                expand_imports(&text, target.parent().unwrap_or(base_dir), depth + 1, chain)?;
+            chain.pop();
+            out.push_str(&expanded);
+            if !expanded.ends_with('\n') {
+                out.push('\n');
             }
-        };
-        chain.push(target.clone());
-        let expanded =
-            expand_imports(&text, target.parent().unwrap_or(base_dir), depth + 1, chain)?;
-        chain.pop();
-        out.push_str(&expanded);
-        if !expanded.ends_with('\n') {
-            out.push('\n');
+            continue;
         }
+        out.push_str(line);
+        out.push('\n');
     }
     Ok(out)
 }

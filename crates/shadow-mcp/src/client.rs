@@ -157,6 +157,17 @@ impl McpClient {
     pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, McpError> {
         let params = serde_json::json!({ "name": name, "arguments": arguments });
         let value = self.request(METHOD_TOOLS_CALL, params).await?;
+        // Per the MCP spec, `isError: true` in the result signals a failed
+        // tool execution; the content is surfaced in the error so the model
+        // still sees what the server reported, but it is never a success.
+        if value.get("isError").and_then(Value::as_bool) == Some(true) {
+            let message = extract_text_content(&self.server, &value)?;
+            return Err(McpError::Protocol {
+                server: self.server.clone(),
+                code: 0,
+                message: format!("tool `{name}` reported an error: {message}"),
+            });
+        }
         extract_text_content(&self.server, &value)
     }
 

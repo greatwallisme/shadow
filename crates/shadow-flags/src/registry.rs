@@ -157,10 +157,17 @@ impl FlagState {
     /// read) and reports its default.
     #[must_use]
     pub fn is_enabled(&self, name: &str) -> bool {
+        self.is_enabled_at(name, Utc::now())
+    }
+
+    /// The effective value of `name` evaluated against an explicit clock, so
+    /// callers that carry a command timestamp (`set` / `/experimental`) and the
+    /// wall-clock check stay consistent near an expiry boundary.
+    fn is_enabled_at(&self, name: &str, now: DateTime<Utc>) -> bool {
         let Some(def) = self.registry.get(name) else {
             return false;
         };
-        if def.is_expired(Utc::now()) {
+        if def.is_expired(now) {
             return def.default;
         }
         self.values
@@ -188,8 +195,10 @@ impl FlagState {
                 name: name.to_owned(),
             });
         }
-        let from = self.is_enabled(name);
+        // Compute `from` while holding the write lock so a concurrent toggle of
+        // the same flag cannot record a stale pre-flip value.
         let mut values = self.values.write().expect("flag values lock not poisoned");
+        let from = values.get(name).copied().unwrap_or(def.default);
         values.insert(name.to_owned(), value);
         drop(values);
         self.changes
@@ -268,7 +277,7 @@ impl ExperimentalCommand {
         }
         let mut lines = Vec::new();
         for def in &active {
-            let value = state.is_enabled(&def.name);
+            let value = state.is_enabled_at(&def.name, now);
             lines.push(format!(
                 "{:<32} {:<8} {}",
                 def.name,
@@ -404,5 +413,47 @@ mod tests {
         assert_eq!(changes[0].name, "beta-parallel-orchestrator");
         assert!(!changes[0].from);
         assert!(changes[0].to);
+    }
+
+    #[test]
+    fn test_toggle_recorded_from_in_lock() {
+        // `from` is read while holding the values write lock, so a toggle never
+        // records a stale pre-flip value for the previous value.
+        let registry = Arc::new(FlagRegistry::new(vec![FlagDefinition::new(
+            "beta-race",
+            "demo flag",
+            false,
+        )]));
+        let state = FlagState::new(registry);
+        let now = fixed_now();
+        state.set("beta-race", true, now).expect("on");
+        let changes = state.changes();
+        assert!(!changes[0].from && changes[0].to);
+        // The second flip's `from` reflects the on state set by the first.
+        state.set("beta-race", false, now).expect("off");
+        let changes = state.changes();
+        assert!(changes[1].from && !changes[1].to);
+    }
+
+    #[test]
+    fn test_toggle_near_expiry_effective_for_command_clock() {
+        // A command carrying a timestamp just before expiry sees its flip take
+        // effect for that same clock (`render`), instead of being overridden by
+        // a later wall-clock expiry check.
+        let expires_at = fixed_now() + Duration::days(1);
+        let registry = Arc::new(FlagRegistry::new(vec![
+            FlagDefinition::new("beta-window", "rolls off tomorrow", false).expiring(expires_at),
+        ]));
+        let state = FlagState::new(registry);
+        let before_expiry = expires_at - Duration::milliseconds(1);
+        state
+            .set("beta-window", true, before_expiry)
+            .expect("accepted just before expiry");
+        // Rendering with the same command clock reports the toggle as on.
+        let text = ExperimentalCommand::render(&state, before_expiry);
+        assert!(
+            text.contains("beta-window") && text.contains("on"),
+            "the command clock sees the flip: {text}"
+        );
     }
 }

@@ -57,6 +57,10 @@ pub async fn handle_rpc(harness: &mut AgentHarness, line: &str) -> String {
             harness.cancel();
             Ok(json!({ "ok": true }))
         }
+        "agent.reset" => {
+            harness.reset();
+            Ok(json!({ "ok": true }))
+        }
         other => Err(format!("unknown method: {other}")),
     };
 

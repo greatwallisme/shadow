@@ -318,3 +318,62 @@ async fn test_sse_connect() {
     .expect("round trip timed out");
     server.await.expect("server finishes");
 }
+
+#[tokio::test]
+async fn test_streamable_http_multiline_sse_frame() {
+    // A tools/call response whose JSON envelope spans two SSE `data:` lines
+    // (legal per the SSE spec) must be reassembled, not truncated to the first.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let mut stream = stream;
+        let _ = read_http_body(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {}\ndata: {}\n\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[",
+            "{\"type\":\"text\",\"text\":\"hello\"}]}}"
+        );
+        let (_, mut write) = stream.into_split();
+        write.write_all(response.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let url = format!("http://{addr}");
+    let config = McpServerConfig::http("multi", TransportKind::StreamableHttp, url);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("multiline SSE frame reassembled");
+    assert_eq!(text, "hello");
+}
+
+#[tokio::test]
+async fn test_call_tool_is_error_surfaces() {
+    // Per the MCP spec, `isError: true` in a tools/call result means the tool
+    // failed; the client must surface an error instead of a bogus success.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let mut stream = stream;
+        let _ = read_http_body(&mut stream).await;
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+            {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"permission denied\"}],\"isError\":true}}";
+        let (_, mut write) = stream.into_split();
+        write.write_all(response.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let url = format!("http://{addr}");
+    let config = McpServerConfig::http("iserr", TransportKind::StreamableHttp, url);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client
+        .call_tool("missing", json!({}))
+        .await
+        .expect_err("isError surfaces as an error");
+    assert!(
+        error.to_string().contains("reported an error"),
+        "names the failure: {error}"
+    );
+}

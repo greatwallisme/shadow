@@ -329,8 +329,8 @@ async fn test_managed_only_gate() {
     );
 }
 
-#[test]
-fn test_once_hook_removed() {
+#[tokio::test]
+async fn test_once_hook_removed() {
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(
         HookSpec::new(
@@ -339,10 +339,124 @@ fn test_once_hook_removed() {
         )
         .once(),
     ));
-    let hook = registry.hooks_for(HookEvent::SessionEnd, None);
-    assert_eq!(hook.len(), 1);
-    hook[0].mark_run();
-    assert!(registry.hooks_for(HookEvent::SessionEnd, None).is_empty());
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let first = runner
+        .run(HookEvent::SessionEnd, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(first.executions.len(), 1);
+    // A `once` hook is exhausted after its single Sync run and no longer fires.
+    let second = runner
+        .run(HookEvent::SessionEnd, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        second.executions.is_empty(),
+        "once hook removed after one run"
+    );
+}
+
+#[tokio::test]
+async fn test_stderr_does_not_corrupt_announcement() {
+    let mut registry = HookRegistry::new();
+    // The hook prints a warning to stderr and the block decision to stdout.
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Command(shell_argv(
+                "echo 'warning: something' >&2; echo '{\"decision\":\"blocked\"}'",
+            )),
+        )
+        .matching("read"),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let mut context = ctx();
+    context.tool_name = Some("read".to_owned());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &context, Some("read"))
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Block,
+        "stderr must not corrupt the stdout announcement"
+    );
+}
+
+#[tokio::test]
+async fn test_hook_context_on_stdin() {
+    let mut registry = HookRegistry::new();
+    // `cat` echoes whatever the runner wrote to the hook's stdin.
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::SessionStart,
+        HookCommand::Command(shell_argv("cat")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    let stdout = match &summary.executions[0].status {
+        HookStatus::Ran { stdout, .. } => Some(stdout.as_str()),
+        _ => None,
+    }
+    .expect("hook ran with unexpected status");
+    let received: serde_json::Value =
+        serde_json::from_str(stdout).expect("stdin carried the context JSON");
+    assert_eq!(received["event"], "session_start");
+    assert_eq!(
+        received["cwd"],
+        serde_json::Value::String(std::env::temp_dir().to_string_lossy().into_owned())
+    );
+}
+
+#[tokio::test]
+async fn test_async_agent_hook_uses_runner() {
+    // An agent hook dispatched to the background must still reach the installed
+    // agent runner (the pre-fix path passed `None` and silently never spawned).
+    #[derive(Debug)]
+    struct RecordingRunner(Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::runner::AgentHookRunner for RecordingRunner {
+        fn spawn(&self, name: &str, prompt: &str) -> Result<String, String> {
+            self.0
+                .lock()
+                .expect("log lock")
+                .push(format!("{name}:{prompt}"));
+            Ok("sub-1".to_owned())
+        }
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Agent {
+                name: "helper".to_owned(),
+                prompt: "do the thing".to_owned(),
+            },
+        )
+        .mode(HookMode::Async),
+    ));
+    let runner = HookRunner::new(Arc::new(registry))
+        .with_env(Arc::new(TestEnv(BTreeMap::new())))
+        .with_agent_runner(Arc::new(RecordingRunner(Arc::clone(&log))));
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("dispatches");
+    assert_eq!(summary.executions[0].status, HookStatus::SpawnedAsync);
+    // The background task runs asynchronously; poll briefly for the spawn.
+    for _ in 0..50 {
+        if !log.lock().expect("log lock").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        log.lock().expect("log lock").as_slice(),
+        &["helper:do the thing".to_owned()],
+        "async agent hook reached the runner"
+    );
 }
 
 #[test]
