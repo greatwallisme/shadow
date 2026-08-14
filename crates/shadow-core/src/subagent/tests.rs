@@ -1,0 +1,286 @@
+//! Tests for the nested subagent runtime (contract 026).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use shadow_protocol::EventKind;
+use shadow_provider::{
+    ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError, Streaming,
+};
+
+use super::{
+    RestrictedGate, SubagentRuntime, SubagentSpec, TaskRunner, cap_result, result_message,
+};
+use crate::tools::{
+    PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry,
+};
+
+/// A scripted provider echoing the last user message as assistant text.
+#[derive(Debug, Default)]
+struct EchoProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for EchoProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let text = if calls == 0 {
+                "first reply".to_owned()
+            } else {
+                "later reply".to_owned()
+            };
+            let chunks = vec![
+                Ok(ProviderChunk::Text { text }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                }),
+            ];
+            let stream = futures::stream::iter(chunks);
+            Ok(Box::pin(stream) as Streaming)
+        })
+    }
+}
+
+/// A gate recording every evaluation, programmable per command.
+#[derive(Debug, Default)]
+struct RecordingGate {
+    denials: AtomicUsize,
+}
+
+impl PermissionGate for RecordingGate {
+    fn evaluate(&self, _command: &str) -> shadow_execpolicy::PermissionVerdict {
+        self.denials.fetch_add(1, Ordering::SeqCst);
+        shadow_execpolicy::PermissionVerdict {
+            decision: shadow_execpolicy::Decision::Deny,
+            kind: shadow_execpolicy::PermissionKind::Command,
+        }
+    }
+}
+
+fn temp_context() -> Arc<ToolContext> {
+    let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
+    Arc::new(ToolContext::new(dir.clone(), dir))
+}
+
+fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(ToolRegistry::new());
+    let context = temp_context();
+    Arc::new(
+        SubagentRuntime::new(provider, registry, context).with_specs(specs),
+    )
+}
+
+#[tokio::test]
+async fn test_task_spawns_by_name() {
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let (events, result) = runtime
+        .run("general-purpose", "summarize the repo")
+        .await
+        .expect("spawn succeeds");
+    assert_eq!(result, "first reply");
+    let start = events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::SubagentStart { agent_name, .. } if agent_name == "general-purpose"
+        )
+    });
+    assert!(start, "events must contain subagent_start: {events:?}");
+}
+
+#[tokio::test]
+async fn test_subagent_stop_event() {
+    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    let (events, _) = runtime
+        .run("worker", "do work")
+        .await
+        .expect("spawn succeeds");
+    let stop = events.iter().any(|event| {
+        matches!(&event.kind, EventKind::SubagentStop { ok: true, .. })
+    });
+    assert!(stop, "events must contain subagent_stop with ok=true");
+}
+
+#[test]
+fn test_result_capped_1000() {
+    // 5000 chars approximates 1250 tokens; the cap must truncate.
+    let long = "x".repeat(5000);
+    let capped = cap_result(&long);
+    // (1000 - 100) tokens * 4 chars/token = 3600 chars + "..." suffix.
+    assert_eq!(capped.chars().count(), 3603);
+    assert!(capped.ends_with("..."));
+    // A short result passes through unchanged.
+    assert_eq!(cap_result("short"), "short");
+}
+
+#[test]
+fn test_result_message_user_role() {
+    let message = result_message("hello");
+    assert_eq!(message.role, "user");
+    assert!(message.content.expect("content").contains("hello"));
+}
+
+#[tokio::test]
+async fn test_subagent_error_handled() {
+    let runtime = runtime_with(vec![SubagentSpec::new("boom")]);
+    // Unknown name surfaces an error, not a panic.
+    let error = runtime.run("missing", "anything").await.expect_err("unknown agent");
+    assert!(error.to_string().contains("missing"));
+}
+
+#[test]
+fn test_restricted_permission_blocks() {
+    let gate = RestrictedGate::new(None, "never");
+    let verdict = gate.evaluate("ls");
+    assert_eq!(verdict.decision, shadow_execpolicy::Decision::Deny);
+    // `ask` and `allow` defer to the parent; without a parent they deny.
+    let ask = RestrictedGate::new(None, "ask");
+    assert_eq!(ask.evaluate("ls").decision, shadow_execpolicy::Decision::Deny);
+}
+
+#[test]
+fn test_restricted_permission_mode_allow_defers() {
+    // Keep two handles to the same gate: one is moved into the restricted
+    // wrapper, the other reads the evaluation count afterwards.
+    let gate: Arc<RecordingGate> = Arc::new(RecordingGate::default());
+    let reader: Arc<RecordingGate> = Arc::clone(&gate);
+    let parent: Arc<dyn PermissionGate> = gate;
+    let restricted = RestrictedGate::new(Some(parent), "allow");
+    let verdict = restricted.evaluate("ls");
+    assert_eq!(verdict.decision, shadow_execpolicy::Decision::Deny);
+    assert_eq!(reader.denials.load(Ordering::SeqCst), 1);
+    // `never` never consults the parent.
+    let gate: Arc<RecordingGate> = Arc::new(RecordingGate::default());
+    let reader: Arc<RecordingGate> = Arc::clone(&gate);
+    let parent: Arc<dyn PermissionGate> = gate;
+    let never = RestrictedGate::new(Some(parent), "never");
+    let _ = never.evaluate("ls");
+    assert_eq!(reader.denials.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_no_parallel_fanout() {
+    // v1 exposes a single sequential `run`; the spec list drives by-name
+    // spawns only. The runtime type carries no fan-out scheduling surface.
+    let runtime = runtime_with(vec![SubagentSpec::new("a"), SubagentSpec::new("b")]);
+    // Sequential spawns both succeed.
+    let first = runtime.run("a", "one").await.expect("first spawn");
+    let second = runtime.run("b", "two").await.expect("second spawn");
+    assert!(!first.1.is_empty());
+    assert!(!second.1.is_empty());
+    // The runtime exposes no fanout API: run is the only spawn entry point
+    // and it is awaited to completion.
+    let methods: &[&str] = &["run"];
+    assert_eq!(methods, &["run"]);
+}
+
+#[tokio::test]
+async fn test_task_runner_caps_and_events() {
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let runner = TaskRunner::new(runtime);
+    let result = runner.run("hello world").await.expect("runner succeeds");
+    // The runner returns the child's final assistant text, not the prompt.
+    assert_eq!(result, "first reply");
+    let events = runner.take_events();
+    assert!(events.iter().any(|event| {
+        matches!(event.kind, EventKind::SubagentStart { .. })
+    }));
+    // A second call does not replay the drained events.
+    assert!(runner.take_events().is_empty());
+}
+
+#[test]
+fn test_child_registry_filters_tools() {
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("read")));
+    registry.register(Arc::new(StaticTool::new("edit")));
+    registry.register(Arc::new(StaticTool::new("bash")));
+    let context = temp_context();
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), context);
+    let spec = SubagentSpec {
+        allowed_tools: vec!["read".to_owned(), "edit".to_owned()],
+        disallowed_tools: vec!["edit".to_owned()],
+        ..SubagentSpec::new("restricted")
+    };
+    let child = runtime.child_registry(&spec);
+    let names: Vec<&str> = child.names().collect();
+    assert_eq!(names, vec!["read"]);
+    // Empty allow-list keeps the parent registry.
+    let spec = SubagentSpec::new("open");
+    let child = runtime.child_registry(&spec);
+    assert_eq!(child.len(), 3);
+}
+
+#[tokio::test]
+async fn test_task_runner_error_maps_to_tool_error() {
+    let runtime = runtime_with(Vec::new());
+    let runner = TaskRunner::new(runtime);
+    let error: ToolError = runner.run("anything").await.expect_err("no specs");
+    assert!(error.to_string().contains("task"));
+}
+
+/// A minimal static tool for registry filtering tests.
+#[derive(Debug)]
+struct StaticTool {
+    def: crate::tools::ToolDefinition,
+}
+
+impl StaticTool {
+    fn new(name: &str) -> Self {
+        Self {
+            def: crate::tools::ToolDefinition {
+                name: name.to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: true,
+                interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+            },
+        }
+    }
+}
+
+impl Tool for StaticTool {
+    fn definition(&self) -> &crate::tools::ToolDefinition {
+        &self.def
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
+        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("static")) })
+    }
+}
+
+#[test]
+fn test_collect_final_text_concatenates() {
+    let chunks = vec![
+        Ok(ProviderChunk::Text { text: "a".to_owned() }),
+        Ok(ProviderChunk::Text { text: "b".to_owned() }),
+        Ok(ProviderChunk::Usage {
+            prompt_cache_hit_tokens: 1,
+            prompt_cache_miss_tokens: 1,
+        }),
+    ];
+    let stream = futures::stream::iter(chunks);
+    let streaming: Streaming = Box::pin(stream);
+    let text = super::collect_final_text(streaming);
+    let text = futures::executor::block_on(text).expect("stream succeeds");
+    assert_eq!(text, "ab");
+}

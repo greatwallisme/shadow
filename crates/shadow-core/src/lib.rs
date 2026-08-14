@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod context;
 pub mod diagnostics;
+pub mod subagent;
 pub mod tooling;
 pub mod tools;
 
