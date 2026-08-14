@@ -138,17 +138,13 @@ fn test_breakpoint_over_limit() {
     let provider = provider();
     let layout = provider.plan_breakpoints(10, CacheControlOptions::default());
     assert!(layout.breakpoints.len() <= MAX_BREAKPOINTS);
-    // The normal layout never exceeds the limit, so degradation is not
-    // triggered; the plan enforces the cap regardless of message count.
-    assert!(!layout.degraded);
-    // Directly over-limit input still caps at 4.
-    let mut oversized = layout;
-    while oversized.breakpoints.len() <= MAX_BREAKPOINTS {
-        oversized.breakpoints.push(super::BreakpointSection {
-            section: super::SectionKind::MessageMarker,
-            ttl_seconds: 0,
-        });
-    }
+    // The layout is fixed at 3 sections (static system / tools / message
+    // marker) regardless of message count, always within the API cap.
+    assert_eq!(layout.breakpoints.len(), 3);
+    // The message-free layout is system-only.
+    let empty = provider.plan_breakpoints(0, CacheControlOptions::default());
+    assert_eq!(empty.breakpoints.len(), 1);
+    // Even a pathological message count stays capped.
     let capped = provider.plan_breakpoints(usize::MAX, CacheControlOptions::default());
     assert!(capped.breakpoints.len() <= MAX_BREAKPOINTS);
 }
@@ -289,4 +285,44 @@ fn test_thinking_block_never_marked() {
             .get("cache_control")
             .is_some()
     );
+}
+
+#[test]
+fn test_tool_messages_map_to_anthropic_blocks() {
+    // Request side of the Messages API tool contract: assistant tool_calls
+    // become tool_use blocks; role:"tool" results become tool_result blocks
+    // keyed by call id.
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "read the file"),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![crate::provider::ToolCall {
+                id: "call-9".to_owned(),
+                r#type: "function".to_owned(),
+                function: crate::provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call-9", "file contents here"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    // The assistant message carries a tool_use block with parsed input.
+    let assistant = &messages[1];
+    let blocks = assistant["content"].as_array().expect("blocks");
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[0]["id"], "call-9");
+    assert_eq!(blocks[0]["name"], "read");
+    assert_eq!(blocks[0]["input"]["path"], "src/main.rs");
+    // The tool result maps to a user-role tool_result block keyed by id.
+    let result = messages.last().expect("result message");
+    assert_eq!(result["role"], "user");
+    let result_blocks = result["content"].as_array().expect("blocks");
+    assert_eq!(result_blocks[0]["type"], "tool_result");
+    assert_eq!(result_blocks[0]["tool_use_id"], "call-9");
+    assert_eq!(result_blocks[0]["content"], "file contents here");
 }

@@ -102,6 +102,15 @@ impl EventKind {
             Self::Error { .. } => "error",
         }
     }
+
+    /// The delta text, when this is a [`EventKind::TextDelta`].
+    #[must_use]
+    pub fn text_delta_text(&self) -> Option<&str> {
+        match self {
+            Self::TextDelta { text, .. } => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// Result content for a [`EventKind::ToolResult`].

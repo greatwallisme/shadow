@@ -10,6 +10,7 @@ members = [
     "crates/shadow-core",
     "crates/shadow-execpolicy",
     "crates/shadow-flags",
+    "crates/shadow-frontmatter",
     "crates/shadow-hooks",
     "crates/shadow-instructions",
     "crates/shadow-lua",

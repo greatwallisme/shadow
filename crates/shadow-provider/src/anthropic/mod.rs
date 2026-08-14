@@ -18,14 +18,14 @@ use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
-/// Default request timeout for the Messages API.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+/// Minimum cacheable prefix (shared reliability constant).
+pub use crate::capability::MIN_CACHEABLE_TOKENS;
+/// Default request timeout for the Messages API (shared reliability constant).
+pub use crate::capability::REQUEST_TIMEOUT;
 /// Default stream idle timeout.
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
-/// Minimum cacheable prefix for current frontier models.
-pub const MIN_CACHEABLE_TOKENS: u64 = 1024;
 /// Cap for the summary the adapter requests during compaction (contract 027
 /// consumes this via the shared capability constants).
 pub const SUMMARY_TOKEN_CAP: u64 = 20_000;
@@ -80,13 +80,13 @@ pub struct CacheControlOptions {
     pub skip_cache_write: bool,
 }
 
-/// The breakpoint layout the adapter produced for one request.
+/// The breakpoint layout the adapter produced for one request. The layout is
+/// fixed at 3 sections (static system / tools / message marker), always
+/// within the API's 4-breakpoint cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakpointLayout {
     /// Cache-control placements in prefix order: `(section, ttl)`.
     pub breakpoints: Vec<BreakpointSection>,
-    /// True when the requested layout exceeded 4 breakpoints and was degraded.
-    pub degraded: bool,
 }
 
 /// One cache breakpoint placement.
@@ -129,17 +129,18 @@ struct RequestConfigSnapshot {
     effort: Option<String>,
 }
 
-/// Tracks the warm-up.
+/// Tracks the warm-up: not yet attempted, warmed (carrying the configuration
+/// subsequent requests must match), or failed (the adapter falls back to
+/// un-warmed requests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct WarmupState {
-    /// True once a `max_tokens: 0` warm-up completed successfully.
-    warmed_up: bool,
-    /// True once a warm-up was attempted and failed; the adapter falls back
-    /// to normal requests without a warmed prefix.
-    failed: bool,
-    /// The configuration the warm-up request used; subsequent requests must
-    /// match.
-    config: Option<RequestConfigSnapshot>,
+enum WarmupState {
+    /// No warm-up has completed.
+    #[default]
+    NotWarmed,
+    /// A `max_tokens: 0` warm-up completed with this configuration.
+    Warmed(RequestConfigSnapshot),
+    /// A warm-up was attempted and failed.
+    Failed,
 }
 
 impl AnthropicProvider {
@@ -187,7 +188,9 @@ impl AnthropicProvider {
     /// Whether the static prefix has been warmed.
     #[must_use]
     pub fn is_warmed_up(&self) -> bool {
-        self.warmup_state.lock().is_ok_and(|state| state.warmed_up)
+        self.warmup_state
+            .lock()
+            .is_ok_and(|state| matches!(*state, WarmupState::Warmed(_)))
     }
 
     /// The latch snapshot the first request established, if any.
@@ -228,9 +231,8 @@ impl AnthropicProvider {
     /// breakpoint 2 on the tool table (or degenerates to the last tool's
     /// `cache_control`); breakpoint 3 is the message-level marker on the last
     /// message's final block, moved to the second-to-last message under
-    /// `skipCacheWrite`. When the layout would exceed 4 breakpoints, it
-    /// degrades to the restricted set (system + last tool) without changing
-    /// the prefix.
+    /// `skipCacheWrite`. The layout is 3 sections at most — under the
+    /// 4-breakpoint API cap — and `build_body` asserts the invariant.
     #[must_use]
     pub fn plan_breakpoints(
         &self,
@@ -243,10 +245,7 @@ impl AnthropicProvider {
             ttl_seconds: 3600,
         });
         if messages == 0 {
-            return BreakpointLayout {
-                breakpoints,
-                degraded: false,
-            };
+            return BreakpointLayout { breakpoints };
         }
         breakpoints.push(BreakpointSection {
             section: SectionKind::Tools,
@@ -256,15 +255,11 @@ impl AnthropicProvider {
             section: SectionKind::MessageMarker,
             ttl_seconds: 0,
         });
-        let degraded = breakpoints.len() > MAX_BREAKPOINTS;
-        if degraded {
-            // Restricted layout: static system + message marker only.
-            breakpoints.truncate(MAX_BREAKPOINTS);
-        }
-        BreakpointLayout {
-            breakpoints,
-            degraded,
-        }
+        debug_assert!(
+            breakpoints.len() <= MAX_BREAKPOINTS,
+            "breakpoint layout must stay within the API cap"
+        );
+        BreakpointLayout { breakpoints }
     }
 
     /// Builds the Messages API request body.
@@ -292,13 +287,15 @@ impl AnthropicProvider {
             system_blocks.push(core_block);
         }
         if let Some(tools) = &request.tools {
-            for tool in tools {
+            // Borrow the tool schemas directly; only the last tool gets a
+            // mutable copy to carry the breakpoint marker.
+            for tool in &tools[..tools.len().saturating_sub(1)] {
                 tool_table.push(tool.clone());
             }
-            if let Some(last) = tool_table.last_mut() {
+            if let Some(last) = tools.last() {
                 let mut with_control = last.clone();
                 apply_cache_control(&mut with_control, 0);
-                *last = with_control;
+                tool_table.push(with_control);
             }
         }
         let mut body = json!({
@@ -396,12 +393,11 @@ impl AnthropicProvider {
             .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
         match result {
             Ok(_) => {
-                state.warmed_up = true;
-                state.config = Some(snapshot);
+                *state = WarmupState::Warmed(snapshot);
                 Ok(())
             }
             Err(error) => {
-                state.failed = true;
+                *state = WarmupState::Failed;
                 Err(error)
             }
         }
@@ -486,25 +482,55 @@ fn system_message_count(messages: &[crate::provider::ChatMessage]) -> usize {
 
 /// Maps OpenAI-shaped messages to the Anthropic content-block shape, placing
 /// the message-level marker on the final block of the target message.
+/// Assistant tool calls become `tool_use` blocks and `role: "tool"` results
+/// become `tool_result` blocks (the Messages API tool contract).
 fn map_messages<'a>(
     messages: impl Iterator<Item = &'a crate::provider::ChatMessage>,
     options: CacheControlOptions,
 ) -> Vec<Value> {
     let mut mapped: Vec<Value> = Vec::new();
     for message in messages {
-        let role = if message.role == "tool" {
-            "user"
-        } else {
-            message.role.as_str()
-        };
+        if message.role == "tool" {
+            // Tool results are user-role tool_result blocks keyed by call id.
+            mapped.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": message.content.clone().unwrap_or_default(),
+                }],
+            }));
+            continue;
+        }
+        if let Some(tool_calls) = &message.tool_calls {
+            // An assistant message announcing tool invocations: optional text
+            // block first, then one tool_use block per call.
+            let mut blocks = Vec::new();
+            if let Some(text) = &message.content
+                && !text.is_empty()
+            {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            for call in tool_calls {
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.function.name,
+                    "input": serde_json::from_str::<Value>(&call.function.arguments)
+                        .unwrap_or_else(|_| json!({})),
+                }));
+            }
+            mapped.push(json!({ "role": message.role.as_str(), "content": blocks }));
+            continue;
+        }
         mapped.push(json!({
-            "role": role,
+            "role": message.role.as_str(),
             "content": [{ "type": "text", "text": message.content.clone().unwrap_or_default() }],
         }));
     }
     // Place the marker: last message normally; second-to-last under
     // skipCacheWrite. The marker never lands on a thinking block (shadow
-    // emits text blocks only).
+    // emits text / tool_use / tool_result blocks only).
     let target = if options.skip_cache_write {
         mapped.len().saturating_sub(2)
     } else {

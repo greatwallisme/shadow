@@ -14,6 +14,7 @@ use shadow_provider::{ChatMessage, Provider, ProviderChunk, ProviderError};
 use thiserror::Error;
 
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
+use crate::compaction::{CHARS_PER_TOKEN, truncate_chars};
 use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
 
 /// Result budget for a subagent's final text (contract 026): 1000 tokens,
@@ -258,9 +259,17 @@ impl SubagentRuntime {
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
         let max_turns = spec.max_turns.unwrap_or(1);
         let mut final_text = String::new();
+        // The result budget bounds every surface the parent can read: the
+        // injected final text AND the event stream (contract 026: the result
+        // never re-enters the parent conversation uncapped).
+        let budget_chars = RESULT_TOKEN_CAP
+            .saturating_sub(WRAPPER_RESERVE_TOKENS)
+            .saturating_mul(CHARS_PER_TOKEN as usize);
+        let mut event_text_budget = budget_chars;
         for _ in 0..max_turns {
             match child.run_turn().await {
-                Ok(turn_events) => {
+                Ok(mut turn_events) => {
+                    cap_event_text(&mut turn_events, &mut event_text_budget);
                     events.extend(turn_events);
                     final_text = child
                         .messages()
@@ -280,22 +289,36 @@ impl SubagentRuntime {
     }
 }
 
-/// Caps a subagent result to the contract budget: 1000 tokens total including
-/// a 100-token wrapper reserve, approximated at 4 characters per token.
-#[must_use]
-pub fn cap_result(text: &str) -> String {
-    let budget_chars = RESULT_TOKEN_CAP.saturating_sub(WRAPPER_RESERVE_TOKENS) * 4;
-    truncate_chars(text, budget_chars)
+/// Bounds the assistant text carried by `TextDelta` events to the remaining
+/// result budget: deltas past the budget are dropped (the injected final text
+/// is capped separately by [`cap_result`]), so the event stream cannot bypass
+/// the 1000-token result cap (contract 026).
+fn cap_event_text(events: &mut [Event], budget: &mut usize) {
+    for event in events {
+        if let EventKind::TextDelta { text, .. } = &mut event.kind {
+            if *budget == 0 {
+                text.clear();
+                continue;
+            }
+            if text.chars().count() > *budget {
+                let kept: String = text.chars().take(*budget).collect();
+                *text = kept;
+                *budget = 0;
+            } else {
+                *budget -= text.chars().count();
+            }
+        }
+    }
 }
 
-/// Truncates to at most `max_chars` characters on a char boundary.
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut truncated = text.chars().take(max_chars).collect::<String>();
-    truncated.push_str("...");
-    truncated
+/// Caps a subagent result to the contract budget: 1000 tokens total including
+/// a 100-token wrapper reserve, at the shared chars-per-token approximation.
+#[must_use]
+pub fn cap_result(text: &str) -> String {
+    let budget_chars = RESULT_TOKEN_CAP
+        .saturating_sub(WRAPPER_RESERVE_TOKENS)
+        .saturating_mul(CHARS_PER_TOKEN as usize);
+    truncate_chars(text, budget_chars)
 }
 
 /// Adapts [`SubagentRuntime`] to the `task` tool's [`SubagentRunner`] slot,

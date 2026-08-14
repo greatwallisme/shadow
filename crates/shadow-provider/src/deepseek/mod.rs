@@ -21,8 +21,8 @@ use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
 use crate::provider::{ChatRequest, Provider, ProviderChunk, Streaming};
 
-/// Request timeout for a chat completion (HLD §7).
-pub const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+/// Request timeout for a chat completion (shared reliability constant, HLD §7).
+pub use crate::capability::REQUEST_TIMEOUT;
 /// Idle threshold after which a streaming response is considered dead (HLD §7).
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 

@@ -108,40 +108,6 @@ impl AgentDefinition {
     }
 }
 
-/// The byte length of a leading `---` frontmatter line plus its terminator,
-/// tolerating CRLF line endings so a Windows checkout parses identically.
-fn frontmatter_open_len(content: &str) -> Option<usize> {
-    let after = content.strip_prefix("---")?;
-    if after.starts_with('\n') {
-        Some(3 + 1)
-    } else if after.starts_with("\r\n") {
-        Some(3 + 2)
-    } else {
-        None
-    }
-}
-
-/// Finds a closing `---` line in the frontmatter body, returning its start
-/// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
-/// final line without a trailing newline still closes the block (same rule
-/// as `shadow-skills`, so the same file parses everywhere).
-fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    if let Some(pos) = rest.find("\n---\n") {
-        return Some((pos, "\n---\n".len()));
-    }
-    if let Some(pos) = rest.find("\n---\r\n") {
-        return Some((pos, "\n---\r\n".len()));
-    }
-    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
-    // optional CR may precede the EOF).
-    let trimmed = rest.trim_end_matches('\r');
-    if trimmed.ends_with("\n---") {
-        let start = trimmed.len() - "\n---".len();
-        return Some((start, trimmed.len() - start));
-    }
-    None
-}
-
 /// Parses a `.shadow/agents/<name>.md` definition.
 ///
 /// Unknown frontmatter keys — including `temperature`, which the model does
@@ -155,18 +121,11 @@ fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
     reason = "one coherent frontmatter-to-definition mapping with many optional fields"
 )]
 pub fn parse_agent(path: &Path, content: &str) -> Result<AgentDefinition, AgentError> {
-    let Some(open_len) = frontmatter_open_len(content) else {
+    let Some((frontmatter, _body)) = shadow_frontmatter::split(content) else {
         return Err(AgentError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
-    let rest = &content[open_len..];
-    let Some((end, _sep_len)) = find_frontmatter_close(rest) else {
-        return Err(AgentError::MissingFrontmatter {
-            path: path.to_path_buf(),
-        });
-    };
-    let frontmatter = &rest[..end];
     let mut fields = std::collections::BTreeMap::new();
     for line in frontmatter.lines() {
         let line = line.trim();

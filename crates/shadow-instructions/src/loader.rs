@@ -354,20 +354,14 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     }
 }
 
-/// Parses an optional `---` frontmatter block for `topic` and `paths`. The
-/// delimiters tolerate CRLF line endings so a Windows checkout parses
-/// identically to a Unix one.
+/// Parses an optional `---` frontmatter block for `topic` and `paths` using
+/// the shared splitting rules (`shadow-frontmatter`): CRLF tolerance and a
+/// closing `---` on the final line without a trailing newline.
 #[must_use]
 fn parse_frontmatter(content: &str) -> (Option<String>, Vec<String>, String) {
-    let Some(open_len) = frontmatter_open_len(content) else {
+    let Some((frontmatter, body)) = shadow_frontmatter::split(content) else {
         return (None, Vec::new(), content.to_owned());
     };
-    let rest = &content[open_len..];
-    let Some((end, sep_len)) = find_frontmatter_close(rest) else {
-        return (None, Vec::new(), content.to_owned());
-    };
-    let frontmatter = &rest[..end];
-    let body = &rest[end + sep_len..];
     let mut topic = None;
     let mut paths = Vec::new();
     for line in frontmatter.lines() {
@@ -386,40 +380,6 @@ fn parse_frontmatter(content: &str) -> (Option<String>, Vec<String>, String) {
         }
     }
     (topic, paths, body.to_owned())
-}
-
-/// The byte length of a leading `---` frontmatter line plus its terminator,
-/// tolerating CRLF line endings.
-fn frontmatter_open_len(content: &str) -> Option<usize> {
-    let after = content.strip_prefix("---")?;
-    if after.starts_with('\n') {
-        Some(3 + 1)
-    } else if after.starts_with("\r\n") {
-        Some(3 + 2)
-    } else {
-        None
-    }
-}
-
-/// Finds a closing `---` line in the frontmatter body, returning its start
-/// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
-/// final line without a trailing newline still closes the block (same rule
-/// as `shadow-skills`, so the same file parses everywhere).
-fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    if let Some(pos) = rest.find("\n---\n") {
-        return Some((pos, "\n---\n".len()));
-    }
-    if let Some(pos) = rest.find("\n---\r\n") {
-        return Some((pos, "\n---\r\n".len()));
-    }
-    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
-    // optional CR may precede the EOF).
-    let trimmed = rest.trim_end_matches('\r');
-    if trimmed.ends_with("\n---") {
-        let start = trimmed.len() - "\n---".len();
-        return Some((start, trimmed.len() - start));
-    }
-    None
 }
 
 /// Expands `@import <path>` references transitively. A line is only a real

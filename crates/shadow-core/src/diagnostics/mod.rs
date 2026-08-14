@@ -133,6 +133,15 @@ impl CacheDiagnostics {
         &self.records
     }
 
+    /// Flags the most recent turn as post-compaction in place: the legitimate
+    /// hit drop after a compaction round is excluded from the steady-state
+    /// window (`notifyCompaction` equivalent, contract 027).
+    pub fn mark_post_compact(&mut self) {
+        if let Some(last) = self.records.last_mut() {
+            last.is_post_compact = true;
+        }
+    }
+
     /// The number of recorded turns.
     #[must_use]
     pub fn len(&self) -> usize {

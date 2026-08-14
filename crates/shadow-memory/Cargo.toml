@@ -16,5 +16,6 @@ categories = ["development-tools"]
 workspace = true
 
 [dependencies]
+shadow-frontmatter = { path = "../shadow-frontmatter" }
 chrono = { workspace = true }
 thiserror = { workspace = true }

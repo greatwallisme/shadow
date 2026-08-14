@@ -148,22 +148,44 @@ fn test_dream_four_phases() {
     assert!(index.len() <= INDEX_MAX_LINES);
     assert!(index.iter().any(|line| line.contains("(dup.md)")));
     let merged = std::fs::read_to_string(store.dir().join("dup.md")).expect("dup");
-    assert!(merged.contains("2026-08-13"), "relative date absolutized");
+    let expected_yesterday = (now.with_timezone(&chrono::Local).date_naive()
+        - chrono::Days::new(1))
+    .format("%Y-%m-%d")
+    .to_string();
+    assert!(
+        merged.contains(&expected_yesterday),
+        "relative date absolutized to {expected_yesterday}"
+    );
     assert_eq!(report.topics, 2);
     assert!(!store.lock_path().exists(), "lock released");
 }
 
 #[test]
 fn test_dream_absolutizes_dates() {
+    // A UTC instant whose local date may differ; the expected absolutes are
+    // derived from the same local-date rule the implementation uses.
     let now = Utc
         .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
         .single()
         .expect("timestamp");
+    let local_today = now.with_timezone(&chrono::Local).date_naive();
+    let yesterday = (local_today - chrono::Days::new(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let tomorrow = (local_today + chrono::Days::new(1))
+        .format("%Y-%m-%d")
+        .to_string();
     let text = "met yesterday, due tomorrow, done today";
     let out = absolutize_dates(text, now);
-    assert!(out.contains("2026-08-13"));
-    assert!(out.contains("2026-08-15"));
-    assert!(out.contains("2026-08-14"));
+    assert!(
+        out.contains(&yesterday),
+        "yesterday -> {yesterday} in {out}"
+    );
+    assert!(out.contains(&tomorrow), "tomorrow -> {tomorrow} in {out}");
+    assert!(
+        out.contains(&local_today.format("%Y-%m-%d").to_string()),
+        "today -> local date in {out}"
+    );
     assert!(!out.contains("yesterday"));
 }
 

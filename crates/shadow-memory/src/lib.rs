@@ -94,21 +94,15 @@ impl MemoryEntry {
         )
     }
 
-    /// Parses a topic file.
+    /// Parses a topic file (shared splitting rules: `shadow-frontmatter`).
     ///
     /// # Errors
     ///
     /// Returns an error when the frontmatter lacks `name` / `description` /
     /// `type` or the type value is unknown.
     pub fn from_markdown(content: &str) -> Result<Self, MemoryError> {
-        let rest = content
-            .strip_prefix("---\n")
+        let (frontmatter, body) = shadow_frontmatter::split(content)
             .ok_or_else(|| MemoryError::MissingField("frontmatter".to_owned()))?;
-        let end = rest
-            .find("\n---\n")
-            .ok_or_else(|| MemoryError::MissingField("frontmatter close".to_owned()))?;
-        let frontmatter = &rest[..end];
-        let body = rest[end + "\n---\n".len()..].trim_start_matches('\n');
         let mut name = None;
         let mut description = None;
         let mut kind = None;
@@ -385,9 +379,13 @@ pub struct DreamReport {
 }
 
 /// Converts common relative dates to absolute ISO dates (Consolidate phase).
+/// Relative words carry the *user's* calendar day, so the reference date is
+/// the local-timezone date of `now`, not the UTC date (a user writing
+/// "yesterday" late in the evening in a western timezone would otherwise
+/// get the wrong absolute date).
 #[must_use]
 pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
-    let today = now.date_naive();
+    let today = now.with_timezone(&chrono::Local).date_naive();
     let replacements = [
         ("yesterday", today - chrono::Days::new(1)),
         ("today", today),

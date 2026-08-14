@@ -124,6 +124,46 @@ fn test_result_capped_1000() {
 }
 
 #[test]
+fn test_event_text_capped_to_result_budget() {
+    // The event stream cannot bypass the 1000-token result cap: TextDelta
+    // payloads past the budget are dropped (contract 026 — the result never
+    // re-enters the parent uncapped, on any surface).
+    let over = "y".repeat(5000);
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 0,
+            text: over,
+        },
+    }];
+    let mut budget = 900 * 4;
+    super::cap_event_text(&mut events, &mut budget);
+    let clipped = events[0]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert_eq!(clipped.chars().count(), 3600, "delta clipped to budget");
+    // A later event gets nothing once the budget is spent.
+    let mut second = vec![shadow_protocol::Event {
+        seq: 2,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 1,
+            text: "more".to_owned(),
+        },
+    }];
+    super::cap_event_text(&mut second, &mut budget);
+    let later = second[0]
+        .kind
+        .text_delta_text()
+        .expect("test constructs a TextDelta event");
+    assert!(later.is_empty(), "budget exhausted: later delta dropped");
+}
+
+#[test]
 fn test_result_message_user_role() {
     let message = result_message("hello");
     assert_eq!(message.role, "user");

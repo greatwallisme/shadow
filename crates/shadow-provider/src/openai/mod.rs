@@ -25,12 +25,13 @@ use crate::credential::{CredentialResolver, Secret};
 use crate::error::ProviderError;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
-/// Request timeout for a chat completion.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+/// Request timeout for a chat completion (shared reliability constant).
+pub use crate::capability::REQUEST_TIMEOUT;
 /// The `prompt_cache_key` length cap (contract 021).
 pub const CACHE_KEY_MAX_CHARS: usize = 64;
-/// Minimum cacheable prefix tokens for the exact full-auto cache.
-pub const MIN_CACHEABLE_TOKENS: u64 = 1024;
+/// Minimum cacheable prefix tokens for the exact full-auto cache (shared
+/// reliability constant).
+pub use crate::capability::MIN_CACHEABLE_TOKENS;
 
 /// Shadow's reasoning effort levels (contract 021 inference control).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

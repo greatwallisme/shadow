@@ -21,7 +21,7 @@ use shadow_provider::ChatMessage;
 use thiserror::Error;
 
 use crate::context::ContextBudget;
-use crate::diagnostics::{CacheDiagnostics, TurnUsage};
+use crate::diagnostics::CacheDiagnostics;
 
 /// Summary ceiling (contract 027 / HLD reserved window).
 pub const SUMMARY_CAP_TOKENS: u64 = 20_000;
@@ -49,13 +49,15 @@ pub enum CompactionError {
     SummaryFailed(String),
 }
 
-/// Why a compaction round started.
+/// Why a compaction round started. The wire contract allows
+/// `threshold/session_memory/manual` (`EventKind::Compaction`); a
+/// session-memory round is a *strategy* (`CompactionStrategy::SessionMemory`,
+/// carried by the same event's `strategy` field), so it is not a reason
+/// variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionReason {
     /// The context reached the auto-compaction threshold.
     Threshold,
-    /// A session-memory summary was available on disk.
-    SessionMemory,
     /// The user invoked compaction manually.
     Manual,
 }
@@ -66,7 +68,6 @@ impl CompactionReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Threshold => "threshold",
-            Self::SessionMemory => "session_memory",
             Self::Manual => "manual",
         }
     }
@@ -132,6 +133,10 @@ pub struct CompactionOutcome {
 pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
     /// Produces a summary of `messages`, capped to `cap_tokens`.
     ///
+    /// Implementations that issue provider requests MUST send them with
+    /// `skip_cache_write` (see [`SummaryGenerator::skip_cache_write`]) so the
+    /// one-shot summary never pollutes the main cache namespace (contract 027).
+    ///
     /// # Errors
     ///
     /// Returns an error when generation fails; the caller falls back to a
@@ -143,17 +148,28 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>;
 
     /// True when the generator reuses the parent prefix (a fork subagent) —
-    /// the request must go out with `skip_cache_write`.
+    /// the request must go out with `skip_cache_write` so the one-shot
+    /// summary leaves no cache tail. The default enforces the anti-pollution
+    /// contract for every generator; a generator that does not touch the
+    /// provider (e.g. pure truncation) may return `false`.
+    fn skip_cache_write(&self) -> bool {
+        self.shares_parent_prefix()
+    }
+
+    /// True when the generator reuses the parent prefix (a fork subagent).
     fn shares_parent_prefix(&self) -> bool {
         true
     }
 }
 
 /// A [`SummaryGenerator`] that truncates the conversation inline (no fork);
-/// used when no subagent runtime is wired and as a deterministic test double.
+/// a deterministic test double — the production generator is the fork
+/// subagent (contract 026/027 integration).
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub struct TruncatingGenerator;
+pub(crate) struct TruncatingGenerator;
 
+#[cfg(test)]
 impl SummaryGenerator for TruncatingGenerator {
     fn generate(
         &self,
@@ -255,15 +271,16 @@ impl Compactor {
     /// Drops stale turn tails older than the idle threshold.
     fn drop_stale_tails(messages: &[ChatMessage]) -> CompactionOutcome {
         let tokens_before = estimate_tokens_messages(messages);
-        // Keep the leading system message plus the most recent exchange.
-        let keep = messages.len().saturating_sub(2).max(1);
-        let mut kept: Vec<ChatMessage> = messages[..keep.min(messages.len())].to_vec();
+        // Keep the leading system message plus the most recent exchange: idle
+        // sessions drop the stale middle, never the latest turn.
+        let mut kept: Vec<ChatMessage> = Vec::new();
         if let Some(system) = messages.first()
             && system.role == "system"
-            && kept.first().map(|m| m.role.as_str()) != Some("system")
         {
-            kept.insert(0, system.clone());
+            kept.push(system.clone());
         }
+        let tail_start = messages.len().saturating_sub(2).max(system_end(messages));
+        kept.extend_from_slice(&messages[tail_start.min(messages.len())..]);
         let tokens_after = estimate_tokens_messages(&kept);
         CompactionOutcome {
             strategy: CompactionStrategy::Micro,
@@ -401,21 +418,16 @@ pub fn compaction_events(
 }
 
 /// Resets the cache diagnostics baseline after a compaction
-/// (`notifyCompaction` equivalent): the last recorded turn is re-flagged
-/// post-compaction, so the legitimate hit drop is excluded from the
+/// (`notifyCompaction` equivalent): the last recorded turn is flagged
+/// post-compaction in place, so the legitimate hit drop is excluded from the
 /// steady-state window and never reported as a break.
 pub fn notify_compaction(diagnostics: &mut CacheDiagnostics) {
-    let mut records: Vec<TurnUsage> = diagnostics.records().to_vec();
-    if let Some(last) = records.last_mut() {
-        last.is_post_compact = true;
-        // Re-record the flagged turn on a fresh accumulator (the public API
-        // is append-only, so the swap rebuilds the window in order).
-        let mut rebuilt = CacheDiagnostics::new();
-        for record in records {
-            rebuilt.record(record);
-        }
-        *diagnostics = rebuilt;
-    }
+    diagnostics.mark_post_compact();
+}
+
+/// The index after any leading system messages.
+fn system_end(messages: &[ChatMessage]) -> usize {
+    messages.iter().take_while(|m| m.role == "system").count()
 }
 
 /// Estimates the token count of a string (4 chars/token approximation).
@@ -437,10 +449,18 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
 #[must_use]
 pub fn truncate_tokens(text: &str, cap_tokens: u64) -> String {
     let max_chars = (cap_tokens.saturating_mul(CHARS_PER_TOKEN)) as usize;
+    truncate_chars(text, max_chars)
+}
+
+/// Truncates to at most `max_chars` characters on a char boundary, appending
+/// an ellipsis when truncation happened. Shared by compaction and the
+/// subagent result cap so the boundary behavior cannot drift.
+#[must_use]
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let mut truncated: String = text.chars().take(max_chars).collect();
+    let mut truncated = text.chars().take(max_chars).collect::<String>();
     truncated.push_str("...");
     truncated
 }

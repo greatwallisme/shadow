@@ -143,55 +143,16 @@ pub fn parse_skill(path: &Path, content: &str) -> Result<Skill, SkillError> {
 
 /// Extracts the frontmatter block and body, returning the parsed metadata.
 /// The `---` delimiters tolerate CRLF line endings (`---\r\n`) so a file
-/// checked out with Windows line endings parses identically to a Unix one.
+/// checked out with Windows line endings parses identically to a Unix one
+/// (shared splitting rules: `shadow-frontmatter`).
 fn parse_frontmatter(path: &Path, content: &str) -> Result<(SkillMeta, String), SkillError> {
-    let Some(open_len) = frontmatter_open_len(content) else {
+    let Some((frontmatter, body)) = shadow_frontmatter::split(content) else {
         return Err(SkillError::MissingFrontmatter {
             path: path.to_path_buf(),
         });
     };
-    let rest = &content[open_len..];
-    let Some((end, sep_len)) = find_frontmatter_close(rest) else {
-        return Err(SkillError::MissingFrontmatter {
-            path: path.to_path_buf(),
-        });
-    };
-    let frontmatter = &rest[..end];
-    let body = rest[end + sep_len..].to_owned();
     let meta = parse_fields(path, frontmatter)?;
-    Ok((meta, body))
-}
-
-/// The byte length of the opening `---` line plus its terminator.
-fn frontmatter_open_len(content: &str) -> Option<usize> {
-    let after = content.strip_prefix("---")?;
-    if after.starts_with('\n') {
-        Some(3 + 1)
-    } else if after.starts_with("\r\n") {
-        Some(3 + 2)
-    } else {
-        None
-    }
-}
-
-/// Finds the closing `---` line in the frontmatter body, returning its start
-/// offset and the terminator length (`\n` or `\r\n`). A closing `---` on the
-/// final line without a trailing newline still closes the block.
-fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    if let Some(pos) = rest.find("\n---\n") {
-        return Some((pos, "\n---\n".len()));
-    }
-    if let Some(pos) = rest.find("\n---\r\n") {
-        return Some((pos, "\n---\r\n".len()));
-    }
-    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
-    // optional CR may precede the EOF).
-    let trimmed = rest.trim_end_matches('\r');
-    if trimmed.ends_with("\n---") {
-        let start = trimmed.len() - "\n---".len();
-        return Some((start, trimmed.len() - start));
-    }
-    None
+    Ok((meta, body.to_owned()))
 }
 
 /// Parses `key: value` frontmatter lines into metadata.

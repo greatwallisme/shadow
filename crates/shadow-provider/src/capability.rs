@@ -4,7 +4,16 @@
 //! branches on vendor names. Adapters fill the model; `deepseek()` provides the
 //! DeepSeek defaults.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+/// Default request timeout shared by every adapter (HLD §7.8 provider
+/// reliability constants).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+/// Minimum cacheable prefix for current frontier models, shared by the
+/// explicit-cache adapters (Anthropic / OpenAI-compatible).
+pub const MIN_CACHEABLE_TOKENS: u64 = 1024;
 
 /// How the upstream caches the request prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

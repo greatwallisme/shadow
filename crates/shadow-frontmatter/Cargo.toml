@@ -1,0 +1,18 @@
+[package]
+name = "shadow-frontmatter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Shared markdown frontmatter block splitting for every markdown-bearing crate."
+keywords = ["markdown", "frontmatter"]
+categories = ["development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]

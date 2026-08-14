@@ -235,6 +235,25 @@ async fn test_time_based_micro_compaction() {
         .expect("time-based stage applies");
     assert_eq!(outcome.strategy, CompactionStrategy::Micro);
     assert!(outcome.tokens_after < outcome.tokens_before);
+    // The kept tail is the LATEST exchange, never the stale prefix: the
+    // leading system message and the most recent user/assistant pair survive
+    // while the stale middle is dropped.
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .expect("user turn present");
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|m| { m.role == "user" && m.content == last_user.content }),
+        "the most recent user turn survives micro-compaction"
+    );
+    assert!(
+        outcome.messages.iter().any(|m| m.role == "system"),
+        "the system message survives micro-compaction"
+    );
     // Recent assistant message: no micro-compaction fires.
     let fresh = Some(Utc::now());
     let none = compactor
