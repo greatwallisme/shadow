@@ -14,3 +14,18 @@ categories = ["development-tools"]
 
 [lints]
 workspace = true
+
+[features]
+default = []
+# Build-time experimental feature used by contract 024 to demonstrate dead-code
+# elimination: the marker below is compiled into the artifact only when this
+# feature is enabled.
+demo-buildtime = []
+
+[[bin]]
+name = "shadow-flag-demo"
+path = "src/bin/flag_demo.rs"
+
+[dependencies]
+chrono = { workspace = true }
+thiserror = { workspace = true }
