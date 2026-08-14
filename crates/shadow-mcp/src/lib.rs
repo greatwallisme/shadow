@@ -1,2 +1,24 @@
-//! Workspace member reserved for a later milestone (see `doc/dev-plan.md`);
-//! present from day one so the crate graph stays stable.
+//! MCP client (contract 012).
+//!
+//! Connects to Model Context Protocol servers over three transports — `stdio`,
+//! `streamable HTTP` and `SSE` — and exposes their tools through the same
+//! [`shadow_core::Tool`] schema and approval pipeline as built-in tools.
+//!
+//! Trust tiers: an `untrusted` server's returned content is sanitized and
+//! wrapped in a data boundary before it can reach the model context
+//! (contract 012 安全边界). Transport failures surface as typed
+//! [`McpError`]s that map to session error events.
+
+pub mod client;
+pub mod error;
+pub mod protocol;
+pub mod tool;
+pub mod transport;
+
+pub use client::{McpClient, McpServerConfig, TransportKind};
+pub use error::{McpError, McpErrorKind};
+pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
+pub use tool::{DATA_BOUNDARY, McpTool, register_mcp_tools, sanitize_for_context};
+
+#[cfg(test)]
+mod tests;

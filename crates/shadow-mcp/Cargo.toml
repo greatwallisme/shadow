@@ -12,5 +12,19 @@ description = "MCP client over stdio/streamable HTTP/SSE transports."
 keywords = ["agent", "harness"]
 categories = ["development-tools"]
 
+[[bin]]
+name = "shadow-mcp-mock"
+path = "src/bin/mock_server.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+shadow-core = { path = "../shadow-core" }
+shadow-protocol = { path = "../shadow-protocol" }
+shadow-execpolicy = { path = "../shadow-execpolicy" }
+
 [lints]
 workspace = true

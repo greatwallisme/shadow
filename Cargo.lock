@@ -1424,6 +1424,16 @@ version = "0.1.0"
 [[package]]
 name = "shadow-mcp"
 version = "0.1.0"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "shadow-core",
+ "shadow-execpolicy",
+ "shadow-protocol",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "shadow-memory"
