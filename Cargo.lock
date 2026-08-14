@@ -1557,6 +1557,7 @@ dependencies = [
  "shadow-protocol",
  "shadow-provider",
  "shadow-rollout",
+ "shadow-skills",
  "shadow-tui",
  "thiserror 1.0.69",
  "tokio",
@@ -1638,6 +1639,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

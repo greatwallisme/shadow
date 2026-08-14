@@ -34,6 +34,9 @@ pub enum InstructionError {
     /// `@import` nesting exceeded the depth limit.
     #[error("instruction `@import` depth exceeded while loading {path}")]
     ImportDepth { path: PathBuf },
+    /// An `@import` escaped the instruction root via `..` or a symlink.
+    #[error("instruction `@import` target {path} escapes the instruction root")]
+    ImportEscape { path: PathBuf },
 }
 
 /// Where an instruction document came from; determines its precedence.
@@ -231,19 +234,30 @@ impl InstructionLoader {
     /// `@import` cannot be resolved.
     pub fn discover(&self) -> Result<InstructionSet, InstructionError> {
         let mut docs = Vec::new();
-        self.collect_global(&mut docs)?;
+        // The containment root for `@import`: the global dir for global docs,
+        // the git root (falling back to the cwd) for project docs. Imports
+        // resolving outside their root are rejected.
+        let global_root =
+            std::fs::canonicalize(&self.global_dir).unwrap_or(self.global_dir.clone());
+        self.collect_global(&mut docs, &global_root)?;
         if self.trusted {
-            self.collect_project(&mut docs)?;
+            let project_root = git_root(&self.cwd).map_or_else(|| self.cwd.clone(), PathBuf::from);
+            let project_root = std::fs::canonicalize(&project_root).unwrap_or(project_root);
+            self.collect_project(&mut docs, &project_root)?;
         }
         Ok(build_set(docs))
     }
 
     /// Collects the global instruction file, if any.
-    fn collect_global(&self, docs: &mut Vec<InstructionDoc>) -> Result<(), InstructionError> {
+    fn collect_global(
+        &self,
+        docs: &mut Vec<InstructionDoc>,
+        root: &Path,
+    ) -> Result<(), InstructionError> {
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let path = self.global_dir.join(name);
             if path.exists() {
-                docs.push(load_doc(InstructionTier::Global, &path)?);
+                docs.push(load_doc(InstructionTier::Global, &path, root)?);
             }
         }
         Ok(())
@@ -251,8 +265,12 @@ impl InstructionLoader {
 
     /// Collects instruction files from the working directory up to the git
     /// root (inclusive).
-    fn collect_project(&self, docs: &mut Vec<InstructionDoc>) -> Result<(), InstructionError> {
-        let root = git_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
+    fn collect_project(
+        &self,
+        docs: &mut Vec<InstructionDoc>,
+        root: &Path,
+    ) -> Result<(), InstructionError> {
+        let walk_root = git_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
         let mut dir = Some(self.cwd.as_path());
         while let Some(current) = dir {
             let tier = if current == self.cwd {
@@ -263,10 +281,10 @@ impl InstructionLoader {
             for name in ["AGENTS.md", "CLAUDE.md", ".shadow/AGENTS.md"] {
                 let path = current.join(name);
                 if path.exists() {
-                    docs.push(load_doc(tier, &path)?);
+                    docs.push(load_doc(tier, &path, root)?);
                 }
             }
-            if current == root {
+            if current == walk_root {
                 break;
             }
             dir = current.parent();
@@ -276,14 +294,18 @@ impl InstructionLoader {
 }
 
 /// Reads and expands one instruction document.
-fn load_doc(tier: InstructionTier, path: &Path) -> Result<InstructionDoc, InstructionError> {
+fn load_doc(
+    tier: InstructionTier,
+    path: &Path,
+    root: &Path,
+) -> Result<InstructionDoc, InstructionError> {
     let raw = std::fs::read_to_string(path).map_err(|source| InstructionError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let (topic, paths, body) = parse_frontmatter(&raw);
     let base = path.parent().unwrap_or(Path::new("."));
-    let content = expand_imports(&body, base, 0, &mut Vec::new())?;
+    let content = expand_imports(&body, base, root, 0, &mut Vec::new())?;
     Ok(InstructionDoc {
         tier,
         source_path: path.to_path_buf(),
@@ -316,7 +338,14 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     let mut fingerprint_bytes = Vec::new();
     for doc in &merged {
         fingerprint_bytes.extend_from_slice(doc.tier.label().as_bytes());
-        fingerprint_bytes.extend_from_slice(doc.source_path.to_string_lossy().as_bytes());
+        // Hash the portable file name, not the full path: absolute prefixes
+        // and platform separators would make the same logical checkout hash
+        // differently across machines (contract 005 prefix stability).
+        let name = doc.source_path.file_name().map_or_else(
+            || doc.source_path.as_os_str().to_owned(),
+            std::ffi::OsStr::to_owned,
+        );
+        fingerprint_bytes.extend_from_slice(name.to_string_lossy().as_bytes());
         fingerprint_bytes.extend_from_slice(doc.content.as_bytes());
     }
     InstructionSet {
@@ -373,19 +402,35 @@ fn frontmatter_open_len(content: &str) -> Option<usize> {
 }
 
 /// Finds a closing `---` line in the frontmatter body, returning its start
-/// offset and terminator length (`\n` or `\r\n`).
+/// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
+/// final line without a trailing newline still closes the block (same rule
+/// as `shadow-skills`, so the same file parses everywhere).
 fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    rest.find("\n---\n")
-        .map(|pos| (pos, "\n---\n".len()))
-        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
+    if let Some(pos) = rest.find("\n---\n") {
+        return Some((pos, "\n---\n".len()));
+    }
+    if let Some(pos) = rest.find("\n---\r\n") {
+        return Some((pos, "\n---\r\n".len()));
+    }
+    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
+    // optional CR may precede the EOF).
+    let trimmed = rest.trim_end_matches('\r');
+    if trimmed.ends_with("\n---") {
+        let start = trimmed.len() - "\n---".len();
+        return Some((start, trimmed.len() - start));
+    }
+    None
 }
 
 /// Expands `@import <path>` references transitively. A line is only a real
 /// import when it is a column-zero `@import ` directive outside a fenced or
 /// indented code block; documentation examples are passed through verbatim.
+/// Every import target must stay inside `root` (`..` segments and symlinks
+/// resolving outside are rejected).
 fn expand_imports(
     content: &str,
     base_dir: &Path,
+    root: &Path,
     depth: usize,
     chain: &mut Vec<PathBuf>,
 ) -> Result<String, InstructionError> {
@@ -407,8 +452,13 @@ fn expand_imports(
             let joined = base_dir.join(import.trim());
             // Canonicalize for the cycle check so equivalent spellings of the
             // same file (`./a.md` vs `a.md`, or `..` segments) are recognized
-            // as a cycle instead of recursing to the depth cap.
+            // as a cycle instead of recursing to the depth cap. It also
+            // resolves symlinks, so the containment check below cannot be
+            // bypassed by a link pointing outside the root.
             let target = std::fs::canonicalize(&joined).unwrap_or(joined);
+            if !target.starts_with(root) {
+                return Err(InstructionError::ImportEscape { path: target });
+            }
             if chain.contains(&target) {
                 return Err(InstructionError::ImportCycle { path: target });
             }
@@ -425,8 +475,13 @@ fn expand_imports(
                 }
             };
             chain.push(target.clone());
-            let expanded =
-                expand_imports(&text, target.parent().unwrap_or(base_dir), depth + 1, chain)?;
+            let expanded = expand_imports(
+                &text,
+                target.parent().unwrap_or(base_dir),
+                root,
+                depth + 1,
+                chain,
+            )?;
             chain.pop();
             out.push_str(&expanded);
             if !expanded.ends_with('\n') {

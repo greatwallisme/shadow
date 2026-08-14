@@ -30,6 +30,7 @@ shadow-protocol = { path = "../shadow-protocol" }
 shadow-config = { path = "../shadow-config" }
 shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+shadow-skills = { path = "../shadow-skills" }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 

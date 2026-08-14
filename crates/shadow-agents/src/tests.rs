@@ -192,3 +192,13 @@ fn test_invalid_permission_mode_rejected_at_parse() {
         assert_eq!(agent.permission_mode(), valid);
     }
 }
+
+#[test]
+fn test_frontmatter_close_at_eof() {
+    // A closing `---` at EOF without a trailing newline must still parse (same
+    // rule as shadow-skills and shadow-instructions).
+    let content = "---\nname: a\ndescription: d\n---";
+    let agent = crate::agent::parse_agent(std::path::Path::new("/tmp/a.md"), content)
+        .expect("EOF-closed frontmatter parses");
+    assert_eq!(agent.name, "a");
+}

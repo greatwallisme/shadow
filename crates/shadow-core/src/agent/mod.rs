@@ -17,7 +17,19 @@ use shadow_provider::{
 };
 use thiserror::Error;
 
+use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint, TurnUsage};
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
+
+/// FNV-1a 64-bit over the serialized bytes (same hash family as the
+/// diagnostics crate), used to fingerprint the wire prefix of a request.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// A source of timestamps, injectable for deterministic tests.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -80,6 +92,9 @@ pub struct AgentLoop {
     turn_timeout: Duration,
     stream_idle: Duration,
     turn_counter: usize,
+    /// Per-session cache usage recorder (contract 020). Fed from the
+    /// providers' terminal usage chunks; read via [`AgentLoop::cache_diagnostics`].
+    cache_diagnostics: CacheDiagnostics,
 }
 
 /// Result of one provider request phase.
@@ -109,6 +124,7 @@ impl AgentLoop {
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stream_idle: DEFAULT_STREAM_IDLE,
             turn_counter: 0,
+            cache_diagnostics: CacheDiagnostics::new(),
         }
     }
 
@@ -181,6 +197,14 @@ impl AgentLoop {
     #[must_use]
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
+    }
+
+    /// The per-session cache usage recorder, fed from every provider usage
+    /// chunk this loop observes (contract 020). Callers read the steady-state
+    /// hit rate and break attribution from here.
+    #[must_use]
+    pub fn cache_diagnostics(&self) -> &CacheDiagnostics {
+        &self.cache_diagnostics
     }
 
     /// Whether the loop has been cancelled.
@@ -343,7 +367,23 @@ impl AgentLoop {
                         original_order: tool_calls.len(),
                     });
                 }
-                Some(Ok(ProviderChunk::Usage { .. })) => {}
+                Some(Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                })) => {
+                    // Record the provider's terminal usage chunk (contract
+                    // 020): the steady-state hit rate and break attribution
+                    // are computed from these turns.
+                    self.cache_diagnostics.record(TurnUsage {
+                        turn_id: turn_id.to_owned(),
+                        hit_tokens: prompt_cache_hit_tokens,
+                        miss_tokens: prompt_cache_miss_tokens,
+                        is_first: self.turn_counter == 1,
+                        is_post_compact: false,
+                        at: self.clock.now(),
+                        prefix: self.prefix_fingerprint(),
+                    });
+                }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
             }
@@ -411,6 +451,31 @@ impl AgentLoop {
             tools: Some(self.registry.schema()),
             max_tokens: None,
             stream: true,
+        }
+    }
+
+    /// Fingerprints the wire prefix this turn's request extends: the
+    /// conversation so far (all messages except the turn's new user message)
+    /// and the tool schema. Sections absent from this loop's wire shape hash
+    /// as zero; the model name is recorded verbatim.
+    fn prefix_fingerprint(&self) -> PrefixFingerprint {
+        let mut prefix_bytes = Vec::new();
+        for message in &self.messages[..self.messages.len().saturating_sub(1)] {
+            if let Ok(serialized) = serde_json::to_string(message) {
+                prefix_bytes.extend_from_slice(serialized.as_bytes());
+            }
+        }
+        let tool_schema = self.registry.schema();
+        let tool_bytes = tool_schema
+            .iter()
+            .filter_map(|tool| serde_json::to_string(tool).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        PrefixFingerprint {
+            system_prompt: fnv1a(&prefix_bytes),
+            tool_schema: fnv1a(tool_bytes.as_bytes()),
+            model: self.provider.model().to_owned(),
+            latches: 0,
         }
     }
 }
@@ -720,6 +785,52 @@ mod tests {
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("turn times out");
         assert!(matches!(err, super::LoopError::TimedOut));
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn test_usage_chunks_feed_cache_diagnostics() {
+        let cwd = temp_cwd();
+        // Two turns, each ending with a usage chunk: the first turn is the
+        // session's first request, the second is steady state.
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    text_chunk("one"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 2000,
+                    },
+                ],
+                vec![
+                    text_chunk("two"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 1980,
+                        prompt_cache_miss_tokens: 20,
+                    },
+                ],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("again").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+
+        let diagnostics = loop_.cache_diagnostics();
+        assert_eq!(diagnostics.records().len(), 2, "usage chunks recorded");
+        assert!(diagnostics.records()[0].is_first, "first turn flagged");
+        assert!(!diagnostics.records()[1].is_first, "second turn steady");
+        let rate = diagnostics
+            .steady_state_hit_rate()
+            .expect("steady-state rate computed");
+        assert!(
+            (rate - 0.99).abs() < 1e-9,
+            "hit rate from recorded usage: {rate}"
+        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

@@ -125,17 +125,86 @@ fn doctor_cmd() -> ExitCode {
     }
 }
 
-/// Reloads configuration from disk.
+/// Reloads configuration from disk (contract 019 manual `/reload` path).
+///
+/// Re-validates the config layers and re-scans the skill directories,
+/// reporting the change summary and warning when the reload requires a
+/// cache-prefix rebuild (so a break is attributed, never silent).
 fn reload_cmd() -> ExitCode {
     let loader = shadow_config::ConfigLoader::system();
-    match loader.load() {
-        Ok(_config) => {
+    if let Err(e) = loader.load() {
+        err_out(format!("shadow: reload failed: {e}"));
+        return ExitCode::from(2);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (skills, errors) =
+        shadow_skills::SkillLoader::new(cwd, skills_global_dir(), true).discover();
+    for error in &errors {
+        err_out(format!("shadow: skill rejected: {error}"));
+    }
+    let candidates = skills
+        .iter()
+        .map(|skill| (skill.source_path.clone(), skill.body.clone()))
+        .collect::<Vec<_>>();
+    let entries = skills
+        .iter()
+        .map(|skill| {
+            (
+                skill.name.clone(),
+                shadow_config::reload::fingerprint(
+                    format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes(),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    match shadow_config::reload::reload_skills(&entries, &candidates) {
+        Ok((_new_entries, report)) => {
+            out(report.summary_text());
+            if report.prefix_rebuild() {
+                let attributed = report.attributed().join(", ");
+                err_out(format!(
+                    "shadow: cache prefix rebuild required (changed: {attributed})"
+                ));
+            }
             out("config reloaded");
-            ExitCode::SUCCESS
+            if errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(e) => {
             err_out(format!("shadow: reload failed: {e}"));
             ExitCode::from(2)
         }
+    }
+}
+
+/// The platform global skills directory, mirroring the global config
+/// directory convention (`~/.config/shadow/skills`, platform-adjusted).
+fn skills_global_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("APPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|_| {
+                std::env::var("USERPROFILE").map(|profile| {
+                    std::path::PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Roaming")
+                })
+            })
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        base.join("shadow").join("skills")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|_| {
+                std::env::var("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+            })
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        base.join("shadow").join("skills")
     }
 }

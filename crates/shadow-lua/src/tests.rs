@@ -280,3 +280,26 @@ fn test_plugin_source_trust_tiering() {
     );
     drop(guard);
 }
+
+#[test]
+fn test_back_to_back_execs_no_stale_deadline() {
+    // Regression for the finish/cancel ordering race: a fast exec finishing
+    // just as the watchdog's sleep expires must not leave a stale deadline
+    // that fails the NEXT exec. Cancel is now set before the deadline is
+    // cleared and the watchdog joined, so a timing-out watchdog can never
+    // re-arm the deadline after finish.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(10),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Project, &root, limits).expect("sandbox builds");
+    // Many fast execs against a 10ms timeout: any stale deadline would make
+    // one of them fail spuriously.
+    for i in 0..50 {
+        sandbox
+            .exec("return 1 + 1")
+            .unwrap_or_else(|e| panic!("exec {i} must succeed: {e}"));
+    }
+    drop(guard);
+}

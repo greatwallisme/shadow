@@ -175,3 +175,64 @@ fn test_import_inside_code_block_not_expanded() {
     );
     assert!(doc.content.contains("real"), "real content kept");
 }
+
+#[test]
+fn test_import_escape_rejected() {
+    let (root, _guard) = temp_root();
+    // A sibling directory outside the git root must not be importable via `..`
+    // (path traversal).
+    let outside = root
+        .parent()
+        .expect("parent exists")
+        .join("shadow-outside-secret");
+    std::fs::create_dir_all(&outside).expect("outside dir creates");
+    std::fs::write(outside.join("secret.md"), "secret\n").expect("secret writes");
+    write(
+        &root,
+        "AGENTS.md",
+        "@import ../shadow-outside-secret/secret.md\n",
+    );
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let error = loader.discover().expect_err("escape rejected");
+    assert!(
+        matches!(&error, crate::InstructionError::ImportEscape { .. }),
+        "import escape rejected: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn test_fingerprint_stable_across_checkout_locations() {
+    let (root_a, _guard_a) = temp_root();
+    let (root_b, _guard_b) = temp_root();
+    write(&root_a, "AGENTS.md", "same content\n");
+    write(&root_b, "AGENTS.md", "same content\n");
+    let set_a = InstructionLoader::new(&root_a, root_a.join("global"), true)
+        .discover()
+        .expect("loads a");
+    let set_b = InstructionLoader::new(&root_b, root_b.join("global"), true)
+        .discover()
+        .expect("loads b");
+    assert_eq!(
+        set_a.fingerprint(),
+        set_b.fingerprint(),
+        "same logical content hashes identically regardless of checkout path"
+    );
+}
+
+#[test]
+fn test_frontmatter_close_at_eof() {
+    let (root, _guard) = temp_root();
+    // Closing `---` at EOF without a trailing newline must still parse (same
+    // rule as shadow-skills).
+    write(&root, "AGENTS.md", "---\ntopic: build\n---");
+    let set = InstructionLoader::new(&root, root.join("global"), true)
+        .discover()
+        .expect("EOF-closed frontmatter parses");
+    let doc = set
+        .docs()
+        .iter()
+        .find(|d| d.source_path.ends_with("AGENTS.md"))
+        .expect("instruction found");
+    assert_eq!(doc.topic.as_deref(), Some("build"), "topic parsed");
+}

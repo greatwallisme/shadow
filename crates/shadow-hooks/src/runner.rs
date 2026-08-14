@@ -95,6 +95,19 @@ pub struct HookExecution {
     pub status: HookStatus,
 }
 
+impl HookExecution {
+    /// Builds the execution record for `hook`, so every dispatch path records
+    /// the same fields.
+    fn new(hook: &Hook, event: HookEvent, status: HookStatus) -> Self {
+        Self {
+            event,
+            kind: hook.spec.command.kind(),
+            matcher: hook.spec.matcher.clone(),
+            status,
+        }
+    }
+}
+
 /// The result of running every hook for one event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRunSummary {
@@ -192,12 +205,7 @@ impl HookRunner {
             let execution = match hook.spec.mode {
                 HookMode::Async | HookMode::AsyncRewake => {
                     self.dispatch_async(hook, event, context);
-                    HookExecution {
-                        event,
-                        kind: hook.spec.command.kind(),
-                        matcher: hook.spec.matcher.clone(),
-                        status: HookStatus::SpawnedAsync,
-                    }
+                    HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context).await {
                     Ok(execution) => {
@@ -208,14 +216,13 @@ impl HookRunner {
                         if hook.spec.failure == FailurePolicy::FailedAbort {
                             summary.decision = HookDecision::Block;
                         }
-                        HookExecution {
+                        HookExecution::new(
+                            hook,
                             event,
-                            kind: hook.spec.command.kind(),
-                            matcher: hook.spec.matcher.clone(),
-                            status: HookStatus::Failed {
+                            HookStatus::Failed {
                                 message: error.to_string(),
                             },
-                        }
+                        )
                     }
                 },
             };
@@ -257,17 +264,14 @@ impl HookRunner {
             },
             Err(_) => HookStatus::TimedOut,
         };
-        Ok(HookExecution {
-            event,
-            kind: spec.command.kind(),
-            matcher: spec.matcher.clone(),
-            status,
-        })
+        Ok(HookExecution::new(hook, event, status))
     }
 
     /// Dispatches an async hook to the background. The hook result never
     /// blocks the flow; `asyncRewake` only differs in that the caller receives
-    /// a rewake signal, which the runner records.
+    /// a rewake signal, which the runner records. A background failure or
+    /// timeout is logged (it must not vanish silently), but never escalates
+    /// into the sync decision — async hooks do not block by contract 013.
     fn dispatch_async(&self, hook: &Hook, event: HookEvent, context: &HookContext) {
         hook.mark_run();
         let task = AsyncTask {
@@ -282,9 +286,21 @@ impl HookRunner {
             command_kind: hook.spec.command.clone(),
             agent_runner: self.agent_runner.clone(),
         };
+        let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
-        let _task = tokio::spawn(async move {
-            let _ = task.run(env.as_ref()).await;
+        tokio::spawn(async move {
+            match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    matcher = matcher.as_deref().unwrap_or(""),
+                    "async hook failed: {error}"
+                ),
+                Err(_elapsed) => tracing::warn!(
+                    matcher = matcher.as_deref().unwrap_or(""),
+                    "async hook timed out after {} ms",
+                    task.timeout.as_millis()
+                ),
+            }
         });
     }
 }
@@ -537,19 +553,16 @@ impl AsyncTask {
             command: self.command.clone(),
             cwd: self.cwd.clone(),
         };
-        let _ = tokio::time::timeout(
+        run_command_kind(
+            &self.command_kind,
+            self.hook_event,
+            &context,
+            env,
+            &self.allowed_env_vars,
             self.timeout,
-            run_command_kind(
-                &self.command_kind,
-                self.hook_event,
-                &context,
-                env,
-                &self.allowed_env_vars,
-                self.timeout,
-                self.agent_runner.as_deref(),
-            ),
+            self.agent_runner.as_deref(),
         )
-        .await;
-        Ok(())
+        .await
+        .map(|_| ())
     }
 }

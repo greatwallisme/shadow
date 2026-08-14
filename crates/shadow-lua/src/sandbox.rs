@@ -293,11 +293,17 @@ impl LuaSandbox {
     }
 
     fn finish_watchdog(&self, watchdog: Watchdog) {
-        self.deadline.store(false, Ordering::SeqCst);
+        // Signal cancel BEFORE clearing the deadline: the watchdog only sets
+        // the deadline after observing cancel=false, so once cancel is set it
+        // can never flip the deadline again — and join() guarantees it has
+        // exited before the next run arms a fresh watchdog. Clearing first
+        // would leave a window where a timing-out watchdog re-arms a stale
+        // deadline that the next run's clear may not cover.
         if let Some((handle, cancel)) = watchdog {
             cancel.store(true, Ordering::SeqCst);
             let _ = handle.join();
         }
+        self.deadline.store(false, Ordering::SeqCst);
     }
 }
 

@@ -45,22 +45,28 @@ where
                 }
             }
             match sse_frame::read_event(&mut state.bytes, &mut state.buffer).await {
-                Ok(Some(data)) => {
-                    let parsed = parse_data(&data, &mut state.tool_fragments);
-                    for chunk in parsed {
-                        state.pending.push_back(chunk);
+                Ok(Some(data)) => match parse_data(&data, &mut state.tool_fragments) {
+                    Ok(parsed) => {
+                        for chunk in parsed {
+                            state.pending.push_back(chunk);
+                        }
                     }
-                }
+                    Err(e) => return Some((Err(e), state)),
+                },
                 Ok(None) => {
                     // The stream closed without a finish_reason: flush any
                     // accumulated tool-call fragments so the model's requested
                     // call is not silently lost.
-                    let leftover = flush_tool_fragments(&mut state.tool_fragments);
-                    if leftover.is_empty() {
-                        return None;
-                    }
-                    for chunk in leftover {
-                        state.pending.push_back(chunk);
+                    match flush_tool_fragments(&mut state.tool_fragments) {
+                        Ok(leftover) => {
+                            if leftover.is_empty() {
+                                return None;
+                            }
+                            for chunk in leftover {
+                                state.pending.push_back(chunk);
+                            }
+                        }
+                        Err(e) => return Some((Err(e), state)),
                     }
                 }
                 Err(e) => return Some((Err(e), state)),
@@ -147,22 +153,22 @@ struct SseUsage {
 fn parse_data(
     data: &str,
     tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
-) -> Vec<ParsedChunk> {
+) -> Result<Vec<ParsedChunk>, ProviderError> {
     if data.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // The `[DONE]` marker is the only terminal: finish_reason chunks do not end
     // the stream, so a trailing usage chunk is still delivered. Any tool-call
     // fragments a server left without a finish_reason are flushed first so the
     // requested call is not silently lost.
     if data == "[DONE]" {
-        let mut out = flush_tool_fragments(tool_fragments);
+        let mut out = flush_tool_fragments(tool_fragments)?;
         out.push(ParsedChunk::Done);
-        return out;
+        return Ok(out);
     }
     let chunk: SseChunk = match serde_json::from_str(data) {
         Ok(c) => c,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
     };
 
     let mut out = Vec::new();
@@ -196,32 +202,41 @@ fn parse_data(
         }
         if choice.finish_reason.is_some() {
             // Flush accumulated tool calls in index order.
-            out.extend(flush_tool_fragments(tool_fragments));
+            out.extend(flush_tool_fragments(tool_fragments)?);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Converts accumulated tool-call fragments into emitted tool-call chunks.
-/// Empty accumulated arguments mean a no-argument call and dispatch as JSON
-/// null; truncated non-empty JSON degrades to null rather than aborting the
-/// call (the DeepSeek contract keeps the stream tolerant of partial frames).
+///
+/// Empty accumulated arguments mean the server sent no argument fragments
+/// (a no-argument call) and dispatch as JSON null. Non-empty arguments that
+/// fail to parse mean the stream was truncated mid-JSON; that surfaces as a
+/// bad-frame error instead of a null-arguments invocation, so the caller
+/// sees the truncation rather than dispatching a malformed tool call — the
+/// same semantics as the OpenAI adapter.
 fn flush_tool_fragments(
     tool_fragments: &mut std::collections::BTreeMap<usize, ToolCallAccumulator>,
-) -> Vec<ParsedChunk> {
+) -> Result<Vec<ParsedChunk>, ProviderError> {
     std::mem::take(tool_fragments)
         .into_iter()
         .map(|(index, acc)| {
             let args: Value = if acc.arguments.is_empty() {
                 Value::Null
             } else {
-                serde_json::from_str(&acc.arguments).unwrap_or(Value::Null)
+                serde_json::from_str(&acc.arguments).map_err(|e| {
+                    ProviderError::BadFrame(format!(
+                        "tool `{}` arguments truncated or malformed: {e}",
+                        acc.name
+                    ))
+                })?
             };
-            ParsedChunk::Emit(ProviderChunk::ToolCall {
+            Ok(ParsedChunk::Emit(ProviderChunk::ToolCall {
                 call_id: acc.id.unwrap_or_else(|| format!("call-{index}")),
                 tool_name: acc.name,
                 arguments: args,
-            })
+            }))
         })
         .collect()
 }
@@ -299,6 +314,30 @@ mod tests {
         assert_eq!(tool_name, "read");
         assert_eq!(arguments["path"], "a.txt");
     }
+
+    #[tokio::test]
+    async fn test_truncated_tool_arguments_error() {
+        // A stream cut mid-JSON must surface as a bad-frame error, not a
+        // null-arguments invocation (same semantics as the OpenAI adapter).
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                error = Some(e);
+                break;
+            }
+        }
+        let error = error.expect("truncated arguments surface as an error");
+        assert!(
+            error.to_string().contains("truncated or malformed"),
+            "bad-frame diagnostics: {error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_crlf_framing() {
         // CRLF-framed SSE events must split and parse like LF ones.

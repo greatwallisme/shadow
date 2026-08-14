@@ -122,11 +122,24 @@ fn frontmatter_open_len(content: &str) -> Option<usize> {
 }
 
 /// Finds a closing `---` line in the frontmatter body, returning its start
-/// offset and terminator length (`\n` or `\r\n`).
+/// offset and terminator length (`\n` or `\r\n`). A closing `---` on the
+/// final line without a trailing newline still closes the block (same rule
+/// as `shadow-skills`, so the same file parses everywhere).
 fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
-    rest.find("\n---\n")
-        .map(|pos| (pos, "\n---\n".len()))
-        .or_else(|| rest.find("\n---\r\n").map(|pos| (pos, "\n---\r\n".len())))
+    if let Some(pos) = rest.find("\n---\n") {
+        return Some((pos, "\n---\n".len()));
+    }
+    if let Some(pos) = rest.find("\n---\r\n") {
+        return Some((pos, "\n---\r\n".len()));
+    }
+    // EOF right after the closing `---`: the delimiter is `...<LF>---` (an
+    // optional CR may precede the EOF).
+    let trimmed = rest.trim_end_matches('\r');
+    if trimmed.ends_with("\n---") {
+        let start = trimmed.len() - "\n---".len();
+        return Some((start, trimmed.len() - start));
+    }
+    None
 }
 
 /// Parses a `.shadow/agents/<name>.md` definition.
