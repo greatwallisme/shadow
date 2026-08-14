@@ -8,36 +8,36 @@ workspace 零警告零错误。基线 = M1 已提交（a6b47ed）。
 ## 实现顺序（依赖拓扑）
 
 **Phase 1 - 独立叶子**（依赖 M1 已就绪）：
-1. 024 Feature flags（shadow-flags，含 /experimental）
-2. 013 Hooks（shadow-hooks，16 事件 × 4 命令 × 决策/失败语义）
-3. 023 Project instruction files（shadow-instructions，AGENTS.md/CLAUDE.md）
-4. 012 MCP client（shadow-mcp，stdio + streamable HTTP + SSE）
-5. 020 Cache diagnostics（shadow-core/src/diagnostics + /status）
-6. 021 OpenAI adapter（shadow-provider/src/openai）
-7. 022 SDK（shadow-sdk + docs/protocol）
+1. ✅ 024 Feature flags（shadow-flags，含 /experimental）
+2. ✅ 013 Hooks（shadow-hooks，16 事件 × 4 命令 × 决策/失败语义）
+3. ✅ 023 Project instruction files（shadow-instructions，AGENTS.md/CLAUDE.md）
+4. ✅ 012 MCP client（shadow-mcp，stdio + streamable HTTP + SSE）
+5. ✅ 020 Cache diagnostics（shadow-core/src/diagnostics + /status）
+6. ✅ 021 OpenAI adapter（shadow-provider/src/openai）
+7. ✅ 022 SDK（shadow-sdk + docs/protocol）
 
 **Phase 2 - Lua 轨道**：
-8. 015 Lua runtime（shadow-lua，mlua vendored 沙箱 + shadow.* 白名单）
-9. 016 Lua stdlib（shadow-lua/stdlib，14 模块）
+8. ✅ 015 Lua runtime（shadow-lua，mlua vendored 沙箱 + shadow.* 白名单）
+9. ✅ 016 Lua stdlib（shadow-lua/stdlib，14 模块）
 
 **Phase 3 - 依赖 Lua**：
-10. 017 Skills（shadow-skills，SKILL.md + skill_listing 增量注入）
-11. 018 Agents（shadow-agents，frontmatter + 优先级 + spawn）
-12. 014 Slash commands（shadow-commands，内建 + markdown/Lua 自定义）
+10. ✅ 017 Skills（shadow-skills，SKILL.md + skill_listing 增量注入）
+11. ✅ 018 Agents（shadow-agents，frontmatter + 优先级 + spawn）
+12. ✅ 014 Slash commands（shadow-commands，内建 + markdown/Lua 自定义）
 
 **Phase 4 - 集成**：
-13. 019 Config hot reload（shadow-config/src/reload，watch + /reload）
+13. ✅ 019 Config hot reload（shadow-config/src/reload，watch + /reload）
 
 ## 每合约交付
 
-- 实现代码（零占位/mock）
-- 绑定 `测试:` 选择器对应测试函数
-- `agent-spec lifecycle <spec> --code .` exit 0
-- workspace `cargo test` / `clippy -D warnings` / `fmt --check` / `doc -D warnings` 全绿
+- 实现代码（零占位/mock）✅
+- 绑定 `测试:` 选择器对应测试函数 ✅
+- `agent-spec lifecycle <spec> --code .` exit 0 ✅（13/13）
+- workspace `cargo test`（235）/ `clippy -D warnings` / `fmt --check` / `doc -D warnings` 全绿 ✅
 
 ## 状态
 
-- Phase 1: pending
-- Phase 2: pending
-- Phase 3: pending
-- Phase 4: pending
+- Phase 1: complete
+- Phase 2: complete
+- Phase 3: complete
+- Phase 4: complete
