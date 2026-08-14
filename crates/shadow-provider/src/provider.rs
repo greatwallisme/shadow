@@ -179,8 +179,7 @@ mod tests {
         assert_eq!(call["id"], "call_1");
         assert_eq!(call["function"]["name"], "read");
         assert_eq!(
-            call["function"]["arguments"],
-            "{\"path\":\"a.txt\"}",
+            call["function"]["arguments"], "{\"path\":\"a.txt\"}",
             "arguments must be a JSON string, not an object"
         );
     }

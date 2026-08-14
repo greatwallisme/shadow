@@ -15,6 +15,7 @@ pub mod capability;
 pub mod credential;
 pub mod deepseek;
 pub mod error;
+pub mod openai;
 pub mod provider;
 
 pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
@@ -22,6 +23,7 @@ pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,
 };
 pub use error::ProviderError;
+pub use openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{
     ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming, ToolCall, ToolCallFunction,
 };

@@ -82,6 +82,30 @@ impl ProviderCapability {
             invalidation_causes: vec!["prompt modified".to_owned()],
         }
     }
+
+    /// Default capability for OpenAI-compatible endpoints (contract 021).
+    ///
+    /// OpenAI caches automatically with a 1024-token eligibility floor, does
+    /// not support explicit warm-up, and reports hits via
+    /// `usage.prompt_tokens_details.cached_tokens` (miss is
+    /// `prompt_tokens - cached_tokens`).
+    #[must_use]
+    pub fn openai() -> Self {
+        Self {
+            control_method: CacheControlMethod::Automatic,
+            min_cacheable_tokens: 1024,
+            ttl_policies: vec![TtlPolicy {
+                min_tokens: 1024,
+                max_age_seconds: Some(24 * 60 * 60),
+            }],
+            warm_up_supported: false,
+            usage_field_mapping: UsageFieldMapping {
+                hit: "prompt_tokens_details.cached_tokens".to_owned(),
+                miss: "prompt_tokens".to_owned(),
+            },
+            invalidation_causes: vec!["prompt modified".to_owned()],
+        }
+    }
 }
 
 impl Default for ProviderCapability {
