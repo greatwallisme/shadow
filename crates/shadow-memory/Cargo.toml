@@ -14,3 +14,7 @@ categories = ["development-tools"]
 
 [lints]
 workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+thiserror = { workspace = true }

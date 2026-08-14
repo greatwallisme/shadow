@@ -1,2 +1,419 @@
-//! Workspace member reserved for a later milestone (see `doc/dev-plan.md`);
-//! present from day one so the crate graph stays stable.
+//! Cross-session structured memory (contract 025).
+//!
+//! Memory is a plain directory of markdown topic files plus a `MEMORY.md`
+//! index — no vectors, no embeddings, no semantic retrieval. Recall is
+//! `MEMORY.md` resident in the system prompt plus grep over the topic files.
+//! The dream pass (manual `/dream` or idle-at-session-end) consolidates the
+//! store through four phases under a `.consolidate-lock`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+/// Index file name.
+pub const INDEX_FILE: &str = "MEMORY.md";
+/// Index hard caps: at most 200 lines / 25 KiB.
+pub const INDEX_MAX_LINES: usize = 200;
+pub const INDEX_MAX_BYTES: usize = 25 * 1024;
+/// Topic-file scan ceiling for grep recall.
+pub const SCAN_MAX_FILES: usize = 200;
+/// Topic files returned per recall round.
+pub const RECALL_MAX_PICKS: usize = 5;
+
+/// Errors surfaced by the memory store.
+#[derive(Debug, Error)]
+pub enum MemoryError {
+    #[error("memory io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("memory frontmatter missing field `{0}`")]
+    MissingField(String),
+    #[error("memory type invalid: {0}")]
+    InvalidType(String),
+    #[error("another dream pass holds the lock")]
+    Locked,
+}
+
+/// The four topic-file types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryType {
+    User,
+    Feedback,
+    Project,
+    Reference,
+}
+
+impl MemoryType {
+    /// The wire string.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Feedback => "feedback",
+            Self::Project => "project",
+            Self::Reference => "reference",
+        }
+    }
+
+    /// Parses a topic-file `type` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::InvalidType`] for unknown values.
+    pub fn parse(value: &str) -> Result<Self, MemoryError> {
+        match value {
+            "user" => Ok(Self::User),
+            "feedback" => Ok(Self::Feedback),
+            "project" => Ok(Self::Project),
+            "reference" => Ok(Self::Reference),
+            other => Err(MemoryError::InvalidType(other.to_owned())),
+        }
+    }
+}
+
+/// One persisted memory topic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryEntry {
+    pub name: String,
+    pub description: String,
+    pub kind: MemoryType,
+    pub body: String,
+}
+
+impl MemoryEntry {
+    /// Serializes to a topic file: YAML frontmatter + body.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        format!(
+            "---\nname: {}\ndescription: {}\ntype: {}\n---\n{}",
+            self.name,
+            self.description,
+            self.kind.as_str(),
+            self.body
+        )
+    }
+
+    /// Parses a topic file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the frontmatter lacks `name` / `description` /
+    /// `type` or the type value is unknown.
+    pub fn from_markdown(content: &str) -> Result<Self, MemoryError> {
+        let rest = content
+            .strip_prefix("---\n")
+            .ok_or_else(|| MemoryError::MissingField("frontmatter".to_owned()))?;
+        let end = rest
+            .find("\n---\n")
+            .ok_or_else(|| MemoryError::MissingField("frontmatter close".to_owned()))?;
+        let frontmatter = &rest[..end];
+        let body = rest[end + "\n---\n".len()..].trim_start_matches('\n');
+        let mut name = None;
+        let mut description = None;
+        let mut kind = None;
+        for line in frontmatter.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "name" => name = Some(value.to_owned()),
+                "description" => description = Some(value.to_owned()),
+                "type" => kind = Some(MemoryType::parse(value)?),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            name: name.ok_or_else(|| MemoryError::MissingField("name".to_owned()))?,
+            description: description
+                .ok_or_else(|| MemoryError::MissingField("description".to_owned()))?,
+            kind: kind.ok_or_else(|| MemoryError::MissingField("type".to_owned()))?,
+            body: body.to_owned(),
+        })
+    }
+}
+
+/// Sanitizes a project root into a single path component.
+#[must_use]
+pub fn sanitize_root(root: &Path) -> String {
+    let raw = root.to_string_lossy();
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// The structured memory store (contract 025).
+#[derive(Debug)]
+pub struct MemoryStore {
+    dir: PathBuf,
+}
+
+impl MemoryStore {
+    /// Opens (creating) the store for a sanitized project root under
+    /// `<base>/projects/<sanitized-root>/memory/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the directory cannot be created.
+    pub fn open(base: &Path, project_root: &Path) -> Result<Self, MemoryError> {
+        let dir = base
+            .join("projects")
+            .join(sanitize_root(project_root))
+            .join("memory");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    /// The store directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The index path.
+    #[must_use]
+    pub fn index_path(&self) -> PathBuf {
+        self.dir.join(INDEX_FILE)
+    }
+
+    /// The consolidate-lock path.
+    #[must_use]
+    pub fn lock_path(&self) -> PathBuf {
+        self.dir.join(".consolidate-lock")
+    }
+
+    /// Appends a topic file and its index line, pruning the index when the
+    /// append would cross the caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file IO fails.
+    pub fn append(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
+        let topic = self.dir.join(format!("{}.md", entry.name));
+        std::fs::write(topic, entry.to_markdown())?;
+        let line = format!("- [{}]({}) — {}", entry.name, entry.name, entry.description);
+        let mut index = self.read_index();
+        match index
+            .iter()
+            .position(|l| l.contains(&format!("({}.md)", entry.name)))
+        {
+            Some(pos) => index[pos] = line,
+            None => index.push(line),
+        }
+        self.write_index_capped(&index)?;
+        Ok(())
+    }
+
+    /// Reads the index lines (empty when absent).
+    #[must_use]
+    pub fn read_index(&self) -> Vec<String> {
+        std::fs::read_to_string(self.index_path())
+            .map(|content| {
+                content
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Writes the index, pruning when it would exceed the caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the write fails.
+    pub fn write_index_capped(&self, lines: &[String]) -> Result<(), MemoryError> {
+        let mut lines = lines.to_vec();
+        let mut bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        while lines.len() > INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES {
+            // Prune the oldest (first) line; its topic file stays on disk.
+            if let Some(removed) = lines.first() {
+                bytes = bytes.saturating_sub(removed.len() + 1);
+            }
+            lines.remove(0);
+        }
+        let mut content = lines.join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        std::fs::write(self.index_path(), content)?;
+        Ok(())
+    }
+
+    /// Lists topic files up to the scan ceiling.
+    #[must_use]
+    pub fn topic_files(&self) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.ends_with(".md") && name != INDEX_FILE && !name.starts_with('.')
+                })
+            })
+            .collect();
+        files.sort();
+        files.truncate(SCAN_MAX_FILES);
+        files
+    }
+
+    /// Greps the topic files for `query` (case-insensitive substring), then
+    /// caps the result to the per-round recall budget.
+    #[must_use]
+    pub fn grep_recall(&self, query: &str) -> Vec<MemoryEntry> {
+        let needle = query.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        for path in self.topic_files() {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if content.to_ascii_lowercase().contains(&needle)
+                && let Ok(entry) = MemoryEntry::from_markdown(&content)
+            {
+                hits.push(entry);
+            }
+            if hits.len() >= RECALL_MAX_PICKS {
+                break;
+            }
+        }
+        hits
+    }
+}
+
+/// The dream pass (contract 025): four phases over the store.
+#[derive(Debug)]
+pub struct DreamPass;
+
+impl DreamPass {
+    /// Runs the four phases — Orient / Gather / Consolidate / Prune — under
+    /// the `.consolidate-lock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::Locked`] when another dream pass holds the
+    /// lock, or the IO error otherwise.
+    pub fn run(store: &MemoryStore, now: DateTime<Utc>) -> Result<DreamReport, MemoryError> {
+        // Lock: the file content is the acquisition timestamp; a lock older
+        // than 1h is stale and broken (a crashed pass must not wedge the
+        // store forever). An unparseable lock is treated as stale.
+        if let Ok(content) = std::fs::read_to_string(store.lock_path())
+            && let Ok(acquired) = DateTime::parse_from_rfc3339(&content)
+            && now.timestamp() - acquired.timestamp() < 3600
+        {
+            return Err(MemoryError::Locked);
+        }
+        std::fs::write(store.lock_path(), now.to_rfc3339())?;
+        let result = Self::run_phases(store, now);
+        std::fs::remove_file(store.lock_path())?;
+        result
+    }
+
+    /// The four phases without the lock (internal).
+    fn run_phases(store: &MemoryStore, now: DateTime<Utc>) -> Result<DreamReport, MemoryError> {
+        // Orient: read the store state.
+        let index_before = store.read_index();
+        let files = store.topic_files();
+        // Gather: load every entry.
+        let mut entries = Vec::new();
+        for path in &files {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(entry) = MemoryEntry::from_markdown(&content)
+            {
+                entries.push(entry);
+            }
+        }
+        // Consolidate: absolutize relative dates and merge duplicates.
+        let mut consolidated: Vec<MemoryEntry> = Vec::new();
+        for mut entry in entries {
+            entry.body = absolutize_dates(&entry.body, now);
+            match consolidated.iter_mut().find(|e| e.name == entry.name) {
+                Some(existing) => {
+                    existing.body.push('\n');
+                    existing.body.push_str(&entry.body);
+                }
+                None => consolidated.push(entry),
+            }
+        }
+        for entry in &consolidated {
+            let topic = store.dir.join(format!("{}.md", entry.name));
+            std::fs::write(topic, entry.to_markdown())?;
+        }
+        // Prune: rebuild the index from the surviving entries, capped.
+        let lines: Vec<String> = consolidated
+            .iter()
+            .map(|entry| {
+                format!(
+                    "- [{}]({}.md) — {}",
+                    entry.name, entry.name, entry.description
+                )
+            })
+            .collect();
+        store.write_index_capped(&lines)?;
+        Ok(DreamReport {
+            index_lines_before: index_before.len(),
+            index_lines_after: store.read_index().len(),
+            topics: consolidated.len(),
+        })
+    }
+}
+
+/// The outcome of one dream pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DreamReport {
+    pub index_lines_before: usize,
+    pub index_lines_after: usize,
+    pub topics: usize,
+}
+
+/// Converts common relative dates to absolute ISO dates (Consolidate phase).
+#[must_use]
+pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
+    let today = now.date_naive();
+    let replacements = [
+        ("yesterday", today - chrono::Days::new(1)),
+        ("today", today),
+        ("tomorrow", today + chrono::Days::new(1)),
+    ];
+    let mut out = text.to_owned();
+    for (word, date) in replacements {
+        let absolute = date.format("%Y-%m-%d").to_string();
+        out = replace_case_insensitive(&out, word, &absolute);
+    }
+    out
+}
+
+/// Case-insensitive substring replacement.
+fn replace_case_insensitive(text: &str, word: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.to_ascii_lowercase().find(word) {
+        let (before, after) = rest.split_at(pos);
+        out.push_str(before);
+        out.push_str(replacement);
+        rest = &after[word.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests;

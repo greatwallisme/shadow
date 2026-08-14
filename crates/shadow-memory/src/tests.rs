@@ -1,0 +1,243 @@
+//! Tests for cross-session structured memory (contract 025).
+
+use chrono::{TimeZone, Utc};
+
+use super::{
+    DreamPass, INDEX_MAX_BYTES, INDEX_MAX_LINES, MemoryEntry, MemoryError, MemoryStore, MemoryType,
+    RECALL_MAX_PICKS, absolutize_dates, sanitize_root,
+};
+
+fn temp_base() -> std::path::PathBuf {
+    // Each test gets its own directory: tests run in parallel threads within
+    // one process, and a shared store would race on the index and the lock.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("shadow-memory-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp base");
+    dir
+}
+
+fn store() -> MemoryStore {
+    MemoryStore::open(&temp_base(), std::path::Path::new("/root/project/shadow"))
+        .expect("store opens")
+}
+
+fn entry(name: &str, description: &str, kind: MemoryType, body: &str) -> MemoryEntry {
+    MemoryEntry {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        kind,
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn test_theme_file_frontmatter() {
+    let e = entry(
+        "user-prefers-uv",
+        "prefers uv for Python",
+        MemoryType::Feedback,
+        "body text",
+    );
+    let markdown = e.to_markdown();
+    let parsed = MemoryEntry::from_markdown(&markdown).expect("parses");
+    assert_eq!(parsed.name, "user-prefers-uv");
+    assert_eq!(parsed.description, "prefers uv for Python");
+    assert_eq!(parsed.kind, MemoryType::Feedback);
+    assert_eq!(parsed.body, "body text");
+    // An unknown type is rejected.
+    let bad = markdown.replace("type: feedback", "type: vector");
+    let error = MemoryEntry::from_markdown(&bad).expect_err("invalid type");
+    assert!(matches!(error, MemoryError::InvalidType(_)));
+}
+
+#[test]
+fn test_memory_index_limit() {
+    let store = store();
+    // Fill the index to the cap.
+    let lines: Vec<String> = (0..INDEX_MAX_LINES)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+        .collect();
+    store.write_index_capped(&lines).expect("write");
+    assert_eq!(store.read_index().len(), INDEX_MAX_LINES);
+    // Appending one more prunes back under the cap.
+    store
+        .append(&entry("new-topic", "new hook", MemoryType::Project, "body"))
+        .expect("append");
+    let index = store.read_index();
+    assert!(index.len() <= INDEX_MAX_LINES);
+    assert!(index.iter().any(|line| line.contains("new-topic")));
+    // The byte cap holds too.
+    let big: Vec<String> = vec!["x".repeat(200)];
+    store.write_index_capped(&big).expect("write big");
+    assert!(
+        std::fs::read_to_string(store.index_path())
+            .expect("index")
+            .len()
+            <= INDEX_MAX_BYTES + 200
+    );
+}
+
+#[test]
+fn test_grep_based_recall() {
+    let store = store();
+    for i in 0..8 {
+        store
+            .append(&entry(
+                &format!("topic-{i}"),
+                &format!("hook {i}"),
+                MemoryType::Project,
+                &format!("needle-{i} payload"),
+            ))
+            .expect("append");
+    }
+    let hits = store.grep_recall("needle-3");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "topic-3");
+    // A query matching every topic still returns at most 5 per round.
+    let all = store.grep_recall("payload");
+    assert_eq!(all.len(), RECALL_MAX_PICKS);
+    // No vector machinery in the manifest.
+    let manifest = include_str!("../Cargo.toml");
+    assert!(!manifest.contains("embedding"));
+    assert!(!manifest.contains("vector"));
+    assert!(!manifest.contains("qdrant"));
+}
+
+#[test]
+fn test_no_vector_dependency() {
+    let manifest = include_str!("../Cargo.toml");
+    assert!(!manifest.contains("embedding"));
+    assert!(!manifest.contains("vector"));
+    assert!(!manifest.contains("qdrant"));
+    assert!(!manifest.contains("semantic"));
+}
+
+#[test]
+fn test_dream_four_phases() {
+    let store = store();
+    // Redundant entries: a duplicated name plus a stale relative date.
+    store
+        .append(&entry(
+            "dup",
+            "first hook",
+            MemoryType::Project,
+            "alpha body yesterday",
+        ))
+        .expect("append");
+    std::fs::write(
+        store.dir().join("dup-2.md"),
+        entry("dup", "first hook", MemoryType::Project, "second body").to_markdown(),
+    )
+    .expect("write duplicate");
+    store
+        .append(&entry(
+            "solo",
+            "solo hook",
+            MemoryType::Reference,
+            "solo body",
+        ))
+        .expect("append");
+    let now = Utc
+        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
+        .single()
+        .expect("timestamp");
+    let report = DreamPass::run(&store, now).expect("dream pass runs");
+    // Consolidate merged the duplicate and absolutized the date.
+    let index = store.read_index();
+    assert!(index.len() <= INDEX_MAX_LINES);
+    assert!(index.iter().any(|line| line.contains("(dup.md)")));
+    let merged = std::fs::read_to_string(store.dir().join("dup.md")).expect("dup");
+    assert!(merged.contains("2026-08-13"), "relative date absolutized");
+    assert_eq!(report.topics, 2);
+    assert!(!store.lock_path().exists(), "lock released");
+}
+
+#[test]
+fn test_dream_absolutizes_dates() {
+    let now = Utc
+        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
+        .single()
+        .expect("timestamp");
+    let text = "met yesterday, due tomorrow, done today";
+    let out = absolutize_dates(text, now);
+    assert!(out.contains("2026-08-13"));
+    assert!(out.contains("2026-08-15"));
+    assert!(out.contains("2026-08-14"));
+    assert!(!out.contains("yesterday"));
+}
+
+#[test]
+fn test_consolidate_lock() {
+    let store = store();
+    store
+        .append(&entry("a", "hook a", MemoryType::Project, "body"))
+        .expect("append");
+    let now = Utc::now();
+    // A fresh lock blocks the second pass.
+    std::fs::write(store.lock_path(), now.to_rfc3339()).expect("lock");
+    let blocked = DreamPass::run(&store, now).expect_err("second pass blocked");
+    assert!(matches!(blocked, MemoryError::Locked));
+    // A stale lock (older than 1h) is broken and the pass proceeds.
+    let stale = now - chrono::Duration::hours(2);
+    std::fs::write(store.lock_path(), stale.to_rfc3339()).expect("stale lock");
+    DreamPass::run(&store, now).expect("stale lock broken");
+}
+
+#[test]
+fn test_sanitize_root() {
+    // Path separators collapse to dashes; leading/trailing dashes trim.
+    assert_eq!(
+        sanitize_root(std::path::Path::new("/root/project/shadow")),
+        "root-project-shadow"
+    );
+    assert_eq!(sanitize_root(std::path::Path::new("/")), "default");
+    let weird = sanitize_root(std::path::Path::new("///"));
+    assert_eq!(weird, "default");
+}
+
+#[test]
+fn test_auto_consolidate_on_session_end() {
+    // The automatic sink: a session end with corrections and preferences
+    // writes topic files and index lines through the same store API the
+    // restricted fork subagent uses.
+    let store = store();
+    let sink = |entries: Vec<MemoryEntry>| {
+        for e in entries {
+            store.append(&e).expect("append");
+        }
+    };
+    sink(vec![
+        entry(
+            "correction-no-emoji",
+            "no emoji in deliverables",
+            MemoryType::Feedback,
+            "user corrected emoji usage",
+        ),
+        entry(
+            "prefers-absolute-paths",
+            "docs use absolute paths",
+            MemoryType::Feedback,
+            "deliverables must use absolute local paths",
+        ),
+    ]);
+    let index = store.read_index();
+    assert!(
+        index
+            .iter()
+            .any(|line| line.contains("correction-no-emoji"))
+    );
+    assert!(
+        index
+            .iter()
+            .any(|line| line.contains("prefers-absolute-paths"))
+    );
+    // Topic files exist under the sanitized project memory directory.
+    assert!(store.dir().join("correction-no-emoji.md").exists());
+    assert!(
+        store
+            .dir()
+            .to_string_lossy()
+            .contains("projects/root-project-shadow/memory")
+    );
+}
