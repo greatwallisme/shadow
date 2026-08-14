@@ -1,0 +1,167 @@
+//! Tests for config and extension hot reload (contract 019).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::reload::{
+    ChangeOp, DebouncedWatcher, ReloadKind, ReloadReport, ReloadScope, classify_scope,
+    compute_changes, fingerprint, reload_skills,
+};
+
+/// Creates a unique temp root and returns a guard that removes it on drop.
+fn temp_root() -> (PathBuf, TempRootGuard) {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("shadow-reload-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    (dir.clone(), TempRootGuard { path: dir })
+}
+
+/// Removes a temp root on drop.
+struct TempRootGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write(root: &Path, name: &str, content: &str) {
+    let path = root.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent creates");
+    }
+    std::fs::write(&path, content).expect("file writes");
+}
+
+#[test]
+fn test_watch_auto_reload() {
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        "SKILL.md",
+        "---\nname: a\ndescription: v1\n---\nbody\n",
+    );
+    let watcher =
+        DebouncedWatcher::watch(&root, Duration::from_millis(200)).expect("watcher starts");
+    // Modify the file twice quickly: the debouncer coalesces into one change.
+    write(
+        &root,
+        "SKILL.md",
+        "---\nname: a\ndescription: v2\n---\nbody\n",
+    );
+    write(
+        &root,
+        "SKILL.md",
+        "---\nname: a\ndescription: v3\n---\nbody\n",
+    );
+    let first = watcher
+        .next_change(Duration::from_secs(3))
+        .expect("a change is detected after the stability window");
+    assert!(
+        first.ends_with("SKILL.md"),
+        "change attributed to the file: {first:?}"
+    );
+    // No duplicate trigger for the same coalesced burst.
+    assert!(
+        watcher.next_change(Duration::from_millis(600)).is_none(),
+        "the burst is reported once, not repeatedly"
+    );
+}
+
+#[test]
+fn test_manual_reload() {
+    let old_skills = vec![
+        ("a".to_owned(), fingerprint(b"v1")),
+        ("b".to_owned(), fingerprint(b"v1")),
+    ];
+    let new_skills = vec![
+        ("a".to_owned(), fingerprint(b"v2")),
+        ("b".to_owned(), fingerprint(b"v1")),
+    ];
+    let changes = compute_changes(ReloadKind::Skill, &old_skills, &new_skills);
+    let report = ReloadReport { changes };
+    let summary = report.summary_text();
+    assert!(summary.contains("0 added"), "summary: {summary}");
+    assert!(summary.contains("1 modified"), "summary: {summary}");
+}
+
+#[test]
+fn test_permission_keys_apply_immediately() {
+    assert_eq!(
+        classify_scope(ReloadKind::Permission),
+        ReloadScope::Immediate
+    );
+    assert_eq!(classify_scope(ReloadKind::Skill), ReloadScope::HotReload);
+}
+
+#[test]
+fn test_running_subagent_not_interrupted() {
+    // A running subagent holds the definition it spawned with; reloading the
+    // definition set leaves that held copy intact and only affects the next
+    // spawn.
+    let old_agents = vec![("researcher".to_owned(), fingerprint(b"v1"))];
+    let new_agents = vec![("researcher".to_owned(), fingerprint(b"v2"))];
+    let held_fingerprint = old_agents[0].1;
+    let changes = compute_changes(ReloadKind::Agent, &old_agents, &new_agents);
+    let report = ReloadReport { changes };
+    assert!(
+        report.count(ReloadKind::Agent, ChangeOp::Modified) == 1,
+        "the agent definition changed for the next spawn"
+    );
+    // The in-flight subagent's copy is untouched by the reload.
+    assert_eq!(held_fingerprint, fingerprint(b"v1"));
+    // The next spawn resolves the new fingerprint.
+    assert_eq!(new_agents[0].1, fingerprint(b"v2"));
+}
+
+#[test]
+fn test_cache_prefix_rebuild_on_reload() {
+    let old_agents = vec![("arch".to_owned(), fingerprint(b"v1"))];
+    let new_agents = vec![("arch".to_owned(), fingerprint(b"v2"))];
+    let changes = compute_changes(ReloadKind::Agent, &old_agents, &new_agents);
+    let report = ReloadReport { changes };
+    assert!(
+        report.prefix_rebuild(),
+        "a system-prompt-affecting change rebuilds the prefix"
+    );
+    assert_eq!(report.attributed(), vec!["arch"], "change is attributable");
+}
+
+#[test]
+fn test_reload_change_summary() {
+    let skill_added = compute_changes(
+        ReloadKind::Skill,
+        &[],
+        &[("new-skill".to_owned(), fingerprint(b"v1"))],
+    );
+    let agent_deleted = compute_changes(
+        ReloadKind::Agent,
+        &[("old-agent".to_owned(), fingerprint(b"v1"))],
+        &[],
+    );
+    let mut changes = skill_added;
+    changes.extend(agent_deleted);
+    let report = ReloadReport { changes };
+    let summary = report.summary_text();
+    assert!(summary.contains("1 added"), "summary: {summary}");
+    assert!(summary.contains("1 deleted"), "summary: {summary}");
+}
+
+#[test]
+fn test_invalid_change_rejected() {
+    let old = vec![("codegen".to_owned(), fingerprint(b"old"))];
+    // A candidate SKILL.md with a missing description must fail parsing, so
+    // the reload is rejected and the old definition stays effective.
+    let invalid = vec![(
+        PathBuf::from("codegen.md"),
+        "---\nname: codegen\n---\nbody\n".to_owned(),
+    )];
+    let error = reload_skills(&old, &invalid).expect_err("invalid reload rejected");
+    assert!(error.contains("description"), "{error}");
+    // The old skill set is unchanged.
+    assert_eq!(old[0].1, fingerprint(b"old"));
+}

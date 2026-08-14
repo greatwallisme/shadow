@@ -14,6 +14,7 @@
 //! by `SHADOW_*` variables and always stays above the project layer.
 
 mod layers;
+pub mod reload;
 
 use std::collections::BTreeMap;
 use std::fmt;
