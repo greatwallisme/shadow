@@ -1,0 +1,506 @@
+//! Cache diagnostics (contract 020).
+//!
+//! Turns the "steady-state cache hit rate ≥ 99%" requirement into a measured,
+//! attributable, CI-guarded metric:
+//!
+//! - [`CacheDiagnostics`] records per-turn usage and computes the steady-state
+//!   hit rate over a rolling window that excludes the first request and the
+//!   first request after a compaction.
+//! - Cache breaks (hit-rate drop > 5 points and ≥ 2000 tokens) emit an
+//!   [`CacheBreakAlert`] attributed to one of seven causes (system prompt /
+//!   tools / model / latch / TTL / idle gap / server-side).
+//! - [`run_ci_guard`] replays a recorded transcript against a mock provider and
+//!   fails when cross-turn wire-prefix bytes drift or the hit rate falls below
+//!   the threshold.
+
+use chrono::{DateTime, Duration, Utc};
+
+/// Minimum steady-state cache hit rate (hard gate, contract 020).
+pub const STEADY_STATE_THRESHOLD: f64 = 0.99;
+/// A hit-rate drop beyond this many percentage points flags a cache break.
+pub const ALERT_DROP_POINTS: f64 = 0.05;
+/// A cache break must also lose at least this many absolute hit tokens.
+pub const ALERT_ABS_TOKENS: u64 = 2_000;
+/// Time gap above which a break is attributed to an idle interval.
+const IDLE_GAP: Duration = Duration::seconds(5 * 60);
+/// Time gap above which a break is attributed to a server-side TTL expiry.
+const TTL_EXPIRY: Duration = Duration::hours(24);
+
+/// A stable fingerprint of the request prefix one turn was built from.
+///
+/// The caller hashes the actual prefix sections; two turns with equal
+/// fingerprints have byte-identical wire prefixes (contract 005).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixFingerprint {
+    /// Hash of the frozen system prompt.
+    pub system_prompt: u64,
+    /// Hash of the serialized tool schema.
+    pub tool_schema: u64,
+    /// The provider model name.
+    pub model: String,
+    /// Hash of the latched session-variable flags.
+    pub latches: u64,
+}
+
+/// One turn's cache usage, for the per-session rolling window.
+#[derive(Debug, Clone)]
+pub struct TurnUsage {
+    /// The producing turn id.
+    pub turn_id: String,
+    /// Cache-hit prompt tokens for this turn.
+    pub hit_tokens: u64,
+    /// Cache-miss prompt tokens for this turn.
+    pub miss_tokens: u64,
+    /// The session's first request (excluded from the steady window).
+    pub is_first: bool,
+    /// The first request after a compaction (excluded from the steady window).
+    pub is_post_compact: bool,
+    /// When the turn completed.
+    pub at: DateTime<Utc>,
+    /// The prefix this turn's request was built from.
+    pub prefix: PrefixFingerprint,
+}
+
+/// The cause of a cache break, for attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheBreakCause {
+    /// The system prompt changed.
+    SystemPromptChanged,
+    /// The tool schema changed.
+    ToolChanged,
+    /// The model changed.
+    ModelChanged,
+    /// A session-variable latch flipped.
+    LatchFlipped,
+    /// The provider TTL expired server-side.
+    TtlExpired,
+    /// An idle gap longer than the warm-up window.
+    IdleGap,
+    /// Nothing on the client side changed; the provider evicted the entry.
+    ServerSide,
+}
+
+impl CacheBreakCause {
+    /// The label used in `/status` and telemetry output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SystemPromptChanged => "system-prompt changed",
+            Self::ToolChanged => "tool schema changed",
+            Self::ModelChanged => "model changed",
+            Self::LatchFlipped => "latch flipped",
+            Self::TtlExpired => "ttl expired",
+            Self::IdleGap => "idle gap",
+            Self::ServerSide => "server-side eviction",
+        }
+    }
+}
+
+/// A cache-break alert with attribution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheBreakAlert {
+    /// Baseline hit rate before the break.
+    pub from_hit_rate: f64,
+    /// Hit rate after the break.
+    pub to_hit_rate: f64,
+    /// Absolute hit-token drop.
+    pub drop_tokens: u64,
+    /// The attributed cause.
+    pub cause: CacheBreakCause,
+}
+
+/// Per-session cache diagnostics (contract 020).
+#[derive(Debug, Clone, Default)]
+pub struct CacheDiagnostics {
+    records: Vec<TurnUsage>,
+}
+
+impl CacheDiagnostics {
+    /// An empty diagnostics accumulator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one turn's usage to the rolling window.
+    pub fn record(&mut self, usage: TurnUsage) {
+        self.records.push(usage);
+    }
+
+    /// The recorded turns in append order.
+    #[must_use]
+    pub fn records(&self) -> &[TurnUsage] {
+        &self.records
+    }
+
+    /// The number of recorded turns.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// True when no turns are recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// The steady-state hit rate: cache-read tokens over total input tokens,
+    /// excluding the first request and the first request after a compaction.
+    #[must_use]
+    pub fn steady_state_hit_rate(&self) -> Option<f64> {
+        let steady = self
+            .records
+            .iter()
+            .filter(|record| !record.is_first && !record.is_post_compact);
+        let (mut hit, mut miss) = (0_u64, 0_u64);
+        for record in steady {
+            hit += record.hit_tokens;
+            miss += record.miss_tokens;
+        }
+        if hit + miss == 0 {
+            None
+        } else {
+            Some(hit as f64 / (hit as f64 + miss as f64))
+        }
+    }
+
+    /// Detects a cache break by comparing the latest steady turn against the
+    /// previous steady turn, emitting an alert with attribution when the drop
+    /// exceeds both thresholds.
+    #[must_use]
+    pub fn detect_cache_break(&self) -> Option<CacheBreakAlert> {
+        let steady = self
+            .records
+            .iter()
+            .filter(|record| !record.is_first && !record.is_post_compact)
+            .collect::<Vec<_>>();
+        if steady.len() < 2 {
+            return None;
+        }
+        let prev = *steady.get(steady.len() - 2)?;
+        let curr = *steady.last()?;
+        let prev_rate = turn_rate(prev);
+        let curr_rate = turn_rate(curr);
+        if prev_rate - curr_rate <= ALERT_DROP_POINTS {
+            return None;
+        }
+        let drop_tokens = prev.hit_tokens.saturating_sub(curr.hit_tokens);
+        if drop_tokens < ALERT_ABS_TOKENS {
+            return None;
+        }
+        Some(CacheBreakAlert {
+            from_hit_rate: prev_rate,
+            to_hit_rate: curr_rate,
+            drop_tokens,
+            cause: attribute(prev, curr),
+        })
+    }
+
+    /// The `/status` rendering: steady hit rate plus the latest cache-break
+    /// alert, if any.
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        let mut lines = Vec::new();
+        match self.steady_state_hit_rate() {
+            Some(rate) => lines.push(format!(
+                "cache hit rate: {:.2}% ({rate:.4})",
+                rate * 100.0
+            )),
+            None => lines.push("cache hit rate: n/a (no steady-state turns yet)".to_owned()),
+        }
+        if let Some(alert) = self.detect_cache_break() {
+            lines.push(format!(
+                "cache-break alert: {:.2}% -> {:.2}%, -{} tok, cause: {}",
+                alert.from_hit_rate * 100.0,
+                alert.to_hit_rate * 100.0,
+                alert.drop_tokens,
+                alert.cause.label()
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// One recorded turn in a cache CI transcript.
+#[derive(Debug, Clone)]
+pub struct CiTurn {
+    /// The serialized wire prefix for this turn.
+    pub prefix_bytes: Vec<u8>,
+    /// Cache-hit prompt tokens.
+    pub hit_tokens: u64,
+    /// Cache-miss prompt tokens.
+    pub miss_tokens: u64,
+    /// The session's first request.
+    pub is_first: bool,
+    /// The first request after a compaction.
+    pub is_post_compact: bool,
+}
+
+/// A recorded transcript replayed by the cache CI guard.
+#[derive(Debug, Clone, Default)]
+pub struct CiFixture {
+    /// The recorded turns in order.
+    pub turns: Vec<CiTurn>,
+}
+
+/// The outcome of a passing cache CI guard run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CiReport {
+    /// True when cross-turn wire-prefix bytes are identical.
+    pub prefix_consistent: bool,
+    /// The steady-state hit rate over the non-first turns.
+    pub steady_hit_rate: Option<f64>,
+}
+
+/// Runs the cache CI guard: asserts cross-turn wire-prefix byte consistency
+/// and that the steady-state hit rate meets `threshold`.
+///
+/// # Errors
+///
+/// Returns an error (the guard's non-zero exit) when the prefix drifts across
+/// turns or the steady-state hit rate is below `threshold`.
+pub fn run_ci_guard(fixture: &CiFixture, threshold: f64) -> Result<CiReport, String> {
+    let prefix_consistent = fixture.turns.first().is_none_or(|first| {
+        fixture
+            .turns
+            .iter()
+            .all(|turn| turn.prefix_bytes == first.prefix_bytes)
+    });
+    if !prefix_consistent {
+        return Err("cache CI guard failed: wire prefix bytes differ across turns".to_owned());
+    }
+    let steady = fixture
+        .turns
+        .iter()
+        .filter(|turn| !turn.is_first && !turn.is_post_compact);
+    let (mut hit, mut miss) = (0_u64, 0_u64);
+    for turn in steady {
+        hit += turn.hit_tokens;
+        miss += turn.miss_tokens;
+    }
+    let steady_hit_rate = if hit + miss == 0 {
+        None
+    } else {
+        Some(hit as f64 / (hit as f64 + miss as f64))
+    };
+    let report = CiReport {
+        prefix_consistent,
+        steady_hit_rate,
+    };
+    if let Some(rate) = steady_hit_rate
+        && rate < threshold
+    {
+        return Err(format!(
+            "cache CI guard failed: steady-state hit rate {rate:.4} < {threshold}"
+        ));
+    }
+    Ok(report)
+}
+
+/// The hit rate of one turn.
+fn turn_rate(usage: &TurnUsage) -> f64 {
+    let total = usage.hit_tokens + usage.miss_tokens;
+    if total == 0 {
+        0.0
+    } else {
+        usage.hit_tokens as f64 / total as f64
+    }
+}
+
+/// Attributes a cache break to the first changed client signal.
+fn attribute(prev: &TurnUsage, curr: &TurnUsage) -> CacheBreakCause {
+    if prev.prefix.system_prompt != curr.prefix.system_prompt {
+        CacheBreakCause::SystemPromptChanged
+    } else if prev.prefix.tool_schema != curr.prefix.tool_schema {
+        CacheBreakCause::ToolChanged
+    } else if prev.prefix.model != curr.prefix.model {
+        CacheBreakCause::ModelChanged
+    } else if prev.prefix.latches != curr.prefix.latches {
+        CacheBreakCause::LatchFlipped
+    } else if curr.at.signed_duration_since(prev.at) > TTL_EXPIRY {
+        CacheBreakCause::TtlExpired
+    } else if curr.at.signed_duration_since(prev.at) > IDLE_GAP {
+        CacheBreakCause::IdleGap
+    } else {
+        CacheBreakCause::ServerSide
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::{
+        CacheBreakCause, CacheDiagnostics, CiFixture, CiTurn, PrefixFingerprint,
+        STEADY_STATE_THRESHOLD, TurnUsage, run_ci_guard,
+    };
+
+    fn fingerprint(system_prompt: u64, tool_schema: u64, model: &str, latches: u64) -> PrefixFingerprint {
+        PrefixFingerprint {
+            system_prompt,
+            tool_schema,
+            model: model.to_owned(),
+            latches,
+        }
+    }
+
+    fn steady_turn(id: &str, hit: u64, miss: u64, at: chrono::DateTime<chrono::Utc>) -> TurnUsage {
+        TurnUsage {
+            turn_id: id.to_owned(),
+            hit_tokens: hit,
+            miss_tokens: miss,
+            is_first: false,
+            is_post_compact: false,
+            at,
+            prefix: fingerprint(1, 1, "model", 0),
+        }
+    }
+
+    fn fixed_at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc
+            .timestamp_opt(1_700_000_000 + seconds, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_first_requests_excluded() {
+        let mut diagnostics = CacheDiagnostics::new();
+        let first = TurnUsage {
+            turn_id: "turn-1".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 50_000,
+            is_first: true,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "model", 0),
+        };
+        diagnostics.record(first);
+        let post_compact = TurnUsage {
+            turn_id: "turn-2".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 40_000,
+            is_first: false,
+            is_post_compact: true,
+            at: fixed_at(1),
+            prefix: fingerprint(1, 1, "model", 0),
+        };
+        diagnostics.record(post_compact);
+        // Steady turns: near-perfect hit rate.
+        diagnostics.record(steady_turn("turn-3", 99_000, 1_000, fixed_at(2)));
+        diagnostics.record(steady_turn("turn-4", 100_000, 0, fixed_at(3)));
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        // The first and post-compact requests (50k + 40k misses) are excluded.
+        assert!(
+            rate >= STEADY_STATE_THRESHOLD,
+            "excluded first/post-compact requests: {rate}"
+        );
+        // Both excluded requests present in the window, but not in the rate.
+        assert_eq!(diagnostics.len(), 4);
+    }
+
+    #[test]
+    fn test_steady_state_hit_rate() {
+        let mut diagnostics = CacheDiagnostics::new();
+        diagnostics.record(TurnUsage {
+            turn_id: "turn-1".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: true,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "model", 0),
+        });
+        for i in 0..6 {
+            diagnostics.record(steady_turn(&format!("turn-{i}"), 99_000, 1_000, fixed_at(1 + i)));
+        }
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(
+            rate >= STEADY_STATE_THRESHOLD,
+            "steady-state hit rate {rate} >= 0.99"
+        );
+    }
+
+    #[test]
+    fn test_cache_break_detection() {
+        let mut diagnostics = CacheDiagnostics::new();
+        diagnostics.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
+        diagnostics.record(steady_turn("turn-2", 80_000, 30_000, fixed_at(1)));
+        let alert = diagnostics.detect_cache_break().expect("alert fires");
+        // Drop > 5 points and >= 2000 tokens, prefix unchanged, short gap.
+        assert_eq!(alert.cause, CacheBreakCause::ServerSide);
+        assert!(alert.from_hit_rate - alert.to_hit_rate > 0.05);
+        assert!(alert.drop_tokens >= 2_000);
+        // A small drop produces no alert.
+        let mut quiet = CacheDiagnostics::new();
+        quiet.record(steady_turn("turn-1", 100_000, 0, fixed_at(0)));
+        quiet.record(steady_turn("turn-2", 99_000, 1_000, fixed_at(1)));
+        assert!(quiet.detect_cache_break().is_none());
+    }
+
+    #[test]
+    fn test_status_shows_hit_rate() {
+        let mut diagnostics = CacheDiagnostics::new();
+        diagnostics.record(steady_turn("turn-1", 99_000, 1_000, fixed_at(0)));
+        let text = diagnostics.status_text();
+        assert!(text.contains("cache hit rate"), "status shows hit rate: {text}");
+        assert!(text.contains("99.00%"), "hit rate rendered: {text}");
+    }
+
+    #[test]
+    fn test_ci_wire_prefix_consistency() {
+        let prefix = b"stable-prefix".to_vec();
+        let fixture = CiFixture {
+            turns: vec![
+                CiTurn {
+                    prefix_bytes: prefix.clone(),
+                    hit_tokens: 99_000,
+                    miss_tokens: 1_000,
+                    is_first: true,
+                    is_post_compact: false,
+                },
+                CiTurn {
+                    prefix_bytes: prefix.clone(),
+                    hit_tokens: 99_000,
+                    miss_tokens: 1_000,
+                    is_first: false,
+                    is_post_compact: false,
+                },
+                CiTurn {
+                    prefix_bytes: prefix,
+                    hit_tokens: 99_000,
+                    miss_tokens: 1_000,
+                    is_first: false,
+                    is_post_compact: false,
+                },
+            ],
+        };
+        let report = run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect("guard passes");
+        assert!(report.prefix_consistent);
+        assert!(report.steady_hit_rate.is_some_and(|r| r >= STEADY_STATE_THRESHOLD));
+        // A drifted prefix fails the guard.
+        let mut drifted = fixture.clone();
+        drifted.turns[2].prefix_bytes = b"drifted".to_vec();
+        let error = run_ci_guard(&drifted, STEADY_STATE_THRESHOLD).expect_err("prefix drift fails");
+        assert!(error.contains("prefix"), "{error}");
+    }
+
+    #[test]
+    fn test_hit_rate_below_threshold_fails() {
+        let prefix = b"stable".to_vec();
+        let fixture = CiFixture {
+            turns: vec![CiTurn {
+                prefix_bytes: prefix,
+                hit_tokens: 50_000,
+                miss_tokens: 50_000,
+                is_first: false,
+                is_post_compact: false,
+            }],
+        };
+        let error = run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect_err("below threshold fails");
+        assert!(
+            error.contains("0.99"),
+            "non-zero guard failure names the threshold: {error}"
+        );
+    }
+}
