@@ -1,0 +1,206 @@
+//! Agent Skills: SKILL.md parsing and the skill model (contract 017).
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+/// Errors produced while parsing a SKILL.md file.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SkillError {
+    /// The file is missing its frontmatter block.
+    #[error("skill `{path}` is missing frontmatter")]
+    MissingFrontmatter { path: PathBuf },
+    /// A required field (`name` / `description`) is absent.
+    #[error("skill `{path}` is missing required field `{field}`")]
+    MissingField { path: PathBuf, field: String },
+    /// A frontmatter value could not be parsed.
+    #[error("skill `{path}` has invalid `{field}` value: {detail}")]
+    InvalidValue {
+        path: PathBuf,
+        field: String,
+        detail: String,
+    },
+}
+
+/// One discovered skill (contract 017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    /// Frontmatter `name` (required).
+    pub name: String,
+    /// Frontmatter `description` (required).
+    pub description: String,
+    /// `when_to_use` hint.
+    pub when_to_use: Option<String>,
+    /// `version`.
+    pub version: Option<String>,
+    /// `allowed-tools`: tools the skill may use.
+    pub allowed_tools: Vec<String>,
+    /// `paths`: gitignore-style path scopes that activate the skill.
+    pub paths: Vec<String>,
+    /// `user-invocable`: true unless explicitly disabled.
+    pub user_invocable: bool,
+    /// `disable-model-invocation`: model auto-invocation is blocked when set.
+    pub disable_model_invocation: bool,
+    /// The on-disk source path.
+    pub source_path: PathBuf,
+    /// The skill body (after frontmatter), available to attached scripts.
+    pub body: String,
+}
+
+impl Skill {
+    /// True when `candidate` is inside the skill's declared path scope (an
+    /// empty scope matches everything).
+    #[must_use]
+    pub fn active_for(&self, candidate: &Path) -> bool {
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|pattern| glob::Pattern::new(pattern).is_ok_and(|p| p.matches_path(candidate)))
+    }
+
+    /// True when the model may auto-invoke this skill (dual gating).
+    #[must_use]
+    pub fn model_invocable(&self) -> bool {
+        !self.disable_model_invocation
+    }
+}
+
+/// The metadata fields parsed from a SKILL.md frontmatter block.
+#[derive(Debug, Clone, Default)]
+struct SkillMeta {
+    name: Option<String>,
+    description: Option<String>,
+    when_to_use: Option<String>,
+    version: Option<String>,
+    allowed_tools: Vec<String>,
+    paths: Vec<String>,
+    user_invocable: Option<bool>,
+    disable_model_invocation: Option<bool>,
+}
+
+/// Parses a SKILL.md file into a [`Skill`].
+///
+/// # Errors
+///
+/// Returns an error when frontmatter is missing, a required field is absent,
+/// or a value cannot be parsed.
+pub fn parse_skill(path: &Path, content: &str) -> Result<Skill, SkillError> {
+    let (meta, body) = parse_frontmatter(path, content)?;
+    let name = meta
+        .name
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| SkillError::MissingField {
+            path: path.to_path_buf(),
+            field: "name".to_owned(),
+        })?;
+    let description =
+        meta.description
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| SkillError::MissingField {
+                path: path.to_path_buf(),
+                field: "description".to_owned(),
+            })?;
+    Ok(Skill {
+        name,
+        description,
+        when_to_use: meta.when_to_use,
+        version: meta.version,
+        allowed_tools: meta.allowed_tools,
+        paths: meta.paths,
+        user_invocable: meta.user_invocable.unwrap_or(true),
+        disable_model_invocation: meta.disable_model_invocation.unwrap_or(false),
+        source_path: path.to_path_buf(),
+        body,
+    })
+}
+
+/// Extracts the frontmatter block and body, returning the parsed metadata.
+fn parse_frontmatter(path: &Path, content: &str) -> Result<(SkillMeta, String), SkillError> {
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return Err(SkillError::MissingFrontmatter {
+            path: path.to_path_buf(),
+        });
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return Err(SkillError::MissingFrontmatter {
+            path: path.to_path_buf(),
+        });
+    };
+    let frontmatter = &rest[..end];
+    let body = rest[end + "\n---\n".len()..].to_owned();
+    let meta = parse_fields(path, frontmatter)?;
+    Ok((meta, body))
+}
+
+/// Parses `key: value` frontmatter lines into metadata.
+fn parse_fields(path: &Path, frontmatter: &str) -> Result<SkillMeta, SkillError> {
+    let mut meta = SkillMeta::default();
+    for line in frontmatter.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(SkillError::InvalidValue {
+                path: path.to_path_buf(),
+                field: line.to_owned(),
+                detail: "expected `key: value`".to_owned(),
+            });
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "name" => meta.name = Some(value.to_owned()),
+            "description" => meta.description = Some(value.to_owned()),
+            "when_to_use" => meta.when_to_use = Some(value.to_owned()),
+            "version" => meta.version = Some(value.to_owned()),
+            "allowed-tools" | "allowed_tools" => {
+                meta.allowed_tools = parse_list(value);
+            }
+            "paths" => meta.paths = parse_list(value),
+            "user-invocable" | "user_invocable" => {
+                meta.user_invocable =
+                    Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
+                        path: path.to_path_buf(),
+                        field: key.to_owned(),
+                        detail: format!("expected a boolean, got `{value}`"),
+                    })?);
+            }
+            "disable-model-invocation" | "disable_model_invocation" => {
+                meta.disable_model_invocation =
+                    Some(parse_bool(value).ok_or_else(|| SkillError::InvalidValue {
+                        path: path.to_path_buf(),
+                        field: key.to_owned(),
+                        detail: format!("expected a boolean, got `{value}`"),
+                    })?);
+            }
+            _ => {}
+        }
+    }
+    Ok(meta)
+}
+
+/// Parses a comma / bracket / space separated list.
+#[must_use]
+fn parse_list(value: &str) -> Vec<String> {
+    value
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| item.trim_matches('"').trim_matches('\'').to_owned())
+        .collect()
+}
+
+/// Parses a boolean literal.
+#[must_use]
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
