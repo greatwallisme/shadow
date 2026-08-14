@@ -274,8 +274,39 @@ pub fn materialize_result_limited(
     }
     let path = spill_result(spill_dir, call_id, text)?;
     Ok(shadow_protocol::ToolResultRef::Spilled {
-        path: format!("file://{}", path.display()),
+        path: file_url(&path),
     })
+}
+
+/// Renders an absolute `file://` URL for a path on any platform.
+///
+/// Windows drive letters become `/C:/...` and separators are normalized to
+/// `/`, so the URL is valid on linux, macOS and windows alike. Spaces and the
+/// URL-significant characters (`#`, `%`, `?`) are percent-encoded.
+#[must_use]
+fn file_url(path: &std::path::Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    };
+    let mut raw = abs.to_string_lossy().replace('\\', "/");
+    if !raw.starts_with('/') {
+        raw.insert(0, '/');
+    }
+    let mut encoded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            c => encoded.push(c),
+        }
+    }
+    format!("file://{encoded}")
 }
 
 #[cfg(test)]
@@ -300,6 +331,19 @@ mod tests {
         let r = materialize_result(&dir, "c2", &text);
         assert!(r.is_spilled());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_url_platform_portable() {
+        // Unix absolute path keeps the leading slash.
+        let url = super::file_url(std::path::Path::new("/tmp/a b.txt"));
+        assert_eq!(url, "file:///tmp/a%20b.txt");
+        // Backslashes are normalized to forward slashes.
+        let win_style = super::file_url(std::path::Path::new("/tmp/dir\\file.txt"));
+        assert_eq!(win_style, "file:///tmp/dir/file.txt");
+        // URL-significant characters are encoded.
+        let special = super::file_url(std::path::Path::new("/tmp/a#b%c?d"));
+        assert_eq!(special, "file:///tmp/a%23b%25c%3Fd");
     }
 
     #[test]

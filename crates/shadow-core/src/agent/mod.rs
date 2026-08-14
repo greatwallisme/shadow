@@ -168,6 +168,32 @@ impl AgentLoop {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    /// The turn id the next `run_turn` will produce.
+    #[must_use]
+    pub fn next_turn_id(&self) -> String {
+        format!("turn-{}", self.turn_counter + 1)
+    }
+
+    /// Seeds the per-turn counter (used when resuming a session so the new
+    /// turn keeps a turn id that does not collide with the stored ones).
+    pub fn set_turn_counter(&mut self, counter: usize) {
+        self.turn_counter = counter;
+    }
+
+    /// Builds the audit event recording that `text` entered the conversation,
+    /// tagged with the upcoming turn id so it groups with the turn's events.
+    #[must_use]
+    pub fn user_prompt_event(&self, text: &str) -> Event {
+        Event {
+            seq: 0,
+            ts: self.clock.now(),
+            turn_id: self.next_turn_id(),
+            kind: EventKind::UserPrompt {
+                text: text.to_owned(),
+            },
+        }
+    }
+
     /// Runs one full turn, returning the produced event stream.
     ///
     /// # Errors
@@ -233,9 +259,10 @@ impl AgentLoop {
                 .iter()
                 .map(|call| ToolCall {
                     id: call.call_id.clone(),
+                    r#type: "function".to_owned(),
                     function: ToolCallFunction {
                         name: call.tool_name.clone(),
-                        arguments: call.arguments.clone(),
+                        arguments: call.arguments.to_string(),
                     },
                 })
                 .collect();

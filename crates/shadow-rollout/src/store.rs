@@ -162,6 +162,46 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Appends a batch of events, assigning sequential seqs in one pass.
+    ///
+    /// A turn's events are appended together so the session file is not
+    /// re-scanned once per event (each single [`Self::append`] re-counts the
+    /// file, which is quadratic over a long session).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session is unknown or the write fails.
+    pub fn append_batch(&self, session_id: &str, events: &[Event]) -> Result<(), SessionError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let path = self.session_path(session_id);
+        let own_events = count_events(&path)?;
+        let inherited = self.fork_point(session_id)?.unwrap_or(0);
+        let start_seq = inherited + own_events + 1;
+        let mut lines = String::new();
+        for (index, event) in events.iter().enumerate() {
+            let mut appended = event.clone();
+            appended.seq = start_seq + index as u64;
+            lines.push_str(&serde_json::to_string(&appended).expect("event serializes"));
+            lines.push('\n');
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        file.write_all(lines.as_bytes())
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        Ok(())
+    }
+
     /// Loads a session and its full event stream, migrating the schema version
     /// as needed. Fork children include their parent prefix.
     ///
@@ -258,7 +298,17 @@ impl SessionStore {
             events.splice(0..0, prefix);
             match h.parent_id {
                 Some(parent) => {
-                    inherited_upto = self.fork_point(&current)?;
+                    let fork = self.fork_point(&current)?;
+                    inherited_upto = match inherited_upto {
+                        // Deeper chains: each ancestor's own fork point bounds
+                        // how much of the parent's stream `current` included,
+                        // and the running limit bounds how far the leaf
+                        // inherited, so the smaller of the two applies. Without
+                        // this a grandchild over-includes parent events and
+                        // collides seqs with them.
+                        Some(limit) => Some(limit.min(fork.unwrap_or(u64::MAX))),
+                        None => fork,
+                    };
                     current = parent;
                 }
                 None => break,
@@ -659,5 +709,58 @@ mod tests {
         // Parent prefix seq 1..3 then child seq 4..5: no collisions.
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    }
+    #[test]
+    fn test_grandchild_fork_seq_no_collision() {
+        // A fork of a fork must not over-include parent events beyond the
+        // grandchild's own fork point, nor collide seqs with them.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        for i in 0..3 {
+            store
+                .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
+                .expect("appends");
+        }
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(3))
+            .expect("forks");
+        for i in 0..2 {
+            store
+                .append(&child, &event(i as u64 + 1, &format!("c{}", i + 1)))
+                .expect("child appends");
+        }
+        let grandchild = store
+            .fork(&child, "deepseek-v4-flash", Some(2))
+            .expect("forks");
+        store
+            .append(&grandchild, &event(1, "g1"))
+            .expect("grandchild appends");
+        let loaded = store.resume(&grandchild).expect("resumes grandchild");
+        // Inherited parent prefix [1,2] only (fork point 2), then grandchild's
+        // own seq 3: parent event 3 is NOT re-included and seqs stay unique.
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+    }
+    #[test]
+    fn test_append_batch_sequential_seq() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch: Vec<Event> = (0..3).map(|i| event(i + 1, &format!("b{i}"))).collect();
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        // A second batch continues numbering.
+        store
+            .append_batch(&id, &[event(1, "c")])
+            .expect("second batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 4);
+        assert_eq!(loaded.events[3].seq, 4);
+        // An empty batch is a no-op.
+        store.append_batch(&id, &[]).expect("empty batch no-op");
+        assert_eq!(store.resume(&id).expect("resumes").events.len(), 4);
     }
 }

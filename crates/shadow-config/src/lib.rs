@@ -1081,4 +1081,28 @@ mod tests {
             "lowercase automode stripped"
         );
     }
+    #[test]
+    fn test_project_cannot_override_uppercase_provider_keys() {
+        // A case-variant `[Provider]` section must not leak credentials into
+        // the merged configuration.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[Provider]\napi_key = \"sk-uppercase\"\n[PROVIDER.deepseek]\nkeyring = \"shadow/x\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        let rendered = config.to_string();
+        assert!(
+            !rendered.contains("sk-uppercase"),
+            "uppercase provider.api_key stripped"
+        );
+        assert!(
+            !rendered.contains("shadow/x"),
+            "uppercase provider.deepseek.keyring stripped"
+        );
+    }
 }

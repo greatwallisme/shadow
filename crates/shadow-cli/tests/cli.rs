@@ -147,3 +147,69 @@ fn test_cli_resume_session() {
         "restored history is emitted to stdout"
     );
 }
+
+#[test]
+fn test_run_persists_prompt_and_continues_turn() {
+    // `shadow run` must persist the prompt as a user_prompt event and give the
+    // resumed turn a non-colliding turn id.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let first = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "第一次", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("first run spawns");
+    assert!(first.status.success());
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8(first.stdout).expect("utf8").trim())
+            .expect("stdout is JSON");
+    let session_id = report["session_id"].as_str().expect("session id").to_owned();
+    assert_eq!(report["events"][0]["turn_id"], "turn-1");
+
+    let resumed = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "第二次", "--json", "--fixture"])
+        .arg(&fixture)
+        .arg("--resume")
+        .arg(&session_id)
+        .output()
+        .expect("resume spawns");
+    assert!(resumed.status.success());
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8(resumed.stdout).expect("utf8").trim())
+            .expect("stdout is JSON");
+    assert_eq!(report["events"][0]["turn_id"], "turn-2", "resumed turn continues ids");
+
+    let session = std::fs::read_to_string(
+        dir.join(".shadow").join("sessions").join(format!("{session_id}.jsonl")),
+    )
+    .expect("session file exists");
+    assert!(session.contains("\"type\":\"user_prompt\""), "prompts are persisted");
+    assert!(session.contains("第一次") && session.contains("第二次"));
+}
+
+#[test]
+fn test_run_degrades_without_persistence() {
+    // When the session store cannot be created (e.g. a read-only cwd or a
+    // `.shadow` entry that is not a directory), `shadow run` must warn and
+    // still complete the turn instead of hard-failing.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    std::fs::write(dir.join(".shadow"), "blocked").expect("blocks the store dir");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("run spawns");
+    assert!(output.status.success(), "turn still completes");
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8(output.stdout).expect("utf8").trim())
+            .expect("stdout is JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["persisted"], false);
+    assert!(report["session_id"].is_null());
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("warning"), "degradation is surfaced on stderr");
+}

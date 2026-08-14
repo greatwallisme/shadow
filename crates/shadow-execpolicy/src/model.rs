@@ -86,8 +86,10 @@ const DANGEROUS_PATTERNS: [&str; 13] = [
     r"^\s*(rm\s+(-[a-z]*\s+)*(/|\.|~))",
     r"^\s*(mv|cp)\s+.*\s+/\s*$",
     // Redirection to sensitive targets anywhere in the command, not just at
-    // the start (e.g. `echo x > /dev/sda` must not classify as safe).
-    r"\s+[12]?>\s*(/dev/(sd|nvme|mem|disk)|/etc/|/boot/|/root/)",
+    // the start (e.g. `echo x > /dev/sda` must not classify as safe). Covers
+    // `>`, `>>`, `1>`/`2>` variants, `&>` and no-space redirects, plus the
+    // macOS raw-device paths.
+    r"\s*[12]?&?>>?\s*(/dev/(sd|nvme|mem|disk|rdisk)|/etc/|/boot/|/root/)",
     // Destructive commands run through sudo.
     r"^\s*sudo\s+(rm|shutdown|reboot|poweroff|halt|mkfs|dd|chmod|chown)",
 ];
@@ -333,6 +335,31 @@ mod tests {
             model.evaluate("cat /dev/zero > /dev/nvme0n1").decision,
             Decision::Ask
         );
+    }
+    #[test]
+    fn test_redirect_variants_dangerous() {
+        let model = model();
+        // Append, no-space and `&>` redirects previously bypassed the pattern.
+        for command in [
+            "echo 1 >> /dev/sda",
+            "echo x>/dev/sda",
+            "echo x >> /dev/sda",
+            "echo 1 2>>/dev/sda",
+            "echo x &>/dev/sda",
+            "echo 1 > /dev/rdisk0",
+            "echo hi >/etc/shadow",
+            "printf x > /boot/efi",
+            "sudo echo 1 > /dev/sda",
+        ] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Dangerous,
+                "{command:?} must not classify safe"
+            );
+            assert_eq!(model.evaluate(command).decision, Decision::Ask);
+        }
+        // /dev/null is not a sensitive target and stays safe.
+        assert_eq!(model.evaluate("echo x > /dev/null").decision, Decision::Allow);
     }
 
     #[test]

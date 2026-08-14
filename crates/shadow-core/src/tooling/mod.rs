@@ -354,12 +354,16 @@ impl Tool for ApplyPatchTool {
     }
 }
 
-/// Applies `-`/`+` patch lines to `content`.
+/// Applies a line-oriented patch (`-` remove, `+` add) to `content`.
 ///
 /// Patch directives are applied in order against the file: `-line` removes the
 /// next matching line, `+line` inserts at the current position, so additions
-/// land where the patch places them rather than at EOF. Hunk headers (`@@`) and
-/// blank separators are ignored.
+/// land where the patch places them rather than at EOF. Unified-diff hunk
+/// headers (`@@`) and blank separators are ignored; a ` `-prefixed context line
+/// must match the file line at the current cursor and is consumed from the file
+/// (keeping the file's own indentation), so a real unified diff applies without
+/// duplicating lines. A malformed line (no `-`/`+`/` ` prefix) errors rather
+/// than silently corrupting the file.
 fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
     let file: Vec<&str> = content.lines().collect();
     let mut out: Vec<&str> = Vec::new();
@@ -377,11 +381,28 @@ fn apply_line_patch(content: &str, patch: &str) -> Result<String, ToolError> {
             fi += pos + 1; // skip the removed line
         } else if let Some(added) = line.strip_prefix('+') {
             out.push(added);
-        } else if line.starts_with("@@") || line.trim().is_empty() {
+        } else if line.starts_with("@@") || line.is_empty() {
             // Hunk header / blank separator.
+        } else if let Some(context) = line.strip_prefix(' ') {
+            let file_line = file.get(fi).ok_or_else(|| ToolError::Execution {
+                tool: "apply_patch".to_owned(),
+                message: format!("context line not found: {context}"),
+            })?;
+            if *file_line != context {
+                return Err(ToolError::Execution {
+                    tool: "apply_patch".to_owned(),
+                    message: format!(
+                        "context mismatch: patch expects {context:?}, file has {file_line:?}"
+                    ),
+                });
+            }
+            out.push(file[fi]);
+            fi += 1;
         } else {
-            // Context line: kept in place.
-            out.push(line.trim_start());
+            return Err(ToolError::Execution {
+                tool: "apply_patch".to_owned(),
+                message: format!("invalid patch line: {line:?}"),
+            });
         }
     }
     out.extend_from_slice(&file[fi..]);
@@ -708,5 +729,32 @@ mod tests {
         assert_eq!(inserted, "x\na\nb\n");
         // Missing line errors rather than silently succeeding.
         let _ = super::apply_line_patch("a\n", "-z\n").expect_err("missing line errors");
+    }
+    #[test]
+    fn test_apply_line_patch_unified_context() {
+        // A standard unified diff with context lines applies without duplicating
+        // lines and keeps the file's own indentation.
+        let applied = super::apply_line_patch(
+            "a\nb\nc\nd\n",
+            "@@ -1,3 +1,3 @@\n a\n-b\n+b2\n c\n",
+        )
+        .expect("unified diff applies");
+        assert_eq!(applied, "a\nb2\nc\nd\n");
+        // Context before a removal is consumed once, not re-emitted.
+        let ctx = super::apply_line_patch("a\nb\nc\n", " a\n-b\n").expect("applies");
+        assert_eq!(ctx, "a\nc\n");
+        // Indented context lines keep their leading whitespace (the diff marker
+        // space is stripped, the file's own two-space indent is preserved).
+        let indent = super::apply_line_patch("  foo\nbar\n", "   foo\n").expect("applies");
+        assert_eq!(indent, "  foo\nbar\n");
+    }
+    #[test]
+    fn test_apply_line_patch_rejects_malformed_lines() {
+        // A context line that does not match the file is an error, not corruption.
+        let mismatch = super::apply_line_patch("a\nb\n", " z\n").expect_err("mismatch errors");
+        assert!(mismatch.to_string().contains("context mismatch"));
+        // A line with no `-`/`+`/` ` prefix is invalid.
+        let malformed = super::apply_line_patch("a\nb\n", "naked\n").expect_err("malformed errors");
+        assert!(malformed.to_string().contains("invalid patch line"));
     }
 }

@@ -66,9 +66,15 @@ impl ChatMessage {
 }
 
 /// A tool invocation requested by an assistant message.
+///
+/// The `type` discriminator and a JSON-encoded `arguments` string are required
+/// by the OpenAI-compatible tool-call wire contract (the API rejects entries
+/// that omit `type` or carry object arguments).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCall {
     pub id: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
     pub function: ToolCallFunction,
 }
 
@@ -76,7 +82,8 @@ pub struct ToolCall {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCallFunction {
     pub name: String,
-    pub arguments: serde_json::Value,
+    /// The JSON-encoded arguments string the API expects, e.g. `{"path":"a"}`.
+    pub arguments: String,
 }
 
 /// A chat completion request.
@@ -143,4 +150,47 @@ pub fn stream_future(
     fut: impl std::future::Future<Output = Result<Streaming, ProviderError>> + Send + 'static,
 ) -> BoxFuture<'static, Result<Streaming, ProviderError>> {
     Box::pin(fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChatMessage, ToolCall, ToolCallFunction};
+
+    #[test]
+    fn test_assistant_tool_calls_wire_shape() {
+        // The echo must carry `type: "function"` and string-encoded arguments
+        // (OpenAI-compatible tool-call contract).
+        let message = ChatMessage::assistant_tool_calls(
+            None,
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                r#type: "function".to_owned(),
+                function: ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{\"path\":\"a.txt\"}".to_owned(),
+                },
+            }],
+        );
+        let json = serde_json::to_value(&message).expect("serializes");
+        assert_eq!(json["role"], "assistant");
+        assert!(json.get("content").is_none(), "content omitted when None");
+        let call = &json["tool_calls"][0];
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["id"], "call_1");
+        assert_eq!(call["function"]["name"], "read");
+        assert_eq!(
+            call["function"]["arguments"],
+            "{\"path\":\"a.txt\"}",
+            "arguments must be a JSON string, not an object"
+        );
+    }
+
+    #[test]
+    fn test_tool_result_wire_shape() {
+        let message = ChatMessage::tool_result("call_1", "ok");
+        let json = serde_json::to_value(&message).expect("serializes");
+        assert_eq!(json["role"], "tool");
+        assert_eq!(json["tool_call_id"], "call_1");
+        assert_eq!(json["content"], "ok");
+    }
 }

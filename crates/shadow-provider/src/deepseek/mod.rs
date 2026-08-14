@@ -188,8 +188,11 @@ impl Provider for DeepSeekProvider {
             }
             let mut backoff = ExponentialBackoff::new();
             let mut response = None;
-            // HLD §7: at most `max_retries` total attempts (default 3).
-            for attempt in 0..self.config.max_retries {
+            // HLD §7: at most `max_retries` total attempts (default 3), but
+            // always at least one so `max_retries = 0` still dispatches and
+            // surfaces the real provider error.
+            let attempts = self.config.max_retries.max(1);
+            for attempt in 0..attempts {
                 // Re-check the breaker before every dispatch so an open breaker
                 // stops even in-flight retry loops.
                 if self.breaker_is_open() {
@@ -200,7 +203,7 @@ impl Provider for DeepSeekProvider {
                         response = Some(resp);
                         break;
                     }
-                    Err(e) if is_retryable(&e) && attempt + 1 < self.config.max_retries => {
+                    Err(e) if is_retryable(&e) && attempt + 1 < attempts => {
                         self.record_failure();
                         let wait = backoff.next_interval();
                         tracing::warn!(
@@ -405,6 +408,31 @@ mod tests {
             panic!("401 must not produce a stream");
         };
         assert!(matches!(err, crate::error::ProviderError::Auth(_)));
+        thread.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_max_retries_zero_still_attempts() {
+        // max_retries = 0 must still make one attempt and surface the real
+        // provider error instead of a synthetic "retries exhausted".
+        let (base_url, thread) = serve(|stream| {
+            let _ = read_request(stream);
+            respond(stream, "HTTP/1.1 401 Unauthorized", "");
+        });
+        let config = DeepSeekConfig {
+            base_url,
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            max_retries: 0,
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        };
+        let provider = DeepSeekProvider::new(config);
+        let Err(err) = provider.stream_chat(mock_request()).await else {
+            panic!("401 must not produce a stream");
+        };
+        assert!(
+            matches!(err, crate::error::ProviderError::Auth(_)),
+            "real auth error surfaces, got {err}"
+        );
         thread.join().expect("server thread joins");
     }
 

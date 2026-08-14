@@ -30,7 +30,9 @@ pub enum Layer {
 pub fn is_security_key(parts: &[&str]) -> bool {
     let key = parts.join(".").to_ascii_lowercase();
     let last = parts.last().map(|s| s.to_ascii_lowercase());
-    let provider_credential = parts.first() == Some(&"provider")
+    // `key` is already lowercased, so a `[Provider]`/`[PROVIDER]` section header
+    // is caught the same as `[provider]`.
+    let provider_credential = key.starts_with("provider.")
         && last.is_some_and(|l| {
             matches!(
                 l.as_str(),

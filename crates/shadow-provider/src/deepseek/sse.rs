@@ -113,9 +113,11 @@ fn find_event_end(buffer: &[u8]) -> Option<usize> {
     let lf = buffer.windows(2).position(|w| w == b"\n\n");
     let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n");
     match (lf, crlf) {
-        (Some(a), Some(b)) => Some(a.min(b) + 1),
+        // Whichever separator comes first wins; return its LAST byte index so
+        // the caller drains the whole separator (`+1` for LF, `+3` for CRLF).
+        (Some(a), Some(b)) if a <= b => Some(a + 1),
+        (_, Some(b)) => Some(b + 3),
         (Some(a), None) => Some(a + 1),
-        (None, Some(b)) => Some(b + 3),
         (None, None) => None,
     }
 }
@@ -325,6 +327,26 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\r\n\r\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\r\n\r\n",
             "data: [DONE]\r\n\r\n",
+        ];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let super::ProviderChunk::Text { text } = item.expect("parse succeeds")
+                && !text.is_empty()
+            {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, vec!["one".to_owned(), "two".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn test_mixed_crlf_then_lf_framing() {
+        // A buffer holding a CRLF-framed event before an LF-framed one must
+        // drain the full CRLF separator (off-by-two regression guard).
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n",
+            "data: [DONE]\n\n",
         ];
         let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
         let mut texts = Vec::new();

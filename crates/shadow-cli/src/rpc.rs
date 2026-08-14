@@ -14,7 +14,10 @@ use crate::out;
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
 pub async fn run() -> ExitCode {
-    let config = shadow_config::ConfigLoader::system().load().ok();
+    let config = shadow_config::ConfigLoader::system()
+        .with_project_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .load()
+        .ok();
     let provider = match crate::run::build_provider(None, config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
