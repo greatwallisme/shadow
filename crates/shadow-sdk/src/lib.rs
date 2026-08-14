@@ -1,7 +1,7 @@
 //! `shadow-sdk` — dual-track SDK (contract 022).
 //!
 //! Track A (in-process) exposes the agent core as a typed library API:
-//! [`AgentHarness`] wraps a core [`AgentLoop`] with a `start` / `inject` /
+//! [`AgentHarness`] wraps a core agent loop with a `start` / `inject` /
 //! `cancel` / `steer` control plane and a typed event stream.
 //!
 //! Track B (out-of-process) exposes the JSON-RPC 2.0 protocol over stdio

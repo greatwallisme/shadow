@@ -1,8 +1,8 @@
 //! Project instruction file override layer (contract 023).
 //!
 //! Discovers `AGENTS.md` / `CLAUDE.md` instruction files and builds the stable
-//! system-prompt prefix (HLD §7.1). See [`loader`] for the discovery and
-//! precedence semantics.
+//! system-prompt prefix (HLD §7.1). The `loader` module holds the discovery
+//! and precedence semantics.
 
 mod loader;
 

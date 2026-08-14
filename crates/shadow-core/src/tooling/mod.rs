@@ -734,11 +734,8 @@ mod tests {
     fn test_apply_line_patch_unified_context() {
         // A standard unified diff with context lines applies without duplicating
         // lines and keeps the file's own indentation.
-        let applied = super::apply_line_patch(
-            "a\nb\nc\nd\n",
-            "@@ -1,3 +1,3 @@\n a\n-b\n+b2\n c\n",
-        )
-        .expect("unified diff applies");
+        let applied = super::apply_line_patch("a\nb\nc\nd\n", "@@ -1,3 +1,3 @@\n a\n-b\n+b2\n c\n")
+            .expect("unified diff applies");
         assert_eq!(applied, "a\nb2\nc\nd\n");
         // Context before a removal is consumed once, not re-emitted.
         let ctx = super::apply_line_patch("a\nb\nc\n", " a\n-b\n").expect("applies");

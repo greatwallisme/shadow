@@ -359,7 +359,10 @@ mod tests {
             assert_eq!(model.evaluate(command).decision, Decision::Ask);
         }
         // /dev/null is not a sensitive target and stays safe.
-        assert_eq!(model.evaluate("echo x > /dev/null").decision, Decision::Allow);
+        assert_eq!(
+            model.evaluate("echo x > /dev/null").decision,
+            Decision::Allow
+        );
     }
 
     #[test]

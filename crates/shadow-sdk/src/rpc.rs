@@ -2,7 +2,7 @@
 //!
 //! The wire contract is shared with `shadow rpc` (contract 009) and documented
 //! in `docs/protocol/protocol.md`. Events stream back inside the `agent.run`
-//! result as the typed [`Event`] sequence.
+//! result as the typed `shadow_protocol::Event` sequence.
 
 use serde_json::{Value, json};
 

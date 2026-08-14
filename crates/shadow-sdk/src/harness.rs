@@ -25,7 +25,7 @@ pub enum SdkError {
 /// An in-process agent harness (contract 022).
 ///
 /// Wraps a core [`AgentLoop`] with a typed control plane. Each `start` call
-/// drives one turn and returns the typed [`Event`] stream it produced.
+/// drives one turn and returns the typed `shadow_protocol::Event` stream it produced.
 #[derive(Debug)]
 pub struct AgentHarness {
     agent: AgentLoop,

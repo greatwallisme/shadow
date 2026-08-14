@@ -164,7 +164,10 @@ fn test_run_persists_prompt_and_continues_turn() {
     let report: serde_json::Value =
         serde_json::from_str(String::from_utf8(first.stdout).expect("utf8").trim())
             .expect("stdout is JSON");
-    let session_id = report["session_id"].as_str().expect("session id").to_owned();
+    let session_id = report["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
     assert_eq!(report["events"][0]["turn_id"], "turn-1");
 
     let resumed = Command::new(binary())
@@ -179,13 +182,21 @@ fn test_run_persists_prompt_and_continues_turn() {
     let report: serde_json::Value =
         serde_json::from_str(String::from_utf8(resumed.stdout).expect("utf8").trim())
             .expect("stdout is JSON");
-    assert_eq!(report["events"][0]["turn_id"], "turn-2", "resumed turn continues ids");
+    assert_eq!(
+        report["events"][0]["turn_id"], "turn-2",
+        "resumed turn continues ids"
+    );
 
     let session = std::fs::read_to_string(
-        dir.join(".shadow").join("sessions").join(format!("{session_id}.jsonl")),
+        dir.join(".shadow")
+            .join("sessions")
+            .join(format!("{session_id}.jsonl")),
     )
     .expect("session file exists");
-    assert!(session.contains("\"type\":\"user_prompt\""), "prompts are persisted");
+    assert!(
+        session.contains("\"type\":\"user_prompt\""),
+        "prompts are persisted"
+    );
     assert!(session.contains("第一次") && session.contains("第二次"));
 }
 
@@ -211,5 +222,8 @@ fn test_run_degrades_without_persistence() {
     assert_eq!(report["persisted"], false);
     assert!(report["session_id"].is_null());
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    assert!(stderr.contains("warning"), "degradation is surfaced on stderr");
+    assert!(
+        stderr.contains("warning"),
+        "degradation is surfaced on stderr"
+    );
 }

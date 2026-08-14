@@ -203,10 +203,7 @@ impl CacheDiagnostics {
     pub fn status_text(&self) -> String {
         let mut lines = Vec::new();
         match self.steady_state_hit_rate() {
-            Some(rate) => lines.push(format!(
-                "cache hit rate: {:.2}% ({rate:.4})",
-                rate * 100.0
-            )),
+            Some(rate) => lines.push(format!("cache hit rate: {:.2}% ({rate:.4})", rate * 100.0)),
             None => lines.push("cache hit rate: n/a (no steady-state turns yet)".to_owned()),
         }
         if let Some(alert) = self.detect_cache_break() {
@@ -336,7 +333,12 @@ mod tests {
         STEADY_STATE_THRESHOLD, TurnUsage, run_ci_guard,
     };
 
-    fn fingerprint(system_prompt: u64, tool_schema: u64, model: &str, latches: u64) -> PrefixFingerprint {
+    fn fingerprint(
+        system_prompt: u64,
+        tool_schema: u64,
+        model: &str,
+        latches: u64,
+    ) -> PrefixFingerprint {
         PrefixFingerprint {
             system_prompt,
             tool_schema,
@@ -412,7 +414,12 @@ mod tests {
             prefix: fingerprint(1, 1, "model", 0),
         });
         for i in 0..6 {
-            diagnostics.record(steady_turn(&format!("turn-{i}"), 99_000, 1_000, fixed_at(1 + i)));
+            diagnostics.record(steady_turn(
+                &format!("turn-{i}"),
+                99_000,
+                1_000,
+                fixed_at(1 + i),
+            ));
         }
         let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
         assert!(
@@ -443,7 +450,10 @@ mod tests {
         let mut diagnostics = CacheDiagnostics::new();
         diagnostics.record(steady_turn("turn-1", 99_000, 1_000, fixed_at(0)));
         let text = diagnostics.status_text();
-        assert!(text.contains("cache hit rate"), "status shows hit rate: {text}");
+        assert!(
+            text.contains("cache hit rate"),
+            "status shows hit rate: {text}"
+        );
         assert!(text.contains("99.00%"), "hit rate rendered: {text}");
     }
 
@@ -477,7 +487,11 @@ mod tests {
         };
         let report = run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect("guard passes");
         assert!(report.prefix_consistent);
-        assert!(report.steady_hit_rate.is_some_and(|r| r >= STEADY_STATE_THRESHOLD));
+        assert!(
+            report
+                .steady_hit_rate
+                .is_some_and(|r| r >= STEADY_STATE_THRESHOLD)
+        );
         // A drifted prefix fails the guard.
         let mut drifted = fixture.clone();
         drifted.turns[2].prefix_bytes = b"drifted".to_vec();
@@ -497,7 +511,8 @@ mod tests {
                 is_post_compact: false,
             }],
         };
-        let error = run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect_err("below threshold fails");
+        let error =
+            run_ci_guard(&fixture, STEADY_STATE_THRESHOLD).expect_err("below threshold fails");
         assert!(
             error.contains("0.99"),
             "non-zero guard failure names the threshold: {error}"
