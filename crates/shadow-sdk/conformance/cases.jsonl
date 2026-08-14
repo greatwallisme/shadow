@@ -1,0 +1,6 @@
+{"name":"ping","request":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}","expect":"result"}
+{"name":"inject-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"agent.inject\",\"params\":{\"message\":\"hello\"}}","expect":"result"}
+{"name":"unknown-method-rejected","request":"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}","expect":"error","code":-32000}
+{"name":"parse-error-on-garbage","request":"{not json","expect":"error","code":-32700}
+{"name":"run-returns-event-stream","request":"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"agent.run\"}","expect":"result","result_field":"events"}
+{"name":"cancel-accepted","request":"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"agent.cancel\"}","expect":"result"}

@@ -12,5 +12,19 @@ description = "Rust library interface and protocol client reference implementati
 keywords = ["agent", "harness"]
 categories = ["development-tools"]
 
+[[bin]]
+name = "shadow-sdk-rpc-demo"
+path = "src/bin/rpc_demo.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+shadow-core = { path = "../shadow-core" }
+shadow-protocol = { path = "../shadow-protocol" }
+shadow-provider = { path = "../shadow-provider" }
+
 [lints]
 workspace = true

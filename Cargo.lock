@@ -1493,6 +1493,16 @@ version = "0.1.0"
 [[package]]
 name = "shadow-sdk"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "shadow-core",
+ "shadow-protocol",
+ "shadow-provider",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "shadow-server"
