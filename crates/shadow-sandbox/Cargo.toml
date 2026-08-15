@@ -8,9 +8,19 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Linux sandbox enforcement."
-keywords = ["agent", "harness"]
+description = "Linux sandbox enforcement: local-direct default, bwrap isolation, sandbox-as-boundary stance (contract 032)."
+keywords = ["agent", "harness", "sandbox"]
 categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

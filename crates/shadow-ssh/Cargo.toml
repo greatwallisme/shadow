@@ -8,9 +8,22 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "SSH remote environment operations."
-keywords = ["agent", "harness"]
+description = "Built-in SSH client: zero-install remote exec and file transfer over system keys / agent (contract 030)."
+keywords = ["agent", "harness", "ssh"]
 categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+russh = "0.62.6"
+chrono = { workspace = true, features = ["serde"] }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

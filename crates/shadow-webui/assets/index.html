@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>shadow — remote session</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>shadow</h1>
+    <span id="conn-state" class="state disconnected">disconnected</span>
+  </header>
+  <main>
+    <section id="transcript" aria-live="polite"></section>
+    <form id="composer">
+      <input id="message" type="text" placeholder="Send a message to the remote session" autocomplete="off" autofocus>
+      <button type="submit">Send</button>
+    </form>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

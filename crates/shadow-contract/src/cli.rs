@@ -1,0 +1,123 @@
+//! Frozen CLI surface snapshot (contract 034).
+//!
+//! The v1 CLI surface — commands, their flags, and their semantics — is
+//! captured once as [`cli_surface`]. The `contract_regression` check
+//! compares a live surface against the frozen one and reports drift; any
+//! intentional change must ship as a versioned breaking change (see
+//! [`crate::versioning`]) plus an updated snapshot.
+
+use serde::{Deserialize, Serialize};
+
+/// One frozen CLI command with its flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCommand {
+    /// Command name (e.g. `run`, `rpc`, `serve`).
+    pub name: String,
+    /// Frozen flag spellings, sorted (e.g. `--json`, `--resume`).
+    pub flags: Vec<String>,
+}
+
+/// The frozen CLI surface: every v1 command with its flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliContract {
+    /// Contract schema version of the snapshot itself.
+    pub snapshot_version: u32,
+    /// Global flags accepted by every command.
+    pub global_flags: Vec<String>,
+    /// Commands in stable registration order.
+    pub commands: Vec<CliCommand>,
+}
+
+/// The v1-frozen CLI surface (contract 009 + contract 029 `serve`).
+///
+/// Sources: `crates/shadow-cli/src/main.rs` (Command enum) — any change to
+/// the enum's flags or semantics must bump the contract snapshot through a
+/// versioned breaking change.
+#[must_use]
+pub fn cli_surface() -> CliContract {
+    CliContract {
+        snapshot_version: 1,
+        global_flags: vec!["--resume".to_owned()],
+        commands: vec![
+            CliCommand {
+                name: "run".to_owned(),
+                flags: vec!["--fixture".to_owned(), "--json".to_owned()],
+            },
+            CliCommand {
+                name: "rpc".to_owned(),
+                flags: Vec::new(),
+            },
+            CliCommand {
+                name: "serve".to_owned(),
+                flags: vec!["--addr".to_owned()],
+            },
+            CliCommand {
+                name: "config".to_owned(),
+                flags: Vec::new(),
+            },
+            CliCommand {
+                name: "doctor".to_owned(),
+                flags: Vec::new(),
+            },
+            CliCommand {
+                name: "reload".to_owned(),
+                flags: Vec::new(),
+            },
+        ],
+    }
+}
+
+/// Result of one `contract_regression` comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegressionReport {
+    /// True when the live surface matches the frozen snapshot.
+    pub compatible: bool,
+    /// Human-readable drift entries (empty when compatible).
+    pub drift: Vec<String>,
+}
+
+/// Compares a live CLI surface against the frozen snapshot.
+///
+/// Drift is reported for commands added, removed, or whose flag sets
+/// changed. Additions are drift too: a new command changes the semantics
+/// surface and must go through versioned release.
+#[must_use]
+pub fn regression_report(frozen: &CliContract, live: &CliContract) -> RegressionReport {
+    let mut drift = Vec::new();
+    if frozen.snapshot_version != live.snapshot_version {
+        drift.push(format!(
+            "snapshot_version: frozen={} live={}",
+            frozen.snapshot_version, live.snapshot_version
+        ));
+    }
+    let frozen_names: Vec<&str> = frozen.commands.iter().map(|c| c.name.as_str()).collect();
+    let live_names: Vec<&str> = live.commands.iter().map(|c| c.name.as_str()).collect();
+    for name in &frozen_names {
+        if !live_names.contains(name) {
+            drift.push(format!("command removed: {name}"));
+        }
+    }
+    for name in &live_names {
+        if !frozen_names.contains(name) {
+            drift.push(format!("command added: {name}"));
+        }
+    }
+    for frozen_cmd in &frozen.commands {
+        if let Some(live_cmd) = live.commands.iter().find(|c| c.name == frozen_cmd.name) {
+            let mut f = frozen_cmd.flags.clone();
+            let mut l = live_cmd.flags.clone();
+            f.sort();
+            l.sort();
+            if f != l {
+                drift.push(format!(
+                    "flags changed for {}: frozen={f:?} live={l:?}",
+                    frozen_cmd.name
+                ));
+            }
+        }
+    }
+    RegressionReport {
+        compatible: drift.is_empty(),
+        drift,
+    }
+}

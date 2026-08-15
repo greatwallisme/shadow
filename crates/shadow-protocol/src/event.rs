@@ -79,6 +79,13 @@ pub enum EventKind {
     },
     /// A nested subagent finished.
     SubagentStop { subagent_id: String, ok: bool },
+    /// Suspicious external content was detected and neutralized before
+    /// entering the model context (contract 033): hidden characters or
+    /// instruction-shaped patterns found in tool/MCP/file output.
+    SuspiciousContent {
+        source: String,
+        findings: Vec<String>,
+    },
     /// A provider / tool / hook error surfaced into the stream.
     Error { kind: String, message: String },
 }
@@ -99,6 +106,7 @@ impl EventKind {
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::SubagentStart { .. } => "subagent_start",
             Self::SubagentStop { .. } => "subagent_stop",
+            Self::SuspiciousContent { .. } => "suspicious_content",
             Self::Error { .. } => "error",
         }
     }

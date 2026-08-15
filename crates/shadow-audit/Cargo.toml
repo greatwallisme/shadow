@@ -8,9 +8,20 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Audit export projection over session events."
-keywords = ["agent", "harness"]
+description = "Audit log over session JSONL: tool calls, messages, permission decisions; sanitized export; never blocks the main session."
+keywords = ["agent", "harness", "audit"]
 categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[dev-dependencies]
+chrono = { workspace = true }
+tempfile = "3"
 
 [lints]
 workspace = true

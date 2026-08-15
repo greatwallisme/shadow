@@ -8,9 +8,20 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Contract stability and upstream compatibility."
-keywords = ["agent", "harness"]
+description = "External contract stability: frozen CLI/SDK/session surface, versioned breaking changes, automatic migration, upstream compatibility baseline."
+keywords = ["agent", "harness", "compatibility"]
 categories = ["development-tools"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+shadow-rollout = { path = "../shadow-rollout" }
+
+[dev-dependencies]
+chrono = { workspace = true }
+tempfile = "3"
 
 [lints]
 workspace = true

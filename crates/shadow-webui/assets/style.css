@@ -1,0 +1,71 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid rgba(127, 127, 127, 0.3);
+}
+
+header h1 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.state {
+  font-size: 0.75rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+}
+
+.state.connected {
+  background: rgba(46, 160, 67, 0.2);
+}
+
+.state.disconnected {
+  background: rgba(241, 76, 76, 0.2);
+}
+
+main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#transcript {
+  flex: 1;
+  overflow-y: auto;
+  padding: 1rem;
+}
+
+#transcript .event {
+  margin-bottom: 0.25rem;
+  white-space: pre-wrap;
+}
+
+#transcript .event.user {
+  font-weight: 600;
+}
+
+#composer {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-top: 1px solid rgba(127, 127, 127, 0.3);
+}
+
+#message {
+  flex: 1;
+}

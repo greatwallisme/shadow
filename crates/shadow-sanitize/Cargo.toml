@@ -8,9 +8,18 @@ homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Prompt injection sanitization and boundary isolation."
-keywords = ["agent", "harness"]
+description = "Prompt injection defense: Unicode sanitization, data-boundary isolation, suspicious-content observability."
+keywords = ["agent", "harness", "security"]
 categories = ["development-tools"]
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+shadow-execpolicy = { path = "../shadow-execpolicy" }

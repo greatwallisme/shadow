@@ -1,0 +1,159 @@
+//! Breaking-change versioning (contract 034).
+//!
+//! Every breaking change to a frozen external surface must be registered
+//! here with the version that introduced it and an automatic migration
+//! step. Silent replacement is a contract violation by construction: the
+//! [`ChangeLog`] rejects an entry without a migration.
+
+use serde::{Deserialize, Serialize};
+
+/// Which frozen surface a change touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// CLI flags / command semantics.
+    Cli,
+    /// SDK type surface.
+    Sdk,
+    /// Session JSONL format.
+    Session,
+    /// Configuration schema.
+    Config,
+    /// Permission flow semantics.
+    Permission,
+    /// MCP configuration format.
+    Mcp,
+}
+
+impl Surface {
+    /// Stable label for the surface.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Sdk => "sdk",
+            Self::Session => "session",
+            Self::Config => "config",
+            Self::Permission => "permission",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+/// One registered breaking change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakingChange {
+    /// The version that introduced the change (monotonic per surface).
+    pub version: u32,
+    /// Which frozen surface changed.
+    pub surface: Surface,
+    /// Short description of what broke.
+    pub description: String,
+}
+
+/// The automatic migration attached to a breaking change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationStep {
+    /// The breaking change this migration handles.
+    pub change: BreakingChange,
+    /// Machine-checkable description of the automatic migration applied on
+    /// load (e.g. `session: v1 header gains model field; default ""`).
+    pub automatic: String,
+}
+
+/// Registry of all breaking changes with their migrations (contract 034).
+#[derive(Debug, Clone, Default)]
+pub struct ChangeLog {
+    steps: Vec<MigrationStep>,
+}
+
+impl ChangeLog {
+    /// Creates an empty change log.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a breaking change; every registration must carry an
+    /// automatic migration description.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VersioningError::MissingMigration`] when `automatic` is
+    /// empty, or [`VersioningError::VersionRegression`] when the version
+    /// is not strictly greater than the last registered version for the
+    /// same surface.
+    pub fn register(
+        &mut self,
+        change: BreakingChange,
+        automatic: &str,
+    ) -> Result<(), VersioningError> {
+        if automatic.trim().is_empty() {
+            return Err(VersioningError::MissingMigration {
+                surface: change.surface.as_str().to_owned(),
+                description: change.description.clone(),
+            });
+        }
+        let last = self
+            .steps
+            .iter()
+            .map(|s| &s.change)
+            .filter(|c| c.surface == change.surface)
+            .map(|c| c.version)
+            .max()
+            .unwrap_or_default();
+        if change.version <= last {
+            return Err(VersioningError::VersionRegression {
+                surface: change.surface.as_str().to_owned(),
+                attempted: change.version,
+                last,
+            });
+        }
+        self.steps.push(MigrationStep {
+            change,
+            automatic: automatic.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// All registered migration steps, in registration order.
+    #[must_use]
+    pub fn steps(&self) -> &[MigrationStep] {
+        &self.steps
+    }
+
+    /// The latest version registered for a surface (0 when untouched).
+    #[must_use]
+    pub fn latest_version(&self, surface: Surface) -> u32 {
+        self.steps
+            .iter()
+            .map(|s| &s.change)
+            .filter(|c| c.surface == surface)
+            .map(|c| c.version)
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+/// Errors raised by change-log registration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VersioningError {
+    /// A breaking change was registered without an automatic migration.
+    #[error("breaking change on {surface} ({description}) has no automatic migration")]
+    MissingMigration {
+        /// Surface label.
+        surface: String,
+        /// Change description.
+        description: String,
+    },
+    /// Versions must be monotonically increasing per surface.
+    #[error("version regression on {surface}: attempted {attempted} but last is {last}")]
+    VersionRegression {
+        /// Surface label.
+        surface: String,
+        /// The rejected version.
+        attempted: u32,
+        /// The current maximum registered version.
+        last: u32,
+    },
+}

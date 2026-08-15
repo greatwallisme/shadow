@@ -1,2 +1,405 @@
-//! Workspace member reserved for a later milestone (see `doc/dev-plan.md`);
-//! present from day one so the crate graph stays stable.
+//! `shadow-ssh` — built-in SSH client (contract 030).
+//!
+//! Runs commands and moves files on remote hosts with **zero installation**
+//! on the remote side (plain `exec` + stdin/stdout channels). Authentication
+//! uses system keys (`~/.ssh/id_*`) or the SSH agent; passwords are never
+//! persisted to disk or session logs (contract 030 boundary).
+//!
+//! Results flow through the normal tool-result budget and audit pipeline:
+//! callers receive a [`RemoteOutcome`] whose `output` is subject to the same
+//! budgets as any `tool_result`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::ChannelMsg;
+use russh::client::{self, Handle};
+use russh::keys::key::PrivateKeyWithHashAlg;
+use shadow_protocol::{Event, EventKind};
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::Mutex;
+
+/// SSH transport errors (contract 030: connect / auth / timeout failures
+/// enter the session event stream).
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    /// TCP-level connection failure or unreachable host.
+    #[error("ssh connect error: {0}")]
+    Connect(String),
+    /// Public-key / agent authentication failed.
+    #[error("ssh auth error: {0}")]
+    Auth(String),
+    /// Channel exec / IO failure.
+    #[error("ssh exec error: {0}")]
+    Exec(String),
+    /// The operation exceeded its deadline.
+    #[error("ssh timeout")]
+    Timeout,
+}
+
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        // Transport-level russh failures classify as connect/exec context;
+        // callers wrap with the precise variant where they have one.
+        Self::Connect(e.to_string())
+    }
+}
+
+/// Connection target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHost {
+    /// Hostname or IP.
+    pub host: String,
+    /// SSH port (default 22).
+    pub port: u16,
+    /// Remote login user.
+    pub user: String,
+}
+
+/// Outcome of one remote command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteOutcome {
+    /// Remote exit status (0 = success).
+    pub exit_code: i32,
+    /// Combined stdout + stderr, as a terminal session would show.
+    pub output: String,
+}
+
+/// The client handler. v1 accepts the presented host key; known_hosts
+/// pinning is a roadmap item (the connection still requires successful
+/// key-based user auth).
+#[derive(Debug)]
+struct ClientHandler;
+
+impl client::Handler for ClientHandler {
+    type Error = SshError;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+/// Default connect deadline.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default exec deadline.
+const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// An authenticated SSH session with a remote host.
+pub struct SshSession {
+    handle: Mutex<Handle<ClientHandler>>,
+    host: RemoteHost,
+}
+
+// The handle field is not Debug (russh); host rendering is the useful part.
+#[expect(clippy::missing_fields_in_debug, reason = "russh Handle is not Debug")]
+impl std::fmt::Debug for SshSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Handle<ClientHandler> is not Debug; render the target instead.
+        f.debug_struct("SshSession")
+            .field("host", &self.host)
+            .finish()
+    }
+}
+
+impl SshSession {
+    /// Connects and authenticates with a system key file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Connect`] on unreachable hosts,
+    /// [`SshError::Auth`] when the key is rejected, [`SshError::Timeout`]
+    /// past the connect deadline.
+    pub async fn connect_with_key(host: RemoteHost, key_path: &Path) -> Result<Self, SshError> {
+        let key = russh::keys::load_secret_key(key_path, None)
+            .map_err(|e| SshError::Auth(format!("cannot load key {}: {e}", key_path.display())))?;
+        let auth_key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+        Self::connect_authenticated(host, auth_key).await
+    }
+
+    /// Connects and authenticates via the SSH agent (`SSH_AUTH_SOCK`).
+    ///
+    /// The agent holds the private keys and answers the server's signature
+    /// challenges itself; no private key material ever leaves the agent
+    /// and no password is involved.
+    ///
+    /// # Errors
+    ///
+    /// Same failure classes as [`SshSession::connect_with_key`], plus
+    /// [`SshError::Auth`] when no agent is reachable or it holds no
+    /// identities.
+    pub async fn connect_with_agent(host: RemoteHost) -> Result<Self, SshError> {
+        let mut agent = agent_client()
+            .await
+            .map_err(|e| SshError::Auth(format!("cannot reach SSH agent: {e}")))?;
+        let identities = agent
+            .request_identities()
+            .await
+            .map_err(|e| SshError::Auth(format!("agent identities: {e}")))?;
+        let Some(identity) = identities.first() else {
+            return Err(SshError::Auth("agent holds no identities".to_owned()));
+        };
+        // The server challenge is signed by the agent; we only present the
+        // public half (certificates authenticate through their own path).
+        let public_key = match identity {
+            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key.clone(),
+            russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                russh::keys::PublicKey::from(certificate.public_key().clone())
+            }
+        };
+
+        let config = Arc::new(client::Config::default());
+        let addr = (host.host.as_str(), host.port);
+        let connect = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client::connect(config, addr, ClientHandler),
+        );
+        let mut handle = match connect.await {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(e)) => return Err(SshError::Connect(e.to_string())),
+            Err(_) => return Err(SshError::Timeout),
+        };
+        // `AgentClient` implements `Signer`: the server's challenge is
+        // forwarded to the agent, which signs with the held private key.
+        let result = handle
+            .authenticate_publickey_with(host.user.clone(), public_key, None, &mut agent)
+            .await
+            .map_err(|e| SshError::Auth(format!("agent sign: {e}")))?;
+        match result {
+            russh::client::AuthResult::Success => Ok(Self {
+                handle: Mutex::new(handle),
+                host,
+            }),
+            russh::client::AuthResult::Failure { .. } => Err(SshError::Auth(
+                "agent identity rejected by server".to_owned(),
+            )),
+        }
+    }
+
+    /// Shared authenticated-connect path for key-file auth.
+    async fn connect_authenticated(
+        host: RemoteHost,
+        key: PrivateKeyWithHashAlg,
+    ) -> Result<Self, SshError> {
+        let config = Arc::new(client::Config::default());
+        let addr = (host.host.as_str(), host.port);
+        let connect = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client::connect(config, addr, ClientHandler),
+        );
+        let mut handle = match connect.await {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(e)) => return Err(SshError::Connect(e.to_string())),
+            Err(_) => return Err(SshError::Timeout),
+        };
+        let result = handle
+            .authenticate_publickey(host.user.clone(), key)
+            .await
+            .map_err(|e| SshError::Auth(e.to_string()))?;
+        match result {
+            russh::client::AuthResult::Success => Ok(Self {
+                handle: Mutex::new(handle),
+                host,
+            }),
+            russh::client::AuthResult::Failure { .. } => {
+                Err(SshError::Auth("public key rejected".to_owned()))
+            }
+        }
+    }
+
+    /// The remote host this session talks to.
+    #[must_use]
+    pub fn host(&self) -> &RemoteHost {
+        &self.host
+    }
+
+    /// Executes a command on the remote host (zero-install: plain exec,
+    /// no shadow code on the remote side).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Exec`] on channel failures or
+    /// [`SshError::Timeout`] past the exec deadline.
+    pub async fn exec(&self, command: &str) -> Result<RemoteOutcome, SshError> {
+        let handle = self.handle.lock().await;
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| SshError::Exec(e.to_string()))?;
+        channel
+            .exec(true, command.as_bytes().to_vec())
+            .await
+            .map_err(|e| SshError::Exec(e.to_string()))?;
+        let mut output = Vec::new();
+        let mut exit_code = 0;
+        let exec = tokio::time::timeout(EXEC_TIMEOUT, async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Data { data }) => output.extend_from_slice(&data),
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        output.extend_from_slice(&data);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = exit_status as i32;
+                    }
+                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+        });
+        match exec.await {
+            Ok(()) => Ok(RemoteOutcome {
+                exit_code,
+                output: String::from_utf8_lossy(&output).into_owned(),
+            }),
+            Err(_) => Err(SshError::Timeout),
+        }
+    }
+
+    /// Reads a remote file into a string.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SshError::Exec`] when the `cat` pipeline fails.
+    pub async fn read_file(&self, path: &str) -> Result<String, SshError> {
+        let outcome = self.exec(&format!("cat -- {}", shell_quote(path))).await?;
+        if outcome.exit_code == 0 {
+            Ok(outcome.output)
+        } else {
+            Err(SshError::Exec(format!(
+                "cat {path} failed with {}",
+                outcome.exit_code
+            )))
+        }
+    }
+
+    /// Writes a string to a remote file through stdin, then reads it back
+    /// to verify the round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SshError::Exec`] on pipeline failure or verification
+    /// mismatch.
+    pub async fn write_file(&self, path: &str, contents: &str) -> Result<(), SshError> {
+        let handle = self.handle.lock().await;
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| SshError::Exec(e.to_string()))?;
+        let pipeline = format!("cat > {}", shell_quote(path));
+        channel
+            .exec(true, pipeline.as_bytes().to_vec())
+            .await
+            .map_err(|e| SshError::Exec(e.to_string()))?;
+        let mut writer = channel.make_writer();
+        writer
+            .write_all(contents.as_bytes())
+            .await
+            .map_err(|e| SshError::Exec(format!("stdin write: {e}")))?;
+        writer
+            .shutdown()
+            .await
+            .map_err(|e| SshError::Exec(format!("stdin close: {e}")))?;
+        drop(writer);
+        let mut status = None;
+        let drain = tokio::time::timeout(EXEC_TIMEOUT, async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        status = Some(exit_status as i32);
+                    }
+                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+        });
+        match drain.await {
+            Ok(()) => {}
+            Err(_) => return Err(SshError::Timeout),
+        }
+        if status != Some(0) {
+            return Err(SshError::Exec(format!(
+                "write to {path} failed with status {status:?}"
+            )));
+        }
+        drop(channel);
+        drop(handle);
+        // Round-trip verification: read back and compare.
+        let verify = self.read_file(path).await?;
+        if verify == contents {
+            Ok(())
+        } else {
+            Err(SshError::Exec(format!(
+                "write to {path} verification mismatch"
+            )))
+        }
+    }
+}
+
+/// Minimal single-word shell quoting for paths we interpolate.
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Builds the session event for an SSH failure (errors enter the session
+/// event stream, contract 030).
+#[must_use]
+pub fn ssh_error_event(seq: u64, turn_id: &str, error: &SshError) -> Event {
+    Event {
+        seq,
+        ts: chrono::Utc::now(),
+        turn_id: turn_id.to_owned(),
+        kind: EventKind::Error {
+            kind: "ssh".to_owned(),
+            message: error.to_string(),
+        },
+    }
+}
+
+/// Redacts password-shaped secrets from a string before it may enter any
+/// log (contract 030: no password plaintext on disk or in session logs).
+#[must_use]
+pub fn redact_passwords(text: &str) -> String {
+    const KEYS: [&str; 3] = ["password", "passwd", "passphrase"];
+    let mut out = text.to_owned();
+    for key in KEYS {
+        for sep in ["=", ": "] {
+            let needle = format!("{key}{sep}");
+            if let Some(pos) = out.find(&needle) {
+                let rest_start = pos + needle.len();
+                let rest = &out[rest_start..];
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                if end > 0 {
+                    out = format!("{}<redacted>{}", &out[..rest_start], &rest[end..]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Opens the platform agent client (Unix: `SSH_AUTH_SOCK` UDS).
+#[cfg(unix)]
+async fn agent_client()
+-> Result<russh::keys::agent::client::AgentClient<tokio::net::UnixStream>, russh::keys::Error> {
+    russh::keys::agent::client::AgentClient::connect_env().await
+}
+
+/// Windows agent path (Pageant / named pipe) — v1 surfaces an explicit
+/// auth error pending the named-pipe wiring.
+#[cfg(windows)]
+async fn agent_client() -> Result<
+    russh::keys::agent::client::AgentClient<russh::keys::agent::pageant::PageantStream>,
+    russh::keys::Error,
+> {
+    russh::keys::agent::client::AgentClient::connect_pageant().await
+}

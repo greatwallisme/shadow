@@ -376,6 +376,15 @@ impl Model {
                     "Subagent finished: {subagent_id} ok={ok}"
                 )));
             }
+            EventKind::SuspiciousContent { source, findings } => {
+                // Debug-visibility surface for injection defense (contract
+                // 033): one notice per finding keeps the stream observable
+                // without flooding the notice queue.
+                self.push_notice(Notice::info(format!(
+                    "suspicious content from {source}: {}",
+                    findings.join("; ")
+                )));
+            }
             EventKind::Error { kind, message } => {
                 self.push_notice(Notice::error(format!("{kind}: {message}")));
             }
