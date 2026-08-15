@@ -373,4 +373,42 @@ mod tests {
         assert!(budget.autocompact_threshold < budget.effective_window);
         assert_eq!(budget.output_reserve, super::OUTPUT_RESERVE);
     }
+
+    #[test]
+    fn test_schema_cache_hit_no_rebuild() {
+        // The tool schema is serialized once per session: repeated requests
+        // with the same toolset hit the cache and return the stored bytes
+        // without recomputation (contract 039).
+        let manager = ContextManager::new(128_000);
+        let schema = sample_schema();
+        let first = manager.tool_schema(&schema);
+        let second = manager.tool_schema(&schema);
+        let third = manager.tool_schema(&schema);
+        assert_eq!(first, second, "second request is a cache hit");
+        assert_eq!(second, third);
+        // The cached prefix built from those bytes is stable too.
+        assert_eq!(
+            manager.wire_prefix(&schema),
+            manager.wire_prefix(&schema),
+            "wire prefix reuses the cached schema"
+        );
+    }
+
+    #[test]
+    fn test_schema_cache_invalidates_on_toolset_change() {
+        // A changed toolset produces different schema bytes and therefore a
+        // different prefix: the cache entry is replaced, never stale
+        // (contract 039).
+        let manager = ContextManager::new(128_000);
+        manager.set_system_prompt("You are shadow.".to_owned());
+        let schema_a = sample_schema();
+        let prefix_a = manager.wire_prefix(&schema_a);
+        let schema_b = serde_json::json!({ "tools": [ { "type": "function", "function": { "name": "edit" } } ] })
+            .to_string()
+            .into_bytes();
+        let prefix_b = manager.wire_prefix(&schema_b);
+        assert_ne!(prefix_a, prefix_b, "toolset change rebuilds the prefix");
+        // Returning to the original toolset yields the original cached bytes.
+        assert_eq!(manager.tool_schema(&schema_a), schema_a);
+    }
 }

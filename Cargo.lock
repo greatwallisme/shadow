@@ -2852,6 +2852,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "shadow-audit",
  "shadow-protocol",
  "shadow-skills",
  "thiserror 1.0.69",
@@ -2907,6 +2908,7 @@ name = "shadow-flags"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "shadow-protocol",
  "thiserror 1.0.69",
 ]
 
@@ -2932,6 +2934,7 @@ version = "0.1.0"
 dependencies = [
  "glob",
  "shadow-frontmatter",
+ "shadow-protocol",
  "thiserror 1.0.69",
 ]
 
@@ -2949,6 +2952,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-core",
+ "shadow-protocol",
  "thiserror 1.0.69",
  "tokio",
 ]

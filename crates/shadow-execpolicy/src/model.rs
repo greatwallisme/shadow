@@ -116,8 +116,15 @@ const DANGEROUS_PATTERNS: [&str; 13] = [
 ];
 
 /// Heuristic known-safe command patterns.
-const SAFE_PATTERNS: [&str; 3] = [
-    r"^\s*(git\s+(status|diff|log|show|branch|remote|stash|tag))",
+const SAFE_PATTERNS: [&str; 4] = [
+    // Read-only git verbs are safe with any trailing arguments. The `\b`
+    // anchors the subcommand word so a bare prefix can never match part of a
+    // longer verb.
+    r"^\s*git\s+(status|diff|log|show)\b",
+    // Listing git verbs are safe only when bare: `git branch -D main`, `git
+    // stash clear`, `git tag -d v1` and `git remote remove origin` carry
+    // destructive subcommands and must not be auto-allowed (contract 035).
+    r"^\s*git\s+(branch|remote|stash|tag)\s*$",
     r"^\s*(ls|pwd|echo|cat|head|tail|grep|find|whoami|env|date|printenv|true|false)\s",
     r"^\s*(printf|read)\s",
 ];
@@ -432,5 +439,60 @@ mod tests {
             model.evaluate("sudo shutdown -h now").decision,
             Decision::Ask
         );
+    }
+
+    #[test]
+    fn test_git_destructive_subcommand_not_allowed() {
+        // Destructive git subcommands must never be auto-allowed by the git
+        // whitelist (contract 035): the read-only list is word-anchored and
+        // the listing verbs require a bare command.
+        let model = model();
+        for command in [
+            "git stash clear",
+            "git branch -D main",
+            "git tag -d v1",
+            "git remote remove origin",
+        ] {
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not be auto-allowed (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_git_readonly_subcommands_allowed() {
+        let model = model();
+        for command in [
+            "git status",
+            "git log --oneline",
+            "git diff HEAD~1",
+            "git show HEAD",
+        ] {
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn test_git_bare_command_not_misclassified() {
+        // A bare listing verb stays safe (not deny, not dangerous).
+        let model = model();
+        for command in ["git branch", "git tag"] {
+            assert_ne!(
+                model.evaluate(command).decision,
+                Decision::Deny,
+                "{command:?} is not denied"
+            );
+            assert_ne!(
+                model.classify(command),
+                Classification::Dangerous,
+                "{command:?} is not dangerous"
+            );
+        }
     }
 }

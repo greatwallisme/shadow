@@ -166,10 +166,15 @@ fn parse_data(
         out.push(ParsedChunk::Done);
         return Ok(out);
     }
-    let chunk: SseChunk = match serde_json::from_str(data) {
-        Ok(c) => c,
-        Err(_) => return Ok(Vec::new()),
-    };
+    let chunk: SseChunk = serde_json::from_str(data).map_err(|e| {
+        // A frame that is not valid JSON is a broken stream, not an empty
+        // success: surface a BadFrame error carrying a content summary so the
+        // caller can diagnose the upstream (contract 037).
+        ProviderError::BadFrame(format!(
+            "unparseable data frame: {e}; frame: {}",
+            data.chars().take(120).collect::<String>()
+        ))
+    })?;
 
     let mut out = Vec::new();
     // Usage may share a chunk with the finish_reason (include_usage).
@@ -410,5 +415,48 @@ mod tests {
         }
         assert_eq!(tool, Some(("call_1".to_owned(), "read".to_owned())));
         assert_eq!(usage, Some((3, 7)), "usage survives a prior finish_reason");
+    }
+
+    #[tokio::test]
+    async fn test_sse_bad_frame_errors() {
+        // A non-JSON data frame must surface as a BadFrame error instead of
+        // being silently dropped into an empty success (contract 037).
+        let chunks = vec!["data: {this is not json}\n\n", "data: [DONE]\n\n"];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                error = Some(e);
+                break;
+            }
+        }
+        let error = error.expect("bad frame surfaces as an error");
+        assert!(
+            error.to_string().contains("unparseable data frame"),
+            "bad-frame diagnostic: {error}"
+        );
+        assert!(
+            matches!(error, super::ProviderError::BadFrame(_)),
+            "typed as BadFrame: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sse_valid_frame_ok() {
+        // A legal DeepSeek chat chunk parses into the expected text chunk.
+        let chunks = vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let mut stream = Box::pin(parse_sse(stream_from_chunks(chunks)));
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let super::ProviderChunk::Text { text } = item.expect("parse succeeds")
+                && !text.is_empty()
+            {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, vec!["hi".to_owned()]);
     }
 }

@@ -27,7 +27,7 @@ use toml::{Table, Value};
 pub use layers::{Layer, is_security_key};
 
 /// Redaction marker substituted for security-key values in serialized output.
-pub const REDACTED: &str = "<redacted>";
+pub const REDACTED: &str = shadow_protocol::REDACTED;
 
 /// Prefix selecting environment variables that feed the environment layer.
 pub const ENV_PREFIX: &str = "SHADOW_";
@@ -727,32 +727,20 @@ fn remove_project_instructions(table: &mut Table) {
 
 /// Returns a copy of the table with every security-key value replaced by
 /// [`REDACTED`], for serialization and session-log output.
+///
+/// The recursive key-matching walk is owned by `shadow-protocol` (contract
+/// 041): the config display guard shares one traversal with the audit
+/// pipeline, differing only in the predicate (the security-key whitelist on
+/// the dotted path). The TOML tree is converted to JSON for the walk and back,
+/// keeping the caller's tree type intact.
 #[must_use]
 fn redact_security(table: &Table) -> Table {
-    let mut out = Table::new();
-    for (key, value) in table {
-        let mut prefix = vec![key.clone()];
-        out.insert(key.clone(), redact_value(value, &mut prefix));
-    }
-    out
-}
-
-fn redact_value(value: &Value, prefix: &mut Vec<String>) -> Value {
-    if is_security_key(&layers::parts_of(prefix)) {
-        return Value::String(REDACTED.to_owned());
-    }
-    match value {
-        Value::Table(sub) => {
-            let mut out = Table::new();
-            for (key, value) in sub {
-                prefix.push(key.clone());
-                out.insert(key.clone(), redact_value(value, prefix));
-                prefix.pop();
-            }
-            Value::Table(out)
-        }
-        other => other.clone(),
-    }
+    let json = serde_json::to_value(table)
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+    let redacted = shadow_protocol::redact_tree(&json, &|path| {
+        is_security_key(&path.split('.').collect::<Vec<_>>())
+    });
+    serde_json::from_value(redacted).unwrap_or_default()
 }
 
 /// The default global configuration file path for the current platform.
@@ -1104,6 +1092,37 @@ mod tests {
         assert!(
             !rendered.contains("shadow/x"),
             "uppercase provider.deepseek.keyring stripped"
+        );
+    }
+
+    #[test]
+    fn test_redaction_output_consistent() {
+        // The config display path and the audit export path share one
+        // traversal (contract 041): the same sensitive keys redact to
+        // `<redacted>` in both, so no surface can leak what the other hides.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"sk-plaintext\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        let config_rendered = config.redacted_json().to_string();
+        assert!(config_rendered.contains("<redacted>"));
+        assert!(!config_rendered.contains("sk-plaintext"));
+
+        let value =
+            serde_json::json!({ "provider": { "deepseek": { "api_key": "sk-plaintext" } } });
+        let audit_redacted = shadow_audit::sanitize_value(&value).to_string();
+        assert!(audit_redacted.contains("<redacted>"));
+        assert!(!audit_redacted.contains("sk-plaintext"));
+        assert_eq!(
+            config_rendered.contains("sk-plaintext"),
+            audit_redacted.contains("sk-plaintext"),
+            "both paths hide the same secrets"
         );
     }
 }

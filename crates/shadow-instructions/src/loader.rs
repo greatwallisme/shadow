@@ -350,7 +350,7 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     }
     InstructionSet {
         docs: merged,
-        fingerprint: format!("{:016x}", fnv1a(&fingerprint_bytes)),
+        fingerprint: format!("{:016x}", shadow_protocol::fnv1a(&fingerprint_bytes)),
     }
 }
 
@@ -476,15 +476,4 @@ fn filesystem_root(start: &Path) -> PathBuf {
         dir = parent;
     }
     dir.to_path_buf()
-}
-
-/// The FNV-1a 64-bit hash used for the prefix fingerprint.
-#[must_use]
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }

@@ -33,6 +33,7 @@ glob = "0.3"
 flate2 = { workspace = true }
 mlua = { workspace = true }
 shadow-core = { path = "../shadow-core" }
+shadow-protocol = { path = "../shadow-protocol" }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group kill for `shadow.process` timeouts (unix only).

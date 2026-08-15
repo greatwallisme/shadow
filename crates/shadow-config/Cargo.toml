@@ -21,5 +21,10 @@ notify = { workspace = true }
 shadow-skills = { path = "../shadow-skills" }
 shadow-protocol = { path = "../shadow-protocol" }
 
+[dev-dependencies]
+# Test-only: verifies the config display guard and the audit export path share
+# one redaction traversal (contract 041).
+shadow-audit = { path = "../shadow-audit" }
+
 [lints]
 workspace = true

@@ -37,23 +37,19 @@ pub struct AuditRecord {
 }
 
 /// Sanitizes a JSON value tree: sensitive keys become `<redacted>`.
+///
+/// The recursive key-matching walk is owned by `shadow-protocol` (contract
+/// 041): every redaction surface (audit, config display guard, session export)
+/// delegates here, so the traversal structure cannot drift between copies.
 #[must_use]
 pub fn sanitize_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if SENSITIVE_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-                    out.insert(k.clone(), Value::String("<redacted>".to_owned()));
-                } else {
-                    out.insert(k.clone(), sanitize_value(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sanitize_value).collect()),
-        other => other.clone(),
-    }
+    shadow_protocol::redact_tree(value, &sensitive_leaf)
+}
+
+/// The SENSITIVE_KEYS leaf-name predicate used by the audit surface.
+fn sensitive_leaf(path: &str) -> bool {
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
 }
 
 /// True when the event belongs in the audit projection.

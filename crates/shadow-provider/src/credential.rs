@@ -167,8 +167,22 @@ impl SecretStore for AuthFileStore {
             path: self.path.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
         })?;
-        let key = table.get("api_key").and_then(toml::Value::as_str);
-        Ok(key.map(|k| Secret::new(k.to_owned())))
+        // A present auth file that lacks the expected key is a configuration
+        // error, not an absence: it must surface at startup instead of being
+        // silently masked by an env fallback (contract 036).
+        match table.get("api_key") {
+            Some(toml::Value::String(key)) => Ok(Some(Secret::new(key.clone()))),
+            Some(_) => Err(CredentialError::AuthFile {
+                path: self.path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "`api_key` must be a string",
+                ),
+            }),
+            None => Err(CredentialError::AuthFileMissingKey {
+                path: self.path.clone(),
+            }),
+        }
     }
 
     fn set(&self, _account: &str, _secret: &Secret) -> Result<(), CredentialError> {
@@ -423,10 +437,33 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_file_missing_key() {
+    fn test_auth_file_missing_key_errors() {
         let (path, _guard) = temp_auth("foo = 1\n");
         let store = AuthFileStore::new(&path);
-        assert!(store.get("any").expect("no crash").is_none());
+        let err = store.get("any").expect_err("missing api_key errors");
+        assert!(matches!(
+            err,
+            super::CredentialError::AuthFileMissingKey { .. }
+        ));
+    }
+
+    #[test]
+    fn test_auth_file_wrong_type_errors() {
+        let (path, _guard) = temp_auth("api_key = 123\n");
+        let store = AuthFileStore::new(&path);
+        let err = store.get("any").expect_err("non-string api_key errors");
+        assert!(matches!(err, super::CredentialError::AuthFile { .. }));
+    }
+
+    #[test]
+    fn test_auth_file_absent_falls_back_env() {
+        // A nonexistent auth file is an absence, not an error: resolution
+        // falls back to the environment (contract 036).
+        let missing = std::env::temp_dir().join("shadow-cred-missing-absent.toml");
+        let resolver = CredentialResolver::new("SHADOW_TEST_ABSENT", Some(missing))
+            .with_env_reader(reader_for(&[("SHADOW_TEST_ABSENT", "from-env")]));
+        let key = resolver.resolve().expect("resolves");
+        assert_eq!(key.expose(), "from-env");
     }
 
     #[test]

@@ -106,7 +106,9 @@ pub(super) fn install_hashing(lua: &Lua) -> Result<Table, SandboxError> {
     let hashing = lua.create_table()?;
     hashing.set(
         "fnv1a",
-        lua.create_function(|_lua, text: String| Ok(format!("{:016x}", fnv1a(text.as_bytes()))))?,
+        lua.create_function(|_lua, text: String| {
+            Ok(format!("{:016x}", shadow_protocol::fnv1a(text.as_bytes())))
+        })?,
     )?;
     Ok(hashing)
 }
@@ -168,15 +170,4 @@ pub(super) fn install_compression(lua: &Lua) -> Result<Table, SandboxError> {
         })?,
     )?;
     Ok(compression)
-}
-
-/// The FNV-1a 64-bit hash, exposed as a stable hex digest.
-#[must_use]
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }

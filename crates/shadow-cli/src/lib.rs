@@ -95,11 +95,23 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
 }
 
 /// Builds the shared permission model for this invocation, applying the
-/// `--no-approve` session override (contract 032).
+/// `--no-approve` session override and the configured `permissions.mode`
+/// (contract 032 / 035).
+///
+/// `mode = "never"` intercepts would-ask commands as denials (equivalent to
+/// `--no-approve`), `mode = "allow"` auto-approves classified commands, and
+/// the default `ask` keeps the layered approval flow.
 #[must_use]
-pub fn permission_model(no_approve: bool) -> shadow_execpolicy::PermissionModel {
-    let mut model = shadow_execpolicy::PermissionModel::default();
-    model.set_no_approve(no_approve);
+pub fn permission_model(no_approve: bool, mode: &str) -> shadow_execpolicy::PermissionModel {
+    let policy = match mode {
+        "allow" => shadow_execpolicy::ApprovalPolicy::Never,
+        _ => shadow_execpolicy::ApprovalPolicy::Ask,
+    };
+    let mut model = shadow_execpolicy::PermissionModel::new(
+        policy,
+        shadow_execpolicy::rules::RuleFile::default(),
+    );
+    model.set_no_approve(no_approve || mode == "never");
     model
 }
 

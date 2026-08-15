@@ -84,10 +84,35 @@ fn test_three_platform_build() {
     assert!(status.success(), "release build succeeds on this platform");
 }
 
+/// A guarded temp directory removed on drop, including panic unwind
+/// (contract 040 `delete temp files immediately`).
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "shadow-invalid-manifest-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir creates");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[test]
 fn test_invalid_workspace_manifest_rejected() {
-    let dir = std::env::temp_dir().join(format!("shadow-invalid-manifest-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir creates");
+    let guard = TempDirGuard::new();
+    let dir = guard.path.clone();
     std::fs::write(dir.join("Cargo.toml"), "this is not [valid toml\n").expect("writes");
     let output = Command::new("cargo")
         .args(["metadata"])
@@ -98,7 +123,6 @@ fn test_invalid_workspace_manifest_rejected() {
         !output.status.success(),
         "invalid manifest is rejected with non-zero exit"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

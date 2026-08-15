@@ -37,7 +37,10 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let context = Arc::new(crate::run::gated_context(cwd, no_approve, sandbox));
+    let mode = config
+        .as_ref()
+        .map_or("ask", shadow_config::Config::permission_mode);
+    let context = Arc::new(crate::run::gated_context(cwd, no_approve, mode, sandbox));
     let mut agent = AgentLoop::new(provider, registry, context);
 
     let stdin = tokio::io::stdin();

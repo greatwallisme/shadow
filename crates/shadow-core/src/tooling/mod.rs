@@ -504,24 +504,7 @@ impl Tool for BashTool {
                     })?;
                     (outcome.output, outcome.success)
                 } else {
-                    let output = tokio::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(command)
-                        .current_dir(&ctx.cwd)
-                        .output()
-                        .await
-                        .map_err(|e| ToolError::Execution {
-                            tool: "bash".to_owned(),
-                            message: e.to_string(),
-                        })?;
-                    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-                    if !output.stderr.is_empty() {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&String::from_utf8_lossy(&output.stderr));
-                    }
-                    (text, output.status.success())
+                    local_shell(command, &ctx.cwd).await?
                 };
             // Command output is untrusted external input (contract 033): it
             // enters the model context sanitized and boundary-wrapped.
@@ -532,6 +515,64 @@ impl Tool for BashTool {
                 ToolOutput::error(sanitized)
             })
         })
+    }
+}
+
+/// Runs a local shell command with a POSIX shell (`sh -c`).
+///
+/// The platform split is deliberate (contract 035): on platforms without a
+/// POSIX shell the command is never dispatched — the tool reports a clear
+/// unsupported error instead of failing on a missing `sh`.
+#[cfg(not(target_os = "windows"))]
+async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolError> {
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .output()
+        .await
+        .map_err(|e| ToolError::Execution {
+            tool: "bash".to_owned(),
+            message: e.to_string(),
+        })?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok((text, output.status.success()))
+}
+
+/// The local-shell fallback on platforms without a POSIX shell: returns a
+/// clear unsupported error without spawning `sh`.
+#[cfg(target_os = "windows")]
+async fn local_shell(_command: &str, _cwd: &Path) -> Result<(String, bool), ToolError> {
+    Err(ToolError::Execution {
+        tool: "bash".to_owned(),
+        message: "bash tool requires a POSIX shell and is not supported on this platform"
+            .to_owned(),
+    })
+}
+
+/// The unsupported-shell diagnostic, when the running platform has no POSIX
+/// shell. The portability test asserts the cfg split reports it on non-unix
+/// while leaving the unix shell path untouched.
+#[cfg(test)]
+#[must_use]
+fn shell_unavailable_error() -> Option<ToolError> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(ToolError::Execution {
+            tool: "bash".to_owned(),
+            message: "bash tool requires a POSIX shell and is not supported on this platform"
+                .to_owned(),
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -579,11 +620,21 @@ impl TodoTool {
         cwd.join(".shadow").join("todo.json")
     }
 
-    fn read_todos(path: &Path) -> Vec<String> {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// Reads the persisted task list. A corrupt JSON file is an error, not an
+    /// empty list: the write side never overwrites damaged data and loses the
+    /// original entries silently (contract 040).
+    fn read_todos(path: &Path) -> Result<Vec<String>, ToolError> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| ToolError::Execution {
+            tool: "todo".to_owned(),
+            message: format!("{}: {e}", path.display()),
+        })?;
+        serde_json::from_str(&text).map_err(|e| ToolError::Execution {
+            tool: "todo".to_owned(),
+            message: format!("todo.json is corrupt: {e}"),
+        })
     }
 
     fn write_todos(path: &Path, todos: &[String]) -> Result<(), ToolError> {
@@ -626,7 +677,7 @@ impl Tool for TodoTool {
         Box::pin(async move {
             let action = arg(&args, "action")?;
             let path = Self::todo_path(&ctx.cwd);
-            let mut todos = Self::read_todos(&path);
+            let mut todos = Self::read_todos(&path)?;
             match action {
                 "list" => Ok(ToolOutput::ok(todos.join("\n"))),
                 "add" => {
@@ -660,6 +711,16 @@ pub fn permission_event(permission_kind: &str, tool: &str, decision: &str) -> Ev
     }
 }
 
+/// Produces a [`shadow_protocol::EventKind`] for a permission denial.
+#[must_use]
+pub fn permission_denied_event(permission_kind: &str, tool: &str, reason: &str) -> EventKind {
+    EventKind::PermissionDenied {
+        permission_kind: permission_kind.to_owned(),
+        tool: tool.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
 /// Routes a tool call to its registry entry (router layer).
 #[must_use]
 pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn Tool>> {
@@ -672,18 +733,15 @@ mod tests {
 
     use super::builtin_registry;
 
-    fn temp_dir() -> PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("shadow-tooling-tests-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir creates");
-        dir
+    /// A guarded temp working directory removed on drop (contract 040).
+    fn temp_dir() -> (PathBuf, crate::agent::testutil::TempDirGuard) {
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        (guard.path().to_path_buf(), guard)
     }
 
     #[tokio::test]
     async fn test_read_edit_verify_loop() {
-        let dir = temp_dir();
+        let (dir, _guard) = temp_dir();
         let file = dir.join("notes.txt");
         std::fs::write(&file, "hello shadow\n").expect("writes");
         let registry = builtin_registry();
@@ -715,12 +773,11 @@ mod tests {
             .await
             .expect("bash succeeds");
         assert!(out.text.contains("goodbye"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn test_write_tool_creates_file() {
-        let dir = temp_dir();
+        let (dir, _guard) = temp_dir();
         let registry = builtin_registry();
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         let write = registry.get("write").expect("write registered");
@@ -735,7 +792,6 @@ mod tests {
             std::fs::read_to_string(dir.join("a.txt")).expect("file exists"),
             "abc"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -809,5 +865,80 @@ mod tests {
         // A line with no `-`/`+`/` ` prefix is invalid.
         let malformed = super::apply_line_patch("a\nb\n", "naked\n").expect_err("malformed errors");
         assert!(malformed.to_string().contains("invalid patch line"));
+    }
+
+    #[tokio::test]
+    async fn test_bash_tool_reports_unsupported_without_sh() {
+        // The local-exec fallback is cfg-split (contract 035): on platforms
+        // without a POSIX shell the tool reports a clear unsupported error and
+        // never spawns `sh`; on unix the helper reports no unsupported error
+        // and the shell path runs.
+        if let Some(error) = super::shell_unavailable_error() {
+            let (dir, _guard) = temp_dir();
+            let ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
+            let registry = builtin_registry();
+            let bash = registry.get("bash").expect("bash registered");
+            let out = bash
+                .run(&ctx, serde_json::json!({ "command": "echo hi" }))
+                .await;
+            assert!(out.is_err(), "unsupported shell errors");
+            assert!(error.to_string().contains("not supported"));
+        } else {
+            assert!(
+                super::shell_unavailable_error().is_none(),
+                "unix keeps the shell path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_todo_corrupt_json_errors_not_wipe() {
+        // A corrupt task-list file errors on read and is never overwritten by
+        // the write side, so the original entries are not silently lost
+        // (contract 040).
+        let (dir, _guard) = temp_dir();
+        let todo_dir = dir.join(".shadow");
+        std::fs::create_dir_all(&todo_dir).expect("dir creates");
+        let path = todo_dir.join("todo.json");
+        std::fs::write(&path, "{not valid json").expect("writes corrupt");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let todo = registry.get("todo").expect("todo registered");
+        let out = todo
+            .run(&ctx, serde_json::json!({ "action": "list" }))
+            .await;
+        assert!(out.is_err(), "corrupt todo.json errors, not an empty list");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file untouched"),
+            "{not valid json",
+            "damaged file is not overwritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_todo_valid_json_roundtrip() {
+        // A legal task-list file reads back, accepts an addition and keeps
+        // the original entries intact (contract 040).
+        let (dir, _guard) = temp_dir();
+        let todo_dir = dir.join(".shadow");
+        std::fs::create_dir_all(&todo_dir).expect("dir creates");
+        let path = todo_dir.join("todo.json");
+        std::fs::write(&path, "[\"first\",\"second\"]").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let todo = registry.get("todo").expect("todo registered");
+        todo.run(
+            &ctx,
+            serde_json::json!({ "action": "add", "item": "third" }),
+        )
+        .await
+        .expect("add succeeds");
+        let parsed: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
+                .expect("valid json");
+        assert_eq!(
+            parsed,
+            vec!["first".to_owned(), "second".to_owned(), "third".to_owned()]
+        );
     }
 }

@@ -5,11 +5,13 @@
 //! and no vendor-specific provider code lives here.
 
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use shadow_execpolicy::Decision;
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::{
     ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError,
@@ -17,19 +19,9 @@ use shadow_provider::{
 };
 use thiserror::Error;
 
+use crate::context::{ContextManager, MessageStore};
 use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint, TurnUsage};
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
-
-/// FNV-1a 64-bit over the serialized bytes (same hash family as the
-/// diagnostics crate), used to fingerprint the wire prefix of a request.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
 
 /// A source of timestamps, injectable for deterministic tests.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -84,7 +76,21 @@ pub struct AgentLoop {
     orchestrator: ToolOrchestrator,
     context: Arc<ToolContext>,
     clock: Arc<dyn Clock>,
-    messages: Vec<ChatMessage>,
+    /// Conversation storage enforcing assistant-message immutability after
+    /// send (contract 005 / 039): once a turn's assistant reply is pushed, it
+    /// is frozen and can no longer be mutated.
+    messages: MessageStore,
+    /// Prefix-stability manager: freezes the system prompt, caches the tool
+    /// schema once per session and builds the byte-stable wire prefix. Every
+    /// request and fingerprint is built through this single source (contract
+    /// 005 / 039) — the loop never rebuilds the prefix independently.
+    context_manager: Arc<ContextManager>,
+    /// Memoized serialized tool table, so the schema is serialized once per
+    /// session instead of once per request (contract 039).
+    schema_memo: Arc<RwLock<Option<Vec<u8>>>>,
+    /// The events of the most recent turn, retained after a terminal error so
+    /// callers can inspect the error event a failed turn produced.
+    last_events: Vec<Event>,
     cancelled: Arc<AtomicBool>,
     /// Monotonic cancel generation; guards `reset` from undoing a newer
     /// `cancel` the in-flight turn has not yet observed.
@@ -103,6 +109,13 @@ struct ProviderPhase {
     assistant_text: Option<String>,
 }
 
+/// The next append seq for `events`: contiguous, single-source allocation
+/// shared by every event the loop constructs (contract 038).
+#[must_use]
+fn next_seq(events: &[Event]) -> u64 {
+    events.len() as u64 + 1
+}
+
 impl AgentLoop {
     /// Creates a loop over a provider and tool registry.
     #[must_use]
@@ -118,7 +131,10 @@ impl AgentLoop {
             orchestrator,
             context,
             clock: Arc::new(SystemClock),
-            messages: Vec::new(),
+            messages: MessageStore::new(),
+            context_manager: Arc::new(ContextManager::new(128_000)),
+            schema_memo: Arc::new(RwLock::new(None)),
+            last_events: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicUsize::new(0)),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
@@ -140,6 +156,57 @@ impl AgentLoop {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
         self
+    }
+
+    /// Sets the per-chunk stream-idle fallback (a single hanging phase times
+    /// out on its own even when the whole-turn budget is generous).
+    #[must_use]
+    pub fn with_stream_idle(mut self, idle: Duration) -> Self {
+        self.stream_idle = idle;
+        self
+    }
+
+    /// Installs a prefix-stability manager (contract 039). Tests wire a shared
+    /// manager so the loop's wire prefix and fingerprint are observable.
+    #[must_use]
+    pub fn with_context_manager(mut self, manager: Arc<ContextManager>) -> Self {
+        self.context_manager = manager;
+        self
+    }
+
+    /// The prefix-stability manager this loop builds requests through.
+    #[must_use]
+    pub fn context_manager(&self) -> &ContextManager {
+        &self.context_manager
+    }
+
+    /// The conversation store; read for resume and immutability checks.
+    #[must_use]
+    pub fn message_store(&self) -> &MessageStore {
+        &self.messages
+    }
+
+    /// Attempts to mutate a stored assistant message, enforcing the
+    /// sent-message immutability boundary (contract 005 / 039).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImmutabilityError::SentMessageImmutable`] when the message was
+    /// already sent to the provider.
+    pub fn try_mutate_message(
+        &mut self,
+        index: usize,
+        content: String,
+    ) -> Result<(), crate::context::ImmutabilityError> {
+        self.messages.try_mutate(index, content)
+    }
+
+    /// The events of the most recent turn. After a terminal error
+    /// (provider / timeout / exhaustion) the error event a failed turn
+    /// produced is retained here so callers can record or audit it.
+    #[must_use]
+    pub fn last_events(&self) -> &[Event] {
+        &self.last_events
     }
 
     /// Injects a user message into the conversation.
@@ -196,7 +263,7 @@ impl AgentLoop {
     /// The current conversation messages.
     #[must_use]
     pub fn messages(&self) -> &[ChatMessage] {
-        &self.messages
+        self.messages.get()
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -225,6 +292,18 @@ impl AgentLoop {
         self.turn_counter = counter;
     }
 
+    /// Restores stored conversation messages during session resume.
+    ///
+    /// Unlike [`Self::inject`], messages are inserted verbatim (role, content
+    /// and optional tool parts), so a resumed session's wire prefix matches
+    /// the original byte-for-byte and the continuation turn can hit the
+    /// prompt cache (contract 036).
+    pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
+        for message in messages {
+            self.messages.push(message);
+        }
+    }
+
     /// Builds the audit event recording that `text` entered the conversation,
     /// tagged with the upcoming turn id so it groups with the turn's events.
     #[must_use]
@@ -241,6 +320,13 @@ impl AgentLoop {
 
     /// Runs one full turn, returning the produced event stream.
     ///
+    /// The per-turn timeout covers the whole turn — provider phases *and* the
+    /// tool-execution segments — so a slow tool cannot run the turn far past
+    /// the deadline (contract 038). A terminal error (provider / timeout /
+    /// iteration exhaustion) pushes an [`EventKind::Error`] into the stream
+    /// before the error is returned, and the retained events stay readable via
+    /// [`AgentLoop::last_events`].
+    ///
     /// # Errors
     ///
     /// Returns a provider error (surfaced without crashing), cancellation, or
@@ -254,7 +340,7 @@ impl AgentLoop {
         let mut events = Vec::new();
         let now = self.clock.now();
         events.push(Event {
-            seq: events.len() as u64 + 1,
+            seq: next_seq(&events),
             ts: now,
             turn_id: turn_id.clone(),
             kind: EventKind::TurnStarted {
@@ -263,39 +349,73 @@ impl AgentLoop {
             },
         });
 
+        let outcome =
+            tokio::time::timeout(self.turn_timeout, self.drive_turn(&turn_id, &mut events)).await;
+        let result = match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_elapsed) => {
+                events.push(Event {
+                    seq: next_seq(&events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.clone(),
+                    kind: EventKind::Error {
+                        kind: "interrupted".to_owned(),
+                        message: "turn timed out".to_owned(),
+                    },
+                });
+                Err(LoopError::TimedOut)
+            }
+        };
+        self.last_events.clone_from(&events);
+        result.map(|()| events)
+    }
+
+    /// Drives the provider/tool iterations of one turn, bounded by
+    /// [`MAX_TOOL_ITERATIONS`]. Each phase keeps its own stream-idle fallback
+    /// so a single hanging request cannot block the turn forever, while the
+    /// caller's whole-turn timeout caps the cumulative time across phases and
+    /// tool execution.
+    async fn drive_turn(
+        &mut self,
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) -> Result<(), LoopError> {
         let mut text_index = 0u32;
         for _iteration in 0..MAX_TOOL_ITERATIONS {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
-            let phase = match tokio::time::timeout(
-                self.turn_timeout,
-                self.run_provider_phase(&turn_id, &mut events, &mut text_index),
-            )
-            .await
+            let phase = match self
+                .run_provider_phase(turn_id, events, &mut text_index)
+                .await
             {
-                Ok(Ok(phase)) => phase,
-                Ok(Err(LoopError::Cancelled)) => return Err(LoopError::Cancelled),
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
+                Ok(phase) => phase,
+                Err(LoopError::Cancelled) => return Err(LoopError::Cancelled),
+                Err(error) => {
+                    // A stream/provider failure surfaces as an error event
+                    // instead of an empty success (contract 037): the partial
+                    // turn records what failed and why.
                     events.push(Event {
-                        seq: events.len() as u64 + 1,
+                        seq: next_seq(events),
                         ts: self.clock.now(),
-                        turn_id: turn_id.clone(),
+                        turn_id: turn_id.to_owned(),
                         kind: EventKind::Error {
-                            kind: "interrupted".to_owned(),
-                            message: "turn timed out".to_owned(),
+                            kind: "provider".to_owned(),
+                            message: error.to_string(),
                         },
                     });
-                    return Err(LoopError::TimedOut);
+                    return Err(error);
                 }
             };
             if phase.tool_calls.is_empty() {
-                // Pure-text turn: persist the assistant reply for multi-turn context.
+                // Pure-text turn: persist the assistant reply for multi-turn
+                // context, then freeze it (contract 005 immutability).
                 if let Some(text) = phase.assistant_text {
                     self.messages.push(ChatMessage::text("assistant", text));
+                    self.messages.mark_sent();
                 }
-                break;
+                return Ok(());
             }
             // Assistant message announcing the tool invocations must precede the
             // tool-result messages (OpenAI-compatible tool-call contract).
@@ -315,11 +435,24 @@ impl AgentLoop {
                 phase.assistant_text,
                 assistant_tool_calls,
             ));
-            self.execute_tool_calls(&turn_id, phase.tool_calls, &mut events)
+            self.messages.mark_sent();
+            self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
         }
-
-        Ok(events)
+        // The iteration budget is exhausted: the last phase still requested
+        // tool calls but no further iterations remain. Surface the exhaustion
+        // as a terminal error event instead of silently breaking (contract
+        // 038).
+        events.push(Event {
+            seq: next_seq(events),
+            ts: self.clock.now(),
+            turn_id: turn_id.to_owned(),
+            kind: EventKind::Error {
+                kind: "tool_iterations_exhausted".to_owned(),
+                message: format!("exceeded {MAX_TOOL_ITERATIONS} tool iterations in one turn"),
+            },
+        });
+        Ok(())
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
@@ -329,7 +462,8 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         text_index: &mut u32,
     ) -> Result<ProviderPhase, LoopError> {
-        let request = self.build_request();
+        let schema_bytes = self.schema_bytes();
+        let request = self.build_request(&schema_bytes);
         let stream = self.provider.stream_chat(request).await?;
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
@@ -344,7 +478,7 @@ impl AgentLoop {
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
                     events.push(Event {
-                        seq: events.len() as u64 + 1,
+                        seq: next_seq(events),
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TextDelta {
@@ -381,7 +515,7 @@ impl AgentLoop {
                         is_first: self.turn_counter == 1,
                         is_post_compact: false,
                         at: self.clock.now(),
-                        prefix: self.prefix_fingerprint(),
+                        prefix: self.prefix_fingerprint(&schema_bytes),
                     });
                 }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
@@ -404,7 +538,7 @@ impl AgentLoop {
     ) -> Result<(), LoopError> {
         for call in &tool_calls {
             events.push(Event {
-                seq: events.len() as u64 + 1,
+                seq: next_seq(events),
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::ToolCall {
@@ -413,6 +547,12 @@ impl AgentLoop {
                     arguments: call.arguments.clone(),
                 },
             });
+            // Permission decisions are observable (contract 007 / 035): a bash
+            // call that needs approval — or is denied — records its decision
+            // event before the tool runs, so the session log carries the
+            // request even though the call is blocked. The tool still enforces
+            // the same gate as the execution backstop.
+            self.emit_permission_events(turn_id, events, call);
         }
         let outcomes = self
             .orchestrator
@@ -425,14 +565,14 @@ impl AgentLoop {
         // runner, never reaching the JSONL.
         if let Some(runner) = self.context.subagent.as_ref() {
             for mut event in runner.drain_events() {
-                event.seq = events.len() as u64 + 1;
+                event.seq = next_seq(events);
                 event.turn_id = turn_id.to_string();
                 events.push(event);
             }
         }
         for outcome in outcomes {
             events.push(Event {
-                seq: events.len() as u64 + 1,
+                seq: next_seq(events),
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind: EventKind::ToolResult {
@@ -455,37 +595,94 @@ impl AgentLoop {
         Ok(())
     }
 
-    /// Builds the next provider request from conversation state and tool schema.
-    fn build_request(&self) -> ChatRequest {
+    /// Emits a permission decision event for a bash call whose command would
+    /// require approval or is denied (contract 035). Allow decisions emit no
+    /// event; the tool itself remains the execution backstop.
+    fn emit_permission_events(
+        &self,
+        turn_id: &str,
+        events: &mut Vec<Event>,
+        call: &ToolCallRequest,
+    ) {
+        if call.tool_name != "bash" {
+            return;
+        }
+        let Some(gate) = self.context.permission.as_ref() else {
+            return;
+        };
+        let Some(command) = call
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let verdict = gate.evaluate(command);
+        let kind = match verdict.decision {
+            Decision::Ask => {
+                crate::tooling::permission_event(verdict.permission_kind(), "bash", "ask")
+            }
+            Decision::Deny => crate::tooling::permission_denied_event(
+                verdict.permission_kind(),
+                "bash",
+                "denied by execution policy",
+            ),
+            Decision::Allow => return,
+        };
+        events.push(Event {
+            seq: next_seq(events),
+            ts: self.clock.now(),
+            turn_id: turn_id.to_owned(),
+            kind,
+        });
+    }
+
+    /// Builds the next provider request from conversation state and the cached
+    /// tool schema. The tool table is parsed back from the single
+    /// [`ContextManager`] cache, so the request never re-serializes the schema
+    /// independently (contract 039).
+    fn build_request(&self, schema_bytes: &[u8]) -> ChatRequest {
         ChatRequest {
             model: self.provider.model().to_owned(),
-            messages: self.messages.clone(),
-            tools: Some(self.registry.schema()),
+            messages: self.messages.get().to_vec(),
+            tools: Some(self.tools_from_schema(schema_bytes)),
             max_tokens: None,
             stream: true,
         }
     }
 
-    /// Fingerprints the wire prefix this turn's request extends: the
-    /// conversation so far (all messages except the turn's new user message)
-    /// and the tool schema. Sections absent from this loop's wire shape hash
-    /// as zero; the model name is recorded verbatim.
-    fn prefix_fingerprint(&self) -> PrefixFingerprint {
-        let mut prefix_bytes = Vec::new();
-        for message in &self.messages[..self.messages.len().saturating_sub(1)] {
-            if let Ok(serialized) = serde_json::to_string(message) {
-                prefix_bytes.extend_from_slice(serialized.as_bytes());
-            }
+    /// The serialized tool table, computed once per session through the
+    /// [`ContextManager`] schema cache (contract 039). A toolset change
+    /// produces different bytes and the context manager invalidates its cached
+    /// entry.
+    fn schema_bytes(&self) -> Vec<u8> {
+        let mut memo = self.schema_memo.write().expect("schema memo lock");
+        if let Some(bytes) = memo.as_ref() {
+            return bytes.clone();
         }
-        let tool_schema = self.registry.schema();
-        let tool_bytes = tool_schema
-            .iter()
-            .filter_map(|tool| serde_json::to_string(tool).ok())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let raw = self.registry.schema_json();
+        let bytes = self.context_manager.tool_schema(&raw);
+        *memo = Some(bytes.clone());
+        bytes
+    }
+
+    /// Parses the cached schema bytes back into the tool table sent on the
+    /// wire (byte-identical to `registry.schema()`), falling back to a fresh
+    /// serialization if the cache is ever unparsable.
+    fn tools_from_schema(&self, schema_bytes: &[u8]) -> Vec<serde_json::Value> {
+        serde_json::from_slice(schema_bytes).unwrap_or_else(|_| self.registry.schema())
+    }
+
+    /// Fingerprints the wire prefix this turn's request extends, built from
+    /// the same [`ContextManager`] prefix the request serializes (system
+    /// prompt + current date + tool schema). The fingerprint and the wire
+    /// prefix therefore share one implementation instead of two drifting
+    /// copies (contract 039 / 005).
+    fn prefix_fingerprint(&self, schema_bytes: &[u8]) -> PrefixFingerprint {
+        let prefix = self.context_manager.wire_prefix(schema_bytes);
         PrefixFingerprint {
-            system_prompt: fnv1a(&prefix_bytes),
-            tool_schema: fnv1a(tool_bytes.as_bytes()),
+            system_prompt: shadow_protocol::fnv1a(&prefix),
+            tool_schema: shadow_protocol::fnv1a(schema_bytes),
             model: self.provider.model().to_owned(),
             latches: 0,
         }
@@ -502,6 +699,10 @@ pub struct ScriptedProvider {
     fail_message: Option<String>,
     /// Optional per-request delay to exercise timeouts.
     delay: Duration,
+    /// The capability the tests pretend this provider has (contract 037):
+    /// injectable so cache-behavior tests can simulate any adapter without
+    /// the vendor name leaking into the loop. Defaults to DeepSeek.
+    capability: ProviderCapability,
 }
 
 impl ScriptedProvider {
@@ -514,6 +715,7 @@ impl ScriptedProvider {
             calls: AtomicUsize::new(0),
             fail_message: None,
             delay: Duration::ZERO,
+            capability: ProviderCapability::deepseek(),
         }
     }
 
@@ -526,6 +728,7 @@ impl ScriptedProvider {
             calls: AtomicUsize::new(0),
             fail_message: Some(message.into()),
             delay: Duration::ZERO,
+            capability: ProviderCapability::deepseek(),
         }
     }
 
@@ -533,6 +736,15 @@ impl ScriptedProvider {
     #[must_use]
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// Injects a capability (contract 037): a test simulating OpenAI /
+    /// Anthropic cache behavior passes the adapter's capability instead of the
+    /// static DeepSeek default.
+    #[must_use]
+    pub fn with_capability(mut self, capability: ProviderCapability) -> Self {
+        self.capability = capability;
         self
     }
 
@@ -550,8 +762,7 @@ impl ScriptedProvider {
 
 impl Provider for ScriptedProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        &self.capability
     }
 
     fn model(&self) -> &str {
@@ -594,17 +805,57 @@ impl Clock for FixedClock {
     }
 }
 
+/// A temporary working directory removed on drop, including panic unwind
+/// (contract 040 `delete temp files immediately`).
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::path::{Path, PathBuf};
+
+    /// A guarded temporary directory that cleans itself up on drop.
+    #[derive(Debug)]
+    pub(crate) struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        /// Creates a unique temporary directory.
+        #[must_use]
+        pub(crate) fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("shadow-agent-tests-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("dir creates");
+            Self { path }
+        }
+
+        /// The guarded directory path.
+        #[must_use]
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
     use chrono::TimeZone;
-    use shadow_provider::ProviderChunk;
+    use shadow_provider::{ChatRequest, Provider, ProviderChunk, ProviderError, Streaming};
 
     use super::{AgentLoop, FixedClock};
     use crate::tooling::builtin_registry;
-    use crate::tools::ToolContext;
+    use crate::tools::{
+        InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+    };
     use shadow_protocol::EventKind;
 
     fn read_call() -> ProviderChunk {
@@ -639,19 +890,88 @@ mod tests {
         }
     }
 
-    fn temp_cwd() -> std::path::PathBuf {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("shadow-agent-tests-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir creates");
+    fn bash_command(command: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: "call-b".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": command }),
+        }
+    }
+
+    /// A state-changing tool that sleeps before answering (whole-turn timeout
+    /// tests, contract 038).
+    #[derive(Debug)]
+    struct SlowTool;
+
+    impl Tool for SlowTool {
+        fn definition(&self) -> &ToolDefinition {
+            static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+            DEF.get_or_init(|| ToolDefinition {
+                name: "slow".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(ToolOutput::ok("slow done"))
+            })
+        }
+    }
+
+    /// A provider whose stream never yields (phase-fallback timeout tests,
+    /// contract 038).
+    #[derive(Debug)]
+    struct HangingProvider {
+        model: String,
+    }
+
+    impl HangingProvider {
+        fn new(model: impl Into<String>) -> Self {
+            Self {
+                model: model.into(),
+            }
+        }
+    }
+
+    impl super::Provider for HangingProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                let pending = futures::stream::pending::<Result<ProviderChunk, ProviderError>>();
+                Ok(Box::pin(pending) as Streaming)
+            })
+        }
+    }
+
+    fn temp_cwd() -> (std::path::PathBuf, super::testutil::TempDirGuard) {
+        let guard = super::testutil::TempDirGuard::new();
+        let dir = guard.path().to_path_buf();
         std::fs::write(dir.join("notes.txt"), "hello shadow\n").expect("writes notes");
-        dir
+        (dir, guard)
     }
 
     #[tokio::test]
     async fn test_full_loop_read_edit_verify() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -694,7 +1014,6 @@ mod tests {
             .expect("read call");
         let result_after_read = kinds[read_idx + 1];
         assert!(matches!(result_after_read, EventKind::ToolResult { .. }));
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
@@ -713,7 +1032,7 @@ mod tests {
             loop_.inject("read it").expect("injects");
             loop_.run_turn().await.expect("turn succeeds")
         }
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let clock = Arc::new(FixedClock::new(
             chrono::Utc
                 .with_ymd_and_hms(2026, 8, 13, 0, 0, 0)
@@ -726,12 +1045,11 @@ mod tests {
         let a = serde_json::to_vec(&first).expect("serializes");
         let b = serde_json::to_vec(&second).expect("serializes");
         assert_eq!(a, b, "two replays are byte-identical");
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
     async fn test_inject_user_message() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![vec![text_chunk("hi")]],
@@ -748,12 +1066,11 @@ mod tests {
                 .is_some_and(|c| c.contains("hello there"))
         );
         loop_.run_turn().await.expect("turn succeeds");
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
     fn test_invalid_inject_rejected() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![vec![text_chunk("x")]],
@@ -763,12 +1080,11 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         assert!(loop_.inject("   ").is_err());
         assert_eq!(loop_.messages().len(), 0);
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
     async fn test_provider_error_emits_event() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::failing(
             "deepseek-v4-flash",
             "boom",
@@ -779,12 +1095,11 @@ mod tests {
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("provider error surfaces");
         assert!(matches!(err, super::LoopError::Provider(_)));
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
     async fn test_cancel_timeout_aborts_turn() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         // The provider sleeps far longer than the turn timeout.
         let provider = Arc::new(
             super::ScriptedProvider::new("deepseek-v4-flash", vec![vec![text_chunk("late")]])
@@ -797,12 +1112,11 @@ mod tests {
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("turn times out");
         assert!(matches!(err, super::LoopError::TimedOut));
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
     async fn test_usage_chunks_feed_cache_diagnostics() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         // Two turns, each ending with a usage chunk: the first turn is the
         // session's first request, the second is steady state.
         let provider = Arc::new(super::ScriptedProvider::new(
@@ -843,12 +1157,11 @@ mod tests {
             (rate - 0.99).abs() < 1e-9,
             "hit rate from recorded usage: {rate}"
         );
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
     async fn test_cancel_flag_aborts() {
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![vec![text_chunk("x")]],
@@ -860,7 +1173,6 @@ mod tests {
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("cancelled turn aborts");
         assert!(matches!(err, super::LoopError::Cancelled));
-        let _ = std::fs::remove_dir_all(&cwd);
     }
     #[test]
     fn test_no_external_harness_dependency() {
@@ -948,7 +1260,7 @@ mod tests {
         // The `task` tool's spawn must surface subagent_start / subagent_stop
         // into the PARENT turn's event stream (contract 026): events parked in
         // the runner without a drain never reach the session JSONL.
-        let cwd = temp_cwd();
+        let (cwd, _guard) = temp_cwd();
         let task_call = ProviderChunk::ToolCall {
             call_id: "call-t".to_owned(),
             tool_name: "task".to_owned(),
@@ -977,10 +1289,570 @@ mod tests {
             |event| matches!(&event.kind, EventKind::SubagentStop { subagent_id, ok } if subagent_id == "sub-1" && *ok),
         );
         assert!(stop, "subagent_stop must reach the parent stream");
-        // The drained events carry the parent turn's id (session grouping).
+        // The drained child lifecycle events are re-tagged with the parent
+        // turn's id (session grouping). The assertion references the parent
+        // turn id, never the event's own value — the old `x == x` form was a
+        // tautology (contract 040).
+        let parent_turn = "turn-1";
         assert!(
-            events.iter().all(|event| event.turn_id == event.turn_id),
+            events
+                .iter()
+                .filter(|event| matches!(
+                    &event.kind,
+                    EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. }
+                ))
+                .all(|event| event.turn_id == parent_turn),
             "drained events are re-tagged with the parent turn id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drained_event_turn_id_retagged() {
+        // A drained subagent event (originally `turn_id = "child"`) must be
+        // re-tagged with the parent turn id when it enters the parent stream
+        // (contract 026 / 040): each event is asserted against the parent turn
+        // string, never against itself.
+        let (cwd, _guard) = temp_cwd();
+        let task_call = ProviderChunk::ToolCall {
+            call_id: "call-t".to_owned(),
+            tool_name: "task".to_owned(),
+            arguments: serde_json::json!({ "prompt": "do the thing" }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![task_call], vec![text_chunk("all done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.subagent = Some(Arc::new(EventfulRunner::default()));
+        let context = Arc::new(context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("delegate the thing").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let parent_turn = "turn-1";
+        let mut saw_drained = false;
+        for event in &events {
+            if matches!(
+                &event.kind,
+                EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. }
+            ) {
+                saw_drained = true;
+                assert_eq!(event.turn_id, parent_turn, "drained event re-tagged");
+            }
+        }
+        assert!(
+            saw_drained,
+            "subagent lifecycle events reached the parent stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_timeout_covers_tool_execution() {
+        // The per-turn timeout covers the tool-execution segment: a slow tool
+        // cannot run the turn far past the deadline (contract 038).
+        let (cwd, _guard) = temp_cwd();
+        let slow_call = ProviderChunk::ToolCall {
+            call_id: "call-s".to_owned(),
+            tool_name: "slow".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![slow_call]],
+        ));
+        let mut registry = builtin_registry();
+        registry.register(Arc::new(SlowTool));
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
+            .with_turn_timeout(Duration::from_millis(100));
+        loop_.inject("go").expect("injects");
+        let started = std::time::Instant::now();
+        let err = loop_.run_turn().await.expect_err("turn times out");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "whole-turn timeout bounds the turn"
+        );
+        // The terminal error event is retained for inspection.
+        assert!(
+            loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Error { .. })),
+            "error event retained after timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_phase_timeout_still_applies() {
+        // A phase that hangs beyond the stream-idle fallback times out even
+        // when the whole-turn budget is generous (contract 038 fallback).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_turn_timeout(Duration::from_secs(1))
+            .with_stream_idle(Duration::from_millis(50));
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("phase times out");
+        assert!(matches!(err, super::LoopError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn test_tool_iteration_exhaustion_emits_terminal_event() {
+        // Every phase returns a fresh tool call: the iteration budget is
+        // exhausted and the turn must surface a terminal error event instead
+        // of silently breaking (contract 038).
+        let (cwd, _guard) = temp_cwd();
+        let calls = vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS];
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", calls));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("turn completes with exhaustion event");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "tool_iterations_exhausted"
+            )),
+            "iteration exhaustion surfaces a terminal error event"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_text_turn_terminates_normally() {
+        // A pure-text turn ends normally with no exhaustion/error event.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Error { .. })),
+            "no exhaustion event on a normal text turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_event_seq_single_source() {
+        // A turn mixing TurnStarted / TextDelta / ToolCall / ToolResult must
+        // number every event through the single seq allocation (contract 038).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![read_call()], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        for pair in seqs.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "seqs contiguous with no gaps");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drained_subagent_events_seq_contiguous() {
+        // Drained subagent events are re-numbered contiguously under the
+        // parent turn id after merging into the parent stream (contract 038).
+        let (cwd, _guard) = temp_cwd();
+        let task_call = ProviderChunk::ToolCall {
+            call_id: "call-t".to_owned(),
+            tool_name: "task".to_owned(),
+            arguments: serde_json::json!({ "prompt": "do the thing" }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![task_call], vec![text_chunk("all done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.subagent = Some(Arc::new(EventfulRunner::default()));
+        let context = Arc::new(context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("delegate the thing").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let parent_turn = "turn-1";
+        assert!(
+            events.iter().all(|e| e.turn_id == parent_turn),
+            "all events carry the parent turn id"
+        );
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        for pair in seqs.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "drained seqs stay contiguous");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wire_prefix_stable_across_turns() {
+        // The stable prefix (system prompt + current date + tool schema) is
+        // byte-identical across turns of the same session (contract 039 / 005).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    text_chunk("one"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 2000,
+                    },
+                ],
+                vec![
+                    text_chunk("two"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 1980,
+                        prompt_cache_miss_tokens: 20,
+                    },
+                ],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(records.len(), 2, "usage recorded per turn");
+        assert_eq!(
+            records[0].prefix.system_prompt, records[1].prefix.system_prompt,
+            "system-prompt fingerprint stable across turns"
+        );
+        assert_eq!(
+            records[0].prefix.tool_schema, records[1].prefix.tool_schema,
+            "tool-schema fingerprint stable across turns"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fingerprint_matches_wire_prefix() {
+        // The fingerprint is computed from the same wire prefix the request
+        // serializes, through the same implementation (contract 039).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("done"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 10,
+                    prompt_cache_miss_tokens: 5,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, Arc::clone(&registry), context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let record = &loop_.cache_diagnostics().records()[0].prefix;
+        let schema = registry.schema_json();
+        let wire = loop_.context_manager().wire_prefix(&schema);
+        assert_eq!(
+            record.system_prompt,
+            shadow_protocol::fnv1a(&wire),
+            "fingerprint hashes the exact wire prefix"
+        );
+        assert_eq!(
+            record.tool_schema,
+            shadow_protocol::fnv1a(&schema),
+            "tool-schema fingerprint hashes the cached schema bytes"
+        );
+    }
+
+    #[test]
+    fn test_agent_loop_uses_context_manager_wire_prefix() {
+        // The loop builds its request prefix through the ContextManager; it
+        // must not carry an independent fingerprint or schema rebuild path
+        // (contract 039), and the standalone fnv1a copy is gone (contract 041).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent/mod.rs"))
+                .expect("agent source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains("context_manager"),
+            "loop holds the ContextManager"
+        );
+        assert!(
+            non_test.contains("wire_prefix"),
+            "prefix built via ContextManager"
+        );
+        assert!(
+            non_test.contains("tool_schema"),
+            "schema cached via ContextManager"
+        );
+        assert!(
+            !non_test.contains("fn fnv1a"),
+            "no standalone fnv1a definition"
+        );
+    }
+
+    #[test]
+    fn test_no_unguarded_temp_dir_in_tests() {
+        // Every temp working directory in shadow-core's tests is created
+        // through the Drop-guarded helpers (contract 040): a bare `let cwd =
+        // temp_cwd();` that leaks the directory would trip this scan.
+        for file in ["src/agent/mod.rs", "src/tooling/mod.rs"] {
+            let path = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), file);
+            let source = std::fs::read_to_string(&path).expect("source readable");
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("let cwd = temp_cwd()")
+                    || trimmed.starts_with("let dir = temp_dir()")
+                {
+                    panic!("unguarded temp dir in {file}: {trimmed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_temp_dir_guard_cleans_on_drop() {
+        // The guard removes the directory (and files) on drop, including a
+        // panic unwind (contract 040 `delete temp files immediately`).
+        let cleaned = {
+            let guard = super::testutil::TempDirGuard::new();
+            let path = guard.path().to_path_buf();
+            std::fs::write(path.join("file.txt"), "x").expect("writes");
+            path
+        };
+        assert!(!cleaned.exists(), "guard cleaned the directory on drop");
+
+        // A panicked scope still runs the Drop impl during unwind.
+        let leaked = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let leaked_path = std::sync::Arc::clone(&leaked);
+        let result = std::panic::catch_unwind(move || {
+            let guard = super::testutil::TempDirGuard::new();
+            let path = guard.path().to_path_buf();
+            std::fs::write(path.join("file.txt"), "x").expect("writes");
+            *leaked_path.lock().expect("lock") = Some(path);
+            panic!("simulated test failure");
+        });
+        assert!(result.is_err(), "the simulated failure propagates");
+        let path = leaked.lock().expect("lock").take().expect("path captured");
+        assert!(!path.exists(), "guard cleaned up after a panic unwind");
+    }
+
+    #[tokio::test]
+    async fn test_sent_assistant_message_immutable_in_loop() {
+        // After a turn, the assistant reply is marked sent and frozen: a
+        // mutation attempt returns SentMessageImmutable (contract 039).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("hi")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let index = loop_
+            .messages()
+            .iter()
+            .position(|m| m.role == "assistant")
+            .expect("assistant message stored");
+        let err = loop_.try_mutate_message(index, "mutated".to_owned());
+        assert!(matches!(
+            err,
+            Err(crate::context::ImmutabilityError::SentMessageImmutable { .. })
+        ));
+        assert_eq!(
+            loop_.messages()[index].content.as_deref(),
+            Some("hi"),
+            "frozen content unchanged"
+        );
+    }
+
+    #[test]
+    fn test_scripted_provider_default_capability() {
+        let provider = super::ScriptedProvider::new("deepseek-v4-flash", Vec::new());
+        assert_eq!(
+            provider.capability().control_method,
+            shadow_provider::CacheControlMethod::Automatic
+        );
+    }
+
+    #[test]
+    fn test_scripted_provider_configurable_capability() {
+        // Injecting an OpenAI capability lets cache-behavior tests simulate a
+        // non-DeepSeek adapter (contract 037).
+        let provider = super::ScriptedProvider::new("gpt-4o-mini", Vec::new())
+            .with_capability(shadow_provider::ProviderCapability::openai());
+        assert_eq!(provider.capability().min_cacheable_tokens, 1024);
+        assert_eq!(
+            provider.capability().usage_field_mapping.hit,
+            "prompt_tokens_details.cached_tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ask_decision_emits_permission_request_event() {
+        // A bash call that needs approval records a permission_request event
+        // carrying the tool name and decision value (contract 035 / 007).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![bash_command("npm install lodash")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let gate = Arc::new(crate::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        ));
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_permission(gate));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("install").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let request = events.iter().find_map(|e| match &e.kind {
+            EventKind::PermissionRequest {
+                permission_kind,
+                tool,
+                decision,
+            } => Some((permission_kind.clone(), tool.clone(), decision.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            request,
+            Some(("command".to_owned(), "bash".to_owned(), "ask".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deny_decision_emits_permission_denied_event() {
+        // Under `--no-approve` a would-ask command is denied and the denial is
+        // observable (contract 035).
+        let (cwd, _guard) = temp_cwd();
+        let mut model = shadow_execpolicy::PermissionModel::default();
+        model.set_no_approve(true);
+        let gate = Arc::new(crate::PolicyGate::new(model));
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![bash_command("npm install lodash")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_permission(gate));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("install").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::PermissionDenied { tool, .. } if tool == "bash"
+            )),
+            "deny decision emits a permission_denied event"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_allowed_decision_emits_no_permission_event() {
+        // An allowed bash command produces no permission decision event.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![bash_command("cat notes.txt")],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let gate = Arc::new(crate::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        ));
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_permission(gate));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("read the file").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::PermissionRequest { .. } | EventKind::PermissionDenied { .. }
+            )),
+            "no permission event for an allowed command"
+        );
+    }
+
+    /// A provider whose stream yields an error mid-stream, standing in for an
+    /// SSE bad frame (integration, contract 037).
+    #[derive(Debug)]
+    struct ErroringProvider {
+        model: String,
+    }
+
+    impl ErroringProvider {
+        fn new(model: impl Into<String>) -> Self {
+            Self {
+                model: model.into(),
+            }
+        }
+    }
+
+    impl super::Provider for ErroringProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                let chunks = vec![
+                    Ok(ProviderChunk::Text {
+                        text: "partial".to_owned(),
+                    }),
+                    Err(ProviderError::BadFrame("unparseable data frame".to_owned())),
+                ];
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sse_error_emits_event() {
+        // A mid-stream bad frame ends the turn in error and records an
+        // EventKind::Error instead of an empty success (contract 037).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(ErroringProvider::new("deepseek-v4-flash"));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let err = loop_
+            .run_turn()
+            .await
+            .expect_err("stream error ends the turn");
+        assert!(matches!(err, super::LoopError::Provider(_)));
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "provider"
+            )),
+            "error event retained in the stream"
         );
     }
 }

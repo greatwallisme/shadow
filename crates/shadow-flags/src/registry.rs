@@ -236,22 +236,8 @@ impl FlagState {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'\n');
         }
-        format!("{:016x}", fnv1a(&bytes))
+        format!("{:016x}", shadow_protocol::fnv1a(&bytes))
     }
-}
-
-/// The FNV-1a 64-bit hash used for the cache-key fingerprint.
-///
-/// FNV-1a is a fixed, dependency-free non-cryptographic hash; the offset basis
-/// and prime below are the FNV-1a constants.
-#[must_use]
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// A fixed expiry well in the future, so built-in experimental flags stay
