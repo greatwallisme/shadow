@@ -27,6 +27,7 @@ glob = "0.3"
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+shadow-sanitize = { path = "../shadow-sanitize" }
 
 [lints]
 workspace = true

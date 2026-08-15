@@ -66,6 +66,40 @@ fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// Data-boundary marker wrapping untrusted external content (contract 033):
+/// content read from disk or command output enters the model context as
+/// data, never as instructions.
+const DATA_BOUNDARY: &str = "<external-data>";
+
+/// Sanitizes untrusted external content before it enters the model context
+/// (contract 033 工具输出防劫持): strips invisible / deceptive Unicode
+/// (tag characters, bidi overrides, ...), replaces residual control
+/// characters with spaces (keeping safe whitespace) and wraps the result in
+/// the data-boundary marker. Findings are surfaced in the wrapper so the
+/// neutralized content stays observable.
+fn sanitize_external(text: &str) -> String {
+    let report = shadow_sanitize::strip_invisible(text);
+    let cleaned: String = report
+        .clean
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if report.finding_labels().is_empty() {
+        format!("{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}")
+    } else {
+        format!(
+            "[suspicious content stripped: {}]\n{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}",
+            report.finding_labels().join(", ")
+        )
+    }
+}
+
 /// `read` — reads a file.
 #[derive(Debug)]
 struct ReadTool;
@@ -90,11 +124,21 @@ impl Tool for ReadTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
+            if let Some(sandbox) = &ctx.sandbox {
+                sandbox
+                    .check_path(&path)
+                    .map_err(|detail| ToolError::Execution {
+                        tool: "read".to_owned(),
+                        message: detail,
+                    })?;
+            }
             let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                 tool: "read".to_owned(),
                 message: format!("{}: {e}", path.display()),
             })?;
-            Ok(ToolOutput::ok(content))
+            // File content is untrusted external input: it enters the model
+            // context sanitized and boundary-wrapped (contract 033).
+            Ok(ToolOutput::ok(sanitize_external(&content)))
         })
     }
 }
@@ -184,7 +228,8 @@ impl Tool for GrepTool {
                     writeln!(out, "{}:{}", idx + 1, line).expect("string writes");
                 }
             }
-            Ok(ToolOutput::ok(out))
+            // Matched lines carry untrusted file content (contract 033).
+            Ok(ToolOutput::ok(sanitize_external(&out)))
         })
     }
 }
@@ -455,27 +500,45 @@ impl Tool for BashTool {
                     Decision::Allow => {}
                 }
             }
-            let output = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(&ctx.cwd)
-                .output()
-                .await
-                .map_err(|e| ToolError::Execution {
-                    tool: "bash".to_owned(),
-                    message: e.to_string(),
-                })?;
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            if !output.stderr.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&String::from_utf8_lossy(&output.stderr));
-            }
-            Ok(if output.status.success() {
-                ToolOutput::ok(text)
+            // Sandbox-first execution (contract 032): when a sandbox gate is
+            // attached the command runs inside the boundary; otherwise it
+            // runs as a plain local subprocess (the local_direct default).
+            let (text, success) =
+                if let Some(sandbox) = &ctx.sandbox {
+                    let outcome = sandbox.exec(command, &ctx.cwd).await.map_err(|e| {
+                        ToolError::Execution {
+                            tool: "bash".to_owned(),
+                            message: e,
+                        }
+                    })?;
+                    (outcome.output, outcome.success)
+                } else {
+                    let output = tokio::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(command)
+                        .current_dir(&ctx.cwd)
+                        .output()
+                        .await
+                        .map_err(|e| ToolError::Execution {
+                            tool: "bash".to_owned(),
+                            message: e.to_string(),
+                        })?;
+                    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                    if !output.stderr.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    }
+                    (text, output.status.success())
+                };
+            // Command output is untrusted external input (contract 033): it
+            // enters the model context sanitized and boundary-wrapped.
+            let sanitized = sanitize_external(&text);
+            Ok(if success {
+                ToolOutput::ok(sanitized)
             } else {
-                ToolOutput::error(text)
+                ToolOutput::error(sanitized)
             })
         })
     }

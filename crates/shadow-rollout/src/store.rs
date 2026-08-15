@@ -210,33 +210,21 @@ impl SessionStore {
     ///
     /// Returns an error for unknown, corrupt or too-new sessions.
     pub fn load(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
-        let (header, events) = self.read_session(session_id)?;
-        // Run the header through the contract migration so a v0 file
-        // normalizes to the current schema (model defaulted, version
-        // bumped) instead of loading with stale fields.
-        let line = header_line_of(&header);
-        let migrated =
-            shadow_contract::migrate_header(&line).map_err(|e| SessionError::Corrupt {
-                path: self.session_path(session_id),
-                detail: e.to_string(),
-            })?;
-        let migrated_line =
-            serde_json::to_string(&migrated.header).map_err(|e| SessionError::Corrupt {
-                path: self.session_path(session_id),
-                detail: e.to_string(),
-            })?;
+        let (header, events, migrated) = self.read_session(session_id)?;
         Ok(LoadedSession {
-            header: parse_header(&migrated_line).map_err(|detail| SessionError::Corrupt {
-                path: self.session_path(session_id),
-                detail,
-            })?,
+            header,
             events,
-            migrated: migrated.applied,
+            migrated,
         })
     }
 
-    /// Reads a single session file (no parent walk).
-    fn read_session(&self, session_id: &str) -> Result<(SessionHeader, Vec<Event>), SessionError> {
+    /// Reads a single session file (no parent walk), running the header
+    /// through the contract migration so every read path (`load`, `resume`,
+    /// fork-prefix walks) normalizes v0 files identically (contract 034).
+    fn read_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionHeader, Vec<Event>, Vec<u32>), SessionError> {
         let path = self.session_path(session_id);
         if !path.exists() {
             return Err(SessionError::NotFound {
@@ -259,7 +247,20 @@ impl SessionStore {
                 path: path.clone(),
                 source,
             })?;
-        let header = parse_header(&header_line).map_err(|detail| SessionError::Corrupt {
+        // Migrate before parsing: a v0 header (missing `model`) normalizes
+        // to the current schema here, so `load` and `resume` share one
+        // path instead of two parsers drifting apart.
+        let migrated =
+            shadow_contract::migrate_header(&header_line).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
+        let migrated_line =
+            serde_json::to_string(&migrated.header).map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
+        let header = parse_header(&migrated_line).map_err(|detail| SessionError::Corrupt {
             path: path.clone(),
             detail,
         })?;
@@ -288,7 +289,7 @@ impl SessionStore {
             })?;
             events.push(event);
         }
-        Ok((header, events))
+        Ok((header, events, migrated.applied))
     }
 
     /// Loads a session for resume, walking the fork parent chain to rebuild the
@@ -300,14 +301,16 @@ impl SessionStore {
     pub fn resume(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
         let mut events: Vec<Event> = Vec::new();
         let mut header = None;
+        let mut migrated = Vec::new();
         let mut current = session_id.to_owned();
         // None means "take all events from the next file"; Some(limit) means the
         // child recorded a fork point this file must inherit up to.
         let mut inherited_upto: Option<u64> = None;
         loop {
-            let (h, evs) = self.read_session(&current)?;
+            let (h, evs, applied) = self.read_session(&current)?;
             if header.is_none() {
                 header = Some(h.clone());
+                migrated = applied;
             }
             let prefix = match inherited_upto {
                 Some(limit) => evs.into_iter().filter(|e| e.seq <= limit).collect(),
@@ -338,7 +341,7 @@ impl SessionStore {
         Ok(LoadedSession {
             header,
             events,
-            migrated: Vec::new(),
+            migrated,
         })
     }
 
@@ -387,12 +390,6 @@ impl SessionStore {
             }
         })
     }
-}
-
-/// Serializes a parsed header back to its JSON line form so the contract
-/// migration can run on it (migration operates on the raw header JSON).
-fn header_line_of(header: &SessionHeader) -> String {
-    serde_json::to_string(header).unwrap_or_else(|_| String::new())
 }
 
 /// Serializes a header line, embedding the fork point when forking.

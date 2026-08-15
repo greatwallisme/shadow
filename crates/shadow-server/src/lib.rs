@@ -153,6 +153,11 @@ pub struct ServerFrame {
     pub type_name: String,
 }
 
+/// Idle deadline for one WS connection: a client that goes silent longer
+/// than this is dropped so zombie connections cannot pin session tasks on
+/// a long-running serve process.
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
+
 /// Drives one authenticated WS connection.
 ///
 /// Protocol (bidirectional, streaming-friendly):
@@ -166,13 +171,25 @@ pub struct ServerFrame {
 /// `invalid ws frame`); the server keeps serving other connections.
 async fn ws_session(mut socket: WebSocket) {
     // Session-wide monotonic event counter: `seq` documents append order
-    // within the session (HLD §2.2), so it never restarts per message.
+    // within the session (HLD §2.2), so it never restarts per message —
+    // including error frames, which draw from the same counter.
     let mut seq: u64 = 0;
-    while let Some(frame) = socket.recv().await {
+    loop {
+        let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, socket.recv()).await {
+            Ok(Some(frame)) => frame,
+            // Clean close or recv-end: session over.
+            Ok(None) => return,
+            // Idle past the deadline: drop the zombie connection.
+            Err(_) => {
+                tracing::warn!(name: "serve.ws.idle_timeout", "ws connection idle, closing");
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+        };
         let frame = match frame {
             Ok(frame) => frame,
             Err(e) => {
-                emit_error(&mut socket, "ws_transport", &e.to_string()).await;
+                emit_error(&mut socket, &mut seq, "ws_transport", &e.to_string()).await;
                 break;
             }
         };
@@ -184,6 +201,14 @@ async fn ws_session(mut socket: WebSocket) {
                         let events = turn_events(&mut seq, &text);
                         for event in events {
                             let Ok(line) = serde_json::to_string(&ServerFrame::from(event)) else {
+                                // A frame that cannot serialize is dropped —
+                                // loudly: silent loss would violate the
+                                // "every session event reaches the client"
+                                // contract without a trace.
+                                tracing::error!(
+                                    name: "serve.ws.frame_serialize_failed",
+                                    "event frame failed to serialize and was dropped"
+                                );
                                 continue;
                             };
                             if socket.send(Message::Text(line.into())).await.is_err() {
@@ -194,7 +219,7 @@ async fn ws_session(mut socket: WebSocket) {
                     Err(e) => {
                         // Malformed JSON frame: error into the stream, then
                         // close this connection (contract 029).
-                        emit_error(&mut socket, "ws_protocol", &e.to_string()).await;
+                        emit_error(&mut socket, &mut seq, "ws_protocol", &e.to_string()).await;
                         let _ = socket.send(Message::Close(None)).await;
                         return;
                     }
@@ -203,6 +228,7 @@ async fn ws_session(mut socket: WebSocket) {
             Message::Binary(_) => {
                 emit_error(
                     &mut socket,
+                    &mut seq,
                     "ws_protocol",
                     "binary frames are not part of the protocol",
                 )
@@ -217,10 +243,12 @@ async fn ws_session(mut socket: WebSocket) {
     }
 }
 
-/// Emits an `error` event frame on the socket.
-async fn emit_error(socket: &mut WebSocket, kind: &str, message: &str) {
+/// Emits an `error` event frame on the socket, drawing `seq` from the
+/// session-wide counter.
+async fn emit_error(socket: &mut WebSocket, seq: &mut u64, kind: &str, message: &str) {
+    *seq += 1;
     let event = Event {
-        seq: 0,
+        seq: *seq,
         ts: chrono::Utc::now(),
         turn_id: String::new(),
         kind: shadow_protocol::EventKind::Error {
@@ -244,9 +272,12 @@ impl From<Event> for ServerFrame {
 ///
 /// In the v1 transport the server emits the turn lifecycle in protocol
 /// order — `turn_started` first, then the user-prompt echo and the text
-/// deltas — with `seq` allocated from the session-wide counter. The full
-/// agent loop wiring arrives with the SDK session driver (the transport
-/// contract — JSON `Event` frames — is what clients depend on).
+/// deltas — with `seq` allocated from the session-wide counter. The reply
+/// is a transport-layer echo produced by the builtin provider; the full
+/// agent loop wiring belongs to the SDK session driver, which MUST build
+/// its tool context with the shared permission gate and sandbox routing
+/// (`shadow_sdk::gated_context` / `ToolContext::with_sandbox`, contract
+/// 032) before driving turns through this transport.
 fn turn_events(seq: &mut u64, text: &str) -> Vec<Event> {
     let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
     let now = chrono::Utc::now();

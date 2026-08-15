@@ -4,7 +4,7 @@ pub mod orchestrator;
 
 pub use orchestrator::{ResultLimits, ToolOrchestrator};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -108,6 +108,31 @@ impl PermissionGate for PolicyGate {
     }
 }
 
+/// Sandboxed command execution boundary (contract 032).
+///
+/// `shadow-core` defines the boundary; `shadow-sandbox` implements it, so the
+/// tool layer depends on the trait (not the sandbox crate) and every entry
+/// point wires the same enforcement path. When no sandbox is attached,
+/// commands run as plain local subprocesses (the `local_direct` default).
+pub trait SandboxGate: Send + Sync + std::fmt::Debug {
+    /// Runs `command` (a shell invocation) inside the sandbox boundary and
+    /// returns the combined output plus a success flag.
+    fn exec(&self, command: &str, cwd: &Path) -> BoxFuture<'_, Result<SandboxedOutput, String>>;
+
+    /// Resolves a path a tool wants to touch against the sandbox boundary.
+    /// `Err` carries the boundary-violation description.
+    fn check_path(&self, path: &Path) -> Result<(), String>;
+}
+
+/// The outcome of one sandboxed command execution.
+#[derive(Debug, Clone)]
+pub struct SandboxedOutput {
+    /// Combined stdout + stderr, as a terminal session would show.
+    pub output: String,
+    /// True when the command exited with status 0.
+    pub success: bool,
+}
+
 /// Runs a nested subagent turn for the `task` tool.
 pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     /// Runs one nested turn with the given prompt and returns the final text.
@@ -131,6 +156,7 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     pub spill_dir: PathBuf,
     pub permission: Option<Arc<dyn PermissionGate>>,
+    pub sandbox: Option<Arc<dyn SandboxGate>>,
     pub subagent: Option<Arc<dyn SubagentRunner>>,
     /// Per-call execution timeout.
     pub timeout: std::time::Duration,
@@ -144,9 +170,24 @@ impl ToolContext {
             cwd,
             spill_dir,
             permission: None,
+            sandbox: None,
             subagent: None,
             timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    /// Attaches a permission gate (contract 032 shared pipeline).
+    #[must_use]
+    pub fn with_permission(mut self, gate: Arc<dyn PermissionGate>) -> Self {
+        self.permission = Some(gate);
+        self
+    }
+
+    /// Attaches a sandbox boundary (contract 032 tool-execution routing).
+    #[must_use]
+    pub fn with_sandbox(mut self, gate: Arc<dyn SandboxGate>) -> Self {
+        self.sandbox = Some(gate);
+        self
     }
 }
 

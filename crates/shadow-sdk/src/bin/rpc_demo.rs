@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use shadow_core::agent::ScriptedProvider;
 use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::ToolContext;
 use shadow_provider::{Provider, ProviderChunk};
-use shadow_sdk::{AgentHarness, handle_rpc};
+use shadow_sdk::{AgentHarness, gated_context, handle_rpc};
 
 fn main() {
     let turns = vec![vec![
@@ -24,7 +23,7 @@ fn main() {
     ]];
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-demo", turns));
     let registry = Arc::new(builtin_registry());
-    let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
     let mut harness = AgentHarness::new(provider, registry, context);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -35,6 +35,13 @@ pub struct AgentHarness {
 
 impl AgentHarness {
     /// Builds a harness over a provider, tool registry and shared context.
+    ///
+    /// The context is used as-is; embedders build it with
+    /// [`crate::gated_context`] (or attach their own gate via
+    /// [`ToolContext::with_permission`]) so state-changing tools run
+    /// through the shared permission pipeline (contract 032). The harness
+    /// itself holds the context immutably, so the gate must be chosen at
+    /// construction.
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,

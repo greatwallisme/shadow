@@ -2825,6 +2825,7 @@ dependencies = [
  "shadow-protocol",
  "shadow-provider",
  "shadow-rollout",
+ "shadow-sandbox",
  "shadow-server",
  "shadow-skills",
  "shadow-tui",
@@ -2881,6 +2882,7 @@ dependencies = [
  "shadow-execpolicy",
  "shadow-protocol",
  "shadow-provider",
+ "shadow-sanitize",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -3023,8 +3025,10 @@ dependencies = [
 name = "shadow-sandbox"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "serde",
  "serde_json",
+ "shadow-core",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -3050,6 +3054,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-core",
+ "shadow-execpolicy",
  "shadow-protocol",
  "shadow-provider",
  "thiserror 1.0.69",

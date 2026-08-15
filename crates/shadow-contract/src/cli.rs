@@ -30,7 +30,7 @@ pub struct CliContract {
 
 /// The v1-frozen CLI surface (contract 009 + contract 029 `serve`).
 ///
-/// Sources: `crates/shadow-cli/src/main.rs` (Command enum) — any change to
+/// Sources: `crates/shadow-cli/src/lib.rs` (Command enum) — any change to
 /// the enum's flags or semantics must bump the contract snapshot through a
 /// versioned breaking change.
 #[must_use]

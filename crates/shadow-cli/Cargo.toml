@@ -30,6 +30,7 @@ shadow-protocol = { path = "../shadow-protocol" }
 shadow-config = { path = "../shadow-config" }
 shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+shadow-sandbox = { path = "../shadow-sandbox" }
 shadow-server = { path = "../shadow-server" }
 shadow-webui = { path = "../shadow-webui" }
 shadow-contract = { path = "../shadow-contract" }

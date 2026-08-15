@@ -7,10 +7,9 @@ use std::sync::Arc;
 use serde_json::json;
 use shadow_core::agent::ScriptedProvider;
 use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::ToolContext;
 use shadow_protocol::EventKind;
 use shadow_provider::{Provider, ProviderChunk};
-use shadow_sdk::{AgentHarness, default_suite, handle_rpc};
+use shadow_sdk::{AgentHarness, default_suite, gated_context, handle_rpc};
 
 /// Builds a harness replaying one turn of text plus a tool call.
 fn harness() -> AgentHarness {
@@ -26,7 +25,7 @@ fn harness() -> AgentHarness {
     ]];
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", turns));
     let registry = Arc::new(builtin_registry());
-    let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
     AgentHarness::new(provider, registry, context)
 }
 

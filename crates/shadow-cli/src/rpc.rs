@@ -27,11 +27,20 @@ pub async fn run(no_approve: bool) -> ExitCode {
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Same permission gate and sandbox routing as `run` (contract 032: one
+    // shared pipeline). Sandbox init failure surfaces explicitly.
+    let sandbox = match crate::sandbox_gate(config.as_ref()).await {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    // Same permission gate as `run` (contract 032: one shared pipeline).
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
         crate::permission_model(no_approve),
     )));
+    context.sandbox = sandbox;
     let context = Arc::new(context);
     let mut agent = AgentLoop::new(provider, registry, context);
 

@@ -87,9 +87,16 @@ fn apply_step(header: &mut Value, step: &MigrationStep) {
         return;
     };
     if step.change.version == 1 {
-        // v0 -> v1: default the `model` field when absent.
-        obj.entry("model".to_owned())
-            .or_insert_with(|| Value::from(""));
+        // v0 -> v1: default the `model` field when absent or null (an
+        // explicit null must normalize too: `#[serde(default)]` does not
+        // apply to present-but-null values, so leaving null would fail the
+        // later header parse).
+        match obj.get("model") {
+            None | Some(Value::Null) => {
+                obj.insert("model".to_owned(), Value::from(""));
+            }
+            Some(_) => {}
+        }
     }
 }
 

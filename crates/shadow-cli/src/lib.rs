@@ -103,6 +103,58 @@ pub fn permission_model(no_approve: bool) -> shadow_execpolicy::PermissionModel 
     model
 }
 
+/// Builds the sandbox gate from the effective configuration (contract 032
+/// tool-execution routing).
+///
+/// `sandbox.enabled = false` (the default) yields no gate: tools run as
+/// plain local subprocesses (`local_direct`). An enabled sandbox resolves
+/// its mode from `sandbox.mode` (`local_direct` | `bubblewrap` | `container`)
+/// with `sandbox.writable` / `sandbox.readonly` mounts and `sandbox.image`
+/// for container mode; initialization failure is surfaced explicitly — the
+/// sandbox never silently degrades to an unsafe mode.
+async fn sandbox_gate(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<std::sync::Arc<dyn shadow_core::tools::SandboxGate>>, String> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    if !config.sandbox_enabled() {
+        return Ok(None);
+    }
+    let mode_str = config.get_str("sandbox.mode").unwrap_or("local_direct");
+    let mode = match mode_str {
+        "local_direct" => shadow_sandbox::Mode::LocalDirect,
+        "bubblewrap" => shadow_sandbox::Mode::Bubblewrap,
+        "container" => shadow_sandbox::Mode::Container,
+        other => {
+            return Err(format!(
+                "sandbox.mode `{other}` is not one of local_direct | bubblewrap | container"
+            ));
+        }
+    };
+    let sandbox_config = shadow_sandbox::SandboxConfig {
+        mode,
+        writable: config
+            .get_string_array("sandbox.writable")
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        readonly: config
+            .get_string_array("sandbox.readonly")
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        image: config.get_str("sandbox.image").map(str::to_owned),
+        no_approve: bool::default(),
+    };
+    let sandbox = shadow_sandbox::Sandbox::init(sandbox_config)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(std::sync::Arc::new(
+        shadow_sandbox::CoreSandboxGate::new(sandbox),
+    )))
+}
+
 /// Prints the effective redacted configuration.
 fn config_cmd() -> ExitCode {
     let loader = shadow_config::ConfigLoader::system();

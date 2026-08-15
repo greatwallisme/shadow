@@ -2,10 +2,23 @@
 
 use std::path::PathBuf;
 
-use shadow_sandbox::{Error, Mode, Sandbox, SandboxConfig, apply_no_approve};
+use shadow_core::tools::SandboxGate as _;
+use shadow_sandbox::{CoreSandboxGate, Error, Mode, Sandbox, SandboxConfig, apply_no_approve};
 
 fn workspace() -> PathBuf {
     PathBuf::from("/workspace/project")
+}
+
+/// System trees mounted read-only inside the test jail so the jailed
+/// command itself resolves (`sh`, `cat` live in `/usr`/`/lib`). These
+/// exist on every Linux host; the mounts stay read-only so the jail
+/// cannot mutate the host through them.
+fn system_readonly_mounts() -> Vec<PathBuf> {
+    ["/usr", "/lib", "/lib64"]
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
 }
 
 #[tokio::test]
@@ -33,6 +46,43 @@ async fn test_sandbox_escape_rejected() {
             let wrapped = sandbox.wrap_command("ls");
             assert_eq!(wrapped[0], "bwrap");
             assert!(wrapped.contains(&"--unshare-all".to_owned()));
+            // Real isolation, not construction-only: build a jail that mounts
+            // a real temp workspace plus the system trees read-only (so
+            // `cat` resolves) and prove the jailed process cannot read a
+            // host path outside the mounts. bwrap refuses to mount a
+            // source path that does not exist, so the workspace must be a
+            // real directory, not the nominal `/workspace/project`.
+            let temp = tempfile::tempdir().expect("temp workspace");
+            let exec_config = SandboxConfig {
+                mode: Mode::Bubblewrap,
+                writable: vec![temp.path().to_path_buf()],
+                readonly: system_readonly_mounts(),
+                image: None,
+                no_approve: false,
+            };
+            let exec_sandbox = Sandbox::init(exec_config)
+                .await
+                .expect("bwrap jail with system ro-mounts initializes");
+            let probe = exec_sandbox
+                .run(&["cat".to_owned(), "/etc/hostname".to_owned()])
+                .await
+                .expect("bwrap runs the probe");
+            assert_ne!(
+                probe.exit_code,
+                Some(0),
+                "host file outside mounts must not be readable inside the jail"
+            );
+            // And a command inside the mounted system trees executes normally.
+            let ok = exec_sandbox
+                .run(&[
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "echo isolated-ok".to_owned(),
+                ])
+                .await
+                .expect("bwrap runs an allowed command");
+            assert_eq!(ok.exit_code, Some(0));
+            assert!(ok.output.contains("isolated-ok"));
         }
         Err(Error::Init(_)) => {
             // Host without bwrap: initialization fails explicitly and the
@@ -46,6 +96,26 @@ async fn test_sandbox_escape_rejected() {
             assert!(matches!(other, Error::Init(_)), "unexpected init failure");
         }
     }
+}
+
+#[tokio::test]
+async fn test_core_gate_routes_through_sandbox() {
+    // The core-facing adapter (what the tool layer executes through) routes
+    // shell commands into the sandbox boundary and enforces path checks
+    // with the same semantics as the concrete sandbox.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let gate = CoreSandboxGate::new(sandbox);
+    let outcome = gate
+        .exec("echo gate-ok", &PathBuf::from("."))
+        .await
+        .expect("gate exec");
+    assert!(outcome.success);
+    assert!(outcome.output.contains("gate-ok"));
+    // local_direct imposes no path boundary.
+    let unchecked = gate.check_path(&PathBuf::from("/any/path"));
+    assert!(matches!(unchecked, Ok(())));
 }
 
 /// Boundary semantics do not depend on the backend being installed: the

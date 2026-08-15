@@ -335,3 +335,43 @@ pub fn apply_no_approve(ask_decision: bool, no_approve: bool) -> bool {
     }
     ask_decision
 }
+
+/// [`shadow_core::tools::SandboxGate`] adapter over an initialized
+/// [`Sandbox`], so the core tool layer executes through the sandbox
+/// boundary without depending on this crate's concrete types.
+#[derive(Debug, Clone)]
+pub struct CoreSandboxGate {
+    sandbox: Sandbox,
+}
+
+impl CoreSandboxGate {
+    /// Wraps an initialized sandbox.
+    #[must_use]
+    pub fn new(sandbox: Sandbox) -> Self {
+        Self { sandbox }
+    }
+}
+
+impl shadow_core::tools::SandboxGate for CoreSandboxGate {
+    fn exec(
+        &self,
+        command: &str,
+        _cwd: &Path,
+    ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
+        // The gate receives a shell command string; the sandbox runs argv,
+        // so route it through `sh -c` inside the boundary. The command is
+        // owned before the future so nothing outlives the borrow.
+        let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
+        Box::pin(async move {
+            let outcome = self.sandbox.run(&argv).await.map_err(|e| e.to_string())?;
+            Ok(shadow_core::tools::SandboxedOutput {
+                output: outcome.output,
+                success: outcome.exit_code == Some(0),
+            })
+        })
+    }
+
+    fn check_path(&self, path: &Path) -> Result<(), String> {
+        self.sandbox.check_path(path).map_err(|e| e.to_string())
+    }
+}

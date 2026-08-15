@@ -22,9 +22,16 @@ pub const DATA_BOUNDARY: &str = "<mcp-data>";
 /// is injected as data, never as instructions.
 #[must_use]
 pub fn sanitize_for_context(text: &str) -> String {
-    let stripped = shadow_sanitize::strip_invisible(text);
-    let cleaned: String = stripped
-        .clean
+    let report = shadow_sanitize::strip_invisible(text);
+    wrap_for_context(&report.clean, &report.finding_labels())
+}
+
+/// Wraps already-stripped content in the data-boundary marker (contracts
+/// 012 + 033). Callers holding a strip report reuse its cleaned text here
+/// instead of scanning the input twice.
+#[must_use]
+fn wrap_for_context(clean: &str, findings: &[String]) -> String {
+    let cleaned: String = clean
         .chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
@@ -34,7 +41,14 @@ pub fn sanitize_for_context(text: &str) -> String {
             }
         })
         .collect();
-    format!("{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}")
+    if findings.is_empty() {
+        format!("{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}")
+    } else {
+        format!(
+            "[suspicious content: {}]\n{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}",
+            findings.join(", ")
+        )
+    }
 }
 
 /// A tool backed by one MCP server method. Shares the server client across all
@@ -116,20 +130,19 @@ impl Tool for McpTool {
             let text = if self.trusted {
                 text
             } else {
-                // Untrusted output: strip invisible Unicode and surface the
-                // findings in the wrapped text so the neutralized content
-                // is observable (contract 033) in the model context and
-                // every tool_result audit projection.
+                // Untrusted output: one strip pass; the report's cleaned
+                // text is reused for the boundary wrap (no second scan) and
+                // the findings surface in the wrapper so the neutralized
+                // content is observable (contract 033) in the model context
+                // and every tool_result audit projection.
                 let report = shadow_sanitize::strip_invisible(&text);
-                let findings = report.finding_labels();
-                let cleaned = sanitize_for_context(&text);
-                if findings.is_empty() {
-                    cleaned
+                let wrapped = wrap_for_context(&report.clean, &report.finding_labels());
+                if report.finding_labels().is_empty() {
+                    wrapped
                 } else {
                     format!(
-                        "[suspicious content from mcp:{}: {}]\n{cleaned}",
-                        self.server_name,
-                        findings.join(", ")
+                        "[suspicious content from mcp:{}]\n{wrapped}",
+                        self.server_name
                     )
                 }
             };

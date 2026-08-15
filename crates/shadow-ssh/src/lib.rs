@@ -157,21 +157,34 @@ impl SshSession {
         // Try every identity in order (OpenSSH semantics): a server that
         // rejects the first key may accept the second. `AgentClient`
         // implements `Signer`: the challenge is forwarded to the agent,
-        // which signs with the held private key.
+        // which signs with the held private key. Certificates authenticate
+        // through their own path — the certificate itself is presented so
+        // the server can validate its CA signature and principals, never
+        // the naked key.
         let mut last_rejection = String::from("agent identity rejected by server");
         for identity in &identities {
-            // The server challenge is signed by the agent; we only present
-            // the public half (certificates authenticate through their own
-            // path).
-            let public_key = match identity {
-                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key.clone(),
+            let result = match identity {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
+                    handle
+                        .authenticate_publickey_with(
+                            host.user.clone(),
+                            key.clone(),
+                            None,
+                            &mut agent,
+                        )
+                        .await
+                }
                 russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
-                    russh::keys::PublicKey::from(certificate.public_key().clone())
+                    handle
+                        .authenticate_certificate_with(
+                            host.user.clone(),
+                            certificate.clone(),
+                            None,
+                            &mut agent,
+                        )
+                        .await
                 }
             };
-            let result = handle
-                .authenticate_publickey_with(host.user.clone(), public_key, None, &mut agent)
-                .await;
             match result {
                 Ok(russh::client::AuthResult::Success) => {
                     return Ok(Self {

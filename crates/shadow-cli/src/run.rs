@@ -174,15 +174,70 @@ fn assistant_text(events: &[Event]) -> String {
 }
 
 /// Runs one prompt.
-/// Builds the tool context with the shared permission gate attached
-/// (contract 032: every entry point gates state-changing tools the same
-/// way, with the `--no-approve` override applied at model construction).
-fn gated_context(cwd: std::path::PathBuf, no_approve: bool) -> ToolContext {
+/// Builds the tool context with the shared permission gate and sandbox
+/// boundary attached (contract 032: every entry point gates state-changing
+/// tools the same way, with the `--no-approve` override applied at model
+/// construction and tool execution routed through the configured sandbox).
+fn gated_context(
+    cwd: std::path::PathBuf,
+    no_approve: bool,
+    sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
+) -> ToolContext {
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
         crate::permission_model(no_approve),
     )));
+    context.sandbox = sandbox;
     context
+}
+
+/// Resolves the sandbox gate for a run: `Ok(None)` = no sandbox configured,
+/// `Ok(Some)` = initialized gate, `Err` = init failure that must exit
+/// explicitly (contract 032: never silently degrade to an unsafe mode).
+async fn sandbox_or_exit(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<Arc<dyn shadow_core::tools::SandboxGate>>, ExitCode> {
+    match crate::sandbox_gate(config).await {
+        Ok(sandbox) => Ok(sandbox),
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Resolves the session id for a run: resume an existing session or create
+/// a fresh one. Persistence is best-effort — a read-only cwd downgrades to
+/// running without persistence instead of failing the turn.
+fn resolve_session(
+    store: &shadow_rollout::SessionStore,
+    agent: &mut AgentLoop,
+    provider_model: &str,
+    resume: Option<&String>,
+    persisted: &mut bool,
+) -> Option<String> {
+    match resume {
+        Some(id) => match seed_from_session(agent, id) {
+            Ok(last_turn) => {
+                agent.set_turn_counter(last_turn);
+                Some(id.clone())
+            }
+            Err(e) => {
+                err_out(format!("shadow: resume failed: {e}"));
+                None
+            }
+        },
+        None => match store.create(provider_model) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                *persisted = false;
+                err_out(format!(
+                    "shadow: warning: session create failed (running without persistence): {e}"
+                ));
+                None
+            }
+        },
+    }
 }
 
 pub async fn run(
@@ -205,34 +260,26 @@ pub async fn run(
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let context = Arc::new(gated_context(cwd, no_approve));
+    let sandbox = match sandbox_or_exit(config.as_ref()).await {
+        Ok(sandbox) => sandbox,
+        Err(code) => return code,
+    };
+    let context = Arc::new(gated_context(cwd, no_approve, sandbox));
     let mut agent = AgentLoop::new(Arc::clone(&provider), registry, context);
     let store = session_store();
     let mut persisted = true;
-    let session_id = match &resume {
-        Some(id) => match seed_from_session(&mut agent, id) {
-            Ok(last_turn) => {
-                agent.set_turn_counter(last_turn);
-                Some(id.clone())
-            }
-            Err(e) => {
-                err_out(format!("shadow: resume failed: {e}"));
-                return ExitCode::from(1);
-            }
-        },
-        None => match store.create(provider.model()) {
-            Ok(id) => Some(id),
-            Err(e) => {
-                // Persistence is best-effort: a read-only cwd must not prevent
-                // the turn from running.
-                persisted = false;
-                err_out(format!(
-                    "shadow: warning: session create failed (running without persistence): {e}"
-                ));
-                None
-            }
-        },
-    };
+    let session_id = resolve_session(
+        &store,
+        &mut agent,
+        provider.model(),
+        resume.as_ref(),
+        &mut persisted,
+    );
+    // A failed --resume exits after the diagnostic; a failed create only
+    // downgrades persistence (the turn still runs).
+    if resume.is_some() && session_id.is_none() {
+        return ExitCode::from(1);
+    }
     if let Err(e) = agent.inject(&prompt) {
         err_out(format!("shadow: {e}"));
         return ExitCode::from(2);

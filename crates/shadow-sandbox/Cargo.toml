@@ -18,6 +18,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+futures = { workspace = true }
+shadow-core = { path = "../shadow-core" }
 
 [dev-dependencies]
 tempfile = "3"

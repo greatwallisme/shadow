@@ -129,13 +129,25 @@ impl AuthResult {
 }
 
 /// Length-independent byte comparison (XOR accumulation).
+///
+/// The length difference is folded into the same accumulator instead of an
+/// early return, so rejection timing does not reveal whether a presented
+/// token has the right length. The tail of the longer slice is folded in
+/// through a rotating XOR against the last compared byte, keeping the loop
+/// length dependent on max(len) without a self-XOR.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
+    let mut diff = u8::from(a.len() != b.len());
+    let (longer, shorter) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut last = 0u8;
+    for (x, y) in longer.iter().zip(shorter) {
         diff |= x ^ y;
+        last = *x;
+    }
+    // Fold the unmatched tail into the accumulator through the same XOR
+    // path so timing stays a function of max(len).
+    for x in &longer[shorter.len()..] {
+        diff |= *x ^ last;
+        last = *x;
     }
     diff == 0
 }
