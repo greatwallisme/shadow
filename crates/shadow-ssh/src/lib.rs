@@ -139,17 +139,9 @@ impl SshSession {
             .request_identities()
             .await
             .map_err(|e| SshError::Auth(format!("agent identities: {e}")))?;
-        let Some(identity) = identities.first() else {
+        if identities.is_empty() {
             return Err(SshError::Auth("agent holds no identities".to_owned()));
-        };
-        // The server challenge is signed by the agent; we only present the
-        // public half (certificates authenticate through their own path).
-        let public_key = match identity {
-            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key.clone(),
-            russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
-                russh::keys::PublicKey::from(certificate.public_key().clone())
-            }
-        };
+        }
 
         let config = Arc::new(client::Config::default());
         let addr = (host.host.as_str(), host.port);
@@ -162,21 +154,38 @@ impl SshSession {
             Ok(Err(e)) => return Err(SshError::Connect(e.to_string())),
             Err(_) => return Err(SshError::Timeout),
         };
-        // `AgentClient` implements `Signer`: the server's challenge is
-        // forwarded to the agent, which signs with the held private key.
-        let result = handle
-            .authenticate_publickey_with(host.user.clone(), public_key, None, &mut agent)
-            .await
-            .map_err(|e| SshError::Auth(format!("agent sign: {e}")))?;
-        match result {
-            russh::client::AuthResult::Success => Ok(Self {
-                handle: Mutex::new(handle),
-                host,
-            }),
-            russh::client::AuthResult::Failure { .. } => Err(SshError::Auth(
-                "agent identity rejected by server".to_owned(),
-            )),
+        // Try every identity in order (OpenSSH semantics): a server that
+        // rejects the first key may accept the second. `AgentClient`
+        // implements `Signer`: the challenge is forwarded to the agent,
+        // which signs with the held private key.
+        let mut last_rejection = String::from("agent identity rejected by server");
+        for identity in &identities {
+            // The server challenge is signed by the agent; we only present
+            // the public half (certificates authenticate through their own
+            // path).
+            let public_key = match identity {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key.clone(),
+                russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                    russh::keys::PublicKey::from(certificate.public_key().clone())
+                }
+            };
+            let result = handle
+                .authenticate_publickey_with(host.user.clone(), public_key, None, &mut agent)
+                .await;
+            match result {
+                Ok(russh::client::AuthResult::Success) => {
+                    return Ok(Self {
+                        handle: Mutex::new(handle),
+                        host,
+                    });
+                }
+                Ok(russh::client::AuthResult::Failure { .. }) => {
+                    "agent identities rejected by server".clone_into(&mut last_rejection);
+                }
+                Err(e) => return Err(SshError::Auth(format!("agent sign: {e}"))),
+            }
         }
+        Err(SshError::Auth(last_rejection))
     }
 
     /// Shared authenticated-connect path for key-file auth.
@@ -279,35 +288,51 @@ impl SshSession {
     /// Writes a string to a remote file through stdin, then reads it back
     /// to verify the round-trip.
     ///
+    /// The channel is split so stdin writes and remote output drain
+    /// concurrently: a remote pipeline that writes more than the channel
+    /// window before consuming all of stdin would otherwise deadlock both
+    /// sides until the exec deadline.
+    ///
     /// # Errors
     ///
     /// Propagates [`SshError::Exec`] on pipeline failure or verification
     /// mismatch.
     pub async fn write_file(&self, path: &str, contents: &str) -> Result<(), SshError> {
         let handle = self.handle.lock().await;
-        let mut channel = handle
+        let channel = handle
             .channel_open_session()
             .await
             .map_err(|e| SshError::Exec(e.to_string()))?;
         let pipeline = format!("cat > {}", shell_quote(path));
-        channel
+        let (mut reader, writer_half) = channel.split();
+        writer_half
             .exec(true, pipeline.as_bytes().to_vec())
             .await
             .map_err(|e| SshError::Exec(e.to_string()))?;
-        let mut writer = channel.make_writer();
-        writer
-            .write_all(contents.as_bytes())
-            .await
-            .map_err(|e| SshError::Exec(format!("stdin write: {e}")))?;
-        writer
-            .shutdown()
-            .await
-            .map_err(|e| SshError::Exec(format!("stdin close: {e}")))?;
-        drop(writer);
+        let writer = writer_half.make_writer();
+
+        let contents_bytes = contents.as_bytes().to_owned();
+        let write_task = tokio::spawn(async move {
+            let mut writer = writer;
+            let outcome = async {
+                writer
+                    .write_all(&contents_bytes)
+                    .await
+                    .map_err(|e| format!("stdin write: {e}"))?;
+                writer
+                    .shutdown()
+                    .await
+                    .map_err(|e| format!("stdin close: {e}"))
+            }
+            .await;
+            drop(writer);
+            outcome
+        });
+
         let mut status = None;
         let drain = tokio::time::timeout(EXEC_TIMEOUT, async {
             loop {
-                match channel.wait().await {
+                match reader.wait().await {
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         status = Some(exit_status as i32);
                     }
@@ -316,16 +341,18 @@ impl SshSession {
                 }
             }
         });
-        match drain.await {
-            Ok(()) => {}
-            Err(_) => return Err(SshError::Timeout),
+        let (drain_result, write_result) = tokio::join!(drain, write_task);
+        if drain_result.is_err() {
+            return Err(SshError::Timeout);
         }
+        write_result
+            .map_err(|e| SshError::Exec(format!("stdin write task: {e}")))?
+            .map_err(|e| SshError::Exec(format!("stdin write: {e}")))?;
         if status != Some(0) {
             return Err(SshError::Exec(format!(
                 "write to {path} failed with status {status:?}"
             )));
         }
-        drop(channel);
         drop(handle);
         // Round-trip verification: read back and compare.
         let verify = self.read_file(path).await?;
@@ -367,24 +394,13 @@ pub fn ssh_error_event(seq: u64, turn_id: &str, error: &SshError) -> Event {
 
 /// Redacts password-shaped secrets from a string before it may enter any
 /// log (contract 030: no password plaintext on disk or in session logs).
+///
+/// Delegates to the workspace-wide redaction (`shadow-audit`): every
+/// occurrence of every sensitive key is replaced in one pass, so SSH logs
+/// and audit records can never disagree on what counts as a secret.
 #[must_use]
 pub fn redact_passwords(text: &str) -> String {
-    const KEYS: [&str; 3] = ["password", "passwd", "passphrase"];
-    let mut out = text.to_owned();
-    for key in KEYS {
-        for sep in ["=", ": "] {
-            let needle = format!("{key}{sep}");
-            if let Some(pos) = out.find(&needle) {
-                let rest_start = pos + needle.len();
-                let rest = &out[rest_start..];
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                if end > 0 {
-                    out = format!("{}<redacted>{}", &out[..rest_start], &rest[end..]);
-                }
-            }
-        }
-    }
-    out
+    shadow_audit::sanitize_text(text)
 }
 
 /// Opens the platform agent client (Unix: `SSH_AUTH_SOCK` UDS).

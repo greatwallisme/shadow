@@ -47,12 +47,14 @@ async fn test_ssh_connect_failure() {
 
     // The error surfaces as a session event.
     let event = ssh_error_event(1, "t-1", &err);
-    match &event.kind {
-        EventKind::Error { kind, message } => {
-            assert_eq!(kind, "ssh");
-            assert!(!message.is_empty());
-        }
-        _other => panic!("expected error event"),
+    assert!(
+        matches!(&event.kind, EventKind::Error { .. }),
+        "expected error event, got {:?}",
+        event.kind
+    );
+    if let EventKind::Error { kind, message } = &event.kind {
+        assert_eq!(kind, "ssh");
+        assert!(!message.is_empty());
     }
 }
 
@@ -86,10 +88,12 @@ async fn test_key_agent_forwarding() {
     // Live target, when provided: agent auth must succeed without a
     // password (zero-install contract).
     if let Some(host) = target_from_env() {
-        match SshSession::connect_with_agent(host).await {
-            Ok(_session) => {} // authenticated without any password
-            Err(e) => panic!("agent auth failed: {e}"),
-        }
+        let outcome = SshSession::connect_with_agent(host).await;
+        assert!(
+            outcome.is_ok(),
+            "agent auth must succeed without a password: {:?}",
+            outcome.err()
+        );
     }
 }
 
@@ -148,6 +152,15 @@ fn test_password_not_persisted() {
     assert!(!redacted.contains("hunter2"));
     assert!(!redacted.contains("open-sesame"));
     assert!(redacted.contains("<redacted>"));
+
+    // EVERY occurrence is redacted, not just the first per key (the
+    // workspace-shared sanitizer loops with a cursor; a first-only pass
+    // would leak the second secret).
+    let repeated = "password=a password=b password=c";
+    let redacted = redact_passwords(repeated);
+    assert!(!redacted.contains("=a"), "first secret redacted");
+    assert!(!redacted.contains("=b"), "second secret redacted");
+    assert!(!redacted.contains("=c"), "third secret redacted");
 
     // And error messages never embed the (nonexistent) password either.
     let event = ssh_error_event(1, "t", &SshError::Auth("key rejected".to_owned()));

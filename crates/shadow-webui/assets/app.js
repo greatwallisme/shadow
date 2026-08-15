@@ -47,10 +47,20 @@
       } catch (err) {
         return;
       }
+      // Frames carry the discriminator at the top level (`type`) and the
+      // payload nested under `kind` (the protocol Event shape).
+      var kind = event.kind || {};
       if (event.type === "text_delta") {
-        appendEvent("assistant", event.text);
+        appendEvent("assistant", kind.text || "");
+      } else if (event.type === "user_prompt") {
+        // The server echoes the prompt; the composer already rendered it.
       } else if (event.type === "error") {
-        appendEvent("error", event.kind + ": " + event.message);
+        appendEvent("error", (kind.kind || "error") + ": " + (kind.message || ""));
+      } else if (event.type === "suspicious_content") {
+        appendEvent(
+          "info",
+          "suspicious content from " + (kind.source || "?") + ": " + (kind.findings || []).join(", ")
+        );
       } else if (event.seq !== undefined) {
         appendEvent("info", "[" + event.seq + "] " + event.type);
       }

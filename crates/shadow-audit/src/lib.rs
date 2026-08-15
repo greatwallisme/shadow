@@ -16,8 +16,19 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use shadow_protocol::{Event, EventKind};
 
-/// Sensitive JSON keys sanitized in audit records.
-const SENSITIVE_KEYS: [&str; 6] = ["api_key", "apikey", "key", "password", "token", "secret"];
+/// Sensitive JSON keys sanitized across the workspace (audit records,
+/// session exports, SSH logs). Single source of truth: every redaction
+/// surface must agree or one of them leaks what the others hide.
+pub const SENSITIVE_KEYS: [&str; 8] = [
+    "api_key",
+    "apikey",
+    "key",
+    "password",
+    "passwd",
+    "passphrase",
+    "token",
+    "secret",
+];
 
 /// One sanitized audit record.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

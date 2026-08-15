@@ -20,5 +20,6 @@ pub mod tools;
 
 pub use agent::{AgentLoop, Clock, ControlCommand, LoopError, SystemClock};
 pub use tools::{
-    InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
+    InterruptBehavior, PermissionGate, PolicyGate, Tool, ToolContext, ToolDefinition, ToolError,
+    ToolOutput, ToolRegistry,
 };

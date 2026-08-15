@@ -16,6 +16,7 @@ async fn test_sandbox_escape_rejected() {
         mode: Mode::Bubblewrap,
         writable: vec![workspace()],
         readonly: vec![],
+        image: None,
         no_approve: false,
     };
     // Init succeeds only when bwrap exists; the boundary check itself is
@@ -101,13 +102,26 @@ async fn test_tool_routed_to_isolation() {
         mode: Mode::Container,
         writable: vec![workspace()],
         readonly: vec![],
+        image: Some("alpine:3".to_owned()),
         no_approve: false,
     };
     match Sandbox::init(config).await {
         Ok(sandbox) => {
             let wrapped = sandbox.wrap_command("ls");
-            assert_eq!(wrapped[0], "podman");
+            assert!(
+                wrapped[0] == "podman" || wrapped[0] == "docker",
+                "routes through a container runtime"
+            );
             assert!(wrapped.contains(&"--network=none".to_owned()));
+            // The image reference precedes the tool argv.
+            let image_pos = wrapped
+                .iter()
+                .position(|a| a == "alpine:3")
+                .expect("image referenced");
+            let ls_pos = wrapped.iter().position(|a| a == "ls").expect("tool argv");
+            assert!(image_pos < ls_pos);
+            // The workspace is volume-mounted into the container.
+            assert!(wrapped.iter().any(|a| a.starts_with("/workspace/project:")));
             // Isolated: boundary enforced.
             assert!(matches!(
                 sandbox.check_path(&PathBuf::from("/root/.ssh")),
@@ -143,9 +157,32 @@ async fn test_sandbox_toggle() {
 
 #[tokio::test]
 async fn test_sandbox_init_failure() {
+    // Container mode without an image is a config error before any runtime
+    // probe: init must fail explicitly, never fall back to local.
+    let no_image = SandboxConfig {
+        mode: Mode::Container,
+        ..SandboxConfig::default()
+    };
+    let err = Sandbox::init(no_image).await;
+    assert!(
+        matches!(&err, Err(Error::Init(msg)) if msg.contains("image")),
+        "missing image must be an explicit init error, got {err:?}"
+    );
+
+    // Relative mount paths are rejected before bwrap runs (bwrap --bind
+    // requires absolute paths; failing at init surfaces the cause).
+    let relative = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![PathBuf::from("relative/workspace")],
+        ..SandboxConfig::default()
+    };
+    let err = Sandbox::init(relative).await;
+    assert!(
+        matches!(&err, Err(Error::Init(msg)) if msg.contains("absolute")),
+        "relative mount must be an explicit init error, got {err:?}"
+    );
+
     // bwrap/container unavailable: init_error, never silent downgrade.
-    // Bubblewrap on a host without it is the canonical case; we force it
-    // with a mode whose backend cannot exist (PATH-scoped check fails).
     let config = SandboxConfig {
         mode: Mode::Bubblewrap,
         ..SandboxConfig::default()
@@ -158,11 +195,32 @@ async fn test_sandbox_init_failure() {
     if !podman_or_docker_on_host() {
         let config = SandboxConfig {
             mode: Mode::Container,
+            image: Some("alpine:3".to_owned()),
             ..SandboxConfig::default()
         };
         let err = Sandbox::init(config).await;
         assert!(matches!(err, Err(Error::Init(_))));
     }
+}
+
+#[tokio::test]
+async fn test_local_direct_stderr_combined() {
+    // `run` reports combined stdout + stderr so backend failures stay
+    // diagnosable even when the failure only lands on stderr.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let outcome = sandbox
+        .run(&[
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo out; echo err 1>&2".to_owned(),
+        ])
+        .await
+        .expect("local exec");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(outcome.output.contains("out"));
+    assert!(outcome.output.contains("err"), "stderr must be combined");
 }
 
 fn bwrap_on_host() -> bool {

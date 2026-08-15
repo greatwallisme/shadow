@@ -1,0 +1,50 @@
+//! Contract 034: the frozen CLI snapshot must match the LIVE clap surface.
+//!
+//! The `shadow-contract` snapshot is only meaningful when compared against
+//! the real command registry — comparing it to itself would be a tautology.
+//! This test extracts the live surface from `clap::CommandFactory` and runs
+//! the contract regression against it.
+
+use clap::CommandFactory;
+use shadow_cli::Cli;
+use shadow_contract::{CliCommand, cli_surface, regression_report};
+
+/// Extracts the live CLI surface from the clap command tree.
+fn live_surface() -> shadow_contract::CliContract {
+    let command = Cli::command();
+    let mut commands = Vec::new();
+    for sub in command.get_subcommands() {
+        let name = sub.get_name().to_owned();
+        if name == "help" {
+            continue;
+        }
+        let flags = sub
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(|long| format!("--{long}"))
+            .collect();
+        commands.push(CliCommand { name, flags });
+    }
+    let global_flags = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_long())
+        .map(|long| format!("--{long}"))
+        .collect();
+    shadow_contract::CliContract {
+        snapshot_version: 1,
+        global_flags,
+        commands,
+    }
+}
+
+#[test]
+fn test_cli_contract_matches_live_surface() {
+    let frozen = cli_surface();
+    let live = live_surface();
+    let report = regression_report(&frozen, &live);
+    assert!(
+        report.compatible,
+        "live CLI drifted from the frozen contract: {:?}",
+        report.drift
+    );
+}

@@ -203,17 +203,35 @@ impl SessionStore {
     }
 
     /// Loads a session and its full event stream, migrating the schema version
-    /// as needed. Fork children include their parent prefix.
+    /// as needed (contract 034: older files migrate forward automatically,
+    /// newer files are rejected). Fork children include their parent prefix.
     ///
     /// # Errors
     ///
     /// Returns an error for unknown, corrupt or too-new sessions.
     pub fn load(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
         let (header, events) = self.read_session(session_id)?;
+        // Run the header through the contract migration so a v0 file
+        // normalizes to the current schema (model defaulted, version
+        // bumped) instead of loading with stale fields.
+        let line = header_line_of(&header);
+        let migrated =
+            shadow_contract::migrate_header(&line).map_err(|e| SessionError::Corrupt {
+                path: self.session_path(session_id),
+                detail: e.to_string(),
+            })?;
+        let migrated_line =
+            serde_json::to_string(&migrated.header).map_err(|e| SessionError::Corrupt {
+                path: self.session_path(session_id),
+                detail: e.to_string(),
+            })?;
         Ok(LoadedSession {
-            header,
+            header: parse_header(&migrated_line).map_err(|detail| SessionError::Corrupt {
+                path: self.session_path(session_id),
+                detail,
+            })?,
             events,
-            migrated: Vec::new(),
+            migrated: migrated.applied,
         })
     }
 
@@ -371,6 +389,12 @@ impl SessionStore {
     }
 }
 
+/// Serializes a parsed header back to its JSON line form so the contract
+/// migration can run on it (migration operates on the raw header JSON).
+fn header_line_of(header: &SessionHeader) -> String {
+    serde_json::to_string(header).unwrap_or_else(|_| String::new())
+}
+
 /// Serializes a header line, embedding the fork point when forking.
 fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
     let mut line = serde_json::to_string(header).expect("header serializes");
@@ -450,22 +474,9 @@ fn redact_event(event: &Event) -> Event {
 
 /// Walks a JSON value and replaces sensitive keys with a redaction marker.
 fn redact_value(value: &Value) -> Value {
-    const SENSITIVE_KEYS: [&str; 5] = ["api_key", "apikey", "password", "token", "secret"];
-    match value {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if SENSITIVE_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-                    out.insert(k.clone(), Value::String("<redacted>".to_owned()));
-                } else {
-                    out.insert(k.clone(), redact_value(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
-        other => other.clone(),
-    }
+    // Single workspace-wide redaction (shadow-audit): session exports and
+    // audit records must agree on what counts as a sensitive key.
+    shadow_audit::sanitize_value(value)
 }
 
 #[cfg(test)]
@@ -588,6 +599,34 @@ mod tests {
             shadow_protocol::CURRENT_SESSION_VERSION
         );
         assert_eq!(loaded.events.len(), 1);
+    }
+
+    #[test]
+    fn test_v0_file_loads_through_migration() {
+        // A REAL v0 file (no `model` field, version 0) must load through the
+        // contract migration: model defaults, version bumps, events survive.
+        // Guards against the migration being wired only on paper (the load
+        // path must reject nothing the contract promises to migrate).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "0198c0de-0000-7000-8000-000000000001";
+        let path = store.session_path(id);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let v0_header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":0,\"session_id\":\"{id}\",\
+             \"created_at\":\"2026-08-15T00:00:00Z\",\"parent_id\":null}}"
+        );
+        let event_line = r#"{"seq":1,"ts":"2026-08-15T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hi"}}"#;
+        std::fs::write(&path, format!("{v0_header}\n{event_line}\n")).expect("writes v0 file");
+
+        let loaded = store.load(id).expect("v0 file loads through migration");
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.header.model, "", "v0 model defaults to empty");
+        assert!(!loaded.migrated.is_empty(), "migration steps recorded");
+        assert_eq!(loaded.events.len(), 1, "events preserved verbatim");
     }
 
     #[test]

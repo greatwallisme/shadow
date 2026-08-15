@@ -42,6 +42,8 @@ pub struct SandboxConfig {
     pub writable: Vec<PathBuf>,
     /// Paths bind-mounted read-only into the sandbox.
     pub readonly: Vec<PathBuf>,
+    /// Container image used by [`Mode::Container`]; required in that mode.
+    pub image: Option<String>,
     /// `--approve`/`--no-approve` one-shot trust override: when true, every
     /// operation that would require approval is intercepted instead.
     pub no_approve: bool,
@@ -53,6 +55,7 @@ impl Default for SandboxConfig {
             mode: Mode::LocalDirect,
             writable: Vec::new(),
             readonly: Vec::new(),
+            image: None,
             no_approve: bool::default(),
         }
     }
@@ -63,6 +66,8 @@ impl Default for SandboxConfig {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     config: SandboxConfig,
+    /// Container runtime selected at init (container mode only).
+    runtime: Option<&'static str>,
 }
 
 /// Sandbox errors.
@@ -99,22 +104,49 @@ impl Sandbox {
     /// this explicitly, never downgrade to [`Mode::LocalDirect`].
     pub async fn init(config: SandboxConfig) -> Result<Self, Error> {
         match config.mode {
-            Mode::LocalDirect => Ok(Self { config }),
+            Mode::LocalDirect => Ok(Self {
+                config,
+                runtime: None,
+            }),
             Mode::Bubblewrap => {
+                for path in config.writable.iter().chain(config.readonly.iter()) {
+                    if !path.is_absolute() {
+                        return Err(Error::Init(format!(
+                            "sandbox mount paths must be absolute: {}",
+                            path.display()
+                        )));
+                    }
+                }
                 if !bwrap_available().await {
                     return Err(Error::Init(
                         "bubblewrap (bwrap) is not installed on this host".to_owned(),
                     ));
                 }
-                Ok(Self { config })
+                Ok(Self {
+                    config,
+                    runtime: None,
+                })
             }
             Mode::Container => {
-                if !container_runtime_available().await {
+                let Some(image) = config.image.as_deref() else {
+                    return Err(Error::Init(
+                        "container mode requires `image` in the sandbox config".to_owned(),
+                    ));
+                };
+                if image.trim().is_empty() {
+                    return Err(Error::Init(
+                        "container mode `image` must not be empty".to_owned(),
+                    ));
+                }
+                let Some(runtime) = detect_container_runtime().await else {
                     return Err(Error::Init(
                         "no container runtime (podman/docker) found on this host".to_owned(),
                     ));
-                }
-                Ok(Self { config })
+                };
+                Ok(Self {
+                    config,
+                    runtime: Some(runtime),
+                })
             }
         }
     }
@@ -164,13 +196,32 @@ impl Sandbox {
                 cmd.push(argv0.to_owned());
                 cmd
             }
-            Mode::Container => vec![
-                "podman".to_owned(),
-                "run".to_owned(),
-                "--rm".to_owned(),
-                "--network=none".to_owned(),
-                argv0.to_owned(),
-            ],
+            Mode::Container => {
+                let mut cmd = vec![
+                    self.runtime.unwrap_or("podman").to_owned(),
+                    "run".to_owned(),
+                    "--rm".to_owned(),
+                    "--network=none".to_owned(),
+                ];
+                for path in &self.config.writable {
+                    let target = render(path);
+                    cmd.push("--volume".to_owned());
+                    cmd.push(format!("{target}:{target}:Z"));
+                }
+                for path in &self.config.readonly {
+                    let target = render(path);
+                    cmd.push("--volume".to_owned());
+                    cmd.push(format!("{target}:{target}:ro"));
+                }
+                cmd.push(
+                    self.config
+                        .image
+                        .clone()
+                        .unwrap_or_else(|| "scratch".to_owned()),
+                );
+                cmd.push(argv0.to_owned());
+                cmd
+            }
         }
     }
 
@@ -219,9 +270,18 @@ impl Sandbox {
             .output()
             .await
             .map_err(|e| Error::Exec(e.to_string()))?;
+        // Backend diagnostics (mount failures, missing image) land on stderr;
+        // keep the output combined so they reach the caller.
+        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.stderr.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
         Ok(ExecOutcome {
             exit_code: output.status.code(),
-            output: String::from_utf8_lossy(&output.stdout).into_owned(),
+            output: combined,
         })
     }
 }
@@ -243,8 +303,9 @@ async fn bwrap_available() -> bool {
 }
 
 /// True when a container runtime is present (podman preferred, docker
-/// fallback).
-async fn container_runtime_available() -> bool {
+/// fallback). Returns the found runtime's binary name through `found` so
+/// later command construction uses the same runtime the probe selected.
+async fn detect_container_runtime() -> Option<&'static str> {
     for runtime in ["podman", "docker"] {
         if Command::new(runtime)
             .arg("--version")
@@ -255,10 +316,10 @@ async fn container_runtime_available() -> bool {
             .await
             .is_ok_and(|s| s.success())
         {
-            return true;
+            return Some(runtime);
         }
     }
-    false
+    None
 }
 
 /// Applies the `--no-approve` override to a permission-mode decision.

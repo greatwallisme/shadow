@@ -48,6 +48,25 @@ pub struct PermissionVerdict {
     pub kind: PermissionKind,
 }
 
+/// Session-wide approval override (contract 032 `--no-approve`): when
+/// active, operations that would prompt (`ask`) are intercepted (denied)
+/// instead — never auto-approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NoApprove(pub bool);
+
+/// Applies the `--no-approve` override to a verdict: would-ask operations
+/// become denials; allow / deny verdicts pass through unchanged.
+#[must_use]
+pub fn apply_no_approve(verdict: PermissionVerdict, no_approve: NoApprove) -> PermissionVerdict {
+    if no_approve.0 && verdict.decision == Decision::Ask {
+        return PermissionVerdict {
+            decision: Decision::Deny,
+            kind: verdict.kind,
+        };
+    }
+    verdict
+}
+
 impl PermissionVerdict {
     /// The event `permission_kind` string for this verdict.
     #[must_use]
@@ -67,6 +86,8 @@ pub struct PermissionModel {
     rules: RuleFile,
     /// Command prefixes appended after user approval (session-scoped).
     allowlist: Vec<String>,
+    /// `--no-approve` session override: would-ask operations are denied.
+    no_approve: NoApprove,
     dangerous: Vec<Regex>,
     safe: Vec<Regex>,
     network: Vec<Regex>,
@@ -122,18 +143,34 @@ impl PermissionModel {
             policy,
             rules,
             allowlist: Vec::new(),
+            no_approve: NoApprove::default(),
             dangerous: compile(&DANGEROUS_PATTERNS),
             safe: compile(&SAFE_PATTERNS),
             network: compile(&NETWORK_PATTERNS),
         }
     }
 
+    /// Activates the `--no-approve` session override (contract 032):
+    /// would-ask operations evaluate to deny for the rest of the session.
+    pub fn set_no_approve(&mut self, no_approve: bool) {
+        self.no_approve = NoApprove(no_approve);
+    }
+
     /// Evaluates a command through the three layers.
     ///
     /// Deny rules always win; then allow rules / session allowlist; then
     /// heuristic classification; dangerous and unknown default to `ask`.
+    /// Under `--no-approve`, would-ask verdicts are intercepted as deny.
     #[must_use]
     pub fn evaluate(&self, command: &str) -> PermissionVerdict {
+        let verdict = self.evaluate_raw(command);
+        apply_no_approve(verdict, self.no_approve)
+    }
+
+    /// Evaluates without the `--no-approve` override (the raw layered
+    /// verdict, used when a caller needs to distinguish ask from deny).
+    #[must_use]
+    pub fn evaluate_raw(&self, command: &str) -> PermissionVerdict {
         if self.rules.matches_deny(command) {
             return PermissionVerdict {
                 decision: Decision::Deny,
@@ -202,6 +239,12 @@ impl PermissionModel {
         self.policy
     }
 
+    /// Whether the `--no-approve` session override is active.
+    #[must_use]
+    pub fn no_approve(&self) -> bool {
+        self.no_approve.0
+    }
+
     /// The explicit rules.
     #[must_use]
     pub fn rules(&self) -> &RuleFile {
@@ -232,6 +275,21 @@ mod tests {
 
     fn model() -> PermissionModel {
         PermissionModel::new(ApprovalPolicy::Ask, RuleFile::default())
+    }
+
+    #[test]
+    fn test_no_approve_intercepts_ask() {
+        // --no-approve intercepts would-ask operations as deny (contract
+        // 032): never prompted, never auto-approved.
+        let mut model = model();
+        assert_eq!(model.evaluate("rm -rf /").decision, Decision::Ask);
+        model.set_no_approve(true);
+        assert!(model.no_approve());
+        assert_eq!(model.evaluate("rm -rf /").decision, Decision::Deny);
+        // Allow verdicts pass through unchanged.
+        assert_eq!(model.evaluate("git status").decision, Decision::Allow);
+        // The raw verdict still distinguishes ask for callers that need it.
+        assert_eq!(model.evaluate_raw("rm -rf /").decision, Decision::Ask);
     }
 
     #[test]

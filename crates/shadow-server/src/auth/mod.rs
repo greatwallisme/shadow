@@ -24,18 +24,40 @@ pub enum TokenSource {
     Configured,
 }
 
+/// Errors from building auth state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    /// The configured token is empty; an empty token would authenticate an
+    /// empty `?token=` handshake and must not start a server.
+    #[error("configured serve token is empty")]
+    EmptyToken,
+}
+
 /// A token extracted from a WS handshake request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeToken(pub Option<String>);
 
 impl TokenAuth {
     /// Creates an auth state from an explicit token (configuration path).
-    #[must_use]
-    pub fn from_config(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-            source: TokenSource::Configured,
+    ///
+    /// Empty tokens are rejected: an empty configured token would make a
+    /// present-but-empty `?token=` handshake authenticate (empty == empty),
+    /// silently disabling authentication. Callers surface this as a
+    /// configuration error instead of starting an unauthenticated server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::EmptyToken`] when the configured token is empty
+    /// or whitespace-only.
+    pub fn from_config(token: impl Into<String>) -> Result<Self, AuthError> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(AuthError::EmptyToken);
         }
+        Ok(Self {
+            token,
+            source: TokenSource::Configured,
+        })
     }
 
     /// Generates a fresh startup token (URL-safe, 32 hex chars from a
@@ -52,6 +74,15 @@ impl TokenAuth {
     #[must_use]
     pub fn source(&self) -> TokenSource {
         self.source
+    }
+
+    /// The token value, for the one-time startup message that tells the
+    /// operator how to reach the Web UI (`?token=...`).
+    ///
+    /// Not for logging on any per-request path; the token is a credential.
+    #[must_use]
+    pub fn display_token(&self) -> &str {
+        &self.token
     }
 
     /// Constant-time token comparison; `None` (missing) or a wrong value
@@ -111,14 +142,45 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Extracts a token from a query string (`?token=...`).
 ///
-/// Returns [`None`] inside the wrapper when the parameter is absent;
-/// present-but-empty is treated as a wrong token, not a missing one.
+/// The value is percent-decoded (browser clients send the token through
+/// `encodeURIComponent`, so tokens containing escapable characters arrive
+/// encoded). Returns [`None`] inside the wrapper when the parameter is
+/// absent; present-but-empty is treated as a wrong token, not a missing one.
 #[must_use]
 pub fn token_from_query(query: &str) -> HandshakeToken {
     for pair in query.split('&') {
         if let Some(value) = pair.strip_prefix("token=") {
-            return HandshakeToken(Some(value.to_owned()));
+            return HandshakeToken(Some(percent_decode(value)));
         }
     }
     HandshakeToken(None)
+}
+
+/// Percent-decodes a query component (`+` stays literal: `encodeURIComponent`
+/// does not use it for spaces; only `%XX` escapes are expanded).
+#[must_use]
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && bytes.len() >= i + 3 {
+            let (h, l) = (bytes[i + 1], bytes[i + 2]);
+            if let Some(byte) = decode_hex_pair(h, l) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decodes one `%XX` hex pair, `None` on non-hex digits.
+fn decode_hex_pair(high: u8, low: u8) -> Option<u8> {
+    let h = (high as char).to_digit(16)?;
+    let l = (low as char).to_digit(16)?;
+    Some(((h << 4) | l) as u8)
 }

@@ -37,7 +37,7 @@ pub struct CliContract {
 pub fn cli_surface() -> CliContract {
     CliContract {
         snapshot_version: 1,
-        global_flags: vec!["--resume".to_owned()],
+        global_flags: vec!["--resume".to_owned(), "--no-approve".to_owned()],
         commands: vec![
             CliCommand {
                 name: "run".to_owned(),
@@ -79,8 +79,9 @@ pub struct RegressionReport {
 /// Compares a live CLI surface against the frozen snapshot.
 ///
 /// Drift is reported for commands added, removed, or whose flag sets
-/// changed. Additions are drift too: a new command changes the semantics
-/// surface and must go through versioned release.
+/// changed, and for global flag changes. Additions are drift too: a new
+/// command or flag changes the semantics surface and must go through
+/// versioned release.
 #[must_use]
 pub fn regression_report(frozen: &CliContract, live: &CliContract) -> RegressionReport {
     let mut drift = Vec::new();
@@ -88,6 +89,15 @@ pub fn regression_report(frozen: &CliContract, live: &CliContract) -> Regression
         drift.push(format!(
             "snapshot_version: frozen={} live={}",
             frozen.snapshot_version, live.snapshot_version
+        ));
+    }
+    let mut frozen_globals = frozen.global_flags.clone();
+    let mut live_globals = live.global_flags.clone();
+    frozen_globals.sort();
+    live_globals.sort();
+    if frozen_globals != live_globals {
+        drift.push(format!(
+            "global flags changed: frozen={frozen_globals:?} live={live_globals:?}"
         ));
     }
     let frozen_names: Vec<&str> = frozen.commands.iter().map(|c| c.name.as_str()).collect();

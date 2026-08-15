@@ -83,6 +83,31 @@ pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     fn evaluate(&self, command: &str) -> PermissionVerdict;
 }
 
+/// [`PermissionGate`] backed by the shared execution-policy model.
+///
+/// Every CLI / SDK entry point wires the same model here, so the
+/// permission pipeline (and the `--no-approve` override) is enforced on
+/// one path instead of per-caller copies.
+#[derive(Debug)]
+pub struct PolicyGate(std::sync::Arc<std::sync::RwLock<shadow_execpolicy::PermissionModel>>);
+
+impl PolicyGate {
+    /// Wraps a model.
+    #[must_use]
+    pub fn new(model: shadow_execpolicy::PermissionModel) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(model)))
+    }
+}
+
+impl PermissionGate for PolicyGate {
+    fn evaluate(&self, command: &str) -> PermissionVerdict {
+        match self.0.read() {
+            Ok(model) => model.evaluate(command),
+            Err(poisoned) => poisoned.into_inner().evaluate(command),
+        }
+    }
+}
+
 /// Runs a nested subagent turn for the `task` tool.
 pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     /// Runs one nested turn with the given prompt and returns the final text.

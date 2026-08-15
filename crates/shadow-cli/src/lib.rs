@@ -1,0 +1,233 @@
+//! `shadow` binary library surface (contract 009).
+//!
+//! Three modes share one agent core and event model:
+//! - `shadow` (bare) — interactive TUI
+//! - `shadow run "<prompt>" [--json]` — one-shot headless
+//! - `shadow rpc` — JSON-RPC 2.0 over stdio
+//! - `shadow serve --addr` — remote control server (contract 029)
+//!
+//! stdout keeps data; progress and interactive output go to stderr.
+
+pub mod interactive;
+pub mod rpc;
+pub mod run;
+pub mod serve;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+/// shadow — a lightweight agent harness.
+#[derive(Debug, Parser)]
+#[command(name = "shadow", version, about, long_about = None)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Resume an existing session by id (applies to run / interactive).
+    #[arg(long, global = true)]
+    resume: Option<String>,
+
+    /// Intercept operations that would require approval (never auto-approve;
+    /// contract 032 one-shot trust override).
+    #[arg(long, global = true)]
+    no_approve: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run a one-shot headless prompt.
+    Run {
+        /// The prompt to execute.
+        prompt: String,
+        /// Emit a structured JSON report on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Replay a recorded transcript fixture instead of calling a provider.
+        #[arg(long)]
+        fixture: Option<String>,
+    },
+    /// Serve JSON-RPC 2.0 over stdio.
+    Rpc,
+    /// Serve the remote control server (WS + Web UI, contract 029).
+    Serve {
+        /// Listen address (`127.0.0.1:0` picks an ephemeral port).
+        #[arg(long, default_value = "127.0.0.1:8917")]
+        addr: std::net::SocketAddr,
+    },
+    /// Show the effective configuration (secrets redacted).
+    Config,
+    /// Run environment / configuration health checks.
+    Doctor,
+    /// Reload configuration from disk.
+    Reload,
+}
+
+/// Writes a data line to stdout.
+pub fn out(line: impl std::fmt::Display) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+}
+
+/// Writes a progress / diagnostic line to stderr.
+pub fn err_out(line: impl std::fmt::Display) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+}
+
+/// Dispatches one parsed invocation. The binary `main` delegates here so
+/// integration tests can drive the same dispatch path.
+pub async fn dispatch(cli: Cli) -> ExitCode {
+    match cli.command {
+        None => interactive::run(cli.resume),
+        Some(Command::Run {
+            prompt,
+            json,
+            fixture,
+        }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve).await,
+        Some(Command::Rpc) => rpc::run(cli.no_approve).await,
+        Some(Command::Serve { addr }) => serve::run(addr).await,
+        Some(Command::Config) => config_cmd(),
+        Some(Command::Doctor) => doctor_cmd(),
+        Some(Command::Reload) => reload_cmd(),
+    }
+}
+
+/// Builds the shared permission model for this invocation, applying the
+/// `--no-approve` session override (contract 032).
+#[must_use]
+pub fn permission_model(no_approve: bool) -> shadow_execpolicy::PermissionModel {
+    let mut model = shadow_execpolicy::PermissionModel::default();
+    model.set_no_approve(no_approve);
+    model
+}
+
+/// Prints the effective redacted configuration.
+fn config_cmd() -> ExitCode {
+    let loader = shadow_config::ConfigLoader::system();
+    match loader.load() {
+        Ok(config) => {
+            let value = config.redacted_json();
+            let rendered = serde_json::to_string_pretty(&value).expect("config serializes");
+            out(rendered);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            err_out(format!("shadow: config error: {e}"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Runs environment / configuration health checks.
+fn doctor_cmd() -> ExitCode {
+    let mut ok = true;
+    let loader = shadow_config::ConfigLoader::system();
+    match loader.load() {
+        Ok(config) => {
+            let provider = config.default_provider().unwrap_or("deepseek");
+            out(format!("config: ok (default provider: {provider})"));
+            if config.api_key(provider).is_some() {
+                out(format!("credentials: ok ({provider} configured)"));
+            } else {
+                out(format!(
+                    "credentials: missing API key for {provider} (set env or auth file)"
+                ));
+            }
+        }
+        Err(e) => {
+            out(format!("config: error: {e}"));
+            ok = false;
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Reloads configuration from disk (contract 019 manual `/reload` path).
+///
+/// Re-validates the config layers and re-scans the skill directories,
+/// reporting the change summary and warning when the reload requires a
+/// cache-prefix rebuild (so a break is attributed, never silent).
+fn reload_cmd() -> ExitCode {
+    let loader = shadow_config::ConfigLoader::system();
+    if let Err(e) = loader.load() {
+        err_out(format!("shadow: reload failed: {e}"));
+        return ExitCode::from(2);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (skills, errors) =
+        shadow_skills::SkillLoader::new(cwd, skills_global_dir(), true).discover();
+    for error in &errors {
+        err_out(format!("shadow: skill rejected: {error}"));
+    }
+    let candidates = skills
+        .iter()
+        .map(|skill| (skill.source_path.clone(), skill.body.clone()))
+        .collect::<Vec<_>>();
+    let entries = skills
+        .iter()
+        .map(|skill| {
+            (
+                skill.name.clone(),
+                shadow_config::reload::fingerprint(
+                    format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes(),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    match shadow_config::reload::reload_skills(&entries, &candidates) {
+        Ok((_new_entries, report)) => {
+            out(report.summary_text());
+            if report.prefix_rebuild() {
+                let attributed = report.attributed().join(", ");
+                err_out(format!(
+                    "shadow: cache prefix rebuild required (changed: {attributed})"
+                ));
+            }
+            out("config reloaded");
+            if errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            err_out(format!("shadow: reload failed: {e}"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The platform global skills directory, mirroring the global config
+/// directory convention (`~/.config/shadow/skills`, platform-adjusted).
+fn skills_global_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("APPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|_| {
+                std::env::var("USERPROFILE").map(|profile| {
+                    std::path::PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Roaming")
+                })
+            })
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        base.join("shadow").join("skills")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|_| {
+                std::env::var("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+            })
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        base.join("shadow").join("skills")
+    }
+}

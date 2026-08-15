@@ -32,6 +32,7 @@ fn restore_events(
 }
 
 /// Runs the interactive mode.
+#[allow(clippy::must_use_candidate, reason = "returns a process ExitCode")]
 pub fn run(resume: Option<String>) -> ExitCode {
     let mut resumed_id = None;
     let restored = match resume {

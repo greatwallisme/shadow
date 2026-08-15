@@ -20,6 +20,8 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+shadow-contract = { path = "../shadow-contract" }
+shadow-audit = { path = "../shadow-audit" }
 
 [lints]
 workspace = true

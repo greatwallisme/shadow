@@ -137,11 +137,20 @@ pub enum ClientMessage {
 }
 
 /// Server-to-client frame: one session event per frame.
+///
+/// The event serializes with its `kind` object nested (the protocol
+/// `Event` shape); the frame additionally flattens the event envelope so
+/// browser clients can switch on a top-level `type` field without walking
+/// into `kind` (contract 029: the JSON frame shape is the client contract).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerFrame {
-    /// Envelope fields of the event (seq / ts / turn_id / type ...).
+    /// Envelope fields of the event (seq / ts / turn_id).
     #[serde(flatten)]
     pub event: Event,
+    /// The event's `type` discriminator at the frame top level
+    /// (`text_delta`, `error`, ...), mirrored from the nested kind.
+    #[serde(rename = "type")]
+    pub type_name: String,
 }
 
 /// Drives one authenticated WS connection.
@@ -156,6 +165,9 @@ pub struct ServerFrame {
 /// with an `error` event entering the stream first (contract 029
 /// `invalid ws frame`); the server keeps serving other connections.
 async fn ws_session(mut socket: WebSocket) {
+    // Session-wide monotonic event counter: `seq` documents append order
+    // within the session (HLD §2.2), so it never restarts per message.
+    let mut seq: u64 = 0;
     while let Some(frame) = socket.recv().await {
         let frame = match frame {
             Ok(frame) => frame,
@@ -169,9 +181,9 @@ async fn ws_session(mut socket: WebSocket) {
                 let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
-                        let events = turn_events(&text);
+                        let events = turn_events(&mut seq, &text);
                         for event in events {
-                            let Ok(line) = serde_json::to_string(&event) else {
+                            let Ok(line) = serde_json::to_string(&ServerFrame::from(event)) else {
                                 continue;
                             };
                             if socket.send(Message::Text(line.into())).await.is_err() {
@@ -216,23 +228,44 @@ async fn emit_error(socket: &mut WebSocket, kind: &str, message: &str) {
             message: message.to_owned(),
         },
     };
-    if let Ok(line) = serde_json::to_string(&event) {
+    if let Ok(line) = serde_json::to_string(&ServerFrame::from(event)) {
         let _ = socket.send(Message::Text(line.into())).await;
+    }
+}
+
+impl From<Event> for ServerFrame {
+    fn from(event: Event) -> Self {
+        let type_name = event.kind.type_name().to_owned();
+        Self { event, type_name }
     }
 }
 
 /// Builds the streamed reply events for one user message.
 ///
-/// In the v1 transport the server echoes the user prompt and streams the
-/// turn's text deltas; the full agent loop wiring arrives with the SDK
-/// session driver (the transport contract — JSON `Event` frames — is what
-/// clients depend on).
-fn turn_events(text: &str) -> Vec<Event> {
+/// In the v1 transport the server emits the turn lifecycle in protocol
+/// order — `turn_started` first, then the user-prompt echo and the text
+/// deltas — with `seq` allocated from the session-wide counter. The full
+/// agent loop wiring arrives with the SDK session driver (the transport
+/// contract — JSON `Event` frames — is what clients depend on).
+fn turn_events(seq: &mut u64, text: &str) -> Vec<Event> {
     let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
     let now = chrono::Utc::now();
+    let mut next = || {
+        *seq += 1;
+        *seq
+    };
     vec![
         Event {
-            seq: 1,
+            seq: next(),
+            ts: now,
+            turn_id: turn_id.clone(),
+            kind: shadow_protocol::EventKind::TurnStarted {
+                model: "transport-echo".to_owned(),
+                provider: "builtin".to_owned(),
+            },
+        },
+        Event {
+            seq: next(),
             ts: now,
             turn_id: turn_id.clone(),
             kind: shadow_protocol::EventKind::UserPrompt {
@@ -240,21 +273,12 @@ fn turn_events(text: &str) -> Vec<Event> {
             },
         },
         Event {
-            seq: 2,
+            seq: next(),
             ts: now,
             turn_id: turn_id.clone(),
             kind: shadow_protocol::EventKind::TextDelta {
                 index: 0,
                 text: text.to_owned(),
-            },
-        },
-        Event {
-            seq: 3,
-            ts: now,
-            turn_id,
-            kind: shadow_protocol::EventKind::TurnStarted {
-                model: String::new(),
-                provider: String::new(),
             },
         },
     ]

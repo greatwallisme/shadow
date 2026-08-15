@@ -6,13 +6,17 @@ use std::net::SocketAddr;
 use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
 use shadow_protocol::Event;
-use shadow_server::auth::{HandshakeToken, TokenAuth, TokenSource, token_from_query};
+use shadow_server::auth::{AuthError, HandshakeToken, TokenAuth, TokenSource, token_from_query};
 use shadow_server::{ServeState, router};
 use shadow_webui::WebAssets;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+fn configured(token: &str) -> TokenAuth {
+    TokenAuth::from_config(token).expect("valid configured token")
+}
 
 fn state_with(auth: TokenAuth) -> ServeState {
     ServeState {
@@ -41,7 +45,7 @@ fn http() -> reqwest::Client {
 async fn test_serve_listens_on_addr() {
     // `shadow serve --addr 127.0.0.1:<ephemeral>` equivalent: the port is
     // in listening state (TCP connect + HTTP health check succeed).
-    let addr = spawn_server(TokenAuth::from_config("t")).await;
+    let addr = spawn_server(configured("t")).await;
     let stream = tokio::net::TcpStream::connect(addr).await;
     assert!(stream.is_ok(), "port must accept connections");
     let health = http()
@@ -54,7 +58,7 @@ async fn test_serve_listens_on_addr() {
 
 #[tokio::test]
 async fn test_ws_bidirectional_streaming() {
-    let addr = spawn_server(TokenAuth::from_config("sekret")).await;
+    let addr = spawn_server(configured("sekret")).await;
     let url = format!("ws://{addr}/ws?token=sekret");
     let req = url.into_client_request().expect("request builds");
     let (mut ws, _resp) = connect_async(req).await.expect("ws connect");
@@ -64,21 +68,46 @@ async fn test_ws_bidirectional_streaming() {
     .await
     .expect("send");
 
-    // The reply is the event stream: user_prompt echo, text_delta, turn
-    // bookkeeping. Frames arrive continuously, one event per frame.
+    // The reply is the event stream: turn_started, user_prompt echo,
+    // text_delta. Frames arrive continuously, one event per frame.
     let mut saw_text_delta = false;
+    let mut last_seq = 0;
     for _ in 0..3 {
         let Some(Ok(frame)) = ws.next().await else {
             break;
         };
         if let Message::Text(text) = frame {
-            let event: Event = serde_json::from_str(&text).expect("event frame is json");
-            if event.kind.type_name() == "text_delta" {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).expect("event frame is json");
+            // Browser contract: the discriminator lives at the frame top
+            // level AND the payload nests under `kind` (app.js reads both).
+            let top_type = value["type"].as_str().expect("top-level type");
+            let nested_type = value["kind"]["type"].as_str().expect("nested kind type");
+            assert_eq!(top_type, nested_type, "mirrored discriminator");
+            let seq = value["seq"].as_u64().expect("seq");
+            assert!(seq > last_seq, "seq monotonic across the session");
+            last_seq = seq;
+            if top_type == "text_delta" {
                 saw_text_delta = true;
             }
+            let event: Event = serde_json::from_str(&text).expect("frame parses as Event");
+            let _ = event;
         }
     }
     assert!(saw_text_delta, "must receive a text_delta event");
+    // A second message continues the session-wide seq (never restarts).
+    ws.send(Message::text(r#"{"type":"user_input","text":"again"}"#))
+        .await
+        .expect("second send");
+    let Some(Ok(Message::Text(text))) = ws.next().await else {
+        panic!("second turn must stream");
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
+    let seq = value["seq"].as_u64().expect("seq");
+    assert!(
+        seq > last_seq,
+        "seq continues across messages: {seq} <= {last_seq}"
+    );
     let _ = ws.close(None).await;
 }
 
@@ -88,7 +117,7 @@ async fn test_webui_remote_drive() {
     // it. Fetching the served page and exchanging events over the socket
     // proves the remote-drive loop end to end (a headless stand-in for
     // the browser: same GET + same WS frames the JS issues).
-    let addr = spawn_server(TokenAuth::from_config("ui")).await;
+    let addr = spawn_server(configured("ui")).await;
 
     // 1. UI page is served with the embedded document.
     let page = http()
@@ -124,7 +153,7 @@ async fn test_webui_remote_drive() {
 #[tokio::test]
 async fn test_webui_asset_load_failure() {
     // A missing asset path answers 404; the server keeps serving.
-    let addr = spawn_server(TokenAuth::from_config("t")).await;
+    let addr = spawn_server(configured("t")).await;
     let missing = http()
         .get(format!("http://{addr}/nope.js"))
         .send()
@@ -142,7 +171,7 @@ async fn test_webui_asset_load_failure() {
 
 #[tokio::test]
 async fn test_unauthenticated_handshake_rejected() {
-    let addr = spawn_server(TokenAuth::from_config("right")).await;
+    let addr = spawn_server(configured("right")).await;
 
     // Wrong token: the WS upgrade is refused (401 before upgrade).
     let wrong = format!("ws://{addr}/ws?token=wrong");
@@ -161,7 +190,7 @@ async fn test_unauthenticated_handshake_rejected() {
 
 #[tokio::test]
 async fn test_invalid_ws_frame() {
-    let addr = spawn_server(TokenAuth::from_config("t")).await;
+    let addr = spawn_server(configured("t")).await;
     let url = format!("ws://{addr}/ws?token=t");
     let req = url.into_client_request().expect("request builds");
     let (mut ws, _resp) = connect_async(req).await.expect("ws connect");
@@ -192,7 +221,7 @@ async fn test_invalid_ws_frame() {
 
 #[test]
 fn test_valid_token_handshake() {
-    let auth = TokenAuth::from_config("abc");
+    let auth = configured("abc");
     assert!(
         auth.verify(&HandshakeToken(Some("abc".to_owned())))
             .is_authenticated()
@@ -202,7 +231,7 @@ fn test_valid_token_handshake() {
 
 #[test]
 fn test_invalid_token_rejected() {
-    let auth = TokenAuth::from_config("abc");
+    let auth = configured("abc");
     let result = auth.verify(&HandshakeToken(Some("nope".to_owned())));
     assert!(!result.is_authenticated());
     assert_eq!(result.rejection_status(), 401);
@@ -213,10 +242,32 @@ fn test_missing_token_rejected() {
     let auth = TokenAuth::generate();
     let result = auth.verify(&HandshakeToken(None));
     assert!(!result.is_authenticated());
+    // An empty configured token never builds an auth state: present-but-empty
+    // handshakes cannot authenticate against a vacuous token.
+    assert!(matches!(
+        TokenAuth::from_config(""),
+        Err(AuthError::EmptyToken)
+    ));
+    assert!(matches!(
+        TokenAuth::from_config("   "),
+        Err(AuthError::EmptyToken)
+    ));
     assert_eq!(result.rejection_status(), 401);
     // Query without a token parameter extracts to None.
     assert_eq!(token_from_query("foo=1&bar=2"), HandshakeToken(None));
     // Generated tokens round-trip through the query extraction.
     let extracted = token_from_query("x=1&token=gen");
     assert_eq!(extracted, HandshakeToken(Some("gen".to_owned())));
+    // Percent-encoded tokens decode before comparison: a configured token
+    // containing escapable characters still authenticates when the client
+    // sends it through encodeURIComponent.
+    let encoded = token_from_query("token=a%2Bb%3Dc");
+    assert_eq!(encoded, HandshakeToken(Some("a+b=c".to_owned())));
+    // Incomplete escapes: valid `%XX` pairs decode (even when the result is
+    // not valid UTF-8 — replacement characters surface, never an accidental
+    // match against a configured token).
+    let literal = token_from_query("token=100%25");
+    assert_eq!(literal, HandshakeToken(Some("100%".to_owned())));
+    let truncated = token_from_query("token=%E4%B8");
+    assert_eq!(truncated, HandshakeToken(Some("\u{FFFD}".to_owned())));
 }

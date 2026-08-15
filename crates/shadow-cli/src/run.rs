@@ -174,11 +174,23 @@ fn assistant_text(events: &[Event]) -> String {
 }
 
 /// Runs one prompt.
+/// Builds the tool context with the shared permission gate attached
+/// (contract 032: every entry point gates state-changing tools the same
+/// way, with the `--no-approve` override applied at model construction).
+fn gated_context(cwd: std::path::PathBuf, no_approve: bool) -> ToolContext {
+    let mut context = ToolContext::new(cwd, std::env::temp_dir());
+    context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+        crate::permission_model(no_approve),
+    )));
+    context
+}
+
 pub async fn run(
     prompt: String,
     json: bool,
     fixture: Option<String>,
     resume: Option<String>,
+    no_approve: bool,
 ) -> ExitCode {
     let config = shadow_config::ConfigLoader::system()
         .with_project_dir(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
@@ -193,7 +205,7 @@ pub async fn run(
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let context = Arc::new(gated_context(cwd, no_approve));
     let mut agent = AgentLoop::new(Arc::clone(&provider), registry, context);
     let store = session_store();
     let mut persisted = true;

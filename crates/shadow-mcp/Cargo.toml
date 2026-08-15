@@ -25,6 +25,7 @@ futures = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+shadow-sanitize = { path = "../shadow-sanitize" }
 
 [lints]
 workspace = true

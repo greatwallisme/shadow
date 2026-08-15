@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::out;
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
-pub async fn run() -> ExitCode {
+pub async fn run(no_approve: bool) -> ExitCode {
     let config = shadow_config::ConfigLoader::system()
         .with_project_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .load()
@@ -27,7 +27,12 @@ pub async fn run() -> ExitCode {
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+    let mut context = ToolContext::new(cwd, std::env::temp_dir());
+    // Same permission gate as `run` (contract 032: one shared pipeline).
+    context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+        crate::permission_model(no_approve),
+    )));
+    let context = Arc::new(context);
     let mut agent = AgentLoop::new(provider, registry, context);
 
     let stdin = tokio::io::stdin();

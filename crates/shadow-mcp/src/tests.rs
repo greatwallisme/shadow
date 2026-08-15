@@ -17,6 +17,14 @@ fn test_untrusted_server_sanitized() {
     assert!(!cleaned.contains('\u{0000}'), "NUL stripped");
     assert!(cleaned.contains("hello"), "visible text preserved");
     assert!(cleaned.contains("world"));
+
+    // Contract 033 layers: invisible Unicode (tag characters, bidi
+    // overrides) is stripped before the boundary wrap.
+    let hidden = "safe\u{E_0052}\u{E_004D}\u{202E}text";
+    let cleaned = sanitize_for_context(hidden);
+    assert!(!cleaned.contains('\u{E_0052}'), "tag chars stripped");
+    assert!(!cleaned.contains('\u{202E}'), "bidi override stripped");
+    assert!(cleaned.contains("safetext"), "visible text preserved");
 }
 
 #[tokio::test]

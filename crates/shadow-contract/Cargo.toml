@@ -17,11 +17,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
-shadow-rollout = { path = "../shadow-rollout" }
 
 [dev-dependencies]
 chrono = { workspace = true }
-tempfile = "3"
 
 [lints]
 workspace = true

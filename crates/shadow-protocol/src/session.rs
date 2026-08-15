@@ -32,6 +32,8 @@ pub struct SessionHeader {
     pub created_at: DateTime<Utc>,
     /// Parent session id when this session is a fork/branch.
     pub parent_id: Option<String>,
+    /// Model name; defaulted during v0 -> v1 migration (older headers lack it).
+    #[serde(default)]
     pub model: String,
 }
 

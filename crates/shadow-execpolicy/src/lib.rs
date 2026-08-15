@@ -14,7 +14,8 @@ pub mod rules;
 pub mod security;
 
 pub use model::{
-    ApprovalPolicy, Classification, Decision, PermissionKind, PermissionModel, PermissionVerdict,
+    ApprovalPolicy, Classification, Decision, NoApprove, PermissionKind, PermissionModel,
+    PermissionVerdict, apply_no_approve,
 };
 pub use rules::{NetworkRule, RuleFile};
 pub use security::{SecurityKey, SecurityKeyPolicy};

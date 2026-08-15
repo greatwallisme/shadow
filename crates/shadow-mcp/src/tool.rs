@@ -15,12 +15,16 @@ use crate::protocol::McpToolInfo;
 /// Data-boundary marker wrapping sanitized untrusted MCP content.
 pub const DATA_BOUNDARY: &str = "<mcp-data>";
 
-/// Sanitizes untrusted server content: strips control characters (keeping the
-/// safe whitespace set) and wraps it in a data-boundary marker so it is
-/// injected as data, never as instructions (contract 012 安全边界).
+/// Sanitizes untrusted server content (contracts 012 + 033): strips
+/// invisible / deceptive Unicode (tag characters, bidi overrides, ...),
+/// replaces residual control characters with spaces (keeping the safe
+/// whitespace set) and wraps the result in the data-boundary marker so it
+/// is injected as data, never as instructions.
 #[must_use]
 pub fn sanitize_for_context(text: &str) -> String {
-    let cleaned: String = text
+    let stripped = shadow_sanitize::strip_invisible(text);
+    let cleaned: String = stripped
+        .clean
         .chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
@@ -112,7 +116,22 @@ impl Tool for McpTool {
             let text = if self.trusted {
                 text
             } else {
-                sanitize_for_context(&text)
+                // Untrusted output: strip invisible Unicode and surface the
+                // findings in the wrapped text so the neutralized content
+                // is observable (contract 033) in the model context and
+                // every tool_result audit projection.
+                let report = shadow_sanitize::strip_invisible(&text);
+                let findings = report.finding_labels();
+                let cleaned = sanitize_for_context(&text);
+                if findings.is_empty() {
+                    cleaned
+                } else {
+                    format!(
+                        "[suspicious content from mcp:{}: {}]\n{cleaned}",
+                        self.server_name,
+                        findings.join(", ")
+                    )
+                }
             };
             Ok(ToolOutput::ok(text))
         })
