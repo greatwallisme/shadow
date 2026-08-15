@@ -178,7 +178,9 @@ fn assistant_text(events: &[Event]) -> String {
 /// boundary attached (contract 032: every entry point gates state-changing
 /// tools the same way, with the `--no-approve` override applied at model
 /// construction and tool execution routed through the configured sandbox).
-fn gated_context(
+/// This is the one CLI assembly factory — `run` and `rpc` both route
+/// through it so the two entry points cannot drift.
+pub(crate) fn gated_context(
     cwd: std::path::PathBuf,
     no_approve: bool,
     sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,

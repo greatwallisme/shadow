@@ -38,6 +38,7 @@ fn def(
     description: &str,
     schema: serde_json::Value,
     concurrency_safe: bool,
+    external_output: bool,
 ) -> ToolDefinition {
     ToolDefinition {
         name: name.to_owned(),
@@ -45,6 +46,7 @@ fn def(
         input_schema: schema,
         is_concurrency_safe: concurrency_safe,
         interrupt_behavior: InterruptBehavior::Cancel,
+        external_output,
     }
 }
 
@@ -66,38 +68,13 @@ fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
-/// Data-boundary marker wrapping untrusted external content (contract 033):
-/// content read from disk or command output enters the model context as
-/// data, never as instructions.
-const DATA_BOUNDARY: &str = "<external-data>";
-
 /// Sanitizes untrusted external content before it enters the model context
-/// (contract 033 工具输出防劫持): strips invisible / deceptive Unicode
-/// (tag characters, bidi overrides, ...), replaces residual control
-/// characters with spaces (keeping safe whitespace) and wraps the result in
-/// the data-boundary marker. Findings are surfaced in the wrapper so the
-/// neutralized content stays observable.
+/// (contract 033 工具输出防劫持). Delegates to the workspace-canonical
+/// pipeline in `shadow-sanitize` — the same function every other entry
+/// path (MCP results, future external-output tools) flows through, so no
+/// copy can drift.
 fn sanitize_external(text: &str) -> String {
-    let report = shadow_sanitize::strip_invisible(text);
-    let cleaned: String = report
-        .clean
-        .chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if report.finding_labels().is_empty() {
-        format!("{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}")
-    } else {
-        format!(
-            "[suspicious content stripped: {}]\n{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}",
-            report.finding_labels().join(", ")
-        )
-    }
+    shadow_sanitize::sanitize_for_model_context(text)
 }
 
 /// `read` — reads a file.
@@ -112,6 +89,7 @@ impl Tool for ReadTool {
                 "read",
                 "Read the full contents of a file.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+                true,
                 true,
             )
         })
@@ -155,6 +133,7 @@ impl Tool for LsTool {
                 "ls",
                 "List the entries of a directory.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string", "default": "." } } }),
+                true,
                 true,
             )
         })
@@ -202,6 +181,7 @@ impl Tool for GrepTool {
                 "Search a file for lines matching a regex pattern.",
                 serde_json::json!({ "type": "object", "properties": { "pattern": { "type": "string" }, "path": { "type": "string" } }, "required": ["pattern", "path"] }),
                 true,
+                true,
             )
         })
     }
@@ -247,6 +227,7 @@ impl Tool for GlobTool {
                 "Expand a glob pattern to matching paths.",
                 serde_json::json!({ "type": "object", "properties": { "pattern": { "type": "string" } }, "required": ["pattern"] }),
                 true,
+                true,
             )
         })
     }
@@ -287,6 +268,7 @@ impl Tool for EditTool {
                 "Replace an exact string occurrence in a file.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } }, "required": ["path", "old_string", "new_string"] }),
                 false,
+                false,
             )
         })
     }
@@ -315,7 +297,10 @@ impl Tool for EditTool {
                 tool: "edit".to_owned(),
                 message: format!("{}: {e}", path.display()),
             })?;
-            Ok(ToolOutput::ok(format!("edited {}", path.display())))
+            Ok(ToolOutput::ok(format!(
+                "edited {}",
+                shadow_sanitize::strip_invisible(&path.display().to_string()).clean
+            )))
         })
     }
 }
@@ -332,6 +317,7 @@ impl Tool for WriteTool {
                 "write",
                 "Write content to a file (overwrites).",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] }),
+                false,
                 false,
             )
         })
@@ -355,7 +341,10 @@ impl Tool for WriteTool {
                 tool: "write".to_owned(),
                 message: format!("{}: {e}", path.display()),
             })?;
-            Ok(ToolOutput::ok(format!("wrote {}", path.display())))
+            Ok(ToolOutput::ok(format!(
+                "wrote {}",
+                shadow_sanitize::strip_invisible(&path.display().to_string()).clean
+            )))
         })
     }
 }
@@ -372,6 +361,7 @@ impl Tool for ApplyPatchTool {
                 "apply_patch",
                 "Apply a line-oriented patch (`-` remove, `+` add) to a file.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" }, "patch": { "type": "string" } }, "required": ["path", "patch"] }),
+                false,
                 false,
             )
         })
@@ -471,6 +461,7 @@ impl Tool for BashTool {
                 "Run a shell command and capture stdout/stderr.",
                 serde_json::json!({ "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }),
                 false,
+                true,
             )
         })
     }
@@ -557,6 +548,7 @@ impl Tool for TaskTool {
                 "Run a nested subagent turn with a prompt.",
                 serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string" } }, "required": ["prompt"] }),
                 false,
+                false,
             )
         })
     }
@@ -620,6 +612,7 @@ impl Tool for TodoTool {
                 "todo",
                 "List or update the session todo list (`action` in add/remove/list).",
                 serde_json::json!({ "type": "object", "properties": { "action": { "type": "string" }, "item": { "type": "string" } }, "required": ["action"] }),
+                false,
                 false,
             )
         })

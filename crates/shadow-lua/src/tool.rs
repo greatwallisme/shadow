@@ -32,6 +32,8 @@ impl LuaTool {
             // Lua state is shared and serialized by the sandbox mutex.
             is_concurrency_safe: false,
             interrupt_behavior: InterruptBehavior::Cancel,
+            // Script output is external content (contract 033).
+            external_output: true,
         };
         Self {
             sandbox,

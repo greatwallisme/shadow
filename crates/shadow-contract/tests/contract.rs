@@ -9,9 +9,11 @@ use shadow_contract::{regression_report, upstream_regression};
 use shadow_protocol::CURRENT_SESSION_VERSION;
 
 #[test]
-fn test_cli_contract_stable() {
-    // contract_regression: the frozen snapshot must compare compatible with
-    // itself; drift in any direction must be reported.
+fn test_regression_report_detects_drift() {
+    // Regression-engine semantics: the frozen snapshot must compare
+    // compatible with itself; drift in any direction must be reported.
+    // (The lifecycle-selected freeze gate `test_cli_contract_stable` is
+    // the live-surface comparison in `shadow-cli/tests/cli_contract.rs`.)
     let frozen = cli_surface();
     let report = regression_report(&frozen, &frozen);
     assert!(report.compatible, "drift: {:?}", report.drift);
@@ -32,6 +34,24 @@ fn test_cli_contract_stable() {
     let report = regression_report(&frozen, &added);
     assert!(!report.compatible);
     assert!(report.drift.iter().any(|d| d.contains("command added")));
+}
+
+#[test]
+fn test_shipped_changelog_registered() {
+    // The change log ships with the real v1 baseline (the session v0→v1
+    // migration that exists in migrate_header), not as an empty framework:
+    // a reader asking "what broke in v1" gets the actual answer.
+    let log = shadow_contract::shipped_changelog();
+    assert_eq!(
+        log.latest_version(shadow_contract::Surface::Session),
+        CURRENT_SESSION_VERSION
+    );
+    assert!(
+        log.steps()
+            .iter()
+            .any(|s| s.change.surface == shadow_contract::Surface::Session),
+        "the shipped session migration must be registered"
+    );
 }
 
 #[test]
@@ -129,6 +149,38 @@ fn test_unknown_version_rejected() {
     .to_string();
     let err = migrate_header(&header).expect_err("future version must be rejected");
     assert!(err.to_string().contains("newer than supported"));
+}
+
+#[test]
+fn test_upstream_baseline_owners_exist_and_cover_adapters() {
+    // The baseline is only a real gate when its owner paths point at code
+    // that exists and every shipped adapter is claimed by an entry: an
+    // adapter without a baseline entry is untracked drift by definition.
+    let entries = baseline();
+    for entry in &entries {
+        let owner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(&entry.owner);
+        assert!(
+            owner.exists(),
+            "baseline owner path does not exist: {} (provider {})",
+            entry.owner,
+            entry.provider
+        );
+    }
+    let provider_src =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/shadow-provider/src");
+    let tracked: Vec<&str> = entries.iter().map(|e| e.provider.as_str()).collect();
+    for adapter in ["deepseek", "openai", "anthropic"] {
+        assert!(
+            tracked.contains(&adapter),
+            "provider adapter `{adapter}` has no upstream baseline entry"
+        );
+        assert!(
+            provider_src.join(adapter).exists(),
+            "baseline references adapter dir that is missing: {adapter}"
+        );
+    }
 }
 
 #[test]

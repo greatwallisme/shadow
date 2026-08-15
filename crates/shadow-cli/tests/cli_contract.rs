@@ -37,8 +37,12 @@ fn live_surface() -> shadow_contract::CliContract {
     }
 }
 
+/// Contract 034 freeze gate (lifecycle selector `test_cli_contract_stable`):
+/// the frozen snapshot must match the LIVE clap surface. Comparing the
+/// snapshot to itself would be a tautology — this is the enforcement the
+/// contract's 完成条件 actually promises.
 #[test]
-fn test_cli_contract_matches_live_surface() {
+fn test_cli_contract_stable() {
     let frozen = cli_surface();
     let live = live_surface();
     let report = regression_report(&frozen, &live);

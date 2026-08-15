@@ -26,9 +26,10 @@ pub enum Layer {
 /// security-sensitive key that the project layer must not override
 /// (HLD §3.3): provider credentials, telemetry and audit switches, the
 /// sandbox force flag, the auto-mode classifier, and any leaf whose name is
-/// a universally sensitive credential word (the `shadow-audit`
-/// `SENSITIVE_KEYS` single source: `password` / `token` / `secret` / ...),
-/// so config display never shows a value the audit pipeline would redact.
+/// a universally sensitive credential word — matched against the
+/// `shadow_protocol::SENSITIVE_KEYS` single source (shared with audit,
+/// rollout and ssh redaction), so config display never shows a value the
+/// audit pipeline would redact.
 #[must_use]
 pub fn is_security_key(parts: &[&str]) -> bool {
     let key = parts.join(".").to_ascii_lowercase();
@@ -42,21 +43,9 @@ pub fn is_security_key(parts: &[&str]) -> bool {
                 "api_key" | "api_key_env" | "auth_file" | "keyring"
             )
         });
-    // Keep in sync with `shadow_audit::SENSITIVE_KEYS` (single source for
-    // what counts as a secret across audit, rollout, ssh and config).
-    let sensitive_leaf = last.is_some_and(|l| {
-        matches!(
-            l.as_str(),
-            "api_key"
-                | "apikey"
-                | "key"
-                | "password"
-                | "passwd"
-                | "passphrase"
-                | "token"
-                | "secret"
-        )
-    });
+    let sensitive_leaf = last
+        .as_ref()
+        .is_some_and(|l| shadow_protocol::SENSITIVE_KEYS.contains(&l.as_str()));
     provider_credential
         || sensitive_leaf
         || key.starts_with("telemetry.")

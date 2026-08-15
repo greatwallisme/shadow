@@ -135,6 +135,25 @@ impl ChangeLog {
     }
 }
 
+/// The v1 shipped change log (contract 034): the baseline registrations the
+/// product actually carries, not an empty framework. The session v0→v1
+/// step mirrors the concrete migration in [`crate::migrate_header`].
+#[must_use]
+pub fn shipped_changelog() -> ChangeLog {
+    let mut log = ChangeLog::new();
+    // The v0→v1 session header migration really shipped (migrate_header).
+    log.register(
+        BreakingChange {
+            version: shadow_protocol::CURRENT_SESSION_VERSION,
+            surface: Surface::Session,
+            description: "session header gains schema_version + model fields".to_owned(),
+        },
+        "session: v0 files migrate forward on load (header defaults model to empty)",
+    )
+    .expect("shipped session migration registers");
+    log
+}
+
 /// Errors raised by change-log registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VersioningError {

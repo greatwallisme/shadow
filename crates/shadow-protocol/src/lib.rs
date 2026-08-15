@@ -22,3 +22,21 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// Bump whenever the on-disk schema changes and add a migration function in
 /// `shadow-rollout` (HLD §2.5).
 pub const CURRENT_SESSION_VERSION: u32 = 1;
+
+/// Universal sensitive-key leaf names (contract 031 redaction single source).
+///
+/// Every sink that can surface credential-shaped values — the audit
+/// pipeline (`shadow-audit`), the config display guard (`shadow-config`),
+/// session export (`shadow-rollout`), SSH log redaction — matches against
+/// THIS array, so no two components can drift on what counts as a secret.
+/// Keys compare ASCII-case-insensitively at the use sites.
+pub const SENSITIVE_KEYS: [&str; 8] = [
+    "api_key",
+    "apikey",
+    "key",
+    "password",
+    "passwd",
+    "passphrase",
+    "token",
+    "secret",
+];

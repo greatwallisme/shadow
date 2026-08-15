@@ -19,6 +19,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 notify = { workspace = true }
 shadow-skills = { path = "../shadow-skills" }
+shadow-protocol = { path = "../shadow-protocol" }
 
 [lints]
 workspace = true

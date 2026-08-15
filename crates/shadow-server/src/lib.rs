@@ -200,18 +200,7 @@ async fn ws_session(mut socket: WebSocket) {
                     Ok(ClientMessage::UserInput { text }) => {
                         let events = turn_events(&mut seq, &text);
                         for event in events {
-                            let Ok(line) = serde_json::to_string(&ServerFrame::from(event)) else {
-                                // A frame that cannot serialize is dropped —
-                                // loudly: silent loss would violate the
-                                // "every session event reaches the client"
-                                // contract without a trace.
-                                tracing::error!(
-                                    name: "serve.ws.frame_serialize_failed",
-                                    "event frame failed to serialize and was dropped"
-                                );
-                                continue;
-                            };
-                            if socket.send(Message::Text(line.into())).await.is_err() {
+                            if !send_event(&mut socket, event).await {
                                 return;
                             }
                         }
@@ -243,6 +232,24 @@ async fn ws_session(mut socket: WebSocket) {
     }
 }
 
+/// Sends one event as a frame. The single send path every emitted frame
+/// flows through — serialization failure is dropped loudly (silent loss
+/// would violate the "every session event reaches the client" contract),
+/// and `false` means the socket is gone.
+async fn send_event(socket: &mut WebSocket, event: Event) -> bool {
+    match serde_json::to_string(&ServerFrame::from(event)) {
+        Ok(line) => socket.send(Message::Text(line.into())).await.is_ok(),
+        Err(e) => {
+            tracing::error!(
+                name: "serve.ws.frame_serialize_failed",
+                error_message = %e,
+                "event frame failed to serialize and was dropped"
+            );
+            true
+        }
+    }
+}
+
 /// Emits an `error` event frame on the socket, drawing `seq` from the
 /// session-wide counter.
 async fn emit_error(socket: &mut WebSocket, seq: &mut u64, kind: &str, message: &str) {
@@ -256,9 +263,7 @@ async fn emit_error(socket: &mut WebSocket, seq: &mut u64, kind: &str, message: 
             message: message.to_owned(),
         },
     };
-    if let Ok(line) = serde_json::to_string(&ServerFrame::from(event)) {
-        let _ = socket.send(Message::Text(line.into())).await;
-    }
+    let _ = send_event(socket, event).await;
 }
 
 impl From<Event> for ServerFrame {

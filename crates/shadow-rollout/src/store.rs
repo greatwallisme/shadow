@@ -51,16 +51,25 @@ pub enum ExportFormat {
 }
 
 /// The on-disk session store rooted at `<project>/.shadow`.
-#[derive(Debug, Clone)]
+///
+/// Appends keep a per-session count cache (`own_events`) so consecutive
+/// appends do not rescan the whole JSONL per event (quadratic over long
+/// sessions). The cache is advisory only: a miss falls back to counting
+/// the file, so external writers to the same session stay correct.
+#[derive(Debug, Clone, Default)]
 pub struct SessionStore {
     root: PathBuf,
+    counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, u64>>>,
 }
 
 impl SessionStore {
     /// Creates a store rooted at `<project>/.shadow`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            counts: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        }
     }
 
     /// The `<project>/.shadow/sessions` directory.
@@ -149,7 +158,7 @@ impl SessionStore {
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id);
-        let own_events = count_events(&path)?;
+        let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let mut appended = event.clone();
         // Seq continues after the inherited prefix plus the child's own events.
@@ -159,7 +168,33 @@ impl SessionStore {
             path: path.clone(),
             source,
         })?;
+        self.bump_count(session_id);
         Ok(())
+    }
+
+    /// Reads the cached own-event count for a session, falling back to a
+    /// full file count on first sight (the cache is then primed).
+    fn cached_count(&self, path: &Path, session_id: &str) -> Result<u64, SessionError> {
+        if let Ok(counts) = self.counts.read()
+            && let Some(n) = counts.get(session_id)
+        {
+            return Ok(*n);
+        }
+        let n = count_events(path)?;
+        if let Ok(mut counts) = self.counts.write() {
+            counts.insert(session_id.to_owned(), n);
+        }
+        Ok(n)
+    }
+
+    /// Bumps the cached own-event count after a successful append.
+    fn bump_count(&self, session_id: &str) {
+        if let Ok(mut counts) = self.counts.write() {
+            counts.entry(session_id.to_owned()).or_insert(0);
+            if let Some(n) = counts.get_mut(session_id) {
+                *n += 1;
+            }
+        }
     }
 
     /// Appends a batch of events, assigning sequential seqs in one pass.
@@ -176,7 +211,7 @@ impl SessionStore {
             return Ok(());
         }
         let path = self.session_path(session_id);
-        let own_events = count_events(&path)?;
+        let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let start_seq = inherited + own_events + 1;
         let mut lines = String::new();
@@ -199,6 +234,9 @@ impl SessionStore {
                 path: path.clone(),
                 source,
             })?;
+        if let Ok(mut counts) = self.counts.write() {
+            counts.insert(session_id.to_owned(), own_events + events.len() as u64);
+        }
         Ok(())
     }
 
@@ -462,7 +500,11 @@ fn redact_event(event: &Event) -> Event {
         },
         EventKind::Error { kind, message } => EventKind::Error {
             kind: kind.clone(),
-            message: message.clone(),
+            // Error messages can embed credential fragments (e.g. provider
+            // auth failures echoing a rejected key): the same workspace-wide
+            // text redaction the audit pipeline applies (shadow-audit
+            // sanitize_text) scrubs key=value shaped secrets here too.
+            message: shadow_audit::sanitize_text(message),
         },
         other => other.clone(),
     };
@@ -778,6 +820,35 @@ mod tests {
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3]);
     }
+    #[test]
+    fn test_export_redacts_error_message_credentials() {
+        // Provider auth failures can echo a rejected key inside the error
+        // message; the export projection must scrub it exactly like the
+        // audit pipeline would (single redaction source, contract 031).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let error = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::Error {
+                kind: "provider".to_owned(),
+                message: "auth failed: api_key=sk-live-abcdef token=tok-123".to_owned(),
+            },
+        };
+        store.append(&id, &error).expect("appends");
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            !exported.contains("sk-live-abcdef"),
+            "credential must not survive export: {exported}"
+        );
+        assert!(
+            !exported.contains("tok-123"),
+            "token must not survive export: {exported}"
+        );
+    }
+
     #[test]
     fn test_append_batch_sequential_seq() {
         let (root, _guard) = temp_root();

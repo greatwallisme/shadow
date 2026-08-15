@@ -7,7 +7,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
-use shadow_core::tools::ToolContext;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::out;
@@ -28,7 +27,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // Same permission gate and sandbox routing as `run` (contract 032: one
-    // shared pipeline). Sandbox init failure surfaces explicitly.
+    // shared pipeline): the shared factory in `run` assembles the context
+    // so this entry point cannot drift from `run`. Sandbox init failure
+    // surfaces explicitly.
     let sandbox = match crate::sandbox_gate(config.as_ref()).await {
         Ok(sandbox) => sandbox,
         Err(e) => {
@@ -36,12 +37,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
-        crate::permission_model(no_approve),
-    )));
-    context.sandbox = sandbox;
-    let context = Arc::new(context);
+    let context = Arc::new(crate::run::gated_context(cwd, no_approve, sandbox));
     let mut agent = AgentLoop::new(provider, registry, context);
 
     let stdin = tokio::io::stdin();

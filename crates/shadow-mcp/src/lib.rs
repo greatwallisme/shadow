@@ -18,7 +18,8 @@ pub mod transport;
 pub use client::{McpClient, McpServerConfig, TransportKind};
 pub use error::{McpError, McpErrorKind};
 pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
-pub use tool::{DATA_BOUNDARY, McpTool, register_mcp_tools, sanitize_for_context};
+pub use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
+pub use tool::{McpTool, register_mcp_tools, sanitize_for_context};
 
 #[cfg(test)]
 mod tests;

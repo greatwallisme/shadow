@@ -2852,6 +2852,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "shadow-protocol",
  "shadow-skills",
  "thiserror 1.0.69",
  "toml",

@@ -155,7 +155,21 @@ async fn run_one(
     let executed = tokio::time::timeout(timeout, tool.run(ctx.as_ref(), call.arguments)).await;
     let outcome = match executed {
         Ok(Ok(output)) => {
-            match materialize_result_limited(&ctx.spill_dir, &call_id, &output.text, single_limit) {
+            // Contract-033 chokepoint: results of tools that declare
+            // external output are sanitized here, at the single dispatch
+            // boundary every tool result passes through — an
+            // external-output tool cannot ship unsanitized by forgetting
+            // an in-tool call (tools may still sanitize earlier when they
+            // need the report for events; double application is a no-op
+            // because the canonical pipeline is idempotent on already
+            // wrapped text: the boundary marker lines contain no
+            // strippable characters and are re-wrapped unchanged).
+            let text = if tool.definition().external_output {
+                shadow_sanitize::sanitize_for_model_context(&output.text)
+            } else {
+                output.text
+            };
+            match materialize_result_limited(&ctx.spill_dir, &call_id, &text, single_limit) {
                 Ok(reference) => {
                     let budget_kind = if reference.is_spilled() {
                         "spilled".to_owned()
@@ -282,6 +296,7 @@ mod tests {
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: true,
                 interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
             },
             concurrent,
             max_seen: max,
@@ -442,6 +457,7 @@ mod tests {
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
                 interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
             },
             concurrent,
             max_seen: max,
@@ -547,6 +563,7 @@ mod tests {
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
                 interrupt_behavior: InterruptBehavior::Block,
+                external_output: false,
             },
         }));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());

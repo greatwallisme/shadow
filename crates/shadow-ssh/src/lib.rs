@@ -18,7 +18,6 @@ use russh::client::{self, Handle};
 use russh::keys::key::PrivateKeyWithHashAlg;
 use shadow_protocol::{Event, EventKind};
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::Mutex;
 
 /// SSH transport errors (contract 030: connect / auth / timeout failures
 /// enter the session event stream).
@@ -90,7 +89,10 @@ const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// An authenticated SSH session with a remote host.
 pub struct SshSession {
-    handle: Mutex<Handle<ClientHandler>>,
+    /// russh `Handle` is internally Arc'd and documented cheap to clone:
+    /// concurrent channel opens on one connection are supported without a
+    /// session-wide lock (each channel is independent server-side).
+    handle: Handle<ClientHandler>,
     host: RemoteHost,
 }
 
@@ -98,10 +100,26 @@ pub struct SshSession {
 #[expect(clippy::missing_fields_in_debug, reason = "russh Handle is not Debug")]
 impl std::fmt::Debug for SshSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Handle<ClientHandler> is not Debug; render the target instead.
         f.debug_struct("SshSession")
             .field("host", &self.host)
             .finish()
+    }
+}
+
+/// Opens a TCP connection to `host` under the connect deadline, mapping
+/// transport failure and deadline to their error variants. Shared by every
+/// connect path (key file, agent).
+async fn connect_handle(host: &RemoteHost) -> Result<Handle<ClientHandler>, SshError> {
+    let config = Arc::new(client::Config::default());
+    let addr = (host.host.as_str(), host.port);
+    let connect = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client::connect(config, addr, ClientHandler),
+    );
+    match connect.await {
+        Ok(Ok(handle)) => Ok(handle),
+        Ok(Err(e)) => Err(SshError::Connect(e.to_string())),
+        Err(_) => Err(SshError::Timeout),
     }
 }
 
@@ -143,17 +161,7 @@ impl SshSession {
             return Err(SshError::Auth("agent holds no identities".to_owned()));
         }
 
-        let config = Arc::new(client::Config::default());
-        let addr = (host.host.as_str(), host.port);
-        let connect = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            client::connect(config, addr, ClientHandler),
-        );
-        let mut handle = match connect.await {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(e)) => return Err(SshError::Connect(e.to_string())),
-            Err(_) => return Err(SshError::Timeout),
-        };
+        let mut handle = connect_handle(&host).await?;
         // Try every identity in order (OpenSSH semantics): a server that
         // rejects the first key may accept the second. `AgentClient`
         // implements `Signer`: the challenge is forwarded to the agent,
@@ -187,10 +195,7 @@ impl SshSession {
             };
             match result {
                 Ok(russh::client::AuthResult::Success) => {
-                    return Ok(Self {
-                        handle: Mutex::new(handle),
-                        host,
-                    });
+                    return Ok(Self { handle, host });
                 }
                 Ok(russh::client::AuthResult::Failure { .. }) => {
                     "agent identities rejected by server".clone_into(&mut last_rejection);
@@ -206,26 +211,13 @@ impl SshSession {
         host: RemoteHost,
         key: PrivateKeyWithHashAlg,
     ) -> Result<Self, SshError> {
-        let config = Arc::new(client::Config::default());
-        let addr = (host.host.as_str(), host.port);
-        let connect = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            client::connect(config, addr, ClientHandler),
-        );
-        let mut handle = match connect.await {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(e)) => return Err(SshError::Connect(e.to_string())),
-            Err(_) => return Err(SshError::Timeout),
-        };
+        let mut handle = connect_handle(&host).await?;
         let result = handle
             .authenticate_publickey(host.user.clone(), key)
             .await
             .map_err(|e| SshError::Auth(e.to_string()))?;
         match result {
-            russh::client::AuthResult::Success => Ok(Self {
-                handle: Mutex::new(handle),
-                host,
-            }),
+            russh::client::AuthResult::Success => Ok(Self { handle, host }),
             russh::client::AuthResult::Failure { .. } => {
                 Err(SshError::Auth("public key rejected".to_owned()))
             }
@@ -246,7 +238,7 @@ impl SshSession {
     /// Returns [`SshError::Exec`] on channel failures or
     /// [`SshError::Timeout`] past the exec deadline.
     pub async fn exec(&self, command: &str) -> Result<RemoteOutcome, SshError> {
-        let handle = self.handle.lock().await;
+        let handle = &self.handle;
         let mut channel = handle
             .channel_open_session()
             .await
@@ -311,8 +303,8 @@ impl SshSession {
     /// Propagates [`SshError::Exec`] on pipeline failure or verification
     /// mismatch.
     pub async fn write_file(&self, path: &str, contents: &str) -> Result<(), SshError> {
-        let handle = self.handle.lock().await;
-        let channel = handle
+        let channel = self
+            .handle
             .channel_open_session()
             .await
             .map_err(|e| SshError::Exec(e.to_string()))?;
@@ -356,7 +348,19 @@ impl SshSession {
         });
         let (drain_result, write_result) = tokio::join!(drain, write_task);
         if drain_result.is_err() {
-            return Err(SshError::Timeout);
+            // Drain timed out but the write side is joined, so no writer
+            // outlives this call; the channel tears down with the function.
+            // Attach the stdin state so callers can distinguish a partial
+            // write from a clean cancel (the error Display carries it into
+            // the session event stream, contract 030).
+            let write_note = match write_result {
+                Ok(Ok(())) => ", stdin fully written".to_owned(),
+                Ok(Err(e)) => format!(", stdin write state: {e}"),
+                Err(_) => ", stdin write task lost".to_owned(),
+            };
+            let mut message = SshError::Timeout.to_string();
+            message.push_str(&write_note);
+            return Err(SshError::Exec(message));
         }
         write_result
             .map_err(|e| SshError::Exec(format!("stdin write task: {e}")))?
@@ -366,7 +370,6 @@ impl SshSession {
                 "write to {path} failed with status {status:?}"
             )));
         }
-        drop(handle);
         // Round-trip verification: read back and compare.
         let verify = self.read_file(path).await?;
         if verify == contents {
@@ -423,12 +426,14 @@ async fn agent_client()
     russh::keys::agent::client::AgentClient::connect_env().await
 }
 
-/// Windows agent path (Pageant / named pipe) — v1 surfaces an explicit
-/// auth error pending the named-pipe wiring.
+/// Windows agent path: the OpenSSH agent named pipe (the standard pipe
+/// name for the ssh-agent service shipped with OpenSSH for Windows).
+/// `PageantStream` lives in a private russh dependency and cannot be
+/// named here; the named-pipe client is the public cross-platform API.
 #[cfg(windows)]
 async fn agent_client() -> Result<
-    russh::keys::agent::client::AgentClient<russh::keys::agent::pageant::PageantStream>,
+    russh::keys::agent::client::AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>,
     russh::keys::Error,
 > {
-    russh::keys::agent::client::AgentClient::connect_pageant().await
+    russh::keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
 }

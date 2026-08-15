@@ -29,4 +29,6 @@ pub mod versioning;
 pub use cli::{CliCommand, CliContract, cli_surface, regression_report};
 pub use migration::{migrate_header, migrate_session_lines};
 pub use upstream::{UpstreamBaseline, UpstreamChange, baseline, regression as upstream_regression};
-pub use versioning::{BreakingChange, ChangeLog, MigrationStep, Surface, VersioningError};
+pub use versioning::{
+    BreakingChange, ChangeLog, MigrationStep, Surface, VersioningError, shipped_changelog,
+};

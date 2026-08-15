@@ -2,6 +2,9 @@
 //!
 //! Serves the JSON-RPC 2.0 protocol over stdio against a scripted harness, so
 //! the integration tests can drive a real process boundary without a network.
+//! This lives in `src/bin/` (not `examples/`) deliberately: the integration
+//! tests spawn it via `CARGO_BIN_EXE_shadow-sdk-rpc-demo`, which requires a
+//! package binary; `examples/` targets are not built by `cargo test` runs.
 
 use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;

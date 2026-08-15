@@ -31,6 +31,12 @@ pub struct ToolDefinition {
     /// Read-only tools may run in parallel; state-changing tools serialize.
     pub is_concurrency_safe: bool,
     pub interrupt_behavior: InterruptBehavior,
+    /// The tool's output contains untrusted external content (files, command
+    /// output, remote server responses). The orchestrator enforces the
+    /// contract-033 sanitize pipeline on every result of such tools at the
+    /// single dispatch chokepoint, so an external-output tool cannot ship
+    /// unsanitized by forgetting an in-tool call.
+    pub external_output: bool,
 }
 
 /// Errors produced while running a tool.
@@ -453,6 +459,7 @@ mod tests {
                     input_schema: serde_json::json!({}),
                     is_concurrency_safe: true,
                     interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
                 },
             })
         }

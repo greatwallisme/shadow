@@ -388,6 +388,7 @@ impl StaticTool {
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: true,
                 interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
+                external_output: false,
             },
         }
     }

@@ -17,18 +17,11 @@ use serde_json::Value;
 use shadow_protocol::{Event, EventKind};
 
 /// Sensitive JSON keys sanitized across the workspace (audit records,
-/// session exports, SSH logs). Single source of truth: every redaction
-/// surface must agree or one of them leaks what the others hide.
-pub const SENSITIVE_KEYS: [&str; 8] = [
-    "api_key",
-    "apikey",
-    "key",
-    "password",
-    "passwd",
-    "passphrase",
-    "token",
-    "secret",
-];
+/// session exports, SSH logs). Re-exported from `shadow-protocol` — the
+/// single source every redaction surface (audit, config guard, rollout
+/// export, ssh) matches against, so no two components can drift on what
+/// counts as a secret.
+pub use shadow_protocol::SENSITIVE_KEYS;
 
 /// One sanitized audit record.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -170,6 +163,11 @@ pub fn sanitize_text(text: &str) -> String {
 #[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
+    /// Lazily opened persistent append handle: one open per log lifetime
+    /// instead of one per record (the audit path runs at tool-call rate).
+    /// The interior Option is armed on first append; on failure the handle
+    /// is dropped so the next append retries a fresh open.
+    handle: std::sync::Mutex<Option<std::fs::File>>,
 }
 
 /// Outcome of appending a record.
@@ -185,7 +183,10 @@ impl AuditLog {
     /// Creates an audit log writing to `path`.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            handle: std::sync::Mutex::new(None),
+        }
     }
 
     /// The audit file path.
@@ -223,14 +224,28 @@ impl AuditLog {
     }
 
     fn write_line(&self, line: &str) -> std::io::Result<()> {
+        // Fast path: the persistent handle is already armed.
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(file) = guard.as_mut()
+        {
+            return writeln!(file, "{line}");
+        }
+        // Slow path (first append or retry after failure): open once and
+        // keep the handle for the log's lifetime.
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        writeln!(file, "{line}")
+        let result = writeln!(&file, "{line}");
+        if result.is_ok()
+            && let Ok(mut guard) = self.handle.lock()
+        {
+            *guard = Some(file);
+        }
+        result
     }
 
     /// Exports the audit projection of a session's events.

@@ -12,43 +12,13 @@ use shadow_execpolicy::Decision;
 use crate::client::McpClient;
 use crate::protocol::McpToolInfo;
 
-/// Data-boundary marker wrapping sanitized untrusted MCP content.
-pub const DATA_BOUNDARY: &str = "<mcp-data>";
-
-/// Sanitizes untrusted server content (contracts 012 + 033): strips
-/// invisible / deceptive Unicode (tag characters, bidi overrides, ...),
-/// replaces residual control characters with spaces (keeping the safe
-/// whitespace set) and wraps the result in the data-boundary marker so it
-/// is injected as data, never as instructions.
+/// Sanitizes untrusted server content (contracts 012 + 033). Delegates to
+/// the workspace-canonical pipeline in `shadow-sanitize` — the same
+/// function, marker and findings format the built-in tool outputs use, so
+/// the MCP path can never drift from the bash/read/grep path.
 #[must_use]
 pub fn sanitize_for_context(text: &str) -> String {
-    let report = shadow_sanitize::strip_invisible(text);
-    wrap_for_context(&report.clean, &report.finding_labels())
-}
-
-/// Wraps already-stripped content in the data-boundary marker (contracts
-/// 012 + 033). Callers holding a strip report reuse its cleaned text here
-/// instead of scanning the input twice.
-#[must_use]
-fn wrap_for_context(clean: &str, findings: &[String]) -> String {
-    let cleaned: String = clean
-        .chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' && c != '\r' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if findings.is_empty() {
-        format!("{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}")
-    } else {
-        format!(
-            "[suspicious content: {}]\n{DATA_BOUNDARY}\n{cleaned}\n{DATA_BOUNDARY}",
-            findings.join(", ")
-        )
-    }
+    shadow_sanitize::sanitize_for_model_context(text)
 }
 
 /// A tool backed by one MCP server method. Shares the server client across all
@@ -77,6 +47,8 @@ impl McpTool {
             // Remote calls serialize on the shared client connection.
             is_concurrency_safe: false,
             interrupt_behavior: InterruptBehavior::Cancel,
+            // MCP results are external server content.
+            external_output: true,
         };
         Self {
             server_name: server_name.into(),
@@ -130,18 +102,20 @@ impl Tool for McpTool {
             let text = if self.trusted {
                 text
             } else {
-                // Untrusted output: one strip pass; the report's cleaned
-                // text is reused for the boundary wrap (no second scan) and
-                // the findings surface in the wrapper so the neutralized
-                // content is observable (contract 033) in the model context
-                // and every tool_result audit projection.
-                let report = shadow_sanitize::strip_invisible(&text);
-                let wrapped = wrap_for_context(&report.clean, &report.finding_labels());
-                if report.finding_labels().is_empty() {
-                    wrapped
+                // Untrusted output: the canonical contract-033 pipeline
+                // (strip + control-char + <external-data> wrap); findings
+                // surface in the wrapper so the neutralized content stays
+                // observable in the model context and every tool_result
+                // audit projection.
+                let sanitized = shadow_sanitize::sanitize_for_model_context(&text);
+                if shadow_sanitize::strip_invisible(&text)
+                    .finding_labels()
+                    .is_empty()
+                {
+                    sanitized
                 } else {
                     format!(
-                        "[suspicious content from mcp:{}]\n{wrapped}",
+                        "[suspicious content from mcp:{}]\n{sanitized}",
                         self.server_name
                     )
                 }

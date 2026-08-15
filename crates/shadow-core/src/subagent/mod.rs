@@ -250,6 +250,10 @@ impl SubagentRuntime {
         let mut child_context =
             ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
         child_context.permission = Some(gate);
+        // The parent's sandbox boundary carries into the child: a subagent
+        // bash must not escape isolation the parent session opted into
+        // (contract 032 shared pipeline).
+        child_context.sandbox = self.context.sandbox.clone();
         child_context.timeout = self.context.timeout;
         let child_context = Arc::new(child_context);
         let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
