@@ -20,14 +20,72 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - sdk
 - remote control
 
-# 当前阶段：规格已锁定，尚未有实现代码
+# 当前阶段：34 合约全部实现闭环，评审修复阶段
 
-- **greenfield**：仓库中**没有任何 Rust 源码**（无 `crates/`、无 `Cargo.toml`），全部是设计与规格文档。
-- v1 已定义 **34 个开发合约**（`specs/shadow-001..034-*.spec.md`）+ **26 条 KLL 需求**（`knowledge/requirements/req-shadow-*.md`），
-  全部评审通过并**锁定为实现基线**（见 `doc/dev-plan.md` §合约评审记录）。
-- 里程碑：M1 核心循环（001-011）→ M2 扩展层（012-024）→ M3 智能层（025-028）→ M4 远程与企业（029-034）。
-  合约依赖与关键路径见 `doc/dev-plan.md`，可运行 `agent-spec graph --spec-dir specs` 生成 DOT。
-- 实现每完成一个合约，即绑定该合约的 `测试:` 选择器跑 `agent-spec lifecycle` 验证，再进入下一个。
+- M1（001-011）→ M2（012-024）→ M3（025-028）→ M4（029-034）**四里程碑全部实现完成**，
+  每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过；当前处于多轮代码评审 + 修复收敛阶段
+  （M1-M4 各轮评审 findings 已全部处置，见 git log 与 `doc/dev-plan.md` §合约评审记录）。
+- 26 crate workspace（`crates/shadow-*`），414 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 遗留 pending：PRD §6.7 bash `shell_command_prefix`、§6.8 keyboard-protocol。
+- 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
+
+# 常用命令
+
+```bash
+cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
+cargo test --workspace                           # 全量测试（当前 414 passed）
+cargo test -p shadow-core                        # 单 crate 全部测试
+cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
+cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
+cargo clippy --workspace --all-targets           # 零警告为硬性标准（workspace lints 含 pedantic/cargo/restriction 组）
+cargo fmt                                        # 提交前统一格式
+cargo build -p shadow-cli                        # 主二进制 `shadow`（crates/shadow-cli）
+```
+
+agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`）：
+```bash
+agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 34 任务合约；project.spec.md 无场景属正常，排除
+agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # 改动合约代码后必跑
+```
+
+# Workspace 架构（26 crate，依赖方向自下而上）
+
+```
+基础层（无内部依赖或最少依赖）
+  shadow-protocol   事件契约与会话 JSONL wire schema 的唯一真源（HLD §2）；敏感键 redaction 单源
+  shadow-provider   Provider trait + 能力模型 + DeepSeek/OpenAI 兼容/Anthropic 适配器（004/021/028）
+  shadow-frontmatter  markdown frontmatter 切分单源（agents/skills/instructions/memory 共用）
+  shadow-flags      特性开关：build-time cfg + runtime FlagState（024）
+  shadow-hooks      16 HookEvent × 4 HookCommand 生命周期钩子（013）
+
+领域层
+  shadow-core       agent 主循环 + 上下文/缓存纪律 + 工具四层编排（002/005/006）；
+                    含 subagent（026）、compaction（027）、diagnostics 缓存诊断 CI 守卫（020）
+  shadow-execpolicy 三层权限模型：显式规则 → 启发式分类 → 审批策略（007）
+  shadow-sanitize   注入防御：Unicode 清洗 + 数据边界隔离 + 可观测（033）
+  shadow-rollout    会话持久化：append-only JSONL + 会话树 + resume（003）
+  shadow-contract   外部契约冻结：CLI/SDK/会话/配置快照 + 版本化迁移（034）
+  shadow-audit      会话 JSONL 投影为脱敏审计记录（031）
+  shadow-config     shadow.toml 6 层合并 + 安全键白名单 + 信任门控（008/019）
+  shadow-skills / shadow-agents / shadow-instructions / shadow-memory   SKILL.md / 自定义 agent / AGENTS.md·CLAUDE.md / 跨会话记忆（017/018/023/025）
+  shadow-commands   斜杠命令系统（014）
+  shadow-lua        Lua 5.4 沙箱运行时 + stdlib 14 模块（crate 根 stdlib/，mlua vendored，015/016）
+  shadow-mcp        MCP 客户端：stdio / streamable HTTP / SSE 三传输 + 信任分级（012）
+  shadow-sandbox    Linux 沙箱：LocalDirect / bwrap / Container，sandbox-as-boundary（032，v1 仅 Linux）
+  shadow-tui        ratatui 块流渲染 + 终端环境适配（010/011），只订阅 Event 不做决策
+
+表现层
+  shadow-cli        `shadow` 二进制：interactive TUI / run 一次性 / rpc / serve 模式（009），全系统接线终点
+  shadow-sdk        双轨 SDK：进程内 AgentHarness + JSON-RPC 2.0 over stdio（022），协议文档 docs/protocol/protocol.md
+  shadow-server     serve + WebSocket + token 认证（029/031）；shadow-webui 零构建 Vanilla JS 资源内嵌（029）
+  shadow-ssh        内置 SSH 客户端：零远端安装 exec + 文件传输（030）
+```
+
+关键不变量：
+- **依赖方向**：`shadow-protocol` 是最底层共享真源；core 库 crate 不注入 UI；TUI 只渲染不决策；server 只是传输。
+- **单源纪律**：事件词汇表、wire schema、敏感键 redaction 均以 `shadow-protocol` 为准，各面（audit/config/rollout/ssh）不得自建清单。
+- **红线**（见「技术栈与硬约束」）：禁 SQLite/嵌入式库、禁 Responses API、禁本地模型、禁向量/语义检索；缓存前缀稳定为第一法则。
+- 另有三个 demo/测试 bin：`shadow-flag-demo`（flags）、`shadow-mcp-mock`（mcp）、`shadow-sdk-rpc-demo`（sdk）。
 
 # 文档体系（先文档后代码）
 
@@ -62,12 +120,12 @@ agent-spec trace <req-id>                                 # 需求 → 满足规
 
 # 技术栈与硬约束（来自 `specs/project.spec.md` + `doc/hld.md`）
 
-- Rust（最新稳定 edition）单静态二进制，linux/macOS/windows 同源；workspace 内共享领域 crate + 子模块划分
+- Rust（1.96 / edition 2024）单静态二进制，linux/macOS/windows 同源；workspace 内共享领域 crate + 子模块划分
 - 依赖方向：core 库 crate 不注入 UI；协议与策略独立成 crate 保证可测性
 - TUI：ratatui + crossterm；HTTP/WS：tokio + axum；JSON：serde/serde_json
 - Lua 5.4 + mlua，**必须用 `vendored` 特性编译**（内嵌 Lua 源码，不依赖系统 Lua 开发库，跨平台）
 - 会话存储：JSONL 事件日志，纯文件化（零数据库依赖）；**禁止 SQLite / 嵌入式数据库**
-- 配置：`shadow.toml` 单文件 + 可选 include，5 层合并 + 安全键白名单
+- 配置：`shadow.toml` 单文件 + 可选 include，6 层合并（default→managed→global→project→local→env）+ 安全键白名单
 - Provider 顺序：DeepSeek → OpenAI/兼容（仅 `/chat/completions`，**禁止 Responses API**）→ Anthropic
 - 缓存：前缀稳定纪律为第一法则，稳态 token 命中率 ≥ 99% 为硬指标
 - 记忆：结构化 markdown 文件（**禁止向量 / embedding / 语义检索**）

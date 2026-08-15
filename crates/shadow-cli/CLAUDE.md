@@ -1,0 +1,38 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+# shadow-cli — `shadow` 二进制入口（合约 009）
+
+全系统接线终点：三种模式共享同一 agent core 与事件模型，lib 拆分为四个模块避免 main 膨胀。
+
+## 模块
+
+- `main.rs` — 入口；`Cli::parse()` 后全部分派走库（`shadow_cli::dispatch`），集成测试与生产走同一路径
+- `interactive.rs` — `shadow`（裸）= 交互 TUI（`shadow-tui` 渲染 + `shadow-core` 循环）
+- `run.rs` — `shadow run` 一次性 headless 执行
+- `rpc.rs` — `shadow rpc`：JSON-RPC 2.0 over stdio（协议实现与 fixture 在 `shadow-sdk`）
+- `serve.rs` — `shadow serve`：远程服务器（`shadow-server` + `shadow-webui`）
+- 另有三个轻量子命令直接在 lib.rs：`config`（生效配置展示，密钥脱敏）、`doctor`（环境/配置健康检查）、
+  `reload`（从磁盘重载配置）；全局 flag 含 `--no-approve`（短路审批，接线到 rpc 等模式）
+
+## 接线责任
+
+新 crate / 新能力落地后必须在 CLI 出现可用的入口（M4 评审主题教训：
+「crate 零反向依赖、serve 未进 CLI」类接线断层）。CLI 依赖几乎全部表现层与领域层 crate。
+CLI 表面（flags/子命令语义）被 `shadow-contract` 冻结快照约束，改动前先看
+`crates/shadow-contract/src/cli.rs` 是否需要同步（漂移会让 `contract_regression` 失败）。
+
+## 集成测试
+
+`tests/cli.rs`（模式行为）、`tests/cli_contract.rs`（对冻结 CLI 表面的回归）、
+`tests/workspace.rs`。
+
+## 验证
+
+```bash
+cargo build -p shadow-cli          # 产出主二进制 `shadow`
+cargo test -p shadow-cli
+cargo clippy -p shadow-cli --all-targets
+agent-spec lifecycle --code crates/shadow-cli specs/shadow-009-cli-modes.spec.md
+```
