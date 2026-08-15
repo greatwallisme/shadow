@@ -337,6 +337,13 @@ impl ResultBudget {
                         *arguments = parsed;
                     } else if rendered.is_empty() {
                         *arguments = serde_json::Value::Null;
+                    } else {
+                        // Truncation cut the JSON mid-structure so it no
+                        // longer parses. Keeping the original uncapped value
+                        // would silently bypass the budget; degrade to the
+                        // truncated text as a JSON string so the cap always
+                        // holds and the payload stays valid JSON.
+                        *arguments = serde_json::Value::String(rendered);
                     }
                 }
                 EventKind::Error { message, .. } => self.take(message),
@@ -384,6 +391,13 @@ impl TaskRunner {
 }
 
 impl SubagentRunner for TaskRunner {
+    /// The parent loop drains lifecycle events through this hook after the
+    /// `task` tool completes, so `subagent_start` / `subagent_stop` reach the
+    /// session event stream.
+    fn drain_events(&self) -> Vec<Event> {
+        self.take_events()
+    }
+
     fn run(
         &self,
         prompt: &str,
@@ -422,9 +436,13 @@ impl SubagentRunner for TaskRunner {
                         tool: "task".to_owned(),
                         message: e.to_string(),
                     })?;
-            if let Ok(mut sink) = events.lock() {
-                sink.extend(produced);
-            }
+            // Poisoned-lock recovery matches take_events: the events Vec is
+            // plain data, safe to keep appending after a panicked holder.
+            let mut sink = events
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock");
+            sink.extend(produced);
             // `run` already capped the result through the shared budget.
             Ok(result)
         })

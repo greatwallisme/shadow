@@ -52,6 +52,16 @@ fn test_theme_file_frontmatter() {
 }
 
 #[test]
+fn test_theme_file_frontmatter_malformed_line_errors() {
+    // A frontmatter line without a colon is a user typo: it must error, not
+    // be silently skipped (field silently missing).
+    let e = entry("t", "hook", MemoryType::Project, "body");
+    let markdown = e.to_markdown().replace("type: project", "type project");
+    let error = MemoryEntry::from_markdown(&markdown).expect_err("malformed line");
+    assert!(matches!(error, MemoryError::MalformedLine(_)));
+}
+
+#[test]
 fn test_memory_index_limit() {
     let store = store();
     // Fill the index to the cap.
@@ -204,6 +214,26 @@ fn test_consolidate_lock() {
     let stale = now - chrono::Duration::hours(2);
     std::fs::write(store.lock_path(), stale.to_rfc3339()).expect("stale lock");
     DreamPass::run(&store, now).expect("stale lock broken");
+}
+
+#[test]
+fn test_consolidate_lock_exclusive_create() {
+    // Acquisition is exclusive creation (O_EXCL / CREATE_NEW): among two
+    // racing acquirers exactly one wins — the read-check-write TOCTOU where
+    // both pass the staleness check and both proceed is impossible.
+    let store = store();
+    store
+        .append(&entry("a", "hook a", MemoryType::Project, "body"))
+        .expect("append");
+    let now = Utc::now();
+    // First acquire succeeds; the file exists.
+    DreamPass::acquire_lock(&store, now).expect("first acquisition");
+    assert!(store.lock_path().exists());
+    // Second acquisition on the fresh lock is rejected without removing it.
+    let second = DreamPass::acquire_lock(&store, now);
+    assert!(matches!(second, Err(MemoryError::Locked)));
+    assert!(store.lock_path().exists(), "loser must not steal the lock");
+    std::fs::remove_file(store.lock_path()).expect("cleanup");
 }
 
 #[test]

@@ -90,6 +90,14 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
         &self,
         prompt: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>;
+
+    /// Drains the lifecycle events (`subagent_start` / `subagent_stop` /
+    /// child errors) produced by completed spawns. The `task` tool forwards
+    /// them into the parent turn's event stream so the session log records
+    /// the child's lifecycle; runners without events return empty.
+    fn drain_events(&self) -> Vec<shadow_protocol::Event> {
+        Vec::new()
+    }
 }
 
 /// Shared context handed to every tool invocation.

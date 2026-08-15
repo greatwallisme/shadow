@@ -105,8 +105,22 @@ pub enum SectionKind {
     StaticCoreSystem,
     /// The tool table.
     Tools,
-    /// The last (or second-to-last under skipCacheWrite) message.
+    /// The message-level marker on the last message.
     MessageMarker,
+    /// The message-level marker moved to the second-to-last message
+    /// (`skipCacheWrite`: the volatile tail must not enter the cache).
+    MessageMarkerPenultimate,
+}
+
+/// The marker section for one request: the single source of truth shared by
+/// `plan_breakpoints` (the declared layout) and `map_messages` (the actual
+/// wire placement) so the plan can never drift from the placement.
+fn marker_section(options: CacheControlOptions) -> SectionKind {
+    if options.skip_cache_write {
+        SectionKind::MessageMarkerPenultimate
+    } else {
+        SectionKind::MessageMarker
+    }
 }
 
 /// Anthropic Messages provider.
@@ -115,11 +129,10 @@ pub struct AnthropicProvider {
     config: Arc<AnthropicConfig>,
     capability: ProviderCapability,
     client: reqwest::Client,
-    /// Latch: the thinking/effort configuration the first request used. All
-    /// later requests must match or the prefix cache is invalidated (HLD §7.1).
-    latch: std::sync::Mutex<Option<RequestConfigSnapshot>>,
-    /// Cached static-prefix layout the warm-up established.
-    warmup_state: std::sync::Mutex<WarmupState>,
+    /// Latch + warm-up state behind ONE mutex: the pair updates atomically
+    /// (a warm-up failure flips to Failed and releases the latch in a single
+    /// critical section — two locks could be observed half-updated).
+    state: std::sync::Mutex<AdapterState>,
 }
 
 /// The request-shape configuration a request was built with.
@@ -127,6 +140,16 @@ pub struct AnthropicProvider {
 struct RequestConfigSnapshot {
     thinking: bool,
     effort: Option<String>,
+}
+
+/// The combined latch + warm-up state (HLD §7.1 latch discipline).
+#[derive(Debug, Default)]
+struct AdapterState {
+    /// The thinking/effort configuration the first request used. All later
+    /// requests must match or the prefix cache is invalidated.
+    latch: Option<RequestConfigSnapshot>,
+    /// The static-prefix warm-up status.
+    warmup: WarmupState,
 }
 
 /// Tracks the warm-up: not yet attempted, warmed (carrying the configuration
@@ -158,8 +181,7 @@ impl AnthropicProvider {
             config: Arc::new(config),
             capability: anthropic_capability(),
             client,
-            latch: std::sync::Mutex::new(None),
-            warmup_state: std::sync::Mutex::new(WarmupState::default()),
+            state: std::sync::Mutex::new(AdapterState::default()),
         }
     }
 
@@ -188,18 +210,18 @@ impl AnthropicProvider {
     /// Whether the static prefix has been warmed.
     #[must_use]
     pub fn is_warmed_up(&self) -> bool {
-        self.warmup_state
+        self.state
             .lock()
-            .is_ok_and(|state| matches!(*state, WarmupState::Warmed(_)))
+            .is_ok_and(|state| matches!(state.warmup, WarmupState::Warmed(_)))
     }
 
     /// The latch snapshot the first request established, if any.
     #[must_use]
     pub fn latch_snapshot(&self) -> Option<(bool, Option<String>)> {
-        self.latch
+        self.state
             .lock()
             .ok()
-            .and_then(|latch| latch.clone())
+            .and_then(|state| state.latch.clone())
             .map(|snapshot| (snapshot.thinking, snapshot.effort))
     }
 
@@ -207,13 +229,13 @@ impl AnthropicProvider {
     /// request with a different thinking/effort configuration is rejected
     /// because it would break the warmed prefix.
     fn latch_config(&self, snapshot: &RequestConfigSnapshot) -> Result<(), ProviderError> {
-        let mut latch = self
-            .latch
+        let mut state = self
+            .state
             .lock()
             .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
-        match &*latch {
+        match &state.latch {
             None => {
-                *latch = Some(snapshot.clone());
+                state.latch = Some(snapshot.clone());
                 Ok(())
             }
             Some(existing) if existing == snapshot => Ok(()),
@@ -237,7 +259,7 @@ impl AnthropicProvider {
     pub fn plan_breakpoints(
         &self,
         messages: usize,
-        _options: CacheControlOptions,
+        options: CacheControlOptions,
     ) -> BreakpointLayout {
         let mut breakpoints = Vec::new();
         breakpoints.push(BreakpointSection {
@@ -252,7 +274,7 @@ impl AnthropicProvider {
             ttl_seconds: 0,
         });
         breakpoints.push(BreakpointSection {
-            section: SectionKind::MessageMarker,
+            section: marker_section(options),
             ttl_seconds: 0,
         });
         debug_assert!(
@@ -271,7 +293,16 @@ impl AnthropicProvider {
     /// never on a thinking block.
     #[must_use]
     pub fn build_body(&self, request: &ChatRequest, options: CacheControlOptions) -> Value {
-        let _layout = self.plan_breakpoints(request.messages.len(), options);
+        let layout = self.plan_breakpoints(request.messages.len(), options);
+        debug_assert!(
+            layout.breakpoints.last().is_none_or(|section| {
+                matches!(
+                    section.section,
+                    SectionKind::MessageMarker | SectionKind::MessageMarkerPenultimate
+                )
+            }),
+            "message-level marker must be the final planned breakpoint"
+        );
         // Split the leading system message (if any) into identity header +
         // cached static core.
         let mut system_blocks: Vec<Value> = Vec::new();
@@ -390,22 +421,23 @@ impl AnthropicProvider {
             messages.truncate(1);
         }
         let result = self.attempt_once(&body).await;
+        // One critical section flips the warm-up status and (on failure)
+        // releases the latch atomically — no observer can catch the pair
+        // half-updated.
         let mut state = self
-            .warmup_state
+            .state
             .lock()
             .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
         match result {
             Ok(_) => {
-                *state = WarmupState::Warmed(snapshot);
+                state.warmup = WarmupState::Warmed(snapshot);
                 Ok(())
             }
             Err(error) => {
-                *state = WarmupState::Failed;
+                state.warmup = WarmupState::Failed;
                 // Release the latch: no warmed prefix exists to protect, and
                 // keeping it would reject the corrected-config retry.
-                if let Ok(mut latch) = self.latch.lock() {
-                    *latch = None;
-                }
+                state.latch = None;
                 Err(error)
             }
         }
@@ -549,13 +581,14 @@ fn map_messages<'a>(
             "content": pending_tool_results,
         }));
     }
-    // Place the marker: last message normally; second-to-last under
-    // skipCacheWrite. The marker never lands on a thinking block (shadow
-    // emits text / tool_use / tool_result blocks only).
-    let target = if options.skip_cache_write {
-        mapped.len().saturating_sub(2)
-    } else {
-        mapped.len().saturating_sub(1)
+    // Place the marker: the section decision comes from `marker_section` —
+    // the same source `plan_breakpoints` declares its layout from, so the
+    // planned layout and the wire placement cannot drift apart. The marker
+    // never lands on a thinking block (shadow emits text / tool_use /
+    // tool_result blocks only).
+    let target = match marker_section(options) {
+        SectionKind::MessageMarkerPenultimate => mapped.len().saturating_sub(2),
+        _ => mapped.len().saturating_sub(1),
     };
     if let Some(message) = mapped.get_mut(target)
         && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)

@@ -153,18 +153,19 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
         cap_tokens: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>;
 
-    /// True when the generator reuses the parent prefix (a fork subagent) —
-    /// the request must go out with `skip_cache_write` so the one-shot
-    /// summary leaves no cache tail. The default enforces the anti-pollution
-    /// contract for every generator; a generator that does not touch the
-    /// provider (e.g. pure truncation) may return `false`.
+    /// True when the generator's one-shot request must go out with
+    /// `skip_cache_write` so the summary leaves no cache tail. Defaults to
+    /// `false`: a generator that issues NO provider request (pure truncation)
+    /// cannot pollute the cache, so only generators that actually reuse the
+    /// parent prefix (fork subagents) opt in explicitly — deriving this from
+    /// `shares_parent_prefix` would mislabel non-provider generators.
     fn skip_cache_write(&self) -> bool {
-        self.shares_parent_prefix()
+        false
     }
 
     /// True when the generator reuses the parent prefix (a fork subagent).
     fn shares_parent_prefix(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -177,6 +178,17 @@ pub(crate) struct TruncatingGenerator;
 
 #[cfg(test)]
 impl SummaryGenerator for TruncatingGenerator {
+    // The test double STANDS IN for the fork subagent (contract 026/027
+    // integration): it declares the fork's prefix-sharing and anti-pollution
+    // flags explicitly rather than inheriting defaults.
+    fn skip_cache_write(&self) -> bool {
+        true
+    }
+
+    fn shares_parent_prefix(&self) -> bool {
+        true
+    }
+
     fn generate(
         &self,
         messages: &[ChatMessage],
@@ -436,12 +448,16 @@ pub fn compaction_events(
 }
 
 /// Resets the cache diagnostics baseline after a compaction
-/// (`notifyCompaction` equivalent): the last recorded turn is flagged
-/// post-compaction in place, so the legitimate hit drop is excluded from the
-/// steady-state window and never reported as a break.
-pub fn notify_compaction(diagnostics: &mut CacheDiagnostics) {
-    diagnostics.mark_post_compact();
+/// (`notifyCompaction` equivalent): the NEXT recorded turn on the same
+/// provider/model is flagged post-compaction, so the legitimate hit drop of
+/// the cold-cache re-warm is excluded from the steady-state window and never
+/// reported as a break. A provider switch in between consumes nothing.
+pub fn notify_compaction(diagnostics: &mut CacheDiagnostics, prefix: &CacheDiagnosticsPrefix) {
+    diagnostics.mark_post_compact(prefix);
 }
+
+/// The prefix fingerprint type re-exported for `notify_compaction` callers.
+pub type CacheDiagnosticsPrefix = crate::diagnostics::PrefixFingerprint;
 
 /// The index after any leading system messages.
 fn system_end(messages: &[ChatMessage]) -> usize {
@@ -449,18 +465,18 @@ fn system_end(messages: &[ChatMessage]) -> usize {
 }
 
 /// The tail-start index for micro-compaction: at least the last two
-/// messages, advanced past any `role: "tool"` run so that a kept tool result
-/// is never separated from the assistant `tool_calls` message that announced
-/// it (an orphaned tool message is rejected by the provider APIs with a 400).
+/// messages. When that window lands inside a `role: "tool"` run the start
+/// moves BACK to the assistant `tool_calls` message that announced it: the
+/// pair survives together (a kept tool result without its announcer is
+/// rejected by the provider APIs with a 400) and the latest turn is never
+/// dropped — walking forward past the run would advance to `len()` and
+/// produce an empty tail that deletes the newest exchange.
 fn tail_start(messages: &[ChatMessage]) -> usize {
     let mut start = messages.len().saturating_sub(2).max(system_end(messages));
-    while messages
-        .get(start)
-        .is_some_and(|message| message.role == "tool")
-    {
-        start += 1;
+    while start > system_end(messages) && messages.get(start).is_some_and(|m| m.role == "tool") {
+        start -= 1;
     }
-    start.min(messages.len())
+    start
 }
 
 /// Estimates the token count of a string (4 chars/token approximation).
@@ -469,12 +485,28 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(CHARS_PER_TOKEN)
 }
 
-/// Estimates the total token count of a message list.
+/// Estimates the total token count of a message list. Tool metadata rides on
+/// dedicated fields (`tool_call_id`, `tool_calls`) rather than `content`, so
+/// those fields count too — a tool-heavy conversation must not estimate near
+/// zero and delay compaction past the provider's context limit.
 #[must_use]
 pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
+        .map(|message| {
+            let mut tokens = estimate_tokens(message.content.as_deref().unwrap_or(""));
+            if let Some(id) = message.tool_call_id.as_deref() {
+                tokens += estimate_tokens(id);
+            }
+            if let Some(calls) = message.tool_calls.as_ref() {
+                for call in calls {
+                    tokens += estimate_tokens(&call.id)
+                        + estimate_tokens(&call.function.name)
+                        + estimate_tokens(&call.function.arguments);
+                }
+            }
+            tokens
+        })
         .sum()
 }
 

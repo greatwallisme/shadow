@@ -150,6 +150,32 @@ fn test_breakpoint_over_limit() {
 }
 
 #[test]
+fn test_plan_reflects_skip_cache_write_marker_shift() {
+    // The planned layout and the wire placement share `marker_section` as
+    // their single source of truth: skipCacheWrite shifts the declared
+    // message marker to the penultimate section, matching what
+    // `build_body`/`map_messages` actually place.
+    let provider = provider();
+    let normal = provider.plan_breakpoints(4, CacheControlOptions::default());
+    assert_eq!(
+        normal.breakpoints[2].section,
+        super::SectionKind::MessageMarker,
+        "default places the marker on the last message"
+    );
+    let skip = provider.plan_breakpoints(
+        4,
+        CacheControlOptions {
+            skip_cache_write: true,
+        },
+    );
+    assert_eq!(
+        skip.breakpoints[2].section,
+        super::SectionKind::MessageMarkerPenultimate,
+        "skipCacheWrite shifts the planned marker to the second-to-last message"
+    );
+}
+
+#[test]
 fn test_warmup_config_consistency() {
     let provider = provider();
     // Latching the same configuration twice is accepted.

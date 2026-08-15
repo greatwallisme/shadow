@@ -216,6 +216,49 @@ fn test_events_and_final_text_share_one_budget() {
 }
 
 #[test]
+fn test_tool_call_truncation_never_bypasses_budget() {
+    // Truncation can cut the arguments JSON mid-structure; the re-parse then
+    // fails. The original uncapped value must NOT survive that failure — the
+    // degraded form (truncated text as a JSON string) keeps the hard cap.
+    let deep = format!("{{\"payload\":\"{}\"}}", "v".repeat(5000));
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::ToolCall {
+            call_id: "call-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::from_str(&deep).expect("fixture parses"),
+        },
+    }];
+    let mut budget = super::ResultBudget::new();
+    budget.cap_events(&mut events);
+    let arguments = events[0]
+        .kind
+        .tool_call_arguments()
+        .expect("ToolCall event");
+    // The degraded value is the truncated text wrapped as a JSON string: its
+    // serialized length stays near the 3600-char budget, never the original
+    // ~5000+ chars (JSON quoting of the payload's inner quotes adds a few
+    // escaped characters over the raw cap).
+    let serialized = arguments.to_string();
+    let serialized_len = serialized.chars().count();
+    assert!(
+        serialized_len < 3700,
+        "capped ToolCall serialized to {serialized_len} chars, budget bypassed"
+    );
+    assert!(
+        serialized_len < deep.chars().count(),
+        "degraded form must be smaller than the original uncapped arguments"
+    );
+    // And it is still valid JSON (a string value), not the original object.
+    assert!(
+        arguments.is_string(),
+        "degraded arguments must be a JSON string, got {arguments}"
+    );
+}
+
+#[test]
 fn test_result_message_user_role() {
     let message = result_message("hello");
     assert_eq!(message.role, "user");

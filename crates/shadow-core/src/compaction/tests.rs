@@ -8,7 +8,7 @@ use shadow_provider::ChatMessage;
 use super::{
     CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
     SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
-    notify_compaction, session_summary_path, truncate_tokens,
+    estimate_tokens_messages, notify_compaction, session_summary_path, truncate_tokens,
 };
 use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
@@ -165,6 +165,65 @@ async fn test_anti_pollution() {
 }
 
 #[test]
+fn test_notify_compaction_provider_switch_not_mislabeled() {
+    // Compaction on model A, first turn after on model B: B's cold cache is a
+    // ModelChanged miss, NOT a post-compaction exclusion — the exclusion must
+    // stay pending for A's re-warm when the session switches back.
+    let mut diagnostics = CacheDiagnostics::new();
+    let now = Utc::now();
+    let prefix_a = crate::diagnostics::PrefixFingerprint {
+        system_prompt: 0,
+        tool_schema: 0,
+        model: "model-a".to_owned(),
+        latches: 0,
+    };
+    let prefix_b = crate::diagnostics::PrefixFingerprint {
+        model: "model-b".to_owned(),
+        ..prefix_a.clone()
+    };
+    diagnostics.record(TurnUsage {
+        turn_id: "turn-1".to_owned(),
+        hit_tokens: 90_000,
+        miss_tokens: 1_000,
+        is_first: false,
+        is_post_compact: false,
+        at: now,
+        prefix: prefix_a.clone(),
+    });
+    notify_compaction(&mut diagnostics, &prefix_a);
+    // The provider-switch turn must NOT consume the exclusion.
+    diagnostics.record(TurnUsage {
+        turn_id: "turn-2".to_owned(),
+        hit_tokens: 0,
+        miss_tokens: 100_000,
+        is_first: false,
+        is_post_compact: false,
+        at: now,
+        prefix: prefix_b,
+    });
+    let switched = diagnostics.records().last().expect("recorded");
+    assert!(
+        !switched.is_post_compact,
+        "provider-switch miss must not be labeled post-compaction"
+    );
+    // Switching back to A: the re-warm turn IS excluded.
+    diagnostics.record(TurnUsage {
+        turn_id: "turn-3".to_owned(),
+        hit_tokens: 0,
+        miss_tokens: 100_000,
+        is_first: false,
+        is_post_compact: false,
+        at: now,
+        prefix: prefix_a,
+    });
+    let rewarmed = diagnostics.records().last().expect("recorded");
+    assert!(
+        rewarmed.is_post_compact,
+        "the original provider's re-warm must consume the exclusion"
+    );
+}
+
+#[test]
 fn test_notify_compaction_reset() {
     let mut diagnostics = CacheDiagnostics::new();
     let now = Utc::now();
@@ -183,7 +242,7 @@ fn test_notify_compaction_reset() {
         at: now,
         prefix: fingerprint.clone(),
     });
-    notify_compaction(&mut diagnostics);
+    notify_compaction(&mut diagnostics, &fingerprint);
     // The pre-compaction turn already ran as a normal steady turn: it stays
     // in the steady window...
     assert!(
@@ -332,6 +391,78 @@ async fn test_micro_compaction_never_orphans_tool_results() {
 }
 
 #[tokio::test]
+async fn test_micro_compaction_keeps_trailing_tool_run() {
+    // The conversation ENDS with a tool run: [system, user, a(tool_calls),
+    // t1, t2]. Walking forward past the tool messages would empty the tail
+    // and delete the newest exchange; the tail start must instead move back
+    // to the announcer so the whole exchange survives.
+    let compactor = compactor();
+    let calls = vec![shadow_provider::ToolCall {
+        id: "call-1".to_owned(),
+        r#type: "function".to_owned(),
+        function: shadow_provider::ToolCallFunction {
+            name: "read".to_owned(),
+            arguments: "{}".to_owned(),
+        },
+    }];
+    let messages = vec![
+        ChatMessage::text("system", "You are shadow."),
+        ChatMessage::text("user", "read both files"),
+        ChatMessage::assistant_tool_calls(None, calls.clone()),
+        ChatMessage::tool_result("call-1", "first file contents"),
+        ChatMessage::text("assistant", "interim summary"),
+        ChatMessage::assistant_tool_calls(None, calls),
+        ChatMessage::tool_result("call-1", "second file contents"),
+        ChatMessage::tool_result("call-1", "third file contents"),
+    ];
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    // The latest exchange — announcer plus its whole tool run — survives.
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.tool_calls.is_some()),
+        "the assistant tool_calls announcer must survive: {:?}",
+        outcome.messages
+    );
+    assert!(
+        outcome
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && m.content.as_deref() == Some("third file contents")),
+        "the newest tool result must survive: {:?}",
+        outcome.messages
+    );
+    // The stale middle (first user turn and first tool exchange) is dropped.
+    assert!(
+        !outcome
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("read both files")),
+        "the stale user turn must be dropped: {:?}",
+        outcome.messages
+    );
+    // And no orphaned tool result can appear.
+    let mut saw_tool_announce = false;
+    for message in &outcome.messages {
+        match message.role.as_str() {
+            "tool" => assert!(
+                saw_tool_announce,
+                "orphaned tool result survived: {:?}",
+                outcome.messages
+            ),
+            "assistant" if message.tool_calls.is_some() => saw_tool_announce = true,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_compaction_failure_fallback() {
     // Session memory below the preservation minimum falls back to full
     // compaction without an error.
@@ -363,6 +494,36 @@ async fn test_concurrent_compaction_rejected() {
         .await
         .expect_err("second round rejected");
     assert!(matches!(error, CompactionError::Busy));
+}
+
+#[test]
+fn test_estimate_tokens_counts_tool_fields() {
+    // A tool-invoking assistant message with empty content must still count
+    // its tool metadata: `content=None` + large arguments estimating as 0
+    // would delay compaction past the provider context limit.
+    let call = shadow_provider::ToolCall {
+        id: "call-1".to_owned(),
+        r#type: "function".to_owned(),
+        function: shadow_provider::ToolCallFunction {
+            name: "read".to_owned(),
+            arguments: format!("{{\"path\":\"{}\"}}", "x".repeat(400)),
+        },
+    };
+    let announcer = ChatMessage::assistant_tool_calls(None, vec![call]);
+    let plain = ChatMessage::text("user", "hello world");
+    let total = estimate_tokens_messages(&[announcer, plain]);
+    let expected = estimate_tokens("call-1")
+        + estimate_tokens("read")
+        + estimate_tokens(&format!("{{\"path\":\"{}\"}}", "x".repeat(400)))
+        + estimate_tokens("hello world");
+    assert_eq!(total, expected);
+    assert!(total > estimate_tokens("hello world"));
+    // A tool result message carries its id in tool_call_id, not content only.
+    let result = ChatMessage::tool_result("call-1", "ok");
+    assert!(
+        estimate_tokens_messages(std::slice::from_ref(&result))
+            > estimate_tokens(result.content.as_deref().unwrap_or(""))
+    );
 }
 
 #[test]

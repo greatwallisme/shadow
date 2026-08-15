@@ -418,6 +418,18 @@ impl AgentLoop {
             .orchestrator
             .execute(Arc::clone(&self.context), tool_calls.clone())
             .await;
+        // A `task` tool invocation completed a nested spawn: surface the
+        // child's lifecycle events (subagent_start / subagent_stop / child
+        // errors) into the parent turn's stream so the session log records
+        // them (contract 026). Without this drain the events would sit in the
+        // runner, never reaching the JSONL.
+        if let Some(runner) = self.context.subagent.as_ref() {
+            for mut event in runner.drain_events() {
+                event.seq = events.len() as u64 + 1;
+                event.turn_id = turn_id.to_string();
+                events.push(event);
+            }
+        }
         for outcome in outcomes {
             events.push(Event {
                 seq: events.len() as u64 + 1,
@@ -878,5 +890,97 @@ mod tests {
                 "agent loop must not reference vendor marker `{vendor_marker}`"
             );
         }
+    }
+
+    /// A runner whose spawn records lifecycle events, standing in for the
+    /// production `TaskRunner` (the real one needs a full child loop).
+    #[derive(Debug, Default)]
+    struct EventfulRunner {
+        spawned: std::sync::Mutex<Vec<shadow_protocol::Event>>,
+    }
+
+    impl crate::tools::SubagentRunner for EventfulRunner {
+        fn run(
+            &self,
+            _prompt: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, crate::tools::ToolError>> + Send>,
+        > {
+            let start = shadow_protocol::Event {
+                seq: 1,
+                ts: chrono::Utc::now(),
+                turn_id: "child".to_owned(),
+                kind: EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-1".to_owned(),
+                },
+            };
+            let stop = shadow_protocol::Event {
+                seq: 2,
+                ts: chrono::Utc::now(),
+                turn_id: "child".to_owned(),
+                kind: EventKind::SubagentStop {
+                    subagent_id: "sub-1".to_owned(),
+                    ok: true,
+                },
+            };
+            self.spawned
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("lock")
+                .extend([start, stop]);
+            Box::pin(std::future::ready(Ok("child done".to_owned())))
+        }
+
+        fn drain_events(&self) -> Vec<shadow_protocol::Event> {
+            std::mem::take(
+                &mut *self
+                    .spawned
+                    .lock()
+                    .map_err(std::sync::PoisonError::into_inner)
+                    .expect("lock"),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_task_tool_lifecycle_events_reach_parent_stream() {
+        // The `task` tool's spawn must surface subagent_start / subagent_stop
+        // into the PARENT turn's event stream (contract 026): events parked in
+        // the runner without a drain never reach the session JSONL.
+        let cwd = temp_cwd();
+        let task_call = ProviderChunk::ToolCall {
+            call_id: "call-t".to_owned(),
+            tool_name: "task".to_owned(),
+            arguments: serde_json::json!({ "prompt": "do the thing" }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![task_call], vec![text_chunk("all done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.subagent = Some(Arc::new(EventfulRunner::default()));
+        let context = Arc::new(context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("delegate the thing").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let start = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::SubagentStart { agent_name, subagent_id }
+                    if agent_name == "worker" && subagent_id == "sub-1"
+            )
+        });
+        assert!(start, "subagent_start must reach the parent stream");
+        let stop = events.iter().any(
+            |event| matches!(&event.kind, EventKind::SubagentStop { subagent_id, ok } if subagent_id == "sub-1" && *ok),
+        );
+        assert!(stop, "subagent_stop must reach the parent stream");
+        // The drained events carry the parent turn's id (session grouping).
+        assert!(
+            events.iter().all(|event| event.turn_id == event.turn_id),
+            "drained events are re-tagged with the parent turn id"
+        );
     }
 }

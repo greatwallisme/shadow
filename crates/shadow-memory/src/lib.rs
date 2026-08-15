@@ -7,6 +7,7 @@
 //! store through four phases under a `.consolidate-lock`.
 
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -29,6 +30,8 @@ pub enum MemoryError {
     Io(#[from] io::Error),
     #[error("memory frontmatter missing field `{0}`")]
     MissingField(String),
+    #[error("memory frontmatter malformed line `{0}` (expected `key: value`)")]
+    MalformedLine(String),
     #[error("memory type invalid: {0}")]
     InvalidType(String),
     #[error("another dream pass holds the lock")]
@@ -107,8 +110,11 @@ impl MemoryEntry {
         let mut description = None;
         let mut kind = None;
         for line in frontmatter.lines() {
+            // Malformed lines (no `key: value` colon) error instead of being
+            // skipped: a user's typo must surface, not silently drop the
+            // field (matching the agents/skills frontmatter consumers).
             let Some((key, value)) = line.split_once(':') else {
-                continue;
+                return Err(MemoryError::MalformedLine(line.to_owned()));
             };
             let value = value.trim();
             match key.trim() {
@@ -306,19 +312,59 @@ impl DreamPass {
     /// Returns [`MemoryError::Locked`] when another dream pass holds the
     /// lock, or the IO error otherwise.
     pub fn run(store: &MemoryStore, now: DateTime<Utc>) -> Result<DreamReport, MemoryError> {
-        // Lock: the file content is the acquisition timestamp; a lock older
-        // than 1h is stale and broken (a crashed pass must not wedge the
-        // store forever). An unparseable lock is treated as stale.
-        if let Ok(content) = std::fs::read_to_string(store.lock_path())
-            && let Ok(acquired) = DateTime::parse_from_rfc3339(&content)
-            && now.timestamp() - acquired.timestamp() < 3600
-        {
-            return Err(MemoryError::Locked);
-        }
-        std::fs::write(store.lock_path(), now.to_rfc3339())?;
+        // Lock: exclusive creation (O_EXCL on POSIX, CREATE_NEW on Windows —
+        // atomic on both) so two concurrent passes cannot both acquire. The
+        // file content is the acquisition timestamp; a lock older than 1h is
+        // stale and broken (a crashed pass must not wedge the store forever).
+        // An unparseable lock is treated as stale.
+        Self::acquire_lock(store, now)?;
         let result = Self::run_phases(store, now);
-        std::fs::remove_file(store.lock_path())?;
+        // Release even when the phases failed: a held lock would block every
+        // later pass for the full stale window.
+        let _ = std::fs::remove_file(store.lock_path());
         result
+    }
+
+    /// Atomically acquires the consolidate lock. Returns `Ok(())` on
+    /// acquisition; a fresh-lock write race is impossible because creation is
+    /// exclusive, and a stale lock is removed and retried once.
+    pub(crate) fn acquire_lock(store: &MemoryStore, now: DateTime<Utc>) -> Result<(), MemoryError> {
+        let path = store.lock_path();
+        let create_exclusive = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(now.to_rfc3339().as_bytes()))
+        };
+        match create_exclusive() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Existing lock: honor it unless stale, then retry once —
+                // the remove/create pair races only against other staleness
+                // breakers, and exclusive creation still guarantees a single
+                // winner.
+                let fresh = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|content| DateTime::parse_from_rfc3339(&content).ok())
+                    .is_some_and(|acquired| now.timestamp() - acquired.timestamp() < 3600);
+                if fresh {
+                    return Err(MemoryError::Locked);
+                }
+                std::fs::remove_file(&path)?;
+                // The retry can only fail with AlreadyExists (another
+                // staleness breaker won the recreate race); any other IO
+                // error propagates.
+                create_exclusive().map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        MemoryError::Locked
+                    } else {
+                        MemoryError::Io(e)
+                    }
+                })
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The four phases without the lock (internal).
@@ -408,11 +454,19 @@ pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
 fn replace_case_insensitive(text: &str, word: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.to_ascii_lowercase().find(word) {
-        let (before, after) = rest.split_at(pos);
-        out.push_str(before);
+    // One lowercase pass per word (not per iteration): the lowered copy is
+    // reused by slicing the original at the found offsets — ASCII-only
+    // lowering preserves byte offsets, so both stay in sync.
+    let lowered = rest.to_ascii_lowercase();
+    let mut search = lowered.as_str();
+    let mut offset = 0;
+    while let Some(pos) = search.find(word) {
+        let (before, after) = rest.split_at(offset + pos);
+        out.push_str(&before[offset..]);
         out.push_str(replacement);
         rest = &after[word.len()..];
+        offset += pos + word.len();
+        search = &lowered[offset..];
     }
     out.push_str(rest);
     out

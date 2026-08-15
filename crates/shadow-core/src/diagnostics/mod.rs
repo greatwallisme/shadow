@@ -113,10 +113,14 @@ pub struct CacheBreakAlert {
 #[derive(Debug, Clone, Default)]
 pub struct CacheDiagnostics {
     records: Vec<TurnUsage>,
-    /// Set by `mark_post_compact` and consumed by the next `record`: the turn
-    /// to exclude is the first request built from the compacted context (the
-    /// cold-cache re-warm), not the pre-compaction turn that already ran.
-    post_compact_pending: bool,
+    /// Set by `mark_post_compact` and consumed by the next matching `record`:
+    /// the turn to exclude is the first request built from the compacted
+    /// context (the cold-cache re-warm), not the pre-compaction turn that
+    /// already ran. Bound to the prefix fingerprint at compaction time: a
+    /// provider switch in between must not consume the exclusion (its cold
+    /// cache is a ModelChanged miss, not a post-compaction one), and a switch
+    /// BACK to the original provider still gets correctly excluded.
+    post_compact_pending: Option<PrefixFingerprint>,
 }
 
 impl CacheDiagnostics {
@@ -128,9 +132,15 @@ impl CacheDiagnostics {
 
     /// Appends one turn's usage to the rolling window.
     pub fn record(&mut self, mut usage: TurnUsage) {
-        if self.post_compact_pending {
-            usage.is_post_compact = true;
-            self.post_compact_pending = false;
+        if let Some(expected) = self.post_compact_pending.take() {
+            // Consume the exclusion only when the fingerprint matches the
+            // compacted context's provider/model; otherwise the exclusion
+            // stays pending for the provider that actually re-warms.
+            if usage.prefix.model == expected.model {
+                usage.is_post_compact = true;
+            } else {
+                self.post_compact_pending = Some(expected);
+            }
         }
         self.records.push(usage);
     }
@@ -141,12 +151,13 @@ impl CacheDiagnostics {
         &self.records
     }
 
-    /// Flags the NEXT recorded turn as post-compaction: the legitimate hit
-    /// drop on the first request after a compaction round (the cold-cache
-    /// re-warm of the compacted context) is excluded from the steady-state
-    /// window (`notifyCompaction` equivalent, contract 027).
-    pub fn mark_post_compact(&mut self) {
-        self.post_compact_pending = true;
+    /// Flags the NEXT recorded turn on the same provider/model as
+    /// post-compaction: the legitimate hit drop on the first request after a
+    /// compaction round (the cold-cache re-warm of the compacted context) is
+    /// excluded from the steady-state window (`notifyCompaction` equivalent,
+    /// contract 027).
+    pub fn mark_post_compact(&mut self, prefix: &PrefixFingerprint) {
+        self.post_compact_pending = Some(prefix.clone());
     }
 
     /// The number of recorded turns.

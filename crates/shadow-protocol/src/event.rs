@@ -111,6 +111,15 @@ impl EventKind {
             _ => None,
         }
     }
+
+    /// The tool-call arguments, when this is a [`EventKind::ToolCall`].
+    #[must_use]
+    pub fn tool_call_arguments(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::ToolCall { arguments, .. } => Some(arguments),
+            _ => None,
+        }
+    }
 }
 
 /// Result content for a [`EventKind::ToolResult`].
