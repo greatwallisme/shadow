@@ -68,6 +68,25 @@ where
                             state,
                         ));
                     }
+                    // A stream that ends before `message_stop` (EOF right after
+                    // a content_block_delta) must still flush any open tool
+                    // blocks: dropping the accumulated tool call silently loses
+                    // the invocation (contract 052, same policy as the shared
+                    // chat-completions parser).
+                    if !state.tool_use.is_empty() {
+                        for (index, acc) in std::mem::take(&mut state.tool_use) {
+                            match tool_call_chunk(acc, index) {
+                                Ok(chunk) => state.pending.push_back(chunk),
+                                Err(e) => {
+                                    state.terminated = true;
+                                    return Some((Err(e), state));
+                                }
+                            }
+                        }
+                        if let Some(chunk) = state.pending.pop_front() {
+                            return Some((Ok(chunk), state));
+                        }
+                    }
                     return None;
                 }
                 Err(e) => {
@@ -200,8 +219,15 @@ fn parse_data(
     }
     let value: Value = match serde_json::from_str(data) {
         Ok(value) => value,
-        // Comment / keepalive lines from proxies are skipped.
-        Err(_) => return Ok(Vec::new()),
+        // A non-JSON `data:` payload is a broken stream and must surface as a
+        // BadFrame — never silently swallowed into an empty success (contract
+        // 045/052, same policy as the shared chat-completions parser).
+        Err(e) => {
+            return Err(ProviderError::BadFrame(format!(
+                "non-JSON Anthropic SSE data payload: {e}; frame: {}",
+                data.chars().take(120).collect::<String>()
+            )));
+        }
     };
     if value.get("error").is_some() {
         return Err(ProviderError::Upstream {
@@ -272,13 +298,17 @@ fn parse_data(
             }
         }
         // `message_stop` flushes any tool blocks still open when a stream is
-        // truncated before their `content_block_stop`; `ping` carries nothing
-        // the provider stream needs.
-        AnthropicEvent::MessageStop | AnthropicEvent::Ping => {
+        // truncated before their `content_block_stop`.
+        AnthropicEvent::MessageStop => {
             for (index, acc) in std::mem::take(tool_use) {
                 out.push(tool_call_chunk(acc, index)?);
             }
         }
+        // `ping` is a keep-alive and carries nothing the provider stream needs;
+        // it must NOT flush open tool accumulators — a ping arriving in the
+        // middle of a tool block would otherwise truncate the call (contract
+        // 052).
+        AnthropicEvent::Ping => {}
         AnthropicEvent::Unknown(raw) => {
             // Unknown event types (e.g. future block kinds) are dropped with
             // a breadcrumb instead of silently, so a degraded stream is
@@ -571,5 +601,111 @@ mod tests {
             "toolu_b".to_owned(),
             serde_json::json!({"path": "b.rs", "old": "x"})
         )));
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_ping_keeps_tool_accumulator() {
+        // A keep-alive ping arriving mid-tool-block must NOT flush the open
+        // accumulator: the call completes with its full arguments (contract
+        // 052). Splitting `ping` away from `message_stop` is what preserves it.
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_p","name":"read"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        let calls: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ProviderChunk::ToolCall {
+                    tool_name,
+                    arguments,
+                    ..
+                } => Some((tool_name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "ping does not truncate the tool block");
+        assert_eq!(
+            calls[0],
+            ("read".to_owned(), serde_json::json!({"path": "a.rs"})),
+            "fragments after the ping still join the same call"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_eof_flushes_pending_tool_use() {
+        // EOF after a content_block_delta but before content_block_stop /
+        // message_stop still flushes the accumulated tool call instead of
+        // silently dropping it (contract 052).
+        let payloads = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_e","name":"bash"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        assert!(
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                Ok(ProviderChunk::ToolCall {
+                    tool_name,
+                    arguments,
+                    ..
+                }) if tool_name == "bash" && *arguments == serde_json::json!({"cmd": "ls"})
+            )),
+            "EOF flushes the open tool block, got {chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_bad_json_frame_errors() {
+        // A truncated non-JSON `data:` payload surfaces as BadFrame, not a
+        // silent empty success (contract 052).
+        let payloads =
+            [r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}"#];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, Err(crate::error::ProviderError::BadFrame(_)))),
+            "bad JSON frame surfaces as BadFrame, got {chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parsers_bad_frame_behavior_consistent() {
+        // The shared chat-completions parser and the Anthropic parser agree
+        // that a non-JSON `data:` frame is a BadFrame — neither silently
+        // swallows it (contract 052).
+        let shared_events: Vec<Result<Bytes, reqwest::Error>> =
+            vec![Ok(Bytes::from("data: not-json\n\n".to_owned()))];
+        let mut shared = Box::pin(crate::chat_completions_sse::parse_sse(
+            futures::stream::iter(shared_events),
+            crate::chat_completions_sse::openai_usage,
+            true,
+        ));
+        let shared_err = shared
+            .next()
+            .await
+            .expect("shared parser yields")
+            .expect_err("shared parser bad frame");
+        let anthropic: Vec<_> = parse_sse(stream_from(&["not-json"])).collect().await;
+        let anthropic_err = anthropic[0]
+            .as_ref()
+            .expect_err("anthropic parser bad frame");
+        assert!(
+            matches!(shared_err, crate::error::ProviderError::BadFrame(_)),
+            "shared parser: {shared_err}"
+        );
+        assert!(
+            matches!(anthropic_err, crate::error::ProviderError::BadFrame(_)),
+            "anthropic parser: {anthropic_err}"
+        );
     }
 }

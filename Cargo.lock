@@ -2854,6 +2854,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-audit",
+ "shadow-execpolicy",
  "shadow-protocol",
  "shadow-skills",
  "thiserror 1.0.69",
@@ -2879,6 +2880,7 @@ dependencies = [
  "futures",
  "glob",
  "indexmap",
+ "libc",
  "regex",
  "serde",
  "serde_json",
@@ -3017,6 +3019,7 @@ name = "shadow-rollout"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "shadow-audit",

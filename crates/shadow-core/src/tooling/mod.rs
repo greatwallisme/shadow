@@ -86,6 +86,25 @@ fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, Too
     Ok(path)
 }
 
+/// Routes a state-changing tool through the shared permission pipeline
+/// (contract 032/052): an explicit deny verdict on the tool's target blocks
+/// the call before any I/O, so write/edit/apply_patch/todo are gated the same
+/// way as bash. Ask verdicts proceed — the operation is bounded to a path that
+/// is already sandbox-checked; explicit deny rules are the administrative
+/// backstop.
+fn gate_permission(ctx: &ToolContext, tool: &str, target: &str) -> Result<(), ToolError> {
+    if let Some(gate) = &ctx.permission {
+        let command = format!("{tool} {target}");
+        if gate.evaluate(&command).decision == Decision::Deny {
+            return Err(ToolError::PermissionRequired {
+                tool: tool.to_owned(),
+                reason: "denied by execution policy".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Sanitizes untrusted external content before it enters the model context
 /// (contract 033 工具输出防劫持). Delegates to the workspace-canonical
 /// pipeline in `shadow-sanitize` — the same function every other entry
@@ -93,6 +112,71 @@ fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, Too
 /// copy can drift.
 fn sanitize_external(text: &str) -> String {
     shadow_sanitize::sanitize_for_model_context(text)
+}
+
+/// Byte cap on a single `bash` command's captured output (contract 052): a
+/// command that streams forever (`cat /dev/zero`) is terminated at this bound
+/// instead of exhausting memory before the spill budget can help.
+const SHELL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Reads a file to a string without leaking a blocking-pool thread when the
+/// target never yields data (a FIFO with no writer) and the tool times out
+/// (contract 052). Regular files read on the blocking pool (fast, off-worker);
+/// special files (FIFO / device) read on a dedicated OS thread that is
+/// unblocked when this future is dropped — the drop guard opens the FIFO for
+/// writing, making the blocked reader see EOF and exit.
+#[cfg(unix)]
+async fn read_file_cancellable(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    /// When the read future is dropped (tool timeout), open the FIFO for
+    /// writing: the blocked O_RDONLY open completes and, once this writer
+    /// closes, the reader sees EOF and the dedicated thread exits.
+    /// O_NONBLOCK makes the open return immediately (ENXIO when no reader is
+    /// waiting), so the drop never blocks the async task.
+    struct Unblock(std::path::PathBuf);
+    impl Drop for Unblock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.0);
+        }
+    }
+
+    if std::fs::metadata(path)?.file_type().is_file() {
+        let path = path.to_path_buf();
+        return tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let reader_path = path.clone();
+    let _reader = std::thread::spawn(move || {
+        let result = (|| -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::OpenOptions::new().read(true).open(&reader_path)?;
+            let mut out = Vec::new();
+            file.read_to_end(&mut out)?;
+            Ok(out)
+        })();
+        let _ = tx.send(result);
+    });
+    let _unblock = Unblock(path);
+    let bytes = rx
+        .await
+        .map_err(|e| std::io::Error::other(format!("read cancelled: {e}")))??;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Windows has no FIFO / blocking special-file reads: plain blocking-pool read.
+#[cfg(not(unix))]
+async fn read_file_cancellable(path: &Path) -> std::io::Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
 /// `read` — reads a file.
@@ -120,16 +204,12 @@ impl Tool for ReadTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = checked_path(ctx, arg(&args, "path")?, "read")?;
-            // File I/O runs on the blocking pool so a slow read can be
-            // preempted by the tool timeout without occupying a runtime worker
-            // (contract 043).
+            // A FIFO read can block forever; the cancellable path yields so a
+            // timeout releases the descriptor without leaking a blocking-pool
+            // thread (contract 052).
             let label = path.display().to_string();
-            let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            let content = read_file_cancellable(&path)
                 .await
-                .map_err(|e| ToolError::Execution {
-                    tool: "read".to_owned(),
-                    message: e.to_string(),
-                })?
                 .map_err(|e| ToolError::Execution {
                     tool: "read".to_owned(),
                     message: format!("{label}: {e}"),
@@ -226,12 +306,8 @@ impl Tool for GrepTool {
                 detail: e.to_string(),
             })?;
             let label = path.display().to_string();
-            let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            let content = read_file_cancellable(&path)
                 .await
-                .map_err(|e| ToolError::Execution {
-                    tool: "grep".to_owned(),
-                    message: e.to_string(),
-                })?
                 .map_err(|e| ToolError::Execution {
                     tool: "grep".to_owned(),
                     message: format!("{label}: {e}"),
@@ -324,10 +400,17 @@ impl Tool for EditTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = checked_path(ctx, arg(&args, "path")?, "edit")?;
+            gate_permission(ctx, "edit", &path.display().to_string())?;
             let label = path.display().to_string();
             let display = shadow_sanitize::strip_invisible(&label).clean;
             let old_string = arg(&args, "old_string")?.to_owned();
             let new_string = arg(&args, "new_string")?.to_owned();
+            if old_string.is_empty() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "edit".to_owned(),
+                    detail: "old_string must not be empty".to_owned(),
+                });
+            }
             // Read + rewrite on the blocking pool (contract 043): a slow target
             // can be preempted by the tool timeout without pinning a worker.
             tokio::task::spawn_blocking(move || {
@@ -335,10 +418,20 @@ impl Tool for EditTool {
                     tool: "edit".to_owned(),
                     message: format!("{label}: {e}"),
                 })?;
-                if !content.contains(&old_string) {
+                let matches = content.matches(&old_string).count();
+                if matches == 0 {
                     return Err(ToolError::Execution {
                         tool: "edit".to_owned(),
                         message: "old_string not found".to_owned(),
+                    });
+                }
+                if matches > 1 {
+                    // An ambiguous old_string is rejected rather than replaced
+                    // everywhere: one intended edit must not silently rewrite
+                    // every occurrence (contract 052).
+                    return Err(ToolError::Execution {
+                        tool: "edit".to_owned(),
+                        message: format!("old_string is ambiguous: {matches} matches"),
                     });
                 }
                 let updated = content.replace(&old_string, &new_string);
@@ -382,6 +475,7 @@ impl Tool for WriteTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = checked_path(ctx, arg(&args, "path")?, "write")?;
+            gate_permission(ctx, "write", &path.display().to_string())?;
             let content = args
                 .get("content")
                 .and_then(serde_json::Value::as_str)
@@ -431,6 +525,7 @@ impl Tool for ApplyPatchTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = checked_path(ctx, arg(&args, "path")?, "apply_patch")?;
+            gate_permission(ctx, "apply_patch", &path.display().to_string())?;
             let patch_text = arg(&args, "patch")?.to_owned();
             let label = path.display().to_string();
             let display = label.clone();
@@ -570,7 +665,7 @@ impl Tool for BashTool {
                     })?;
                     (outcome.output, outcome.success)
                 } else {
-                    local_shell(command, &ctx.cwd).await?
+                    Box::pin(local_shell(command, &ctx.cwd)).await?
                 };
             // Command output is untrusted external input (contract 033): it
             // enters the model context sanitized and boundary-wrapped.
@@ -594,7 +689,7 @@ impl Tool for BashTool {
 /// orphaned (contract 043).
 #[cfg(not(target_os = "windows"))]
 async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolError> {
-    let child = tokio::process::Command::new("sh")
+    let mut child = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -611,21 +706,65 @@ async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolEr
     // The child leads its own process group (pgid == pid): on drop, kill the
     // whole group so descendants die with the shell. Disarmed on normal exit.
     let mut guard = child.id().map(ProcessGroupGuard::new);
-    let output = child.wait_with_output().await.map_err(|e| ToolError::Execution {
-        tool: "bash".to_owned(),
-        message: e.to_string(),
-    })?;
-    if let Some(guard) = guard.as_mut() {
-        guard.disarm();
-    }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.stderr.is_empty() {
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    // Both streams are read concurrently against a shared byte cap: a command
+    // that streams forever (`cat /dev/zero`) is terminated at the cap instead
+    // of exhausting memory before the spill budget can help (contract 052).
+    let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ((out, out_capped), (err, err_capped)) = tokio::join!(
+        read_capped(&mut stdout, std::sync::Arc::clone(&used)),
+        read_capped(&mut stderr, std::sync::Arc::clone(&used)),
+    );
+    let truncated = out_capped || err_capped;
+    let status = if truncated {
+        // Truncated: kill the process group and reap the child.
+        drop(guard);
+        let _ = child.kill().await;
+        child.wait().await
+    } else {
+        guard.as_mut().map(ProcessGroupGuard::disarm);
+        child.wait().await
+    };
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if !err.is_empty() {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        text.push_str(&String::from_utf8_lossy(&err));
     }
-    Ok((text, output.status.success()))
+    if truncated {
+        text.push_str("\n[output truncated at 4 MiB]");
+    }
+    Ok((text, !truncated && status.is_ok_and(|s| s.success())))
+}
+
+/// Reads a stream until EOF or the shared byte cap, returning (bytes, capped).
+/// The cap is shared across stdout and stderr so their combined output is
+/// bounded (contract 052).
+#[cfg(not(target_os = "windows"))]
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    used: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let before = used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        if before + n > SHELL_OUTPUT_LIMIT {
+            let room = SHELL_OUTPUT_LIMIT.saturating_sub(before);
+            out.extend_from_slice(&chunk[..room]);
+            return (out, true);
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    (out, false)
 }
 
 /// Kills a child process group on drop (RAII). The group id equals the child
@@ -820,6 +959,7 @@ impl Tool for TodoTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let action = arg(&args, "action")?;
+            gate_permission(ctx, "todo", action)?;
             let path = Self::todo_path(&ctx.cwd);
             match action {
                 "list" => {
@@ -1105,10 +1245,7 @@ mod tests {
             &self,
             _command: &str,
             _cwd: &std::path::Path,
-        ) -> futures::future::BoxFuture<
-            '_,
-            Result<crate::tools::SandboxedOutput, String>,
-        > {
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
             Box::pin(async move {
                 Ok(crate::tools::SandboxedOutput {
                     output: String::new(),
@@ -1137,29 +1274,38 @@ mod tests {
         // boundary, not just `read` (contract 043): a `../../etc/shadow`
         // escape is rejected up front.
         let (dir, _guard) = temp_dir();
-        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(TestSandbox { root: dir.clone() });
+        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+            Arc::new(TestSandbox { root: dir.clone() });
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-                .with_sandbox(sandbox),
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox),
         );
         let registry = builtin_registry();
         for (tool, args) in [
-            ("grep", serde_json::json!({ "pattern": "x", "path": "../../etc/shadow" })),
+            (
+                "grep",
+                serde_json::json!({ "pattern": "x", "path": "../../etc/shadow" }),
+            ),
             ("glob", serde_json::json!({ "pattern": "../../etc/shadow" })),
             ("ls", serde_json::json!({ "path": "../../etc/shadow" })),
-            ("edit", serde_json::json!({ "path": "../../etc/shadow", "old_string": "a", "new_string": "b" })),
-            ("write", serde_json::json!({ "path": "../../etc/shadow", "content": "x" })),
-            ("apply_patch", serde_json::json!({ "path": "../../etc/shadow", "patch": "+x\n" })),
+            (
+                "edit",
+                serde_json::json!({ "path": "../../etc/shadow", "old_string": "a", "new_string": "b" }),
+            ),
+            (
+                "write",
+                serde_json::json!({ "path": "../../etc/shadow", "content": "x" }),
+            ),
+            (
+                "apply_patch",
+                serde_json::json!({ "path": "../../etc/shadow", "patch": "+x\n" }),
+            ),
         ] {
             let out = registry
                 .get(tool)
                 .expect("tool registered")
                 .run(ctx.as_ref(), args)
                 .await;
-            assert!(
-                out.is_err(),
-                "{tool} must reject the out-of-sandbox path"
-            );
+            assert!(out.is_err(), "{tool} must reject the out-of-sandbox path");
         }
     }
 
@@ -1168,10 +1314,10 @@ mod tests {
         // Tools on an inside path pass the boundary and execute normally.
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("a.txt"), "content\n").expect("writes");
-        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(TestSandbox { root: dir.clone() });
+        let sandbox: Arc<dyn crate::tools::SandboxGate> =
+            Arc::new(TestSandbox { root: dir.clone() });
         let ctx = Arc::new(
-            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
-                .with_sandbox(sandbox),
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_sandbox(sandbox),
         );
         let registry = builtin_registry();
         let read = registry
@@ -1184,7 +1330,10 @@ mod tests {
         let write = registry
             .get("write")
             .expect("write registered")
-            .run(ctx.as_ref(), serde_json::json!({ "path": "b.txt", "content": "new" }))
+            .run(
+                ctx.as_ref(),
+                serde_json::json!({ "path": "b.txt", "content": "new" }),
+            )
             .await
             .expect("write inside sandbox");
         assert!(write.text.contains("wrote"));
@@ -1227,9 +1376,6 @@ mod tests {
                 .is_some_and(|t| t.contains("tool timed out")),
             "blocked read returns timed out"
         );
-        // Open the FIFO for writing so the background blocking read finishes
-        // and the blocking-pool thread is released.
-        drop(std::fs::File::create(&fifo));
     }
 
     #[tokio::test]
@@ -1307,7 +1453,9 @@ mod tests {
         let raw = path.strip_prefix("file://").expect("file url");
         let escaped = std::path::PathBuf::from(raw);
         assert!(
-            !escaped.components().any(|c| matches!(c, std::path::Component::ParentDir)),
+            !escaped
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
             "spill path must not traverse: {escaped:?}"
         );
         assert!(
@@ -1328,9 +1476,12 @@ mod tests {
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let todo = registry.get("todo").expect("todo registered");
-        todo.run(&ctx, serde_json::json!({ "action": "add", "item": "rebuilt" }))
-            .await
-            .expect("add rebuilds");
+        todo.run(
+            &ctx,
+            serde_json::json!({ "action": "add", "item": "rebuilt" }),
+        )
+        .await
+        .expect("add rebuilds");
         let parsed: Vec<String> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
                 .expect("valid json after rebuild");
@@ -1357,13 +1508,253 @@ mod tests {
         let parsed: Vec<String> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
                 .expect("valid json");
-        assert_eq!(
-            parsed,
-            vec!["one".to_owned(), "two".to_owned()]
-        );
+        assert_eq!(parsed, vec!["one".to_owned(), "two".to_owned()]);
         assert!(
             !path.with_extension("json.tmp").exists(),
             "no temp file left behind after the atomic rename"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_rejects_empty_old_string() {
+        // An empty old_string is rejected instead of replacing at every
+        // character boundary (contract 052).
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "abc").expect("writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let edit = registry.get("edit").expect("edit registered");
+        let out = edit
+            .run(
+                &ctx,
+                serde_json::json!({ "path": file.to_string_lossy(), "old_string": "", "new_string": "X" }),
+            )
+            .await;
+        assert!(out.is_err(), "empty old_string is rejected");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "abc",
+            "file unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_rejects_ambiguous_old_string() {
+        // A non-unique old_string returns an ambiguity error instead of
+        // rewriting every occurrence (contract 052).
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "foo bar foo").expect("writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let edit = registry.get("edit").expect("edit registered");
+        let out = edit
+            .run(
+                &ctx,
+                serde_json::json!({ "path": file.to_string_lossy(), "old_string": "foo", "new_string": "baz" }),
+            )
+            .await;
+        let err = out.expect_err("ambiguous old_string errors");
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "error names the ambiguity: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "foo bar foo",
+            "file unchanged"
+        );
+    }
+
+    /// A permission gate that denies a fixed set of tool targets.
+    fn denying_gate(deny: &[&str]) -> Arc<dyn crate::tools::PermissionGate> {
+        let rules = shadow_execpolicy::rules::RuleFile {
+            deny: deny.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_all_state_tools_honor_deny() {
+        // Every state-changing tool consults the permission gate: an explicit
+        // deny blocks the call before any I/O or state change (contract 052).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("f.txt"), "hello\n").expect("writes");
+        let gate = denying_gate(&["write", "edit", "apply_patch", "todo"]);
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+        );
+        let registry = builtin_registry();
+        let cases: [(&str, serde_json::Value); 4] = [
+            (
+                "write",
+                serde_json::json!({ "path": "out.txt", "content": "x" }),
+            ),
+            (
+                "edit",
+                serde_json::json!({ "path": "f.txt", "old_string": "hello", "new_string": "bye" }),
+            ),
+            (
+                "apply_patch",
+                serde_json::json!({ "path": "f.txt", "patch": "-hello\n+bye\n" }),
+            ),
+            ("todo", serde_json::json!({ "action": "add", "item": "x" })),
+        ];
+        for (tool, args) in cases {
+            let out = registry
+                .get(tool)
+                .expect("tool registered")
+                .run(ctx.as_ref(), args)
+                .await;
+            let err = out.expect_err(&format!("{tool} is denied"));
+            assert!(
+                matches!(err, crate::tools::ToolError::PermissionRequired { .. }),
+                "{tool} returns a permission-required error: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).expect("reads"),
+            "hello\n",
+            "edit/apply_patch made no change"
+        );
+        assert!(!dir.join("out.txt").exists(), "write made no change");
+        assert!(
+            !dir.join(".shadow").join("todo.json").exists(),
+            "todo made no state change"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_honors_permission_allow() {
+        // Under an Allow configuration the write proceeds normally (contract
+        // 052): the gate admits, sandbox/IO run.
+        let (dir, _guard) = temp_dir();
+        let rules = shadow_execpolicy::rules::RuleFile {
+            allow: vec!["write".to_owned()],
+            ..Default::default()
+        };
+        let gate = Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::new(shadow_execpolicy::ApprovalPolicy::Ask, rules),
+        ));
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir()).with_permission(gate),
+        );
+        let registry = builtin_registry();
+        let write = registry.get("write").expect("write registered");
+        write
+            .run(
+                ctx.as_ref(),
+                serde_json::json!({ "path": "a.txt", "content": "abc" }),
+            )
+            .await
+            .expect("write succeeds under allow");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).expect("reads"),
+            "abc"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fifo_read_timeout_releases_thread() {
+        // A FIFO read that times out must not leak a blocking-pool thread: a
+        // follow-up tool call on a regular file still schedules immediately
+        // (contract 052).
+        let (dir, _guard) = temp_dir();
+        let fifo = dir.join("slow.pipe");
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_millis(100);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "c1".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
+            original_order: 0,
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("tool timed out")),
+            "FIFO read times out"
+        );
+        // The blocking pool was not exhausted: a follow-up regular-file read
+        // schedules and completes.
+        std::fs::write(dir.join("ok.txt"), "data").expect("writes");
+        let call2 = crate::tools::ToolCallRequest {
+            call_id: "c2".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": "ok.txt" }),
+            original_order: 0,
+        };
+        let ctx2 = Arc::new(crate::tools::ToolContext::new(
+            dir.clone(),
+            std::env::temp_dir(),
+        ));
+        let outcomes2 = orchestrator.execute(ctx2, vec![call2]).await;
+        assert!(
+            outcomes2[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("data")),
+            "follow-up read schedules after the timed-out FIFO read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_shell_infinite_output_truncated() {
+        // `cat /dev/zero` streams forever: the 4 MiB capture cap terminates
+        // the process and returns a bounded result instead of exhausting
+        // memory (contract 052).
+        let (dir, _guard) = temp_dir();
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_secs(5);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "czero".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "cat /dev/zero" }),
+            original_order: 0,
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        let outcome = &outcomes[0];
+        let size = match &outcome.reference {
+            ToolResultRef::Inline(t) => t.len(),
+            ToolResultRef::Spilled { path } => {
+                let raw = path.strip_prefix("file://").unwrap_or(path);
+                std::fs::metadata(raw).map_or(0, |m| m.len() as usize)
+            }
+        };
+        assert!(
+            size < 16 * 1024 * 1024,
+            "captured output is bounded ({size} bytes)"
+        );
+        // The subprocess was terminated at the cap.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let probe = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("cat /dev/zero")
+            .output()
+            .expect("pgrep runs");
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+            "cat /dev/zero is terminated at the capture cap"
         );
     }
 }

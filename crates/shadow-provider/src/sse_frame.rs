@@ -36,6 +36,15 @@ where
     // quadratic rescan of the whole buffer.
     let mut scanned = 0_usize;
     loop {
+        // The buffer cap is enforced before the terminator scan: a single
+        // oversized event must be rejected even when it eventually carries a
+        // frame terminator, so a peer cannot bypass the cap by framing every
+        // byte (contract 052).
+        if buffer.len() > MAX_EVENT_BYTES {
+            return Err(ProviderError::BadFrame(
+                "SSE event exceeds 4 MiB".to_owned(),
+            ));
+        }
         let start = scanned.saturating_sub(3);
         if let Some(offset) = find_event_end(&buffer[start..]) {
             let pos = offset + start;
@@ -43,11 +52,6 @@ where
             return Ok(Some(extract_data(&event)?));
         }
         scanned = buffer.len();
-        if buffer.len() > MAX_EVENT_BYTES {
-            return Err(ProviderError::BadFrame(
-                "SSE event exceeds 4 MiB without a frame terminator".to_owned(),
-            ));
-        }
         match bytes.next().await {
             Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
             Some(Err(e)) => return Err(ProviderError::Network(e)),
@@ -147,6 +151,25 @@ mod tests {
         let error = super::read_event(&mut stream, &mut buffer)
             .await
             .expect_err("unframed stream errors at the cap");
+        assert!(
+            error.to_string().contains("4 MiB"),
+            "names the cap: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sse_terminated_huge_event_capped() {
+        // A single oversized event that DOES carry a frame terminator is still
+        // rejected at the cap: framing cannot bypass the 4 MiB bound (contract
+        // 052).
+        let big = "x".repeat(5 * 1024 * 1024);
+        let framed = format!("data: {big}\n\n");
+        let refs = vec![framed.as_str()];
+        let mut stream = Box::pin(stream_from_chunks(refs));
+        let mut buffer = Vec::new();
+        let error = super::read_event(&mut stream, &mut buffer)
+            .await
+            .expect_err("terminated huge event is capped");
         assert!(
             error.to_string().contains("4 MiB"),
             "names the cap: {error}"

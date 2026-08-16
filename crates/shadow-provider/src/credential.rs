@@ -131,8 +131,10 @@ impl EnvCredential {
 
 impl SecretStore for EnvCredential {
     fn get(&self, _account: &str) -> Result<Option<Secret>, CredentialError> {
+        // A whitespace-only value is not a configured key: `DEEPSEEK_API_KEY="  "`
+        // must not mask a valid auth-file key behind a 401 (contract 052).
         Ok((self.reader)(&self.var)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
             .map(Secret::new))
     }
 
@@ -176,9 +178,14 @@ impl SecretStore for AuthFileStore {
         })?;
         // A present auth file that lacks the expected key is a configuration
         // error, not an absence: it must surface at startup instead of being
-        // silently masked by an env fallback (contract 036).
+        // silently masked by an env fallback (contract 036). An empty / blank
+        // `api_key` is treated as absent so resolution falls through to the
+        // next source instead of sending an empty Bearer token (contract 052).
         match table.get("api_key") {
-            Some(toml::Value::String(key)) => Ok(Some(Secret::new(key.clone()))),
+            Some(toml::Value::String(key)) if !key.trim().is_empty() => {
+                Ok(Some(Secret::new(key.clone())))
+            }
+            Some(toml::Value::String(_)) => Ok(None),
             Some(_) => Err(CredentialError::AuthFile {
                 path: self.path.clone(),
                 source: std::io::Error::new(
@@ -563,7 +570,10 @@ mod tests {
         let err = env
             .set("acct", &super::Secret::new("k".to_owned()))
             .expect_err("env set is unsupported");
-        assert!(matches!(err, super::CredentialError::Unsupported { store: "env" }));
+        assert!(matches!(
+            err,
+            super::CredentialError::Unsupported { store: "env" }
+        ));
 
         let file = super::AuthFileStore::new("/tmp/shadow-set-never-written.toml");
         let err = file
@@ -573,5 +583,49 @@ mod tests {
             err,
             super::CredentialError::Unsupported { store: "auth_file" }
         ));
+    }
+
+    #[test]
+    fn test_env_whitespace_key_falls_through() {
+        // A whitespace-only env value is not a configured key: it must not
+        // mask a valid auth-file key (contract 052).
+        let (path, _guard) = temp_auth("api_key = \"from-file\"\n");
+        let resolver = CredentialResolver::new("SHADOW_TEST_WHITESPACE", Some(path.clone()))
+            .with_env_reader(reader_for(&[("SHADOW_TEST_WHITESPACE", "   ")]));
+        let key = resolver.resolve().expect("resolves");
+        assert_eq!(
+            key.expose(),
+            "from-file",
+            "the blank env value falls through to the auth file"
+        );
+        // A truly absent env var behaves the same.
+        let resolver = CredentialResolver::new("SHADOW_TEST_ABSENT_BLANK", Some(path))
+            .with_env_reader(reader_for(&[]));
+        assert_eq!(resolver.resolve().expect("resolves").expose(), "from-file");
+    }
+
+    #[test]
+    fn test_auth_file_blank_key_treated_absent() {
+        // An empty/blank `api_key` in an auth file is treated as unconfigured
+        // (falls through to the next source) instead of sending an empty
+        // Bearer token (contract 052).
+        let (path, _guard) = temp_auth("api_key = \"  \"\n");
+        let store = AuthFileStore::new(&path);
+        assert!(
+            store
+                .get("any")
+                .expect("blank key reads as absent")
+                .is_none(),
+            "a blank api_key is absent, not a usable credential"
+        );
+        let (empty_path, _guard2) = temp_auth("api_key = \"\"\n");
+        let store = AuthFileStore::new(&empty_path);
+        assert!(
+            store
+                .get("any")
+                .expect("empty key reads as absent")
+                .is_none(),
+            "an empty api_key is absent"
+        );
     }
 }

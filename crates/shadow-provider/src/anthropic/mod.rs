@@ -194,17 +194,22 @@ impl AnthropicProvider {
         })
     }
 
-    /// Reads the key from an auth file, if present.
-    #[must_use]
-    pub fn from_auth_file(config: AnthropicConfig, auth_file: std::path::PathBuf) -> Self {
-        let key = AuthFileStore::new(auth_file)
-            .get("anthropic-api-key")
-            .ok()
-            .flatten();
-        Self::new(AnthropicConfig {
+    /// Reads the key from an auth file, surfacing configuration errors instead
+    /// of silently degrading to "no key" (contract 052).
+    ///
+    /// # Errors
+    ///
+    /// Returns a credential error when the file is unreadable, malformed or
+    /// lacks the expected key.
+    pub fn from_auth_file(
+        config: AnthropicConfig,
+        auth_file: std::path::PathBuf,
+    ) -> Result<Self, ProviderError> {
+        let key = AuthFileStore::new(auth_file).get("anthropic-api-key")?;
+        Ok(Self::new(AnthropicConfig {
             api_key: key,
             ..config
-        })
+        }))
     }
 
     /// Whether the static prefix has been warmed.
@@ -370,7 +375,10 @@ impl AnthropicProvider {
             .api_key
             .as_ref()
             .ok_or_else(|| ProviderError::Auth("no API key configured".to_owned()))?;
-        let url = format!("{}/v1/messages", self.config.base_url);
+        // A trailing slash on the configured base URL must not produce a
+        // double-slash path (`v1//v1/messages`) that strict endpoints reject
+        // (contract 052).
+        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
         let response = self
             .client
             .post(&url)
@@ -466,6 +474,17 @@ impl Provider for AnthropicProvider {
                 thinking: self.config.thinking,
                 effort: self.config.effort.clone(),
             };
+            // Warm the static prefix on the first real request so the follow-up
+            // turn hits the cache instead of an inevitable all-miss first round
+            // (contract 052). A failed warm-up falls back to un-warmed requests
+            // and must not block the turn.
+            let not_warmed = self
+                .state
+                .lock()
+                .is_ok_and(|state| matches!(state.warmup, WarmupState::NotWarmed));
+            if not_warmed {
+                let _ = self.warm_up(&request).await;
+            }
             self.latch_config(&snapshot)?;
             let body = self.build_body(&request, CacheControlOptions::default());
             let response = self.attempt_once(&body).await?;

@@ -74,6 +74,10 @@ pub enum ConfigError {
     /// An `[include]` path escapes the project directory (absolute or `..`).
     #[error("include path {path} escapes the project directory")]
     IncludePath { path: PathBuf },
+    /// A config key that accessors expect to be one type holds another
+    /// (e.g. `sandbox.enabled = 1`), which would otherwise silently default.
+    #[error("config key {key} must be {expected}, got a different type")]
+    Type { key: String, expected: &'static str },
 }
 
 /// A security-key override rejected while merging the project layer.
@@ -510,28 +514,42 @@ impl ConfigLoader {
         layers::deep_merge(&mut acc, self.default);
 
         if let Some(table) = self.managed {
-            merge_layer(&mut acc, Layer::Managed, table, None, &mut violations);
+            merge_layer(&mut acc, Layer::Managed, table, None, &mut violations, true);
         }
         if let Some(path) = &self.managed_path
             && let Some(table) = read_if_exists(path)?
         {
-            merge_layer(&mut acc, Layer::Managed, table, Some(path), &mut violations);
+            merge_layer(
+                &mut acc,
+                Layer::Managed,
+                table,
+                Some(path),
+                &mut violations,
+                true,
+            );
         }
 
         if let Some(table) = self.global {
-            merge_layer(&mut acc, Layer::Global, table, None, &mut violations);
+            merge_layer(&mut acc, Layer::Global, table, None, &mut violations, true);
         }
         if let Some(path) = &self.global_path
             && let Some(table) = read_if_exists(path)?
         {
-            merge_layer(&mut acc, Layer::Global, table, Some(path), &mut violations);
+            merge_layer(
+                &mut acc,
+                Layer::Global,
+                table,
+                Some(path),
+                &mut violations,
+                true,
+            );
         }
 
         if let Some(dir) = &self.project_dir {
             let main = dir.join("shadow.toml");
             if main.exists() {
                 let mut project_table =
-                    load_toml_with_includes(&main, 0, &mut Vec::new(), self.trusted)?;
+                    load_toml_with_includes(&main, dir, 0, &mut Vec::new(), self.trusted)?;
                 if !self.trusted {
                     remove_project_instructions(&mut project_table);
                 }
@@ -541,21 +559,38 @@ impl ConfigLoader {
                     project_table,
                     Some(&main),
                     &mut violations,
+                    self.trusted,
                 );
             }
         }
 
         if let Some(table) = self.local {
-            merge_layer(&mut acc, Layer::Local, table, None, &mut violations);
+            merge_layer(
+                &mut acc,
+                Layer::Local,
+                table,
+                None,
+                &mut violations,
+                self.trusted,
+            );
         }
         if let Some(path) = &self.local_path
             && let Some(table) = read_if_exists(path)?
         {
-            merge_layer(&mut acc, Layer::Local, table, Some(path), &mut violations);
+            merge_layer(
+                &mut acc,
+                Layer::Local,
+                table,
+                Some(path),
+                &mut violations,
+                self.trusted,
+            );
         }
 
         let env_table = env_layer(self.env.as_ref());
-        merge_layer(&mut acc, Layer::Env, env_table, None, &mut violations);
+        merge_layer(&mut acc, Layer::Env, env_table, None, &mut violations, true);
+
+        validate_types(&acc)?;
 
         Ok(Config {
             data: acc,
@@ -567,15 +602,18 @@ impl ConfigLoader {
 }
 
 /// Merges one layer into the accumulator, enforcing the security-key
-/// whitelist for the project layer.
+/// whitelist for layers the project can influence: the project layer always,
+/// and the local `.shadow.local/` layer while the project is untrusted
+/// (contract 052). A trusted project's local layer may set security keys.
 fn merge_layer(
     acc: &mut Table,
     layer: Layer,
     table: Table,
     path: Option<&Path>,
     violations: &mut Vec<SecurityViolation>,
+    trusted: bool,
 ) {
-    if layer == Layer::Project {
+    if layer == Layer::Project || (layer == Layer::Local && !trusted) {
         let (clean, denied) = layers::strip_security_keys(table);
         for key in denied {
             violations.push(SecurityViolation {
@@ -602,7 +640,14 @@ fn default_layer() -> Table {
 /// Top-level sections the environment layer may set (contract 047). Any other
 /// `SHADOW_*` variable is an operational knob (e.g. `SHADOW_POLICY_FILE`) and
 /// must not become a config key.
-const ENV_SCOPE: [&str; 6] = ["permissions", "provider", "sandbox", "telemetry", "effort", "model"];
+const ENV_SCOPE: [&str; 6] = [
+    "permissions",
+    "provider",
+    "sandbox",
+    "telemetry",
+    "effort",
+    "model",
+];
 
 /// Maps a single-segment `SHADOW_<KEY>` variable to a known config path, or
 /// `None` when it is an operational knob to ignore (contract 047). A bare
@@ -649,9 +694,7 @@ fn env_layer(env: &dyn EnvSource) -> Table {
             .split("__")
             .map(str::to_ascii_lowercase)
             .collect::<Vec<_>>();
-        if parts.iter().all(|part| !part.is_empty())
-            && ENV_SCOPE.contains(&parts[0].as_str())
-        {
+        if parts.iter().all(|part| !part.is_empty()) && ENV_SCOPE.contains(&parts[0].as_str()) {
             insert_path(&mut table, &parts, Value::String(value));
         }
     }
@@ -723,18 +766,45 @@ fn read_toml_file(path: &Path) -> Result<Table, ConfigError> {
 /// Recursively lowercases every key of a TOML table (contract 047), so config
 /// accessors are case-insensitive for keys regardless of how the file spelled
 /// them.
+///
+/// Two keys that lowercase to the same value (`[Provider]` and `[provider]`)
+/// are merged deterministically instead of one silently overwriting the other:
+/// the lowercase-named value keeps its keys, and the case-variant value fills
+/// the gaps — no data is silently dropped (contract 052).
 fn lowercase_keys(table: &mut Table) {
     let keys: Vec<String> = table.keys().cloned().collect();
     for key in keys {
-        if let Some(value) = table.remove(&key) {
-            let lower = key.to_ascii_lowercase();
-            if let Value::Table(mut nested) = value {
-                lowercase_keys(&mut nested);
-                table.insert(lower, Value::Table(nested));
-            } else {
-                table.insert(lower, value);
-            }
+        let Some(value) = table.remove(&key) else {
+            continue;
+        };
+        let lower = key.to_ascii_lowercase();
+        if lower != key && table.contains_key(&lower) {
+            // Case-variant collision: two tables deep-merge with the
+            // lowercase-named value winning conflicts (its key is never
+            // silently dropped); a scalar conflict resolves to the
+            // lowercase-named value (contract 052).
+            let existing = table.remove(&lower).expect("lower variant present");
+            let merged = match (value, existing) {
+                (Value::Table(mut base), Value::Table(overlay)) => {
+                    layers::deep_merge(&mut base, overlay);
+                    Value::Table(base)
+                }
+                (_case_variant, lowercase) => lowercase,
+            };
+            insert_lowercased(table, lower, merged);
+        } else {
+            insert_lowercased(table, lower, value);
         }
+    }
+}
+
+/// Inserts a value under its lowercased key, recursing into nested tables.
+fn insert_lowercased(table: &mut Table, lower: String, value: Value) {
+    if let Value::Table(mut nested) = value {
+        lowercase_keys(&mut nested);
+        table.insert(lower, Value::Table(nested));
+    } else {
+        table.insert(lower, value);
     }
 }
 
@@ -753,9 +823,12 @@ fn read_if_exists(path: &Path) -> Result<Option<Table>, ConfigError> {
 /// Includes are skipped entirely while the project is untrusted (contract 047:
 /// an untrusted project's includes are never read), and every include path is
 /// validated to stay inside the project directory — absolute paths and `..`
-/// escapes are rejected before any read.
+/// escapes are rejected before any read, and the resolved target is
+/// canonicalized so a symlink pointing OUTSIDE the project cannot pull
+/// external TOML into the effective config (contract 052).
 fn load_toml_with_includes(
     path: &Path,
+    project_root: &Path,
     depth: usize,
     chain: &mut Vec<PathBuf>,
     trusted: bool,
@@ -786,19 +859,37 @@ fn load_toml_with_includes(
         })
         .unwrap_or_default();
     let mut acc = Table::new();
-    if trusted
-        && let Some(parent) = path.parent()
-    {
+    if trusted && let Some(parent) = path.parent() {
+        let canonical_root =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         for include in &includes {
             if include.is_absolute()
-                || include
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+                || include.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::RootDir
+                    )
+                })
             {
-                return Err(ConfigError::IncludePath { path: include.clone() });
+                return Err(ConfigError::IncludePath {
+                    path: include.clone(),
+                });
             }
             let include_path = parent.join(include);
-            let include_table = load_toml_with_includes(&include_path, depth + 1, chain, trusted)?;
+            // A symlink whose real target lies outside the project directory
+            // must not be followed (contract 052).
+            if include_path.exists() {
+                let canonical =
+                    std::fs::canonicalize(&include_path).map_err(|source| ConfigError::Io {
+                        path: include_path.clone(),
+                        source,
+                    })?;
+                if !canonical.starts_with(&canonical_root) {
+                    return Err(ConfigError::IncludePath { path: include_path });
+                }
+            }
+            let include_table =
+                load_toml_with_includes(&include_path, project_root, depth + 1, chain, trusted)?;
             layers::deep_merge(&mut acc, include_table);
         }
     }
@@ -814,6 +905,44 @@ fn remove_project_instructions(table: &mut Table) {
     if let Some(Value::Table(project)) = table.get_mut("project") {
         project.remove("instructions");
     }
+}
+
+/// Validates the merged table for known type expectations, so a
+/// wrong-typed value (`sandbox.enabled = 1`) surfaces as a config error
+/// instead of silently defaulting (contract 052).
+fn validate_types(table: &Table) -> Result<(), ConfigError> {
+    for key in [
+        "sandbox.enabled",
+        "sandbox.force",
+        "telemetry.enabled",
+        "telemetry.crash_reports",
+    ] {
+        let parts = key.split('.').collect::<Vec<_>>();
+        if let Some(value) = get_path(table, &parts) {
+            let ok = matches!(value, Value::Boolean(_))
+                || matches!(value, Value::String(s) if parse_bool(s).is_some());
+            if !ok {
+                return Err(ConfigError::Type {
+                    key: key.to_owned(),
+                    expected: "a boolean",
+                });
+            }
+        }
+    }
+    if let Some(value) = get_path(table, &["sandbox", "writable"]) {
+        let ok = match value {
+            Value::Array(items) => items.iter().all(Value::is_str),
+            Value::String(_) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(ConfigError::Type {
+                key: "sandbox.writable".to_owned(),
+                expected: "a string or an array of strings",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Returns a copy of the table with every security-key value replaced by
@@ -912,7 +1041,8 @@ mod tests {
 
     #[test]
     fn test_layer_overwrite_chain() {
-        // Global, project and local all set the same key: local wins.
+        // Global, project and local all set the same key: local wins — the
+        // project is trusted, so its local layer may set the security key.
         let (root, _guard) = temp_root();
         write_toml(&root, "shadow.toml", "[permissions]\nmode = \"ask\"\n");
         write_toml(
@@ -924,6 +1054,7 @@ mod tests {
         let config = loader_with(BTreeMap::new())
             .with_global(global)
             .with_project_dir(&root)
+            .with_project_trust(true)
             .load()
             .expect("loads merged config");
         assert_eq!(config.permission_mode(), "never");
@@ -992,6 +1123,9 @@ mod tests {
 
     #[test]
     fn test_local_layer_trusted() {
+        // The local `.shadow.local/` layer is trusted for security keys only
+        // once the project is trusted (contract 052): while untrusted, a
+        // security key in the local layer is stripped like a project key.
         let (root, _guard) = temp_root();
         write_toml(
             &root,
@@ -1003,18 +1137,32 @@ mod tests {
             ".shadow.local/shadow.toml",
             "[provider.deepseek]\napi_key = \"sk-local\"\n",
         );
+        // Untrusted: the local security key is stripped, so nothing applies.
         let config = loader_with(BTreeMap::new())
             .with_project_dir(&root)
             .load()
             .expect("loads merged config");
+        assert_eq!(
+            config.api_key("deepseek"),
+            None,
+            "untrusted local key stripped"
+        );
+
+        // Trusted: the local layer may set the security key.
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads merged config");
         assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
 
-        // The local layer also overrides a global security key.
+        // The trusted local layer also overrides a global security key.
         let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
             .expect("parses global");
         let config = loader_with(BTreeMap::new())
             .with_global(global)
             .with_project_dir(&root)
+            .with_project_trust(true)
             .load()
             .expect("loads merged config");
         assert_eq!(config.api_key("deepseek").as_deref(), Some("sk-local"));
@@ -1059,11 +1207,7 @@ mod tests {
         // (contract 042): an untrusted project declaring `mode = "allow"` is
         // stripped, so the effective mode stays the default `ask`.
         let (root, _guard) = temp_root();
-        write_toml(
-            &root,
-            "shadow.toml",
-            "[permissions]\nmode = \"allow\"\n",
-        );
+        write_toml(&root, "shadow.toml", "[permissions]\nmode = \"allow\"\n");
         let config = loader_with(BTreeMap::new())
             .with_project_dir(&root)
             .with_project_trust(false)
@@ -1279,7 +1423,10 @@ mod tests {
             .expect("untrusted config loads");
         // The include was skipped: nothing from it is present, and the mode
         // key (a security key) is stripped as usual.
-        assert!(!config.to_string().contains("aws"), "no include content read");
+        assert!(
+            !config.to_string().contains("aws"),
+            "no include content read"
+        );
         assert_eq!(config.permission_mode(), "ask");
     }
 
@@ -1311,11 +1458,7 @@ mod tests {
             "team.toml",
             "[model]\ncatalog_url = \"https://example.test/models\"\n",
         );
-        write_toml(
-            &root,
-            "shadow.toml",
-            "[include]\nfiles = [\"team.toml\"]\n",
-        );
+        write_toml(&root, "shadow.toml", "[include]\nfiles = [\"team.toml\"]\n");
         let config = loader_with(BTreeMap::new())
             .with_project_dir(&root)
             .with_project_trust(true)
@@ -1354,7 +1497,10 @@ mod tests {
         // order: sorted insertion makes the result independent of the map.
         let env = BTreeMap::from([
             ("SHADOW_PROVIDER".to_owned(), "deepseek".to_owned()),
-            ("SHADOW_PROVIDER__DEFAULT".to_owned(), "anthropic".to_owned()),
+            (
+                "SHADOW_PROVIDER__DEFAULT".to_owned(),
+                "anthropic".to_owned(),
+            ),
         ]);
         let config = loader_with(env).load().expect("loads merged config");
         // Sorted: SHADOW_PROVIDER first, then SHADOW_PROVIDER__DEFAULT wins.
@@ -1412,7 +1558,10 @@ mod tests {
         // Operational `SHADOW_*` variables (e.g. SHADOW_POLICY_FILE) must not
         // become config keys (contract 047).
         let env = BTreeMap::from([
-            ("SHADOW_POLICY_FILE".to_owned(), "/etc/shadow/policy.toml".to_owned()),
+            (
+                "SHADOW_POLICY_FILE".to_owned(),
+                "/etc/shadow/policy.toml".to_owned(),
+            ),
             ("SHADOW_SERVE_TOKEN".to_owned(), "abc".to_owned()),
         ]);
         let config = loader_with(env).load().expect("loads merged config");
@@ -1423,6 +1572,173 @@ mod tests {
         assert!(
             config.get("servertoken").is_none(),
             "SHADOW_SERVE_TOKEN must not inject a `servertoken` config key"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_local_layer_security_keys_stripped() {
+        // While the project is untrusted, a security key in the local
+        // `.shadow.local/` layer is stripped like a project key: an untrusted
+        // repo cannot carry `[permissions] mode = "allow"` to bypass the
+        // auto-approve gate (contract 052).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            ".shadow.local/shadow.toml",
+            "[permissions]\nmode = \"allow\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_ne!(
+            config.permission_mode(),
+            "allow",
+            "untrusted local layer cannot set the auto-approve switch"
+        );
+        assert_eq!(config.permission_mode(), "ask");
+    }
+
+    #[test]
+    fn test_trusted_local_layer_normal_keys_apply() {
+        // A trusted project's local layer still applies non-security keys.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            ".shadow.local/shadow.toml",
+            "[provider]\ndefault = \"openai\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.default_provider(), Some("openai"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_include_symlink_escape_rejected() {
+        // A symlink inside the project pointing at an external file must not
+        // pull that file's TOML into the effective config (contract 052).
+        let (root, _guard) = temp_root();
+        let outside_dir =
+            std::env::temp_dir().join(format!("shadow-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside_dir).expect("dir creates");
+        let outside = outside_dir.join("creds.toml");
+        std::fs::write(&outside, "[provider.deepseek]\napi_key = \"sk-outside\"\n")
+            .expect("writes outside file");
+        std::os::unix::fs::symlink(&outside, root.join("link.toml")).expect("symlink creates");
+        write_toml(&root, "shadow.toml", "[include]\nfiles = [\"link.toml\"]\n");
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect_err("symlink escape rejected");
+        assert!(matches!(err, super::ConfigError::IncludePath { .. }));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_include_inside_project_works() {
+        // A symlink whose real target stays inside the project is a valid
+        // include; only escapes are rejected (contract 052).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "real.toml",
+            "[model]\ncatalog_url = \"https://example.test/models\"\n",
+        );
+        std::os::unix::fs::symlink(root.join("real.toml"), root.join("link.toml"))
+            .expect("symlink creates");
+        write_toml(&root, "shadow.toml", "[include]\nfiles = [\"link.toml\"]\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("inside symlink include loads");
+        assert_eq!(
+            config.get_str("model.catalog_url"),
+            Some("https://example.test/models")
+        );
+    }
+
+    #[test]
+    fn test_bool_type_mismatch_errors() {
+        // `sandbox.enabled = 1` (an integer) surfaces as a config error
+        // instead of silently returning false (contract 052).
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[sandbox]\nenabled = 1\n");
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect_err("integer enabled rejected");
+        assert!(
+            matches!(err, super::ConfigError::Type { ref key, .. } if key == "sandbox.enabled"),
+            "names the offending key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_string_array_type_mismatch_errors() {
+        // A string array holding a non-string item surfaces as a config error
+        // instead of silently dropping the item (contract 052).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[sandbox]\nwritable = [\"/tmp\", 5]\n",
+        );
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect_err("non-string array item rejected");
+        assert!(
+            matches!(err, super::ConfigError::Type { ref key, .. } if key == "sandbox.writable"),
+            "names the offending key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_case_variant_section_collision_diagnosed() {
+        // `[Provider]` and `[provider]` coexisting merge deterministically with
+        // the lowercase value winning conflicts — `model="y"` is not silently
+        // dropped (contract 052).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[Provider]\nmodel = \"x\"\nfoo = 1\n\n[provider]\nmodel = \"y\"\nbar = 2\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("case-variant sections merge deterministically");
+        assert_eq!(
+            config.get_str("provider.model"),
+            Some("y"),
+            "the lowercase variant's value survives the collision"
+        );
+        // Distinct keys from both variants are preserved, not dropped.
+        assert_eq!(config.get("provider.foo"), Some(&toml::Value::Integer(1)));
+        assert_eq!(config.get("provider.bar"), Some(&toml::Value::Integer(2)));
+    }
+
+    #[test]
+    fn test_is_security_key_delegates_single_source() {
+        // layers.rs delegates the security-key vocabulary to
+        // SecurityKeyPolicy — no self-built provider leaf list (contract 052).
+        let path = format!("{}/src/layers.rs", env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(&path).expect("layers source readable");
+        assert!(
+            source.contains("SecurityKeyPolicy::is_security_sensitive"),
+            "is_security_key delegates to SecurityKeyPolicy"
+        );
+        assert!(
+            !source.contains("\"api_key_env\"") && !source.contains("\"keyring\""),
+            "layers.rs carries no self-built provider leaf list"
         );
     }
 }

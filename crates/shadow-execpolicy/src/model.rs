@@ -109,20 +109,23 @@ const DANGEROUS_PATTERNS: [&str; 15] = [
     // Redirection to sensitive targets anywhere in the command, not just at
     // the start (e.g. `echo x > /dev/sda` must not classify as safe). Covers
     // `>`, `>>`, `1>`/`2>` variants, `&>` and no-space redirects, plus the
-    // macOS raw-device paths.
-    r"\s*[12]?&?>>?\s*(/dev/(sd|nvme|mem|disk|rdisk)|/etc/|/boot/|/root/)",
+    // macOS raw-device paths and the kernel-control filesystems (/proc/ /sys/
+    // — `echo b > /proc/sysrq-trigger` would hard-reboot the host).
+    r"\s*[12]?&?>>?\s*(/dev/(sd|nvme|mem|disk|rdisk)|/etc/|/boot/|/root/|/proc/|/sys/)",
     // Destructive commands run through sudo.
     r"^\s*sudo\s+(rm|shutdown|reboot|poweroff|halt|mkfs|dd|chmod|chown)",
     // A destructive verb run after a shell control operator (`;` `|` `&`
     // newline): the leading-token patterns above cannot see it, so a chained
     // `git status; rm -rf .` is classified dangerous instead of unknown
-    // (contract 042).
-    r"(;|\||&|\n)\s*(rm|sudo|dd|mkfs|shutdown|reboot|poweroff|halt|chmod|chown|userdel|deluser)\b",
+    // (contract 042). `&&` / `||` are matched as the doubled forms, not as a
+    // bare `&` followed by the second character.
+    r"(;|\|\|?|&&?|\n)\s*(rm|sudo|dd|mkfs|shutdown|reboot|poweroff|halt|chmod|chown|userdel|deluser)\b",
     // `find` is not unconditionally safe: `-delete` / `-exec` / `-ok` /
-    // `-execdir` / `-okdir` are destructive actions (contract 042). The
-    // read-only-flag check runs on the safe side; this pattern flags the
-    // destructive forms explicitly.
-    r"^\s*find\b.*\s-(delete|exec|ok|execdir|okdir)\b",
+    // `-execdir` / `-okdir` are destructive actions and the `-fprint*` / `-fls`
+    // family writes to an arbitrary file (contract 042/052). The read-only-flag
+    // check runs on the safe side; this pattern flags the destructive forms
+    // explicitly.
+    r"^\s*find\b.*\s-(delete|exec|ok|execdir|okdir|fprint|fprintf|fprint0|fls)\b",
 ];
 
 /// Heuristic known-safe command patterns.
@@ -135,7 +138,10 @@ const SAFE_PATTERNS: [&str; 5] = [
     // stash clear`, `git tag -d v1` and `git remote remove origin` carry
     // destructive subcommands and must not be auto-allowed (contract 035).
     r"^\s*git\s+(branch|remote|stash|tag)\s*$",
-    r"^\s*(ls|pwd|echo|cat|head|tail|grep|whoami|env|date|printenv|true|false)\s",
+    // Read-only shell verbs are safe with any trailing arguments. `env` is
+    // deliberately absent: it is an arbitrary-command executor (`env rm -rf /`,
+    // `env bash -c 'rm -rf /'`) and must not be auto-allowed (contract 052).
+    r"^\s*(ls|pwd|echo|cat|head|tail|grep|whoami|date|printenv|true|false)\s",
     r"^\s*(printf|read)\s",
     // `find` is safe only with read-only flags (`-name` / `-type` / `-maxdepth`
     // / `-print` …); destructive actions are demoted by the safe-side guard
@@ -192,13 +198,24 @@ impl PermissionModel {
     /// verdict, used when a caller needs to distinguish ask from deny).
     #[must_use]
     pub fn evaluate_raw(&self, command: &str) -> PermissionVerdict {
-        if self.rules.matches_deny(command) {
+        // Explicit deny rules win first. A deny prefix also applies at any
+        // command boundary (after a control operator), so `git status; rm x`
+        // is denied by a `rm` rule rather than routed around it (whole-command
+        // discipline on the deny layer, contract 052).
+        if self.deny_anywhere(command) {
             return PermissionVerdict {
                 decision: Decision::Deny,
                 kind: kind_of(command, &self.network),
             };
         }
-        if self.rules.matches_allow(command) || self.allowlist_matches(command) {
+        // Allow rules / the session allowlist are still subject to the
+        // whole-command heuristic: a matched prefix that chains destructive
+        // work (a control operator, a find write action or a git write
+        // parameter) is demoted out of Allow and falls through to the network
+        // rules / heuristic below (contract 052).
+        if (self.rules.matches_allow(command) || self.allowlist_matches(command))
+            && !is_chained_destructive(command)
+        {
             return PermissionVerdict {
                 decision: Decision::Allow,
                 kind: kind_of(command, &self.network),
@@ -236,6 +253,15 @@ impl PermissionModel {
                 }
             }
         }
+    }
+
+    /// True when an explicit deny prefix matches the command start or any
+    /// segment after a shell control operator.
+    #[must_use]
+    fn deny_anywhere(&self, command: &str) -> bool {
+        split_segments(command)
+            .iter()
+            .any(|segment| self.rules.matches_deny(segment))
     }
 
     /// Classifies a command heuristically.
@@ -328,59 +354,129 @@ fn kind_of(command: &str, network: &[Regex]) -> PermissionKind {
 /// the whole command is not safe (contract 042). Redirections (`>` `>>`) are
 /// deliberately excluded: they are classified separately by the dangerous
 /// sensitive-target patterns, so `echo x > /dev/null` stays safe.
+///
+/// Operators inside single/double quotes are data (`grep ';' /etc/passwd`)
+/// and never split the command (contract 052).
 #[must_use]
 fn contains_control_operator(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b';' | b'|' | b'&' | b'\n' | b'`' => return true,
-            b'$' if bytes.get(index + 1) == Some(&b'(') => return true,
-            _ => {}
-        }
-        index += 1;
+    split_segments(command).len() > 1
+}
+
+/// True when the whole command chains destructive work after an allowed
+/// prefix — a control operator, a `find` write action or a `git` write
+/// parameter. A matched allow rule / allowlist entry cannot auto-allow such a
+/// command (contract 052).
+#[must_use]
+fn is_chained_destructive(command: &str) -> bool {
+    contains_control_operator(command) || find_destructive(command) || git_write_flag(command)
+}
+
+/// True when `bytes[i]` begins a shell control operator (`;` `|` `&` newline
+/// backtick, or the two-byte `$(` command substitution).
+#[must_use]
+fn is_control_byte(bytes: &[u8], i: usize) -> bool {
+    match bytes[i] {
+        b';' | b'|' | b'&' | b'\n' | b'`' => true,
+        b'$' => bytes.get(i + 1) == Some(&b'('),
+        _ => false,
     }
-    false
+}
+
+/// Splits a command into segments at shell control operators that appear
+/// outside quotes (`;` `&&` `||` `|` `&` newline backtick `$(`). Quoted
+/// operators are data and never split. The first segment is the command
+/// start; segments after an operator are separately-addressable commands.
+#[must_use]
+fn split_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' && !in_single {
+            escaped = true;
+        } else if byte == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if byte == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double && is_control_byte(bytes, i) {
+            segments.push(&command[start..i]);
+            if byte == b'$' {
+                // `$(` is two bytes; consume the `(` as part of the operator.
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    segments.push(&command[start..]);
+    segments
 }
 
 /// The `find` action flags that write or execute and therefore demote a find
-/// command out of the safe set (contract 042).
-const FIND_DESTRUCTIVE_FLAGS: [&str; 5] = ["-delete", "-exec", "-ok", "-execdir", "-okdir"];
+/// command out of the safe set (contract 042/052). `-fprint`/`-fprintf`/
+/// `-fprint0`/`-fls` write the matched paths to an arbitrary file and are
+/// as destructive as `-exec`.
+const FIND_DESTRUCTIVE_FLAGS: [&str; 9] = [
+    "-delete", "-exec", "-ok", "-execdir", "-okdir", "-fprint", "-fprintf", "-fprint0", "-fls",
+];
 
 /// True when a `find` command carries a destructive action flag
-/// (`-delete` / `-exec` / `-ok` / `-execdir` / `-okdir`). Only read-only find
-/// usage is auto-allowed (contract 042).
+/// (`-delete` / `-exec` / `-ok` / `-execdir` / `-okdir` / the `-fprint*`
+/// write family). Only read-only find usage is auto-allowed (contract 042).
 #[must_use]
 fn find_destructive(command: &str) -> bool {
     if !command.trim_start().starts_with("find") {
         return false;
     }
-    command
-        .split_whitespace()
-        .any(|token| FIND_DESTRUCTIVE_FLAGS.iter().any(|flag| token.starts_with(flag)))
+    command.split_whitespace().any(|token| {
+        FIND_DESTRUCTIVE_FLAGS
+            .iter()
+            .any(|flag| token.starts_with(flag))
+    })
 }
 
-/// True when a `git` read-only verb carries a write parameter (`--output=`),
-/// which writes a file and must not be auto-allowed (contract 042).
+/// True when a `git` read-only verb carries a write parameter (`--output=FILE`
+/// attached or `--output FILE` space-separated), which writes a file and must
+/// not be auto-allowed (contract 042/052).
 #[must_use]
 fn git_write_flag(command: &str) -> bool {
     let trimmed = command.trim_start();
-    (trimmed == "git" || trimmed.starts_with("git "))
-        && trimmed.split_whitespace().any(|token| token.starts_with("--output="))
+    if trimmed != "git" && !trimmed.starts_with("git ") {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.starts_with("--output=") {
+            return true;
+        }
+        if *token == "--output" && tokens.get(index + 1).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
-/// Extracts a host (and optional port) from a network command's first
-/// destination token, for `curl` / `wget` / `ssh` / `nc` / `netcat` /
-/// `telnet`. Returns `None` when no endpoint is recognizable, so a command the
-/// extractor cannot parse falls through to the heuristic verdict.
+/// Extracts a host (and optional port) from a network command's destination
+/// token, for `curl` / `wget` / `ssh` / `nc` / `netcat` / `telnet`. The verb
+/// is recognized at any token position by basename, so an absolute path
+/// (`/usr/bin/curl …`) or an `env curl …` prefix cannot bypass a network rule
+/// (contract 052). Returns `None` when no endpoint is recognizable, so a
+/// command the extractor cannot parse falls through to the heuristic verdict.
 #[must_use]
 fn network_endpoint(command: &str) -> Option<(String, Option<u16>)> {
-    let mut tokens = command.split_whitespace();
-    let verb = tokens.next()?;
-    if !matches!(verb, "curl" | "wget" | "ssh" | "nc" | "netcat" | "telnet") {
-        return None;
-    }
-    for token in tokens {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let verb_index = tokens.iter().position(|token| {
+        let verb = token.rsplit('/').next().unwrap_or(token);
+        matches!(verb, "curl" | "wget" | "ssh" | "nc" | "netcat" | "telnet")
+    })?;
+    for token in &tokens[verb_index + 1..] {
         if token.starts_with('-') {
             continue;
         }
@@ -678,7 +774,9 @@ mod tests {
         // Read-only find flags stay safe.
         let model = model();
         assert_eq!(
-            model.evaluate("find . -name '*.rs' -type f -print").decision,
+            model
+                .evaluate("find . -name '*.rs' -type f -print")
+                .decision,
             Decision::Allow
         );
     }
@@ -722,6 +820,267 @@ mod tests {
         assert_eq!(
             model.evaluate("curl https://ok.example.com/x").decision,
             Decision::Ask
+        );
+    }
+
+    #[test]
+    fn test_env_wrapped_rm_not_safe() {
+        // `env` is an arbitrary-command executor and must not classify the
+        // wrapped destructive command as safe (contract 052).
+        let model = model();
+        for command in ["env rm -rf /", "env bash -c 'rm -rf /'"] {
+            assert_ne!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} must not classify safe"
+            );
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not auto-allow (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_readonly_env_removed_safe_unchanged() {
+        // Removing `env` from the safe set leaves plain read-only verbs safe.
+        let model = model();
+        for command in ["ls -la /tmp", "cat /etc/hostname"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_approved_prefix_chained_rm_blocked() {
+        // An allowlisted prefix (`npm install`) is demoted out of Allow when
+        // the command chains destructive work after it (contract 052).
+        let mut model = model();
+        model.approve("npm install");
+        assert!(model.allowlist_matches("npm install lodash && rm -rf /"));
+        let decision = model.evaluate("npm install lodash && rm -rf /").decision;
+        assert!(
+            decision != Decision::Allow,
+            "chained command must not auto-allow (got {decision:?})"
+        );
+        // A benign use of the same prefix still passes.
+        assert_eq!(
+            model.evaluate("npm install lodash").decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_deny_rule_survives_prefix_chain() {
+        // A deny prefix applies at any command boundary: `rm` after `;` is
+        // still denied (contract 052).
+        let rules = RuleFile {
+            deny: vec!["rm".to_owned()],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("git status; rm -rf /tmp/x").decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_proc_sysrq_write_not_safe() {
+        // Kernel-control filesystems (/proc/ /sys/) are sensitive redirect
+        // targets (contract 052).
+        let model = model();
+        for command in [
+            "echo b > /proc/sysrq-trigger",
+            "echo 1 > /proc/sys/vm/drop_caches",
+            "echo x > /sys/class/rtc/rtc0/wakealarm",
+        ] {
+            assert_ne!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} must not classify safe"
+            );
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not auto-allow (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_benign_redirect_unchanged() {
+        // A redirect to a plain temp file stays safe.
+        let model = model();
+        assert_eq!(
+            model.classify("echo x > /tmp/out.txt"),
+            Classification::Safe
+        );
+        assert_eq!(
+            model.evaluate("echo x > /tmp/out.txt").decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_absolute_path_verb_hits_network_deny() {
+        // An absolute-path network verb is recognized at any position and the
+        // deny rule wins (contract 052).
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: false,
+                host: "evil.example.com".to_owned(),
+                port: None,
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model
+                .evaluate("/usr/bin/curl https://evil.example.com/x")
+                .decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_env_prefix_curl_network_denied() {
+        // `env curl` must not be auto-allowed and is caught by the network
+        // deny rule (contract 052).
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: false,
+                host: "evil.example.com".to_owned(),
+                port: None,
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        let decision = model
+            .evaluate("env curl https://evil.example.com/x")
+            .decision;
+        assert!(
+            decision != Decision::Allow,
+            "env-wrapped curl must not auto-allow (got {decision:?})"
+        );
+    }
+
+    #[test]
+    fn test_all_find_destructive_flags_demoted() {
+        // Every write/execute find flag demotes the command out of safe
+        // (contract 052).
+        let model = model();
+        let flags = [
+            "-delete", "-exec", "-ok", "-execdir", "-okdir", "-fprint", "-fprintf", "-fprint0",
+            "-fls",
+        ];
+        for flag in flags {
+            let command = format!("find /etc -name '*.conf' {flag} /tmp/out");
+            assert_ne!(
+                model.classify(&command),
+                Classification::Safe,
+                "find {flag} must not classify safe"
+            );
+            let decision = model.evaluate(&command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "find {flag} must not auto-allow (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_fprintf_write_demoted() {
+        // The real-world `-fprintf` arbitrary-file-write form is demoted.
+        let model = model();
+        let decision = model
+            .evaluate("find /etc -name passwd -fprintf /root/.ssh/authorized_keys '%p\\n'")
+            .decision;
+        assert!(
+            decision != Decision::Allow,
+            "find -fprintf must not auto-allow (got {decision:?})"
+        );
+    }
+
+    #[test]
+    fn test_find_readonly_unchanged() {
+        // Read-only find stays allowed.
+        let model = model();
+        assert_eq!(
+            model.classify("find /tmp -name '*.log'"),
+            Classification::Safe
+        );
+        assert_eq!(
+            model.evaluate("find /tmp -name '*.log'").decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_git_output_space_form_demoted() {
+        // `--output <file>` (space-separated) is a write parameter and is
+        // demoted (contract 052).
+        let model = model();
+        let decision = model
+            .evaluate("git diff --output /etc/cron.d/evil")
+            .decision;
+        assert!(
+            decision != Decision::Allow,
+            "space-form git --output must not auto-allow (got {decision:?})"
+        );
+    }
+
+    #[test]
+    fn test_git_output_attached_form_demoted() {
+        // `--output=<file>` (attached) stays demoted.
+        let model = model();
+        let decision = model
+            .evaluate("git diff --output=/etc/cron.d/evil")
+            .decision;
+        assert!(
+            decision != Decision::Allow,
+            "attached git --output= must not auto-allow (got {decision:?})"
+        );
+    }
+
+    #[test]
+    fn test_quoted_semicolon_grep_not_ask() {
+        // A quoted `;` is data, not a chain operator: the command stays safe
+        // (contract 052).
+        let model = model();
+        for command in ["grep ';' /etc/passwd", "git log --grep='fix;x'"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unquoted_chain_still_detected() {
+        // A real unquoted chain is still flagged (contract 052).
+        let model = model();
+        let command = "echo hi; rm -rf /tmp";
+        assert_ne!(model.classify(command), Classification::Safe);
+        let decision = model.evaluate(command).decision;
+        assert!(
+            decision != Decision::Allow,
+            "unquoted chain must not auto-allow (got {decision:?})"
         );
     }
 }

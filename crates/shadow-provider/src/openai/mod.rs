@@ -192,7 +192,7 @@ impl OpenAIProvider {
 
     /// Builds the `/chat/completions` request body for one chat request.
     #[must_use]
-    fn build_body(&self, request: &ChatRequest) -> Value {
+    pub(crate) fn build_body(&self, request: &ChatRequest) -> Value {
         let mut body = json!({
             "model": request.model,
             "messages": request.messages,
@@ -237,7 +237,13 @@ impl OpenAIProvider {
             .api_key
             .as_ref()
             .ok_or_else(|| ProviderError::Auth("no API key configured".to_owned()))?;
-        let url = format!("{}/chat/completions", self.config.base_url);
+        // A trailing slash on the configured base URL must not produce a
+        // double-slash path (`v1//chat/completions`) that strict endpoints
+        // reject (contract 052).
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
         let response = self
             .client
             .post(&url)
@@ -388,7 +394,9 @@ mod tests {
                 })
                 .unwrap_or_default();
             let body = format!(
-                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{auth}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{auth}\"}}}}]}}\n\n\
+                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"prompt_tokens_details\":{{\"cached_tokens\":0}}}}}}\n\n\
+                 data: [DONE]\n\n"
             );
             respond(
                 &mut stream,
@@ -526,6 +534,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":6}}}\n\n",
             "data: [DONE]\n\n"
         );
         let (base_url, thread) = serve_sse(body);

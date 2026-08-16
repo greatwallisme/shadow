@@ -15,6 +15,11 @@ pub enum SecurityKey {
     /// The runtime auto-approve switch `permissions.mode` — the only live
     /// `allow` gate — must never be set by a project layer (contract 042).
     PermissionMode,
+    /// A leaf whose name is a universally sensitive credential word
+    /// (`shadow_protocol::SENSITIVE_KEYS`, shared with audit/rollout/ssh
+    /// redaction), so config display never shows a value the audit pipeline
+    /// would redact (contract 052).
+    SensitiveLeaf,
 }
 
 /// Policy over security-sensitive keys.
@@ -41,8 +46,25 @@ impl SecurityKeyPolicy {
         if k.starts_with("audit.") {
             return Some(SecurityKey::Audit);
         }
-        if k == "provider.api_key" || (k.starts_with("provider.") && k.ends_with(".api_key")) {
+        // Every provider credential class — `api_key`, `api_key_env`,
+        // `auth_file`, `keyring` — is security-sensitive; a project layer can
+        // set none of them (contract 052).
+        if k == "provider.api_key"
+            || (k.starts_with("provider.")
+                && ["api_key", "api_key_env", "auth_file", "keyring"]
+                    .iter()
+                    .any(|suffix| k.ends_with(&format!(".{suffix}"))))
+        {
             return Some(SecurityKey::ProviderApiKey);
+        }
+        // A universally sensitive leaf name (single source
+        // `shadow_protocol::SENSITIVE_KEYS`) is security-sensitive anywhere it
+        // appears (contract 052).
+        if k.rsplit('.')
+            .next()
+            .is_some_and(|leaf| shadow_protocol::SENSITIVE_KEYS.contains(&leaf))
+        {
+            return Some(SecurityKey::SensitiveLeaf);
         }
         None
     }
@@ -83,5 +105,37 @@ mod tests {
         assert!(!SecurityKeyPolicy::project_can_override("permissions.mode"));
         // Non-security keys remain project-overridable.
         assert!(SecurityKeyPolicy::project_can_override("model.catalog_url"));
+    }
+
+    #[test]
+    fn test_all_credential_classes_security_sensitive() {
+        // Every provider credential class — api_key, api_key_env, auth_file,
+        // keyring — is security-sensitive (contract 052).
+        for key in [
+            "provider.deepseek.api_key",
+            "provider.deepseek.api_key_env",
+            "provider.deepseek.auth_file",
+            "provider.deepseek.keyring",
+        ] {
+            assert!(
+                SecurityKeyPolicy::is_security_sensitive(key),
+                "{key} is security-sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn test_security_key_policy_has_consumer() {
+        // SecurityKeyPolicy is consumed by the config layer's security-key
+        // whitelist — not a dead API (contract 052).
+        let layers_path = format!(
+            "{}/../shadow-config/src/layers.rs",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let source = std::fs::read_to_string(&layers_path).expect("layers source readable");
+        assert!(
+            source.contains("SecurityKeyPolicy::is_security_sensitive"),
+            "shadow-config delegates its security-key whitelist to SecurityKeyPolicy"
+        );
     }
 }

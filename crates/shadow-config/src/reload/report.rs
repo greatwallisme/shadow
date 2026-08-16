@@ -160,10 +160,15 @@ pub fn classify_scope(kind: ReloadKind, key: &str) -> ReloadScope {
 }
 
 /// True when a settings key can only take effect after a restart: provider
-/// credentials (security keys) and sandbox initialization (contract 019).
+/// credentials (every real credential class) and sandbox initialization
+/// (contract 019/052). There is no `.api_key_file` class — the actual classes
+/// are `api_key`, `api_key_env`, `auth_file` and `keyring`.
 fn requires_restart(key: &str) -> bool {
     let key = key.trim();
-    key.starts_with("provider.") && (key.ends_with(".api_key") || key.ends_with(".api_key_file"))
+    key.starts_with("provider.")
+        && ["api_key", "api_key_env", "auth_file", "keyring"]
+            .iter()
+            .any(|suffix| key.ends_with(&format!(".{suffix}")))
         || key == "sandbox"
         || key.starts_with("sandbox.")
 }
@@ -201,4 +206,50 @@ pub fn reload_skills(
     }
     let changes = compute_changes(ReloadKind::Skill, old, &new_entries);
     Ok((new_entries, ReloadReport { changes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReloadKind, ReloadScope, classify_scope, requires_restart};
+
+    #[test]
+    fn test_all_credential_classes_require_restart() {
+        // Every real provider credential class requires a restart (contract
+        // 052): none may be treated as hot-reloadable.
+        for suffix in ["api_key", "api_key_env", "auth_file", "keyring"] {
+            let key = format!("provider.deepseek.{suffix}");
+            assert_eq!(
+                classify_scope(ReloadKind::Settings, &key),
+                ReloadScope::Restart,
+                "{key} requires a restart"
+            );
+        }
+    }
+
+    #[test]
+    fn test_api_key_env_change_requires_restart() {
+        // api_key_env / auth_file / keyring changes are Restart, never
+        // HotReload (contract 052).
+        for key in [
+            "provider.deepseek.api_key_env",
+            "provider.deepseek.auth_file",
+            "provider.deepseek.keyring",
+        ] {
+            assert_eq!(
+                classify_scope(ReloadKind::Settings, key),
+                ReloadScope::Restart,
+                "{key} requires a restart"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_phantom_api_key_file_leaf() {
+        // `.api_key_file` is not a real credential class; it must not be
+        // classified as restart-requiring (contract 052).
+        assert!(
+            !requires_restart("provider.deepseek.api_key_file"),
+            "no phantom .api_key_file leaf"
+        );
+    }
 }

@@ -46,11 +46,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = Arc::new(crate::run::gated_context(
-        cwd,
-        no_approve,
-        mode,
-        rules,
-        sandbox,
+        cwd, no_approve, mode, rules, sandbox,
     ));
     let mut agent = AgentLoop::new(provider, registry, context);
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
@@ -74,14 +70,85 @@ pub async fn run(no_approve: bool) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let response = if method_of(&line) == "agent.run" {
-            handle_run_cancellable(&mut agent, &mut lines, &mut deferred, &line).await
+        // A JSON-RPC batch (top-level array) is processed element-by-element;
+        // a notification (no `id`) is processed but never answered — both per
+        // the JSON-RPC 2.0 spec (contract 052).
+        let response = if line.trim_start().starts_with('[') {
+            handle_batch(&mut agent, &line).await
         } else {
-            handle(&mut agent, &line).await
+            process_single(&mut agent, &mut lines, &mut deferred, &line).await
         };
-        out(response);
+        if let Some(response) = response {
+            out(response);
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// Processes one single JSON-RPC request line, returning its response string
+/// or `None` when it is a notification (no `id`), which JSON-RPC 2.0 says must
+/// not be answered (contract 052).
+async fn process_single<R>(
+    agent: &mut AgentLoop,
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
+    deferred: &mut std::collections::VecDeque<String>,
+    line: &str,
+) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let notification = serde_json::from_str::<Value>(line)
+        .ok()
+        .is_some_and(|value| value.get("id").is_none());
+    if notification {
+        if method_of(line) == "agent.run" {
+            handle_run_cancellable(agent, lines, deferred, line).await;
+        } else {
+            handle(agent, line).await;
+        }
+        return None;
+    }
+    Some(if method_of(line) == "agent.run" {
+        handle_run_cancellable(agent, lines, deferred, line).await
+    } else {
+        handle(agent, line).await
+    })
+}
+
+/// Handles a JSON-RPC batch request (a top-level array): each element is
+/// processed and answered with an element-level response array; notifications
+/// inside the batch emit no entry. A malformed batch yields a single parse
+/// error response. Returns `None` when every element is a notification.
+async fn handle_batch(agent: &mut AgentLoop, line: &str) -> Option<String> {
+    let elements: Result<Vec<Value>, _> = serde_json::from_str(line);
+    let Ok(elements) = elements else {
+        return Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "parse error" }
+            })
+            .to_string(),
+        );
+    };
+    let mut responses = Vec::new();
+    for element in elements {
+        let element_line = element.to_string();
+        if element.get("id").is_none() {
+            // A notification within the batch is processed but not answered.
+            let _ = handle(agent, &element_line).await;
+            continue;
+        }
+        responses.push(
+            serde_json::from_str::<Value>(&handle(agent, &element_line).await)
+                .unwrap_or(Value::Null),
+        );
+    }
+    if responses.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&responses).expect("batch serializes"))
+    }
 }
 
 /// The JSON-RPC `method` of a request line, or empty when it is not a
@@ -248,7 +315,7 @@ mod tests {
 
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    use super::{handle, handle_run_cancellable};
+    use super::{handle, handle_batch, handle_run_cancellable, process_single};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
@@ -363,10 +430,7 @@ mod tests {
         // concurrently: the run returns the protocol's `interrupted` result
         // instead of waiting for the provider delay (contract 048).
         let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(
-            std::env::temp_dir(),
-            std::env::temp_dir(),
-        ));
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let provider: Arc<dyn Provider> = Arc::new(
             ScriptedProvider::new(
                 "rpc",
@@ -392,13 +456,57 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
         )
         .await;
-        let value: serde_json::Value =
-            serde_json::from_str(&response).expect("response is JSON");
+        let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["result"]["ok"], false, "run interrupted: {value}");
         assert_eq!(value["result"]["interrupted"], true);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "run returns promptly instead of after the provider delay completes"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_notification_no_response() {
+        // A JSON-RPC 2.0 notification (no `id`) must not be answered: the
+        // server processes it and writes no response line (contract 052).
+        let mut agent = agent();
+        let mut lines = BufReader::new(std::io::Cursor::new(Vec::new())).lines();
+        let mut deferred = VecDeque::new();
+        let response = process_single(
+            &mut agent,
+            &mut lines,
+            &mut deferred,
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+        )
+        .await;
+        assert!(
+            response.is_none(),
+            "a notification produces no response: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_batch_processed_per_element() {
+        // A batch request (top-level array) is processed element-by-element
+        // and answered with an element-level response array — not a -32700
+        // parse error (contract 052).
+        let mut agent = agent();
+        let response = handle_batch(
+            &mut agent,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
+        )
+        .await
+        .expect("batch produces a response array");
+        let value: serde_json::Value =
+            serde_json::from_str(&response).expect("batch response is JSON");
+        assert!(
+            value.is_array(),
+            "a batch is answered with an array: {value}"
+        );
+        assert_eq!(value.as_array().expect("array").len(), 2);
+        assert_eq!(value[0]["id"], 1);
+        assert_eq!(value[0]["result"]["ok"], true);
+        assert_eq!(value[1]["id"], 2);
+        assert_eq!(value[1]["error"]["code"], -32000);
     }
 }

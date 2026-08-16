@@ -137,7 +137,8 @@ pub fn sanitize_text(text: &str) -> String {
     while i < text.len() {
         if let Some((key, key_bytes)) = sensitive_key_at(&text[i..]) {
             let before_ok = i == 0
-                || !(text.as_bytes()[i - 1].is_ascii_alphanumeric() || text.as_bytes()[i - 1] == b'_');
+                || !(text.as_bytes()[i - 1].is_ascii_alphanumeric()
+                    || text.as_bytes()[i - 1] == b'_');
             if before_ok {
                 let bytes = text.as_bytes();
                 // Skip a closing quote (JSON key form `"api_key"`), then

@@ -687,6 +687,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_latch_flip_attributed_latch_flipped() {
+        // A latch flip between turns changes the latches fingerprint and is
+        // attributed as LatchFlipped, not ServerSide (contract 052): the
+        // `latches` section reads the live latch state instead of a constant.
+        let prev = TurnUsage {
+            turn_id: "a".to_owned(),
+            hit_tokens: 100_000,
+            miss_tokens: 0,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "model", 0),
+        };
+        let curr = TurnUsage {
+            turn_id: "b".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(1),
+            prefix: fingerprint(1, 1, "model", 7), // latches hash differs
+        };
+        assert_eq!(
+            super::attribute(&prev, &curr),
+            CacheBreakCause::LatchFlipped
+        );
+    }
 
     #[test]
     fn test_fingerprint_doc_no_byte_equality_claim() {
@@ -704,5 +732,4 @@ mod tests {
             "doc does not claim byte equality"
         );
     }
-
 }

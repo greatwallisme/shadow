@@ -31,6 +31,7 @@ pub type UsageMapper = fn(&Value) -> (u64, u64);
 pub fn parse_sse<S>(
     bytes: S,
     usage: UsageMapper,
+    require_usage: bool,
 ) -> impl futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send
 where
     S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + Unpin + 'static,
@@ -41,8 +42,10 @@ where
         tool_fragments: BTreeMap::new(),
         pending: VecDeque::new(),
         saw_stream_data: false,
+        usage_emitted: false,
         terminated: false,
         usage,
+        require_usage,
     };
     futures::stream::unfold(state, |mut state| async move {
         loop {
@@ -59,11 +62,25 @@ where
                         }),
                         state,
                     )),
-                    ParsedChunk::Done => None,
+                    ParsedChunk::Done => {
+                        // A stream the adapter said must report usage but never
+                        // did is a silent cache-diagnostics gap: surface it
+                        // instead of ending green (contract 052).
+                        if state.require_usage && !state.usage_emitted {
+                            state.terminated = true;
+                            return Some((Err(ProviderError::MissingUsage), state));
+                        }
+                        None
+                    }
                 };
             }
             match sse_frame::read_event(&mut state.bytes, &mut state.buffer).await {
-                Ok(Some(data)) => match parse_data(&data, &mut state.tool_fragments, state.usage) {
+                Ok(Some(data)) => match parse_data(
+                    &data,
+                    &mut state.tool_fragments,
+                    state.usage,
+                    &mut state.usage_emitted,
+                ) {
                     Ok(chunks) => {
                         if !data.is_empty() {
                             state.saw_stream_data = true;
@@ -110,6 +127,10 @@ where
                         }
                         continue;
                     }
+                    if state.require_usage && !state.usage_emitted {
+                        state.terminated = true;
+                        return Some((Err(ProviderError::MissingUsage), state));
+                    }
                     return None;
                 }
                 Err(e) => {
@@ -122,6 +143,12 @@ where
 }
 
 /// Streaming parse state held across `unfold` polls.
+// The four flags are independent one-shot protocol states; grouping them into a
+// bitset would obscure the per-flag semantics without reducing state.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent one-shot stream flags (saw data / emitted usage / terminated / requires usage)"
+)]
 struct SseState<S> {
     bytes: S,
     buffer: Vec<u8>,
@@ -130,11 +157,19 @@ struct SseState<S> {
     /// Whether any non-empty `data:` payload was seen, so an empty stream can
     /// be reported as a protocol error rather than a silent success.
     saw_stream_data: bool,
+    /// Whether a Usage chunk was already emitted: mid-stream cached-token
+    /// frames plus a final `include_usage` restatement must not double-count
+    /// the turn (contract 052, same invariant as the Anthropic adapter).
+    usage_emitted: bool,
     /// Set once a terminal error has been yielded; the stream must not be
     /// polled again afterwards (the underlying error state does not clear).
     terminated: bool,
     /// The adapter's usage-object mapper.
     usage: UsageMapper,
+    /// Whether a stream that carries no usage frame is an error: adapters that
+    /// request `include_usage` must not silently lose the cache-diagnostics
+    /// turn (contract 052).
+    require_usage: bool,
 }
 
 /// A single SSE `data:` payload parse result.
@@ -211,6 +246,7 @@ fn parse_data(
     data: &str,
     tool_fragments: &mut BTreeMap<usize, ToolCallAccumulator>,
     usage: UsageMapper,
+    usage_emitted: &mut bool,
 ) -> Result<Vec<ParsedChunk>, ProviderError> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -230,38 +266,46 @@ fn parse_data(
     if value.get("error").is_some() {
         return Err(ProviderError::Upstream {
             status: 200,
-            message: value
-                .get("error")
-                .map_or_else(|| "upstream reported an error".to_owned(), ToString::to_string),
+            message: value.get("error").map_or_else(
+                || "upstream reported an error".to_owned(),
+                ToString::to_string,
+            ),
         });
     }
-    let chunk: SseChunk =
-        serde_json::from_value(value).map_err(|e| ProviderError::Upstream {
-            status: 200,
-            message: format!("malformed SSE chunk: {e}"),
-        })?;
+    let chunk: SseChunk = serde_json::from_value(value).map_err(|e| ProviderError::Upstream {
+        status: 200,
+        message: format!("malformed SSE chunk: {e}"),
+    })?;
 
     let mut out = Vec::new();
-    if let Some(usage_value) = chunk.usage {
+    if let Some(usage_value) = chunk.usage
+        && !*usage_emitted
+    {
+        // At most one Usage chunk per stream: a mid-stream cached-token frame
+        // plus a final `include_usage` restatement must not double-count the
+        // turn (contract 052).
         let (hit, miss) = usage(&usage_value);
         out.push(ParsedChunk::Usage(hit, miss));
+        *usage_emitted = true;
     }
 
     for choice in chunk.choices {
-        if !choice.delta.tool_calls.is_empty() {
-            for tc in choice.delta.tool_calls {
-                let acc = tool_fragments.entry(tc.index).or_default();
-                if let Some(id) = tc.id {
-                    acc.id = Some(id);
-                }
-                if let Some(name) = tc.function.name {
-                    acc.name = name;
-                }
-                if let Some(args) = tc.function.arguments {
-                    acc.arguments.push_str(&args);
-                }
+        // A delta may carry tool-call fragments AND text in the same frame;
+        // both are processed — accumulating the tool call never drops the
+        // text (contract 052).
+        for tc in choice.delta.tool_calls {
+            let acc = tool_fragments.entry(tc.index).or_default();
+            if let Some(id) = tc.id {
+                acc.id = Some(id);
             }
-        } else if let Some(text) = choice.delta.content
+            if let Some(name) = tc.function.name {
+                acc.name = name;
+            }
+            if let Some(args) = tc.function.arguments {
+                acc.arguments.push_str(&args);
+            }
+        }
+        if let Some(text) = choice.delta.content
             && !text.is_empty()
         {
             out.push(ParsedChunk::Emit(ProviderChunk::Text { text }));
@@ -350,12 +394,17 @@ mod tests {
     async fn collect_sse(
         payloads: &[&str],
         usage: super::UsageMapper,
+        require_usage: bool,
     ) -> Vec<Result<ProviderChunk, ProviderError>> {
         let events: Vec<Result<Bytes, reqwest::Error>> = payloads
             .iter()
             .map(|p| Ok(Bytes::from(format!("data: {p}\n\n"))))
             .collect();
-        let mut sse = Box::pin(parse_sse(futures::stream::iter(events), usage));
+        let mut sse = Box::pin(parse_sse(
+            futures::stream::iter(events),
+            usage,
+            require_usage,
+        ));
         let mut out = Vec::new();
         while let Some(item) = sse.next().await {
             out.push(item);
@@ -367,7 +416,7 @@ mod tests {
     async fn test_openai_bad_frame_surfaces_error() {
         // A non-JSON data frame must surface as a BadFrame error, not be
         // silently swallowed (contract 045).
-        let chunks = collect_sse(&["{this is not json}", "[DONE]"], openai_usage).await;
+        let chunks = collect_sse(&["{this is not json}", "[DONE]"], openai_usage, true).await;
         let error = chunks[0].as_ref().expect_err("bad frame errors");
         assert!(
             error.to_string().contains("unparseable data frame"),
@@ -383,7 +432,7 @@ mod tests {
         let events: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(
             "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}".to_owned(),
         ))];
-        let mut sse = Box::pin(parse_sse(futures::stream::iter(events), openai_usage));
+        let mut sse = Box::pin(parse_sse(futures::stream::iter(events), openai_usage, true));
         let mut items = Vec::new();
         while let Some(item) = sse.next().await {
             items.push(item);
@@ -400,7 +449,7 @@ mod tests {
     async fn test_sse_error_terminates_stream() {
         // After the parser has produced one error, subsequent polls must end
         // the stream rather than continuing to emit chunks (contract 045).
-        let chunks = collect_sse(&["{bad frame}", "data-not-evil"], openai_usage).await;
+        let chunks = collect_sse(&["{bad frame}", "data-not-evil"], openai_usage, true).await;
         assert_eq!(chunks.len(), 1, "a terminal error ends the stream");
     }
 
@@ -422,6 +471,7 @@ mod tests {
                 "[DONE]",
             ],
             deepseek_usage,
+            true,
         )
         .await;
         let mut texts = Vec::new();
@@ -449,6 +499,7 @@ mod tests {
                 "[DONE]",
             ],
             openai_usage,
+            true,
         )
         .await;
         let mut usage = None;
@@ -466,8 +517,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_upstream_error_surfaces() {
-        let chunks = collect_sse(&[r#"{"error":{"message":"model not found"}}"#], openai_usage)
-            .await;
+        let chunks = collect_sse(
+            &[r#"{"error":{"message":"model not found"}}"#],
+            openai_usage,
+            true,
+        )
+        .await;
         assert_eq!(chunks.len(), 1);
         let error = chunks[0].as_ref().expect_err("error object surfaces");
         assert!(
@@ -481,8 +536,10 @@ mod tests {
         // One non-JSON frame without an error object is NOT skipped here: a
         // broken frame is surfaced (contract 045), unlike the old per-adapter
         // copies that swallowed it. A valid frame still parses.
-        let chunks = collect_sse(&["keepalive", "[DONE]"], openai_usage).await;
-        let error = chunks[0].as_ref().expect_err("non-JSON frame is a bad frame");
+        let chunks = collect_sse(&["keepalive", "[DONE]"], openai_usage, true).await;
+        let error = chunks[0]
+            .as_ref()
+            .expect_err("non-JSON frame is a bad frame");
         assert!(matches!(error, ProviderError::BadFrame(_)));
     }
 
@@ -495,6 +552,7 @@ mod tests {
                 "[DONE]",
             ],
             openai_usage,
+            false,
         )
         .await;
         let tool_calls = chunks
@@ -509,7 +567,11 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(tool_calls.len(), 1, "the tool call is emitted despite no finish_reason");
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "the tool call is emitted despite no finish_reason"
+        );
         assert_eq!(tool_calls[0].0, "call_1");
         assert_eq!(tool_calls[0].1, "echo");
         assert_eq!(tool_calls[0].2, serde_json::json!({"x": 1}));
@@ -540,12 +602,91 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .expect("deepseek sse source");
-        let openai = std::fs::read_to_string(format!(
-            "{}/src/openai/sse.rs",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .expect("openai sse source");
-        assert!(deepseek.contains("shared_parse_sse(bytes, deepseek_usage)"));
-        assert!(openai.contains("shared_parse_sse(bytes, openai_usage)"));
+        let openai =
+            std::fs::read_to_string(format!("{}/src/openai/sse.rs", env!("CARGO_MANIFEST_DIR")))
+                .expect("openai sse source");
+        assert!(deepseek.contains("shared_parse_sse(bytes, deepseek_usage, true)"));
+        assert!(openai.contains("shared_parse_sse(bytes, openai_usage, true)"));
+    }
+
+    #[tokio::test]
+    async fn test_chat_completions_usage_dedup() {
+        // A mid-stream cached-token frame plus a final include_usage
+        // restatement must emit exactly one Usage chunk, so the turn is not
+        // double-counted (contract 052).
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6}}}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":7}}}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            true,
+        )
+        .await;
+        let usage_frames = chunks
+            .iter()
+            .filter(|c| matches!(c, Ok(ProviderChunk::Usage { .. })))
+            .count();
+        assert_eq!(usage_frames, 1, "usage frames are deduplicated");
+    }
+
+    #[tokio::test]
+    async fn test_missing_usage_error_surfaced() {
+        // A stream the adapter said must report usage but never does surfaces
+        // MissingUsage instead of ending green (contract 052): the silent
+        // cache-diagnostics gap becomes observable.
+        let chunks = collect_sse(
+            &[r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "[DONE]"],
+            openai_usage,
+            true,
+        )
+        .await;
+        let error = chunks
+            .last()
+            .expect("an error ends the stream")
+            .as_ref()
+            .expect_err("missing usage errors");
+        assert!(
+            matches!(error, ProviderError::MissingUsage),
+            "surfaces MissingUsage, got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_content_with_tool_calls_preserved() {
+        // A delta carrying both content and tool_calls must emit the text AND
+        // accumulate the tool call — neither is dropped by an if/else
+        // (contract 052).
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"content":"thinking...","tool_calls":[{"index":0,"id":"call_1","function":{"name":"echo","arguments":"{\"x\":1}"}}]}}]}"#,
+                r#"{"choices":[{"delta":{"content":"done"}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let texts: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("thinking")),
+            "content in the mixed delta is emitted: {texts:?}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .filter_map(|c| c.as_ref().ok())
+                .any(|c| matches!(c, ProviderChunk::ToolCall { .. })),
+            "the tool call in the mixed delta is emitted"
+        );
     }
 }

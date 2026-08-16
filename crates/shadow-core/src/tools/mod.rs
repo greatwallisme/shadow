@@ -325,7 +325,10 @@ pub const AGGREGATE_LIMIT_CHARS: usize = 200_000;
 /// The `call_id` is provider-controlled and must never be joined onto the
 /// path verbatim: a `../../var/tmp/x` call id would escape the spill
 /// directory (contract 043). Only `[A-Za-z0-9_-]` bytes are kept; anything
-/// else is replaced, so the id becomes a single safe filename component.
+/// else is replaced, so the id becomes a single safe filename component. An
+/// empty id falls back to a fixed `result` stem, and a global sequence suffix
+/// keeps duplicate call ids in one batch from racing on the same file
+/// (contract 052).
 fn spill_path(spill_dir: &std::path::Path, call_id: &str) -> std::path::PathBuf {
     let sanitized: String = call_id
         .bytes()
@@ -337,8 +340,18 @@ fn spill_path(spill_dir: &std::path::Path, call_id: &str) -> std::path::PathBuf 
             }
         })
         .collect();
-    spill_dir.join(format!("{sanitized}.result.txt"))
+    let base = if sanitized.is_empty() {
+        "result".to_owned()
+    } else {
+        sanitized
+    };
+    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    spill_dir.join(format!("{base}-{seq}.result.txt"))
 }
+
+/// Per-process spill sequence: every spill gets a unique suffix, so duplicate
+/// or empty call ids never write the same file concurrently (contract 052).
+static SPILL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Writes an oversized result to disk and returns a `file://` preview path.
 pub fn spill_result(

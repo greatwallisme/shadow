@@ -27,33 +27,15 @@ pub enum Layer {
 /// (HLD §3.3): provider credentials, telemetry and audit switches, the
 /// sandbox force flag, the auto-mode classifier, the runtime auto-approve
 /// switch (`permissions.mode` — the only live `allow` gate, contract 042), and
-/// any leaf whose name is a universally sensitive credential word — matched
-/// against the `shadow_protocol::SENSITIVE_KEYS` single source (shared with
-/// audit, rollout and ssh redaction), so config display never shows a value the
-/// audit pipeline would redact.
+/// any leaf whose name is a universally sensitive credential word.
+///
+/// The single source of truth is [`shadow_execpolicy::security::SecurityKeyPolicy`]
+/// (contract 052): `shadow-config` no longer carries its own provider leaf
+/// list, so the security-key vocabulary cannot drift between the permission
+/// model and the config layer.
 #[must_use]
 pub fn is_security_key(parts: &[&str]) -> bool {
-    let key = parts.join(".").to_ascii_lowercase();
-    let last = parts.last().map(|s| s.to_ascii_lowercase());
-    // `key` is already lowercased, so a `[Provider]`/`[PROVIDER]` section header
-    // is caught the same as `[provider]`.
-    let provider_credential = key.starts_with("provider.")
-        && last.as_ref().is_some_and(|l| {
-            matches!(
-                l.as_str(),
-                "api_key" | "api_key_env" | "auth_file" | "keyring"
-            )
-        });
-    let sensitive_leaf = last
-        .as_ref()
-        .is_some_and(|l| shadow_protocol::SENSITIVE_KEYS.contains(&l.as_str()));
-    provider_credential
-        || sensitive_leaf
-        || key.starts_with("telemetry.")
-        || key.starts_with("audit.")
-        || key == "sandbox.force"
-        || key == "permissions.automode"
-        || key == "permissions.mode"
+    shadow_execpolicy::security::SecurityKeyPolicy::is_security_sensitive(&parts.join("."))
 }
 
 /// Deep-merges `overlay` into `base`: nested tables recurse, and any other

@@ -75,6 +75,16 @@ impl Latch {
             .cloned()
     }
 
+    /// A deterministic hash over the latched key/value pairs (BTreeMap order),
+    /// so a latch flip changes the prefix fingerprint and is attributable as
+    /// `LatchFlipped` rather than falling into `ServerSide` (contract 052).
+    #[must_use]
+    pub fn values_hash(&self) -> u64 {
+        let values = self.values.read().expect("latch lock not poisoned");
+        let bytes = serde_json::to_vec(&*values).unwrap_or_default();
+        shadow_protocol::fnv1a(&bytes)
+    }
+
     /// Resets all latched flags (`/clear` / `/compact`).
     pub fn reset(&self) {
         self.values
@@ -142,7 +152,62 @@ impl MessageStore {
             return Err(ImmutabilityError::NotAssistant { index });
         }
         message.content = Some(content);
+        // A mutated assistant message is a plain text reply: any stale
+        // tool-call announcement is dropped so the message can re-enter the
+        // request without dangling tool calls (contract 052).
+        message.tool_calls = None;
         Ok(())
+    }
+
+    /// Removes tool-call announcements that lost their tool results.
+    ///
+    /// A whole-turn timeout can drop the tool-execution segment after an
+    /// `assistant_tool_calls` message was pushed but before its `tool` results
+    /// were backfilled, leaving an unsent announcement with dangling calls. The
+    /// next request would send tool calls with no matching tool messages
+    /// (provider 400, permanent). A content-less announcement is removed; one
+    /// carrying assistant text keeps the text with its calls cleared, so the
+    /// reply is preserved and the request stays well-formed (contract 052).
+    pub fn prune_orphaned_tool_calls(&mut self) {
+        let mut index = 0usize;
+        while index < self.messages.len() {
+            let call_ids: Vec<String> = self.messages[index]
+                .tool_calls
+                .as_ref()
+                .map(|calls| calls.iter().map(|c| c.id.clone()).collect())
+                .unwrap_or_default();
+            // An announcement is orphaned when not every call it made has a
+            // matching tool result immediately after it (the contiguous run of
+            // `tool` messages the execution segment backfills).
+            let is_orphan = index >= self.sent_count
+                && self.messages[index].role == "assistant"
+                && !call_ids.is_empty()
+                && {
+                    let backfilled = self.messages[index + 1..]
+                        .iter()
+                        .take_while(|m| m.role == "tool")
+                        .filter(|m| {
+                            m.tool_call_id
+                                .as_ref()
+                                .is_some_and(|id| call_ids.contains(id))
+                        })
+                        .count();
+                    backfilled < call_ids.len()
+                };
+            if !is_orphan {
+                index += 1;
+                continue;
+            }
+            if self.messages[index].content.is_some() {
+                self.messages[index].tool_calls = None;
+                index += 1;
+            } else {
+                self.messages.remove(index);
+                if index < self.sent_count {
+                    self.sent_count -= 1;
+                }
+            }
+        }
     }
 
     /// The stored messages.
@@ -255,6 +320,14 @@ impl ContextManager {
         self.latches.reset();
     }
 
+    /// A hash over the currently latched session-variable flags, so a latch
+    /// flip between turns changes the prefix fingerprint and is attributed as
+    /// `LatchFlipped` instead of `ServerSide` (contract 052).
+    #[must_use]
+    pub fn latches_hash(&self) -> u64 {
+        self.latches.values_hash()
+    }
+
     /// The configured budget.
     #[must_use]
     pub fn budget(&self) -> ContextBudget {
@@ -361,6 +434,106 @@ mod tests {
             store.get()[1].content.as_deref(),
             Some("hello"),
             "frozen content unchanged"
+        );
+    }
+
+    #[test]
+    fn test_timeout_store_recoverable_via_mutate() {
+        // An orphaned assistant_tool_calls message (tool-call announcement
+        // with no tool results, left by a dropped execution segment) is
+        // recovered via try_mutate: content is replaced and the dangling calls
+        // are cleared so the message can re-enter the request (contract 052).
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![shadow_provider::ToolCall {
+                id: "call-1".to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ));
+        store
+            .try_mutate(0, "recovered".to_owned())
+            .expect("unsent assistant mutates");
+        assert_eq!(store.get()[0].content.as_deref(), Some("recovered"));
+        assert!(
+            store.get()[0].tool_calls.is_none(),
+            "mutating clears the dangling tool-call announcement"
+        );
+    }
+
+    #[test]
+    fn test_prune_orphaned_tool_calls() {
+        // A content-less orphaned announcement is removed; one carrying text
+        // keeps its text with the calls cleared (contract 052).
+        let mut store = MessageStore::new();
+        store.push(ChatMessage::text("user", "go"));
+        store.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![shadow_provider::ToolCall {
+                id: "call-1".to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ));
+        store.push(ChatMessage::assistant_tool_calls(
+            Some("partial reply".to_owned()),
+            vec![shadow_provider::ToolCall {
+                id: "call-2".to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ));
+        // A well-formed call with its tool result is untouched.
+        store.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![shadow_provider::ToolCall {
+                id: "call-3".to_owned(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ));
+        store.push(ChatMessage::tool_result("call-3", "done"));
+
+        store.prune_orphaned_tool_calls();
+
+        // The content-less announcement (call-1) was removed; the text-bearing
+        // one (call-2) keeps its text but drops its calls; the well-formed
+        // pair (call-3 + result) is unchanged.
+        assert!(
+            !store.get().iter().any(|m| m
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| { calls.iter().any(|c| c.id == "call-1") })),
+            "the content-less orphaned announcement (call-1) is removed"
+        );
+        let partial = store
+            .get()
+            .iter()
+            .find(|m| m.content.as_deref() == Some("partial reply"))
+            .expect("text-bearing announcement kept");
+        assert!(partial.tool_calls.is_none(), "its calls are cleared");
+        let well_formed = store
+            .get()
+            .iter()
+            .find(|m| m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
+            .expect("the call with a result is kept");
+        assert_eq!(well_formed.content.as_deref(), None);
+        assert!(
+            store.get().iter().any(|m| m.role == "tool"),
+            "the tool result is kept"
         );
     }
 

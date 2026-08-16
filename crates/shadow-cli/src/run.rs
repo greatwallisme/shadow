@@ -185,7 +185,7 @@ fn provider_env_var(provider_name: &str) -> String {
 }
 
 /// The `<project>/.shadow` session store.
-fn session_store() -> shadow_rollout::SessionStore {
+pub(crate) fn session_store() -> shadow_rollout::SessionStore {
     let root = std::env::current_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .join(".shadow");
@@ -198,13 +198,13 @@ fn session_store() -> shadow_rollout::SessionStore {
 /// and the prompt cache can hit (contract 036). Returns the highest turn
 /// number already in the session, so the resumed turn continues with a unique
 /// id (`run_turn` increments before formatting).
-fn seed_from_session(agent: &mut AgentLoop, session_id: &str) -> Result<usize, String> {
+pub(crate) fn seed_from_session(agent: &mut AgentLoop, session_id: &str) -> Result<usize, String> {
     seed_from_store(agent, session_id, &session_store())
 }
 
 /// The store-parameterized seeding path, so tests drive resume against a
 /// temp store without touching the process cwd.
-fn seed_from_store(
+pub(crate) fn seed_from_store(
     agent: &mut AgentLoop,
     session_id: &str,
     store: &shadow_rollout::SessionStore,
@@ -406,18 +406,30 @@ pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::Conf
         .load()
 }
 
+/// Emits a structured failure for a `run` invocation: with `--json` a
+/// `{"ok":false,...}` report on stdout (never a zero-byte stdout), otherwise
+/// the diagnostic on stderr — every pre-turn failure path must report the same
+/// way (contract 052).
+fn fail(json: bool, message: &str, code: u8) -> ExitCode {
+    if json {
+        let report = serde_json::json!({ "ok": false, "error": message });
+        crate::out(serde_json::to_string(&report).expect("report serializes"));
+    } else {
+        err_out(format!("shadow: {message}"));
+    }
+    ExitCode::from(code)
+}
+
 /// Resolves the sandbox gate for a run: `Ok(None)` = no sandbox configured,
 /// `Ok(Some)` = initialized gate, `Err` = init failure that must exit
 /// explicitly (contract 032: never silently degrade to an unsafe mode).
 async fn sandbox_or_exit(
     config: Option<&shadow_config::Config>,
+    json: bool,
 ) -> Result<Option<Arc<dyn shadow_core::tools::SandboxGate>>, ExitCode> {
     match crate::sandbox_gate(config).await {
         Ok(sandbox) => Ok(sandbox),
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            Err(ExitCode::from(2))
-        }
+        Err(e) => Err(fail(json, &e, 2)),
     }
 }
 
@@ -430,6 +442,7 @@ fn resolve_session(
     provider_model: &str,
     resume: Option<&String>,
     persisted: &mut bool,
+    json: bool,
 ) -> Option<String> {
     match resume {
         Some(id) => match seed_from_session(agent, id) {
@@ -438,7 +451,17 @@ fn resolve_session(
                 Some(id.clone())
             }
             Err(e) => {
-                err_out(format!("shadow: resume failed: {e}"));
+                if json {
+                    crate::out(
+                        serde_json::to_string(&serde_json::json!({
+                            "ok": false,
+                            "error": format!("resume failed: {e}"),
+                        }))
+                        .expect("report serializes"),
+                    );
+                } else {
+                    err_out(format!("shadow: resume failed: {e}"));
+                }
                 None
             }
         },
@@ -481,7 +504,9 @@ fn persist_terminal_events(
     if let Some(sid) = session_id
         && let Err(e) = store.append_batch(sid, agent.last_events())
     {
-        err_out(format!("shadow: warning: failed to persist terminal events: {e}"));
+        err_out(format!(
+            "shadow: warning: failed to persist terminal events: {e}"
+        ));
     }
 }
 
@@ -496,8 +521,7 @@ pub async fn run(
     let provider = match build_provider(fixture.as_deref(), config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
+            return fail(json, &e, 2);
         }
     };
     let registry = Arc::new(builtin_registry());
@@ -505,11 +529,10 @@ pub async fn run(
     let rules = match crate::load_rules(&cwd) {
         Ok(rules) => rules,
         Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
+            return fail(json, &e, 2);
         }
     };
-    let sandbox = match sandbox_or_exit(config.as_ref()).await {
+    let sandbox = match sandbox_or_exit(config.as_ref(), json).await {
         Ok(sandbox) => sandbox,
         Err(code) => return code,
     };
@@ -527,6 +550,7 @@ pub async fn run(
         provider.model(),
         resume.as_ref(),
         &mut persisted,
+        json,
     );
     // A failed --resume exits after the diagnostic; a failed create only
     // downgrades persistence (the turn still runs).
@@ -534,8 +558,7 @@ pub async fn run(
         return ExitCode::from(1);
     }
     if let Err(e) = agent.inject(&prompt) {
-        err_out(format!("shadow: {e}"));
-        return ExitCode::from(2);
+        return fail(json, &e.to_string(), 2);
     }
     // Record the prompt in the session so a later --resume can restore it and
     // the audit projection includes the user's input.
@@ -608,10 +631,10 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::Utc;
+    use shadow_core::PermissionGate as _;
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
-    use shadow_core::PermissionGate as _;
     use shadow_protocol::{Event, EventKind, ToolResultRef};
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -677,7 +700,11 @@ mod tests {
     fn test_permission_mode_never_blocks_would_ask() {
         // `[permissions] mode = "never"` intercepts would-ask commands as
         // denials, equivalent to `--no-approve` (contract 035).
-        let model = crate::permission_model(false, "never", shadow_execpolicy::rules::RuleFile::default());
+        let model = crate::permission_model(
+            false,
+            "never",
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
         assert_eq!(
             model.evaluate("npm install lodash").decision,
             shadow_execpolicy::Decision::Deny
@@ -686,7 +713,11 @@ mod tests {
 
     #[test]
     fn test_permission_mode_allow_passes() {
-        let model = crate::permission_model(false, "allow", shadow_execpolicy::rules::RuleFile::default());
+        let model = crate::permission_model(
+            false,
+            "allow",
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
         assert_eq!(
             model.evaluate("npm install lodash").decision,
             shadow_execpolicy::Decision::Allow
@@ -696,7 +727,8 @@ mod tests {
     #[test]
     fn test_permission_mode_default_ask() {
         // No permissions config keeps the default ask behavior.
-        let model = crate::permission_model(false, "ask", shadow_execpolicy::rules::RuleFile::default());
+        let model =
+            crate::permission_model(false, "ask", shadow_execpolicy::rules::RuleFile::default());
         assert_eq!(
             model.evaluate("npm install lodash").decision,
             shadow_execpolicy::Decision::Ask
@@ -721,8 +753,11 @@ mod tests {
     fn test_rules_file_allow_overrides_heuristic() {
         // An explicit `allow` prefix wins over the heuristic (contract 042).
         let (dir, _guard) = temp_dir();
-        std::fs::write(dir.join("shadow.rules"), "allow = [\"npm install lodash\"]\n")
-            .expect("writes rules");
+        std::fs::write(
+            dir.join("shadow.rules"),
+            "allow = [\"npm install lodash\"]\n",
+        )
+        .expect("writes rules");
         let rules = crate::load_rules(&dir).expect("rules load");
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
@@ -819,10 +854,8 @@ mod tests {
         let (dir, _guard) = temp_dir();
         // api_key_env is a security key, so it must come from a trusted layer
         // (the project would be stripped); the global layer sets it here.
-        let global = toml::from_str(
-            "[provider.deepseek]\napi_key_env = \"MY_CUSTOM_KEY\"\n",
-        )
-        .expect("parses global");
+        let global = toml::from_str("[provider.deepseek]\napi_key_env = \"MY_CUSTOM_KEY\"\n")
+            .expect("parses global");
         let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
             .with_global(global)
             .with_project_dir(&dir)
@@ -837,7 +870,10 @@ mod tests {
             err.contains("MY_CUSTOM_KEY"),
             "names the unset variable: {err}"
         );
-        assert!(!err.contains("sk-fallback"), "never falls back to the env: {err}");
+        assert!(
+            !err.contains("sk-fallback"),
+            "never falls back to the env: {err}"
+        );
     }
 
     #[tokio::test]
@@ -856,7 +892,10 @@ mod tests {
         store
             .append(&id, &agent.user_prompt_event("hi"))
             .expect("prompt persisted");
-        let err = agent.run_turn().await.expect_err("provider 401 fails the turn");
+        let err = agent
+            .run_turn()
+            .await
+            .expect_err("provider 401 fails the turn");
         assert!(matches!(err, shadow_core::agent::LoopError::Provider(_)));
         // The terminal error events are persisted (the run() symmetry).
         store
@@ -867,9 +906,10 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(&e.kind, EventKind::UserPrompt { .. }));
-        let has_terminal = loaded.events.iter().any(|e| {
-            matches!(&e.kind, EventKind::Error { kind, .. } if kind == "provider")
-        });
+        let has_terminal = loaded
+            .events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::Error { kind, .. } if kind == "provider"));
         assert!(has_prompt, "the prompt was recorded");
         assert!(
             has_terminal,
@@ -963,9 +1003,7 @@ mod tests {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
-        agent
-            .steer("remember the blue widget")
-            .expect("steers");
+        agent.steer("remember the blue widget").expect("steers");
         agent.inject("go").expect("injects");
         let events = agent.run_turn().await.expect("turn succeeds");
         assert!(
@@ -977,10 +1015,10 @@ mod tests {
         );
         let messages = super::reconstruct_messages(&events);
         assert!(
-            messages
-                .iter()
-                .any(|m| m.role == "user"
-                    && m.content.as_deref().is_some_and(|c| c.contains("remember the blue widget"))),
+            messages.iter().any(|m| m.role == "user"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("remember the blue widget"))),
             "reconstruction restores the steer message"
         );
     }

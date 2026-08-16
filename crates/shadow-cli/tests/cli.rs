@@ -87,6 +87,169 @@ fn test_cli_reports_exhaustion_as_failure() {
     );
 }
 
+#[test]
+fn test_empty_stream_cli_json_fails() {
+    // An empty provider stream (no text, no tool calls) must surface as
+    // `ok:false` with a non-zero exit, not a silent success (contract 052).
+    let (dir, _guard) = temp_root();
+    let fixture = dir.join("empty.json");
+    std::fs::write(&fixture, "[[]]").expect("fixture writes");
+    let output = Command::new(binary())
+        .args(["run", "go", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(!output.status.success(), "empty stream exits non-zero");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        report["ok"], false,
+        "empty stream reports failure: {report}"
+    );
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("empty")),
+        "error names the empty response: {report}"
+    );
+}
+
+#[test]
+fn test_run_json_resume_failure_emits_report() {
+    // `--resume` of an unknown session emits a structured ok:false report on
+    // stdout, never a zero-byte stdout (contract 052).
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args([
+            "run",
+            "hi",
+            "--json",
+            "--resume",
+            "no-such-session",
+            "--fixture",
+        ])
+        .arg(&fixture)
+        .output()
+        .expect("spawns");
+    assert!(!output.status.success(), "resume failure exits non-zero");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.trim().is_empty(), "stdout is not zero-byte");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        report["ok"], false,
+        "resume failure emits ok:false: {report}"
+    );
+}
+
+#[test]
+fn test_run_json_all_pre_turn_failures_emit_report() {
+    // Every pre-turn failure path of `shadow run --json` emits a
+    // `{"ok":false,...}` report on stdout and exits non-zero — provider
+    // build, rules load, sandbox init, resume and empty input (contract 052).
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+
+    // Provider build failure: a missing fixture path.
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args([
+            "run",
+            "hi",
+            "--json",
+            "--fixture",
+            "/nonexistent/fixture.json",
+        ])
+        .output()
+        .expect("spawns");
+    assert!(!output.status.success(), "provider failure exits non-zero");
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("stdout is JSON");
+    assert_eq!(
+        report["ok"], false,
+        "provider failure emits ok:false: {report}"
+    );
+
+    // Rules load failure: a corrupt shadow.rules in the cwd.
+    std::fs::write(dir.join("shadow.rules"), "not [valid toml\n").expect("writes bad rules");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("spawns");
+    assert!(!output.status.success(), "rules failure exits non-zero");
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("stdout is JSON");
+    assert_eq!(
+        report["ok"], false,
+        "rules failure emits ok:false: {report}"
+    );
+    std::fs::remove_file(dir.join("shadow.rules")).expect("removes bad rules");
+
+    // Sandbox init failure: an invalid sandbox mode.
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[sandbox]\nenabled = true\nmode = \"bogus\"\n",
+    )
+    .expect("writes sandbox config");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "hi", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("spawns");
+    assert!(!output.status.success(), "sandbox failure exits non-zero");
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("stdout is JSON");
+    assert_eq!(
+        report["ok"], false,
+        "sandbox failure emits ok:false: {report}"
+    );
+    std::fs::remove_file(dir.join("shadow.toml")).expect("removes sandbox config");
+
+    // Empty input: an empty prompt is rejected pre-turn.
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("spawns");
+    assert!(!output.status.success(), "empty input exits non-zero");
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("stdout is JSON");
+    assert_eq!(report["ok"], false, "empty input emits ok:false: {report}");
+}
+
+#[test]
+fn test_run_json_success_stdout_only_json() {
+    // A successful `--json` run emits exactly one JSON document on stdout,
+    // with no log/status lines mixed in (contract 052).
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "go", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("spawns");
+    assert!(output.status.success(), "success exits zero");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches('\n').count(),
+        1,
+        "exactly one JSON line on stdout: {stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("a single JSON document");
+    assert_eq!(report["ok"], true);
+}
+
 /// A config-isolated doctor invocation: empty XDG_CONFIG_HOME so the real
 /// global config cannot interfere, cwd set to `dir`.
 fn doctor_in(dir: &Path) -> std::process::Command {

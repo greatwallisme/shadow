@@ -2,11 +2,13 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 
 use serde_json::Value;
 use shadow_protocol::{CURRENT_SESSION_VERSION, Event, EventKind, SessionHeader};
@@ -42,7 +44,14 @@ pub enum SessionError {
     ForkChainTooDeep { session_id: String },
     #[error("session {session_id} fork parent chain contains a cycle")]
     ForkCycle { session_id: String },
+    #[error("session file {path} exceeds the {limit} byte size limit")]
+    TooLarge { path: PathBuf, limit: u64 },
 }
+
+/// A session file larger than this is rejected on load/count instead of being
+/// read fully into memory (contract 052): a runaway or corrupt session must
+/// not OOM the process.
+pub const SESSION_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// A session plus its header, loaded for resume.
 #[derive(Debug, Clone)]
@@ -187,7 +196,10 @@ impl SessionStore {
         Ok(session_id)
     }
 
-    /// Writes the header line for a session.
+    /// Writes the header line for a session, fsyncing the file AND its parent
+    /// directory so a freshly created / forked session survives a crash — a
+    /// header sitting only in the page cache can vanish with the new directory
+    /// entry (contract 052).
     fn write_header(
         &self,
         header: &SessionHeader,
@@ -196,23 +208,40 @@ impl SessionStore {
         self.ensure_sessions_dir()?;
         let line = header_line(header, fork_at);
         let path = self.session_path(&header.session_id)?;
-        write_append(&path, &line).map_err(|source| SessionError::Io {
+        write_append_synced(&path, &line).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
+        if let Some(dir) = path.parent() {
+            fsync_dir(dir).map_err(|source| SessionError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        }
         Ok(())
     }
 
     /// Appends one event to the session, assigning the next append `seq`.
     ///
     /// A forked session continues numbering after its inherited parent prefix
-    /// (`fork_point`), so the concatenated resume stream stays seq-unique.
+    /// (`fork_point`), so the concatenated resume stream stays seq-unique. The
+    /// count + write runs under an exclusive file lock so two concurrent
+    /// writers (cross-process) cannot both allocate the same seq (contract
+    /// 052); the in-process count cache keeps the hot path O(1).
     ///
     /// # Errors
     ///
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
         let path = self.session_path(session_id)?;
+        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
         let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let mut appended = event.clone();
@@ -223,7 +252,7 @@ impl SessionStore {
             path: path.clone(),
             source,
         })?;
-        self.bump_count(session_id);
+        self.bump_count(session_id, &path);
         Ok(())
     }
 
@@ -245,16 +274,16 @@ impl SessionStore {
         Ok(n)
     }
 
-    /// Bumps the cached own-event count after a successful append.
-    fn bump_count(&self, session_id: &str) {
+    /// Bumps the cached own-event count after a successful append, refreshing
+    /// the stamp so the next append's cache check hits (O(1), not a full
+    /// re-count) — the previous stamp was taken before this write and would
+    /// otherwise always miss (contract 052).
+    fn bump_count(&self, session_id: &str, path: &Path) {
+        let stamp = Self::file_stamp(path).unwrap_or_default();
         if let Ok(mut counts) = self.counts.write() {
-            counts.entry(session_id.to_owned()).or_insert((0, FileStamp {
-                modified: std::time::UNIX_EPOCH,
-                len: 0,
-            }));
-            if let Some((n, _)) = counts.get_mut(session_id) {
-                *n += 1;
-            }
+            let entry = counts.entry(session_id.to_owned()).or_insert((0, stamp));
+            entry.0 += 1;
+            entry.1 = stamp;
         }
     }
 
@@ -272,6 +301,14 @@ impl SessionStore {
             return Ok(());
         }
         let path = self.session_path(session_id)?;
+        let _lock = lock_file(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
         let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let start_seq = inherited + own_events + 1;
@@ -341,10 +378,27 @@ impl SessionStore {
                 session_id: session_id.to_owned(),
             });
         }
-        let content = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+        let len = fs::metadata(&path)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        if len > SESSION_SIZE_LIMIT {
+            return Err(SessionError::TooLarge {
+                path: path.clone(),
+                limit: SESSION_SIZE_LIMIT,
+            });
+        }
+        // Read as bytes and tolerate invalid UTF-8 in the tail: a torn line
+        // that splits a multi-byte character must not brick the whole file
+        // with an Io error before the torn-tail trim can run (contract 052).
+        // Valid JSONL content is UTF-8, so only the torn tail is lossy.
+        let bytes = fs::read(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
         let ends_with_newline = content.ends_with('\n');
         let mut header_line = String::new();
         let mut event_lines: Vec<&str> = Vec::new();
@@ -505,8 +559,8 @@ impl SessionStore {
                 path: path.clone(),
                 source,
             })?;
-        let value: Value = serde_json::from_str(first.trim_end())
-            .map_err(|e| SessionError::Corrupt {
+        let value: Value =
+            serde_json::from_str(first.trim_end()).map_err(|e| SessionError::Corrupt {
                 path: path.clone(),
                 detail: format!("invalid header: {e}"),
             })?;
@@ -595,7 +649,10 @@ fn parse_header(line: &str) -> Result<SessionHeader, String> {
 ///
 /// Blank lines are not events (the read side skips them), so they are excluded
 /// here too — otherwise `count_events` and `read_session` would drift and the
-/// next append seq would collide with an event id (contract 046).
+/// next append seq would collide with an event id (contract 046). A torn
+/// trailing line (crash mid-append, invalid JSON, no closing newline) is not
+/// an event either: it is excluded exactly like `read_session` trims it, so
+/// the next append seq continues after the last COMPLETE event (contract 052).
 fn count_events(path: &Path) -> Result<u64, SessionError> {
     if !path.exists() {
         return Err(SessionError::NotFound {
@@ -605,13 +662,57 @@ fn count_events(path: &Path) -> Result<u64, SessionError> {
                 .unwrap_or_default(),
         });
     }
-    let file = fs::File::open(path).map_err(|source| SessionError::Io {
+    if fs::metadata(path)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len()
+        > SESSION_SIZE_LIMIT
+    {
+        return Err(SessionError::TooLarge {
+            path: path.to_path_buf(),
+            limit: SESSION_SIZE_LIMIT,
+        });
+    }
+    let mut file = fs::File::open(path).map_err(|source| SessionError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let len = file
+        .metadata()
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    // Whether the file ends with a newline tells us if the last line is a
+    // torn tail.
+    let ends_with_newline = if len == 0 {
+        true
+    } else {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        last[0] == b'\n'
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let reader = BufReader::new(file);
     // Subtract the header line; blank lines are not events.
     let mut count = 0u64;
+    let mut last_line = String::new();
     for line in reader.lines() {
         let line = line.map_err(|source| SessionError::Io {
             path: path.to_path_buf(),
@@ -619,15 +720,16 @@ fn count_events(path: &Path) -> Result<u64, SessionError> {
         })?;
         if !line.trim().is_empty() {
             count += 1;
+            last_line = line;
         }
     }
+    // A torn tail (invalid JSON, no newline) is not an event: excluding it
+    // keeps `count_events` aligned with `read_session` so the next append seq
+    // does not jump over a line the read side drops (contract 052).
+    if !ends_with_newline && serde_json::from_str::<Event>(last_line.trim()).is_err() {
+        count = count.saturating_sub(1);
+    }
     Ok(count.saturating_sub(1))
-}
-
-/// Appends a line to a file, creating it if needed.
-fn write_append(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{line}")
 }
 
 /// Appends a line and fsyncs the file, so a crash mid-append cannot leave a
@@ -636,6 +738,111 @@ fn write_append_synced(path: &Path, line: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")?;
     file.sync_all()
+}
+
+/// The tail window scanned to decide whether a session file ends cleanly
+/// before the next append.
+const TAIL_WINDOW: u64 = 256 * 1024;
+
+/// Ensures a session file ends with a newline before a new event is appended,
+/// so a crash's torn tail (or an external writer's legal no-newline line) is
+/// never concatenated onto the new event (contract 052):
+///
+/// - a legal no-newline tail (valid JSON) is terminated with a newline;
+/// - a torn tail (invalid JSON, crash artifact) is truncated away, so the next
+///   event becomes the new final line and the read side is not bricked by a
+///   newline-terminated bad line.
+fn ensure_newline_terminated(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    let len = metadata.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let window = TAIL_WINDOW.min(len) as usize;
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::End(-(window as i64)))?;
+    let mut buf = vec![0u8; window];
+    file.read_exact(&mut buf)?;
+    if buf.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    // The last line starts right after the final newline in the window.
+    let Some(tail_start) = buf.iter().rposition(|&b| b == b'\n') else {
+        // No newline in the whole window: the file is one oversized line that
+        // we cannot safely classify — just terminate it so the next event is
+        // not concatenated onto it.
+        file.seek(SeekFrom::End(0))?;
+        return file.write_all(b"\n");
+    };
+    let tail_start = tail_start + 1;
+    let tail = std::str::from_utf8(&buf[tail_start..]).unwrap_or("");
+    if serde_json::from_str::<Value>(tail.trim_end()).is_ok() {
+        // A legal no-newline tail: terminate it.
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+    } else {
+        // A torn tail: truncate it away so the next event does not concatenate.
+        let full_start = len - window as u64 + tail_start as u64;
+        file.set_len(full_start)?;
+    }
+    Ok(())
+}
+
+/// An exclusive advisory lock on a session file, held while a writer counts
+/// and appends so two concurrent writers (cross-process or cross-thread)
+/// cannot allocate the same seq (contract 052).
+#[cfg(unix)]
+struct FileLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // LOCK_UN is best-effort: the OS releases the lock when the fd closes
+        // anyway. SAFETY: `flock` takes a raw fd from an owned File; the fd is
+        // valid for the lifetime of `self.0` and this is a plain syscall with
+        // no pointer arguments.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Acquires an exclusive file lock on `path`, creating the file if needed.
+#[cfg(unix)]
+fn lock_file(path: &Path) -> std::io::Result<FileLock> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    // SAFETY: `flock` takes a raw fd from an owned File; the fd is valid for
+    // the lifetime of `file` and the syscall has no pointer arguments.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileLock(file))
+}
+
+/// A no-op lock guard on platforms without flock (Windows): the append is
+/// still atomic per fd; the advisory lock is a unix cross-process guard.
+#[cfg(not(unix))]
+struct FileLock;
+
+#[cfg(not(unix))]
+fn lock_file(_path: &Path) -> std::io::Result<FileLock> {
+    Ok(FileLock)
+}
+
+/// Fsyncs a directory so a newly created entry survives a crash.
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Fsync is a no-op for directories on platforms where it is not supported.
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The maximum depth of a fork parent chain walked by [`SessionStore::resume`]
@@ -680,7 +887,7 @@ fn redact_event(event: &Event) -> Event {
         } => EventKind::ToolCall {
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
-            arguments: redact_value(arguments),
+            arguments: redact_tool_arguments(arguments),
         },
         EventKind::UserPrompt { text } => EventKind::UserPrompt {
             // A user prompt can embed `api_key = sk-...` shaped text; the same
@@ -715,6 +922,25 @@ fn redact_value(value: &Value) -> Value {
     // Single workspace-wide redaction (shadow-audit): session exports and
     // audit records must agree on what counts as a sensitive key.
     shadow_audit::sanitize_value(value)
+}
+
+/// Redacts a ToolCall's `arguments`: leaf-name redaction (sensitive keys) is
+/// preserved, AND every string value passes through text-level sanitization —
+/// a `bash` command string embedding `Authorization: Bearer sk-live-...`
+/// inside its value must be scrubbed like UserPrompt / Error / PermissionDenied
+/// text, not only its keys (contract 052).
+fn redact_tool_arguments(arguments: &Value) -> Value {
+    let redacted = redact_value(arguments);
+    match redacted {
+        Value::String(text) => Value::String(shadow_audit::sanitize_text(&text)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_tool_arguments).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, redact_tool_arguments(&value)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -954,7 +1180,10 @@ mod tests {
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
-        assert_eq!(count_events(&store.session_path(&id).expect("path")).expect("counts"), 1);
+        assert_eq!(
+            count_events(&store.session_path(&id).expect("path")).expect("counts"),
+            1
+        );
     }
 
     #[test]
@@ -1086,7 +1315,10 @@ mod tests {
         let header = SessionHeader::fork_of(id.to_owned(), id.to_owned(), "m".to_owned());
         std::fs::write(
             &path,
-            format!("{}\n", serde_json::to_string(&header).expect("header serializes")),
+            format!(
+                "{}\n",
+                serde_json::to_string(&header).expect("header serializes")
+            ),
         )
         .expect("writes self-referential header");
         let err = store.resume(id).expect_err("self-parent cycle detected");
@@ -1106,10 +1338,16 @@ mod tests {
         std::fs::create_dir_all(a_path.parent().expect("parent")).expect("dir creates");
         let a_header = SessionHeader::fork_of(b.to_owned(), a.to_owned(), "m".to_owned());
         let b_header = SessionHeader::fork_of(a.to_owned(), b.to_owned(), "m".to_owned());
-        std::fs::write(&a_path, serde_json::to_string(&a_header).expect("serializes"))
-            .expect("writes a");
-        std::fs::write(&b_path, serde_json::to_string(&b_header).expect("serializes"))
-            .expect("writes b");
+        std::fs::write(
+            &a_path,
+            serde_json::to_string(&a_header).expect("serializes"),
+        )
+        .expect("writes a");
+        std::fs::write(
+            &b_path,
+            serde_json::to_string(&b_header).expect("serializes"),
+        )
+        .expect("writes b");
         let err = store.resume(a).expect_err("a-b cycle detected");
         assert!(matches!(err, super::SessionError::ForkCycle { .. }));
     }
@@ -1133,7 +1371,9 @@ mod tests {
     fn test_session_path_accepts_valid_id() {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
-        let path = store.session_path("a1b2-c3d4_e5").expect("valid id accepted");
+        let path = store
+            .session_path("a1b2-c3d4_e5")
+            .expect("valid id accepted");
         assert_eq!(path, store.sessions_dir().join("a1b2-c3d4_e5.jsonl"));
     }
 
@@ -1176,10 +1416,16 @@ mod tests {
                 text: "external".to_owned(),
             },
         };
-        let mut file =
-            std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
-        writeln!(file, "{}", serde_json::to_string(&external).expect("serializes"))
-            .expect("writes external event");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&external).expect("serializes")
+        )
+        .expect("writes external event");
         drop(file);
         store.append(&id, &event(1, "b")).expect("appends");
         let seqs: Vec<u64> = store
@@ -1191,7 +1437,10 @@ mod tests {
             .collect();
         let unique = seqs.iter().collect::<std::collections::HashSet<_>>();
         assert_eq!(unique.len(), seqs.len(), "no duplicate seq: {seqs:?}");
-        assert!(seqs.contains(&3), "local event continues after the external one: {seqs:?}");
+        assert!(
+            seqs.contains(&3),
+            "local event continues after the external one: {seqs:?}"
+        );
     }
 
     #[test]
@@ -1204,7 +1453,10 @@ mod tests {
         let id = store.create("m").expect("creates");
         store.append(&id, &event(1, "ok")).expect("appends");
         let path = store.session_path(&id).expect("path");
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
         write!(
             file,
             "{{\"seq\":2,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"kind\":{{\"type\":\"text_delta\",\"index\":0,\"text\":\"trunc"
@@ -1255,8 +1507,10 @@ mod tests {
         let id = store.create("m").expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
         let path = store.session_path(&id).expect("path");
-        let mut file =
-            std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
         writeln!(file).expect("blank line");
         drop(file);
         store.append(&id, &event(1, "b")).expect("appends");
@@ -1306,5 +1560,324 @@ mod tests {
             "exported user prompt scrubbed: {exported}"
         );
         assert!(exported.contains("<redacted>"));
+    }
+
+    #[test]
+    fn test_append_after_no_newline_tail_no_concat() {
+        // A legal event line written WITHOUT a trailing newline is terminated
+        // before the next append, so the two events stay on separate lines and
+        // both parse — never concatenated into one bad line (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let path = store.session_path(&id).expect("path");
+        let content = std::fs::read_to_string(&path).expect("reads");
+        std::fs::write(&path, content.trim_end_matches('\n')).expect("strips newline");
+        store.append(&id, &event(1, "a")).expect("appends");
+        let loaded = store.resume(&id).expect("resumes without corruption");
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0].seq, 1);
+    }
+
+    #[test]
+    fn test_append_after_torn_tail_seq_continuous() {
+        // A crash's torn tail is trimmed on the next append, and the new
+        // event's seq continues after the last complete event — no seq jump
+        // over the discarded partial line (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "ok")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        write!(
+            file,
+            "{{\"seq\":9,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"kind\":{{\"type\":\"text_delta\",\"index\":0,\"text\":\"torn"
+        )
+        .expect("writes torn tail");
+        drop(file);
+        store.append(&id, &event(1, "after")).expect("appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(
+            loaded.events.len(),
+            2,
+            "torn tail trimmed, complete events kept"
+        );
+        assert_eq!(loaded.events[0].seq, 1);
+        assert_eq!(
+            loaded.events[1].seq, 2,
+            "next seq continues after the last complete event"
+        );
+        assert_eq!(loaded.events[1].kind, event(2, "after").kind);
+    }
+
+    #[test]
+    fn test_torn_multibyte_tail_recoverable() {
+        // A torn tail that splits a multi-byte UTF-8 character must not brick
+        // the whole file with an Io error: the byte-read path tolerates it and
+        // trims the torn line (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "ok")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        // A valid JSON prefix ending with a lone 0xE4 (the first byte of the
+        // three-byte character 你).
+        file.write_all(
+            b"{\"seq\":2,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"kind\":{\"type\":\"text_delta\",\"index\":0,\"text\":\"",
+        )
+        .expect("writes prefix");
+        file.write_all(&[0xE4])
+            .expect("writes split multibyte byte");
+        drop(file);
+        let loaded = store.resume(&id).expect("multibyte torn tail tolerated");
+        assert_eq!(
+            loaded.events.len(),
+            1,
+            "the torn line is trimmed, not bricked"
+        );
+        assert_eq!(loaded.events[0].seq, 1);
+    }
+
+    #[test]
+    fn test_concurrent_append_no_duplicate_seq() {
+        // Two writers appending to the same session concurrently (flock
+        // serialized) must never allocate a duplicate seq (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let store_a = SessionStore::new(&root);
+        let store_b = SessionStore::new(&root);
+        let a_id = id.clone();
+        let b_id = id.clone();
+        let handle_a = std::thread::spawn(move || {
+            for i in 0..25 {
+                store_a
+                    .append(&a_id, &event(1, &format!("a{i}")))
+                    .expect("a appends");
+            }
+        });
+        let handle_b = std::thread::spawn(move || {
+            for i in 0..25 {
+                store_b
+                    .append(&b_id, &event(1, &format!("b{i}")))
+                    .expect("b appends");
+            }
+        });
+        handle_a.join().expect("a joins");
+        handle_b.join().expect("b joins");
+        let loaded = store.resume(&id).expect("resumes");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        let unique: std::collections::HashSet<u64> = seqs.iter().copied().collect();
+        assert_eq!(unique.len(), seqs.len(), "no duplicate seq: {seqs:?}");
+    }
+
+    #[test]
+    fn test_count_events_skips_torn_tail() {
+        // A torn tail is not counted as an event: count_events aligns with
+        // read_session so the next append seq does not jump over the discarded
+        // line (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "ok")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        write!(
+            file,
+            "{{\"seq\":9,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"kind\":{{\"type\":\"text_delta\",\"index\":0,\"text\":\"torn"
+        )
+        .expect("writes torn tail");
+        drop(file);
+        assert_eq!(
+            count_events(&path).expect("counts"),
+            1,
+            "the torn tail is not an event"
+        );
+    }
+
+    #[test]
+    fn test_create_session_header_fsynced() {
+        // Creating a session writes + fsyncs the header file and its parent
+        // directory; the new session file is immediately present and loadable
+        // (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let path = store.session_path(&id).expect("path");
+        assert!(path.exists(), "header file exists");
+        let content = std::fs::read_to_string(&path).expect("header readable");
+        assert!(
+            content.contains("\"session_id\""),
+            "header content: {content}"
+        );
+        assert!(store.sessions_dir().exists(), "sessions dir exists");
+        let loaded = store.resume(&id).expect("new session loads");
+        assert_eq!(loaded.header.session_id, id);
+    }
+
+    #[test]
+    fn test_single_append_no_full_reread() {
+        // A single append after a bulk load must land with the correct seq,
+        // exercising the refreshed count-cache stamp (the hot path stays
+        // O(1) instead of re-counting the file per event) (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let batch: Vec<Event> = (0..500)
+            .map(|i| event(i as u64 + 1, &format!("e{i}")))
+            .collect();
+        store.append_batch(&id, &batch).expect("bulk appends");
+        let before = store.resume(&id).expect("resumes").events.len();
+        for i in 0..50 {
+            store
+                .append(&id, &event(1, &format!("s{i}")))
+                .expect("appends");
+        }
+        let after = store.resume(&id).expect("resumes").events.len();
+        assert_eq!(
+            after,
+            before + 50,
+            "all single appends land with correct seqs"
+        );
+    }
+
+    #[test]
+    fn test_oversized_session_rejected() {
+        // A session file over the size limit is rejected instead of being read
+        // fully into memory (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let path = store.session_path(&id).expect("path");
+        // A sparse file with a large logical size (no actual disk usage).
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        file.set_len(super::SESSION_SIZE_LIMIT + 1)
+            .expect("sets sparse length");
+        drop(file);
+        let err = store.resume(&id).expect_err("oversized session rejected");
+        assert!(matches!(err, super::SessionError::TooLarge { .. }));
+    }
+
+    #[test]
+    fn test_export_redacts_token_in_command_string() {
+        // A bash command string embedding `Authorization: Bearer <token>` in
+        // its VALUE is scrubbed on export — text-level redaction, not only
+        // sensitive keys (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({
+                            "command": "curl -H 'Authorization: Bearer sk-live-abc123' https://api"
+                        }),
+                    },
+                },
+            )
+            .expect("appends");
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            !exported.contains("sk-live-abc123"),
+            "token in command string scrubbed: {exported}"
+        );
+    }
+
+    #[test]
+    fn test_export_redaction_same_source_across_events() {
+        // ToolCall.command, UserPrompt.text and PermissionDenied.reason all
+        // carry the same `Bearer` credential; export scrubs it identically via
+        // the same sanitize_text source (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let bearer = "Authorization: Bearer sk-live-abc123";
+        for event in [
+            Event {
+                seq: 1,
+                ts: Utc::now(),
+                turn_id: "t".to_owned(),
+                kind: EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": format!("curl -H '{bearer}'") }),
+                },
+            },
+            Event {
+                seq: 2,
+                ts: Utc::now(),
+                turn_id: "t".to_owned(),
+                kind: EventKind::UserPrompt {
+                    text: bearer.to_owned(),
+                },
+            },
+            Event {
+                seq: 3,
+                ts: Utc::now(),
+                turn_id: "t".to_owned(),
+                kind: EventKind::PermissionDenied {
+                    permission_kind: "command".to_owned(),
+                    tool: "bash".to_owned(),
+                    reason: bearer.to_owned(),
+                },
+            },
+        ] {
+            store.append(&id, &event).expect("appends");
+        }
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            !exported.contains("sk-live-abc123"),
+            "same credential scrubbed across events: {exported}"
+        );
+    }
+
+    #[test]
+    fn test_export_keeps_benign_command() {
+        // A benign bash command survives export unchanged — text redaction
+        // does not over-scrub (contract 052).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": "ls -la" }),
+                    },
+                },
+            )
+            .expect("appends");
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            exported.contains("ls -la"),
+            "benign command preserved: {exported}"
+        );
     }
 }

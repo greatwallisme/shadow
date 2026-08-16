@@ -22,6 +22,9 @@ pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
+/// Bound on the rendered tool-card set, mirroring the notice queue: older
+/// cards are evicted so memory stays linear over a long session (contract 052).
+const MAX_TOOL_CARDS: usize = 200;
 /// Maximum number of status notices kept before oldest are dropped.
 const MAX_NOTICES: usize = 200;
 /// Maximum length of a collapsed tool result summary.
@@ -41,7 +44,13 @@ pub struct TextBuffer {
     lines: VecDeque<String>,
     line_open: bool,
     max_lines: usize,
+    /// Per-line character cap: a no-newline stream must not accumulate an
+    /// unbounded single `String` that re-wraps every frame (contract 052).
+    max_line_chars: usize,
 }
+
+/// Default per-line character cap.
+pub const DEFAULT_TEXT_LINE_CHARS: usize = 10_000;
 
 impl Default for TextBuffer {
     fn default() -> Self {
@@ -57,7 +66,15 @@ impl TextBuffer {
             lines: VecDeque::new(),
             line_open: false,
             max_lines,
+            max_line_chars: DEFAULT_TEXT_LINE_CHARS,
         }
+    }
+
+    /// Overrides the per-line character cap (tests / embedders).
+    #[must_use]
+    pub const fn with_max_line_chars(mut self, max_line_chars: usize) -> Self {
+        self.max_line_chars = max_line_chars;
+        self
     }
 
     /// Appends one streaming text delta, splitting on newlines.
@@ -111,7 +128,19 @@ impl TextBuffer {
             self.push_line(String::new());
         }
         if let Some(last) = self.lines.back_mut() {
-            last.push_str(text);
+            let current_chars = last.chars().count();
+            if current_chars >= self.max_line_chars {
+                // The open line is already at the cap: a no-newline stream must
+                // not grow it without bound (contract 052).
+                return;
+            }
+            let room = self.max_line_chars - current_chars;
+            let take: String = text.chars().take(room).collect();
+            last.push_str(&take);
+            if take.chars().count() < text.chars().count() {
+                // Truncated at the cap: mark the cut so it is visible.
+                last.push_str("…[truncated]");
+            }
             self.line_open = true;
         }
     }
@@ -275,7 +304,7 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 pub struct Model {
     /// Streamed assistant text.
     pub text: TextBuffer,
-    /// Tool invocation cards keyed in arrival order.
+    /// Tool invocation cards keyed in arrival order (bounded, contract 052).
     pub tool_cards: Vec<ToolCard>,
     /// Recent status notices.
     pub notices: VecDeque<Notice>,
@@ -286,12 +315,23 @@ pub struct Model {
     /// Text deltas of the current run, buffered so they are applied in
     /// `TextDelta.index` order regardless of arrival order (contract 050).
     pending_text: Vec<(u32, String)>,
+    /// Whether the view auto-follows the newest streamed content; a manual
+    /// scroll pauses it (contract 052).
+    follow: bool,
+    /// Content pane width (columns), set by the renderer each frame — the
+    /// wrapped-height scroll bound depends on it (contract 052).
+    content_width: u16,
+    /// Content pane height (rows), set by the renderer each frame.
+    content_height: u16,
+    /// `call_id` → index into `tool_cards`, so a `ToolResult` resolves in O(1)
+    /// instead of a linear scan (contract 052).
+    tool_index: std::collections::HashMap<String, usize>,
 }
 
 impl Model {
     /// Creates an empty view model.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
             tool_cards: Vec::new(),
@@ -299,6 +339,10 @@ impl Model {
             turn: None,
             scroll: 0,
             pending_text: Vec::new(),
+            follow: true,
+            content_width: 80,
+            content_height: 24,
+            tool_index: std::collections::HashMap::new(),
         }
     }
 
@@ -341,28 +385,13 @@ impl Model {
                 call_id,
                 tool_name,
                 arguments,
-            } => {
-                let card = ToolCard::new(call_id, tool_name, arguments);
-                self.tool_cards.push(card);
-            }
+            } => self.push_tool_card(call_id, tool_name, arguments),
             EventKind::ToolResult {
                 call_id,
                 ok,
                 reference,
                 ..
-            } => {
-                if let Some(card) = self
-                    .tool_cards
-                    .iter_mut()
-                    .find(|card| card.call_id == call_id)
-                {
-                    card.result = Some(ToolResultView::from_reference(ok, reference));
-                } else {
-                    self.push_notice(Notice::warn(format!(
-                        "Tool result for unknown call {call_id} ignored"
-                    )));
-                }
-            }
+            } => self.apply_tool_result(&call_id, ok, reference),
             EventKind::PermissionRequest {
                 permission_kind,
                 tool,
@@ -423,21 +452,75 @@ impl Model {
         }
     }
 
+    /// Folds a `ToolCall` event into the card set, evicting the oldest card
+    /// when the set exceeds its bound so memory stays linear (contract 052).
+    fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
+        let card = ToolCard::new(call_id, tool_name, arguments);
+        let index = self.tool_cards.len();
+        self.tool_index.insert(card.call_id.clone(), index);
+        self.tool_cards.push(card);
+        if self.tool_cards.len() > MAX_TOOL_CARDS {
+            let removed = self.tool_cards.remove(0);
+            self.tool_index.remove(&removed.call_id);
+            // The shift invalidates every stored index; rebuild.
+            self.tool_index.clear();
+            for (i, card) in self.tool_cards.iter().enumerate() {
+                self.tool_index.insert(card.call_id.clone(), i);
+            }
+        }
+    }
+
+    /// Folds a `ToolResult` event into the card resolved by `call_id` via the
+    /// O(1) index (contract 052), warning when the card is unknown or was
+    /// evicted.
+    fn apply_tool_result(&mut self, call_id: &str, ok: bool, reference: ToolResultRef) {
+        if let Some(&index) = self.tool_index.get(call_id)
+            && let Some(card) = self.tool_cards.get_mut(index)
+        {
+            card.result = Some(ToolResultView::from_reference(ok, reference));
+        } else {
+            self.push_notice(Notice::warn(format!(
+                "Tool result for unknown call {call_id} ignored"
+            )));
+        }
+    }
+
     /// Adjusts the streamed-text scroll offset by `delta` rows.
     ///
-    /// The offset is clamped to the content height so scrolling past the end
-    /// cannot render an empty pane (contract 050).
+    /// The offset is clamped to the wrapped content height minus the viewport,
+    /// so a long single line that wraps to many rows can scroll to its last
+    /// row and short content never exposes blank rows below it (contract 052).
+    /// Any manual scroll pauses auto-follow; scrolling back to the bottom
+    /// resumes it.
     pub fn scroll_by(&mut self, delta: i16) {
         self.flush_text();
-        let max = self
-            .text
-            .len()
-            .saturating_add(self.notices.len())
-            .saturating_sub(1) as u16;
-        self.scroll = self
-            .scroll
-            .saturating_add_signed(delta)
-            .min(max);
+        let max = self.max_scroll();
+        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+        self.follow = self.scroll >= max;
+    }
+
+    /// The highest useful scroll offset: wrapped content height minus the
+    /// viewport, never negative (contract 052).
+    #[must_use]
+    pub fn max_scroll(&self) -> u16 {
+        let height = self.wrapped_height();
+        height
+            .saturating_sub(self.content_height.max(1) as usize)
+            .min(height.saturating_sub(1)) as u16
+    }
+
+    /// The wrapped height of the streamed text plus notices at the current
+    /// content width (rows): a long line wraps to several rows, so scrolling is
+    /// measured in wrapped rows, not source lines (contract 052).
+    #[must_use]
+    pub fn wrapped_height(&self) -> usize {
+        let width = self.content_width.max(1) as usize;
+        let wrap = |s: &str| {
+            let chars = s.chars().count();
+            chars.saturating_add(width - 1) / width
+        };
+        self.text.lines().iter().map(|l| wrap(l)).sum::<usize>()
+            + self.notices.iter().map(|n| wrap(&n.message)).sum::<usize>()
     }
 
     /// Toggles the expanded state of the card identified by `call_id`.
@@ -536,6 +619,12 @@ impl Renderer {
         ])
         .areas(area);
 
+        // The renderer owns the pane dimensions the scroll bound needs: the
+        // wrapped scroll clamp and auto-follow depend on the real width/height
+        // (contract 052).
+        model.content_width = content.width;
+        model.content_height = content.height;
+
         frame.render_widget(self.header_block(model), header);
         frame.render_widget(self.content_paragraph(model), content);
         if tools_height > 0 {
@@ -566,6 +655,13 @@ impl Renderer {
         // Flush buffered text deltas (in index order) before rendering so the
         // view never lags behind the stream (contract 050).
         model.flush_text();
+        // Auto-follow: while the user has not manually scrolled, pin the view
+        // to the bottom so streaming text stays visible (contract 052).
+        if model.follow {
+            model.scroll = model.max_scroll();
+        } else {
+            model.scroll = model.scroll.min(model.max_scroll());
+        }
         let mut lines: Vec<Line<'a>> = model
             .text
             .lines()
@@ -953,7 +1049,10 @@ mod tests {
         // Scrolling past the content height clamps, so no empty pane renders
         // (contract 050).
         let mut model = Model::new();
-        model.apply(event(0, r#"{"type":"text_delta","index":0,"text":"line1\nline2"}"#));
+        model.apply(event(
+            0,
+            r#"{"type":"text_delta","index":0,"text":"line1\nline2"}"#,
+        ));
         model.flush_text();
         for _ in 0..10 {
             model.scroll_by(1);
@@ -985,4 +1084,143 @@ mod tests {
         assert!(!content.contains("line0"), "oldest evicted: {content}");
     }
 
+    #[test]
+    fn test_long_wrapped_line_scrollable_to_bottom() {
+        // A single 3000-char line wraps to many rows at an 80-column pane; the
+        // scroll bound must reach the last wrapped row, not just row 0
+        // (contract 052).
+        let mut model = Model::new();
+        model.content_width = 80;
+        model.content_height = 5;
+        model.apply(text_delta(0, &"x".repeat(3000)));
+        model.flush_text();
+        let wrapped = model.wrapped_height();
+        assert!(wrapped > 20, "the long line wraps to many rows: {wrapped}");
+        let max = model.max_scroll();
+        assert!(
+            max >= wrapped as u16 - 5,
+            "scroll reaches the last wrapped row (max {max}, wrapped {wrapped})"
+        );
+        for _ in 0..(wrapped + 10) {
+            model.scroll_by(1);
+        }
+        assert_eq!(
+            model.scroll,
+            model.max_scroll(),
+            "repeated down-scroll reaches the bottom"
+        );
+    }
+
+    #[test]
+    fn test_short_content_clamp_no_blank_rows() {
+        // Two rows of content in a tall viewport: the scroll bound is zero, so
+        // scrolling never exposes blank rows below the content (contract 052).
+        let mut model = Model::new();
+        model.content_width = 80;
+        model.content_height = 17;
+        model.apply(text_delta(0, "a"));
+        model.apply(text_delta(1, "b"));
+        model.flush_text();
+        assert_eq!(model.max_scroll(), 0, "no blank rows below short content");
+        model.scroll_by(1);
+        assert_eq!(model.scroll, 0, "scroll stays clamped at zero");
+    }
+
+    #[test]
+    fn test_streaming_auto_follows_bottom() {
+        // While the user has not manually scrolled, auto-follow stays on and
+        // the bottom grows with new streamed content (contract 052).
+        let mut model = Model::new();
+        model.content_width = 80;
+        model.content_height = 5;
+        for i in 0..30 {
+            model.apply(text_delta(i, &format!("line {i}\n")));
+        }
+        model.flush_text();
+        assert!(model.follow, "auto-follow is on by default");
+        assert!(model.max_scroll() > 0, "content overflows the viewport");
+        let before = model.max_scroll();
+        model.apply(text_delta(30, "newest line\n"));
+        model.flush_text();
+        assert!(model.follow, "auto-follow continues through streaming");
+        assert!(
+            model.max_scroll() >= before,
+            "the scrollable bottom grows with the new content"
+        );
+    }
+
+    #[test]
+    fn test_manual_scroll_stops_follow() {
+        // A manual up-scroll pauses auto-follow; new streamed content does not
+        // yank the view back to the bottom (contract 052).
+        let mut model = Model::new();
+        model.content_width = 80;
+        model.content_height = 5;
+        for i in 0..30 {
+            model.apply(text_delta(i, &format!("line {i}\n")));
+        }
+        model.flush_text();
+        model.scroll_by(-2);
+        assert!(!model.follow, "a manual scroll pauses auto-follow");
+        let pinned = model.scroll;
+        model.apply(text_delta(30, "new content\n"));
+        model.flush_text();
+        assert_eq!(model.scroll, pinned, "the view keeps the user's position");
+    }
+
+    #[test]
+    fn test_open_line_truncated_not_unbounded() {
+        // A no-newline stream must not accumulate an unbounded single line:
+        // the per-line cap truncates and marks the cut (contract 052).
+        let mut buffer = super::TextBuffer::new(100).with_max_line_chars(1000);
+        for _ in 0..50 {
+            buffer.push_delta(&"x".repeat(600));
+        }
+        let last = buffer.lines().back().expect("a line");
+        assert!(
+            last.chars().count() <= 1100,
+            "the open line is capped: {} chars",
+            last.chars().count()
+        );
+        assert!(last.contains("[truncated]"), "the truncation is marked");
+    }
+
+    #[test]
+    fn test_tool_cards_evict_oldest() {
+        // A session producing more tool calls than the cap evicts the oldest
+        // cards, keeping memory bounded, and a ToolResult still resolves via
+        // the index (contract 052).
+        let mut model = Model::new();
+        for i in 0..(super::MAX_TOOL_CARDS + 20) {
+            model.apply(event(
+                i as u64,
+                &format!(
+                    r#"{{"type":"tool_call","call_id":"c{i}","tool_name":"read","arguments":{{}}}}"#
+                ),
+            ));
+        }
+        assert_eq!(
+            model.tool_cards.len(),
+            super::MAX_TOOL_CARDS,
+            "cards are bounded"
+        );
+        assert!(
+            !model.tool_cards.iter().any(|c| c.call_id == "c0"),
+            "oldest card is evicted"
+        );
+        let newest = format!("c{}", super::MAX_TOOL_CARDS + 19);
+        model.apply(event(
+            super::MAX_TOOL_CARDS as u64 + 21,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"{newest}","ok":true,"budget_kind":null,"reference":"ok"}}"#
+            ),
+        ));
+        assert!(
+            model
+                .tool_cards
+                .iter()
+                .any(|c| c.call_id == newest && c.result.is_some()),
+            "the kept card's result resolves via the index"
+        );
+    }
 }

@@ -52,7 +52,11 @@ fn classify(line: &str) -> DiffLine {
             text: rest.to_owned(),
         };
     }
-    if line.starts_with("+++") || line.starts_with("---") {
+    // A file header is the three-marker form followed by a space (`+++ b/file`,
+    // `--- a/file`); anything else starting with a single `+` / `-` is an
+    // added/removed line whose content may itself begin with `++` / `--`
+    // (contract 052) — checked BEFORE the file-header form.
+    if line.starts_with("+++ ") || line.starts_with("--- ") {
         return DiffLine {
             kind: DiffLineKind::Other,
             text: line.to_owned(),
@@ -115,5 +119,32 @@ mod tests {
     #[test]
     fn rejects_change_without_hunk_header() {
         assert!(parse_unified_diff("+a\n-b").is_none());
+    }
+
+    #[test]
+    fn test_diff_add_line_starting_plusplus_classified_add() {
+        // A changed line whose content starts with `++` is an Add — the single
+        // `+` marker is checked before the `+++` file-header form (contract
+        // 052).
+        let lines =
+            super::parse_unified_diff("@@ -1 +1 @@\n+++important\n").expect("recognized as a diff");
+        let add = lines
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Add)
+            .expect("an add line");
+        assert_eq!(add.text, "++important");
+    }
+
+    #[test]
+    fn test_diff_file_header_still_other() {
+        // A real `+++ b/file` header (marker + space) stays Other (contract
+        // 052).
+        let lines = super::parse_unified_diff("@@ -1 +1 @@\n+++ b/notes.txt\n+new\n")
+            .expect("recognized as a diff");
+        let header = lines
+            .iter()
+            .find(|line| line.text.contains("b/notes.txt"))
+            .expect("the file header");
+        assert_eq!(header.kind, DiffLineKind::Other);
     }
 }

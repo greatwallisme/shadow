@@ -11,18 +11,24 @@ use shadow_protocol::EventKind;
 use shadow_provider::{Provider, ProviderChunk};
 use shadow_sdk::{AgentHarness, default_suite, gated_context, handle_rpc};
 
-/// Builds a harness replaying one turn of text plus a tool call.
+/// Builds a harness replaying one turn of text plus a tool call, followed by
+/// the model's reply to the tool result (a realistic multi-phase turn).
 fn harness() -> AgentHarness {
-    let turns = vec![vec![
-        ProviderChunk::Text {
-            text: "hello from embed".to_owned(),
-        },
-        ProviderChunk::ToolCall {
-            call_id: "c1".to_owned(),
-            tool_name: "read".to_owned(),
-            arguments: json!({ "path": "missing-file.txt" }),
-        },
-    ]];
+    let turns = vec![
+        vec![
+            ProviderChunk::Text {
+                text: "hello from embed".to_owned(),
+            },
+            ProviderChunk::ToolCall {
+                call_id: "c1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: json!({ "path": "missing-file.txt" }),
+            },
+        ],
+        vec![ProviderChunk::Text {
+            text: "done after tool".to_owned(),
+        }],
+    ];
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", turns));
     let registry = Arc::new(builtin_registry());
     let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));

@@ -80,7 +80,7 @@ pub fn err_out(line: impl std::fmt::Display) {
 /// integration tests can drive the same dispatch path.
 pub async fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
-        None => interactive::run(cli.resume).await,
+        None => interactive::run(cli.resume, cli.no_approve).await,
         Some(Command::Run {
             prompt,
             json,
@@ -154,16 +154,16 @@ pub fn permission_model(
 /// # Errors
 ///
 /// Returns an error when the file exists but cannot be read or parsed.
-pub(crate) fn load_rules(cwd: &std::path::Path) -> Result<shadow_execpolicy::rules::RuleFile, String> {
+pub(crate) fn load_rules(
+    cwd: &std::path::Path,
+) -> Result<shadow_execpolicy::rules::RuleFile, String> {
     let path = cwd.join("shadow.rules");
     if !path.exists() {
         return Ok(shadow_execpolicy::rules::RuleFile::default());
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        format!("failed to read {}: {e}", path.display())
-    })?;
-    toml::from_str(&text)
-        .map_err(|e| format!("invalid {}: {e}", path.display()))
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
 }
 
 /// Whether the current project is trusted (`projectTrust`, contract 042).
@@ -174,8 +174,12 @@ pub(crate) fn load_rules(cwd: &std::path::Path) -> Result<shadow_execpolicy::rul
 /// which keeps untrusted project instructions stripped.
 #[must_use]
 pub fn project_trusted_from_env(env: &dyn shadow_config::EnvSource) -> bool {
-    env.get("SHADOW_TRUST_PROJECT")
-        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    env.get("SHADOW_TRUST_PROJECT").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Builds the sandbox gate from the effective configuration (contract 032

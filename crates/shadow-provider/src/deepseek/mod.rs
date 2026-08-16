@@ -98,17 +98,22 @@ impl DeepSeekProvider {
         })
     }
 
-    /// Reads the key from an auth file, if present.
-    #[must_use]
-    pub fn from_auth_file(config: DeepSeekConfig, auth_file: std::path::PathBuf) -> Self {
-        let key = AuthFileStore::new(auth_file)
-            .get("deepseek-api-key")
-            .ok()
-            .flatten();
-        Self::new(DeepSeekConfig {
+    /// Reads the key from an auth file, surfacing configuration errors instead
+    /// of silently degrading to "no key" (contract 052).
+    ///
+    /// # Errors
+    ///
+    /// Returns a credential error when the file is unreadable, malformed or
+    /// lacks the expected key.
+    pub fn from_auth_file(
+        config: DeepSeekConfig,
+        auth_file: std::path::PathBuf,
+    ) -> Result<Self, ProviderError> {
+        let key = AuthFileStore::new(auth_file).get("deepseek-api-key")?;
+        Ok(Self::new(DeepSeekConfig {
             api_key: key,
             ..config
-        })
+        }))
     }
 
     /// True when the circuit breaker is open.
@@ -130,11 +135,9 @@ impl DeepSeekProvider {
         }
     }
 
-    /// Sends one attempt and maps the HTTP status to a provider error.
-    async fn attempt_once(
-        &self,
-        request: &ChatRequest,
-    ) -> Result<reqwest::Response, ProviderError> {
+    /// Builds the `/chat/completions` request body for one chat request.
+    #[must_use]
+    pub(crate) fn build_body(request: &ChatRequest) -> serde_json::Value {
         let mut body = json!({
             "model": request.model,
             "messages": request.messages,
@@ -150,12 +153,27 @@ impl DeepSeekProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
+        body
+    }
+
+    /// Sends one attempt and maps the HTTP status to a provider error.
+    async fn attempt_once(
+        &self,
+        request: &ChatRequest,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let body = Self::build_body(request);
         let key = self
             .config
             .api_key
             .as_ref()
             .ok_or_else(|| ProviderError::Auth("no API key configured".to_owned()))?;
-        let url = format!("{}/chat/completions", self.config.base_url);
+        // A trailing slash on the configured base URL must not produce a
+        // double-slash path (`v1//chat/completions`) that strict endpoints
+        // reject (contract 052).
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
         let response = self
             .client
             .post(&url)
@@ -203,10 +221,11 @@ impl Provider for DeepSeekProvider {
             }
             let mut backoff = ExponentialBackoff::new();
             let mut response = None;
-            // HLD §7: at most `max_retries` total attempts (default 3), but
-            // always at least one so `max_retries = 0` still dispatches and
-            // surfaces the real provider error.
-            let attempts = self.config.max_retries.max(1);
+            // HLD §7: `max_retries` is the number of RETRIES after the first
+            // attempt (default 3 → 1 initial + 3 retries), so `max_retries = 0`
+            // still dispatches once and surfaces the real provider error
+            // (contract 052).
+            let attempts = self.config.max_retries + 1;
             for attempt in 0..attempts {
                 // Re-check the breaker before every dispatch so an open breaker
                 // stops even in-flight retry loops.
@@ -231,11 +250,12 @@ impl Provider for DeepSeekProvider {
                         sleep(wait).await;
                     }
                     Err(e) => {
-                        // A 401/4xx auth error is not a capacity failure:
-                        // recording it would open the circuit on a
-                        // misconfigured key and hide the real auth error behind
-                        // a misleading `CircuitOpen` (contract 045).
-                        if !matches!(e, ProviderError::Auth(_)) {
+                        // A permanent client error (auth, invalid model, bad
+                        // request) is not a capacity failure: recording it
+                        // would open the circuit on a misconfiguration and hide
+                        // the real error behind a misleading `CircuitOpen`
+                        // (contract 045/052). Only network / 5xx / 429 count.
+                        if !is_permanent_client_error(&e) {
                             self.record_failure();
                         }
                         return Err(e);
@@ -261,6 +281,17 @@ fn is_retryable(error: &ProviderError) -> bool {
         error,
         ProviderError::RateLimited { .. } | ProviderError::Network(_)
     )
+}
+
+/// True when the error is a permanent client error (auth, invalid request, a
+/// 4xx upstream status) that a retry or circuit breaker can never fix — such
+/// errors must not count toward the breaker (contract 045/052).
+fn is_permanent_client_error(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Auth(_))
+        || matches!(
+            error,
+            ProviderError::Upstream { status, .. } if (400..500).contains(status)
+        )
 }
 
 /// Ends the stream with an error when no chunk arrives within `idle`.
@@ -384,6 +415,33 @@ mod tests {
             ..DeepSeekConfig::new("deepseek-v4-flash")
         };
         DeepSeekProvider::new(config)
+    }
+
+    #[test]
+    fn test_from_auth_file_malformed_errors() {
+        // A malformed auth file surfaces as a configuration error at provider
+        // build time instead of silently degrading to "no key" (contract 052).
+        let dir =
+            std::env::temp_dir().join(format!("shadow-auth-malformed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let wrong_type = dir.join("wrong-type.toml");
+        std::fs::write(&wrong_type, "api_key = 123\n").expect("writes");
+        let err =
+            DeepSeekProvider::from_auth_file(DeepSeekConfig::deepseek_flash(), wrong_type.clone())
+                .expect_err("wrong-type api_key errors");
+        assert!(
+            err.to_string().contains("must be a string"),
+            "names the type error: {err}"
+        );
+        let missing = dir.join("missing.toml");
+        std::fs::write(&missing, "foo = 1\n").expect("writes");
+        let err = DeepSeekProvider::from_auth_file(DeepSeekConfig::deepseek_flash(), missing)
+            .expect_err("missing api_key errors");
+        assert!(
+            err.to_string().contains("lacks `api_key`"),
+            "names the missing key: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -532,6 +590,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_404_does_not_trip_circuit_breaker() {
+        // A 404 (model not found) is a permanent client error: it must not
+        // count toward the breaker, so the real Upstream error is never masked
+        // by a misleading CircuitOpen (contract 052).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                respond(&mut stream, "HTTP/1.1 404 Not Found", "model missing");
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        for _ in 0..6 {
+            let Err(err) = provider.stream_chat(mock_request()).await else {
+                panic!("404 must not produce a stream");
+            };
+            assert!(
+                matches!(
+                    err,
+                    crate::error::ProviderError::Upstream { status: 404, .. }
+                ),
+                "the real 404 surfaces, got {err}"
+            );
+        }
+        handle.join().expect("server thread joins");
+        assert!(
+            !provider.breaker_is_open(),
+            "permanent 404s do not open the capacity circuit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_5xx_still_trips_breaker() {
+        // A 500 is a capacity failure: repeated 5xx opens the circuit so the
+        // CircuitOpen surfaces the outage instead of hammering the endpoint
+        // (contract 052). The breaker opens at 5 failures, so the 5xx server
+        // serves exactly 5 connections; the next call is rejected up front.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                respond(&mut stream, "HTTP/1.1 500 Internal Server Error", "boom");
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let mut saw_circuit_open = false;
+        for _ in 0..6 {
+            let Err(err) = provider.stream_chat(mock_request()).await else {
+                panic!("500 must not produce a stream");
+            };
+            if matches!(err, crate::error::ProviderError::CircuitOpen) {
+                saw_circuit_open = true;
+                break;
+            }
+        }
+        handle.join().expect("server thread joins");
+        assert!(saw_circuit_open, "repeated 5xx trips the circuit breaker");
+    }
+
+    #[tokio::test]
+    async fn test_max_retries_one_allows_one_retry() {
+        // `max_retries` is the retry COUNT, not the total attempts: with 1 the
+        // request dispatches twice (1 initial + 1 retry) before giving up
+        // (contract 052).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_clone = std::sync::Arc::clone(&served);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                served_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                respond(&mut stream, "HTTP/1.1 429 Too Many Requests", "");
+            }
+        });
+        let config = DeepSeekConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            max_retries: 1,
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        };
+        let provider = DeepSeekProvider::new(config);
+        let Err(_) = provider.stream_chat(mock_request()).await else {
+            panic!("429 must not produce a stream");
+        };
+        handle.join().expect("server thread joins");
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one retry after the initial attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_default_max_retries_allows_three() {
+        // The default max_retries=3 means three RETRIES (four attempts total):
+        // the request is dispatched four times before giving up (contract 052).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_clone = std::sync::Arc::clone(&served);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                served_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                respond(&mut stream, "HTTP/1.1 429 Too Many Requests", "");
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let Err(_) = provider.stream_chat(mock_request()).await else {
+            panic!("429 must not produce a stream");
+        };
+        handle.join().expect("server thread joins");
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "three retries after the initial attempt"
+        );
+    }
+
+    #[tokio::test]
     async fn test_deepseek_request_carries_max_tokens() {
         // The caller's max_tokens must reach the wire (contract 045), or the
         // endpoint applies its own (possibly unbounded) default budget.
@@ -561,7 +746,11 @@ mod tests {
         let mut stream = provider.stream_chat(request).await.expect("stream starts");
         while stream.next().await.is_some() {}
         handle.join().expect("server thread joins");
-        let body = captured.lock().expect("lock").clone().expect("request captured");
+        let body = captured
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("request captured");
         assert!(
             body.contains("\"max_tokens\":512"),
             "request body carries the caller's max_tokens: {body}"
@@ -584,12 +773,14 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
                 .expect("header writes");
             for i in 0..10 {
-                let body = format!(
-                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"c{i}\"}}}}]}}\n\n"
-                );
+                let body =
+                    format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"c{i}\"}}}}]}}\n\n");
                 stream.write_all(body.as_bytes()).expect("chunk writes");
                 std::thread::sleep(Duration::from_millis(50));
             }
+            let _ = stream.write_all(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":1}}\n\n",
+            );
             let _ = stream.write_all(b"data: [DONE]\n\n");
         });
         let config = DeepSeekConfig {
@@ -601,7 +792,10 @@ mod tests {
             ..DeepSeekConfig::new("deepseek-v4-flash")
         };
         let provider = DeepSeekProvider::new(config);
-        let mut stream = provider.stream_chat(mock_request()).await.expect("stream starts");
+        let mut stream = provider
+            .stream_chat(mock_request())
+            .await
+            .expect("stream starts");
         let mut texts = Vec::new();
         while let Some(item) = stream.next().await {
             if let ProviderChunk::Text { text } = item.expect("chunk ok") {

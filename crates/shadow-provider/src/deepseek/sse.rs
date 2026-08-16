@@ -17,5 +17,5 @@ pub fn parse_sse<S>(
 where
     S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + Unpin + 'static,
 {
-    shared_parse_sse(bytes, deepseek_usage)
+    shared_parse_sse(bytes, deepseek_usage, true)
 }

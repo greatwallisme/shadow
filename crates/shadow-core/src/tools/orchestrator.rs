@@ -309,30 +309,78 @@ fn degrade(outcome: &mut ToolCallOutcome) {
     "aggregate_degraded".clone_into(&mut outcome.budget_kind);
 }
 
-/// The on-disk byte count of a spilled result, parsed back from its `file://`
-/// preview path. `None` when the file is gone or the URL is unparsable.
+/// The character count of a spilled result, parsed back from its `file://`
+/// preview path — the same unit the inline path counts, so the aggregate
+/// budget meters inline and spilled results identically (contract 052).
+/// `None` when the file is gone or the URL is unparsable.
 fn spilled_bytes(path_url: &str) -> Option<usize> {
+    let path = spill_path_from_url(path_url)?;
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).chars().count())
+}
+
+/// Resolves a `file://` spill URL to a filesystem path, percent-decoding the
+/// URL-significant characters `file_url` encodes (`%20`/`%23`/`%25`/`%3F`) so
+/// an encoded spill path is found again instead of being skipped (contract
+/// 052). On Windows the `/C:/…` form loses one leading slash to recover the
+/// drive path, while the leading slash is kept on unix.
+fn spill_path_from_url(path_url: &str) -> Option<std::path::PathBuf> {
     let raw = path_url.strip_prefix("file://")?;
-    // `file_url` emits an absolute path; on Windows that is `/C:/…`, so one
-    // leading slash is dropped to recover the drive path, while the leading
-    // slash is kept on unix.
-    let path = if raw.len() >= 3 && raw.as_bytes().get(1) == Some(&b':') {
-        raw.strip_prefix('/').unwrap_or(raw)
+    let decoded = percent_decode(raw);
+    // On Windows the `file:///C:/…` form has a leading slash before the drive
+    // letter; drop it on the decoded bytes.
+    let path: &[u8] = if decoded.len() >= 3 && decoded.get(1) == Some(&b':') {
+        decoded.strip_prefix(b"/").unwrap_or(&decoded)
     } else {
-        raw
+        &decoded
     };
-    std::fs::metadata(path).ok().map(|meta| meta.len() as usize)
+    Some(std::path::PathBuf::from(
+        String::from_utf8_lossy(path).into_owned(),
+    ))
+}
+
+/// Percent-decodes `%XX` sequences (`%20`/`%23`/`%25`/`%3F` and any other
+/// escaped byte); non-escaped bytes pass through unchanged.
+fn percent_decode(encoded: &str) -> Vec<u8> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The hexadecimal value of an ASCII hex digit.
+#[must_use]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use super::{ResultLimits, ToolOrchestrator};
+    use super::{ResultLimits, ToolCallOutcome, ToolOrchestrator};
     use crate::tools::{
         InterruptBehavior, Tool, ToolCallRequest, ToolContext, ToolDefinition, ToolError,
         ToolOutput, ToolRegistry,
     };
+    use shadow_protocol::ToolResultRef;
 
     /// A read-only tool that records concurrent executions via an atomic counter.
     #[derive(Debug)]
@@ -397,9 +445,14 @@ mod tests {
         }
     }
 
-    fn temp_ctx() -> Arc<ToolContext> {
-        let dir = std::env::temp_dir().join(format!("shadow-orch-tests-{}", std::process::id()));
-        Arc::new(ToolContext::new(std::env::temp_dir(), dir))
+    /// A guarded temp spill dir: spill/aggregate tests leave no
+    /// `shadow-orch-tests-<pid>` residue behind — the guard removes the
+    /// directory on drop (contract 052).
+    fn temp_ctx() -> (Arc<ToolContext>, crate::agent::testutil::TempDirGuard) {
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let spill = guard.path().join("spill");
+        let ctx = Arc::new(ToolContext::new(std::env::temp_dir(), spill));
+        (ctx, guard)
     }
 
     #[tokio::test]
@@ -421,7 +474,8 @@ mod tests {
             call(1, "c1", "t1"),
             call(2, "c2", "t0"),
         ];
-        let outcomes = orchestrator.execute(temp_ctx(), calls).await;
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator.execute(ctx, calls).await;
         // Results backfill in original order (0=t2's "value-2", 1=t1, 2=t0).
         assert_eq!(outcomes[0].call_id, "c0");
         assert_eq!(
@@ -457,7 +511,8 @@ mod tests {
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let calls = vec![call(0, "c0", "r1"), call(1, "c1", "r2")];
-        orchestrator.execute(temp_ctx(), calls).await;
+        let (ctx, _guard) = temp_ctx();
+        orchestrator.execute(ctx, calls).await;
         // Two read-only tools ran concurrently (overlap observed).
         assert!(max.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
@@ -474,8 +529,9 @@ mod tests {
             Arc::clone(&max),
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
         let outcomes = orchestrator
-            .execute(temp_ctx(), vec![call(0, "cbig", "big")])
+            .execute(ctx, vec![call(0, "cbig", "big")])
             .await;
         let ref_ = &outcomes[0].reference;
         assert!(ref_.is_spilled(), "oversized result spills to disk");
@@ -486,8 +542,9 @@ mod tests {
     async fn test_unknown_tool_rejected() {
         let registry = ToolRegistry::new();
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
         let outcomes = orchestrator
-            .execute(temp_ctx(), vec![call(0, "c0", "does_not_exist")])
+            .execute(ctx, vec![call(0, "c0", "does_not_exist")])
             .await;
         assert!(!outcomes[0].ok);
         assert!(
@@ -579,7 +636,8 @@ mod tests {
         registry.register(write_tool("w2", Arc::clone(&concurrent), Arc::clone(&max)));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let calls = vec![call(0, "c0", "w1"), call(1, "c1", "w2")];
-        orchestrator.execute(temp_ctx(), calls).await;
+        let (ctx, _guard) = temp_ctx();
+        orchestrator.execute(ctx, calls).await;
         // At most one write tool ran at a time.
         assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -618,7 +676,8 @@ mod tests {
             call(1, "c1", "big2"),
             call(2, "c2", "big3"),
         ];
-        let outcomes = orchestrator.execute(temp_ctx(), calls).await;
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator.execute(ctx, calls).await;
         let degraded = outcomes
             .iter()
             .filter(|o| o.budget_kind == "aggregate_degraded")
@@ -651,7 +710,7 @@ mod tests {
             },
         }));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
-        let mut ctx = temp_ctx();
+        let (mut ctx, _guard) = temp_ctx();
         Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(5);
         let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
         assert!(!outcomes[0].ok);
@@ -676,11 +735,11 @@ mod tests {
             Arc::clone(&concurrent),
             Arc::clone(&max),
         ));
-        let calls: Vec<ToolCallRequest> = (0..200)
-            .map(|i| call(i, &format!("c{i}"), "r"))
-            .collect();
+        let calls: Vec<ToolCallRequest> =
+            (0..200).map(|i| call(i, &format!("c{i}"), "r")).collect();
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
-        let outcomes = orchestrator.execute(temp_ctx(), calls).await;
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator.execute(ctx, calls).await;
         assert_eq!(outcomes.len(), 200, "every call backfills a slot");
         assert!(
             outcomes.iter().all(|o| o.ok),
@@ -758,8 +817,9 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(PanicWrite));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
         let outcomes = orchestrator
-            .execute(temp_ctx(), vec![call(0, "c0", "panic_write")])
+            .execute(ctx, vec![call(0, "c0", "panic_write")])
             .await;
         assert!(!outcomes[0].ok);
         assert!(
@@ -787,10 +847,10 @@ mod tests {
             Arc::clone(&max),
         ));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
-        let calls: Vec<ToolCallRequest> = (0..5)
-            .map(|i| call(i, &format!("c{i}"), "big"))
-            .collect();
-        let outcomes = orchestrator.execute(temp_ctx(), calls).await;
+        let calls: Vec<ToolCallRequest> =
+            (0..5).map(|i| call(i, &format!("c{i}"), "big")).collect();
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator.execute(ctx, calls).await;
         let degraded = outcomes
             .iter()
             .filter(|o| o.budget_kind == "aggregate_degraded")
@@ -805,5 +865,162 @@ mod tests {
     fn temp_cwd() -> (std::path::PathBuf, crate::agent::testutil::TempDirGuard) {
         let guard = crate::agent::testutil::TempDirGuard::new();
         (guard.path().to_path_buf(), guard)
+    }
+
+    #[tokio::test]
+    async fn test_spill_encoded_path_counted_in_aggregate() {
+        // A spill dir containing a space yields a `%20`-encoded file:// URL;
+        // the aggregate budget percent-decodes it and counts the spill instead
+        // of skipping it (contract 052).
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let spill = guard.path().join("my spill dir");
+        let text = "z".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::tools::materialize_result_limited(
+            &spill,
+            "enc",
+            &text,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        assert!(reference.is_spilled(), "oversized result spills");
+        let outcome = ToolCallOutcome {
+            call_id: "enc".to_owned(),
+            ok: true,
+            reference,
+            budget_kind: "spilled".to_owned(),
+        };
+        // A 30K cap is under the ~50K spill: if the encoded path were not
+        // counted the outcome would survive; counting it degrades it.
+        let result = super::apply_aggregate_budget(vec![outcome], 30_000);
+        assert_eq!(
+            result[0].budget_kind, "aggregate_degraded",
+            "the percent-encoded spill counts toward the aggregate cap"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_budget_unit_consistent() {
+        // Inline and spilled results are metered in the same unit (chars): a
+        // CJK string is 3× its char count in bytes, so a byte-based spilled
+        // meter would degrade a 100-char spill at a 150-char cap where the
+        // char-based meter does not (contract 052).
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let spill = guard.path().join("spill");
+        let text = "你".repeat(100); // 100 chars, 300 UTF-8 bytes
+        let inline = ToolCallOutcome {
+            call_id: "in".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Inline(text.clone()),
+            budget_kind: "inline".to_owned(),
+        };
+        let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
+            .expect("spills at 99 chars");
+        assert!(reference.is_spilled());
+        let spilled = ToolCallOutcome {
+            call_id: "sp".to_owned(),
+            ok: true,
+            reference,
+            budget_kind: "spilled".to_owned(),
+        };
+        // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
+        // neither may degrade on its own.
+        let inline_result = super::apply_aggregate_budget(vec![inline], 150);
+        assert_eq!(
+            inline_result[0].budget_kind, "inline",
+            "inline stays inline at a 150-char cap"
+        );
+        let spilled_result = super::apply_aggregate_budget(vec![spilled], 150);
+        assert_eq!(
+            spilled_result[0].budget_kind, "spilled",
+            "spill is metered as chars, not bytes (300 bytes would trip 150)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spill_name_unique_for_duplicate_call_ids() {
+        // Empty and duplicate call ids get distinct spill filenames, so
+        // concurrent spills never write the same file (contract 052).
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let spill = guard.path().join("spill");
+        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let a = crate::tools::materialize_result_limited(
+            &spill,
+            "",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        let b = crate::tools::materialize_result_limited(
+            &spill,
+            "",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        let c = crate::tools::materialize_result_limited(
+            &spill,
+            "dup",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        let d = crate::tools::materialize_result_limited(
+            &spill,
+            "dup",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        let ToolResultRef::Spilled { path: pa } = a else {
+            panic!("first spill");
+        };
+        let ToolResultRef::Spilled { path: pb } = b else {
+            panic!("second spill");
+        };
+        let ToolResultRef::Spilled { path: pc } = c else {
+            panic!("third spill");
+        };
+        let ToolResultRef::Spilled { path: pd } = d else {
+            panic!("fourth spill");
+        };
+        assert_ne!(pa, pb, "two empty call ids get distinct files");
+        assert_ne!(pc, pd, "two duplicate call ids get distinct files");
+        for url in [&pa, &pb, &pc, &pd] {
+            let raw = url.strip_prefix("file://").expect("file url");
+            assert!(
+                std::path::Path::new(raw).exists(),
+                "each spill references a real file: {url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_temp_ctx_cleans_spill_dir() {
+        // temp_ctx uses a guarded temp dir: spilling during a test leaves no
+        // `shadow-orch-tests-<pid>` residue behind — the guard removes the
+        // directory on drop (contract 052).
+        let (ctx, guard) = temp_ctx();
+        let guarded_path = guard.path().to_path_buf();
+        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        crate::tools::materialize_result_limited(
+            &ctx.spill_dir,
+            "c1",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        assert!(
+            std::fs::read_dir(&ctx.spill_dir)
+                .expect("spill dir exists")
+                .next()
+                .is_some(),
+            "a spill file was written"
+        );
+        drop(ctx);
+        drop(guard);
+        assert!(
+            !guarded_path.exists(),
+            "temp ctx directory is cleaned after the test"
+        );
     }
 }

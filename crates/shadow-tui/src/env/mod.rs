@@ -107,9 +107,13 @@ impl TermContext {
     }
 
     /// The presentation mode implied by this environment.
+    ///
+    /// A non-TTY stdin (e.g. `shadow < input.txt`) degrades out of the full
+    /// TUI: interactive key handling would fail, so the mode never enters raw
+    /// mode / alternate screen (contract 052).
     #[must_use]
     pub fn mode(&self) -> Mode {
-        if !self.stdout_tty {
+        if !self.stdout_tty || !self.stdin_tty {
             return Mode::Headless;
         }
         match self.term.as_deref() {
@@ -283,6 +287,29 @@ mod tests {
         assert!(!env.is_interactive());
         assert!(!env.use_alternate_screen());
         assert!(!env.use_bracketed_paste());
+    }
+
+    #[test]
+    fn test_piped_stdin_mode_not_tui() {
+        // A TTY stdout with a piped stdin (`shadow < input.txt`) must degrade
+        // out of the full TUI: key handling would fail, so the mode never
+        // enters raw mode / alternate screen (contract 052).
+        let env = ctx(
+            false,
+            true,
+            Some("xterm-256color"),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_ne!(env.mode(), Mode::Tui, "a piped stdin is not the full TUI");
+        assert!(
+            matches!(env.mode(), Mode::Plain | Mode::Headless),
+            "degrades to Plain or Headless, got {:?}",
+            env.mode()
+        );
+        assert!(!env.use_alternate_screen());
     }
 
     #[test]

@@ -32,13 +32,14 @@ impl DebouncedWatcher {
         let (out_tx, out_rx) = mpsc::channel::<PathBuf>();
         std::thread::spawn(move || {
             let mut pending: Vec<PathBuf> = Vec::new();
-            // When a change batch opened. A batch is flushed once it has been
-            // open for the full debounce window — even if writes are still
-            // arriving — so a continuously-written file still reloads and the
-            // pending list cannot grow unbounded.
-            let mut batch_start: Option<Instant> = None;
+            // When the last filesystem event arrived. A batch is flushed only
+            // once the write stream goes quiet for the full debounce window
+            // (a write-silence window, contract 052): a long writer that
+            // outlives the window is NOT reloaded mid-write, so the reader
+            // never parses a torn file.
+            let mut last_event: Option<Instant> = None;
             // Poll in small steps so a full batch flushes within `debounce` of
-            // its first event even while the filesystem keeps emitting. The
+            // the last event even while the filesystem keeps emitting. The
             // floor keeps a `ZERO` debounce from busy-spinning: recv_timeout(0)
             // returns immediately, which would peg a core with no event.
             let tick = debounce
@@ -47,24 +48,20 @@ impl DebouncedWatcher {
             loop {
                 match event_rx.recv_timeout(tick) {
                     Ok(Ok(event)) => {
-                        if batch_start.is_none() {
-                            batch_start = Some(Instant::now());
-                        }
+                        // Any event resets the silence window.
+                        last_event = Some(Instant::now());
                         for path in event.paths {
                             if !pending.contains(&path) {
                                 pending.push(path);
                             }
                         }
-                        if batch_start.is_some_and(|start| start.elapsed() >= debounce)
-                            && !flush_batch(&mut pending, &mut batch_start, &out_tx)
-                        {
-                            return;
-                        }
                     }
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if batch_start.is_some_and(|start| start.elapsed() >= debounce)
-                            && !flush_batch(&mut pending, &mut batch_start, &out_tx)
+                        // The stream has been quiet for `tick`; flush only when
+                        // the silence has lasted the full debounce window.
+                        if last_event.is_some_and(|t| t.elapsed() >= debounce)
+                            && !flush_batch(&mut pending, &mut last_event, &out_tx)
                         {
                             return;
                         }
@@ -88,11 +85,11 @@ impl DebouncedWatcher {
     }
 }
 
-/// Emits a coalesced batch and closes the batch window. Returns `false` when
+/// Emits a coalesced batch and closes the silence window. Returns `false` when
 /// the receiver went away (the caller should stop watching).
 fn flush_batch(
     pending: &mut Vec<PathBuf>,
-    batch_start: &mut Option<Instant>,
+    last_event: &mut Option<Instant>,
     out_tx: &mpsc::Sender<PathBuf>,
 ) -> bool {
     for path in std::mem::take(pending) {
@@ -100,6 +97,73 @@ fn flush_batch(
             return false;
         }
     }
-    *batch_start = None;
+    *last_event = None;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::DebouncedWatcher;
+
+    /// Creates a unique temp dir and returns a guard that removes it on drop.
+    fn temp_dir() -> (PathBuf, TempDirGuard) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("shadow-watcher-tests-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        (dir.clone(), TempDirGuard { path: dir })
+    }
+
+    /// Removes a temp dir on drop.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_watcher_flushes_on_quiescence() {
+        // A file written in bursts is only reported once the write stream goes
+        // quiet for the debounce window, so a reload reads the complete file —
+        // never a torn mid-write snapshot (contract 052). A first-event timer
+        // would flush mid-write when the writes outlive the window.
+        let (dir, _guard) = temp_dir();
+        let watcher = DebouncedWatcher::watch(&dir, Duration::from_millis(80)).expect("watches");
+        let file = dir.join("config.toml");
+        // Bursts of writes with gaps under the debounce window.
+        for i in 0..5 {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .expect("opens");
+            writeln!(f, "line {i}").expect("writes");
+            drop(f);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // The flush fires only after the last write goes quiet.
+        let change = watcher
+            .next_change(Duration::from_secs(2))
+            .expect("a change is emitted after the write goes quiet");
+        assert!(
+            change.ends_with("config.toml"),
+            "the emitted change is the written file: {change:?}"
+        );
+        // The file is complete — the reload never parses a torn mid-write
+        // state.
+        let content = std::fs::read_to_string(&file).expect("reads");
+        assert!(
+            content.contains("line 4"),
+            "complete file, not torn: {content}"
+        );
+    }
 }

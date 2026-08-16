@@ -61,6 +61,8 @@ pub enum LoopError {
     TimedOut,
     #[error("exceeded the per-turn tool-iteration budget")]
     ToolIterationsExhausted,
+    #[error("provider returned an empty response (no text and no tool calls)")]
+    EmptyResponse,
 }
 
 /// Default per-turn timeout.
@@ -374,6 +376,11 @@ impl AgentLoop {
         if self.is_cancelled() {
             return Err(LoopError::Cancelled);
         }
+        // A tool-execution segment dropped by a previous turn's timeout leaves
+        // an unsent `assistant_tool_calls` message with no matching tool
+        // results; pruning it keeps the next request well-formed instead of
+        // sending tool calls with no tool messages (contract 052).
+        self.messages.prune_orphaned_tool_calls();
         self.turn_counter += 1;
         let turn_id = format!("turn-{}", self.turn_counter);
         let mut events = Vec::new();
@@ -566,12 +573,15 @@ impl AgentLoop {
                 })) => {
                     // Record the provider's terminal usage chunk (contract
                     // 020): the steady-state hit rate and break attribution
-                    // are computed from these turns.
+                    // are computed from these turns. A turn is "first" when no
+                    // prior usage was ever recorded — a turn that failed before
+                    // its usage frame must not exempt a later cold-cache miss
+                    // from the steady window (contract 052).
                     self.cache_diagnostics.record(TurnUsage {
                         turn_id: turn_id.to_owned(),
                         hit_tokens: prompt_cache_hit_tokens,
                         miss_tokens: prompt_cache_miss_tokens,
-                        is_first: self.turn_counter == 1,
+                        is_first: self.cache_diagnostics.is_empty(),
                         is_post_compact: false,
                         at: self.clock.now(),
                         prefix: self.prefix_fingerprint(&schema_bytes),
@@ -580,6 +590,13 @@ impl AgentLoop {
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
             }
+        }
+        // A stream that produced neither text nor tool calls is an empty
+        // success the caller must not mistake for a real reply (contract 052):
+        // it surfaces as a distinguishable error plus an Error event, never
+        // as `Ok(())`.
+        if tool_calls.is_empty() && assistant_text.is_empty() {
+            return Err(LoopError::EmptyResponse);
         }
         Ok(ProviderPhase {
             tool_calls,
@@ -701,9 +718,18 @@ impl AgentLoop {
     /// [`ContextManager`] cache, so the request never re-serializes the schema
     /// independently (contract 039).
     fn build_request(&self, schema_bytes: &[u8]) -> ChatRequest {
+        // The frozen system prompt opens the request as a system message, so
+        // the bytes the provider sees match the bytes `prefix_fingerprint`
+        // hashes (contract 052). The OpenAI-compatible adapters carry it as a
+        // `role: "system"` message; the Anthropic adapter splits the leading
+        // system message into its identity header and cached core.
+        let mut messages = self.messages.get().to_vec();
+        if let Some(prompt) = self.context_manager.system_prompt() {
+            messages.insert(0, ChatMessage::text("system", prompt));
+        }
         ChatRequest {
             model: self.provider.model().to_owned(),
-            messages: self.messages.get().to_vec(),
+            messages,
             tools: Some(self.tools_from_schema(schema_bytes)),
             max_tokens: None,
             stream: true,
@@ -758,7 +784,7 @@ impl AgentLoop {
             system_prompt,
             tool_schema: shadow_protocol::fnv1a(schema_bytes),
             model: self.provider.model().to_owned(),
-            latches: 0,
+            latches: self.context_manager.latches_hash(),
             conversation: self.conversation_tail_hash(),
         }
     }
@@ -769,9 +795,7 @@ impl AgentLoop {
     /// instead of re-hashing the whole conversation each turn.
     fn conversation_tail_hash(&self) -> u64 {
         match self.messages.get().last() {
-            Some(last) => shadow_protocol::fnv1a(
-                &serde_json::to_vec(last).unwrap_or_default(),
-            ),
+            Some(last) => shadow_protocol::fnv1a(&serde_json::to_vec(last).unwrap_or_default()),
             None => 0,
         }
     }
@@ -1647,7 +1671,10 @@ mod tests {
         });
         let (model, provider) = started.expect("TurnStarted present");
         assert_eq!(model, "deepseek-v4-flash");
-        assert_eq!(provider, "fixture", "real adapter name from Provider::name()");
+        assert_eq!(
+            provider, "fixture",
+            "real adapter name from Provider::name()"
+        );
         assert_ne!(provider, "provider");
     }
 
@@ -1688,6 +1715,200 @@ mod tests {
             mutate.is_ok(),
             "assistant message stays recoverable after a mid-execute timeout: {mutate:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_timeout_clears_orphaned_tool_calls() {
+        // A tool-execution segment dropped by a turn timeout leaves an unsent
+        // assistant_tool_calls message with no tool results; the next turn
+        // prunes it so the request carries no dangling tool calls (contract
+        // 052).
+        let (cwd, _guard) = temp_cwd();
+        let slow_call = ProviderChunk::ToolCall {
+            call_id: "call-s".to_owned(),
+            tool_name: "slow".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![slow_call], vec![text_chunk("ok")]],
+        ));
+        let mut registry = builtin_registry();
+        registry.register(Arc::new(SlowTool));
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
+            .with_turn_timeout(Duration::from_millis(100));
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("first turn times out");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        assert!(
+            loop_.messages().iter().any(|m| m.tool_calls.is_some()),
+            "the timed-out turn stored a tool-call announcement"
+        );
+        // The next turn prunes the orphaned announcement and runs cleanly.
+        loop_.inject("again").expect("injects");
+        let events = loop_.run_turn().await.expect("second turn succeeds");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TextDelta { .. })),
+            "second turn produces text"
+        );
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .all(|m| m.tool_calls.as_ref().is_none_or(Vec::is_empty)),
+            "no orphaned tool-call announcement survives into the next turn"
+        );
+    }
+
+    /// A provider that fails its first request, then delegates (first-turn
+    /// failure tests, contract 052).
+    #[derive(Debug)]
+    struct FailOnceProvider {
+        inner: Arc<super::ScriptedProvider>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::Provider for FailOnceProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            self.inner.capability()
+        }
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+        fn name(&self) -> &'static str {
+            "fail-once"
+        }
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let first = !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move {
+                if first {
+                    return Err(ProviderError::Upstream {
+                        status: 500,
+                        message: "first request fails".to_owned(),
+                    });
+                }
+                inner.stream_chat(request).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_first_turn_not_misclassify_second() {
+        // A first turn that fails before its usage frame must not make the
+        // next (cold-cache) turn count as steady state: `is_first` follows
+        // "no prior recorded usage", not the turn counter (contract 052).
+        let (cwd, _guard) = temp_cwd();
+        let inner = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("two"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]],
+        ));
+        let provider = Arc::new(FailOnceProvider {
+            inner,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("first turn fails");
+        assert!(matches!(err, super::LoopError::Provider(_)));
+        assert!(
+            loop_.cache_diagnostics().is_empty(),
+            "a failed first turn records no usage"
+        );
+        loop_.inject("again").expect("injects");
+        loop_.run_turn().await.expect("second turn succeeds");
+        let record = &loop_.cache_diagnostics().records()[0];
+        assert!(
+            record.is_first,
+            "the first recorded usage is still the session's first request"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_stream_returns_error() {
+        // A provider stream with no text and no tool calls is an empty success
+        // and must surface as a distinguishable error plus an Error event, not
+        // `Ok(())` (contract 052).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("empty stream errors");
+        assert!(matches!(err, super::LoopError::EmptyResponse));
+        assert!(
+            loop_
+                .last_events()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Error { .. })),
+            "an error event records the empty response"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_project_instructions_in_request() {
+        // A set system prompt opens the request as a system message: the bytes
+        // the provider sees match what the fingerprint hashes (contract 052).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let loop_ = AgentLoop::new(provider, registry, context);
+        loop_.set_system_prompt("project instructions\nline two".to_owned());
+        let schema = loop_.schema_bytes();
+        let request = loop_.build_request(&schema);
+        let first = request.messages.first().expect("system message first");
+        assert_eq!(first.role, "system");
+        assert_eq!(
+            first.content.as_deref(),
+            Some("project instructions\nline two"),
+            "the system prompt reaches the wire verbatim"
+        );
+        // The fingerprint hashes exactly those bytes.
+        let prompt_hash = shadow_protocol::fnv1a("project instructions\nline two".as_bytes());
+        assert_eq!(loop_.prefix_fingerprint(&schema).system_prompt, prompt_hash);
+    }
+
+    #[tokio::test]
+    async fn test_no_system_prompt_request_shape() {
+        // Without a system prompt, no system message is prepended and the
+        // request builds without panicking (contract 052).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let loop_ = AgentLoop::new(provider, registry, context);
+        let schema = loop_.schema_bytes();
+        let request = loop_.build_request(&schema);
+        assert!(
+            !request.messages.iter().any(|m| m.role == "system"),
+            "no system message when no prompt is set"
+        );
+        assert_eq!(loop_.prefix_fingerprint(&schema).system_prompt, 0);
     }
 
     #[tokio::test]
@@ -1773,10 +1994,7 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("exhaustion errors");
-        assert!(matches!(
-            err,
-            super::LoopError::ToolIterationsExhausted
-        ));
+        assert!(matches!(err, super::LoopError::ToolIterationsExhausted));
         assert!(
             loop_.last_events().iter().any(|e| matches!(
                 &e.kind,

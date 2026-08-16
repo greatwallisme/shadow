@@ -163,8 +163,16 @@ fn test_common_credential_spellings_redacted() {
     });
     let redacted = sanitize_value(&value);
     for key in [
-        "access_token", "auth_token", "client_secret", "private_key", "secret_key",
-        "authorization", "cookie", "bearer", "api-key", "x-api-key",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "private_key",
+        "secret_key",
+        "authorization",
+        "cookie",
+        "bearer",
+        "api-key",
+        "x-api-key",
     ] {
         assert_eq!(
             redacted[key],
@@ -179,10 +187,16 @@ fn test_sanitize_matches_spaced_key_value() {
     // Spaced, JSON-quoted and Authorization: Bearer forms are all matched
     // (contract 049).
     let spaced = sanitize_text("api_key = sk-live-abcdef");
-    assert!(!spaced.contains("sk-live-abcdef"), "spaced value redacted: {spaced}");
+    assert!(
+        !spaced.contains("sk-live-abcdef"),
+        "spaced value redacted: {spaced}"
+    );
     assert!(spaced.contains(shadow_protocol::REDACTED));
     let quoted = sanitize_text(r#""api_key": "sk-quoted""#);
-    assert!(!quoted.contains("sk-quoted"), "JSON quoted value redacted: {quoted}");
+    assert!(
+        !quoted.contains("sk-quoted"),
+        "JSON quoted value redacted: {quoted}"
+    );
     let header = sanitize_text("Authorization: Bearer sk-bearer-token");
     assert!(
         !header.contains("sk-bearer-token"),
@@ -225,20 +239,44 @@ fn test_audit_rollout_projection_same_set() {
     // The audit and rollout projection predicates agree on every event kind
     // (single source, contract 049): includes `error`, excludes `tool_result`.
     let kinds = [
-        EventKind::ToolCall { call_id: "c".into(), tool_name: "read".into(), arguments: json!({}) },
+        EventKind::ToolCall {
+            call_id: "c".into(),
+            tool_name: "read".into(),
+            arguments: json!({}),
+        },
         EventKind::ToolResult {
             call_id: "c".into(),
             ok: true,
             budget_kind: Some("inline".into()),
             reference: shadow_protocol::ToolResultRef::Inline("x".into()),
         },
-        EventKind::PermissionRequest { permission_kind: "command".into(), tool: "bash".into(), decision: "ask".into() },
-        EventKind::PermissionDenied { permission_kind: "command".into(), tool: "bash".into(), reason: "no".into() },
+        EventKind::PermissionRequest {
+            permission_kind: "command".into(),
+            tool: "bash".into(),
+            decision: "ask".into(),
+        },
+        EventKind::PermissionDenied {
+            permission_kind: "command".into(),
+            tool: "bash".into(),
+            reason: "no".into(),
+        },
         EventKind::UserPrompt { text: "hi".into() },
-        EventKind::Error { kind: "provider".into(), message: "boom".into() },
-        EventKind::SubagentStart { agent_name: "w".into(), subagent_id: "s".into() },
-        EventKind::SubagentStop { subagent_id: "s".into(), ok: true },
-        EventKind::TextDelta { index: 0, text: "t".into() },
+        EventKind::Error {
+            kind: "provider".into(),
+            message: "boom".into(),
+        },
+        EventKind::SubagentStart {
+            agent_name: "w".into(),
+            subagent_id: "s".into(),
+        },
+        EventKind::SubagentStop {
+            subagent_id: "s".into(),
+            ok: true,
+        },
+        EventKind::TextDelta {
+            index: 0,
+            text: "t".into(),
+        },
     ];
     for kind in &kinds {
         let audit = shadow_audit::is_audit_event(kind);
@@ -250,12 +288,20 @@ fn test_audit_rollout_projection_same_set() {
         );
     }
     // HLD §2.4: error is audited, tool_result is not.
-    assert!(EventKind::Error { kind: "provider".into(), message: "m".into() }.is_audit_event());
-    assert!(!EventKind::ToolResult {
-        call_id: "c".into(),
-        ok: true,
-        budget_kind: None,
-        reference: shadow_protocol::ToolResultRef::Inline("x".into()),
-    }
-    .is_audit_event());
+    assert!(
+        EventKind::Error {
+            kind: "provider".into(),
+            message: "m".into()
+        }
+        .is_audit_event()
+    );
+    assert!(
+        !EventKind::ToolResult {
+            call_id: "c".into(),
+            ok: true,
+            budget_kind: None,
+            reference: shadow_protocol::ToolResultRef::Inline("x".into()),
+        }
+        .is_audit_event()
+    );
 }

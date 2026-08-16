@@ -6,7 +6,8 @@ use super::{
     AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, anthropic_capability,
 };
 use crate::capability::CacheControlMethod;
-use crate::provider::{ChatMessage, ChatRequest};
+use crate::provider::{ChatMessage, ChatRequest, Provider};
+use futures::StreamExt;
 
 fn provider() -> AnthropicProvider {
     AnthropicProvider::new(AnthropicConfig::claude_sonnet())
@@ -426,4 +427,61 @@ fn test_parallel_tool_results_merge_into_single_user_message() {
             "consecutive user messages: {messages:?}"
         );
     }
+}
+
+/// Serves `connections` Anthropic-format SSE 200 responses over ephemeral
+/// ports, for adapter-level wiring tests.
+fn serve_anthropic_sse(connections: usize) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 8192];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn test_anthropic_warm_up_invoked_production() {
+    // The warm-up is wired into the first production request: after a
+    // `stream_chat` against a live endpoint the provider reports warmed, so
+    // the first real turn no longer suffers an inevitable all-miss cache round
+    // (contract 052).
+    let (base_url, thread) = serve_anthropic_sse(2);
+    let config = AnthropicConfig {
+        base_url: format!("{base_url}/v1"),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    assert!(
+        !provider.is_warmed_up(),
+        "not warmed before the first request"
+    );
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("stream starts");
+    while stream.next().await.is_some() {}
+    thread.join().expect("server thread joins");
+    assert!(
+        provider.is_warmed_up(),
+        "the first production request warms the static prefix"
+    );
 }
