@@ -94,7 +94,7 @@ pub struct PermissionModel {
 }
 
 /// Heuristic dangerous-command patterns (contract 007).
-const DANGEROUS_PATTERNS: [&str; 13] = [
+const DANGEROUS_PATTERNS: [&str; 15] = [
     r"^\s*rm\s+-[a-z]*r[a-z]*f",
     r"^\s*dd\s+.*of\s*=\s*/dev/",
     r"^\s*mkfs",
@@ -113,10 +113,20 @@ const DANGEROUS_PATTERNS: [&str; 13] = [
     r"\s*[12]?&?>>?\s*(/dev/(sd|nvme|mem|disk|rdisk)|/etc/|/boot/|/root/)",
     // Destructive commands run through sudo.
     r"^\s*sudo\s+(rm|shutdown|reboot|poweroff|halt|mkfs|dd|chmod|chown)",
+    // A destructive verb run after a shell control operator (`;` `|` `&`
+    // newline): the leading-token patterns above cannot see it, so a chained
+    // `git status; rm -rf .` is classified dangerous instead of unknown
+    // (contract 042).
+    r"(;|\||&|\n)\s*(rm|sudo|dd|mkfs|shutdown|reboot|poweroff|halt|chmod|chown|userdel|deluser)\b",
+    // `find` is not unconditionally safe: `-delete` / `-exec` / `-ok` /
+    // `-execdir` / `-okdir` are destructive actions (contract 042). The
+    // read-only-flag check runs on the safe side; this pattern flags the
+    // destructive forms explicitly.
+    r"^\s*find\b.*\s-(delete|exec|ok|execdir|okdir)\b",
 ];
 
 /// Heuristic known-safe command patterns.
-const SAFE_PATTERNS: [&str; 4] = [
+const SAFE_PATTERNS: [&str; 5] = [
     // Read-only git verbs are safe with any trailing arguments. The `\b`
     // anchors the subcommand word so a bare prefix can never match part of a
     // longer verb.
@@ -125,8 +135,12 @@ const SAFE_PATTERNS: [&str; 4] = [
     // stash clear`, `git tag -d v1` and `git remote remove origin` carry
     // destructive subcommands and must not be auto-allowed (contract 035).
     r"^\s*git\s+(branch|remote|stash|tag)\s*$",
-    r"^\s*(ls|pwd|echo|cat|head|tail|grep|find|whoami|env|date|printenv|true|false)\s",
+    r"^\s*(ls|pwd|echo|cat|head|tail|grep|whoami|env|date|printenv|true|false)\s",
     r"^\s*(printf|read)\s",
+    // `find` is safe only with read-only flags (`-name` / `-type` / `-maxdepth`
+    // / `-print` …); destructive actions are demoted by the safe-side guard
+    // (contract 042).
+    r"^\s*find\b",
 ];
 
 /// Network egress patterns → `PermissionKind::Network`.
@@ -190,6 +204,22 @@ impl PermissionModel {
                 kind: kind_of(command, &self.network),
             };
         }
+        // Network endpoint rules are the production caller for
+        // `RuleFile::matches_network` (contract 042): a command that targets a
+        // host with an explicit network rule is decided by that rule before
+        // the heuristic runs.
+        if let Some(endpoint) = network_endpoint(command)
+            && let Some(allow) = self.rules.network_decision(endpoint.0.as_str(), endpoint.1)
+        {
+            return PermissionVerdict {
+                decision: if allow {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                },
+                kind: PermissionKind::Network,
+            };
+        }
         match self.classify(command) {
             Classification::Safe => PermissionVerdict {
                 decision: Decision::Allow,
@@ -213,11 +243,29 @@ impl PermissionModel {
     pub fn classify(&self, command: &str) -> Classification {
         if self.dangerous.iter().any(|re| re.is_match(command)) {
             Classification::Dangerous
-        } else if self.safe.iter().any(|re| re.is_match(command)) {
+        } else if self.is_safe(command) {
             Classification::Safe
         } else {
             Classification::Unknown
         }
+    }
+
+    /// True when the whole command is a single known-safe invocation.
+    ///
+    /// A safe command must not be chained or piped: a shell control operator
+    /// (`;` `|` `&` newline `$(` backtick) after the safe verb means the
+    /// command can do more than the safe pattern describes and is not trusted
+    /// (contract 042). `find` with a destructive action and `git … --output=`
+    /// (a write parameter on a read-only verb) are likewise demoted.
+    #[must_use]
+    fn is_safe(&self, command: &str) -> bool {
+        if contains_control_operator(command) {
+            return false;
+        }
+        if find_destructive(command) || git_write_flag(command) {
+            return false;
+        }
+        self.safe.iter().any(|re| re.is_match(command))
     }
 
     /// Appends an approved command prefix to the session allowlist.
@@ -272,6 +320,89 @@ fn kind_of(command: &str, network: &[Regex]) -> PermissionKind {
     } else {
         PermissionKind::Command
     }
+}
+
+/// True when the command contains a shell control operator that can chain a
+/// second command (`;` `|` `&` newline command substitution or backtick).
+/// A "safe" verb followed by such an operator can execute destructive work, so
+/// the whole command is not safe (contract 042). Redirections (`>` `>>`) are
+/// deliberately excluded: they are classified separately by the dangerous
+/// sensitive-target patterns, so `echo x > /dev/null` stays safe.
+#[must_use]
+fn contains_control_operator(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b';' | b'|' | b'&' | b'\n' | b'`' => return true,
+            b'$' if bytes.get(index + 1) == Some(&b'(') => return true,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The `find` action flags that write or execute and therefore demote a find
+/// command out of the safe set (contract 042).
+const FIND_DESTRUCTIVE_FLAGS: [&str; 5] = ["-delete", "-exec", "-ok", "-execdir", "-okdir"];
+
+/// True when a `find` command carries a destructive action flag
+/// (`-delete` / `-exec` / `-ok` / `-execdir` / `-okdir`). Only read-only find
+/// usage is auto-allowed (contract 042).
+#[must_use]
+fn find_destructive(command: &str) -> bool {
+    if !command.trim_start().starts_with("find") {
+        return false;
+    }
+    command
+        .split_whitespace()
+        .any(|token| FIND_DESTRUCTIVE_FLAGS.iter().any(|flag| token.starts_with(flag)))
+}
+
+/// True when a `git` read-only verb carries a write parameter (`--output=`),
+/// which writes a file and must not be auto-allowed (contract 042).
+#[must_use]
+fn git_write_flag(command: &str) -> bool {
+    let trimmed = command.trim_start();
+    (trimmed == "git" || trimmed.starts_with("git "))
+        && trimmed.split_whitespace().any(|token| token.starts_with("--output="))
+}
+
+/// Extracts a host (and optional port) from a network command's first
+/// destination token, for `curl` / `wget` / `ssh` / `nc` / `netcat` /
+/// `telnet`. Returns `None` when no endpoint is recognizable, so a command the
+/// extractor cannot parse falls through to the heuristic verdict.
+#[must_use]
+fn network_endpoint(command: &str) -> Option<(String, Option<u16>)> {
+    let mut tokens = command.split_whitespace();
+    let verb = tokens.next()?;
+    if !matches!(verb, "curl" | "wget" | "ssh" | "nc" | "netcat" | "telnet") {
+        return None;
+    }
+    for token in tokens {
+        if token.starts_with('-') {
+            continue;
+        }
+        let token = token
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        // A `user@host` form (ssh/scp) keeps the host after the last `@`, and a
+        // URL path / query / fragment is not part of the host.
+        let host_and_port = token.rsplit_once('@').map_or(token, |(_, host)| host);
+        let host_and_port = host_and_port
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(host_and_port);
+        let (host, port) = match host_and_port.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().ok()),
+            None => (host_and_port, None),
+        };
+        if (host.contains('.') || host == "localhost") && !host.is_empty() {
+            return Some((host.to_owned(), port));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -494,5 +625,103 @@ mod tests {
                 "{command:?} is not dangerous"
             );
         }
+    }
+
+    #[test]
+    fn test_safe_prefix_followed_by_control_operator_blocked() {
+        // A "safe" verb chained to a destructive command must not auto-allow
+        // (contract 042): the whole command is not a single safe invocation.
+        let model = model();
+        for command in [
+            "echo hi; rm -rf /",
+            "git status; rm -rf .",
+            "git status\nrm -rf /",
+            "ls -la | sudo dd of=/dev/sda",
+            "cat /etc/passwd && sudo shutdown now",
+        ] {
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not be auto-allowed (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pure_safe_commands_still_allowed() {
+        // A single read-only command with no control operator stays allowed.
+        let model = model();
+        for command in ["ls -la", "echo hi", "git status", "cat file.txt"] {
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} remains safe"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_delete_not_allowed() {
+        // `find` with a destructive action is never auto-allowed (contract 042).
+        let model = model();
+        for command in ["find . -delete", "find / -name '*.log' -exec rm {} \\;"] {
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not be auto-allowed (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_readonly_usage_allowed() {
+        // Read-only find flags stay safe.
+        let model = model();
+        assert_eq!(
+            model.evaluate("find . -name '*.rs' -type f -print").decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_git_diff_output_not_allowed() {
+        // A write parameter (`--output=`) on a read-only git verb is not safe
+        // (contract 042): the file it writes could be anywhere.
+        let model = model();
+        for command in [
+            "git diff --output=~/.shadow/todo.json",
+            "git log -p --output=src/lib.rs",
+        ] {
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not be auto-allowed (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_network_rule_decides_network_command() {
+        // A network endpoint rule is the production caller for
+        // `RuleFile::matches_network` / `network_decision` (contract 042): a
+        // curl to a denied host is denied before the heuristic runs.
+        let rules = RuleFile {
+            network: vec![crate::rules::NetworkRule {
+                allow: false,
+                host: "evil.example.com".to_owned(),
+                port: None,
+            }],
+            ..RuleFile::default()
+        };
+        let model = PermissionModel::new(ApprovalPolicy::Ask, rules);
+        assert_eq!(
+            model.evaluate("curl https://evil.example.com/x").decision,
+            Decision::Deny
+        );
+        // A host without a rule falls through to the heuristic (ask).
+        assert_eq!(
+            model.evaluate("curl https://ok.example.com/x").decision,
+            Decision::Ask
+        );
     }
 }

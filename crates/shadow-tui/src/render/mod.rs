@@ -32,11 +32,13 @@ const CHROME_ROWS: u16 = 4;
 /// The streamed-text projection of `TextDelta` events.
 ///
 /// Text deltas append onto the most recent line; a trailing newline closes it
-/// so the next delta starts a fresh line. The buffer is bounded to the newest
-/// `max_lines` lines.
+/// so the next delta starts a fresh line, and an interior blank line (an empty
+/// segment between two newlines) is preserved as a blank row. The buffer is
+/// bounded to the newest `max_lines` lines; eviction is O(1) via a `VecDeque`
+/// (contract 050).
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
-    lines: Vec<String>,
+    lines: VecDeque<String>,
     line_open: bool,
     max_lines: usize,
 }
@@ -52,7 +54,7 @@ impl TextBuffer {
     #[must_use]
     pub const fn new(max_lines: usize) -> Self {
         Self {
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             line_open: false,
             max_lines,
         }
@@ -74,14 +76,14 @@ impl TextBuffer {
 
     /// The current streamed lines, oldest first.
     #[must_use]
-    pub fn lines(&self) -> &[String] {
+    pub fn lines(&self) -> &VecDeque<String> {
         &self.lines
     }
 
     /// The full streamed content joined by newlines.
     #[must_use]
     pub fn content(&self) -> String {
-        self.lines.join("\n")
+        self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     /// Clears all streamed text.
@@ -103,13 +105,12 @@ impl TextBuffer {
     }
 
     fn append_to_line(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
+        // An empty segment between two newlines is an interior blank line:
+        // open a fresh (blank) row rather than dropping it (contract 050).
         if !self.line_open {
             self.push_line(String::new());
         }
-        if let Some(last) = self.lines.last_mut() {
+        if let Some(last) = self.lines.back_mut() {
             last.push_str(text);
             self.line_open = true;
         }
@@ -122,14 +123,14 @@ impl TextBuffer {
         self.line_open = false;
     }
 
-    fn push_line(&mut self, mut line: String) {
+    fn push_line(&mut self, line: String) {
         if self.max_lines == 0 {
             return;
         }
         if self.lines.len() >= self.max_lines {
-            self.lines.remove(0);
+            self.lines.pop_front();
         }
-        self.lines.push(std::mem::take(&mut line));
+        self.lines.push_back(line);
     }
 }
 
@@ -282,6 +283,9 @@ pub struct Model {
     pub turn: Option<TurnInfo>,
     /// Vertical scroll offset applied to the streamed text.
     pub scroll: u16,
+    /// Text deltas of the current run, buffered so they are applied in
+    /// `TextDelta.index` order regardless of arrival order (contract 050).
+    pending_text: Vec<(u32, String)>,
 }
 
 impl Model {
@@ -294,6 +298,22 @@ impl Model {
             notices: VecDeque::new(),
             turn: None,
             scroll: 0,
+            pending_text: Vec::new(),
+        }
+    }
+
+    /// Applies any buffered text deltas in `index` order to the text buffer.
+    ///
+    /// Called before any non-text event and before rendering, so out-of-order
+    /// `TextDelta` chunks still land in the order the model emitted them
+    /// (contract 050).
+    pub fn flush_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        self.pending_text.sort_by_key(|(index, _)| *index);
+        for (_, text) in std::mem::take(&mut self.pending_text) {
+            self.text.push_delta(&text);
         }
     }
 
@@ -301,13 +321,22 @@ impl Model {
     ///
     /// This is intentionally total: malformed or out-of-order payloads degrade
     /// into a notice instead of panicking (contract 010 render robustness).
+    /// Any non-text event first flushes buffered text deltas in index order
+    /// (contract 050).
     pub fn apply(&mut self, event: Event) {
+        let is_text = matches!(event.kind, EventKind::TextDelta { .. });
+        if !is_text {
+            self.flush_text();
+        }
         match event.kind {
             EventKind::TurnStarted { model, provider } => {
                 // The turn is reflected in the header; no notice needed.
                 self.turn = Some(TurnInfo { model, provider });
             }
-            EventKind::TextDelta { text, .. } => self.text.push_delta(&text),
+            EventKind::TextDelta { index, text } => {
+                // Buffer and apply in index order (contract 050).
+                self.pending_text.push((index, text));
+            }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -351,6 +380,9 @@ impl Model {
             EventKind::UserPrompt { text } => {
                 self.push_notice(Notice::info(format!("You: {text}")));
             }
+            EventKind::Steer { instruction } => {
+                self.push_notice(Notice::info(format!("Steer: {instruction}")));
+            }
             EventKind::Compaction {
                 reason,
                 strategy,
@@ -392,8 +424,20 @@ impl Model {
     }
 
     /// Adjusts the streamed-text scroll offset by `delta` rows.
+    ///
+    /// The offset is clamped to the content height so scrolling past the end
+    /// cannot render an empty pane (contract 050).
     pub fn scroll_by(&mut self, delta: i16) {
-        self.scroll = self.scroll.saturating_add_signed(delta);
+        self.flush_text();
+        let max = self
+            .text
+            .len()
+            .saturating_add(self.notices.len())
+            .saturating_sub(1) as u16;
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(max);
     }
 
     /// Toggles the expanded state of the card identified by `call_id`.
@@ -471,7 +515,7 @@ impl Renderer {
     }
 
     /// Draws one frame: header, streamed text, tool cards and footer.
-    pub fn draw(&self, frame: &mut Frame, model: &Model) {
+    pub fn draw(&self, frame: &mut Frame, model: &mut Model) {
         let area = frame.area();
         let tool_lines = self.tool_lines(model);
         let tools_height = if tool_lines.is_empty() {
@@ -518,7 +562,10 @@ impl Renderer {
         Block::bordered().title_top(title)
     }
 
-    fn content_paragraph<'a>(&self, model: &'a Model) -> Paragraph<'a> {
+    fn content_paragraph<'a>(&self, model: &'a mut Model) -> Paragraph<'a> {
+        // Flush buffered text deltas (in index order) before rendering so the
+        // view never lags behind the stream (contract 050).
+        model.flush_text();
         let mut lines: Vec<Line<'a>> = model
             .text
             .lines()
@@ -655,7 +702,7 @@ mod tests {
         )
     }
 
-    fn render_lines(model: &Model, width: u16, height: u16) -> Vec<String> {
+    fn render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
@@ -688,7 +735,7 @@ mod tests {
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
 
-        let lines = render_lines(&model, 40, 8);
+        let lines = render_lines(&mut model, 40, 8);
         assert_eq!(
             lines,
             [
@@ -714,7 +761,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
         let start = Instant::now();
         terminal
-            .draw(|frame| renderer.draw(frame, &model))
+            .draw(|frame| renderer.draw(frame, &mut model))
             .expect("first frame renders");
         let elapsed = start.elapsed();
         assert!(
@@ -732,13 +779,13 @@ mod tests {
         model.apply(tool_result_with_diff());
 
         // Collapsed: single head line, no diff content visible.
-        let collapsed = render_lines(&model, 60, 12);
+        let collapsed = render_lines(&mut model, 60, 12);
         assert!(collapsed.iter().any(|line| line.contains("▸ bash  call_1")));
         assert!(!text_content(&collapsed).contains("new line"));
 
         // Expanded: details and diff lines become visible.
         model.toggle_tool("call_1");
-        let expanded = render_lines(&model, 60, 12);
+        let expanded = render_lines(&mut model, 60, 12);
         assert!(expanded.iter().any(|line| line.contains("▾ bash  call_1")));
         let text = text_content(&expanded);
         assert!(text.contains("+ new line"), "diff add line missing");
@@ -752,7 +799,7 @@ mod tests {
         model.apply(tool_result_with_diff());
         model.toggle_tool("call_1");
 
-        let lines = render_lines(&model, 60, 14);
+        let lines = render_lines(&mut model, 60, 14);
         let text = text_content(&lines);
         assert!(text.contains("+ new line"));
         assert!(text.contains("- old line"));
@@ -771,7 +818,7 @@ mod tests {
         // A 5-column content area must wrap after the first 4 columns. In the
         // buffer, each CJK glyph occupies two cells and the trailing cell of the
         // glyph is a blank fill, so a wrapped "你好" serializes as "你 好  ".
-        let lines = render_lines(&model, 5, 6);
+        let lines = render_lines(&mut model, 5, 6);
         assert_eq!(lines[3], "你 好  ");
         assert_eq!(lines[4], "世 界  ");
     }
@@ -785,7 +832,7 @@ mod tests {
         let mut model = Model::new();
         model.apply(turn_started());
         let before = model.clone();
-        let _lines = render_lines(&model, 40, 8);
+        let _lines = render_lines(&mut model, 40, 8);
         assert_eq!(model.text.content(), before.text.content());
     }
 
@@ -809,7 +856,7 @@ mod tests {
         ));
         model.toggle_tool("c2");
 
-        let lines = render_lines(&model, 60, 14);
+        let lines = render_lines(&mut model, 60, 14);
         let text = text_content(&lines);
         assert!(
             text.contains("ghost"),
@@ -839,7 +886,7 @@ mod tests {
         )
         .expect("fixed-viewport terminal");
         terminal
-            .draw(|frame| renderer.draw(frame, &model))
+            .draw(|frame| renderer.draw(frame, &mut model))
             .expect("draw into ansi backend");
         terminal.flush().expect("flush ansi backend");
 
@@ -877,4 +924,65 @@ mod tests {
             Ok(())
         }
     }
+
+    #[test]
+    fn test_text_buffer_keeps_interior_blank_lines() {
+        // `push_delta("First\n\nSecond")` keeps the interior blank row
+        // (contract 050): an empty segment between two newlines is a blank
+        // line, not dropped.
+        let mut buffer = super::TextBuffer::new(100);
+        buffer.push_delta("First\n\nSecond");
+        let lines: Vec<&str> = buffer.lines().iter().map(String::as_str).collect();
+        assert_eq!(lines, vec!["First", "", "Second"]);
+        assert_eq!(buffer.content(), "First\n\nSecond");
+    }
+
+    #[test]
+    fn test_text_delta_index_ordered() {
+        // Deltas arriving out of order are applied by `index` (contract 050).
+        let mut model = Model::new();
+        // index 5 arrives first, index 2 arrives second.
+        model.apply(event(0, r#"{"type":"text_delta","index":5,"text":"five"}"#));
+        model.apply(event(0, r#"{"type":"text_delta","index":2,"text":"two"}"#));
+        model.flush_text();
+        assert_eq!(model.text.content(), "twofive");
+    }
+
+    #[test]
+    fn test_scroll_clamped_to_content() {
+        // Scrolling past the content height clamps, so no empty pane renders
+        // (contract 050).
+        let mut model = Model::new();
+        model.apply(event(0, r#"{"type":"text_delta","index":0,"text":"line1\nline2"}"#));
+        model.flush_text();
+        for _ in 0..10 {
+            model.scroll_by(1);
+        }
+        assert!(
+            model.scroll <= 1,
+            "scroll clamped to the two content rows, got {}",
+            model.scroll
+        );
+        // Scrolling up stays at 0.
+        model.scroll_by(-100);
+        assert_eq!(model.scroll, 0);
+    }
+
+    #[test]
+    fn test_buffer_eviction_not_remove0() {
+        // The text buffer evicts old lines in O(1) via a VecDeque, never via
+        // `Vec::remove(0)` (contract 050): only the newest lines survive.
+        let mut buffer = super::TextBuffer::new(3);
+        for i in 0..10 {
+            buffer.push_delta(&format!("line{i}\n"));
+        }
+        assert!(buffer.len() <= 3, "buffer is bounded: {}", buffer.len());
+        let content = buffer.content();
+        assert!(
+            content.contains("line9") && content.contains("line8"),
+            "newest lines survive: {content}"
+        );
+        assert!(!content.contains("line0"), "oldest evicted: {content}");
+    }
+
 }

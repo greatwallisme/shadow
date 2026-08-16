@@ -71,6 +71,9 @@ pub enum ConfigError {
     /// The `[include]` nesting depth exceeded the limit.
     #[error("include depth exceeded while loading {path}")]
     IncludeDepth { path: PathBuf },
+    /// An `[include]` path escapes the project directory (absolute or `..`).
+    #[error("include path {path} escapes the project directory")]
+    IncludePath { path: PathBuf },
 }
 
 /// A security-key override rejected while merging the project layer.
@@ -478,6 +481,13 @@ impl ConfigLoader {
         self
     }
 
+    /// The environment source this loader reads `SHADOW_*` variables and
+    /// credential references from.
+    #[must_use]
+    pub fn env(&self) -> &Arc<dyn EnvSource> {
+        &self.env
+    }
+
     /// Sets whether the project is trusted (`projectTrust`). Defaults to
     /// false; untrusted projects never expose instructions or sensitive
     /// content.
@@ -520,7 +530,8 @@ impl ConfigLoader {
         if let Some(dir) = &self.project_dir {
             let main = dir.join("shadow.toml");
             if main.exists() {
-                let mut project_table = load_toml_with_includes(&main, 0, &mut Vec::new())?;
+                let mut project_table =
+                    load_toml_with_includes(&main, 0, &mut Vec::new(), self.trusted)?;
                 if !self.trusted {
                     remove_project_instructions(&mut project_table);
                 }
@@ -588,21 +599,60 @@ fn default_layer() -> Table {
     .expect("the built-in default configuration is valid TOML")
 }
 
-/// Builds the environment layer from `SHADOW_*` variables, mapping
-/// `SHADOW_SECTION__KEY` (double underscore) to `section.key` with segments
-/// lowercased.
+/// Top-level sections the environment layer may set (contract 047). Any other
+/// `SHADOW_*` variable is an operational knob (e.g. `SHADOW_POLICY_FILE`) and
+/// must not become a config key.
+const ENV_SCOPE: [&str; 6] = ["permissions", "provider", "sandbox", "telemetry", "effort", "model"];
+
+/// Maps a single-segment `SHADOW_<KEY>` variable to a known config path, or
+/// `None` when it is an operational knob to ignore (contract 047). A bare
+/// `SHADOW_PROVIDER` sets `provider.default`; it never replaces the whole
+/// provider table.
+#[must_use]
+fn single_segment_mapping(segment: &str) -> Option<Vec<String>> {
+    match segment {
+        "PROVIDER" => Some(vec!["provider".to_owned(), "default".to_owned()]),
+        _ => None,
+    }
+}
+
+/// Builds the environment layer from `SHADOW_*` variables (contract 047):
+///
+/// - `SHADOW_SECTION__KEY` (double underscore) maps to `section.key` with
+///   segments lowercased, merged in sorted order so the result is independent
+///   of environment iteration order;
+/// - a single-segment `SHADOW_<KEY>` maps to a known config path via
+///   [`single_segment_mapping`] and never clobbers a whole table;
+/// - empty values are treated as unset (not injected);
+/// - only known top-level sections (and the single-segment mapping) are
+///   injected — operational variables like `SHADOW_POLICY_FILE` never enter
+///   the config tree.
 #[must_use]
 fn env_layer(env: &dyn EnvSource) -> Table {
+    let mut entries = env.entries();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut table = Table::new();
-    for (name, value) in env.entries() {
-        if let Some(rest) = name.strip_prefix(ENV_PREFIX) {
-            let parts = rest
-                .split("__")
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>();
-            if parts.iter().all(|part| !part.is_empty()) {
-                insert_path(&mut table, &parts, Value::String(value));
+    for (name, value) in entries {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let Some(rest) = name.strip_prefix(ENV_PREFIX) else {
+            continue;
+        };
+        if !rest.contains("__") {
+            if let Some(path) = single_segment_mapping(rest) {
+                insert_path(&mut table, &path, Value::String(value));
             }
+            continue;
+        }
+        let parts = rest
+            .split("__")
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        if parts.iter().all(|part| !part.is_empty())
+            && ENV_SCOPE.contains(&parts[0].as_str())
+        {
+            insert_path(&mut table, &parts, Value::String(value));
         }
     }
     table
@@ -652,15 +702,40 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 /// Reads a TOML file, distinguishing I/O errors from parse errors.
+///
+/// Keys are lowercased so a case-variant section header like `[Provider.DeepSeek]`
+/// is addressable as `provider.deepseek` — the env layer lowercases already,
+/// and a case-variant file header must not silently become invisible
+/// (contract 047).
 fn read_toml_file(path: &Path) -> Result<Table, ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str(&text).map_err(|source| ConfigError::Parse {
+    let mut table: Table = toml::from_str(&text).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    lowercase_keys(&mut table);
+    Ok(table)
+}
+
+/// Recursively lowercases every key of a TOML table (contract 047), so config
+/// accessors are case-insensitive for keys regardless of how the file spelled
+/// them.
+fn lowercase_keys(table: &mut Table) {
+    let keys: Vec<String> = table.keys().cloned().collect();
+    for key in keys {
+        if let Some(value) = table.remove(&key) {
+            let lower = key.to_ascii_lowercase();
+            if let Value::Table(mut nested) = value {
+                lowercase_keys(&mut nested);
+                table.insert(lower, Value::Table(nested));
+            } else {
+                table.insert(lower, value);
+            }
+        }
+    }
 }
 
 /// Reads a TOML file when it exists, returning `None` otherwise.
@@ -674,10 +749,16 @@ fn read_if_exists(path: &Path) -> Result<Option<Table>, ConfigError> {
 
 /// Loads a TOML file and its `[include] files` transitively. Included files
 /// merge first, so the including file overrides them.
+///
+/// Includes are skipped entirely while the project is untrusted (contract 047:
+/// an untrusted project's includes are never read), and every include path is
+/// validated to stay inside the project directory — absolute paths and `..`
+/// escapes are rejected before any read.
 fn load_toml_with_includes(
     path: &Path,
     depth: usize,
     chain: &mut Vec<PathBuf>,
+    trusted: bool,
 ) -> Result<Table, ConfigError> {
     if depth > MAX_INCLUDE_DEPTH {
         return Err(ConfigError::IncludeDepth {
@@ -705,9 +786,19 @@ fn load_toml_with_includes(
         })
         .unwrap_or_default();
     let mut acc = Table::new();
-    if let Some(parent) = path.parent() {
+    if trusted
+        && let Some(parent) = path.parent()
+    {
         for include in &includes {
-            let include_table = load_toml_with_includes(&parent.join(include), depth + 1, chain)?;
+            if include.is_absolute()
+                || include
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+            {
+                return Err(ConfigError::IncludePath { path: include.clone() });
+            }
+            let include_path = parent.join(include);
+            let include_table = load_toml_with_includes(&include_path, depth + 1, chain, trusted)?;
             layers::deep_merge(&mut acc, include_table);
         }
     }
@@ -837,16 +928,18 @@ mod tests {
             .expect("loads merged config");
         assert_eq!(config.permission_mode(), "never");
 
-        // Without a local layer, project beats global.
+        // Without a local layer, a non-security key set by the project beats
+        // global (`[effort] default` is not security-gated, contract 042 keeps
+        // the precedence demo independent of the protected `permissions.mode`).
         let (root2, _guard2) = temp_root();
-        write_toml(&root2, "shadow.toml", "[permissions]\nmode = \"ask\"\n");
-        let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
+        write_toml(&root2, "shadow.toml", "[effort]\ndefault = \"high\"\n");
+        let global = toml::from_str("[effort]\ndefault = \"low\"\n").expect("parses global");
         let config = loader_with(BTreeMap::new())
             .with_global(global)
             .with_project_dir(&root2)
             .load()
             .expect("loads merged config");
-        assert_eq!(config.permission_mode(), "ask");
+        assert_eq!(config.effort_default(), "high");
 
         // Global alone overrides defaults.
         let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
@@ -944,8 +1037,10 @@ mod tests {
         assert!(config.project_instructions().is_empty());
         assert!(!config.telemetry_enabled());
         assert!(!config.crash_reports_enabled());
-        // Non-sensitive project content still merges while untrusted.
-        assert_eq!(config.permission_mode(), "never");
+        // Non-sensitive project content still merges while untrusted, but the
+        // runtime auto-approve switch `permissions.mode` is a security key and
+        // is stripped even from the trusted project (contract 042).
+        assert_eq!(config.permission_mode(), "ask");
 
         // Once trusted, instructions are exposed but security keys are not.
         let config = loader_with(BTreeMap::new())
@@ -956,6 +1051,44 @@ mod tests {
         assert!(config.project_trusted());
         assert_eq!(config.project_instructions(), vec!["run this"]);
         assert!(!config.telemetry_enabled());
+    }
+
+    #[test]
+    fn test_untrusted_project_cannot_set_mode_allow() {
+        // The runtime auto-approve switch `permissions.mode` is a security key
+        // (contract 042): an untrusted project declaring `mode = "allow"` is
+        // stripped, so the effective mode stays the default `ask`.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[permissions]\nmode = \"allow\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(false)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "ask");
+        let violations = config.violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.layer == Layer::Project && v.key == "permissions.mode"),
+            "the project override is recorded as a security violation"
+        );
+    }
+
+    #[test]
+    fn test_global_layer_can_set_mode_allow() {
+        // The trusted global layer may still set the auto-approve switch: the
+        // operator (not the project) decides when `mode = "allow"` applies.
+        let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.permission_mode(), "allow");
     }
 
     #[test]
@@ -1028,19 +1161,21 @@ mod tests {
         write_toml(
             &root,
             "team.toml",
-            "[permissions]\nmode = \"allow\"\n[model]\ncatalog_url = \"https://example.test/models\"\n",
+            "[provider]\ndefault = \"openai\"\n[model]\ncatalog_url = \"https://example.test/models\"\n",
         );
         write_toml(
             &root,
             "shadow.toml",
-            "[include]\nfiles = [\"team.toml\"]\n\n[permissions]\nmode = \"never\"\n",
+            "[include]\nfiles = [\"team.toml\"]\n\n[provider]\ndefault = \"deepseek\"\n",
         );
         let config = loader_with(BTreeMap::new())
             .with_project_dir(&root)
+            .with_project_trust(true)
             .load()
             .expect("loads merged config");
-        // The main file overrides included files.
-        assert_eq!(config.permission_mode(), "never");
+        // The main file overrides included files (non-security key precedence
+        // stays intact even after `permissions.mode` became security-gated).
+        assert_eq!(config.default_provider(), Some("deepseek"));
         // Keys present only in the include are merged in.
         assert_eq!(
             config.get_str("model.catalog_url"),
@@ -1123,6 +1258,171 @@ mod tests {
             config_rendered.contains("sk-plaintext"),
             audit_redacted.contains("sk-plaintext"),
             "both paths hide the same secrets"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_include_rejected() {
+        // An untrusted project's includes are never read, so an absolute
+        // include targeting a sensitive file cannot leak its content (contract
+        // 047).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[include]\nfiles = [\"/home/user/.aws/credentials\"]\n\n[permissions]\nmode = \"never\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(false)
+            .load()
+            .expect("untrusted config loads");
+        // The include was skipped: nothing from it is present, and the mode
+        // key (a security key) is stripped as usual.
+        assert!(!config.to_string().contains("aws"), "no include content read");
+        assert_eq!(config.permission_mode(), "ask");
+    }
+
+    #[test]
+    fn test_include_traversal_rejected() {
+        // A trusted project's `..` include escaping the project directory is
+        // rejected before any read (contract 047).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[include]\nfiles = [\"../outside.toml\"]\n",
+        );
+        let err = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect_err("traversal include rejected");
+        assert!(matches!(err, super::ConfigError::IncludePath { .. }));
+    }
+
+    #[test]
+    fn test_include_same_dir_ok() {
+        // A trusted project's same-directory include still merges (contract
+        // 047).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "team.toml",
+            "[model]\ncatalog_url = \"https://example.test/models\"\n",
+        );
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[include]\nfiles = [\"team.toml\"]\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("trusted config loads");
+        assert_eq!(
+            config.get_str("model.catalog_url"),
+            Some("https://example.test/models")
+        );
+    }
+
+    #[test]
+    fn test_env_single_segment_does_not_clobber_table() {
+        // A bare `SHADOW_PROVIDER` maps to `provider.default` and must NOT
+        // replace the whole provider table (contract 047).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider]\ndefault = \"deepseek\"\n\n[provider.deepseek]\nmodel = \"deepseek-v4-flash\"\n",
+        );
+        let env = BTreeMap::from([("SHADOW_PROVIDER".to_owned(), "openai".to_owned())]);
+        let config = loader_with(env)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(config.default_provider(), Some("openai"));
+        // The provider table structure survives: the deepseek model is intact.
+        assert_eq!(config.provider_model("deepseek"), Some("deepseek-v4-flash"));
+        assert_eq!(config.provider_model("openai"), None);
+    }
+
+    #[test]
+    fn test_env_merge_deterministic_order() {
+        // Env merge order is deterministic regardless of environment iteration
+        // order: sorted insertion makes the result independent of the map.
+        let env = BTreeMap::from([
+            ("SHADOW_PROVIDER".to_owned(), "deepseek".to_owned()),
+            ("SHADOW_PROVIDER__DEFAULT".to_owned(), "anthropic".to_owned()),
+        ]);
+        let config = loader_with(env).load().expect("loads merged config");
+        // Sorted: SHADOW_PROVIDER first, then SHADOW_PROVIDER__DEFAULT wins.
+        assert_eq!(config.default_provider(), Some("anthropic"));
+    }
+
+    #[test]
+    fn test_empty_env_api_key_ignored() {
+        // An empty env value is treated as unset, so a blank API key env does
+        // not produce an empty `Bearer ` auth attempt and does not clobber a
+        // lower trusted layer (contract 047).
+        let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
+            .expect("parses global");
+        let env = BTreeMap::from([(
+            "SHADOW_PROVIDER__DEEPSEEK__API_KEY".to_owned(),
+            String::new(),
+        )]);
+        let config = loader_with(env)
+            .with_global(global)
+            .load()
+            .expect("loads merged config");
+        assert_eq!(
+            config.api_key("deepseek").as_deref(),
+            Some("sk-global"),
+            "empty env does not override the configured key with a blank"
+        );
+    }
+
+    #[test]
+    fn test_case_variant_config_visible_or_diagnosed() {
+        // A case-variant section header is normalized to lowercase keys, so it
+        // is addressable by the lowercase accessor instead of silently missing
+        // (contract 047).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[Provider.DeepSeek]\napi_key = \"sk-case\"\nmodel = \"deepseek-v4-flash\"\n",
+        );
+        let global = toml::from_str("[provider.deepseek]\napi_key = \"sk-global\"\n")
+            .expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads merged config");
+        // The case-variant project key is stripped (security key), but the
+        // model field it carried is visible under the lowercase path.
+        assert_eq!(config.provider_model("deepseek"), Some("deepseek-v4-flash"));
+    }
+
+    #[test]
+    fn test_operational_env_not_injected_as_config_key() {
+        // Operational `SHADOW_*` variables (e.g. SHADOW_POLICY_FILE) must not
+        // become config keys (contract 047).
+        let env = BTreeMap::from([
+            ("SHADOW_POLICY_FILE".to_owned(), "/etc/shadow/policy.toml".to_owned()),
+            ("SHADOW_SERVE_TOKEN".to_owned(), "abc".to_owned()),
+        ]);
+        let config = loader_with(env).load().expect("loads merged config");
+        assert!(
+            config.get("policyfile").is_none(),
+            "SHADOW_POLICY_FILE must not inject a `policyfile` config key"
+        );
+        assert!(
+            config.get("servertoken").is_none(),
+            "SHADOW_SERVE_TOKEN must not inject a `servertoken` config key"
         );
     }
 }

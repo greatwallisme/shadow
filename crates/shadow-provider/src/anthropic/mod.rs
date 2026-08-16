@@ -453,6 +453,10 @@ impl Provider for AnthropicProvider {
         &self.config.model
     }
 
+    fn name(&self) -> &'static str {
+        "anthropic"
+    }
+
     fn stream_chat(
         &self,
         request: ChatRequest,

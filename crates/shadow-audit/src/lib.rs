@@ -52,19 +52,14 @@ fn sensitive_leaf(path: &str) -> bool {
     SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
 }
 
-/// True when the event belongs in the audit projection.
+/// True when the event belongs in the audit projection (HLD §2.4).
+///
+/// Delegates to [`EventKind::is_audit_event`] — the single source shared with
+/// the rollout export surface, so the two projections cannot drift (contract
+/// 049: the set includes `error` and excludes `tool_result`).
 #[must_use]
 pub fn is_audit_event(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::ToolCall { .. }
-            | EventKind::ToolResult { .. }
-            | EventKind::PermissionRequest { .. }
-            | EventKind::PermissionDenied { .. }
-            | EventKind::UserPrompt { .. }
-            | EventKind::SubagentStart { .. }
-            | EventKind::SubagentStop { .. }
-    )
+    kind.is_audit_event()
 }
 
 /// Projects one session event into a sanitized audit record, or `None`
@@ -87,12 +82,18 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             permission_kind,
             tool,
             decision,
-        } => format!("permission_request {permission_kind} {tool} -> {decision}"),
+        } => format!(
+            "permission_request {permission_kind} {tool} -> {}",
+            sanitize_text(decision)
+        ),
         EventKind::PermissionDenied {
             permission_kind,
             tool,
             reason,
-        } => format!("permission_denied {permission_kind} {tool}: {reason}"),
+        } => format!(
+            "permission_denied {permission_kind} {tool}: {}",
+            sanitize_text(reason)
+        ),
         EventKind::UserPrompt { text } => {
             format!("user_prompt: {}", sanitize_text(text))
         }
@@ -113,42 +114,117 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
     })
 }
 
-/// Sanitizes inline `key=value` / `key: value` secrets in free text.
+/// The sensitive keys as lowercase strings, longest first (a longer key must
+/// win so `api_key` is matched before `key`, and a replaced marker is never
+/// re-scanned inside an already-matched key).
+fn sensitive_keys_longest_first() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = SENSITIVE_KEYS.to_vec();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    keys
+}
+
+/// Sanitizes inline `key=value` / `key: value` / `"key": "value"` /
+/// `Authorization: Bearer <token>` secrets in free text.
 ///
-/// Longer key names win over shorter ones (`api_key=` before `key=`) so a
-/// replaced marker is never re-sanitized inside an already-matched key.
+/// A key is matched only at a word boundary (the character before it is not
+/// alphanumeric or `_`), so `monkey=banana` / `turnkey=value` / `hockey=stick`
+/// are not over-redacted, while `api_key = sk`, `"api_key": "sk"` and
+/// `Authorization: Bearer sk` all redact their value (contract 049).
 #[must_use]
 pub fn sanitize_text(text: &str) -> String {
-    let mut out = text.to_owned();
-    // Longest keys first: prevents `key=` from re-matching inside
-    // `api_key=` after that occurrence was already replaced.
-    let mut keys: Vec<&str> = SENSITIVE_KEYS.to_vec();
-    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-    for key in keys {
-        // `key=value` and `key: value` forms.
-        for sep in ["=", ": "] {
-            let needle = format!("{key}{sep}");
-            // Scan with a cursor so replaced segments are never rescanned:
-            // after a replacement the search continues past the marker.
-            let mut cursor = 0;
-            while let Some(rel) = out[cursor..].find(&needle) {
-                let rest_start = cursor + rel + needle.len();
-                let rest = &out[rest_start..];
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                if end == 0 {
-                    // Bare `key=` with no value: keep as typed, move on.
-                    cursor = rest_start;
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if let Some((key, key_bytes)) = sensitive_key_at(&text[i..]) {
+            let before_ok = i == 0
+                || !(text.as_bytes()[i - 1].is_ascii_alphanumeric() || text.as_bytes()[i - 1] == b'_');
+            if before_ok {
+                let bytes = text.as_bytes();
+                // Skip a closing quote (JSON key form `"api_key"`), then
+                // spaces, then the `=` / `:` separator.
+                let mut j = i + key_bytes;
+                if bytes.get(j) == Some(&b'"') {
+                    j += 1;
+                }
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                    let mut k = j + 1;
+                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                        k += 1;
+                    }
+                    let value_end = redact_value_end(text, k, key);
+                    out.push_str(&text[i..k]);
+                    out.push_str(shadow_protocol::REDACTED);
+                    i = value_end;
                     continue;
                 }
-                let replacement = format!("{}<redacted>{}", &out[..rest_start], &rest[end..]);
-                // Resume after the `<redacted>` marker so it is never
-                // rescanned for the same needle.
-                cursor = rest_start;
-                out = replacement;
+            }
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// True when `text` starts with a sensitive key (case-insensitive), returned
+/// as `(key, byte_length)`. The key must end at a word boundary so a longer
+/// word is not misread as a key.
+fn sensitive_key_at(text: &str) -> Option<(&'static str, usize)> {
+    let bytes = text.as_bytes();
+    for key in sensitive_keys_longest_first() {
+        let key_bytes = key.as_bytes();
+        if bytes.len() >= key_bytes.len()
+            && bytes[..key_bytes.len()].eq_ignore_ascii_case(key_bytes)
+        {
+            let after = bytes.get(key_bytes.len());
+            let after_ok = after.is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            if after_ok {
+                return Some((key, key_bytes.len()));
             }
         }
     }
-    out
+    None
+}
+
+/// The byte index where a redacted value ends, starting at `start`.
+///
+/// A JSON-quoted value runs to its closing quote; an authorization-style
+/// header (`Authorization: Bearer <token>`, `Cookie: <value>`) runs to the
+/// end of the line so the token after `Bearer ` is redacted too; any other
+/// value runs to the next whitespace / structural delimiter.
+fn redact_value_end(text: &str, start: usize, key: &str) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.get(start) == Some(&b'"') {
+        if let Some(rel) = bytes[start + 1..].iter().position(|&b| b == b'"') {
+            return start + 1 + rel + 1;
+        }
+        return text.len();
+    }
+    let to_line_end = matches!(key, "authorization" | "bearer" | "cookie");
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if to_line_end {
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+        } else if b == b' '
+            || b == b'\t'
+            || b == b'\n'
+            || b == b'\r'
+            || b == b'"'
+            || b == b'}'
+            || b == b']'
+            || b == b','
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 /// The audit writer: appends sanitized records to an audit JSONL file.

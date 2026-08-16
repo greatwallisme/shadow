@@ -89,6 +89,8 @@ impl Latch {
 pub enum ImmutabilityError {
     #[error("assistant message {index} is already sent and cannot be mutated")]
     SentMessageImmutable { index: usize },
+    #[error("message index {index} is not an unsent assistant message and cannot be mutated")]
+    NotAssistant { index: usize },
     #[error("message index {index} out of range")]
     OutOfRange { index: usize },
 }
@@ -120,9 +122,14 @@ impl MessageStore {
 
     /// Attempts to mutate a stored assistant message.
     ///
+    /// Only an unsent `assistant` message is mutable: user / tool messages are
+    /// the wire record and are never rewritten in place, and a sent message is
+    /// frozen (contract 005 / 044).
+    ///
     /// # Errors
     ///
-    /// Returns an error when the message is frozen or the index is out of range.
+    /// Returns an error when the message is frozen, is not an assistant
+    /// message, or the index is out of range.
     pub fn try_mutate(&mut self, index: usize, content: String) -> Result<(), ImmutabilityError> {
         let message = self
             .messages
@@ -130,6 +137,9 @@ impl MessageStore {
             .ok_or(ImmutabilityError::OutOfRange { index })?;
         if index < self.sent_count {
             return Err(ImmutabilityError::SentMessageImmutable { index });
+        }
+        if message.role != "assistant" {
+            return Err(ImmutabilityError::NotAssistant { index });
         }
         message.content = Some(content);
         Ok(())

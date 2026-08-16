@@ -176,6 +176,7 @@ fn test_notify_compaction_provider_switch_not_mislabeled() {
         tool_schema: 0,
         model: "model-a".to_owned(),
         latches: 0,
+        conversation: 0,
     };
     let prefix_b = crate::diagnostics::PrefixFingerprint {
         model: "model-b".to_owned(),
@@ -232,6 +233,7 @@ fn test_notify_compaction_reset() {
         tool_schema: 0,
         model: "test".to_owned(),
         latches: 0,
+        conversation: 0,
     };
     diagnostics.record(TurnUsage {
         turn_id: "turn-1".to_owned(),

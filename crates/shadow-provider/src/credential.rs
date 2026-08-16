@@ -79,6 +79,11 @@ pub enum CredentialError {
     /// No OS keyring backend is compiled in.
     #[error("keyring backend not compiled in (enable the `keyring` feature)")]
     KeyringUnavailable,
+    /// The store is read-only: `set` is not supported (env vars and auth files
+    /// are user-managed, never written by shadow). Previously this silently
+    /// returned `Ok(())`, hiding a no-op write (contract 045).
+    #[error("{store} does not support writing credentials")]
+    Unsupported { store: &'static str },
 }
 
 /// A place that can store and retrieve secrets (env / file / OS keyring).
@@ -132,8 +137,10 @@ impl SecretStore for EnvCredential {
     }
 
     fn set(&self, _account: &str, _secret: &Secret) -> Result<(), CredentialError> {
-        // Environment variables are injected by the caller, never written by shadow.
-        Ok(())
+        // Environment variables are injected by the caller, never written by
+        // shadow: a write is an explicit error, not a silent no-op (contract
+        // 045).
+        Err(CredentialError::Unsupported { store: "env" })
     }
 }
 
@@ -186,8 +193,9 @@ impl SecretStore for AuthFileStore {
     }
 
     fn set(&self, _account: &str, _secret: &Secret) -> Result<(), CredentialError> {
-        // Auth files are user-managed; shadow only reads them.
-        Ok(())
+        // Auth files are user-managed; shadow only reads them. A write is an
+        // explicit error, not a silent no-op (contract 045).
+        Err(CredentialError::Unsupported { store: "auth_file" })
     }
 }
 
@@ -544,5 +552,26 @@ mod tests {
         let rendered = format!("{secret:?}|{secret}|{resolver:?}");
         assert!(!rendered.contains("sk-top-secret"));
         assert!(rendered.contains("Secret(redacted)"));
+    }
+
+    #[test]
+    fn test_env_file_store_set_returns_explicit_error() {
+        // Env and auth-file stores are read-only: `set` must return an
+        // explicit unsupported error, never a silent `Ok(())` that hides a
+        // no-op write (contract 045).
+        let env = super::EnvCredential::with_reader("SHADOW_TEST_SET_ENV", reader_for(&[]));
+        let err = env
+            .set("acct", &super::Secret::new("k".to_owned()))
+            .expect_err("env set is unsupported");
+        assert!(matches!(err, super::CredentialError::Unsupported { store: "env" }));
+
+        let file = super::AuthFileStore::new("/tmp/shadow-set-never-written.toml");
+        let err = file
+            .set("acct", &super::Secret::new("k".to_owned()))
+            .expect_err("auth-file set is unsupported");
+        assert!(matches!(
+            err,
+            super::CredentialError::Unsupported { store: "auth_file" }
+        ));
     }
 }

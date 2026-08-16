@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
@@ -13,10 +14,7 @@ use crate::out;
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
 pub async fn run(no_approve: bool) -> ExitCode {
-    let config = shadow_config::ConfigLoader::system()
-        .with_project_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .load()
-        .ok();
+    let config = crate::run::load_config().ok();
     let provider = match crate::run::build_provider(None, config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
@@ -26,6 +24,13 @@ pub async fn run(no_approve: bool) -> ExitCode {
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let rules = match crate::load_rules(&cwd) {
+        Ok(rules) => rules,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     // Same permission gate and sandbox routing as `run` (contract 032: one
     // shared pipeline): the shared factory in `run` assembles the context
     // so this entry point cannot drift from `run`. Sandbox init failure
@@ -40,19 +45,108 @@ pub async fn run(no_approve: bool) -> ExitCode {
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = Arc::new(crate::run::gated_context(cwd, no_approve, mode, sandbox));
+    let context = Arc::new(crate::run::gated_context(
+        cwd,
+        no_approve,
+        mode,
+        rules,
+        sandbox,
+    ));
     let mut agent = AgentLoop::new(provider, registry, context);
+    crate::run::apply_project_instructions(&mut agent, config.as_ref());
 
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Lines read during an in-flight run (non-cancel requests) are deferred and
+    // processed after the run completes, so no request is lost (contract 048).
+    let mut deferred: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    loop {
+        let line = match deferred.pop_front() {
+            Some(pending) => Some(pending),
+            None => match lines.next_line().await {
+                Ok(Some(line)) => Some(line),
+                _ => None,
+            },
+        };
+        let Some(line) = line else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let response = handle(&mut agent, &line).await;
+        let response = if method_of(&line) == "agent.run" {
+            handle_run_cancellable(&mut agent, &mut lines, &mut deferred, &line).await
+        } else {
+            handle(&mut agent, &line).await
+        };
         out(response);
     }
     ExitCode::SUCCESS
+}
+
+/// The JSON-RPC `method` of a request line, or empty when it is not a
+/// well-formed request.
+fn method_of(line: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return String::new();
+    };
+    value
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+/// Handles an `agent.run` request so a subsequent `agent.cancel` line
+/// interrupts the in-flight turn (contract 048): the run future is polled
+/// concurrently with the input reader, and a cancel line flips the loop's
+/// cancellation signal so the turn aborts at its next checkpoint and returns
+/// the protocol's `interrupted` result.
+async fn handle_run_cancellable<R>(
+    agent: &mut AgentLoop,
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
+    deferred: &mut std::collections::VecDeque<String>,
+    line: &str,
+) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let id = serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|value| value.get("id").cloned());
+    if agent.is_cancelled() {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "ok": true, "events": [interrupt_event()] },
+        })
+        .to_string();
+    }
+    let cancel = agent.cancel_signal();
+    let mut run = Box::pin(agent.run_turn());
+    loop {
+        tokio::select! {
+            result = &mut run => {
+                return match result {
+                    Ok(events) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "events": events } }).to_string(),
+                    Err(shadow_core::agent::LoopError::Cancelled) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string(),
+                    Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e.to_string() } }).to_string(),
+                };
+            }
+            next = lines.next_line() => {
+                match next {
+                    Ok(Some(pending)) if pending.trim().is_empty() => {}
+                    Ok(Some(pending)) if method_of(&pending) == "agent.cancel" => {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Some(pending)) => deferred.push_back(pending),
+                    _ => {
+                        return json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Handles one request line, always producing a well-formed JSON-RPC response.
@@ -148,9 +242,13 @@ fn interrupt_event() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::handle;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    use super::{handle, handle_run_cancellable};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
@@ -257,5 +355,50 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&reset).expect("reset response is JSON");
         assert_eq!(value["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_cancel_interrupts_inflight_run() {
+        // A slow provider run is interrupted by a cancel line read
+        // concurrently: the run returns the protocol's `interrupted` result
+        // instead of waiting for the provider delay (contract 048).
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        let provider: Arc<dyn Provider> = Arc::new(
+            ScriptedProvider::new(
+                "rpc",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "done".to_owned(),
+                }]],
+            )
+            .with_delay(Duration::from_secs(1)),
+        );
+        let mut agent = AgentLoop::new(provider, registry, context);
+        let input = format!(
+            "{}\n{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"agent.run"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"agent.cancel"})
+        );
+        let mut lines = BufReader::new(std::io::Cursor::new(input.into_bytes())).lines();
+        let mut deferred = VecDeque::new();
+        let started = std::time::Instant::now();
+        let response = handle_run_cancellable(
+            &mut agent,
+            &mut lines,
+            &mut deferred,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+        )
+        .await;
+        let value: serde_json::Value =
+            serde_json::from_str(&response).expect("response is JSON");
+        assert_eq!(value["result"]["ok"], false, "run interrupted: {value}");
+        assert_eq!(value["result"]["interrupted"], true);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run returns promptly instead of after the provider delay completes"
+        );
     }
 }

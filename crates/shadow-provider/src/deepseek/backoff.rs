@@ -5,19 +5,26 @@
 //! - Circuit breaker: 5 consecutive failures → open, cool down 30 s; while
 //!   open, requests are rejected before dispatch.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Exponential backoff with bounded jitter for rate-limit retries.
+///
+/// Each instance carries its own jitter seed so concurrent clients do not
+/// retry in lockstep (contract 045); the seed is injectable for deterministic
+/// tests.
 #[derive(Debug, Clone)]
 pub struct ExponentialBackoff {
     base: Duration,
     factor: f64,
     max: Duration,
     attempts: u32,
+    seed: u64,
 }
 
 impl ExponentialBackoff {
-    /// Creates a backoff with the HLD §7 defaults.
+    /// Creates a backoff with the HLD §7 defaults and a per-instance jitter
+    /// seed (process-varying, so concurrent clients desynchronize).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -25,14 +32,22 @@ impl ExponentialBackoff {
             factor: 2.0,
             max: Duration::from_secs(30),
             attempts: 0,
+            seed: default_seed(),
         }
+    }
+
+    /// Overrides the per-instance jitter seed (deterministic tests).
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
     }
 
     /// The next backoff interval, with ±20% uniform jitter.
     ///
-    /// Jitter is derived from a fixed counter so behavior is deterministic
-    /// under test when desired. The returned interval never exceeds `max`,
-    /// even after jitter.
+    /// Jitter is derived from the instance seed plus the attempt counter so
+    /// behavior is deterministic for a given seed and distinct across
+    /// instances. The returned interval never exceeds `max`, even after jitter.
     #[must_use]
     pub fn next_interval(&mut self) -> Duration {
         self.attempts += 1;
@@ -41,18 +56,20 @@ impl ExponentialBackoff {
         let capped = raw_ms.min(self.max.as_millis() as f64);
         let low = capped * 0.8;
         let high = capped * 1.2;
-        let jitter = Self::jitter_unit(self.attempts) * (high - low) + low;
+        let jitter = Self::jitter_unit(self.seed, self.attempts) * (high - low) + low;
         let value = jitter.min(self.max.as_millis() as f64).max(0.0);
         Duration::from_millis(value.round() as u64)
     }
 
-    /// Deterministic [0,1) jitter unit derived from the attempt counter.
-    fn jitter_unit(seed: u32) -> f64 {
-        // LCG with a fixed modulus; avoids depending on global RNG for tests.
+    /// Deterministic [0,1) jitter unit derived from the instance seed and the
+    /// attempt counter. A different seed at the same attempt count yields a
+    /// different offset, so concurrent clients do not retry in lockstep.
+    fn jitter_unit(seed: u64, attempts: u32) -> f64 {
         const MODULUS: u64 = 1_000_003;
         const MULTIPLIER: u64 = 31_415_921;
         const INCREMENT: u64 = 27_182_821;
-        let x = u64::from(seed)
+        let x = seed
+            .wrapping_add(u64::from(attempts))
             .wrapping_mul(MULTIPLIER)
             .wrapping_add(INCREMENT)
             % MODULUS;
@@ -63,6 +80,17 @@ impl ExponentialBackoff {
     pub fn reset(&mut self) {
         self.attempts = 0;
     }
+}
+
+/// A per-instance jitter seed that varies across instances within one process:
+/// process id combined with a monotonic counter and the current time.
+fn default_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    nanos ^ (counter << 16) ^ u64::from(std::process::id())
 }
 
 impl Default for ExponentialBackoff {
@@ -105,7 +133,16 @@ impl CircuitBreaker {
     }
 
     /// Records a failure; opens the breaker at the threshold.
+    ///
+    /// If the breaker was open but its cooldown has lapsed, the streak is
+    /// reset first: a single failure in a fresh window must not immediately
+    /// reopen the circuit (which would degrade the threshold to 1, contract
+    /// 045).
     pub fn record_failure(&mut self) {
+        if self.opened_at.is_some() && !self.is_open() {
+            self.consecutive_failures = 0;
+            self.opened_at = None;
+        }
         self.consecutive_failures += 1;
         if self.consecutive_failures >= self.threshold {
             self.opened_at = Some(Instant::now());
@@ -122,6 +159,16 @@ impl CircuitBreaker {
     #[must_use]
     pub fn consecutive_failures(&self) -> u32 {
         self.consecutive_failures
+    }
+
+    /// Backdates the cooldown so it has already lapsed (tests only).
+    #[cfg(test)]
+    fn expire_cooldown(&mut self) {
+        self.opened_at = Some(
+            Instant::now()
+                .checked_sub(self.cool_down + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
     }
 }
 
@@ -180,5 +227,48 @@ mod tests {
         breaker.record_success();
         assert!(!breaker.is_open());
         assert_eq!(breaker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn test_breaker_resets_after_cooldown() {
+        // Once the cooldown lapses, a single failure must not immediately
+        // reopen the circuit: the streak resets for the fresh window (contract
+        // 045), instead of the threshold degrading to 1.
+        let mut breaker = CircuitBreaker::new();
+        for _ in 0..5 {
+            breaker.record_failure();
+        }
+        assert!(breaker.is_open(), "threshold reached");
+        breaker.expire_cooldown();
+        assert!(!breaker.is_open(), "cooldown lapsed");
+        breaker.record_failure();
+        assert!(
+            !breaker.is_open(),
+            "one failure after cooldown does not reopen the circuit"
+        );
+        assert_eq!(
+            breaker.consecutive_failures(),
+            1,
+            "streak reset for the fresh window"
+        );
+    }
+
+    #[test]
+    fn test_jitter_differs_across_instances() {
+        // Two backoff instances with different injected seeds produce
+        // different jitter offsets at the same attempt count, so concurrent
+        // clients do not retry in lockstep (contract 045).
+        let mut a = ExponentialBackoff::new().with_seed(1);
+        let mut b = ExponentialBackoff::new().with_seed(2);
+        let first_a = a.next_interval();
+        let first_b = b.next_interval();
+        assert_ne!(
+            first_a, first_b,
+            "distinct seeds desynchronize jitter: {first_a:?} vs {first_b:?}"
+        );
+        // Identical seeds stay deterministic (same offset).
+        let mut c = ExponentialBackoff::new().with_seed(42);
+        let mut d = ExponentialBackoff::new().with_seed(42);
+        assert_eq!(c.next_interval(), d.next_interval());
     }
 }

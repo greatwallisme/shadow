@@ -34,13 +34,23 @@ pub const CURRENT_SESSION_VERSION: u32 = 1;
 /// session export (`shadow-rollout`), SSH log redaction — matches against
 /// THIS array, so no two components can drift on what counts as a secret.
 /// Keys compare ASCII-case-insensitively at the use sites.
-pub const SENSITIVE_KEYS: [&str; 8] = [
+pub const SENSITIVE_KEYS: [&str; 18] = [
     "api_key",
+    "api-key",
+    "x-api-key",
     "apikey",
     "key",
     "password",
     "passwd",
     "passphrase",
     "token",
+    "access_token",
+    "auth_token",
     "secret",
+    "client_secret",
+    "secret_key",
+    "private_key",
+    "authorization",
+    "cookie",
+    "bearer",
 ];

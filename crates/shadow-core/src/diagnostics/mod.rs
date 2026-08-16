@@ -28,11 +28,14 @@ const TTL_EXPIRY: Duration = Duration::hours(24);
 
 /// A stable fingerprint of the request prefix one turn was built from.
 ///
-/// The caller hashes the actual prefix sections; two turns with equal
-/// fingerprints have byte-identical wire prefixes (contract 005).
+/// The caller hashes the actual prefix sections independently — the system
+/// prompt, the tool schema, and the conversation tail — so a change in one
+/// section can be attributed to that section rather than swallowed by a
+/// whole-prefix hash. The fingerprint is used for CHANGE DETECTION between
+/// turns, not as a proof of byte equality (contract 051).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixFingerprint {
-    /// Hash of the frozen system prompt.
+    /// Hash of the frozen system prompt bytes only (not the schema).
     pub system_prompt: u64,
     /// Hash of the serialized tool schema.
     pub tool_schema: u64,
@@ -40,6 +43,10 @@ pub struct PrefixFingerprint {
     pub model: String,
     /// Hash of the latched session-variable flags.
     pub latches: u64,
+    /// Hash of the conversation tail (the most recent message), so a resume /
+    /// steer that drifts the session is attributed instead of falling into the
+    /// IdleGap / ServerSide buckets (contract 051).
+    pub conversation: u64,
 }
 
 /// One turn's cache usage, for the per-session rolling window.
@@ -72,6 +79,8 @@ pub enum CacheBreakCause {
     ModelChanged,
     /// A session-variable latch flipped.
     LatchFlipped,
+    /// The conversation drifted (resume / steer changed the message tail).
+    ConversationChanged,
     /// The provider TTL expired server-side.
     TtlExpired,
     /// An idle gap longer than the warm-up window.
@@ -89,6 +98,7 @@ impl CacheBreakCause {
             Self::ToolChanged => "tool schema changed",
             Self::ModelChanged => "model changed",
             Self::LatchFlipped => "latch flipped",
+            Self::ConversationChanged => "conversation changed",
             Self::TtlExpired => "ttl expired",
             Self::IdleGap => "idle gap",
             Self::ServerSide => "server-side eviction",
@@ -361,6 +371,8 @@ fn attribute(prev: &TurnUsage, curr: &TurnUsage) -> CacheBreakCause {
         CacheBreakCause::ModelChanged
     } else if prev.prefix.latches != curr.prefix.latches {
         CacheBreakCause::LatchFlipped
+    } else if prev.prefix.conversation != curr.prefix.conversation {
+        CacheBreakCause::ConversationChanged
     } else if curr.at.signed_duration_since(prev.at) > TTL_EXPIRY {
         CacheBreakCause::TtlExpired
     } else if curr.at.signed_duration_since(prev.at) > IDLE_GAP {
@@ -390,6 +402,7 @@ mod tests {
             tool_schema,
             model: model.to_owned(),
             latches,
+            conversation: 0,
         }
     }
 
@@ -596,4 +609,100 @@ mod tests {
             "names the empty transcript: {error}"
         );
     }
+
+    #[test]
+    fn test_post_compact_excluded_from_steady_state() {
+        // A post-compaction re-warm turn is excluded from the steady-state
+        // window (contract 051).
+        let mut diagnostics = CacheDiagnostics::new();
+        let prefix = fingerprint(1, 1, "model", 0);
+        diagnostics.record(TurnUsage {
+            turn_id: "warm".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 50_000,
+            is_first: false,
+            is_post_compact: true,
+            at: fixed_at(1),
+            prefix: prefix.clone(),
+        });
+        diagnostics.record(steady_turn("turn-1", 99_000, 1_000, fixed_at(2)));
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(rate >= STEADY_STATE_THRESHOLD, "warm-up excluded: {rate}");
+    }
+
+    #[test]
+    fn test_schema_change_attributed_tool_changed() {
+        // A tool-schema change is attributed to ToolChanged, not
+        // SystemPromptChanged: the system-prompt section hashes only the
+        // prompt bytes (contract 051).
+        let prev = TurnUsage {
+            turn_id: "a".to_owned(),
+            hit_tokens: 100_000,
+            miss_tokens: 0,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "model", 0),
+        };
+        let curr = TurnUsage {
+            turn_id: "b".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(1),
+            prefix: fingerprint(1, 2, "model", 0), // tool_schema differs
+        };
+        assert_eq!(super::attribute(&prev, &curr), CacheBreakCause::ToolChanged);
+    }
+
+    #[test]
+    fn test_conversation_drift_attributed() {
+        // A conversation-tail drift (resume / steer) is attributed to the
+        // conversation, not IdleGap / ServerSide (contract 051).
+        let prev = TurnUsage {
+            turn_id: "a".to_owned(),
+            hit_tokens: 100_000,
+            miss_tokens: 0,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(0),
+            prefix: fingerprint(1, 1, "model", 0),
+        };
+        let curr = TurnUsage {
+            turn_id: "b".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(1),
+            prefix: PrefixFingerprint {
+                conversation: 7,
+                ..fingerprint(1, 1, "model", 0)
+            },
+        };
+        assert_eq!(
+            super::attribute(&prev, &curr),
+            CacheBreakCause::ConversationChanged
+        );
+    }
+
+
+    #[test]
+    fn test_fingerprint_doc_no_byte_equality_claim() {
+        // The fingerprint doc states it is for change detection, not a proof
+        // of byte equality (contract 051).
+        let path = format!("{}/src/diagnostics/mod.rs", env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(&path).expect("diagnostics source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains("CHANGE DETECTION"),
+            "doc frames the fingerprint as change detection"
+        );
+        assert!(
+            !non_test.contains("byte-identical"),
+            "doc does not claim byte equality"
+        );
+    }
+
 }

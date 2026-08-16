@@ -80,39 +80,102 @@ pub fn err_out(line: impl std::fmt::Display) {
 /// integration tests can drive the same dispatch path.
 pub async fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
-        None => interactive::run(cli.resume),
+        None => interactive::run(cli.resume).await,
         Some(Command::Run {
             prompt,
             json,
             fixture,
         }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve).await,
-        Some(Command::Rpc) => rpc::run(cli.no_approve).await,
-        Some(Command::Serve { addr }) => serve::run(addr).await,
-        Some(Command::Config) => config_cmd(),
-        Some(Command::Doctor) => doctor_cmd(),
-        Some(Command::Reload) => reload_cmd(),
+        Some(Command::Rpc) => {
+            if cli.resume.is_some() {
+                err_out("shadow: --resume is not supported in rpc mode");
+                return ExitCode::from(2);
+            }
+            rpc::run(cli.no_approve).await
+        }
+        Some(Command::Serve { addr }) => {
+            if cli.resume.is_some() || cli.no_approve {
+                err_out("shadow: --resume / --no-approve are not supported in serve mode");
+                return ExitCode::from(2);
+            }
+            serve::run(addr).await
+        }
+        Some(Command::Config) => {
+            if cli.resume.is_some() || cli.no_approve {
+                err_out("shadow: --resume / --no-approve are not supported in config mode");
+                return ExitCode::from(2);
+            }
+            config_cmd()
+        }
+        Some(Command::Doctor) => {
+            if cli.resume.is_some() || cli.no_approve {
+                err_out("shadow: --resume / --no-approve are not supported in doctor mode");
+                return ExitCode::from(2);
+            }
+            doctor_cmd()
+        }
+        Some(Command::Reload) => {
+            if cli.resume.is_some() || cli.no_approve {
+                err_out("shadow: --resume / --no-approve are not supported in reload mode");
+                return ExitCode::from(2);
+            }
+            reload_cmd()
+        }
     }
 }
 
 /// Builds the shared permission model for this invocation, applying the
-/// `--no-approve` session override and the configured `permissions.mode`
-/// (contract 032 / 035).
+/// `--no-approve` session override, the configured `permissions.mode` and the
+/// explicit `.rules` layer (contract 032 / 035 / 042).
 ///
 /// `mode = "never"` intercepts would-ask commands as denials (equivalent to
 /// `--no-approve`), `mode = "allow"` auto-approves classified commands, and
-/// the default `ask` keeps the layered approval flow.
+/// the default `ask` keeps the layered approval flow. `rules` carries the
+/// explicit `allow` / `deny` / network rules loaded from `shadow.rules`.
 #[must_use]
-pub fn permission_model(no_approve: bool, mode: &str) -> shadow_execpolicy::PermissionModel {
+pub fn permission_model(
+    no_approve: bool,
+    mode: &str,
+    rules: shadow_execpolicy::rules::RuleFile,
+) -> shadow_execpolicy::PermissionModel {
     let policy = match mode {
         "allow" => shadow_execpolicy::ApprovalPolicy::Never,
         _ => shadow_execpolicy::ApprovalPolicy::Ask,
     };
-    let mut model = shadow_execpolicy::PermissionModel::new(
-        policy,
-        shadow_execpolicy::rules::RuleFile::default(),
-    );
+    let mut model = shadow_execpolicy::PermissionModel::new(policy, rules);
     model.set_no_approve(no_approve || mode == "never");
     model
+}
+
+/// Loads the explicit `.rules` layer from `<cwd>/shadow.rules`, if present
+/// (contract 042). A present-but-unreadable / malformed rules file is an
+/// error: silently ignoring deny rules would weaken the policy.
+///
+/// # Errors
+///
+/// Returns an error when the file exists but cannot be read or parsed.
+pub(crate) fn load_rules(cwd: &std::path::Path) -> Result<shadow_execpolicy::rules::RuleFile, String> {
+    let path = cwd.join("shadow.rules");
+    if !path.exists() {
+        return Ok(shadow_execpolicy::rules::RuleFile::default());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!("failed to read {}: {e}", path.display())
+    })?;
+    toml::from_str(&text)
+        .map_err(|e| format!("invalid {}: {e}", path.display()))
+}
+
+/// Whether the current project is trusted (`projectTrust`, contract 042).
+///
+/// `run` / `rpc` wire [`shadow_config::ConfigLoader::with_project_trust`] from
+/// this determination. The operator (never the project file) decides trust via
+/// the `SHADOW_TRUST_PROJECT` environment variable; the default is untrusted,
+/// which keeps untrusted project instructions stripped.
+#[must_use]
+pub fn project_trusted_from_env(env: &dyn shadow_config::EnvSource) -> bool {
+    env.get("SHADOW_TRUST_PROJECT")
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Builds the sandbox gate from the effective configuration (contract 032
@@ -124,7 +187,7 @@ pub fn permission_model(no_approve: bool, mode: &str) -> shadow_execpolicy::Perm
 /// with `sandbox.writable` / `sandbox.readonly` mounts and `sandbox.image`
 /// for container mode; initialization failure is surfaced explicitly — the
 /// sandbox never silently degrades to an unsafe mode.
-async fn sandbox_gate(
+pub(crate) async fn sandbox_gate(
     config: Option<&shadow_config::Config>,
 ) -> Result<Option<std::sync::Arc<dyn shadow_core::tools::SandboxGate>>, String> {
     let Some(config) = config else {
@@ -169,8 +232,7 @@ async fn sandbox_gate(
 
 /// Prints the effective redacted configuration.
 fn config_cmd() -> ExitCode {
-    let loader = shadow_config::ConfigLoader::system();
-    match loader.load() {
+    match crate::run::load_config() {
         Ok(config) => {
             let value = config.redacted_json();
             let rendered = serde_json::to_string_pretty(&value).expect("config serializes");
@@ -187,17 +249,25 @@ fn config_cmd() -> ExitCode {
 /// Runs environment / configuration health checks.
 fn doctor_cmd() -> ExitCode {
     let mut ok = true;
-    let loader = shadow_config::ConfigLoader::system();
-    match loader.load() {
+    match crate::run::load_config() {
         Ok(config) => {
-            let provider = config.default_provider().unwrap_or("deepseek");
+            let provider = config.default_provider().unwrap_or("deepseek").to_owned();
             out(format!("config: ok (default provider: {provider})"));
-            if config.api_key(provider).is_some() {
-                out(format!("credentials: ok ({provider} configured)"));
-            } else {
-                out(format!(
-                    "credentials: missing API key for {provider} (set env or auth file)"
-                ));
+            // Credential truth comes from the FULL resolver chain (inline →
+            // env → auth file), not just `config.api_key()` which only sees
+            // inline/env-declared keys (contract 048).
+            match crate::run::resolve_provider_key(Some(&config), &provider) {
+                Ok(Some(_)) => out(format!("credentials: ok ({provider} configured)")),
+                Ok(None) => {
+                    out(format!(
+                        "credentials: missing API key for {provider} (set env or auth file)"
+                    ));
+                    ok = false;
+                }
+                Err(e) => {
+                    out(format!("credentials: error for {provider}: {e}"));
+                    ok = false;
+                }
             }
         }
         Err(e) => {
@@ -218,8 +288,7 @@ fn doctor_cmd() -> ExitCode {
 /// reporting the change summary and warning when the reload requires a
 /// cache-prefix rebuild (so a break is attributed, never silent).
 fn reload_cmd() -> ExitCode {
-    let loader = shadow_config::ConfigLoader::system();
-    if let Err(e) = loader.load() {
+    if let Err(e) = crate::run::load_config() {
         err_out(format!("shadow: reload failed: {e}"));
         return ExitCode::from(2);
     }

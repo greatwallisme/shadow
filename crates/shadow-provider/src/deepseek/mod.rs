@@ -72,8 +72,13 @@ impl DeepSeekProvider {
     /// Creates a provider from config.
     #[must_use]
     pub fn new(config: DeepSeekConfig) -> Self {
+        // Connection establishment AND the wait for response headers are
+        // bounded; the body itself is not under a total deadline, so a flowing
+        // stream is never aborted mid-generation (contract 045, same policy as
+        // the OpenAI/Anthropic adapters).
         let client = reqwest::Client::builder()
-            .timeout(config.request_timeout)
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
             .build()
             .expect("reqwest client builds");
         Self {
@@ -139,6 +144,12 @@ impl DeepSeekProvider {
         if let Some(tools) = &request.tools {
             body["tools"] = json!(tools);
         }
+        // The caller's output-token cap must reach the wire, or the endpoint
+        // applies its (possibly unbounded) default budget instead (contract
+        // 045, matching the OpenAI adapter).
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
         let key = self
             .config
             .api_key
@@ -176,6 +187,10 @@ impl Provider for DeepSeekProvider {
 
     fn model(&self) -> &str {
         &self.config.model
+    }
+
+    fn name(&self) -> &'static str {
+        "deepseek"
     }
 
     fn stream_chat(
@@ -216,7 +231,13 @@ impl Provider for DeepSeekProvider {
                         sleep(wait).await;
                     }
                     Err(e) => {
-                        self.record_failure();
+                        // A 401/4xx auth error is not a capacity failure:
+                        // recording it would open the circuit on a
+                        // misconfigured key and hide the real auth error behind
+                        // a misleading `CircuitOpen` (contract 045).
+                        if !matches!(e, ProviderError::Auth(_)) {
+                            self.record_failure();
+                        }
                         return Err(e);
                     }
                 }
@@ -412,6 +433,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_auth_error_does_not_open_circuit() {
+        // A stream of 401 auth errors must not trip the capacity circuit
+        // breaker: recording them would open the circuit on a misconfigured
+        // key and hide the real auth error behind a misleading CircuitOpen
+        // (contract 045).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                respond(&mut stream, "HTTP/1.1 401 Unauthorized", "");
+            }
+        });
+        let config = DeepSeekConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        };
+        let provider = DeepSeekProvider::new(config);
+        for _ in 0..6 {
+            let Err(err) = provider.stream_chat(mock_request()).await else {
+                panic!("401 must not produce a stream");
+            };
+            assert!(matches!(err, crate::error::ProviderError::Auth(_)));
+        }
+        handle.join().expect("server thread joins");
+        assert!(
+            !provider.breaker_is_open(),
+            "repeated 401s do not open the capacity circuit"
+        );
+    }
+
+    #[tokio::test]
     async fn test_max_retries_zero_still_attempts() {
         // max_retries = 0 must still make one attempt and surface the real
         // provider error instead of a synthetic "retries exhausted".
@@ -474,5 +529,90 @@ mod tests {
         }
         assert_eq!(text, "ok", "second attempt succeeds");
         handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_request_carries_max_tokens() {
+        // The caller's max_tokens must reach the wire (contract 045), or the
+        // endpoint applies its own (possibly unbounded) default budget.
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let request = read_request(&mut stream).expect("reads request");
+            *captured_clone.lock().expect("lock") =
+                Some(String::from_utf8_lossy(&request).into_owned());
+            respond(
+                &mut stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            );
+        });
+        let config = DeepSeekConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        };
+        let provider = DeepSeekProvider::new(config);
+        let mut request = mock_request();
+        request.max_tokens = Some(512);
+        let mut stream = provider.stream_chat(request).await.expect("stream starts");
+        while stream.next().await.is_some() {}
+        handle.join().expect("server thread joins");
+        let body = captured.lock().expect("lock").clone().expect("request captured");
+        assert!(
+            body.contains("\"max_tokens\":512"),
+            "request body carries the caller's max_tokens: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_flowing_stream_not_aborted_by_total_timeout() {
+        // A flowing stream whose inter-chunk gaps are all under the read
+        // timeout must not be cut at the total request_timeout: the client is
+        // built with connect+read timeouts, so a steady stream survives past
+        // the old total-deadline behavior (contract 045).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let _ = read_request(&mut stream);
+            // No Content-Length: reqwest reads until the connection closes.
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .expect("header writes");
+            for i in 0..10 {
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"c{i}\"}}}}]}}\n\n"
+                );
+                stream.write_all(body.as_bytes()).expect("chunk writes");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+        });
+        let config = DeepSeekConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some(super::Secret::new("test-key".to_owned())),
+            // Shorter than the ~500ms total stream: with a total timeout the
+            // body would be aborted mid-stream; connect+read keeps it flowing.
+            request_timeout: Duration::from_millis(300),
+            ..DeepSeekConfig::new("deepseek-v4-flash")
+        };
+        let provider = DeepSeekProvider::new(config);
+        let mut stream = provider.stream_chat(mock_request()).await.expect("stream starts");
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let ProviderChunk::Text { text } = item.expect("chunk ok") {
+                texts.push(text);
+            }
+        }
+        handle.join().expect("server thread joins");
+        assert_eq!(
+            texts.len(),
+            10,
+            "flowing stream survives past the old total timeout (got {texts:?})"
+        );
     }
 }

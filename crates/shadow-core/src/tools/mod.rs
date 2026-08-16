@@ -103,6 +103,16 @@ impl PolicyGate {
     pub fn new(model: shadow_execpolicy::PermissionModel) -> Self {
         Self(std::sync::Arc::new(std::sync::RwLock::new(model)))
     }
+
+    /// Approves a command for the rest of the session: the session allowlist
+    /// upgrades a would-ask command so the same prefix is not asked again
+    /// (contract 042 production write path for `approve()`).
+    pub fn approve(&self, command: &str) {
+        match self.0.write() {
+            Ok(mut model) => model.approve(command),
+            Err(poisoned) => poisoned.into_inner().approve(command),
+        }
+    }
 }
 
 impl PermissionGate for PolicyGate {
@@ -311,8 +321,23 @@ pub const SINGLE_RESULT_LIMIT_CHARS: usize = 50_000;
 pub const AGGREGATE_LIMIT_CHARS: usize = 200_000;
 
 /// Computes a spill file path inside the spill directory.
+///
+/// The `call_id` is provider-controlled and must never be joined onto the
+/// path verbatim: a `../../var/tmp/x` call id would escape the spill
+/// directory (contract 043). Only `[A-Za-z0-9_-]` bytes are kept; anything
+/// else is replaced, so the id becomes a single safe filename component.
 fn spill_path(spill_dir: &std::path::Path, call_id: &str) -> std::path::PathBuf {
-    spill_dir.join(format!("{call_id}.result.txt"))
+    let sanitized: String = call_id
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    spill_dir.join(format!("{sanitized}.result.txt"))
 }
 
 /// Writes an oversized result to disk and returns a `file://` preview path.

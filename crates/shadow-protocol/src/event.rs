@@ -63,6 +63,10 @@ pub enum EventKind {
     },
     /// A user message entering the session (audit of "messages").
     UserPrompt { text: String },
+    /// A steering instruction was injected into the conversation
+    /// (contract 044): recorded so a resumed session can reconstruct the
+    /// `[system instruction]` message it produced.
+    Steer { instruction: String },
     /// A compaction round (reason ∈ threshold/session_memory/manual).
     Compaction {
         reason: String,
@@ -102,6 +106,7 @@ impl EventKind {
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
             Self::UserPrompt { .. } => "user_prompt",
+            Self::Steer { .. } => "steer",
             Self::Compaction { .. } => "compaction",
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::SubagentStart { .. } => "subagent_start",
@@ -127,6 +132,25 @@ impl EventKind {
             Self::ToolCall { arguments, .. } => Some(arguments),
             _ => None,
         }
+    }
+
+    /// True when the event belongs in the audit projection (HLD §2.4): tool
+    /// calls, permission decisions, user prompts, errors and subagent
+    /// lifecycle. This is the single source shared by the audit and rollout
+    /// surfaces (contract 049) — the set includes `error` and excludes
+    /// `tool_result`, so the two projections cannot drift.
+    #[must_use]
+    pub fn is_audit_event(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall { .. }
+                | Self::PermissionRequest { .. }
+                | Self::PermissionDenied { .. }
+                | Self::UserPrompt { .. }
+                | Self::Error { .. }
+                | Self::SubagentStart { .. }
+                | Self::SubagentStop { .. }
+        )
     }
 }
 

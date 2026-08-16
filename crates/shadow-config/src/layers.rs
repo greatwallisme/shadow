@@ -25,10 +25,11 @@ pub enum Layer {
 /// True when the dotted config path (split into segments) names a
 /// security-sensitive key that the project layer must not override
 /// (HLD §3.3): provider credentials, telemetry and audit switches, the
-/// sandbox force flag, the auto-mode classifier, and any leaf whose name is
-/// a universally sensitive credential word — matched against the
-/// `shadow_protocol::SENSITIVE_KEYS` single source (shared with audit,
-/// rollout and ssh redaction), so config display never shows a value the
+/// sandbox force flag, the auto-mode classifier, the runtime auto-approve
+/// switch (`permissions.mode` — the only live `allow` gate, contract 042), and
+/// any leaf whose name is a universally sensitive credential word — matched
+/// against the `shadow_protocol::SENSITIVE_KEYS` single source (shared with
+/// audit, rollout and ssh redaction), so config display never shows a value the
 /// audit pipeline would redact.
 #[must_use]
 pub fn is_security_key(parts: &[&str]) -> bool {
@@ -52,6 +53,7 @@ pub fn is_security_key(parts: &[&str]) -> bool {
         || key.starts_with("audit.")
         || key == "sandbox.force"
         || key == "permissions.automode"
+        || key == "permissions.mode"
 }
 
 /// Deep-merges `overlay` into `base`: nested tables recurse, and any other

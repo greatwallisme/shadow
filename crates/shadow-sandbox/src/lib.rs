@@ -14,7 +14,7 @@
 //! Initialization failures are explicit ([`Error::Init`]): the sandbox
 //! never degrades to an unsafe mode on its own.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
@@ -228,7 +228,9 @@ impl Sandbox {
     /// Resolves a path a tool wants to touch against the sandbox boundary.
     ///
     /// Outside-paths are rejected only in isolated modes: in `local_direct`
-    /// the sandbox imposes no boundary (performance-first default).
+    /// the sandbox imposes no boundary (performance-first default). The path is
+    /// lexically normalized first, so a `../` escape that still "starts with"
+    /// the mount root on raw components is rejected (contract 043).
     ///
     /// # Errors
     ///
@@ -238,12 +240,13 @@ impl Sandbox {
         if !self.is_isolated() {
             return Ok(());
         }
+        let normalized = lexically_normalize(path);
         let inside = self
             .config
             .writable
             .iter()
             .chain(self.config.readonly.iter())
-            .any(|root| path.starts_with(root));
+            .any(|root| normalized.starts_with(lexically_normalize(root).as_path()));
         if inside {
             Ok(())
         } else {
@@ -288,6 +291,47 @@ impl Sandbox {
 
 fn render(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Lexically normalizes a path by removing `.` and collapsing `..` segments
+/// without touching the filesystem (the target may not exist yet, so
+/// `canonicalize` is unavailable). A `..` that would pop past the root is
+/// dropped. Used by [`Sandbox::check_path`] so a raw `starts_with` comparison
+/// cannot be bypassed with a `sub/../../etc/shadow` escape (contract 043).
+#[must_use]
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never pop past the filesystem root or an empty path.
+                if out.file_name().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn test_lexically_normalize_rejects_escape() {
+    let root = Path::new("/workspace");
+    // A parent traversal that still "starts with" the root on raw components.
+    let escape = lexically_normalize(&root.join("../../etc/shadow"));
+    assert!(
+        !escape.starts_with(root),
+        "normalized escape {escape:?} must not stay inside {root:?}"
+    );
+    // A within-root traversal is preserved inside the boundary.
+    let inside = lexically_normalize(&root.join("sub/../file.txt"));
+    assert_eq!(inside, root.join("file.txt"));
+    // A path that never escapes stays inside.
+    let ok = lexically_normalize(&root.join("src/main.rs"));
+    assert!(ok.starts_with(root));
 }
 
 /// True when `bwrap` runs on this host.

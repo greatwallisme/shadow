@@ -271,6 +271,10 @@ impl Provider for OpenAIProvider {
         &self.config.model
     }
 
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+
     fn stream_chat(
         &self,
         request: ChatRequest,

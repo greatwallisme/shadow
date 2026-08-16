@@ -56,6 +56,156 @@ fn test_run_json_structured_output() {
 }
 
 #[test]
+fn test_cli_reports_exhaustion_as_failure() {
+    // A fixture whose every turn requests a tool call exhausts the per-turn
+    // iteration budget: the CLI must report `ok:false` and exit non-zero, not
+    // a silent success (contract 044).
+    let (dir, _guard) = temp_root();
+    let turns: Vec<String> = (0..shadow_core::agent::MAX_TOOL_ITERATIONS)
+        .map(|i| {
+            format!(
+                r#"[{{"type":"tool_call","call_id":"c{i}","tool_name":"read","arguments":{{"path":"missing.txt"}}}}]"#
+            )
+        })
+        .collect();
+    let fixture = dir.join("exhaust.json");
+    std::fs::write(&fixture, format!("[{}]", turns.join(","))).expect("fixture writes");
+    let output = Command::new(binary())
+        .args(["run", "go", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    assert!(!output.status.success(), "exhaustion exits non-zero");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(report["ok"], false, "exhaustion reports failure: {report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("tool-iteration") || e.contains("iteration")),
+        "error names iteration exhaustion: {report}"
+    );
+}
+
+/// A config-isolated doctor invocation: empty XDG_CONFIG_HOME so the real
+/// global config cannot interfere, cwd set to `dir`.
+fn doctor_in(dir: &Path) -> std::process::Command {
+    let mut cmd = Command::new(binary());
+    cmd.current_dir(dir)
+        .arg("doctor")
+        .env("XDG_CONFIG_HOME", dir.join(".xdg-empty"));
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    cmd
+}
+
+#[test]
+fn test_doctor_reads_project_layer() {
+    // `doctor` loads the project layer, so its reported config matches what
+    // `run` would execute (contract 048).
+    let (dir, _guard) = temp_root();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"openai\"\n",
+    )
+    .expect("writes project config");
+    let output = doctor_in(&dir).output().expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("default provider: openai"),
+        "doctor reflects the project layer: {stdout}"
+    );
+}
+
+#[test]
+fn test_doctor_detects_env_credential() {
+    // A credential supplied via the conventional `*_API_KEY` env var is
+    // reported present, not missing (contract 048).
+    let (dir, _guard) = temp_root();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"deepseek\"\n",
+    )
+    .expect("writes project config");
+    let output = doctor_in(&dir)
+        .env("DEEPSEEK_API_KEY", "sk-env-test")
+        .output()
+        .expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("credentials: ok (deepseek configured)"),
+        "env credential detected: {stdout}"
+    );
+}
+
+#[test]
+fn test_doctor_detects_auth_file_credential() {
+    // A credential supplied via an auth file is reported present (contract
+    // 048). `auth_file` is a security key, so it must come from a trusted
+    // layer — here the global config under the isolated XDG_CONFIG_HOME.
+    let (dir, _guard) = temp_root();
+    std::fs::write(dir.join("auth.toml"), "api_key = \"sk-file-test\"\n").expect("writes auth");
+    let xdg = dir.join(".xdg-empty");
+    std::fs::create_dir_all(xdg.join("shadow")).expect("xdg dir creates");
+    std::fs::write(
+        xdg.join("shadow/shadow.toml"),
+        format!(
+            "[provider.deepseek]\nauth_file = \"{}\"\n",
+            dir.join("auth.toml").display()
+        ),
+    )
+    .expect("writes global config");
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[provider]\ndefault = \"deepseek\"\n",
+    )
+    .expect("writes project config");
+    let output = doctor_in(&dir).output().expect("shadow doctor spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("credentials: ok (deepseek configured)"),
+        "auth-file credential detected: {stdout}"
+    );
+}
+
+#[test]
+fn test_rpc_resume_flag_not_silently_dropped() {
+    // `--resume` is not supported in rpc mode: it must error, not be silently
+    // ignored (contract 048).
+    let (dir, _guard) = temp_root();
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["rpc", "--resume", "some-session"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow rpc spawns");
+    assert!(!output.status.success(), "unsupported flag errors");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("--resume") && stderr.contains("not supported"),
+        "names the dropped flag: {stderr}"
+    );
+}
+
+#[test]
+fn test_serve_no_approve_not_silently_dropped() {
+    // `--no-approve` is not silently ignored in serve mode: it errors
+    // (contract 048).
+    let (dir, _guard) = temp_root();
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["serve", "--no-approve"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("shadow serve spawns");
+    assert!(!output.status.success(), "unsupported flag errors");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("--no-approve") && stderr.contains("not supported"),
+        "names the dropped flag: {stderr}"
+    );
+}
+
+#[test]
 fn test_plain_stdout_clean() {
     let (dir, _guard) = temp_root();
     let fixture = write_fixture(&dir);

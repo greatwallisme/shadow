@@ -13,6 +13,7 @@
 
 pub mod anthropic;
 pub mod capability;
+pub mod chat_completions_sse;
 pub mod credential;
 pub mod deepseek;
 pub mod error;

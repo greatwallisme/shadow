@@ -5,6 +5,7 @@
 //! [`builtin_registry`] for the canonical order.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -68,6 +69,23 @@ fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// Resolves a tool target path and enforces the sandbox boundary (contract
+/// 043): every file-touching tool runs its target through
+/// [`SandboxGate::check_path`] before any I/O, so a boundary escape is
+/// rejected up front instead of reaching the filesystem.
+fn checked_path(ctx: &ToolContext, raw: &str, tool: &str) -> Result<PathBuf, ToolError> {
+    let path = resolve_path(&ctx.cwd, raw);
+    if let Some(sandbox) = &ctx.sandbox {
+        sandbox
+            .check_path(&path)
+            .map_err(|detail| ToolError::Execution {
+                tool: tool.to_owned(),
+                message: detail,
+            })?;
+    }
+    Ok(path)
+}
+
 /// Sanitizes untrusted external content before it enters the model context
 /// (contract 033 工具输出防劫持). Delegates to the workspace-canonical
 /// pipeline in `shadow-sanitize` — the same function every other entry
@@ -101,19 +119,21 @@ impl Tool for ReadTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
-            if let Some(sandbox) = &ctx.sandbox {
-                sandbox
-                    .check_path(&path)
-                    .map_err(|detail| ToolError::Execution {
-                        tool: "read".to_owned(),
-                        message: detail,
-                    })?;
-            }
-            let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
-                tool: "read".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
+            let path = checked_path(ctx, arg(&args, "path")?, "read")?;
+            // File I/O runs on the blocking pool so a slow read can be
+            // preempted by the tool timeout without occupying a runtime worker
+            // (contract 043).
+            let label = path.display().to_string();
+            let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+                .await
+                .map_err(|e| ToolError::Execution {
+                    tool: "read".to_owned(),
+                    message: e.to_string(),
+                })?
+                .map_err(|e| ToolError::Execution {
+                    tool: "read".to_owned(),
+                    message: format!("{label}: {e}"),
+                })?;
             // File content is untrusted external input: it enters the model
             // context sanitized and boundary-wrapped (contract 033).
             Ok(ToolOutput::ok(sanitize_external(&content)))
@@ -149,20 +169,27 @@ impl Tool for LsTool {
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(".");
-            let path = resolve_path(&ctx.cwd, p);
-            let mut out = String::new();
-            let entries = std::fs::read_dir(&path).map_err(|e| ToolError::Execution {
+            let path = checked_path(ctx, p, "ls")?;
+            let label = path.display().to_string();
+            let out = tokio::task::spawn_blocking(move || {
+                let entries = std::fs::read_dir(&path)?;
+                let mut out = String::new();
+                for entry in entries {
+                    let entry = entry?;
+                    out.push_str(&entry.file_name().to_string_lossy());
+                    out.push('\n');
+                }
+                Ok::<_, std::io::Error>(out)
+            })
+            .await
+            .map_err(|e| ToolError::Execution {
                 tool: "ls".to_owned(),
-                message: format!("{}: {e}", path.display()),
+                message: e.to_string(),
+            })?
+            .map_err(|e| ToolError::Execution {
+                tool: "ls".to_owned(),
+                message: format!("{label}: {e}"),
             })?;
-            for entry in entries {
-                let entry = entry.map_err(|e| ToolError::Execution {
-                    tool: "ls".to_owned(),
-                    message: e.to_string(),
-                })?;
-                out.push_str(&entry.file_name().to_string_lossy());
-                out.push('\n');
-            }
             Ok(ToolOutput::ok(out))
         })
     }
@@ -193,15 +220,22 @@ impl Tool for GrepTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let pattern = arg(&args, "pattern")?;
-            let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
+            let path = checked_path(ctx, arg(&args, "path")?, "grep")?;
             let re = regex::Regex::new(pattern).map_err(|e| ToolError::InvalidArguments {
                 tool: "grep".to_owned(),
                 detail: e.to_string(),
             })?;
-            let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
-                tool: "grep".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
+            let label = path.display().to_string();
+            let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+                .await
+                .map_err(|e| ToolError::Execution {
+                    tool: "grep".to_owned(),
+                    message: e.to_string(),
+                })?
+                .map_err(|e| ToolError::Execution {
+                    tool: "grep".to_owned(),
+                    message: format!("{label}: {e}"),
+                })?;
             let mut out = String::new();
             for (idx, line) in content.lines().enumerate() {
                 if re.is_match(line) {
@@ -239,17 +273,27 @@ impl Tool for GlobTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let pattern = arg(&args, "pattern")?;
-            let full = resolve_path(&ctx.cwd, pattern);
-            let glob =
-                glob::glob(&full.to_string_lossy()).map_err(|e| ToolError::InvalidArguments {
-                    tool: "glob".to_owned(),
-                    detail: e.to_string(),
-                })?;
-            let mut out = String::new();
-            for entry in glob.flatten() {
-                out.push_str(&entry.to_string_lossy());
-                out.push('\n');
-            }
+            let full = checked_path(ctx, pattern, "glob")?;
+            let label = full.display().to_string();
+            let out = tokio::task::spawn_blocking(move || {
+                let paths = glob::glob(&full.to_string_lossy()).map_err(|e| e.to_string())?;
+                let mut out = String::new();
+                for entry in paths {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    out.push_str(&entry.to_string_lossy());
+                    out.push('\n');
+                }
+                Ok::<_, String>(out)
+            })
+            .await
+            .map_err(|e| ToolError::Execution {
+                tool: "glob".to_owned(),
+                message: e.to_string(),
+            })?
+            .map_err(|e| ToolError::Execution {
+                tool: "glob".to_owned(),
+                message: format!("{label}: {e}"),
+            })?;
             Ok(ToolOutput::ok(out))
         })
     }
@@ -279,28 +323,36 @@ impl Tool for EditTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
-            let old_string = arg(&args, "old_string")?;
-            let new_string = arg(&args, "new_string")?;
-            let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
-                tool: "edit".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
-            if !content.contains(old_string) {
-                return Err(ToolError::Execution {
+            let path = checked_path(ctx, arg(&args, "path")?, "edit")?;
+            let label = path.display().to_string();
+            let display = shadow_sanitize::strip_invisible(&label).clean;
+            let old_string = arg(&args, "old_string")?.to_owned();
+            let new_string = arg(&args, "new_string")?.to_owned();
+            // Read + rewrite on the blocking pool (contract 043): a slow target
+            // can be preempted by the tool timeout without pinning a worker.
+            tokio::task::spawn_blocking(move || {
+                let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "edit".to_owned(),
-                    message: "old_string not found".to_owned(),
-                });
-            }
-            let updated = content.replace(old_string, new_string);
-            std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
+                    message: format!("{label}: {e}"),
+                })?;
+                if !content.contains(&old_string) {
+                    return Err(ToolError::Execution {
+                        tool: "edit".to_owned(),
+                        message: "old_string not found".to_owned(),
+                    });
+                }
+                let updated = content.replace(&old_string, &new_string);
+                std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
+                    tool: "edit".to_owned(),
+                    message: format!("{label}: {e}"),
+                })
+            })
+            .await
+            .map_err(|e| ToolError::Execution {
                 tool: "edit".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
-            Ok(ToolOutput::ok(format!(
-                "edited {}",
-                shadow_sanitize::strip_invisible(&path.display().to_string()).clean
-            )))
+                message: e.to_string(),
+            })??;
+            Ok(ToolOutput::ok(format!("edited {display}")))
         })
     }
 }
@@ -329,22 +381,27 @@ impl Tool for WriteTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
+            let path = checked_path(ctx, arg(&args, "path")?, "write")?;
             let content = args
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| ToolError::InvalidArguments {
                     tool: "write".to_owned(),
                     detail: "missing string `content`".to_owned(),
+                })?
+                .to_owned();
+            let display = shadow_sanitize::strip_invisible(&path.display().to_string()).clean;
+            tokio::task::spawn_blocking(move || std::fs::write(&path, content))
+                .await
+                .map_err(|e| ToolError::Execution {
+                    tool: "write".to_owned(),
+                    message: e.to_string(),
+                })?
+                .map_err(|e| ToolError::Execution {
+                    tool: "write".to_owned(),
+                    message: format!("{display}: {e}"),
                 })?;
-            std::fs::write(&path, content).map_err(|e| ToolError::Execution {
-                tool: "write".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
-            Ok(ToolOutput::ok(format!(
-                "wrote {}",
-                shadow_sanitize::strip_invisible(&path.display().to_string()).clean
-            )))
+            Ok(ToolOutput::ok(format!("wrote {display}")))
         })
     }
 }
@@ -373,18 +430,27 @@ impl Tool for ApplyPatchTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let path = resolve_path(&ctx.cwd, arg(&args, "path")?);
-            let patch_text = arg(&args, "patch")?;
-            let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
+            let path = checked_path(ctx, arg(&args, "path")?, "apply_patch")?;
+            let patch_text = arg(&args, "patch")?.to_owned();
+            let label = path.display().to_string();
+            let display = label.clone();
+            tokio::task::spawn_blocking(move || {
+                let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
+                    tool: "apply_patch".to_owned(),
+                    message: format!("{label}: {e}"),
+                })?;
+                let updated = apply_line_patch(&content, &patch_text)?;
+                std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
+                    tool: "apply_patch".to_owned(),
+                    message: format!("{label}: {e}"),
+                })
+            })
+            .await
+            .map_err(|e| ToolError::Execution {
                 tool: "apply_patch".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
-            let updated = apply_line_patch(&content, patch_text)?;
-            std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
-                tool: "apply_patch".to_owned(),
-                message: format!("{}: {e}", path.display()),
-            })?;
-            Ok(ToolOutput::ok(format!("patched {}", path.display())))
+                message: e.to_string(),
+            })??;
+            Ok(ToolOutput::ok(format!("patched {display}")))
         })
     }
 }
@@ -522,19 +588,36 @@ impl Tool for BashTool {
 ///
 /// The platform split is deliberate (contract 035): on platforms without a
 /// POSIX shell the command is never dispatched — the tool reports a clear
-/// unsupported error instead of failing on a missing `sh`.
+/// unsupported error instead of failing on a missing `sh`. The child runs in
+/// its own process group and is killed as a group when the future is dropped
+/// on timeout, so a grandchild (`sh -c "sleep 3600"` → `sleep`) is not
+/// orphaned (contract 043).
 #[cfg(not(target_os = "windows"))]
 async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolError> {
-    let output = tokio::process::Command::new("sh")
+    let child = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
-        .output()
-        .await
+        .kill_on_drop(true)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| ToolError::Execution {
             tool: "bash".to_owned(),
             message: e.to_string(),
         })?;
+    // The child leads its own process group (pgid == pid): on drop, kill the
+    // whole group so descendants die with the shell. Disarmed on normal exit.
+    let mut guard = child.id().map(ProcessGroupGuard::new);
+    let output = child.wait_with_output().await.map_err(|e| ToolError::Execution {
+        tool: "bash".to_owned(),
+        message: e.to_string(),
+    })?;
+    if let Some(guard) = guard.as_mut() {
+        guard.disarm();
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.stderr.is_empty() {
         if !text.is_empty() {
@@ -543,6 +626,43 @@ async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolEr
         text.push_str(&String::from_utf8_lossy(&output.stderr));
     }
     Ok((text, output.status.success()))
+}
+
+/// Kills a child process group on drop (RAII). The group id equals the child
+/// pid because the child was spawned with `process_group(0)`; `kill(-pgid)`
+/// terminates the shell and every descendant it spawned, so a timeout cannot
+/// leave an orphaned subprocess behind (contract 043).
+#[cfg(not(target_os = "windows"))]
+struct ProcessGroupGuard {
+    pgid: u32,
+    armed: bool,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl ProcessGroupGuard {
+    fn new(pgid: u32) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    /// Marks the group as fully reaped on the normal-exit path.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best-effort group kill. A leading `--` is required: util-linux
+            // `kill` otherwise parses the negative pid as an option and sends
+            // nothing (returns 0), silently orphaning the grandchildren
+            // (contract 043).
+            let _ = std::process::Command::new("kill")
+                .args(["-9", "--", &format!("-{}", self.pgid)])
+                .status();
+        }
+    }
 }
 
 /// The local-shell fallback on platforms without a POSIX shell: returns a
@@ -621,8 +741,9 @@ impl TodoTool {
     }
 
     /// Reads the persisted task list. A corrupt JSON file is an error, not an
-    /// empty list: the write side never overwrites damaged data and loses the
-    /// original entries silently (contract 040).
+    /// empty list: the read side surfaces the damage instead of pretending the
+    /// list is empty (the write side rebuilds corrupt data on add, contract
+    /// 043).
     fn read_todos(path: &Path) -> Result<Vec<String>, ToolError> {
         if !path.exists() {
             return Ok(Vec::new());
@@ -637,20 +758,43 @@ impl TodoTool {
         })
     }
 
-    fn write_todos(path: &Path, todos: &[String]) -> Result<(), ToolError> {
+    /// Reads the task list for a write operation. A corrupt file degrades to
+    /// an empty list so the write side can rebuild it atomically instead of
+    /// being locked out forever (contract 043).
+    fn read_todos_for_write(path: &Path) -> Vec<String> {
+        Self::read_todos(path).unwrap_or_default()
+    }
+
+    /// Writes the task list atomically: temp file + fsync + rename, so a
+    /// crash mid-write leaves either the old complete content or the new
+    /// complete content — never a truncated file (contract 043).
+    fn write_todos_atomic(path: &Path, todos: &[String]) -> Result<(), ToolError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ToolError::Execution {
                 tool: "todo".to_owned(),
                 message: e.to_string(),
             })?;
         }
-        std::fs::write(
-            path,
-            serde_json::to_string_pretty(todos).expect("todos serialize"),
-        )
-        .map_err(|e| ToolError::Execution {
+        let serialized = serde_json::to_string_pretty(todos).expect("todos serialize");
+        let tmp = path.with_extension("json.tmp");
+        // Write + fsync inside a block so the file handle is closed before the
+        // rename replaces the target (contract 043 atomic write).
+        let flushed = {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| ToolError::Execution {
+                tool: "todo".to_owned(),
+                message: format!("{}: {e}", tmp.display()),
+            })?;
+            file.write_all(serialized.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| ToolError::Execution {
+                    tool: "todo".to_owned(),
+                    message: format!("{}: {e}", tmp.display()),
+                })
+        };
+        flushed?;
+        std::fs::rename(&tmp, path).map_err(|e| ToolError::Execution {
             tool: "todo".to_owned(),
-            message: e.to_string(),
+            message: format!("{}: {e}", path.display()),
         })
     }
 }
@@ -677,19 +821,23 @@ impl Tool for TodoTool {
         Box::pin(async move {
             let action = arg(&args, "action")?;
             let path = Self::todo_path(&ctx.cwd);
-            let mut todos = Self::read_todos(&path)?;
             match action {
-                "list" => Ok(ToolOutput::ok(todos.join("\n"))),
+                "list" => {
+                    let todos = Self::read_todos(&path)?;
+                    Ok(ToolOutput::ok(todos.join("\n")))
+                }
                 "add" => {
                     let item = arg(&args, "item")?;
+                    let mut todos = Self::read_todos_for_write(&path);
                     todos.push(item.to_owned());
-                    Self::write_todos(&path, &todos)?;
+                    Self::write_todos_atomic(&path, &todos)?;
                     Ok(ToolOutput::ok(format!("added: {item}")))
                 }
                 "remove" => {
                     let item = arg(&args, "item")?;
+                    let mut todos = Self::read_todos_for_write(&path);
                     todos.retain(|t| t != item);
-                    Self::write_todos(&path, &todos)?;
+                    Self::write_todos_atomic(&path, &todos)?;
                     Ok(ToolOutput::ok(format!("removed: {item}")))
                 }
                 other => Err(ToolError::InvalidArguments {
@@ -730,6 +878,9 @@ pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use shadow_protocol::ToolResultRef;
 
     use super::builtin_registry;
 
@@ -939,6 +1090,280 @@ mod tests {
         assert_eq!(
             parsed,
             vec!["first".to_owned(), "second".to_owned(), "third".to_owned()]
+        );
+    }
+
+    /// A test sandbox that admits only paths under its root (contract 043
+    /// boundary).
+    #[derive(Debug)]
+    struct TestSandbox {
+        root: std::path::PathBuf,
+    }
+
+    impl crate::tools::SandboxGate for TestSandbox {
+        fn exec(
+            &self,
+            _command: &str,
+            _cwd: &std::path::Path,
+        ) -> futures::future::BoxFuture<
+            '_,
+            Result<crate::tools::SandboxedOutput, String>,
+        > {
+            Box::pin(async move {
+                Ok(crate::tools::SandboxedOutput {
+                    output: String::new(),
+                    success: true,
+                })
+            })
+        }
+        fn check_path(&self, path: &std::path::Path) -> Result<(), String> {
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("outside sandbox".to_owned());
+            }
+            if path.starts_with(&self.root) {
+                Ok(())
+            } else {
+                Err("outside sandbox".to_owned())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grep_blocks_out_of_sandbox_path() {
+        // Every file-touching tool runs its target through the sandbox
+        // boundary, not just `read` (contract 043): a `../../etc/shadow`
+        // escape is rejected up front.
+        let (dir, _guard) = temp_dir();
+        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(TestSandbox { root: dir.clone() });
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(sandbox),
+        );
+        let registry = builtin_registry();
+        for (tool, args) in [
+            ("grep", serde_json::json!({ "pattern": "x", "path": "../../etc/shadow" })),
+            ("glob", serde_json::json!({ "pattern": "../../etc/shadow" })),
+            ("ls", serde_json::json!({ "path": "../../etc/shadow" })),
+            ("edit", serde_json::json!({ "path": "../../etc/shadow", "old_string": "a", "new_string": "b" })),
+            ("write", serde_json::json!({ "path": "../../etc/shadow", "content": "x" })),
+            ("apply_patch", serde_json::json!({ "path": "../../etc/shadow", "patch": "+x\n" })),
+        ] {
+            let out = registry
+                .get(tool)
+                .expect("tool registered")
+                .run(ctx.as_ref(), args)
+                .await;
+            assert!(
+                out.is_err(),
+                "{tool} must reject the out-of-sandbox path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_file_tools_work_inside_sandbox() {
+        // Tools on an inside path pass the boundary and execute normally.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "content\n").expect("writes");
+        let sandbox: Arc<dyn crate::tools::SandboxGate> = Arc::new(TestSandbox { root: dir.clone() });
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(sandbox),
+        );
+        let registry = builtin_registry();
+        let read = registry
+            .get("read")
+            .expect("read registered")
+            .run(ctx.as_ref(), serde_json::json!({ "path": "a.txt" }))
+            .await
+            .expect("read inside sandbox");
+        assert!(read.text.contains("content"));
+        let write = registry
+            .get("write")
+            .expect("write registered")
+            .run(ctx.as_ref(), serde_json::json!({ "path": "b.txt", "content": "new" }))
+            .await
+            .expect("write inside sandbox");
+        assert!(write.text.contains("wrote"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_blocking_read_preempted_by_timeout() {
+        // A FIFO read blocks in spawn_blocking: the tool timeout still fires
+        // and returns `tool timed out` without occupying the async worker
+        // (contract 043).
+        let (dir, _guard) = temp_dir();
+        let fifo = dir.join("slow.pipe");
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_millis(100);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "c1".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": fifo.to_string_lossy() }),
+            original_order: 0,
+        };
+        let started = std::time::Instant::now();
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeout preempts the blocked read"
+        );
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("tool timed out")),
+            "blocked read returns timed out"
+        );
+        // Open the FIFO for writing so the background blocking read finishes
+        // and the blocking-pool thread is released.
+        drop(std::fs::File::create(&fifo));
+    }
+
+    #[tokio::test]
+    async fn test_normal_read_latency_unchanged() {
+        // A small file read still returns promptly through the blocking pool.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("small.txt"), "hello").expect("writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let read = registry
+            .get("read")
+            .expect("read registered")
+            .run(&ctx, serde_json::json!({ "path": "small.txt" }))
+            .await
+            .expect("read succeeds");
+        assert!(read.text.contains("hello"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_timeout_kills_child() {
+        // A timed-out bash call terminates the shell AND its `sleep` grandchild
+        // via the process group guard (contract 043).
+        let (dir, _guard) = temp_dir();
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_millis(200);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "cbash".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "sleep 3600" }),
+            original_order: 0,
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("tool timed out")),
+            "bash times out"
+        );
+        // Give the group kill a moment to land, then probe for the sleeper.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let probe = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("sleep 3600")
+            .output()
+            .expect("pgrep runs");
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+            "the sleep grandchild must be terminated on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spill_path_blocks_traversal_call_id() {
+        // A provider-controlled call id must never escape the spill directory
+        // (contract 043): the id is sanitized into a single safe component.
+        let (dir, _guard) = temp_dir();
+        let spill = dir.join("spill");
+        let big = "x".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::tools::materialize_result_limited(
+            &spill,
+            "../../var/tmp/x",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        let ToolResultRef::Spilled { path } = reference else {
+            panic!("oversized result spills");
+        };
+        let raw = path.strip_prefix("file://").expect("file url");
+        let escaped = std::path::PathBuf::from(raw);
+        assert!(
+            !escaped.components().any(|c| matches!(c, std::path::Component::ParentDir)),
+            "spill path must not traverse: {escaped:?}"
+        );
+        assert!(
+            escaped.starts_with(&spill),
+            "spill stays inside the spill directory: {escaped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_todo_rebuilds_corrupt_file() {
+        // A corrupt todo.json is rebuilt atomically by the write side instead
+        // of locking the todo tool forever (contract 043).
+        let (dir, _guard) = temp_dir();
+        let todo_dir = dir.join(".shadow");
+        std::fs::create_dir_all(&todo_dir).expect("dir creates");
+        let path = todo_dir.join("todo.json");
+        std::fs::write(&path, "{not valid json").expect("writes corrupt");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let todo = registry.get("todo").expect("todo registered");
+        todo.run(&ctx, serde_json::json!({ "action": "add", "item": "rebuilt" }))
+            .await
+            .expect("add rebuilds");
+        let parsed: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
+                .expect("valid json after rebuild");
+        assert_eq!(parsed, vec!["rebuilt".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn test_todo_write_is_atomic() {
+        // The todo write goes through temp + rename: no intermediate truncation
+        // state and no leftover temp file (contract 043).
+        let (dir, _guard) = temp_dir();
+        let todo_dir = dir.join(".shadow");
+        std::fs::create_dir_all(&todo_dir).expect("dir creates");
+        let path = todo_dir.join("todo.json");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let todo = registry.get("todo").expect("todo registered");
+        todo.run(&ctx, serde_json::json!({ "action": "add", "item": "one" }))
+            .await
+            .expect("add succeeds");
+        todo.run(&ctx, serde_json::json!({ "action": "add", "item": "two" }))
+            .await
+            .expect("add succeeds");
+        let parsed: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
+                .expect("valid json");
+        assert_eq!(
+            parsed,
+            vec!["one".to_owned(), "two".to_owned()]
+        );
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "no temp file left behind after the atomic rename"
         );
     }
 }

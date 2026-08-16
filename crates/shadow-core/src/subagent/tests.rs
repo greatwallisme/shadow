@@ -27,6 +27,10 @@ impl Provider for EchoProvider {
         "test-model"
     }
 
+    fn name(&self) -> &'static str {
+        "echo"
+    }
+
     fn stream_chat(
         &self,
         _request: ChatRequest,

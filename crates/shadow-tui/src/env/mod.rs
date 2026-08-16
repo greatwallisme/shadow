@@ -422,3 +422,31 @@ mod tests {
         assert!(relaid_out, "SIGWINCH handler did not run the relayout");
     }
 }
+
+#[cfg(test)]
+mod m1r4_tests {
+    use super::{ColorMode, Mode, TermContext};
+
+    fn ctx(term: Option<&str>, colorterm: Option<&str>) -> TermContext {
+        TermContext::new(
+            true,
+            true,
+            term.map(str::to_owned),
+            colorterm.map(str::to_owned),
+            false,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn test_term_dumb_degrades_to_plain() {
+        // TERM=dumb degrades to plain output: no alternate screen takeover,
+        // no colors (contract 050).
+        let env = ctx(Some("dumb"), None);
+        assert_eq!(env.mode(), Mode::Plain);
+        assert!(!env.is_interactive());
+        assert!(!env.use_alternate_screen());
+        assert_eq!(env.color_mode(), ColorMode::None);
+    }
+}

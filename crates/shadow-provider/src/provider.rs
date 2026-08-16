@@ -136,6 +136,12 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// The model name served by this provider.
     fn model(&self) -> &str;
 
+    /// The provider adapter's stable identity (e.g. `deepseek`, `openai`,
+    /// `anthropic`, `fixture`). Recorded on [`crate::EventKind::TurnStarted`]
+    /// so consumers see the real adapter rather than a fixed string
+    /// (contract 044).
+    fn name(&self) -> &'static str;
+
     /// Streams a chat completion.
     ///
     /// # Errors

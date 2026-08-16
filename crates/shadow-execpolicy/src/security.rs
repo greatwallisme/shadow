@@ -12,6 +12,9 @@ pub enum SecurityKey {
     Audit,
     SandboxForce,
     AutoMode,
+    /// The runtime auto-approve switch `permissions.mode` — the only live
+    /// `allow` gate — must never be set by a project layer (contract 042).
+    PermissionMode,
 }
 
 /// Policy over security-sensitive keys.
@@ -28,6 +31,9 @@ impl SecurityKeyPolicy {
         }
         if k == "permissions.automode" {
             return Some(SecurityKey::AutoMode);
+        }
+        if k == "permissions.mode" {
+            return Some(SecurityKey::PermissionMode);
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);
@@ -72,8 +78,10 @@ mod tests {
         assert!(!SecurityKeyPolicy::project_can_override(
             "permissions.autoMode"
         ));
+        // The runtime auto-approve switch is a security key: a project can
+        // never set `permissions.mode` (contract 042).
+        assert!(!SecurityKeyPolicy::project_can_override("permissions.mode"));
         // Non-security keys remain project-overridable.
-        assert!(SecurityKeyPolicy::project_can_override("permissions.mode"));
         assert!(SecurityKeyPolicy::project_can_override("model.catalog_url"));
     }
 }

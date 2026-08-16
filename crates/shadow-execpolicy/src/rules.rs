@@ -45,6 +45,18 @@ impl RuleFile {
             .iter()
             .any(|r| r.host == host && (r.port.is_none() || r.port == port))
     }
+
+    /// The explicit network decision for a host (optionally port): `Some(true)`
+    /// for an allow rule, `Some(false)` for a deny rule, `None` when no rule
+    /// matches. The permission model consults this for network commands
+    /// (contract 042).
+    #[must_use]
+    pub fn network_decision(&self, host: &str, port: Option<u16>) -> Option<bool> {
+        self.network
+            .iter()
+            .find(|r| r.host == host && (r.port.is_none() || r.port == port))
+            .map(|rule| rule.allow)
+    }
 }
 
 /// True when `command` begins with the `prefix` token sequence.

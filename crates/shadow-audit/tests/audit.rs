@@ -144,3 +144,118 @@ fn test_audit_failure_non_blocking() {
     let written = std::fs::read_to_string(ok_log.path()).expect("audit written");
     assert!(written.contains("tool_call"));
 }
+
+#[test]
+fn test_common_credential_spellings_redacted() {
+    // Common credential spellings are all redacted by the key walk (contract
+    // 049): the SENSITIVE_KEYS single source covers the usual variants.
+    let value = json!({
+        "access_token": "a",
+        "auth_token": "b",
+        "client_secret": "c",
+        "private_key": "d",
+        "secret_key": "e",
+        "authorization": "f",
+        "cookie": "g",
+        "bearer": "h",
+        "api-key": "i",
+        "x-api-key": "j",
+    });
+    let redacted = sanitize_value(&value);
+    for key in [
+        "access_token", "auth_token", "client_secret", "private_key", "secret_key",
+        "authorization", "cookie", "bearer", "api-key", "x-api-key",
+    ] {
+        assert_eq!(
+            redacted[key],
+            shadow_protocol::REDACTED,
+            "`{key}` value is redacted"
+        );
+    }
+}
+
+#[test]
+fn test_sanitize_matches_spaced_key_value() {
+    // Spaced, JSON-quoted and Authorization: Bearer forms are all matched
+    // (contract 049).
+    let spaced = sanitize_text("api_key = sk-live-abcdef");
+    assert!(!spaced.contains("sk-live-abcdef"), "spaced value redacted: {spaced}");
+    assert!(spaced.contains(shadow_protocol::REDACTED));
+    let quoted = sanitize_text(r#""api_key": "sk-quoted""#);
+    assert!(!quoted.contains("sk-quoted"), "JSON quoted value redacted: {quoted}");
+    let header = sanitize_text("Authorization: Bearer sk-bearer-token");
+    assert!(
+        !header.contains("sk-bearer-token"),
+        "Authorization bearer token redacted: {header}"
+    );
+}
+
+#[test]
+fn test_sanitize_no_false_positive_on_substring() {
+    // A key that is only a substring of a larger word is not over-redacted
+    // (contract 049): the match requires a word boundary.
+    for input in ["monkey=banana", "turnkey=value", "hockey=stick"] {
+        let out = sanitize_text(input);
+        assert_eq!(out, input, "{input} stays untouched");
+    }
+}
+
+#[test]
+fn test_permission_denied_reason_sanitized() {
+    // A deny reason embedding a credential must not leak into the audit
+    // summary (contract 049).
+    let denied = event(
+        5,
+        EventKind::PermissionDenied {
+            permission_kind: "command".to_owned(),
+            tool: "bash".to_owned(),
+            reason: "denied because api_key=sk-live-xyz".to_owned(),
+        },
+    );
+    let record = project(&denied).expect("denied audited");
+    assert!(
+        !record.summary.contains("sk-live-xyz"),
+        "deny reason credential scrubbed: {}",
+        record.summary
+    );
+}
+
+#[test]
+fn test_audit_rollout_projection_same_set() {
+    // The audit and rollout projection predicates agree on every event kind
+    // (single source, contract 049): includes `error`, excludes `tool_result`.
+    let kinds = [
+        EventKind::ToolCall { call_id: "c".into(), tool_name: "read".into(), arguments: json!({}) },
+        EventKind::ToolResult {
+            call_id: "c".into(),
+            ok: true,
+            budget_kind: Some("inline".into()),
+            reference: shadow_protocol::ToolResultRef::Inline("x".into()),
+        },
+        EventKind::PermissionRequest { permission_kind: "command".into(), tool: "bash".into(), decision: "ask".into() },
+        EventKind::PermissionDenied { permission_kind: "command".into(), tool: "bash".into(), reason: "no".into() },
+        EventKind::UserPrompt { text: "hi".into() },
+        EventKind::Error { kind: "provider".into(), message: "boom".into() },
+        EventKind::SubagentStart { agent_name: "w".into(), subagent_id: "s".into() },
+        EventKind::SubagentStop { subagent_id: "s".into(), ok: true },
+        EventKind::TextDelta { index: 0, text: "t".into() },
+    ];
+    for kind in &kinds {
+        let audit = shadow_audit::is_audit_event(kind);
+        // Rollout's predicate is the same single source on EventKind.
+        assert_eq!(
+            audit,
+            kind.is_audit_event(),
+            "audit predicate matches the single source for {kind:?}"
+        );
+    }
+    // HLD §2.4: error is audited, tool_result is not.
+    assert!(EventKind::Error { kind: "provider".into(), message: "m".into() }.is_audit_event());
+    assert!(!EventKind::ToolResult {
+        call_id: "c".into(),
+        ok: true,
+        budget_kind: None,
+        reference: shadow_protocol::ToolResultRef::Inline("x".into()),
+    }
+    .is_audit_event());
+}

@@ -316,6 +316,24 @@ mod tests {
     }
 
     #[test]
+    fn test_terminal_restored_on_panic() {
+        // A rendering closure that panics still restores raw mode and the
+        // alternate screen via the guard's Drop (contract 050).
+        let control = MockControl::default();
+        let log = Arc::clone(&control.log);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TerminalGuard::enter(control, true, false).expect("enter succeeds");
+            panic!("simulated render panic");
+        }));
+        assert!(outcome.is_err(), "the panic propagates");
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            ["enable_raw", "enter_alt", "leave_alt", "disable_raw"],
+            "guard Drop restores the terminal after a panic"
+        );
+    }
+
+    #[test]
     fn test_restore_rolls_back_on_partial_enter_failure() {
         // A control whose alternate-screen entry fails must still restore raw mode.
         #[derive(Debug)]

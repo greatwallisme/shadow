@@ -5,6 +5,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+
 use serde_json::Value;
 use shadow_protocol::{CURRENT_SESSION_VERSION, Event, EventKind, SessionHeader};
 use thiserror::Error;
@@ -31,6 +34,14 @@ pub enum SessionError {
     },
     #[error("cannot fork from an unknown parent: {parent_id}")]
     UnknownParent { parent_id: String },
+    #[error("session id {session_id} is not valid (allowed: [A-Za-z0-9_-])")]
+    SessionIdInvalid { session_id: String },
+    #[error("fork of {parent_id} requires a fork point (fork_at)")]
+    ForkPointRequired { parent_id: String },
+    #[error("session {session_id} fork parent chain exceeds the depth limit")]
+    ForkChainTooDeep { session_id: String },
+    #[error("session {session_id} fork parent chain contains a cycle")]
+    ForkCycle { session_id: String },
 }
 
 /// A session plus its header, loaded for resume.
@@ -52,14 +63,34 @@ pub enum ExportFormat {
 
 /// The on-disk session store rooted at `<project>/.shadow`.
 ///
-/// Appends keep a per-session count cache (`own_events`) so consecutive
-/// appends do not rescan the whole JSONL per event (quadratic over long
-/// sessions). The cache is advisory only: a miss falls back to counting
-/// the file, so external writers to the same session stay correct.
+/// Appends keep a per-session count cache (`own_events`) and fork-point cache
+/// so consecutive appends do not rescan the whole JSONL per event (quadratic
+/// over long sessions). The caches are advisory: a hit is validated against
+/// the file's mtime/size, and a miss falls back to counting the file, so
+/// external writers to the same session stay correct.
 #[derive(Debug, Clone, Default)]
 pub struct SessionStore {
     root: PathBuf,
-    counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, u64>>>,
+    counts: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, (u64, FileStamp)>>>,
+    fork_points: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Option<u64>>>>,
+}
+
+/// The mtime + size of a session file at the time its count was cached, used
+/// to detect an external writer between appends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl Default for FileStamp {
+    /// A missing/empty file stamp: epoch mtime and zero length.
+    fn default() -> Self {
+        Self {
+            modified: std::time::UNIX_EPOCH,
+            len: 0,
+        }
+    }
 }
 
 impl SessionStore {
@@ -69,6 +100,9 @@ impl SessionStore {
         Self {
             root: root.into(),
             counts: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            fork_points: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -78,8 +112,28 @@ impl SessionStore {
         self.root.join("sessions")
     }
 
-    fn session_path(&self, session_id: &str) -> PathBuf {
-        self.sessions_dir().join(format!("{session_id}.jsonl"))
+    /// Creates the sessions directory with private (0700) permissions, so the
+    /// user prompts and tool payloads stored there are not world-readable
+    /// (contract 046).
+    fn ensure_sessions_dir(&self) -> Result<(), SessionError> {
+        let dir = self.sessions_dir();
+        create_sessions_dir(&dir)?;
+        Ok(())
+    }
+
+    fn session_path(&self, session_id: &str) -> Result<PathBuf, SessionError> {
+        validate_session_id(session_id)?;
+        Ok(self.sessions_dir().join(format!("{session_id}.jsonl")))
+    }
+
+    /// The mtime + size stamp of a session file, or `None` when it does not
+    /// exist.
+    fn file_stamp(path: &Path) -> Option<FileStamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
     }
 
     /// Creates a fresh root session and returns its id.
@@ -99,27 +153,31 @@ impl SessionStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the parent session is unknown or the fork file
-    /// cannot be written.
+    /// Returns an error when the parent session is unknown, `fork_at` is
+    /// missing (a fork must bound its inherited prefix or the child's own seqs
+    /// would collide with the parent's), or the fork file cannot be written.
     pub fn fork(
         &self,
         parent_id: &str,
         model: &str,
         fork_at: Option<u64>,
     ) -> Result<String, SessionError> {
-        let parent_path = self.session_path(parent_id);
+        let parent_path = self.session_path(parent_id)?;
         if !parent_path.exists() {
             return Err(SessionError::UnknownParent {
                 parent_id: parent_id.to_owned(),
             });
         }
+        let fork_at = fork_at.ok_or_else(|| SessionError::ForkPointRequired {
+            parent_id: parent_id.to_owned(),
+        })?;
         let header = SessionHeader::fork_of(
             parent_id.to_owned(),
             Uuid::now_v7().to_string(),
             model.to_owned(),
         );
         let session_id = header.session_id.clone();
-        self.write_header(&header, fork_at)?;
+        self.write_header(&header, Some(fork_at))?;
         Ok(session_id)
     }
 
@@ -135,12 +193,9 @@ impl SessionStore {
         header: &SessionHeader,
         fork_at: Option<u64>,
     ) -> Result<(), SessionError> {
-        fs::create_dir_all(self.sessions_dir()).map_err(|source| SessionError::Io {
-            path: self.sessions_dir(),
-            source,
-        })?;
+        self.ensure_sessions_dir()?;
         let line = header_line(header, fork_at);
-        let path = self.session_path(&header.session_id);
+        let path = self.session_path(&header.session_id)?;
         write_append(&path, &line).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -157,14 +212,14 @@ impl SessionStore {
     ///
     /// Returns an error when the session is unknown or the write fails.
     pub fn append(&self, session_id: &str, event: &Event) -> Result<(), SessionError> {
-        let path = self.session_path(session_id);
+        let path = self.session_path(session_id)?;
         let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let mut appended = event.clone();
         // Seq continues after the inherited prefix plus the child's own events.
         appended.seq = inherited + own_events + 1;
         let line = serde_json::to_string(&appended).expect("event serializes");
-        write_append(&path, &line).map_err(|source| SessionError::Io {
+        write_append_synced(&path, &line).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
@@ -172,17 +227,20 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Reads the cached own-event count for a session, falling back to a
-    /// full file count on first sight (the cache is then primed).
+    /// Reads the cached own-event count for a session, validating the cache
+    /// against the file's current stamp so an external writer's appends are
+    /// reflected (falling back to a full count on a miss or a stamp change).
     fn cached_count(&self, path: &Path, session_id: &str) -> Result<u64, SessionError> {
+        let stamp = Self::file_stamp(path);
         if let Ok(counts) = self.counts.read()
-            && let Some(n) = counts.get(session_id)
+            && let Some((n, cached_stamp)) = counts.get(session_id)
+            && Some(*cached_stamp) == stamp
         {
             return Ok(*n);
         }
         let n = count_events(path)?;
         if let Ok(mut counts) = self.counts.write() {
-            counts.insert(session_id.to_owned(), n);
+            counts.insert(session_id.to_owned(), (n, stamp.unwrap_or_default()));
         }
         Ok(n)
     }
@@ -190,8 +248,11 @@ impl SessionStore {
     /// Bumps the cached own-event count after a successful append.
     fn bump_count(&self, session_id: &str) {
         if let Ok(mut counts) = self.counts.write() {
-            counts.entry(session_id.to_owned()).or_insert(0);
-            if let Some(n) = counts.get_mut(session_id) {
+            counts.entry(session_id.to_owned()).or_insert((0, FileStamp {
+                modified: std::time::UNIX_EPOCH,
+                len: 0,
+            }));
+            if let Some((n, _)) = counts.get_mut(session_id) {
                 *n += 1;
             }
         }
@@ -210,7 +271,7 @@ impl SessionStore {
         if events.is_empty() {
             return Ok(());
         }
-        let path = self.session_path(session_id);
+        let path = self.session_path(session_id)?;
         let own_events = self.cached_count(&path, session_id)?;
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let start_seq = inherited + own_events + 1;
@@ -229,13 +290,24 @@ impl SessionStore {
                 path: path.clone(),
                 source,
             })?;
+        // Write + fsync so a crash mid-append cannot leave a torn tail that
+        // never reaches the disk; the read side trims any such tail anyway
+        // (contract 046).
         file.write_all(lines.as_bytes())
+            .and_then(|()| file.sync_all())
             .map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
             })?;
+        let stamp = Self::file_stamp(&path).unwrap_or(FileStamp {
+            modified: std::time::UNIX_EPOCH,
+            len: 0,
+        });
         if let Ok(mut counts) = self.counts.write() {
-            counts.insert(session_id.to_owned(), own_events + events.len() as u64);
+            counts.insert(
+                session_id.to_owned(),
+                (own_events + events.len() as u64, stamp),
+            );
         }
         Ok(())
     }
@@ -263,28 +335,41 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<(SessionHeader, Vec<Event>, Vec<u32>), SessionError> {
-        let path = self.session_path(session_id);
+        let path = self.session_path(session_id)?;
         if !path.exists() {
             return Err(SessionError::NotFound {
                 session_id: session_id.to_owned(),
             });
         }
-        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
+        let content = fs::read_to_string(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
-        let header_line = lines
-            .next()
-            .ok_or_else(|| SessionError::Corrupt {
-                path: path.clone(),
-                detail: "empty session file".to_owned(),
-            })?
-            .map_err(|source| SessionError::Io {
-                path: path.clone(),
-                source,
-            })?;
+        let ends_with_newline = content.ends_with('\n');
+        let mut header_line = String::new();
+        let mut event_lines: Vec<&str> = Vec::new();
+        for (index, line) in content.lines().enumerate() {
+            if index == 0 {
+                header_line.push_str(line);
+            } else if !line.trim().is_empty() {
+                event_lines.push(line);
+            }
+        }
+        // Version gate BEFORE migration: a file newer than the supported
+        // schema must be rejected outright with a distinct error, not folded
+        // into a generic `Corrupt` (contract 046). `migrate_header` rewrites
+        // the version to current, so checking after it would be dead.
+        let raw_version = serde_json::from_str::<Value>(&header_line)
+            .ok()
+            .and_then(|v| v.get("version").and_then(Value::as_u64))
+            .unwrap_or(0);
+        if raw_version > u64::from(CURRENT_SESSION_VERSION) {
+            return Err(SessionError::VersionTooNew {
+                session_id: session_id.to_owned(),
+                version: raw_version as u32,
+                current: CURRENT_SESSION_VERSION,
+            });
+        }
         // Migrate before parsing: a v0 header (missing `model`) normalizes
         // to the current schema here, so `load` and `resume` share one
         // path instead of two parsers drifting apart.
@@ -303,25 +388,21 @@ impl SessionStore {
             detail,
         })?;
 
-        // Version gate: never load a file newer than we understand.
-        if header.version.0 > CURRENT_SESSION_VERSION {
-            return Err(SessionError::VersionTooNew {
-                session_id: session_id.to_owned(),
-                version: header.version.0,
-                current: CURRENT_SESSION_VERSION,
-            });
-        }
-
         let mut events = Vec::new();
-        for line in lines {
-            let line = line.map_err(|source| SessionError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: Event = serde_json::from_str(&line).map_err(|e| SessionError::Corrupt {
+        // A torn trailing line (crash mid-append leaves a partial JSON tail
+        // WITHOUT a closing newline) is trimmed instead of corrupting the whole
+        // session (contract 046). A final line that is invalid but terminated
+        // by a newline is genuine corruption, not a torn tail, and still
+        // errors.
+        if !ends_with_newline
+            && event_lines
+                .last()
+                .is_some_and(|line| serde_json::from_str::<Event>(line).is_err())
+        {
+            event_lines.pop();
+        }
+        for line in event_lines {
+            let event: Event = serde_json::from_str(line).map_err(|e| SessionError::Corrupt {
                 path: path.clone(),
                 detail: format!("invalid event line: {e}"),
             })?;
@@ -333,9 +414,15 @@ impl SessionStore {
     /// Loads a session for resume, walking the fork parent chain to rebuild the
     /// inherited prefix.
     ///
+    /// The parent walk is cycle-guarded: a hand-edited header whose
+    /// `parent_id` points at itself or forms an A↔B loop would otherwise walk
+    /// forever (an unbounded file-read DoS), so a visited set and a depth cap
+    /// bound the walk and surface a clear error (contract 046).
+    ///
     /// # Errors
     ///
-    /// Returns an error for unknown, corrupt or too-new sessions.
+    /// Returns an error for unknown, corrupt, too-new, cycle-bound or
+    /// too-deep sessions.
     pub fn resume(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
         let mut events: Vec<Event> = Vec::new();
         let mut header = None;
@@ -344,7 +431,18 @@ impl SessionStore {
         // None means "take all events from the next file"; Some(limit) means the
         // child recorded a fork point this file must inherit up to.
         let mut inherited_upto: Option<u64> = None;
+        let mut visited = std::collections::HashSet::new();
         loop {
+            if !visited.insert(current.clone()) {
+                return Err(SessionError::ForkCycle {
+                    session_id: current,
+                });
+            }
+            if visited.len() > MAX_FORK_DEPTH {
+                return Err(SessionError::ForkChainTooDeep {
+                    session_id: session_id.to_owned(),
+                });
+            }
             let (h, evs, applied) = self.read_session(&current)?;
             if header.is_none() {
                 header = Some(h.clone());
@@ -384,18 +482,39 @@ impl SessionStore {
     }
 
     /// Reads the `fork_point` recorded in a session's header line, if any.
+    ///
+    /// The value is cached per session and, on a miss, read from ONLY the
+    /// first line of the file — never the whole session — so appends to a long
+    /// session do not re-read the full JSONL each time (O(M²), contract 046).
     fn fork_point(&self, session_id: &str) -> Result<Option<u64>, SessionError> {
-        let path = self.session_path(session_id);
-        let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+        if let Ok(cache) = self.fork_points.read()
+            && let Some(value) = cache.get(session_id)
+        {
+            return Ok(*value);
+        }
+        let path = self.session_path(session_id)?;
+        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
-        let first = text.lines().next().unwrap_or_default();
-        let value: Value = serde_json::from_str(first).map_err(|e| SessionError::Corrupt {
-            path: path.clone(),
-            detail: format!("invalid header: {e}"),
-        })?;
-        Ok(value.get("fork_point").and_then(Value::as_u64))
+        let mut reader = BufReader::new(file);
+        let mut first = String::new();
+        reader
+            .read_line(&mut first)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let value: Value = serde_json::from_str(first.trim_end())
+            .map_err(|e| SessionError::Corrupt {
+                path: path.clone(),
+                detail: format!("invalid header: {e}"),
+            })?;
+        let fork = value.get("fork_point").and_then(Value::as_u64);
+        if let Ok(mut cache) = self.fork_points.write() {
+            cache.insert(session_id.to_owned(), fork);
+        }
+        Ok(fork)
     }
 
     /// Exports the audit projection of a session with sensitive fields redacted
@@ -430,6 +549,32 @@ impl SessionStore {
     }
 }
 
+/// Creates the sessions directory recursively.
+///
+/// On unix the directory is created with mode 0700 so prompts and tool payloads
+/// are not world-readable (contract 046).
+#[cfg(unix)]
+fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .recursive(true)
+        .create(dir)
+        .map_err(|source| SessionError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })
+}
+
+/// Creates the sessions directory recursively (non-unix: umask governs).
+#[cfg(not(unix))]
+fn create_sessions_dir(dir: &Path) -> Result<(), SessionError> {
+    std::fs::create_dir_all(dir).map_err(|source| SessionError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
 /// Serializes a header line, embedding the fork point when forking.
 fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
     let mut line = serde_json::to_string(header).expect("header serializes");
@@ -447,6 +592,10 @@ fn parse_header(line: &str) -> Result<SessionHeader, String> {
 }
 
 /// Counts the number of already-written event lines in a session file.
+///
+/// Blank lines are not events (the read side skips them), so they are excluded
+/// here too — otherwise `count_events` and `read_session` would drift and the
+/// next append seq would collide with an event id (contract 046).
 fn count_events(path: &Path) -> Result<u64, SessionError> {
     if !path.exists() {
         return Err(SessionError::NotFound {
@@ -462,7 +611,17 @@ fn count_events(path: &Path) -> Result<u64, SessionError> {
     })?;
     let reader = BufReader::new(file);
     // Subtract the header line; blank lines are not events.
-    Ok(reader.lines().count().saturating_sub(1) as u64)
+    let mut count = 0u64;
+    for line in reader.lines() {
+        let line = line.map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !line.trim().is_empty() {
+            count += 1;
+        }
+    }
+    Ok(count.saturating_sub(1))
 }
 
 /// Appends a line to a file, creating it if needed.
@@ -471,18 +630,43 @@ fn write_append(path: &Path, line: &str) -> std::io::Result<()> {
     writeln!(file, "{line}")
 }
 
+/// Appends a line and fsyncs the file, so a crash mid-append cannot leave a
+/// half-written line on the disk (contract 046).
+fn write_append_synced(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")?;
+    file.sync_all()
+}
+
+/// The maximum depth of a fork parent chain walked by [`SessionStore::resume`]
+/// (contract 046): a hand-edited chain longer than this is an error, not an
+/// unbounded walk.
+const MAX_FORK_DEPTH: usize = 32;
+
+/// Validates a session id against the allowed character set
+/// `[A-Za-z0-9_-]`. Anything else — path separators, `..` traversal, absolute
+/// paths, control characters — is rejected so a caller-supplied id can never
+/// escape the sessions directory (contract 046).
+fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
+    if !session_id.is_empty()
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(SessionError::SessionIdInvalid {
+            session_id: session_id.to_owned(),
+        })
+    }
+}
+
 /// True when the event belongs in the audit projection (HLD §2.4).
+///
+/// Delegates to [`EventKind::is_audit_event`] — the single source shared with
+/// the audit surface (contract 049).
 fn is_audit_event(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::ToolCall { .. }
-            | EventKind::PermissionRequest { .. }
-            | EventKind::PermissionDenied { .. }
-            | EventKind::UserPrompt { .. }
-            | EventKind::Error { .. }
-            | EventKind::SubagentStart { .. }
-            | EventKind::SubagentStop { .. }
-    )
+    kind.is_audit_event()
 }
 
 /// Redacts sensitive fields in an event's payload (HLD §2.4).
@@ -497,6 +681,21 @@ fn redact_event(event: &Event) -> Event {
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
             arguments: redact_value(arguments),
+        },
+        EventKind::UserPrompt { text } => EventKind::UserPrompt {
+            // A user prompt can embed `api_key = sk-...` shaped text; the same
+            // workspace-wide text redaction the audit pipeline applies scrubs
+            // it before export (contract 049 — both surfaces sanitize it).
+            text: shadow_audit::sanitize_text(text),
+        },
+        EventKind::PermissionDenied {
+            permission_kind,
+            tool,
+            reason,
+        } => EventKind::PermissionDenied {
+            permission_kind: permission_kind.clone(),
+            tool: tool.clone(),
+            reason: shadow_audit::sanitize_text(reason),
         },
         EventKind::Error { kind, message } => EventKind::Error {
             kind: kind.clone(),
@@ -520,7 +719,11 @@ fn redact_value(value: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use chrono::Utc;
     use shadow_protocol::{Event, EventKind, SessionHeader};
@@ -569,7 +772,7 @@ mod tests {
         store.append(&id, &event(2, "b")).expect("append b");
         store.append(&id, &event(3, "c")).expect("append c");
 
-        let path = store.session_path(&id);
+        let path = store.session_path(&id).expect("session path");
         let content = std::fs::read_to_string(&path).expect("file exists");
         let lines = content.lines().collect::<Vec<_>>();
         // Header + 3 events.
@@ -649,7 +852,7 @@ mod tests {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = "0198c0de-0000-7000-8000-000000000001";
-        let path = store.session_path(id);
+        let path = store.session_path(id).expect("session path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
         let v0_header = format!(
             "{{\"format\":\"shadow-session\",\"version\":0,\"session_id\":\"{id}\",\
@@ -673,7 +876,7 @@ mod tests {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = "00000000-0000-0000-0000-000000000000";
-        let path = store.session_path(id);
+        let path = store.session_path(id).expect("session path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
         let header = SessionHeader::new(id.to_owned(), "deepseek-v4-flash".to_owned());
         let header_line = serde_json::to_string(&header).expect("header serializes");
@@ -751,7 +954,7 @@ mod tests {
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
         store.append(&id, &event(1, "a")).expect("appends");
-        assert_eq!(count_events(&store.session_path(&id)).expect("counts"), 1);
+        assert_eq!(count_events(&store.session_path(&id).expect("path")).expect("counts"), 1);
     }
 
     #[test]
@@ -869,5 +1072,239 @@ mod tests {
         // An empty batch is a no-op.
         store.append_batch(&id, &[]).expect("empty batch no-op");
         assert_eq!(store.resume(&id).expect("resumes").events.len(), 4);
+    }
+
+    #[test]
+    fn test_resume_self_parent_cycle_detected() {
+        // A hand-edited header whose `parent_id` equals its own id must not
+        // walk forever (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "a1b2c3d4e5f6a1b2c3d4e5f6";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let header = SessionHeader::fork_of(id.to_owned(), id.to_owned(), "m".to_owned());
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&header).expect("header serializes")),
+        )
+        .expect("writes self-referential header");
+        let err = store.resume(id).expect_err("self-parent cycle detected");
+        assert!(matches!(err, super::SessionError::ForkCycle { .. }));
+    }
+
+    #[test]
+    fn test_resume_two_way_cycle_detected() {
+        // An A↔B parent cycle must surface as a cycle error, not an infinite
+        // loop (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let a = "session_a_001";
+        let b = "session_b_002";
+        let a_path = store.session_path(a).expect("path a");
+        let b_path = store.session_path(b).expect("path b");
+        std::fs::create_dir_all(a_path.parent().expect("parent")).expect("dir creates");
+        let a_header = SessionHeader::fork_of(b.to_owned(), a.to_owned(), "m".to_owned());
+        let b_header = SessionHeader::fork_of(a.to_owned(), b.to_owned(), "m".to_owned());
+        std::fs::write(&a_path, serde_json::to_string(&a_header).expect("serializes"))
+            .expect("writes a");
+        std::fs::write(&b_path, serde_json::to_string(&b_header).expect("serializes"))
+            .expect("writes b");
+        let err = store.resume(a).expect_err("a-b cycle detected");
+        assert!(matches!(err, super::SessionError::ForkCycle { .. }));
+    }
+
+    #[test]
+    fn test_session_path_rejects_traversal_id() {
+        // A caller-supplied id must never escape the sessions directory
+        // (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        for bad in ["../../../victim", "/etc/passwd", "a/b", "..", "a\u{0}b"] {
+            let err = store.session_path(bad).expect_err("traversal id rejected");
+            assert!(
+                matches!(err, super::SessionError::SessionIdInvalid { .. }),
+                "{bad:?} rejected as invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_path_accepts_valid_id() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let path = store.session_path("a1b2-c3d4_e5").expect("valid id accepted");
+        assert_eq!(path, store.sessions_dir().join("a1b2-c3d4_e5.jsonl"));
+    }
+
+    #[test]
+    fn test_consecutive_appends_no_full_file_read() {
+        // The fork-point cache keeps consecutive appends correct on a large
+        // session without re-reading the whole file per event (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        let batch: Vec<Event> = (0..500)
+            .map(|i| event(i as u64 + 1, &format!("e{i}")))
+            .collect();
+        store.append_batch(&id, &batch).expect("bulk appends");
+        let before = store.resume(&id).expect("resumes").events.len();
+        for i in 0..50 {
+            store
+                .append(&id, &event(1, &format!("s{i}")))
+                .expect("appends");
+        }
+        let after = store.resume(&id).expect("resumes").events.len();
+        assert_eq!(after, before + 50, "all appends land with a correct seq");
+    }
+
+    #[test]
+    fn test_external_writer_appended_seq_no_collision() {
+        // After an external process appends an event, the local append must
+        // re-count (mtime/size check) and continue after it, never duplicating
+        // a seq (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "a")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let external = Event {
+            seq: 99,
+            ts: Utc::now(),
+            turn_id: "ext".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: "external".to_owned(),
+            },
+        };
+        let mut file =
+            std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
+        writeln!(file, "{}", serde_json::to_string(&external).expect("serializes"))
+            .expect("writes external event");
+        drop(file);
+        store.append(&id, &event(1, "b")).expect("appends");
+        let seqs: Vec<u64> = store
+            .resume(&id)
+            .expect("resumes")
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .collect();
+        let unique = seqs.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), seqs.len(), "no duplicate seq: {seqs:?}");
+        assert!(seqs.contains(&3), "local event continues after the external one: {seqs:?}");
+    }
+
+    #[test]
+    fn test_torn_trailing_line_trimmed_on_read() {
+        // A crash mid-append leaves a partial JSON tail WITHOUT a trailing
+        // newline; reading trims it instead of corrupting the session (contract
+        // 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "ok")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
+        write!(
+            file,
+            "{{\"seq\":2,\"ts\":\"2026-01-01T00:00:00Z\",\"turn_id\":\"t\",\"kind\":{{\"type\":\"text_delta\",\"index\":0,\"text\":\"trunc"
+        )
+        .expect("writes torn tail");
+        drop(file);
+        let loaded = store.resume(&id).expect("torn tail trimmed, not corrupt");
+        assert_eq!(loaded.events.len(), 1, "the torn half-line is dropped");
+        assert_eq!(loaded.events[0].seq, 1);
+    }
+
+    #[test]
+    fn test_append_syncs_to_disk() {
+        // An append fsyncs, so the event is durably readable afterwards
+        // (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "durable")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let content = std::fs::read_to_string(&path).expect("readable after sync");
+        assert!(content.contains("durable"));
+    }
+
+    #[test]
+    fn test_future_version_error_not_corrupt() {
+        // A file with a newer-than-supported version must surface a distinct
+        // VersionTooNew error, not a generic Corrupt (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "future_version_001";
+        let path = store.session_path(id).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir creates");
+        let header = format!(
+            r#"{{"format":"shadow-session","version":999,"session_id":"{id}","created_at":"2026-01-01T00:00:00Z","parent_id":null}}"#
+        );
+        std::fs::write(&path, format!("{header}\n")).expect("writes future header");
+        let err = store.resume(id).expect_err("future version rejected");
+        assert!(matches!(err, super::SessionError::VersionTooNew { .. }));
+    }
+
+    #[test]
+    fn test_blank_line_no_seq_drift() {
+        // count_events and read_session both skip blank lines, so an inserted
+        // blank line cannot drift the next append seq (contract 046).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store.append(&id, &event(1, "a")).expect("appends");
+        let path = store.session_path(&id).expect("path");
+        let mut file =
+            std::fs::OpenOptions::new().append(true).open(&path).expect("opens");
+        writeln!(file).expect("blank line");
+        drop(file);
+        store.append(&id, &event(1, "b")).expect("appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 2, "blank line is not an event");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "no seq drift from the blank line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sessions_dir_permissions_0700() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        store.create("m").expect("creates");
+        let dir = store.sessions_dir();
+        let mode = std::fs::metadata(&dir)
+            .expect("dir exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "sessions dir is private (0700)");
+    }
+
+    #[test]
+    fn test_export_redacts_user_prompt_text() {
+        // A user prompt embedding a credential in key=value form must be
+        // scrubbed on export, the same as the audit surface (contract 049).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(
+                &id,
+                &Event {
+                    seq: 1,
+                    ts: Utc::now(),
+                    turn_id: "t".to_owned(),
+                    kind: EventKind::UserPrompt {
+                        text: "the api_key=sk-abc123 was rejected".to_owned(),
+                    },
+                },
+            )
+            .expect("appends user prompt");
+        let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
+        assert!(
+            !exported.contains("sk-abc123"),
+            "exported user prompt scrubbed: {exported}"
+        );
+        assert!(exported.contains("<redacted>"));
     }
 }

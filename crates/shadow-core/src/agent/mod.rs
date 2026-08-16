@@ -59,6 +59,8 @@ pub enum LoopError {
     Cancelled,
     #[error("turn timed out")]
     TimedOut,
+    #[error("exceeded the per-turn tool-iteration budget")]
+    ToolIterationsExhausted,
 }
 
 /// Default per-turn timeout.
@@ -91,6 +93,10 @@ pub struct AgentLoop {
     /// The events of the most recent turn, retained after a terminal error so
     /// callers can inspect the error event a failed turn produced.
     last_events: Vec<Event>,
+    /// Control-plane events (steer instructions) emitted outside a turn and
+    /// drained into the next turn's stream, so they are persisted and resumed
+    /// (contract 044).
+    pending_events: Vec<Event>,
     cancelled: Arc<AtomicBool>,
     /// Monotonic cancel generation; guards `reset` from undoing a newer
     /// `cancel` the in-flight turn has not yet observed.
@@ -135,6 +141,7 @@ impl AgentLoop {
             context_manager: Arc::new(ContextManager::new(128_000)),
             schema_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
+            pending_events: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicUsize::new(0)),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
@@ -178,6 +185,13 @@ impl AgentLoop {
     #[must_use]
     pub fn context_manager(&self) -> &ContextManager {
         &self.context_manager
+    }
+
+    /// Freezes the session system prompt (contract 005). The CLI wires trusted
+    /// project instructions here (contract 042); a second call is a no-op once
+    /// the prompt is latched.
+    pub fn set_system_prompt(&self, prompt: String) {
+        self.context_manager.set_system_prompt(prompt);
     }
 
     /// The conversation store; read for resume and immutability checks.
@@ -230,6 +244,15 @@ impl AgentLoop {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
+    /// A clone of the cancellation flag, so a driver can interrupt an in-flight
+    /// [`Self::run_turn`] without borrowing the loop (contract 048): the rpc
+    /// loop stores a `cancel` line while the run future is pinned and flips
+    /// this signal, and the turn aborts at its next checkpoint.
+    #[must_use]
+    pub fn cancel_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
     /// Clears a previous cancel so the loop can be driven again. The clear is
     /// generation-guarded: if another `cancel` arrived after the `reset`
     /// caller decided to clear, that newer cancel stands.
@@ -246,6 +269,10 @@ impl AgentLoop {
 
     /// Applies a steering instruction to the conversation.
     ///
+    /// The instruction enters as a `[system instruction]` user message and a
+    /// [`EventKind::Steer`] event is queued into the next turn's stream, so a
+    /// resumed session can reconstruct the message (contract 044).
+    ///
     /// # Errors
     ///
     /// Returns [`LoopError::InvalidInject`] for empty payloads.
@@ -257,6 +284,14 @@ impl AgentLoop {
             "user",
             format!("[system instruction] {instruction}"),
         ));
+        self.pending_events.push(Event {
+            seq: 0,
+            ts: self.clock.now(),
+            turn_id: self.next_turn_id(),
+            kind: EventKind::Steer {
+                instruction: instruction.to_owned(),
+            },
+        });
         Ok(())
     }
 
@@ -297,11 +332,15 @@ impl AgentLoop {
     /// Unlike [`Self::inject`], messages are inserted verbatim (role, content
     /// and optional tool parts), so a resumed session's wire prefix matches
     /// the original byte-for-byte and the continuation turn can hit the
-    /// prompt cache (contract 036).
+    /// prompt cache (contract 036). The restored history is already-sent wire
+    /// prefix, so it is frozen immediately: the 005 immutability boundary must
+    /// hold after resume, or a resumed message could be mutated and break the
+    /// stable prefix (contract 044).
     pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
         for message in messages {
             self.messages.push(message);
         }
+        self.messages.mark_sent();
     }
 
     /// Builds the audit event recording that `text` entered the conversation,
@@ -338,6 +377,14 @@ impl AgentLoop {
         self.turn_counter += 1;
         let turn_id = format!("turn-{}", self.turn_counter);
         let mut events = Vec::new();
+        // Drain control-plane events (steer) queued outside the turn, tagged
+        // with this turn's id and seq so they are persisted and resumed
+        // (contract 044).
+        for mut event in std::mem::take(&mut self.pending_events) {
+            event.seq = next_seq(&events);
+            event.turn_id.clone_from(&turn_id);
+            events.push(event);
+        }
         let now = self.clock.now();
         events.push(Event {
             seq: next_seq(&events),
@@ -345,7 +392,7 @@ impl AgentLoop {
             turn_id: turn_id.clone(),
             kind: EventKind::TurnStarted {
                 model: self.provider.model().to_owned(),
-                provider: "provider".to_owned(),
+                provider: self.provider.name().to_owned(),
             },
         });
 
@@ -395,13 +442,19 @@ impl AgentLoop {
                 Err(error) => {
                     // A stream/provider failure surfaces as an error event
                     // instead of an empty success (contract 037): the partial
-                    // turn records what failed and why.
+                    // turn records what failed and why. A stream-idle timeout
+                    // is tagged `timeout` (matching the whole-turn `interrupted`
+                    // convention), not `provider` (contract 044).
+                    let kind = match &error {
+                        LoopError::TimedOut => "timeout".to_owned(),
+                        _ => "provider".to_owned(),
+                    };
                     events.push(Event {
                         seq: next_seq(events),
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::Error {
-                            kind: "provider".to_owned(),
+                            kind,
                             message: error.to_string(),
                         },
                     });
@@ -435,14 +488,20 @@ impl AgentLoop {
                 phase.assistant_text,
                 assistant_tool_calls,
             ));
-            self.messages.mark_sent();
+            // Freeze AFTER the tool results are backfilled: freezing before
+            // execution would leave a frozen `assistant_tool_calls` message
+            // with zero tool messages if the whole-turn timeout drops the
+            // execution segment, and the next request would send tool calls
+            // with no matching tool results (provider 400, permanent — contract
+            // 044).
             self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
+            self.messages.mark_sent();
         }
         // The iteration budget is exhausted: the last phase still requested
         // tool calls but no further iterations remain. Surface the exhaustion
-        // as a terminal error event instead of silently breaking (contract
-        // 038).
+        // as a terminal error event AND a distinct error return, so the CLI
+        // reports a failed run instead of `ok:true` (contract 044).
         events.push(Event {
             seq: next_seq(events),
             ts: self.clock.now(),
@@ -452,7 +511,7 @@ impl AgentLoop {
                 message: format!("exceeded {MAX_TOOL_ITERATIONS} tool iterations in one turn"),
             },
         });
-        Ok(())
+        Err(LoopError::ToolIterationsExhausted)
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
@@ -673,18 +732,47 @@ impl AgentLoop {
         serde_json::from_slice(schema_bytes).unwrap_or_else(|_| self.registry.schema())
     }
 
+    /// Marks the next recorded turn's usage as post-compaction (contract 051):
+    /// the cold-cache re-warm after a compaction round is excluded from the
+    /// steady-state window instead of dragging the hit rate below the gate.
+    pub fn mark_post_compact(&mut self) {
+        let schema = self.schema_bytes();
+        let prefix = self.prefix_fingerprint(&schema);
+        self.cache_diagnostics.mark_post_compact(&prefix);
+    }
+
     /// Fingerprints the wire prefix this turn's request extends, built from
     /// the same [`ContextManager`] prefix the request serializes (system
     /// prompt + current date + tool schema). The fingerprint and the wire
     /// prefix therefore share one implementation instead of two drifting
-    /// copies (contract 039 / 005).
+    /// copies (contract 039 / 005). Each section is hashed independently so a
+    /// change can be attributed to its section: `system_prompt` covers only
+    /// the prompt bytes (not the schema), and `conversation` covers the
+    /// message tail for resume/steer drift (contract 051).
     fn prefix_fingerprint(&self, schema_bytes: &[u8]) -> PrefixFingerprint {
-        let prefix = self.context_manager.wire_prefix(schema_bytes);
+        let system_prompt = self
+            .context_manager
+            .system_prompt()
+            .map_or(0, |prompt| shadow_protocol::fnv1a(prompt.as_bytes()));
         PrefixFingerprint {
-            system_prompt: shadow_protocol::fnv1a(&prefix),
+            system_prompt,
             tool_schema: shadow_protocol::fnv1a(schema_bytes),
             model: self.provider.model().to_owned(),
             latches: 0,
+            conversation: self.conversation_tail_hash(),
+        }
+    }
+
+    /// A hash of the most recent conversation message, the strongest drift
+    /// signal for a resume / steer that changes the session tail (contract
+    /// 051). Hashing only the tail keeps the fingerprint O(last message)
+    /// instead of re-hashing the whole conversation each turn.
+    fn conversation_tail_hash(&self) -> u64 {
+        match self.messages.get().last() {
+            Some(last) => shadow_protocol::fnv1a(
+                &serde_json::to_vec(last).unwrap_or_default(),
+            ),
+            None => 0,
         }
     }
 }
@@ -767,6 +855,10 @@ impl Provider for ScriptedProvider {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn name(&self) -> &'static str {
+        "fixture"
     }
 
     fn stream_chat(
@@ -951,6 +1043,9 @@ mod tests {
         fn model(&self) -> &str {
             &self.model
         }
+        fn name(&self) -> &'static str {
+            "hanging"
+        }
         fn stream_chat(
             &self,
             _request: ChatRequest,
@@ -1112,6 +1207,93 @@ mod tests {
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("turn times out");
         assert!(matches!(err, super::LoopError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_turn_flagged() {
+        // After mark_post_compact, the next recorded turn is flagged as
+        // post-compaction and excluded from the steady-state window (contract
+        // 051).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("done"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 2000,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.mark_post_compact();
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(records.len(), 1);
+        assert!(
+            records[0].is_post_compact,
+            "the post-compaction re-warm turn is flagged"
+        );
+        assert!(
+            loop_.cache_diagnostics().steady_state_hit_rate().is_none(),
+            "the flagged turn is excluded from steady state"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fingerprint_empty_prefix_no_panic() {
+        // With no system prompt and an empty schema, fingerprinting still
+        // produces a deterministic value without panicking (contract 051).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("x"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let record = &loop_.cache_diagnostics().records()[0].prefix;
+        assert_eq!(record.system_prompt, 0, "empty system prompt hashes to 0");
+        assert!(
+            record.tool_schema != 0 || record.conversation != 0,
+            "a deterministic fingerprint is produced"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compaction_notify_missing_is_safe() {
+        // Without a compaction notification, recording stays safe and the
+        // turns are not flagged post-compaction (contract 051).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("one"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 2000,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].is_post_compact, "no false post-compaction flag");
     }
 
     #[tokio::test]
@@ -1400,10 +1582,189 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tool_iteration_exhaustion_emits_terminal_event() {
-        // Every phase returns a fresh tool call: the iteration budget is
-        // exhausted and the turn must surface a terminal error event instead
-        // of silently breaking (contract 038).
+    async fn test_stream_idle_timeout_kind_is_timeout() {
+        // A stream-idle timeout is tagged `timeout`, not `provider` (contract
+        // 044): the terminal error event distinguishes a hang from an upstream
+        // error.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_turn_timeout(Duration::from_secs(1))
+            .with_stream_idle(Duration::from_millis(50));
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("phase times out");
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "timeout"
+            )),
+            "stream-idle timeout event kind is `timeout`"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_whole_turn_timeout_kind_is_interrupted() {
+        // The whole-turn timeout is tagged `interrupted` (contract 044).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(
+            super::ScriptedProvider::new("deepseek-v4-flash", vec![vec![text_chunk("late")]])
+                .with_delay(Duration::from_millis(200)),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ =
+            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_millis(1));
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("turn times out");
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "interrupted"
+            )),
+            "whole-turn timeout event kind is `interrupted`"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_started_provider_is_real_adapter() {
+        // TurnStarted.provider carries the real adapter identity from
+        // `Provider::name()`, never a hardcoded literal (contract 044).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let started = events.iter().find_map(|e| match &e.kind {
+            EventKind::TurnStarted { model, provider } => Some((model.clone(), provider.clone())),
+            _ => None,
+        });
+        let (model, provider) = started.expect("TurnStarted present");
+        assert_eq!(model, "deepseek-v4-flash");
+        assert_eq!(provider, "fixture", "real adapter name from Provider::name()");
+        assert_ne!(provider, "provider");
+    }
+
+    #[tokio::test]
+    async fn test_timeout_mid_execute_leaves_recoverable_store() {
+        // A whole-turn timeout that drops the tool-execution segment must not
+        // leave a FROZEN `assistant_tool_calls` message with zero tool results
+        // (that state makes the next request send tool calls with no matching
+        // results → permanent provider 400). The assistant message stays
+        // mutable so the next turn can recover (contract 044).
+        let (cwd, _guard) = temp_cwd();
+        let slow_call = ProviderChunk::ToolCall {
+            call_id: "call-s".to_owned(),
+            tool_name: "slow".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![slow_call]],
+        ));
+        let mut registry = builtin_registry();
+        registry.register(Arc::new(SlowTool));
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
+            .with_turn_timeout(Duration::from_millis(100));
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("turn times out");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        // No tool results were backfilled (execution was dropped), so the
+        // assistant tool-call message is present but NOT frozen.
+        let assistant_idx = loop_
+            .messages()
+            .iter()
+            .position(|m| m.role == "assistant")
+            .expect("assistant tool-call message stored");
+        let mutate = loop_.try_mutate_message(assistant_idx, "recovered".to_owned());
+        assert!(
+            mutate.is_ok(),
+            "assistant message stays recoverable after a mid-execute timeout: {mutate:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sent_assistant_immutable_after_mark_sent() {
+        // After a completed turn, the assistant reply is frozen: mutation
+        // returns SentMessageImmutable (contract 005 / 044).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("hi")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let index = loop_
+            .messages()
+            .iter()
+            .position(|m| m.role == "assistant")
+            .expect("assistant message stored");
+        let err = loop_.try_mutate_message(index, "mutated".to_owned());
+        assert!(matches!(
+            err,
+            Err(crate::context::ImmutabilityError::SentMessageImmutable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_restored_sent_assistant_immutable() {
+        // Restored history is frozen immediately (contract 044): a resumed
+        // session's already-sent assistant messages cannot be mutated.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.restore_messages(vec![
+            shadow_provider::ChatMessage::text("user", "prior"),
+            shadow_provider::ChatMessage::text("assistant", "prior reply"),
+        ]);
+        let index = loop_
+            .messages()
+            .iter()
+            .position(|m| m.role == "assistant")
+            .expect("restored assistant message");
+        let err = loop_.try_mutate_message(index, "mutated".to_owned());
+        assert!(matches!(
+            err,
+            Err(crate::context::ImmutabilityError::SentMessageImmutable { .. })
+        ));
+        // A restored user message is also frozen (it is sent history); the
+        // role constraint applies to UNSENT user/tool messages (contract 044).
+        let user_idx = 0;
+        let err = loop_.try_mutate_message(user_idx, "mutated".to_owned());
+        assert!(matches!(
+            err,
+            Err(crate::context::ImmutabilityError::SentMessageImmutable { .. })
+        ));
+        // An unsent user prompt (injected after restore) is mutable in neither
+        // way: not frozen, but the wrong role → NotAssistant.
+        loop_.inject("fresh user prompt").expect("injects");
+        let fresh_idx = loop_.messages().len() - 1;
+        let err = loop_.try_mutate_message(fresh_idx, "mutated".to_owned());
+        assert!(matches!(
+            err,
+            Err(crate::context::ImmutabilityError::NotAssistant { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_exhaustion_returns_distinct_error() {
+        // Iteration exhaustion returns a distinguishable error and a terminal
+        // event (contract 044), so a caller can tell exhaustion from success.
         let (cwd, _guard) = temp_cwd();
         let calls = vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS];
         let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", calls));
@@ -1411,12 +1772,43 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("go").expect("injects");
-        let events = loop_
+        let err = loop_.run_turn().await.expect_err("exhaustion errors");
+        assert!(matches!(
+            err,
+            super::LoopError::ToolIterationsExhausted
+        ));
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "tool_iterations_exhausted"
+            )),
+            "exhaustion emits a terminal event"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tool_iteration_exhaustion_emits_terminal_event() {
+        // Every phase returns a fresh tool call: the iteration budget is
+        // exhausted and the turn must surface a DISTINCT error (not a silent
+        // ok) plus a terminal error event, so the CLI reports a failed run
+        // (contract 044).
+        let (cwd, _guard) = temp_cwd();
+        let calls = vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS];
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", calls));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let err = loop_
             .run_turn()
             .await
-            .expect("turn completes with exhaustion event");
+            .expect_err("iteration exhaustion is a distinct error");
         assert!(
-            events.iter().any(|e| matches!(
+            matches!(err, super::LoopError::ToolIterationsExhausted),
+            "exhaustion returned as a distinguishable error: {err}"
+        );
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
                 &e.kind,
                 EventKind::Error { kind, .. } if kind == "tool_iterations_exhausted"
             )),
@@ -1562,12 +1954,10 @@ mod tests {
         loop_.run_turn().await.expect("turn succeeds");
         let record = &loop_.cache_diagnostics().records()[0].prefix;
         let schema = registry.schema_json();
-        let wire = loop_.context_manager().wire_prefix(&schema);
-        assert_eq!(
-            record.system_prompt,
-            shadow_protocol::fnv1a(&wire),
-            "fingerprint hashes the exact wire prefix"
-        );
+        // The system-prompt section hashes ONLY the prompt bytes (none were
+        // set here, so it is 0), independent of the schema — a schema change
+        // must not alter it (contract 051).
+        assert_eq!(record.system_prompt, 0, "no system prompt set");
         assert_eq!(
             record.tool_schema,
             shadow_protocol::fnv1a(&schema),
@@ -1589,8 +1979,8 @@ mod tests {
             "loop holds the ContextManager"
         );
         assert!(
-            non_test.contains("wire_prefix"),
-            "prefix built via ContextManager"
+            non_test.contains("system_prompt"),
+            "system-prompt section hashed via ContextManager"
         );
         assert!(
             non_test.contains("tool_schema"),
@@ -1815,6 +2205,9 @@ mod tests {
         }
         fn model(&self) -> &str {
             &self.model
+        }
+        fn name(&self) -> &'static str {
+            "erroring"
         }
         fn stream_chat(
             &self,
