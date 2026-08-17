@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use tokio::io::AsyncWriteExt as _;
@@ -130,10 +130,69 @@ pub struct HookRunSummary {
     pub executions: Vec<HookExecution>,
     /// The aggregated decision.
     pub decision: HookDecision,
-    /// Rewake signals from `asyncRewake` hooks that finished in the
-    /// background during this run (observable; the host decides whether to
-    /// re-invoke the flow — contract 079).
-    pub rewakes: Vec<RewakeRecord>,
+    /// Rewake signals from `asyncRewake` hooks (observable; the host decides
+    /// whether to re-invoke the flow — contract 079).
+    ///
+    /// Read-time snapshot semantics (contract 085): the run does NOT wait for
+    /// background completion. The container is shared with the spawned tasks,
+    /// and reading it yields the records that have completed "as of now" — a
+    /// record appended after the read is simply not in that snapshot. Hosts
+    /// needing the completed record read again later.
+    pub rewakes: Rewakes,
+}
+
+/// A shared, read-time-snapshot view of the rewake records (contract 085).
+///
+/// Spawned `asyncRewake` tasks append their record on completion; the host's
+/// `run` never blocks on them. A clone shares the same underlying store, so a
+/// summary handed off before a background hook finishes still observes the
+/// record later.
+#[derive(Debug, Clone, Default)]
+pub struct Rewakes {
+    records: Arc<Mutex<Vec<RewakeRecord>>>,
+}
+
+impl Rewakes {
+    /// Creates an empty shared store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Snapshots the records completed as of this read.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<RewakeRecord> {
+        self.records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of records completed as of this read.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshot().len()
+    }
+
+    /// True when no record has completed as of this read.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl PartialEq for Rewakes {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+
+impl Eq for Rewakes {}
+
+impl std::fmt::Display for Rewakes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.snapshot())
+    }
 }
 
 impl HookRunSummary {
@@ -219,7 +278,7 @@ impl HookRunner {
         let mut summary = HookRunSummary {
             executions: Vec::with_capacity(hooks.len()),
             decision: HookDecision::Continue,
-            rewakes: Vec::new(),
+            rewakes: Rewakes::new(),
         };
         for hook in hooks {
             let execution = match hook.spec.mode {
@@ -228,17 +287,19 @@ impl HookRunner {
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::AsyncRewake => {
-                    // asyncRewake: the hook runs detached like plain async and
-                    // its result NEVER feeds the decision (async hooks do not
-                    // block, contract 013) — but the run waits for completion
-                    // so the summary carries the observable rewake signal the
-                    // host needs to decide whether to re-invoke the flow
-                    // (contract 079 records-and-surfaces v1 semantics).
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    self.dispatch_async(hook, event, context, Some(tx));
-                    if let Ok(record) = rx.await {
-                        summary.rewakes.push(record);
-                    }
+                    // asyncRewake: dispatch is fire-and-forget like plain
+                    // async — the run does NOT wait for background completion
+                    // (contract 085 fixes the 079 regression that serialized
+                    // the wait here). The spawned task appends its record to
+                    // the shared `rewakes` store on completion; the host reads
+                    // a snapshot whenever it chooses (read-time snapshot, v1
+                    // has no completion notification by decision).
+                    self.dispatch_async(
+                        hook,
+                        event,
+                        context,
+                        Some(Arc::clone(&summary.rewakes.records)),
+                    );
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context).await {
@@ -301,19 +362,20 @@ impl HookRunner {
         Ok(HookExecution::new(hook, event, status))
     }
 
-    /// Dispatches an async hook to the background. The hook result never
-    /// blocks the flow. For `asyncRewake` hooks (`rewake_sink` is `Some`), the
-    /// completion record is appended to the sink so the caller's run summary
-    /// carries an observable rewake signal (contract 079); plain `async`
-    /// remains fire-and-forget. A background failure or timeout is logged (it
-    /// must not vanish silently), but never escalates into the sync decision
-    /// — async hooks do not block by contract 013.
+    /// Dispatches an async hook to the background. The hook never blocks the
+    /// dispatching flow. For `asyncRewake` hooks (`rewake_sink` is `Some`),
+    /// the spawned task appends its completion record to the shared sink when
+    /// it finishes — the summary surfaces a read-time snapshot, not a
+    /// completion wait (contract 085); plain `async` remains fire-and-forget.
+    /// A background failure or timeout is logged (it must not vanish
+    /// silently), but never escalates into the sync decision — async hooks do
+    /// not block by contract 013.
     fn dispatch_async(
         &self,
         hook: &Hook,
         event: HookEvent,
         context: &HookContext,
-        rewake_sink: Option<tokio::sync::oneshot::Sender<RewakeRecord>>,
+        rewake_sink: Option<Arc<Mutex<Vec<RewakeRecord>>>>,
     ) {
         hook.mark_run();
         let task = AsyncTask {
@@ -349,8 +411,10 @@ impl HookRunner {
                     detail
                 }
             };
-            if let Some(sink) = rewake_sink {
-                let _ = sink.send(RewakeRecord {
+            if let Some(sink) = rewake_sink
+                && let Ok(mut records) = sink.lock()
+            {
+                records.push(RewakeRecord {
                     event,
                     matcher,
                     outcome,
@@ -682,6 +746,12 @@ struct AsyncTask {
 
 impl AsyncTask {
     /// Runs the hook body once in the background.
+    ///
+    /// A non-zero exit code is a failure here (not only at transport level):
+    /// the async outcome families (`ok` / `failed: …`) mirror the sync
+    /// `interpret` classification so a failed background hook records
+    /// `failed:` in its rewake record instead of a misleading `ok`
+    /// (contract 085).
     async fn run(&self, env: &dyn EnvSource) -> Result<(), HookError> {
         let context = HookContext {
             tool_name: self.tool_name.clone(),
@@ -690,7 +760,7 @@ impl AsyncTask {
             command: self.command.clone(),
             cwd: self.cwd.clone(),
         };
-        run_command_kind(
+        let (exit_code, _stdout, _stderr) = run_command_kind(
             &self.command_kind,
             self.hook_event,
             &context,
@@ -699,7 +769,12 @@ impl AsyncTask {
             self.timeout,
             self.agent_runner.as_deref(),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        match exit_code {
+            Some(0) | None => Ok(()),
+            Some(code) => Err(HookError::CommandSpawn(format!(
+                "hook exited with status {code}"
+            ))),
+        }
     }
 }

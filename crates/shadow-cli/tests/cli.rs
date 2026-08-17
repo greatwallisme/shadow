@@ -667,3 +667,97 @@ fn test_reload_trusted_project_skills_discovered() {
         "trusted project skills are discovered: {stdout}"
     );
 }
+
+#[test]
+fn test_reload_unreadable_skill_reported_not_baseline() {
+    // A skill that disappears between discovery and the read (TOCTOU) is
+    // REPORTED (`shadow: skill unreadable:`) and skipped — no empty-string
+    // fingerprint pollutes the persisted baseline (contract 086). The exit
+    // code is non-zero, matching the skill-rejected reporting discipline.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: first skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    std::fs::create_dir_all(dir.join(".shadow/skills/gone")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/gone/SKILL.md"),
+        "---\nname: gone\ndescription: doomed skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    // Delete after discovery would need a race window; deleting BEFORE the
+    // reload would remove it from discovery entirely. Instead: make the file
+    // unreadable by removing read permission would not work on all platforms
+    // — replace the file with a DIRECTORY named SKILL.md: reading a directory
+    // errors on every platform, while discovery (which lists dirs) still
+    // found the entry.
+    std::fs::remove_file(dir.join(".shadow/skills/gone/SKILL.md")).expect("file removes");
+    std::fs::create_dir(dir.join(".shadow/skills/gone/SKILL.md")).expect("dir creates");
+    let output = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("shadow: skill unreadable:"),
+        "the unreadable skill is reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("gone"),
+        "the report names the offending path: {stderr}"
+    );
+    assert!(
+        !output.status.success(),
+        "a non-zero exit accompanies the report (rejected-skill discipline)"
+    );
+    let baseline =
+        std::fs::read_to_string(dir.join(".shadow/reload-fingerprints.json")).expect("baseline");
+    assert!(
+        !baseline.contains("gone"),
+        "the skipped skill has no fingerprint: {baseline}"
+    );
+    assert!(
+        baseline.contains("alpha"),
+        "readable skills still enter the baseline: {baseline}"
+    );
+}
+
+#[test]
+fn test_reload_recovers_after_unreadable() {
+    // The recovery path (contract 086): a skill reported unreadable in one
+    // reload (no baseline entry) is reported as ADDED once the file is
+    // restored — the baseline was never polluted with an empty fingerprint.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: first skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    std::fs::create_dir_all(dir.join(".shadow/skills/gone")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/gone/SKILL.md"),
+        "---\nname: gone\ndescription: doomed skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    // First reload: gone/SKILL.md becomes a directory (unreadable).
+    std::fs::remove_file(dir.join(".shadow/skills/gone/SKILL.md")).expect("file removes");
+    std::fs::create_dir(dir.join(".shadow/skills/gone/SKILL.md")).expect("dir creates");
+    let first = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    assert!(!first.status.success(), "the unreadable reload reports");
+    // Restore the file.
+    std::fs::remove_dir(dir.join(".shadow/skills/gone/SKILL.md")).expect("dir removes");
+    std::fs::write(
+        dir.join(".shadow/skills/gone/SKILL.md"),
+        "---\nname: gone\ndescription: restored skill\n---\nbody\n",
+    )
+    .expect("skill restores");
+    let second = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    assert!(second.status.success(), "the recovery reload succeeds");
+    let stdout = String::from_utf8(second.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("1 added"),
+        "the restored skill diffs as added (baseline was never polluted): {stdout}"
+    );
+}

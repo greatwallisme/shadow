@@ -66,8 +66,20 @@ fn collect_dir(dir: &Path, skills: &mut Vec<Skill>, errors: &mut Vec<String>) {
     names.sort();
     for skill_dir in names {
         let manifest = skill_dir.join("SKILL.md");
-        let Ok(content) = std::fs::read_to_string(&manifest) else {
+        // A missing manifest is a normal skip (the directory is not a skill);
+        // a manifest that EXISTS but cannot be read (permissions changed,
+        // TOCTOU disappearance, a directory named SKILL.md) is an error that
+        // must surface — silently dropping it hides a skill the user expects
+        // (contract 086 reload IO observability).
+        if !manifest.exists() {
             continue;
+        }
+        let content = match std::fs::read_to_string(&manifest) {
+            Ok(content) => content,
+            Err(error) => {
+                errors.push(format!("{}: unreadable: {error}", manifest.display()));
+                continue;
+            }
         };
         match parse_skill(&manifest, &content) {
             Ok(skill) => skills.push(skill),

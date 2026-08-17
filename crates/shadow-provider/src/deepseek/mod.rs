@@ -10,7 +10,6 @@ pub mod sse;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -18,12 +17,13 @@ use crate::backoff::{CircuitBreaker, ExponentialBackoff};
 use crate::capability::ProviderCapability;
 use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
-use crate::provider::{ChatRequest, Provider, ProviderChunk, Streaming};
+use crate::provider::{ChatRequest, Provider, Streaming};
+use crate::with_idle_timeout;
 
+/// Idle threshold after which a streaming response is considered dead (HLD §7).
+pub use crate::STREAM_IDLE_TIMEOUT;
 /// Request timeout for a chat completion (shared reliability constant, HLD §7).
 pub use crate::capability::REQUEST_TIMEOUT;
-/// Idle threshold after which a streaming response is considered dead (HLD §7).
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// DeepSeek adapter configuration.
 #[derive(Debug, Clone)]
@@ -293,35 +293,6 @@ fn is_permanent_client_error(error: &ProviderError) -> bool {
         )
 }
 
-/// Ends the stream with an error when no chunk arrives within `idle`.
-fn with_idle_timeout<S>(
-    stream: S,
-    idle: Duration,
-) -> impl Stream<Item = Result<ProviderChunk, ProviderError>> + Send
-where
-    S: Stream<Item = Result<ProviderChunk, ProviderError>> + Send + 'static,
-{
-    let pinned = Box::pin(stream);
-    futures::stream::unfold(
-        (pinned, idle, true),
-        |(mut stream, idle, running)| async move {
-            if !running {
-                return None;
-            }
-            match tokio::time::timeout(idle, stream.next()).await {
-                Ok(Some(item)) => Some((item, (stream, idle, true))),
-                Ok(None) => None,
-                Err(_) => Some((
-                    Err(ProviderError::Upstream {
-                        status: 0,
-                        message: "stream idle timeout".to_owned(),
-                    }),
-                    (stream, idle, false),
-                )),
-            }
-        },
-    )
-}
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -414,6 +385,59 @@ mod tests {
             ..DeepSeekConfig::new("deepseek-v4-flash")
         };
         DeepSeekProvider::new(config)
+    }
+
+    #[tokio::test]
+    async fn test_deepseek_idle_timeout_ends_stalled_stream() {
+        // A connection that accepts the request, sends headers, then stops
+        // delivering bytes must end the stream with an error within the idle
+        // window — never stall the turn forever. Established DeepSeek idle
+        // semantics (error family + message), now via the shared crate-level
+        // wrapper (contract 084).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0_u8; 8192];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            // Hold the connection open without sending any body bytes.
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let provider = DeepSeekProvider::with_credential(
+            DeepSeekConfig {
+                base_url: format!("http://{addr}"),
+                stream_idle_timeout: Duration::from_millis(200),
+                ..DeepSeekConfig::new("deepseek-v4-flash")
+            },
+            super::Secret::new("test-key".to_owned()),
+        );
+        let started = std::time::Instant::now();
+        let mut stream = provider
+            .stream_chat(mock_request())
+            .await
+            .expect("stream starts (headers arrived)");
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                error = Some(e);
+                break;
+            }
+        }
+        let error = error.expect("stalled stream ends with an error");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle ends within the budget"
+        );
+        assert!(
+            matches!(error, crate::error::ProviderError::Upstream { .. }),
+            "error stays in the established Upstream family: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("stream idle"),
+            "message keeps the `stream idle` family wording: {error}"
+        );
+        handle.join().expect("server thread joins");
     }
 
     #[test]

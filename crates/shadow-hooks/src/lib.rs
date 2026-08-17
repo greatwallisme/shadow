@@ -26,7 +26,7 @@ pub use event::{
 pub use registry::{Hook, HookRegistry, HookSpec};
 pub use runner::{
     AgentHookRunner, EnvSource, HookDecision, HookError, HookExecution, HookRunSummary, HookRunner,
-    HookStatus, SystemEnv,
+    HookStatus, RewakeRecord, Rewakes, SystemEnv,
 };
 
 #[cfg(test)]

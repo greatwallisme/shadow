@@ -703,9 +703,10 @@ fn http_server_serving(response: &'static str) -> (u16, std::thread::JoinHandle<
 
 #[tokio::test]
 async fn test_asyncrewake_records_rewake_signal() {
-    // asyncRewake: the run waits for the background completion (without
-    // letting it block the decision) so the summary carries an observable
-    // rewake signal distinct from plain Async (contract 079).
+    // asyncRewake: the record surfaces after background completion — the run
+    // itself returns without waiting (contract 085), so the test reads the
+    // summary snapshot after a completion window. Assertion semantics from
+    // 079 (one record, "ok" outcome, right event) are unchanged.
     let mut registry = HookRegistry::new();
     registry.add(Hook::new(
         HookSpec::new(
@@ -725,9 +726,17 @@ async fn test_asyncrewake_records_rewake_signal() {
         HookStatus::SpawnedAsync,
         "the execution itself is still recorded as background"
     );
-    assert_eq!(summary.rewakes.len(), 1, "one rewake signal surfaced");
-    assert_eq!(summary.rewakes[0].outcome, "ok");
-    assert_eq!(summary.rewakes[0].event, HookEvent::PostToolUse);
+    // Completion window: the record lands after the background hook finishes.
+    for _ in 0..50 {
+        if summary.rewakes.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rewakes = summary.rewakes.snapshot();
+    assert_eq!(rewakes.len(), 1, "one rewake signal surfaced");
+    assert_eq!(rewakes[0].outcome, "ok");
+    assert_eq!(rewakes[0].event, HookEvent::PostToolUse);
 }
 
 #[tokio::test]
@@ -749,7 +758,144 @@ async fn test_plain_async_no_rewake() {
     assert!(
         summary.rewakes.is_empty(),
         "plain async produces no rewake: {:?}",
-        summary.rewakes
+        summary.rewakes.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn test_asyncrewake_dispatch_nonblocking() {
+    // Family state 1 (contract 085): dispatching an asyncRewake hook never
+    // blocks the host run — a hook sleeping far longer than the run budget
+    // must not serialize the run into a synchronous wait. A guard reads the
+    // dispatch_async doc comment: no absolute "never blocks" style claim may
+    // contradict the read-time-snapshot code.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("/bin/sleep 1")),
+        )
+        .mode(HookMode::AsyncRewake)
+        .timeout(Duration::from_secs(5)),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let started = std::time::Instant::now();
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "run returns without waiting for the 1s background hook: {:?} ms",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        summary.executions[0].status,
+        HookStatus::SpawnedAsync,
+        "dispatch records SpawnedAsync immediately"
+    );
+
+    // Guard: the dispatch_async doc comment describes the read-time-snapshot
+    // semantics and carries no absolute contradiction of the code.
+    let source = include_str!("runner.rs");
+    let before_fn = source.split("fn dispatch_async").next().unwrap_or(source);
+    let doc: Vec<&str> = before_fn
+        .lines()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"))
+        .collect();
+    let doc = doc.iter().rev().copied().collect::<Vec<_>>().join("\n");
+    assert!(
+        !doc.contains("never blocks the flow"),
+        "dispatch_async doc must not claim an absolute non-blocking that the code contradicts"
+    );
+}
+
+#[tokio::test]
+async fn test_asyncrewake_record_arrives_after_completion() {
+    // Family state 2 (contract 085): the record is appended by the spawned
+    // task on completion — after the host's run returned, a later read of the
+    // shared summary observes it (read-time snapshot). Plain-async control
+    // group in the same family: no record ever arrives.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("/bin/sleep 0.1; echo done")),
+        )
+        .mode(HookMode::AsyncRewake)
+        .timeout(Duration::from_secs(5)),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        summary.rewakes.is_empty(),
+        "at run-return time the 100ms hook has not completed yet"
+    );
+    // Wait past the background completion, then read the snapshot again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rewakes = summary.rewakes.snapshot();
+    assert_eq!(rewakes.len(), 1, "record arrives after completion");
+    assert_eq!(rewakes[0].event, HookEvent::PostToolUse);
+    assert_eq!(rewakes[0].outcome, "ok");
+    assert!(rewakes[0].matcher.is_none(), "no matcher configured");
+}
+
+#[tokio::test]
+async fn test_asyncrewake_failure_and_timeout_outcomes() {
+    // Family state 3 (contract 085): background failure and timeout keep the
+    // 079 outcome wording families (`failed:` / `timeout after`), surface in
+    // the rewake record, and never escalate into the decision (async hooks do
+    // not block, contract 013).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("sh -c 'exit 3'")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("/bin/sleep 1")),
+        )
+        .mode(HookMode::AsyncRewake)
+        .timeout(Duration::from_millis(100)),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    // Completion window for both background hooks to settle.
+    for _ in 0..50 {
+        if summary.rewakes.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rewakes = summary.rewakes.snapshot();
+    assert_eq!(rewakes.len(), 2, "both records surface: {rewakes:?}");
+    assert!(
+        rewakes
+            .iter()
+            .any(|record| record.outcome.starts_with("failed:")),
+        "failure outcome keeps the `failed:` family: {rewakes:?}"
+    );
+    assert!(
+        rewakes
+            .iter()
+            .any(|record| record.outcome.starts_with("timeout after")),
+        "timeout outcome keeps the `timeout after` family: {rewakes:?}"
+    );
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "background outcomes never escalate into the decision"
     );
 }
 

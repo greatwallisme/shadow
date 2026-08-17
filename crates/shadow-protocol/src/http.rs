@@ -50,7 +50,7 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<MinimalHttpResponse, String> {
-    let (host, port, path) = parse_url(url)?;
+    let (host, port, path, host_header) = parse_url(url)?;
     let addrs = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("{url}: resolve failed: {e}"))?;
@@ -85,8 +85,11 @@ pub fn request(
         .map_err(|e| format!("{url}: write timeout not settable: {e}"))?;
 
     let payload = body.unwrap_or("");
+    // The Host header carries the authority verbatim, explicit port and IPv6
+    // brackets included (RFC 9110 §7.2) — dropping a non-default port breaks
+    // strict virtual-host routing.
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
         payload.len()
     );
     for (name, value) in headers {
@@ -160,7 +163,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<MinimalHttpResponse, String> {
     let body = if head
         .lines()
         .skip(1)
-        .any(|line| line.starts_with("Transfer-Encoding:") && line.contains("chunked"))
+        .any(|line| header_value_contains(line, "transfer-encoding", "chunked"))
     {
         decode_chunked(body_raw)?
     } else if let Some(length) = content_length(&head) {
@@ -191,8 +194,29 @@ fn content_length(head: &str) -> Option<usize> {
     })
 }
 
+/// Case-insensitive header-field match (RFC 9110 §5.1): `line` names `name`
+/// and the trimmed value contains `token` case-insensitively.
+///
+/// Single source for every header lookup here — a `starts_with("Name:")`
+/// literal prefix misses the lowercase headers real proxies emit, silently
+/// falling through to a different framing path.
+fn header_value_contains(line: &str, name: &str, token: &str) -> bool {
+    let Some((field, value)) = line.split_once(':') else {
+        return false;
+    };
+    field.trim().eq_ignore_ascii_case(name) && value.to_ascii_lowercase().contains(token)
+}
+
 /// Reassembles a chunked body: `<hex-size>\r\n<data>\r\n` repeated, `0` ends.
+///
+/// All cursor arithmetic is checked and oversized size-lines are rejected up
+/// front: a malicious `ffffffffffffff9c` size must land in the
+/// `malformed chunk size` / `chunked body ended mid-chunk` error family, never
+/// a wrapping slice panic (contract 082).
 fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    // Longest legitimate size line is `0` + padding: 16 hex digits address a
+    // 64-bit space, anything longer cannot be a chunk size.
+    const MAX_SIZE_DIGITS: usize = 16;
     let mut out = Vec::new();
     let mut cursor = 0_usize;
     loop {
@@ -206,28 +230,41 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
         };
         let size_line = String::from_utf8_lossy(&bytes[cursor..cursor + line_end]).into_owned();
         let size_text = size_line.split(';').next().unwrap_or_default().trim();
+        if size_text.len() > MAX_SIZE_DIGITS {
+            return Err(format!(
+                "malformed chunk size `{size_text}`: more than {MAX_SIZE_DIGITS} hex digits"
+            ));
+        }
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|e| format!("malformed chunk size `{size_text}`: {e}"))?;
-        cursor += line_end + 2;
+        let data_start = cursor
+            .checked_add(line_end)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| "chunked body ended mid-chunk".to_owned())?;
         if size == 0 {
             break;
         }
-        if cursor + size > bytes.len() {
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| "chunked body ended mid-chunk".to_owned())?;
+        if data_end > bytes.len() {
             return Err("chunked body ended mid-chunk".to_owned());
         }
-        out.extend_from_slice(&bytes[cursor..cursor + size]);
-        cursor += size;
+        out.extend_from_slice(&bytes[data_start..data_end]);
         // Skip the trailing CRLF after each chunk body.
-        if bytes[cursor..].starts_with(b"\r\n") {
-            cursor += 2;
-        }
+        cursor = data_end
+            .checked_add(2)
+            .filter(|next| next <= &bytes.len() && bytes[*next - 2..].starts_with(b"\r\n"))
+            .unwrap_or(data_end);
     }
     Ok(out)
 }
 
-/// Parses `http://host[:port]/path` into connect parts, including bracketed
-/// IPv6 literals.
-fn parse_url(url: &str) -> Result<(String, u16, String), String> {
+/// Parses `http://host[:port]/path` into `(connect host, port, request path,
+/// host_header)`. `host_header` is the original authority verbatim — explicit
+/// port and IPv6 brackets kept, no `:80` synthesized for portless authorities
+/// (RFC 9110 §7.2) — while `host`/`port` remain the connect parts.
+fn parse_url(url: &str) -> Result<(String, u16, String, String), String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("{url}: only http:// URLs are supported"))?;
@@ -238,10 +275,15 @@ fn parse_url(url: &str) -> Result<(String, u16, String), String> {
     // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
     if let Some(bracketed) = authority.strip_prefix('[') {
         if let Some((host, port)) = bracketed.split_once("]:") {
-            return Ok((host.to_owned(), parse_port(port, url)?, path));
+            return Ok((
+                host.to_owned(),
+                parse_port(port, url)?,
+                path,
+                authority.to_owned(),
+            ));
         }
         if let Some(host) = bracketed.strip_suffix(']') {
-            return Ok((host.to_owned(), 80, path));
+            return Ok((host.to_owned(), 80, path, authority.to_owned()));
         }
         return Err(format!("{url}: malformed host `{authority}`"));
     }
@@ -249,7 +291,7 @@ fn parse_url(url: &str) -> Result<(String, u16, String), String> {
         Some((host, port)) => (host.to_owned(), parse_port(port, url)?),
         None => (authority.to_owned(), 80),
     };
-    Ok((host, port, path))
+    Ok((host, port, path, authority.to_owned()))
 }
 
 /// Parses a port, surfacing a clear error instead of silently keeping the
@@ -421,6 +463,149 @@ mod tests {
                 !manifest.contains("reqwest"),
                 "{rel} must not depend on reqwest (plaintext single source only)"
             );
+        }
+    }
+
+    #[test]
+    fn test_chunked_oversize_size_rejected() {
+        // `cursor + size` wraps on this size under a naive check; the parser
+        // must answer with an error, never a panic (contract 082).
+        let malicious =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffff9c\r\ndata";
+        let error = parse_http_response(malicious).expect_err("oversize rejected");
+        assert!(
+            error.contains("malformed chunk size") || error.contains("mid-chunk"),
+            "lands in the chunked error family: {error}"
+        );
+    }
+
+    #[test]
+    fn test_chunked_size_boundary_family() {
+        // Table-driven family: every size line either reassembles or errors,
+        // and the family as a whole never panics (contract 082).
+        const BODY: &str = "hello";
+        let cases: &[(&str, Result<&str, &str>)] = &[
+            ("0", Ok("")),
+            ("5", Ok(BODY)),
+            ("fffffffffffffff", Err("mid-chunk")), // 15 digits parse; body far short of the size
+            ("ffffffffffffffff", Err("size family")),
+            ("10000000000000000", Err("size family")),
+            ("5;name=ext", Ok(BODY)),
+            ("xyz", Err("size family")),
+            ("9", Err("mid-chunk")),
+        ];
+        for (size_line, expected) in cases {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size_line}\r\n{BODY}\r\n0\r\n\r\n"
+            );
+            let parsed = parse_http_response(raw.as_bytes());
+            match expected {
+                Ok(want) => {
+                    let parsed = parsed.unwrap_or_else(|e| {
+                        panic!("size line `{size_line}` must reassemble, got: {e}")
+                    });
+                    assert_eq!(parsed.body, want.as_bytes(), "size line `{size_line}`");
+                }
+                Err(family) => {
+                    let error = parsed
+                        .err()
+                        .unwrap_or_else(|| panic!("size line `{size_line}` must error"));
+                    let in_family = error.contains("malformed chunk size")
+                        || error.contains("mid-chunk")
+                        || error.contains("mid-size-line");
+                    assert!(
+                        in_family,
+                        "size line `{size_line}` error in chunked family ({family}): {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_transfer_encoding_case_insensitive() {
+        // A proxy lowercasing header names must not smuggle chunk framing
+        // into the body: `header_value_contains` matches field names and
+        // token values case-insensitively (contract 082).
+        for head in [
+            "transfer-encoding: chunked",
+            "Transfer-Encoding: CHUNKED",
+            "Transfer-Encoding: gzip, chunked",
+            "TRANSFER-ENCODING: Chunked",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            let parsed = parse_http_response(raw.as_bytes())
+                .unwrap_or_else(|e| panic!("head `{head}` must parse: {e}"));
+            assert_eq!(parsed.body, b"hello", "head `{head}` reassembles chunked");
+        }
+    }
+
+    #[test]
+    fn test_no_case_sensitive_header_prefix_match() {
+        // Structural guard (contract 082): header decisions must go through
+        // case-insensitive matching, never a literal `starts_with("Name:")`
+        // prefix that misses lowercase headers from proxies.
+        let source = include_str!("http.rs");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !non_test.contains("starts_with(\"Transfer-Encoding:\")")
+                && !non_test.contains("starts_with(\"Content-Length:\")"),
+            "header matching must use header_value_contains, not literal prefixes"
+        );
+    }
+
+    #[test]
+    fn test_host_header_includes_port() {
+        // The Host header carries the authority verbatim, explicit port
+        // included (RFC 9110 §7.2): a recorded round trip proves the wire
+        // form (contract 082).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = vec![0_u8; 1024];
+            let read = stream.read(&mut seen).expect("reads request");
+            let request = String::from_utf8_lossy(&seen[..read]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            request
+        });
+        let response = request(
+            "GET",
+            &format!("http://{addr}/mcp"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect("round trip");
+        assert_eq!(response.status, 200);
+        let recorded = server.join().expect("server finishes");
+        let host_line = recorded
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+            .expect("Host header present");
+        assert_eq!(
+            host_line,
+            format!("Host: {addr}"),
+            "Host carries the authority with its explicit port"
+        );
+    }
+
+    #[test]
+    fn test_parse_url_authority_family() {
+        // Table-driven authority family: host_header is the authority
+        // verbatim — port kept, IPv6 brackets kept, no `:80` synthesized
+        // (contract 082).
+        let cases = [
+            ("http://example.com/x", "example.com"),
+            ("http://127.0.0.1:9090/x", "127.0.0.1:9090"),
+            ("http://[::1]:8080/x", "[::1]:8080"),
+            ("http://[::1]/x", "[::1]"),
+            ("http://host:80/x", "host:80"),
+        ];
+        for (url, want_header) in cases {
+            let (_, _, _, host_header) =
+                super::parse_url(url).unwrap_or_else(|e| panic!("`{url}` must parse: {e}"));
+            assert_eq!(host_header, want_header, "authority family for `{url}`");
         }
     }
 }

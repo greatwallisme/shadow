@@ -16,6 +16,11 @@ use tokio::sync::mpsc;
 use crate::error::McpError;
 use crate::protocol::{RpcNotification, RpcRequest, RpcResponse};
 
+// HTTP bounded-read caps consume the shadow-protocol single source
+// (contracts 081/086): no local `const MAX_*_BYTES` definitions may reappear.
+use shadow_protocol::http::MAX_BODY_BYTES as MAX_LINE_BYTES;
+use shadow_protocol::http::MAX_HEAD_BYTES;
+
 /// A transport that can issue JSON-RPC requests and return responses.
 pub trait JsonRpcTransport: Send + std::fmt::Debug {
     /// Sends one request and returns the response `result` (or an error).
@@ -384,23 +389,31 @@ impl SseTransport {
         server: &str,
         method: &str,
         params: Value,
+        budget: u32,
     ) -> Result<Value, McpError> {
         self.next_id += 1;
         let id = self.next_id;
-        let request = RpcRequest::new(id, method, Some(params.clone()));
+        let request = RpcRequest::new(id, method, Some(params));
         let body = serde_json::to_string(&request).map_err(|e| McpError::Transport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
         let _ = post_json(server, &self.message_url, &body).await?;
+        // The POST already went out: the request may have taken effect
+        // server-side, so it is NEVER re-POSTed. After a stream drop the
+        // reconnected stream is only watched for the matching id (the server
+        // may re-deliver the queued response); a fresh request is issued
+        // exclusively when the drop happened before this request's POST.
         loop {
             let Some((response_id, result)) = self.responses.recv().await else {
                 // The event stream dropped (NAT timeout / server restart).
-                // Requests in flight when the stream dropped are NOT retried
-                // (the POST may already have taken effect); instead the
-                // transport reconnects once and re-issues only THIS request,
-                // whose POST has not been sent yet on the new stream.
-                return self.reconnect_and_retry(server, method, params).await;
+                if budget == 0 {
+                    return Err(McpError::Transport {
+                        server: server.to_owned(),
+                        message: "event stream dropped mid-request; reconnect budget exhausted (POST already sent, not re-sent)".to_owned(),
+                    });
+                }
+                return self.reconnect_and_await(server, id, budget - 1).await;
             };
             if response_id != id {
                 continue;
@@ -412,14 +425,19 @@ impl SseTransport {
         }
     }
 
-    /// Rebuilds the connection (GET + endpoint event) and re-sends the
-    /// current request exactly once; a failed reconnect surfaces as a
-    /// transport error (no reconnect storm, contract 078).
-    async fn reconnect_and_retry(
+    /// Rebuilds the connection (GET + endpoint event) and watches the new
+    /// stream for the pending response `id` — the original POST is never
+    /// re-sent (it may already have taken effect server-side; a non-idempotent
+    /// tool would fire twice). Each request carries a reconnect budget of 1
+    /// (contract 083): one drop is recovered from, a second within the same
+    /// request exhausts the budget and errors out — no reconnect hot loop.
+    /// The re-delivery wait is bounded by [`RESPONSE_REDELIVERY_WINDOW`]:
+    /// a server that never re-delivers fails the request instead of hanging.
+    async fn reconnect_and_await(
         &mut self,
         server: &str,
-        method: &str,
-        params: Value,
+        id: u64,
+        budget: u32,
     ) -> Result<Value, McpError> {
         let reconnected = Self::connect_unbounded(server, &self.base_url)
             .await
@@ -441,9 +459,39 @@ impl SseTransport {
         // Keep id monotonic across reconnects so stale server-side ids are
         // never confused with fresh ones.
         self.next_id = self.next_id.max(next_id);
-        // Boxed: reconnect_and_retry re-enters request_once, and a recursive
-        // async fn needs indirection to have a finite future size.
-        Box::pin(self.request_once(server, method, params)).await
+        // Watch the reconnected stream for the pending id. Another drop
+        // within the same request exhausts the remaining budget.
+        let wait = async {
+            loop {
+                let Some((response_id, result)) = self.responses.recv().await else {
+                    return if budget == 0 {
+                        Err(McpError::Transport {
+                            server: server.to_owned(),
+                            message: "event stream dropped again mid-request; reconnect budget exhausted (POST already sent, not re-sent)".to_owned(),
+                        })
+                    } else {
+                        Box::pin(self.reconnect_and_await(server, id, budget - 1)).await
+                    };
+                };
+                if response_id != id {
+                    continue;
+                }
+                return result.map_err(|error| McpError::Transport {
+                    server: server.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        tokio::time::timeout(RESPONSE_REDELIVERY_WINDOW, wait)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!(
+                        "event stream dropped mid-request; reconnect budget exhausted (no response re-delivered within {RESPONSE_REDELIVERY_WINDOW:?})"
+                    ),
+                })
+            })
     }
 }
 
@@ -454,7 +502,9 @@ impl JsonRpcTransport for SseTransport {
         method: &'a str,
         params: Value,
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>> {
-        Box::pin(async move { self.request_once(server, method, params).await })
+        // Each request enters with its own reconnect budget of 1 (contract
+        // 083): one stream drop is recovered, a second errors out.
+        Box::pin(async move { self.request_once(server, method, params, 1).await })
     }
 
     fn notify<'a>(
@@ -495,10 +545,25 @@ fn extract_result(server: &str, text: &str) -> Result<Value, McpError> {
     })
 }
 
-/// Upper bound on an HTTP response head: a server streaming an endless head
-/// without the `\r\n\r\n` terminator must not grow client memory without
-/// limit (contract 078).
-const MAX_HEAD_BYTES: usize = 64 * 1024;
+// Upper bound on an HTTP response head: consumed from the protocol single
+// source at the top of this file (contracts 078/086).
+
+/// How long a reconnected SSE stream is watched for the re-delivery of a
+/// pending response before the request fails: the original POST was already
+/// sent (never re-sent), so this window is the only recovery path and must be
+/// bounded (contract 083).
+const RESPONSE_REDELIVERY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Test-visible alias for [`read_line_limited`]: the line cap is driven
+/// directly (the 16MB trickle over a socket is slow in CI; the bounded-read
+/// mechanism itself is what contract 086 pins).
+#[cfg(test)]
+pub(crate) async fn read_line_limited_for_test<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+) -> Result<Result<usize, String>, std::io::Error> {
+    read_line_limited(reader, buf).await
+}
 
 /// Test-visible alias for [`read_endpoint_event`] (private until contract
 /// 081 lifts the HTTP parsing into shadow-protocol).
@@ -558,16 +623,17 @@ async fn read_endpoint_event(
                 saw_data = true;
             }
         } else if trimmed.is_empty() && !data_line.is_empty() {
-            endpoint = Some(data_line.clone());
+            endpoint = Some(data_line);
             break;
         }
     }
     endpoint.ok_or_else(|| "server never sent an `endpoint` event".to_owned())
 }
 
-/// Upper bound on a single SSE/JSON-RPC line: a peer streaming an endless
-/// line without a newline must not grow client memory without limit.
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+// Upper bound on a single SSE/JSON-RPC line: the shared single-source body
+// cap from `shadow_protocol::http` (aliased at the top of this file) — a
+// "single HTTP response body/line" bounded-read family shares one constant
+// (contract 086; same value, same semantics, one source, no drift).
 
 /// Reads one newline-terminated line, erroring when a single line exceeds
 /// [`MAX_LINE_BYTES`] without a terminator. Only the bytes up to and including

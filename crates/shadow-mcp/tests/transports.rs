@@ -725,9 +725,13 @@ async fn test_sse_reconnects_after_stream_drop() {
         // The current SSE stream, if any. The notification handler drops it
         // to simulate the stream loss.
         let mut sse: Option<tokio::net::tcp::OwnedWriteHalf> = None;
-        // GET1, POST initialize, POST notification, POST tools/list (dead
-        // stream), GET2 (reconnect), POST tools/list retry.
-        for _ in 0..6 {
+        // A request whose POST arrived while the stream was dead: the server
+        // holds the response and re-delivers it on the next live stream
+        // (contract 083 semantics — the POST is never re-sent by the client).
+        let mut pending: Option<Value> = None;
+        // GET1, POST initialize, POST notification (drops stream), POST
+        // tools/list (queued as pending), GET2 (reconnect + re-delivery).
+        for _ in 0..5 {
             let (stream, _) = listener.accept().await.expect("accepts");
             let (mut read, mut write) = stream.into_split();
             let mut head = Vec::new();
@@ -745,6 +749,13 @@ async fn test_sse_reconnects_after_stream_drop() {
                     )
                     .await;
                 let _ = write.flush().await;
+                // Re-deliver a queued response onto the fresh stream.
+                if let Some(frame) = pending.take() {
+                    let _ = write
+                        .write_all(format!("data: {frame}\n\n").as_bytes())
+                        .await;
+                    let _ = write.flush().await;
+                }
                 sse = Some(write);
                 continue;
             }
@@ -759,9 +770,10 @@ async fn test_sse_reconnects_after_stream_drop() {
             read.read_exact(&mut body).await.expect("reads body");
             let request: Value = serde_json::from_slice(&body).expect("body parses");
             let has_id = request.get("id").is_some();
-            if let (Some(stream), Some(id)) = (sse.as_mut(), request.get("id")) {
+            if let Some(id) = request.get("id") {
                 // A request with an id gets its response frame pushed onto
-                // the live stream, echoing the request's own id.
+                // the live stream, echoing the request's own id — or queued
+                // as pending when the stream is dead.
                 let method = request
                     .get("method")
                     .and_then(Value::as_str)
@@ -774,10 +786,15 @@ async fn test_sse_reconnects_after_stream_drop() {
                                       "inputSchema": {"type": "object" }}]})
                 };
                 let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
-                let _ = stream
-                    .write_all(format!("data: {frame}\n\n").as_bytes())
-                    .await;
-                let _ = stream.flush().await;
+                match sse.as_mut() {
+                    Some(stream) => {
+                        let _ = stream
+                            .write_all(format!("data: {frame}\n\n").as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                    None => pending = Some(frame),
+                }
             }
             if !has_id {
                 // The notification ends the handshake: drop the stream to
@@ -806,5 +823,192 @@ async fn test_sse_reconnects_after_stream_drop() {
         .expect("reconnect completes in time")
         .expect("the retried request succeeds after reconnect");
     assert_eq!(tools.len(), 1);
+    server.await.expect("server scenario finished");
+}
+
+#[tokio::test]
+async fn test_sse_reconnect_budget_exhausted() {
+    // A server that accepts every GET, emits the endpoint event, then drops
+    // the stream immediately (a drop loop): the client must NOT spin
+    // connect→POST→GET→drop forever. Each request carries a reconnect budget
+    // of 1 (contract 083) — the budget exhausts and the error names the
+    // family, and the already-sent POST is never re-sent (POST count == 1).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_clone = Arc::clone(&posts);
+    let server = tokio::spawn(async move {
+        let posts = posts_clone;
+        // GET1 (connect) + POST tools/list + GET2 (the one reconnect) = 3
+        // connections; the listener closes after that, so a hot loop would
+        // fail loudly on accept instead of spinning silently.
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            let (mut read, mut write) = stream.into_split();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                read.read_exact(&mut byte).await.expect("reads head");
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8_lossy(&head).into_owned();
+            if head_text.starts_with("GET") {
+                // Emit the endpoint event, then drop the stream at once.
+                let _ = write
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+                    )
+                    .await;
+                let _ = write.flush().await;
+                drop(write);
+                continue;
+            }
+            // POST: consume the body, count it, answer 202.
+            let length = head_text
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0_u8; length];
+            read.read_exact(&mut body).await.expect("reads body");
+            posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let config = McpServerConfig::http("loopy", TransportKind::Sse, format!("http://{addr}/sse"));
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), client.list_tools())
+        .await
+        .expect("the budget exhausts in time")
+        .expect_err("the drop loop surfaces as an error");
+    let message = error.to_string();
+    assert!(
+        message.contains("event stream dropped"),
+        "keeps the `event stream dropped` family: {message}"
+    );
+    assert!(
+        message.contains("reconnect budget exhausted"),
+        "names the exhausted budget: {message}"
+    );
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the already-sent POST is never re-sent"
+    );
+    server.await.expect("server scenario finished");
+}
+
+#[tokio::test]
+async fn test_sse_no_duplicate_post_after_reconnect() {
+    // The POST side-effect discipline (contract 083): after a stream drop
+    // the reconnected stream is watched for the re-delivered response; the
+    // same request is never POSTed twice (a non-idempotent tool must not
+    // fire twice). Same scenario shape as the 078 stream-drop test, plus an
+    // explicit POST counter.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let posts_clone = Arc::clone(&posts);
+    let server = tokio::spawn(async move {
+        let posts = posts_clone;
+        let mut sse: Option<tokio::net::tcp::OwnedWriteHalf> = None;
+        let mut pending: Option<Value> = None;
+        // GET1, POST initialize, POST notification (drops stream), POST
+        // tools/list (queued), GET2 (reconnect + re-delivery).
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            let (mut read, mut write) = stream.into_split();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                read.read_exact(&mut byte).await.expect("reads head");
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8_lossy(&head).into_owned();
+            if head_text.starts_with("GET") {
+                let _ = write
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+                    )
+                    .await;
+                let _ = write.flush().await;
+                if let Some(frame) = pending.take() {
+                    let _ = write
+                        .write_all(format!("data: {frame}\n\n").as_bytes())
+                        .await;
+                    let _ = write.flush().await;
+                }
+                sse = Some(write);
+                continue;
+            }
+            let length = head_text
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0_u8; length];
+            read.read_exact(&mut body).await.expect("reads body");
+            posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let request: Value = serde_json::from_slice(&body).expect("body parses");
+            let has_id = request.get("id").is_some();
+            if let Some(id) = request.get("id") {
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let result = if method == "initialize" {
+                    json!({"protocolVersion": "2024-11-05", "capabilities": {},
+                           "serverInfo": {"name": "flaky", "version": "1"}})
+                } else {
+                    json!({"tools": [{"name": "echo_tool", "description": "echo",
+                                      "inputSchema": {"type": "object" }}]})
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                match sse.as_mut() {
+                    Some(stream) => {
+                        let _ = stream
+                            .write_all(format!("data: {frame}\n\n").as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                    None => pending = Some(frame),
+                }
+            }
+            if !has_id {
+                sse = None;
+            }
+            let _ = write
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http("flaky", TransportKind::Sse, format!("http://{addr}/sse"));
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    client.initialize().await.expect("initializes on stream 1");
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(10), client.list_tools())
+        .await
+        .expect("reconnect completes in time")
+        .expect("the re-delivered response is consumed");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        posts.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "initialize + notification + tools/list — exactly one POST per exchange, no duplicate POST after reconnect"
+    );
     server.await.expect("server scenario finished");
 }

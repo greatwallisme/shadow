@@ -94,6 +94,9 @@ pub struct OpenAIProviderConfig {
     pub thinking: bool,
     /// Per-request timeout.
     pub request_timeout: Duration,
+    /// Idle threshold after which a streaming response with no chunks is
+    /// considered dead (crate-level single source, contract 084).
+    pub stream_idle_timeout: Duration,
 }
 
 impl OpenAIProviderConfig {
@@ -108,6 +111,7 @@ impl OpenAIProviderConfig {
             fast: false,
             thinking: false,
             request_timeout: REQUEST_TIMEOUT,
+            stream_idle_timeout: crate::STREAM_IDLE_TIMEOUT,
         }
     }
 
@@ -136,6 +140,13 @@ impl OpenAIProviderConfig {
     #[must_use]
     pub fn thinking(mut self) -> Self {
         self.thinking = true;
+        self
+    }
+
+    /// Overrides the stream idle timeout (tests / self-hosted endpoints).
+    #[must_use]
+    pub fn stream_idle_timeout(mut self, idle: Duration) -> Self {
+        self.stream_idle_timeout = idle;
         self
     }
 }
@@ -375,7 +386,8 @@ impl Provider for OpenAIProvider {
             self.record_success();
             let bytes = response.bytes_stream();
             let sse = sse::parse_sse(bytes);
-            let streaming: Streaming = Box::pin(sse);
+            let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+            let streaming: Streaming = Box::pin(stream);
             Ok(streaming)
         })
     }
@@ -827,7 +839,7 @@ mod tests {
         let first = provider.stream_chat(mock_request()).await;
         assert!(first.is_err(), "sustained 503 fails");
         // The breaker is open now: the next call is rejected up front, before
-        // any connection (the stub server only serves 5 connections).
+        // any connection (the test server only serves 5 connections).
         let second = provider.stream_chat(mock_request()).await;
         assert!(
             matches!(second, Err(crate::error::ProviderError::CircuitOpen)),

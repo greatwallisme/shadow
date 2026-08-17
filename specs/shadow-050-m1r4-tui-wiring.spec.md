@@ -54,7 +54,7 @@ EnterAlternateScreen + TrueColor 且只查 stdin/stdout is_terminal，忽略 TER
     层级: 集成
   假设 提供脚本化 provider
   当 在交互模式输入 prompt 并提交
-  那么 模型收到事件并渲染流式回复（非静态空屏）
+  那么 模型收到事件并在 stdout 渲染流式回复（非静态空屏）
 
 ### Rule: env-negotiation-active — 终端协商接线
 
@@ -99,7 +99,7 @@ EnterAlternateScreen + TrueColor 且只查 stdin/stdout is_terminal，忽略 TER
   测试:
     过滤: test_text_buffer_keeps_interior_blank_lines
     层级: 单元
-  当 push_delta("First\n\nSecond")
+  当 `TextBuffer` push_delta("First\n\nSecond")
   那么 缓冲含空行，渲染为两段隔开
 
 场景: TextDelta 按 index 排序

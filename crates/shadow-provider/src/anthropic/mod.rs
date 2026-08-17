@@ -22,7 +22,8 @@ use crate::provider::{ChatRequest, Provider, Streaming};
 pub use crate::capability::MIN_CACHEABLE_TOKENS;
 /// Default request timeout for the Messages API (shared reliability constant).
 pub use crate::capability::REQUEST_TIMEOUT;
-/// Default stream idle timeout.
+/// Default stream idle timeout (Anthropic uses a longer window than the
+/// crate default; the wrapper itself is the shared crate-level source).
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
@@ -490,7 +491,8 @@ impl Provider for AnthropicProvider {
             let response = self.attempt_once(&body).await?;
             let bytes = response.bytes_stream();
             let sse = sse::parse_sse(bytes);
-            let streaming: Streaming = Box::pin(sse);
+            let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+            let streaming: Streaming = Box::pin(stream);
             Ok(streaming)
         })
     }

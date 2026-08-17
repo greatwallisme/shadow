@@ -313,18 +313,36 @@ fn reload_cmd() -> ExitCode {
     let (skills, errors) =
         shadow_skills::SkillLoader::new(&cwd, skills_global_dir(), trusted).discover();
     for error in &errors {
-        err_out(format!("shadow: skill rejected: {error}"));
+        // Discovery distinguishes two families: parse rejection (invalid
+        // frontmatter) and unreadable manifests (exists but IO-failed). Both
+        // surface on stderr with the `shadow: skill` prefix family —
+        // neither is silently dropped (contract 086).
+        if let Some((path, detail)) = error.split_once(": unreadable: ") {
+            err_out(format!("shadow: skill unreadable: {path}: {detail}"));
+        } else {
+            err_out(format!("shadow: skill rejected: {error}"));
+        }
     }
-    let candidates = skills
-        .iter()
-        .map(|skill| {
-            // The candidate feeds `reload_skills`, which re-parses the FULL
-            // document (frontmatter included); passing the stripped body
-            // would fail every skill with "missing frontmatter".
-            let content = std::fs::read_to_string(&skill.source_path).unwrap_or_default();
-            (skill.source_path.clone(), content)
-        })
-        .collect::<Vec<_>>();
+    // The candidate feeds `reload_skills`, which re-parses the FULL document
+    // (frontmatter included); passing the stripped body would fail every
+    // skill with "missing frontmatter". A skill that cannot be READ after
+    // discovery (permissions changed, TOCTOU disappearance) is reported and
+    // SKIPPED — an empty-string fingerprint must not pollute the persisted
+    // baseline (contract 086); the file rejoins the diff once readable again.
+    let mut unreadable = false;
+    let mut candidates = Vec::with_capacity(skills.len());
+    for skill in &skills {
+        match std::fs::read_to_string(&skill.source_path) {
+            Ok(content) => candidates.push((skill.source_path.clone(), content)),
+            Err(e) => {
+                unreadable = true;
+                err_out(format!(
+                    "shadow: skill unreadable: {}: {e}",
+                    skill.source_path.display()
+                ));
+            }
+        }
+    }
     let old_entries = read_reload_baseline(&cwd);
     match shadow_config::reload::reload_skills(&old_entries, &candidates) {
         Ok((new_entries, report)) => {
@@ -339,7 +357,7 @@ fn reload_cmd() -> ExitCode {
                 ));
             }
             out("config reloaded");
-            if errors.is_empty() {
+            if errors.is_empty() && !unreadable {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

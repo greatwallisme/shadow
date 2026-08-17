@@ -90,12 +90,13 @@
 | R7 | 2026-08-17 | 13 findings（3 HIGH 正确性/安全 + 2 接线 + 8 效率）→ 10 修复合约 063–072 **全部实现闭环**（76 场景 10/10 lifecycle PASS，740 tests 零警告） | 063–072 |
 | R8 | 2026-08-17 | 6 findings（1 HIGH + 1 MEDIUM + 4 LOW）→ 4 修复合约 073–076 **全部实现闭环**（37 场景 4/4 lifecycle PASS，779 tests 零警告） | 073–076 |
 
-### M2 代码评审修复轮次（R1，合约 082 前序 = shadow-077–081）
+### M2 代码评审修复轮次（R2，合约 087 前序 = shadow-077–086）
 
 | 轮次 | 日期 | 处置 | 修复合约 |
 | --- | --- | --- | --- |
 | R1 | 2026-08-17 | M2 全量 max 评审（2 finder + 主循环内联全验证）：16 CONFIRMED（3 HIGH lua 信任边界 + 12 MEDIUM 信任/tier 不对称 + 1 Reuse）→ 5 份类级修复合约已起草（lint 100% 零警告，**待实现**）；3 项「零消费者」判定为合约边界内延迟接线（REFUTED，非缺陷） | 077–081 |
 | R1-fix | 2026-08-17 | 5 份修复合约**全部实现闭环**：52 场景 5/5 lifecycle PASS（077 11/11、078 10/10、079 11/11、080 12/12、081 8/8），全 workspace 821 tests / clippy / fmt 零警告（新增 42 tests） | 077–081 |
+| R2 | 2026-08-17 | M2 二轮 max 评审（1 finder agent + 主循环内联全验证，靶标=ad9952c R1 修复代码自身 + M2 全量 scope）：10 findings（6 正确性 + 4 cleanup）上报；finder agent 7 候选经内联实证 4 REFUTED / 3 存活低阶合并入 10 项；主题=**R1 修复自身回归**（081 单源三缺陷：chunked 溢出 panic/TE 大小写/Host 端口；078 SSE 重连无上限；079 rewake 阻塞化；080 OpenAI 漏 idle timeout——anthropic 同病同修）；顺手清零 shadow-050 历史遗留 2 WARN → 5 份类级修复合约起草（lint 100% 零警告，**待实现**） | 082–086 |
 
 M2 R1 修复合约全部为**类级约束**（沿 M1 R6-R8 纪律）：077 lua 插件信任硬化（3 HIGH：`env.get` 凭证外泄 → 白名单 + `SecurityKeyPolicy` 单源反向排除；`run_with_timeout(-1)` 零钳位挂死 VM → 超时下限回退沙箱上限；Lua 工具撞名劫持内建 → `register_extension` 冲突守卫单源，mcp 内联判重迁入）；078 MCP 传输生命周期（`notifications/initialized` 缺失 → `RpcNotification` 协议面；stdio 子进程孤儿 → kill_on_drop+Drop；手写 HTTP 无状态码/chunked/上限 → `parse_http_response` 单源 + 16MB 封顶；SSE 断流永久失效 → 单次重连）；079 hooks 决策语义（http hook 决策不可达 → status 与 body 分离；`stop` 可被否决 → `allowed_decisions` 事件×决策表驱动单源；asyncRewake 折叠 → rewake 记录上浮；env_clear 无 PATH → PATH/SYSTEMROOT 种子；超时 kill 不达孙进程 → 进程组 kill 对齐 lua）；080 config/provider 可靠性（Config derive(Debug) 泄明文密钥 → 手写 Debug 经 `redact_security` 三面同源；OpenAI 零重试零熔断 → `backoff.rs` 提升共享；`/reload` 自比空转 → `.shadow/reload-fingerprints.json` 持久化基线；skills 信任门硬编码 true → `project_trusted()` 真实消费；effort max→"max" 400 → 饱和映射 high）；081 跨 crate HTTP 单源（mcp/hooks/lua 三份手写最小 HTTP 客户端 → `shadow-protocol/src/http.rs` 单源 + 结构守卫封死第四份，reqwest 不引入三 crate）。
 

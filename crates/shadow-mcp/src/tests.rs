@@ -88,6 +88,23 @@ async fn test_sse_head_bounded() {
 }
 
 #[tokio::test]
+async fn test_sse_line_bounded() {
+    // A peer trickling an endless single line (no newline) must trip the
+    // 16MB line cap — the single-source MAX_BODY_BYTES alias (contract 086:
+    // same value as the response-body cap, one protocol source) — instead of
+    // growing client memory without limit. Driven through the line reader
+    // directly with an in-memory stream of 16MB + 1 unterminated bytes.
+    let oversized = vec![b'x'; 16 * 1024 * 1024 + 1];
+    let mut reader = tokio::io::BufReader::new(oversized.as_slice());
+    let mut line = String::new();
+    let outcome = crate::transport::read_line_limited_for_test(&mut reader, &mut line)
+        .await
+        .expect("no io error on an in-memory stream");
+    let error = outcome.expect_err("the unterminated oversized line hits the cap");
+    assert!(error.contains("exceeded"), "names the line cap: {error}");
+}
+
+#[tokio::test]
 async fn test_sse_reconnect_failure_bounded() {
     // After a stream drop, exactly one reconnect is attempted; when the
     // re-established GET cannot deliver an endpoint event the error surfaces
@@ -167,4 +184,80 @@ fn test_parse_http_response_delimiting_precedence() {
     let read_to_close = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
     let parsed = shadow_protocol::http::parse_http_response(read_to_close).expect("parses");
     assert_eq!(parsed.body, b"hello", "no delimiter: read to close");
+}
+
+#[test]
+fn test_http_consts_single_source() {
+    // Structural guard (contract 086): the local HTTP cap definitions are
+    // GONE — the head cap and the line cap both consume the
+    // shadow_protocol::http single source. A re-introduced `const MAX_*`
+    // would drift from the protocol source the day one side is tuned.
+    let source = include_str!("transport.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("const MAX_HEAD_BYTES"),
+        "MAX_HEAD_BYTES must be consumed from shadow_protocol::http, not defined locally"
+    );
+    assert!(
+        !non_test.contains("const MAX_LINE_BYTES"),
+        "MAX_LINE_BYTES must be consumed from shadow_protocol::http, not defined locally"
+    );
+    assert!(
+        non_test.contains("use shadow_protocol::http::MAX_HEAD_BYTES"),
+        "the head cap references the protocol single source"
+    );
+    assert!(
+        non_test.contains("use shadow_protocol::http::MAX_BODY_BYTES as MAX_LINE_BYTES"),
+        "the line cap references the protocol single source"
+    );
+}
+
+#[test]
+fn test_sse_reconnect_budget_single_source() {
+    // Structural guard (contract 083): every SseTransport request/reconnect
+    // method must carry a budget parameter — a recursive request/reconnect
+    // pair without a budget is the unbounded reconnect loop this contract
+    // closes. Scans method signatures, not bodies.
+    let source = include_str!("transport.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    // Slice out the `impl SseTransport` block (up to the next top-level
+    // `impl ` / end), then accumulate each multi-line `fn` signature.
+    let impl_block = non_test
+        .split("impl SseTransport")
+        .nth(1)
+        .and_then(|rest| rest.split("\nimpl ").next())
+        .unwrap_or("");
+    let mut offenders: Vec<String> = Vec::new();
+    let mut signature = String::new();
+    for line in impl_block.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("async fn ") || trimmed.starts_with("fn ") {
+            signature = trimmed.to_owned();
+        } else if !signature.is_empty() {
+            signature.push(' ');
+            signature.push_str(trimmed);
+        } else {
+            continue;
+        }
+        if !signature.contains(')') {
+            continue; // signature still spanning lines
+        }
+        let is_request_path =
+            signature.contains("fn request_once") || signature.contains("fn reconnect_");
+        if is_request_path && !signature.contains("budget") {
+            offenders.push(
+                signature
+                    .split('(')
+                    .next()
+                    .unwrap_or(&signature)
+                    .trim_start_matches("async fn ")
+                    .to_owned(),
+            );
+        }
+        signature.clear();
+    }
+    assert!(
+        offenders.is_empty(),
+        "SseTransport request/reconnect methods without a budget parameter: {offenders:?} (contract 083: every reconnect-capable path carries the budget)"
+    );
 }

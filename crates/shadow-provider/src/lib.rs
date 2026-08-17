@@ -33,10 +33,224 @@ pub use provider::{
     ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming, ToolCall, ToolCallFunction,
 };
 
+use futures::StreamExt as _;
+
+/// Default stream idle timeout: a stream delivering no chunk within this
+/// window is considered dead and ends with an error instead of stalling the
+/// turn forever. Crate-level single source for every chat adapter (HLD §7
+/// reliability-constant symmetry, contract 084); adapters with their own
+/// policy (Anthropic uses a longer window) override the default in their
+/// config, never by re-implementing the wrapper.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ends the stream with an error when no chunk arrives within `idle`.
+///
+/// Shared wrapper for every adapter's `stream_chat` tail: a connection that
+/// stays open but stops delivering bytes (proxy hang, half-dead upstream)
+/// must surface as an error within `idle`, not stall the agent loop forever.
+/// The error is the DeepSeek-established mapping (`Upstream` with the
+/// `stream idle timeout` message family — a half-dead network is not a
+/// synthesizable `reqwest::Error`), produced in this one place for all
+/// three adapters (contract 084).
+pub fn with_idle_timeout<S>(
+    stream: S,
+    idle: std::time::Duration,
+) -> impl futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send
+where
+    S: futures::Stream<Item = Result<ProviderChunk, ProviderError>> + Send + 'static,
+{
+    let pinned = Box::pin(stream);
+    futures::stream::unfold(
+        (pinned, idle, true),
+        |(mut stream, idle, running)| async move {
+            if !running {
+                return None;
+            }
+            match tokio::time::timeout(idle, stream.next()).await {
+                Ok(Some(item)) => Some((item, (stream, idle, true))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(ProviderError::Upstream {
+                        status: 0,
+                        message: "stream idle timeout".to_owned(),
+                    }),
+                    (stream, idle, false),
+                )),
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::provider::Provider;
     use futures::StreamExt;
+
+    #[test]
+    fn test_openai_stream_idle_timeout_default() {
+        // The new field defaults to the crate-level shared constant: three
+        // adapters, one value (contract 084).
+        let config = crate::openai::OpenAIProviderConfig::new("gpt-5");
+        assert_eq!(config.stream_idle_timeout, crate::STREAM_IDLE_TIMEOUT);
+        assert_eq!(
+            crate::deepseek::DeepSeekConfig::new("m").stream_idle_timeout,
+            crate::STREAM_IDLE_TIMEOUT
+        );
+    }
+
+    /// Binds an ephemeral port and serves `connections` requests, each with
+    /// response headers written and then the stream hanging forever (no body
+    /// bytes): the connection stays open but delivers nothing. Each
+    /// connection hangs on its own thread so concurrent requests (e.g. the
+    /// Anthropic warm-up plus the real request) are served in parallel.
+    fn serve_hanging_headers(connections: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..connections {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                handlers.push(std::thread::spawn(move || {
+                    let mut buf = [0_u8; 8192];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    );
+                    // Hold the connection open without sending any body bytes.
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                }));
+            }
+            for handler in handlers {
+                handler.join().expect("per-connection handler joins");
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Drives one provider against a hanging-headers endpoint and asserts the
+    /// family invariants: the stream ends with an Upstream-family error
+    /// carrying the `idle` semantics within the time budget.
+    async fn assert_idle_ends_stream(
+        provider: &dyn crate::provider::Provider,
+        request: &crate::ChatRequest,
+        budget: std::time::Duration,
+        label: &str,
+    ) {
+        use std::time::Instant;
+        let started = Instant::now();
+        let mut stream = provider
+            .stream_chat(request.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{label} stream starts (headers arrived): {e}"));
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                error = Some(e);
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < budget,
+            "{label} idle ends within the budget"
+        );
+        let error = error.unwrap_or_else(|| panic!("{label} stalled stream ends with an error"));
+        assert!(
+            matches!(error, crate::ProviderError::Upstream { .. }),
+            "{label} idle error stays in the Upstream family (deepseek-established mapping): {error:?}"
+        );
+        assert!(
+            error.to_string().contains("idle"),
+            "{label} idle error carries the `idle` semantics: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_idle_timeout_family() {
+        // Family table (contract 084): every adapter's stream_chat tail goes
+        // through the shared with_idle_timeout wrapper — a connection that
+        // accepts the request, sends headers, then stops delivering bytes
+        // must end the stream with an error within the configured window on
+        // all three adapters, never stall the turn forever.
+        use crate::credential::Secret;
+        use std::time::Duration;
+
+        let idle = Duration::from_millis(200);
+        let budget = Duration::from_secs(2);
+        let request = crate::ChatRequest {
+            model: "m".to_owned(),
+            messages: vec![crate::ChatMessage::text("user", "hi")],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+        };
+
+        // deepseek: one connection.
+        let (base, handle) = serve_hanging_headers(1);
+        let deepseek = crate::deepseek::DeepSeekProvider::with_credential(
+            crate::deepseek::DeepSeekConfig {
+                base_url: base,
+                stream_idle_timeout: idle,
+                ..crate::deepseek::DeepSeekConfig::new("deepseek-v4-flash")
+            },
+            Secret::new("k".to_owned()),
+        );
+        assert_idle_ends_stream(&deepseek, &request, budget, "deepseek").await;
+        handle.join().expect("deepseek server joins");
+
+        // openai: one connection.
+        let (base, handle) = serve_hanging_headers(1);
+        let openai = crate::openai::OpenAIProvider::with_credential(
+            crate::openai::OpenAIProviderConfig::new("gpt-5")
+                .base_url(base)
+                .stream_idle_timeout(idle),
+            Secret::new("k".to_owned()),
+        );
+        assert_idle_ends_stream(&openai, &request, budget, "openai").await;
+        handle.join().expect("openai server joins");
+
+        // anthropic: the first connection is the warm-up, the second is the
+        // real request; both hang after headers.
+        let (base, handle) = serve_hanging_headers(2);
+        let anthropic = crate::anthropic::AnthropicProvider::with_credential(
+            crate::anthropic::AnthropicConfig {
+                base_url: base,
+                stream_idle_timeout: idle,
+                ..crate::anthropic::AnthropicConfig::claude_sonnet()
+            },
+            Secret::new("k".to_owned()),
+        );
+        assert_idle_ends_stream(&anthropic, &request, budget, "anthropic").await;
+        handle.join().expect("anthropic server joins");
+    }
+
+    #[test]
+    fn test_idle_timeout_family_guard() {
+        // Structural guard (contract 084): every adapter's stream_chat tail
+        // wraps its SSE stream in the shared with_idle_timeout — a bare
+        // `parse_sse` tail re-opens the "stream never errors, never yields"
+        // defect this contract closes.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let mut missing = Vec::new();
+        for rel in [
+            "crates/shadow-provider/src/deepseek/mod.rs",
+            "crates/shadow-provider/src/openai/mod.rs",
+            "crates/shadow-provider/src/anthropic/mod.rs",
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            if !non_test.contains("with_idle_timeout") {
+                missing.push(rel.to_owned());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "adapters missing the with_idle_timeout wrapper: {missing:?} — every stream_chat tail must consume the shared wrapper"
+        );
+    }
 
     #[test]
     fn test_no_responses_api() {
