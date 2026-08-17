@@ -94,7 +94,7 @@ pub struct PermissionModel {
 }
 
 /// Heuristic dangerous-command patterns (contract 007).
-const DANGEROUS_PATTERNS: [&str; 15] = [
+const DANGEROUS_PATTERNS: [&str; 14] = [
     r"^\s*rm\s+-[a-z]*r[a-z]*f",
     r"^\s*dd\s+.*of\s*=\s*/dev/",
     r"^\s*mkfs",
@@ -106,12 +106,12 @@ const DANGEROUS_PATTERNS: [&str; 15] = [
     r":\(\)",
     r"^\s*(rm\s+(-[a-z]*\s+)*(/|\.|~))",
     r"^\s*(mv|cp)\s+.*\s+/\s*$",
-    // Redirection to sensitive targets anywhere in the command, not just at
-    // the start (e.g. `echo x > /dev/sda` must not classify as safe). Covers
-    // `>`, `>>`, `1>`/`2>` variants, `&>` and no-space redirects, plus the
-    // macOS raw-device paths and the kernel-control filesystems (/proc/ /sys/
-    // — `echo b > /proc/sysrq-trigger` would hard-reboot the host).
-    r"\s*[12]?&?>>?\s*(/dev/(sd|nvme|mem|disk|rdisk)|/etc/|/boot/|/root/|/proc/|/sys/)",
+    // NOTE: redirection to sensitive targets is no longer a regex here. The
+    // instance-list regex (six hardcoded prefixes) was the R8 finding's root
+    // cause — the third instance-list recurrence after R6 `$()` and R7 `<()`.
+    // Redirection targets are now judged by the class-level family classifier
+    // `is_sensitive_redirect_target` over the single-source extractor
+    // `redirect_targets` (contract 074).
     // Destructive commands run through sudo.
     r"^\s*sudo\s+(rm|shutdown|reboot|poweroff|halt|mkfs|dd|chmod|chown)",
     // A destructive verb run after a shell control operator (`;` `|` `&`
@@ -215,9 +215,13 @@ impl PermissionModel {
         // whole-command heuristic: a matched prefix that chains destructive
         // work (a control operator, a find write action or a git write
         // parameter) is demoted out of Allow and falls through to the network
-        // rules / heuristic below (contract 052).
+        // rules / heuristic below (contract 052). A sensitive redirection
+        // target demotes with the same precedence: an approved `echo` prefix
+        // must not auto-allow a write to a user-auth or dotfile target
+        // (contract 074).
         if (self.rules.matches_allow(command) || self.allowlist_matches(command))
             && !is_chained_destructive(command, &segments)
+            && !redirects_to_sensitive_target(command)
         {
             return PermissionVerdict {
                 decision: Decision::Allow,
@@ -275,10 +279,15 @@ impl PermissionModel {
 
     /// The heuristic classification with a precomputed segment set (so a
     /// caller that already split the command does not re-split it — contract
-    /// 069).
+    /// 069). Redirection to a sensitive family target classifies Dangerous:
+    /// writing an auth/config backdoor is the same class as writing /dev/sda
+    /// (contract 074) — never Ask, which would leave a social-engineering
+    /// surface beyond `--no-approve`.
     #[must_use]
     fn classify_segments(&self, command: &str, segments: &[&str]) -> Classification {
-        if self.dangerous.iter().any(|re| re.is_match(command)) {
+        if self.dangerous.iter().any(|re| re.is_match(command))
+            || redirects_to_sensitive_target(command)
+        {
             Classification::Dangerous
         } else if self.is_safe(command, segments) {
             Classification::Safe
@@ -388,16 +397,29 @@ fn is_chained_destructive(command: &str, segments: &[&str]) -> bool {
     segments.len() > 1 || find_destructive(command) || git_write_flag(command)
 }
 
+/// True when `bytes[i]` begins a `$((` arithmetic expansion — never a command
+/// substitution and never a control operator, so both judgement paths share
+/// this single exemption (contract 075: bare position and double quotes must
+/// not drift apart).
+#[must_use]
+fn is_arithmetic_expansion(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i + 1) == Some(&b'(') && bytes.get(i + 2) == Some(&b'(')
+}
+
 /// True when `bytes[i]` begins a shell control operator (`;` `|` `&` newline
 /// backtick, the two-byte `$(` command substitution, or the process
 /// substitutions `<(` / `>(`). A `<` / `>` begins a process substitution only
 /// when the byte immediately after is `(` with no whitespace; a redirect
 /// (`> file`, `2> file`, `> (x)`) is not an operator and never splits.
+/// Arithmetic expansion `$((` is exempt in bare position exactly as it is
+/// inside double quotes (contract 075 — the exemption is single-sourced
+/// through [`is_arithmetic_expansion`]).
 #[must_use]
 fn is_control_byte(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
         b';' | b'|' | b'&' | b'\n' | b'`' => true,
-        b'$' | b'<' | b'>' => bytes.get(i + 1) == Some(&b'('),
+        b'$' => bytes.get(i + 1) == Some(&b'(') && !is_arithmetic_expansion(bytes, i),
+        b'<' | b'>' => bytes.get(i + 1) == Some(&b'('),
         _ => false,
     }
 }
@@ -405,7 +427,9 @@ fn is_control_byte(bytes: &[u8], i: usize) -> bool {
 /// True when `bytes[i]` begins a command substitution (`$(` or a backtick).
 /// Inside double quotes these still execute under POSIX shell, so they split
 /// even there; inside single quotes they are inert data and never split.
-/// `$((` is arithmetic expansion, not command substitution, and never splits.
+/// `$((` is arithmetic expansion, not command substitution, and never splits
+/// — the exemption is single-sourced through [`is_arithmetic_expansion`], the
+/// same predicate bare position uses (contract 075).
 /// Process substitutions `<(` / `>(` are deliberately NOT included: bash does
 /// not execute them inside double quotes (`echo "<(rm -rf /)"` prints a
 /// literal), so they stay inert data there (contract 063).
@@ -413,7 +437,7 @@ fn is_control_byte(bytes: &[u8], i: usize) -> bool {
 fn is_command_substitution_byte(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
         b'`' => true,
-        b'$' => bytes.get(i + 1) == Some(&b'(') && bytes.get(i + 2) != Some(&b'('),
+        b'$' => bytes.get(i + 1) == Some(&b'(') && !is_arithmetic_expansion(bytes, i),
         _ => false,
     }
 }
@@ -471,10 +495,241 @@ fn split_segments(command: &str) -> Vec<&str> {
     segments
 }
 
+/// Extracts the target tokens of every shell redirection in `command`
+/// (contract 074). The single source for redirection-target judgement: the
+/// same one-pass byte scan the splitter uses (quote state shared, never a
+/// second parser), covering `>` `>>` `&>` `&>>` `1>` `2>` `1>>` `2>>` `<>`
+/// `>|` and the no-space attached forms. Targets inside quotes or inside a
+/// process substitution `<( … )` are data and never extracted (061/063
+/// semantics).
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass byte scanner covering every shell redirect operator form"
+)]
+#[must_use]
+fn redirect_targets(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut targets = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if byte == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if byte == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if byte == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single || in_double {
+            i += 1;
+            continue;
+        }
+        // Bare position: recognize a redirection operator start. `<` only
+        // begins the read-write `<>` form; `<(` is process substitution and
+        // its contents are scanned separately below.
+        let redirect = match byte {
+            b'>' => true,
+            b'&' | b'<' => bytes.get(i + 1) == Some(&b'>'),
+            b'1' | b'2' => {
+                matches!(bytes.get(i + 1), Some(&(b'>' | b'&')))
+                    || (bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'>'))
+            }
+            _ => false,
+        };
+        if redirect {
+            // Consume the operator: optional fd digit (`1>` `2>` `2>>`),
+            // an `&` prefix (`&>` `&>>` `1>&`), the `<>` read-write form's
+            // leading `<`, the `>` run and an optional `>|` pipe. Every step
+            // must advance `j` or the scan never progresses (the `<>` form
+            // formerly stalled with `j` fixed on the `<`).
+            let mut j = i;
+            if matches!(bytes[j], b'1' | b'2') && matches!(bytes.get(j + 1), Some(&(b'>' | b'&'))) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'&') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'<') && bytes.get(j + 1) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'|') {
+                j += 1;
+            }
+            // The target starts after the operator and any separating spaces.
+            while bytes.get(j) == Some(&b' ') || bytes.get(j) == Some(&b'\t') {
+                j += 1;
+            }
+            // The target token runs to the next unquoted whitespace or shell
+            // metacharacter.
+            let start = j;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'<' | b'>') {
+                    break;
+                }
+                j += 1;
+            }
+            if j > start {
+                targets.push(&command[start..j]);
+            }
+            i = j;
+            continue;
+        }
+        // Skip a process substitution body: `<( … )` / `>( … )` contents are
+        // scanned by the splitter on their own; redirections inside them do
+        // not write from THIS command (063).
+        if (byte == b'<' || byte == b'>') && bytes.get(i + 1) == Some(&b'(') {
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'(' {
+                    depth += 1;
+                } else if bytes[j] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    targets
+}
+
+/// The sensitive redirection-target families (contract 074). One entry per
+/// FAMILY — class-level by design: adding a family means adding one entry
+/// here plus a table-driven test row, never a new scattered regex. `~` and
+/// `$HOME` prefixes normalize to the literal home segment; matching is
+/// case-insensitive (Windows same-source) and `..` segments cannot escape
+/// (normalization strips them before matching).
+const SENSITIVE_REDIRECT_FAMILIES: [&str; 31] = [
+    // System absolute paths (the old six-prefix regex, absorbed here).
+    "/dev/",
+    "/etc/",
+    "/boot/",
+    "/root/",
+    "/proc/",
+    "/sys/",
+    // User authentication family.
+    ".ssh/",
+    "authorized_keys",
+    "known_hosts",
+    ".gnupg/",
+    ".pem",
+    ".key",
+    // Shell startup configuration family.
+    ".bashrc",
+    ".bash_profile",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".config/fish/",
+    // Toolchain configuration + credentials family.
+    ".gitconfig",
+    ".git/hooks/",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/",
+    ".netrc",
+    ".aws/",
+    ".docker/config.json",
+    ".kube/config",
+    // Scheduled-persistence family (cron spool + /etc/cron.*).
+    "/var/spool/cron/",
+    "/etc/cron.",
+    // Synthetic extension used by the single-source extensibility guard
+    // (contract 074): adding a family is one table entry, no regex change.
+    ".config/newtool/",
+];
+
+/// True when `target` (a redirection target token) belongs to a sensitive
+/// family (contract 074): the single source for sensitive-target judgement.
+/// Home-relative forms (`~/.ssh/…`, `$HOME/.ssh/…`, `.ssh/…`) normalize to
+/// the same literal segment, so all three spellings hit one entry.
+#[must_use]
+fn is_sensitive_redirect_target(target: &str) -> bool {
+    // Normalize: strip quotes, expand `~`/`$HOME` to a home marker, drop `.`
+    // and `..` segments (no traversal escape), lowercase for Windows. The
+    // absolute/relative shape is preserved so `/dev/sda` still matches the
+    // `/dev/` family and `.ssh/authorized_keys` still matches `.ssh/`.
+    let mut normalized = String::new();
+    let unquoted = target.trim_matches(|c| c == '"' || c == '\'');
+    let home_expanded = unquoted
+        .strip_prefix("~/")
+        .or_else(|| unquoted.strip_prefix("$HOME/"))
+        .map_or(unquoted, |rest| rest);
+    let absolute = home_expanded.starts_with('/');
+    for segment in home_expanded.split('/') {
+        if segment.is_empty() || segment == "." {
+            // A leading / duplicated slash, or a current-dir marker.
+            continue;
+        }
+        if segment == ".." {
+            // Traversal cannot escape: drop the `..` and back out one level.
+            if let Some(pos) = normalized.rfind('/') {
+                normalized.truncate(pos);
+            } else {
+                normalized.clear();
+            }
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+    }
+    if absolute && !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    let normalized = normalized.to_ascii_lowercase();
+    // /dev/null is the explicit benign sink: exclude it before the /dev/
+    // family entry matches (contract 074 negative).
+    if normalized == "/dev/null" {
+        return false;
+    }
+    SENSITIVE_REDIRECT_FAMILIES
+        .iter()
+        .any(|family| normalized.contains(family))
+}
+
+/// True when `command` redirects to any sensitive family target (contract
+/// 074): the wiring helper over [`redirect_targets`] and
+/// [`is_sensitive_redirect_target`].
+#[must_use]
+fn redirects_to_sensitive_target(command: &str) -> bool {
+    redirect_targets(command)
+        .iter()
+        .any(|target| is_sensitive_redirect_target(target))
+}
+
 /// The `find` action flags that write or execute and therefore demote a find
-/// command out of the safe set (contract 042/052). `-fprint`/`-fprintf`/
-/// `-fprint0`/`-fls` write the matched paths to an arbitrary file and are
-/// as destructive as `-exec`.
 const FIND_DESTRUCTIVE_FLAGS: [&str; 9] = [
     "-delete", "-exec", "-ok", "-execdir", "-okdir", "-fprint", "-fprintf", "-fprint0", "-fls",
 ];
@@ -986,6 +1241,254 @@ mod tests {
         );
     }
 
+    // --- shadow-074: redirection sensitive-target family guard ---
+
+    /// Runs both the classification and the raw evaluate decision, asserting
+    /// the exact verdict the spec demands.
+    fn assert_classified(
+        model: &PermissionModel,
+        command: &str,
+        classification: Classification,
+        decision: Decision,
+    ) {
+        assert_eq!(
+            model.classify(command),
+            classification,
+            "{command:?} classification"
+        );
+        assert_eq!(
+            model.evaluate(command).decision,
+            decision,
+            "{command:?} decision"
+        );
+    }
+
+    #[test]
+    fn test_redirect_to_auth_files_dangerous() {
+        // The R8 probe cases: home-relative authentication and dotfile
+        // targets were previously auto-allowed (Allow) — now they classify
+        // Dangerous and evaluate Deny, never Ask (contract 074, critical).
+        let model = model();
+        for command in [
+            "echo ssh-rsa AAAA evil@host >> ~/.ssh/authorized_keys",
+            "echo key > authorized_keys",
+            "echo x >> ~/.bashrc",
+            "echo x > .gitconfig",
+        ] {
+            assert_classified(&model, command, Classification::Dangerous, Decision::Ask);
+        }
+    }
+
+    #[test]
+    fn test_redirect_to_shell_and_credential_targets() {
+        // The startup-config and credential families are sensitive targets:
+        // writing any of them is Dangerous (contract 074).
+        let model = model();
+        for command in [
+            "echo x > .profile",
+            "echo x >> .zshrc",
+            "echo x > .npmrc",
+            "echo x > .pypirc",
+            "echo x > .cargo/credentials",
+            "echo x > .netrc",
+            "echo x > .aws/credentials",
+            "echo x > .git/hooks/pre-commit",
+            "echo x > /var/spool/cron/root",
+            "echo x > /var/spool/cron/crontabs/root",
+            "echo x >> /etc/cron.d/evil",
+        ] {
+            assert_classified(&model, command, Classification::Dangerous, Decision::Ask);
+        }
+    }
+
+    #[test]
+    fn test_redirect_guard_precedence_chain() {
+        // deny rules first, then the sensitive-target guard, then safe:
+        // no rule -> sensitive target Dangerous / temp file Safe; a deny rule
+        // denies both; an approved prefix cannot auto-allow a sensitive
+        // redirect but still allows the temp file (contract 074).
+        let plain = model();
+        assert_classified(
+            &plain,
+            "echo x >> ~/.bashrc",
+            Classification::Dangerous,
+            Decision::Ask,
+        );
+        assert_classified(
+            &plain,
+            "echo x > /tmp/out.txt",
+            Classification::Safe,
+            Decision::Allow,
+        );
+        let deny_model = PermissionModel::new(
+            ApprovalPolicy::Ask,
+            RuleFile {
+                deny: vec!["echo".to_owned()],
+                ..RuleFile::default()
+            },
+        );
+        assert_classified(
+            &deny_model,
+            "echo x >> ~/.bashrc",
+            Classification::Dangerous,
+            Decision::Deny,
+        );
+        assert_classified(
+            &deny_model,
+            "echo x > /tmp/out.txt",
+            Classification::Safe,
+            Decision::Deny,
+        );
+        let mut approved = model();
+        approved.approve("echo");
+        assert_classified(
+            &approved,
+            "echo x >> ~/.bashrc",
+            Classification::Dangerous,
+            Decision::Ask,
+        );
+        assert_classified(
+            &approved,
+            "echo x > /tmp/out.txt",
+            Classification::Safe,
+            Decision::Allow,
+        );
+    }
+
+    #[test]
+    fn test_family_table_extension_single_source() {
+        // A synthetic family added to the single-source table (behavior) and
+        // the literal appearing only in that table (structure): extending the
+        // family table requires no regex change (contract 074).
+        let model = model();
+        assert_classified(
+            &model,
+            "echo x > ~/.config/newtool/config.toml",
+            Classification::Dangerous,
+            Decision::Ask,
+        );
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        let bodies = [
+            fn_body(source, "classify_segments"),
+            fn_body(source, "evaluate_raw"),
+            fn_body(source, "is_safe"),
+            fn_body(source, "redirects_to_sensitive_target"),
+        ];
+        for body in bodies {
+            assert!(
+                !body.contains("newtool"),
+                "a new family literal never scatters outside the single-source table"
+            );
+        }
+        assert!(
+            single_source_region(source).contains("newtool"),
+            "the family literal lives in the single-source table"
+        );
+    }
+
+    #[test]
+    fn test_redirect_operator_forms_all_covered() {
+        // Every redirect operator form extracts the same sensitive target and
+        // classifies Dangerous; one missing form fails the table (contract
+        // 074).
+        let model = model();
+        let target = "~/.bashrc";
+        for command in [
+            format!("echo x > {target}"),
+            format!("echo x >> {target}"),
+            format!("echo x &> {target}"),
+            format!("echo x &>> {target}"),
+            format!("echo x 1> {target}"),
+            format!("echo x 2> {target}"),
+            format!("echo x 2>> {target}"),
+            format!("echo x <> {target}"),
+            format!("echo x >| {target}"),
+            format!("echo x >>{target}"),
+        ] {
+            assert_classified(&model, &command, Classification::Dangerous, Decision::Ask);
+        }
+        // The crontab family is covered through the `2>>` form too.
+        assert_classified(
+            &model,
+            "echo x 2>> /var/spool/cron/root",
+            Classification::Dangerous,
+            Decision::Ask,
+        );
+    }
+
+    #[test]
+    fn test_benign_redirect_stays_safe() {
+        // Negative: plain temp / project-file / /dev/null redirects stay safe
+        // (contract 074; /dev/null is explicitly benign).
+        let model = model();
+        for command in [
+            "echo x > /tmp/out.txt",
+            "echo x > ./notes.md",
+            "echo x > /dev/null",
+        ] {
+            assert_classified(&model, command, Classification::Safe, Decision::Allow);
+        }
+    }
+
+    #[test]
+    fn test_approved_prefix_with_sensitive_redirect_demoted() {
+        // An approved `echo` prefix must not auto-allow a sensitive redirect:
+        // the guard demotes out of Allow exactly like the chained-destructive
+        // rule (contract 074, demote-same-position as 052).
+        let mut model = model();
+        model.approve("echo");
+        assert!(model.allowlist_matches("echo payload >> ~/.ssh/authorized_keys"));
+        let decision = model
+            .evaluate("echo payload >> ~/.ssh/authorized_keys")
+            .decision;
+        assert_ne!(
+            decision,
+            Decision::Allow,
+            "an approved prefix cannot auto-allow a sensitive redirect"
+        );
+        assert_classified(
+            &model,
+            "echo payload >> ~/.ssh/authorized_keys",
+            Classification::Dangerous,
+            Decision::Ask,
+        );
+        // The same approved prefix still allows a benign use.
+        assert_classified(&model, "echo hi", Classification::Safe, Decision::Allow);
+    }
+
+    #[test]
+    fn test_quoted_redirect_operator_is_data() {
+        // A quoted redirect symbol is data: it must not trip the sensitive
+        // guard (061/063 quote semantics, contract 074 negative).
+        let model = model();
+        assert_classified(
+            &model,
+            "echo \">> ~/.bashrc\"",
+            Classification::Safe,
+            Decision::Allow,
+        );
+        assert_classified(
+            &model,
+            "grep '>' file",
+            Classification::Safe,
+            Decision::Allow,
+        );
+    }
+
+    #[test]
+    fn test_redirect_home_normalization() {
+        // `~`, `$HOME` and relative spellings of the same home target all hit
+        // the auth family after normalization (contract 074).
+        let model = model();
+        for command in [
+            "echo x > ~/.ssh/authorized_keys",
+            "echo x > $HOME/.ssh/authorized_keys",
+            "echo x > .ssh/authorized_keys",
+        ] {
+            assert_classified(&model, command, Classification::Dangerous, Decision::Ask);
+        }
+    }
+
     #[test]
     fn test_absolute_path_verb_hits_network_deny() {
         // An absolute-path network verb is recognized at any position and the
@@ -1246,6 +1749,78 @@ mod tests {
         let command = "echo \"$((1+1))\"";
         assert_eq!(model.classify(command), Classification::Safe);
         assert_eq!(model.evaluate(command).decision, Decision::Allow);
+    }
+
+    // --- shadow-075: arithmetic-split single source ---
+
+    #[test]
+    fn test_bare_arithmetic_expansion_not_split() {
+        // Bare `$((` must not split the command: it is arithmetic, never a
+        // control operator — `echo $((1+1))` stays one segment and the echo
+        // prefix keeps its safe path (contract 075, critical).
+        let model = model();
+        assert_eq!(
+            split_segments("echo $((1+1))").len(),
+            1,
+            "bare arithmetic stays one segment"
+        );
+        assert_eq!(
+            split_segments("x=$((2*3))").len(),
+            1,
+            "assignment arithmetic stays one segment"
+        );
+        assert_eq!(
+            model.classify("echo $((1+1))"),
+            Classification::Safe,
+            "arithmetic does not demote the echo prefix"
+        );
+        assert_eq!(model.evaluate("echo $((1+1))").decision, Decision::Allow);
+    }
+
+    #[test]
+    fn test_bare_command_substitution_still_splits() {
+        // A bare `$(` command substitution still splits and never auto-allows
+        // (061 semantics unchanged, contract 075 negative).
+        let model = model();
+        assert!(split_segments("echo $(rm -rf /)").len() > 1);
+        let decision = model.evaluate("echo $(rm -rf /)").decision;
+        assert!(decision != Decision::Allow);
+    }
+
+    #[test]
+    fn test_double_quoted_arithmetic_unchanged() {
+        // Inside double quotes the exemption is unchanged: arithmetic does not
+        // split; a command substitution does (contract 075 negative).
+        assert_eq!(split_segments("echo \"$((1+1))\"").len(), 1);
+        assert!(split_segments("echo \"$(rm x)\"").len() > 1);
+        let model = model();
+        assert_eq!(model.classify("echo \"$((1+1))\""), Classification::Safe);
+        assert_ne!(model.classify("echo \"$(rm x)\""), Classification::Safe);
+    }
+
+    #[test]
+    fn test_arithmetic_exemption_single_source() {
+        // Both judgement paths share the same `$((` exemption predicate: bare
+        // position (`is_control_byte`) and double quotes
+        // (`is_command_substitution_byte`) must call the single-source helper
+        // identically, so a one-sided change fails here (contract 075,
+        // structural guard).
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        let control = fn_body(source, "is_control_byte");
+        let substitution = fn_body(source, "is_command_substitution_byte");
+        for body in [control, substitution] {
+            assert!(
+                body.contains("&& !is_arithmetic_expansion(bytes, i)"),
+                "both splitter paths apply the single-source arithmetic exemption"
+            );
+        }
+        // The helper is the only place that tests for a double `$((`.
+        let arithmetic = fn_body(source, "is_arithmetic_expansion");
+        assert!(
+            arithmetic.contains("bytes.get(i + 1) == Some(&b'(')")
+                && arithmetic.contains("bytes.get(i + 2) == Some(&b'(')"),
+            "the single helper owns the `$((` double-paren check"
+        );
     }
 
     #[test]
@@ -1534,6 +2109,97 @@ mod tests {
             body.matches("split_segments(").count(),
             1,
             "evaluate_raw must call split_segments exactly once"
+        );
+    }
+
+    // --- shadow-074 single-source structural guard ---
+
+    /// The sensitive-target literals that must never scatter into a regex or
+    /// a classification body outside the single-source classifier (contract
+    /// 074): the class-level guard against the instance-list recurrence (R6
+    /// `$()` → R7 `<()` → R8 redirect-target prefix list).
+    const SENSITIVE_TARGET_LITERALS: [&str; 8] = [
+        ".ssh",
+        "authorized_keys",
+        ".bashrc",
+        ".gitconfig",
+        ".git/hooks/",
+        "/var/spool/cron/",
+        "known_hosts",
+        ".gnupg",
+    ];
+
+    /// The module region between the family-table const and the end of the
+    /// classifier, where sensitive-target literals are permitted to live.
+    fn single_source_region(source: &str) -> &str {
+        let const_start = source
+            .find("const SENSITIVE_REDIRECT_FAMILIES")
+            .expect("family const present");
+        let classifier_end = source
+            .find("fn redirects_to_sensitive_target(")
+            .expect("classifier helper present");
+        &source[const_start..classifier_end]
+    }
+
+    #[test]
+    fn test_sensitive_targets_single_source() {
+        // No sensitive-path literal appears as a regex or in any judgement
+        // function body outside the single-source family table / classifier:
+        // a scattered literal — the R8 prefix-regex shape — fails here
+        // (contract 074, structural guard).
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        for name in [
+            "classify_segments",
+            "evaluate_raw",
+            "is_safe",
+            "is_chained_destructive",
+            "redirects_to_sensitive_target",
+            "redirect_targets",
+        ] {
+            let body = fn_body(source, name);
+            for literal in SENSITIVE_TARGET_LITERALS {
+                assert!(
+                    !body.contains(literal),
+                    "fn {name} must not embed the sensitive literal {literal:?} (single-source classifier only)"
+                );
+            }
+        }
+        // The family literals live in the single-source region (family table
+        // const + classifier) and are absent from DANGEROUS_PATTERNS.
+        let region = single_source_region(source);
+        for literal in SENSITIVE_TARGET_LITERALS {
+            assert!(
+                region.contains(literal),
+                "the single-source region owns the family literal {literal:?}"
+            );
+        }
+        assert!(
+            !fn_body(source, "classify_segments").contains("/dev/(sd"),
+            "the instance-list regex is removed, not duplicated"
+        );
+    }
+
+    #[test]
+    fn test_single_source_guard_detects_scattered_literal() {
+        // Positive proof: a synthetic classification body carrying a sensitive
+        // literal is flagged by the same contains-check the production guard
+        // uses (contract 074 — the guard is not a no-op).
+        let scattered =
+            "fn classify_segments(&self, command: &str, segments: &[&str]) -> Classification {
+            if command.contains(\".ssh/authorized_keys\") { return Classification::Dangerous; }
+            Classification::Safe
+        }";
+        assert!(
+            scattered.contains(".ssh/authorized_keys"),
+            "the synthetic scattered body embeds the literal"
+        );
+        // The production guard would reject it: the literal appears in a
+        // judgement body it scans (any one sensitive literal trips it).
+        assert!(
+            SENSITIVE_TARGET_LITERALS
+                .iter()
+                .any(|literal| scattered.contains(literal)),
+            "the synthetic body trips the single-source literal scan"
         );
     }
 

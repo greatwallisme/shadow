@@ -25,7 +25,7 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - M1（001-011）→ M2（012-024）→ M3（025-028）→ M4（029-034）**四里程碑全部实现完成**，
   每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过；当前处于多轮代码评审 + 修复收敛阶段
   （M1-M4 各轮评审 findings 已全部处置，见 git log 与 `doc/dev-plan.md` §合约评审记录）。
-- 26 crate workspace（`crates/shadow-*`），414 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 26 crate workspace（`crates/shadow-*`），779 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 遗留 pending：PRD §6.7 bash `shell_command_prefix`、§6.8 keyboard-protocol。
 - 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
 
@@ -33,7 +33,7 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 
 ```bash
 cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
-cargo test --workspace                           # 全量测试（当前 414 passed）
+cargo test --workspace                           # 全量测试（当前 779 passed）
 cargo test -p shadow-core                        # 单 crate 全部测试
 cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
 cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件

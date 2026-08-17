@@ -412,10 +412,11 @@ fn guard_resume_reconstruction_rejects_dangling() {
 
 #[test]
 fn guard_cli_prompt_persistence_symmetric() {
-    // Every production agent.inject call site in the CLI pairs with prompt
-    // persistence on the same path, or its mode owns no session store
-    // (run/interactive persist; rpc is the documented exemption)
-    // (contract 072, class guard over the 065 fix).
+    // Every production prompt-submission path holds session persistence, or
+    // its mode owns no session store (contract 076 upgrade): run/interactive
+    // submit through the single `AgentLoop::submit_prompt` entry and persist
+    // the returned event; rpc is the documented exemption. The scattered
+    // inject+persist convention is gone.
     for file in ["run.rs", "interactive.rs", "rpc.rs"] {
         let path = workspace_root().join("crates/shadow-cli/src").join(file);
         let source =
@@ -430,11 +431,233 @@ fn guard_cli_prompt_persistence_symmetric() {
             );
             continue;
         }
+        // A persisting mode holds the single submit entry; no scattered
+        // production inject + user_prompt_event pair remains.
         assert!(
-            non_test.contains("user_prompt_event"),
-            "{file} persists the user prompt around its inject sites"
+            non_test.contains("submit_prompt"),
+            "{file} submits prompts through the single entry (contract 076)"
+        );
+        assert_eq!(
+            non_test.matches("agent.user_prompt_event(").count(),
+            0,
+            "{file} no longer hand-constructs the prompt event (contract 076)"
         );
     }
+}
+
+// --- prompt-submission single entry (contract 076, class-level) -------------
+//
+// The R8 LOW-altitude finding: UserPrompt persistence was a per-mode
+// inject+persist call-site convention guarded by a `non_test.contains` grep
+// that a comment/string literal could bypass, and a future mode relied on
+// author memory. The guard now counts production `inject` call sites: a
+// persisting mode with a scattered inject (outside submit_prompt itself) is
+// the violation.
+
+#[test]
+fn test_prompt_submission_single_production_entry() {
+    // The single entry `submit_prompt` is the only place production
+    // persisting paths construct a prompt event: interactive.rs and run.rs
+    // must show zero scattered `agent.inject(` call sites and zero direct
+    // `user_prompt_event(` constructions, while submit_prompt exists as the
+    // point (contract 076, structural — call-point counts, not string
+    // contains).
+    for file in ["run.rs", "interactive.rs"] {
+        let path = workspace_root().join("crates/shadow-cli/src").join(file);
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert_eq!(
+            non_test.matches("agent.inject(&").count()
+                + non_test.matches("agent.inject(message)").count(),
+            0,
+            "{file} has no scattered prompt-inject call site (contract 076)"
+        );
+        assert_eq!(
+            non_test.matches("agent.user_prompt_event(").count(),
+            0,
+            "{file} does not hand-construct the prompt event (contract 076)"
+        );
+    }
+    // submit_prompt itself is defined in shadow-core's production agent.
+    let core =
+        std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/agent/mod.rs"))
+            .expect("agent source readable");
+    let non_test = core.split("\n#[cfg(test)]").next().unwrap_or(&core);
+    assert!(
+        non_test.contains("pub fn submit_prompt("),
+        "submit_prompt is the single production prompt entry"
+    );
+    // submit_prompt internally calls inject exactly once (the single internal
+    // call site) — scan its fn body.
+    let marker = "pub fn submit_prompt(";
+    let head = non_test.find(marker).expect("submit_prompt present");
+    let submit = &non_test[head..];
+    let submit = &submit[..submit.find("\n    }\n").map_or(submit.len(), |e| e + 6)];
+    assert_eq!(
+        submit.matches("self.inject(").count(),
+        1,
+        "submit_prompt's inject is the single production call (contract 076)"
+    );
+}
+
+#[test]
+fn test_prompt_entry_guard_detects_scattered_inject() {
+    // Positive proof: a synthetic production body calling inject directly
+    // (bypassing submit_prompt) is caught by the same call-point scan the
+    // guard uses (contract 076 — the guard finds real regressions).
+    let scattered = "fn drive(agent: &mut AgentLoop) {\n    agent.inject(&text).expect(\"x\");\n}";
+    assert_eq!(
+        scattered.matches("agent.inject(&").count(),
+        1,
+        "a scattered inject site is flagged"
+    );
+    // The single-entry shape is clean.
+    let clean = "let e = agent.submit_prompt(&text).expect(\"x\");";
+    assert_eq!(
+        clean.matches("agent.inject(&").count(),
+        0,
+        "submit_prompt is not a scattered inject"
+    );
+}
+
+// --- no-orphaned-session-fork (contract 073, class-level) -------------------
+//
+// The R8 HIGH finding: a command that creates a child session (store.fork)
+// but drops the returned id leaves a dead fork file and silently re-expands
+// the parent on the next resume. The guard scans PRODUCTION sources for
+// `store.fork(` / `.fork(` call sites and requires every one of them to flow
+// its result into a consumer (assignment / match / return), decoupled from
+// any specific command name — future fork-class commands are covered too.
+
+/// True when a production `.fork(` call site consumes its result: the line
+/// (or the enclosing statement) must bind, match or return the value. A bare
+/// statement call (`store.fork(...);`) is the orphaned shape.
+fn fork_result_consumed(line: &str) -> bool {
+    let trimmed = line.trim();
+    // The dropped-call shape: the statement IS the call (nothing before it).
+    let call_starts_statement = trimmed.starts_with("store.fork(")
+        || trimmed.starts_with(".fork(")
+        || trimmed.starts_with("self.fork(");
+    // An assignment / match arm / return / method chain consumes the result:
+    // something meaningful stands before the call on the same line.
+    !call_starts_statement
+        || trimmed.contains("= store.fork(")
+        || trimmed.contains("match store.fork(")
+}
+
+#[test]
+fn test_guard_detects_dropped_fork_session_id() {
+    // Positive proof: the pre-fix shape (fork result dropped on a bare
+    // statement line) is flagged by the same scanner the production guard
+    // uses (contract 073).
+    let orphaned = "let _ = ();\nstore.fork(sid, model, Some(at));\nlet x = 1;";
+    let orphan_line = orphaned
+        .lines()
+        .find(|l| l.contains("store.fork("))
+        .expect("fork call present");
+    assert!(
+        !fork_result_consumed(orphan_line),
+        "a bare store.fork statement is the orphaned shape"
+    );
+    let consumed = "let child = store.fork(sid, model, Some(at))?;";
+    assert!(
+        fork_result_consumed(consumed),
+        "an assigned fork result is consumed"
+    );
+    let matched = "match store.fork(sid, model, Some(at)) {";
+    assert!(
+        fork_result_consumed(matched),
+        "a matched fork result is consumed"
+    );
+}
+
+#[test]
+fn guard_no_orphaned_session_fork() {
+    // Every production `store.fork(` call site in the workspace consumes its
+    // result: the child session id must flow to a caller — a dropped fork is
+    // the orphaned-session class (contract 073, class guard; command-name
+    // agnostic so future fork commands inherit the rule).
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for crate_dir in std::fs::read_dir(root.join("crates"))
+        .expect("crates dir")
+        .flatten()
+    {
+        let src = crate_dir.path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for (path, source) in production_sources(&src) {
+            for line in source.lines() {
+                if (line.contains("store.fork(") || line.contains(".fork(sid"))
+                    && !fork_result_consumed(line)
+                {
+                    violations.push(format!(
+                        "{}: dropped fork result: {}",
+                        path.display(),
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "fork call sites that drop the child session id (orphaned forks):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn test_guard_fork_session_id_consumed_after_fix() {
+    // Negative proof against the fixed production source: interactive.rs's
+    // compact command binds the fork result (match arm) and the event loop
+    // writes the returned child id back into its active session pointer
+    // (contract 073).
+    let interactive =
+        std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src/interactive.rs"))
+            .expect("interactive readable");
+    let non_test = interactive
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&interactive);
+    // The command's fork is consumed (match arm).
+    assert!(
+        non_test.contains("match store.fork("),
+        "the compact command consumes the fork result"
+    );
+    // The caller switches its active pointer to the returned child id.
+    assert!(
+        non_test.contains("outcome.session_id") && non_test.contains("session_id = Some(child)"),
+        "the event loop writes the child id back into the active session pointer"
+    );
+}
+
+#[test]
+fn test_compact_command_signature_requires_session_slot() {
+    // Structural: the compact entry returns the child id through
+    // CompactOutcome (the write-back channel), and every non-test production
+    // caller of run_compact_command consumes the outcome's session_id on the
+    // success path — a caller that drops it fails here (contract 073).
+    let interactive =
+        std::fs::read_to_string(workspace_root().join("crates/shadow-cli/src/interactive.rs"))
+            .expect("interactive readable");
+    let non_test = interactive
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(&interactive);
+    assert!(
+        non_test.contains("pub(crate) struct CompactOutcome"),
+        "the compact command exposes a session-slot outcome type"
+    );
+    // The single production dispatch site writes the pointer back.
+    let dispatches = non_test.matches("run_compact_command(").count();
+    let switch_writes = non_test.matches("session_id = Some(child)").count();
+    assert!(
+        dispatches >= 1 && switch_writes >= 1,
+        "every production dispatch switches the active session pointer ({dispatches} dispatches, {switch_writes} switches)"
+    );
 }
 
 #[test]

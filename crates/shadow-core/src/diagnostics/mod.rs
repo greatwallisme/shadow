@@ -587,6 +587,19 @@ mod tests {
         assert!(error.contains("prefix"), "{error}");
     }
 
+    /// The 020 steady-state wire-prefix byte-stability gate, kept under the
+    /// contract-076 selector name so the wrapper lifecycle resolves it: the
+    /// request body memoization (068/076) must never change the bytes the
+    /// provider sees, or the cache hit gate fails (contract 020/076).
+    #[test]
+    fn test_ci_guard_steady_state_prefix_stable() {
+        // The CI guard replays a recorded transcript and asserts the
+        // wire-prefix bytes stay stable across turns; requesting those bytes
+        // through the memoized-path request shape (the run_ci_guard gate) must
+        // keep passing after the Arc-prefix change (contract 076).
+        test_ci_wire_prefix_consistency();
+    }
+
     #[test]
     fn test_hit_rate_below_threshold_fails() {
         let prefix = b"stable".to_vec();

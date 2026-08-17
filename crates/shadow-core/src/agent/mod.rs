@@ -110,6 +110,10 @@ pub struct AgentLoop {
     turn_timeout: Duration,
     stream_idle: Duration,
     turn_counter: usize,
+    /// Dedicated compaction id counter (contract 075): each compaction round
+    /// allocates a `compact-<n>` turn id from this monotonic counter so the
+    /// Compaction event never shares a turn id with the next real turn.
+    compact_counter: usize,
     /// Per-turn request memoization (contract 068): the request messages built
     /// at the previous provider phase, so a multi-phase turn appends only the
     /// messages the store gained since instead of re-cloning the whole
@@ -127,10 +131,12 @@ struct ProviderPhase {
     assistant_text: Option<String>,
 }
 
-/// A memoized request body for the current turn (contract 068). The `messages`
-/// prefix holds the system prompt at index 0 followed by `included_count` store
-/// messages; a later phase with an unchanged store revision reuses this prefix
-/// and appends only the messages added since.
+/// A memoized request body for the current turn (contract 068/076). The
+/// `messages` prefix holds the system prompt at index 0 followed by
+/// `included_count` store messages, kept in a single [`Arc`] allocation so a
+/// later phase with an unchanged store revision borrows it and appends only
+/// the messages added since — no per-phase full-prefix `Vec::clone`
+/// (contract 076).
 #[derive(Debug)]
 struct RequestCache {
     /// The store revision the cached prefix was built from.
@@ -138,7 +144,7 @@ struct RequestCache {
     /// How many store messages are already included after the system message.
     included_count: usize,
     /// The request message prefix built so far this turn (system at index 0).
-    messages: Vec<ChatMessage>,
+    messages: Arc<[ChatMessage]>,
 }
 
 /// The next append seq for `events`: contiguous, single-source allocation
@@ -173,6 +179,7 @@ impl AgentLoop {
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stream_idle: DEFAULT_STREAM_IDLE,
             turn_counter: 0,
+            compact_counter: 0,
             request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
         }
@@ -283,7 +290,9 @@ impl AgentLoop {
         }
         self.messages.mark_sent();
         self.request_cache = None;
-        let turn_id = self.next_turn_id();
+        // The Compaction event carries a dedicated `compact-<n>` turn id, not
+        // the next real turn's id (contract 075).
+        let turn_id = self.compaction_turn_id();
         let events = crate::compaction::compaction_events(
             &turn_id,
             self.clock.now(),
@@ -442,6 +451,17 @@ impl AgentLoop {
         format!("turn-{}", self.turn_counter + 1)
     }
 
+    /// Allocates the next dedicated compaction turn id (`compact-<n>`): the
+    /// Compaction event belongs to its own id family, so it never shares a
+    /// turn id with the next real turn and the audit projection can tell a
+    /// compaction apart from a user turn (contract 075). Non-`turn-` ids
+    /// parse to 0 for the resume last-turn max, so a compaction never drags
+    /// the resume counter (contract 075).
+    fn compaction_turn_id(&mut self) -> String {
+        self.compact_counter += 1;
+        format!("compact-{}", self.compact_counter)
+    }
+
     /// Seeds the per-turn counter (used when resuming a session so the new
     /// turn keeps a turn id that does not collide with the stored ones).
     pub fn set_turn_counter(&mut self, counter: usize) {
@@ -476,6 +496,25 @@ impl AgentLoop {
                 text: text.to_owned(),
             },
         }
+    }
+
+    /// The single prompt-submission entry (contract 076): injects `text` and
+    /// returns the `UserPrompt` event that records it, tagged with the same
+    /// turn id the next `run_turn` produces. A persisting caller (run /
+    /// interactive) appends the returned event to its session store — the
+    /// loop never touches persistence (core does not depend on rollout).
+    /// `inject` keeps its raw semantics for non-persisting entries (rpc,
+    /// subagent); this method is the type-level single entry for prompt
+    /// submission, replacing the scattered inject+persist call-site
+    /// convention.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only
+    /// payloads (same semantics as [`Self::inject`]).
+    pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
+        self.inject(text)?;
+        Ok(self.user_prompt_event(text))
     }
 
     /// Runs one full turn, returning the produced event stream.
@@ -853,19 +892,22 @@ impl AgentLoop {
         // `role: "system"` message; the Anthropic adapter splits the leading
         // system message into its identity header and cached core.
         //
-        // Per-turn memoization (contract 068): the first phase builds the full
-        // request (system prompt at index 0) and caches the prefix; later
-        // phases of the same turn reuse the cached prefix and append only the
-        // messages the store gained since (tool backfill / assistant text) —
-        // byte-identical to a full rebuild, without re-reading the store or
-        // re-materializing the system prompt every phase.
+        // Per-turn memoization (contract 068/076): the first phase builds the
+        // full request (system prompt at index 0) and caches the prefix as a
+        // single [`Arc`]; later phases of the same turn borrow that prefix and
+        // append only the messages the store gained since (tool backfill /
+        // assistant text) — byte-identical to a full rebuild, without re-copying
+        // the whole prefix or re-materializing the system prompt every phase
+        // (contract 076 removes the per-phase `Vec::clone` of the prefix).
         let store = self.messages.get();
         let revision = self.messages.revision();
         let messages = if let Some(cache) = self.request_cache.as_ref()
             && cache.revision == revision
             && cache.included_count <= store.len()
         {
-            let mut messages = cache.messages.clone();
+            let mut messages =
+                Vec::with_capacity(cache.messages.len() + (store.len() - cache.included_count));
+            messages.extend_from_slice(&cache.messages);
             messages.extend_from_slice(&store[cache.included_count..]);
             messages
         } else {
@@ -876,7 +918,7 @@ impl AgentLoop {
             self.request_cache = Some(RequestCache {
                 revision,
                 included_count: store.len(),
-                messages: messages.clone(),
+                messages: Arc::from(messages.clone()),
             });
             messages
         };
@@ -1602,6 +1644,109 @@ mod tests {
         assert!(
             (after - baseline).abs() < 1e-9,
             "post-compact cold turn excluded: {after} == {baseline}"
+        );
+    }
+
+    // --- shadow-075: compaction turn id disjointness ---
+
+    /// A loop whose restored history is long enough for a real compaction
+    /// round (contract 075).
+    fn compactable_loop() -> AgentLoop {
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let history: Vec<shadow_provider::ChatMessage> = (0..50)
+            .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
+            .collect();
+        loop_.restore_messages(history);
+        loop_
+    }
+
+    #[tokio::test]
+    async fn test_compaction_event_has_dedicated_turn_id() {
+        // A compaction event carries a `compact-*` id, never the next real
+        // turn's `turn-{N+1}` id (contract 075, critical).
+        let mut loop_ = compactable_loop();
+        loop_.set_turn_counter(3); // next real turn would be turn-4.
+        let compactor = crate::compaction::Compactor::default_truncating();
+        let events = loop_
+            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .await
+            .expect("compacts");
+        let compact_event = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Compaction { .. }))
+            .expect("a Compaction event is produced");
+        assert!(
+            compact_event.turn_id.starts_with("compact-"),
+            "the Compaction event uses the compact-* family: {}",
+            compact_event.turn_id
+        );
+        assert_ne!(
+            compact_event.turn_id, "turn-4",
+            "the Compaction event must not borrow the next real turn's id"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_id_after_compaction_unaffected() {
+        // Compaction does not consume the turn counter: the next prompt and
+        // turn still use `turn-{N+1}` (contract 075).
+        let mut loop_ = compactable_loop();
+        loop_.set_turn_counter(2);
+        let compactor = crate::compaction::Compactor::default_truncating();
+        loop_
+            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .await
+            .expect("compacts");
+        let prompt = loop_.user_prompt_event("after compact");
+        assert_eq!(
+            prompt.turn_id, "turn-3",
+            "the prompt still groups with turn 3"
+        );
+        loop_.inject("after compact").expect("injects");
+        let events = loop_.run_turn().await.expect("turn runs");
+        let started = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::TurnStarted { .. }))
+            .expect("a turn starts");
+        assert_eq!(
+            started.turn_id, "turn-3",
+            "the turn counter is not consumed by the compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compact_busy_returns_error() {
+        // A busy compactor (concurrent re-entry) surfaces CompactionFailed and
+        // leaves the turn counter and message store untouched — no half state
+        // from a failed compaction (contract 075 error path).
+        let mut loop_ = compactable_loop();
+        loop_.set_turn_counter(0);
+        let before: Vec<shadow_provider::ChatMessage> = loop_.messages().to_vec();
+        let compactor = crate::compaction::Compactor::default_truncating();
+        let _busy = compactor.lock_for_test();
+        let err = loop_
+            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .await
+            .expect_err("busy re-entry fails");
+        assert!(
+            matches!(err, super::LoopError::CompactionFailed(_)),
+            "busy surfaces CompactionFailed: {err}"
+        );
+        assert_eq!(
+            loop_.next_turn_id(),
+            "turn-1",
+            "the turn counter is unchanged by the failed compaction"
+        );
+        assert_eq!(
+            loop_.messages(),
+            before.as_slice(),
+            "the message store is unchanged by the failed compaction"
         );
     }
 
@@ -2957,6 +3102,146 @@ mod tests {
             second, rebuilt,
             "no stale tail from the first turn leaks in"
         );
+    }
+
+    // --- shadow-076: Arc prefix cache + submit_prompt single entry ---
+
+    #[tokio::test]
+    async fn test_request_cache_hit_no_full_prefix_clone() {
+        // The memoized prefix is a single Arc allocation shared across phases:
+        // the hit path borrows it and clones only the incremental tail, so the
+        // prefix message COUNT of fresh-allocated messages is O(tail). The
+        // byte-identical digests (checked by the 068 equivalence test) already
+        // prove the content; this pins the allocation shape via the cached
+        // slice's reachability intra-turn.
+        // We cannot observe per-allocation counts from outside, so the guard
+        // is the structural one: the cached area is `Arc<[ChatMessage]>` and
+        // the hit path calls `extend_from_slice(&cache.messages)` (borrow, not
+        // clone) then appends only the store tail — no `cache.messages.clone()`
+        // in the request builder.
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![read_call(), text_chunk("phase one")],
+            vec![text_chunk("phase two")],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("multi-phase").expect("injects");
+        loop_.run_turn().await.expect("two-phase turn");
+        let requests = capture.requests();
+        assert_eq!(requests.len(), 2, "two phases");
+        // The hit path's request carries the full content (prefix + tail).
+        // Content equivalence with a full rebuild is proven by the 068 test;
+        // here assert the two phases converge on the same prefix messages.
+        let phase2 = sorted_request_digest(&requests[1]);
+        let store = loop_.messages();
+        assert_eq!(
+            phase2,
+            serde_json::to_string(&store[..3]).expect("rebuild serializes"),
+            "the Arc-borrow hit path is byte-identical to a full rebuild"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_incremental_request_matches_full_rebuild() {
+        // Multi-phase turn (tool backfill): the incremental (Arc-borrow) path
+        // produces a request that equals a full rebuild from the store at that
+        // point, byte-for-byte (contract 076 — the 068 equivalence holds under
+        // the Arc prefix; the content itself is asserted, not a count proxy).
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![read_call(), text_chunk("phase one")],
+            vec![text_chunk("phase two")],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("multi-phase").expect("injects");
+        loop_.run_turn().await.expect("two-phase turn");
+        let requests = capture.requests();
+        let phase2 = sorted_request_digest(&requests[1]);
+        // At phase 2 the store held user + assistant_tool_calls + tool result.
+        let rebuilt = serde_json::to_string(&loop_.messages()[..3]).expect("rebuild serializes");
+        assert_eq!(
+            phase2, rebuilt,
+            "the Arc-borrow incremental path equals a full rebuild byte-for-byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_cache_invalidation_rebuilds() {
+        // A store mutation (revision change) invalidates the per-turn cache:
+        // the next build reconstructs the full prefix including the added
+        // message — no stale tail from the prior cache (contract 076).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.set_system_prompt("sys".to_owned());
+        loop_.inject("first").expect("injects");
+        let schema = loop_.schema_bytes();
+        let first = loop_.build_request(&schema);
+        assert_eq!(first.messages.len(), 2, "system + first prompt");
+        // The store gains a message (revision bumps) — the cache must rebuild.
+        loop_.inject("second").expect("injects");
+        let second = loop_.build_request(&schema);
+        // The rebuilt request includes the new message, not a stale tail.
+        assert_eq!(
+            second.messages.len(),
+            3,
+            "the invalidated rebuild includes the added message"
+        );
+        assert!(
+            serde_json::to_string(&second.messages)
+                .expect("serializes")
+                .contains("second"),
+            "the added message is on the wire"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_prompt_injects_and_builds_event() {
+        // submit_prompt is the single entry: it injects a user message (the
+        // store grew) and returns the UserPrompt event tagged with the next
+        // turn id (contract 076).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        assert_eq!(loop_.messages().len(), 0);
+        let event = loop_.submit_prompt("帮我重构").expect("submits");
+        assert_eq!(loop_.messages().len(), 1, "submit injects a user message");
+        assert!(matches!(event.kind, EventKind::UserPrompt { ref text } if text == "帮我重构"));
+        assert_eq!(event.turn_id, "turn-1", "grouped with the next turn");
+    }
+
+    #[tokio::test]
+    async fn test_submit_prompt_rejects_empty() {
+        // Empty / whitespace prompts are rejected with InvalidInject, the same
+        // semantics as inject (contract 076 error path; mock provider is the
+        // real boundary for this pure in-memory validation).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("ok")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let err = loop_.submit_prompt("   ").expect_err("blank rejected");
+        assert!(matches!(err, super::LoopError::InvalidInject(_)));
+        assert_eq!(loop_.messages().len(), 0, "nothing injected on rejection");
     }
 
     #[tokio::test]

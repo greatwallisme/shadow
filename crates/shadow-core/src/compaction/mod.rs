@@ -239,6 +239,16 @@ impl Compactor {
         Self::new(ContextBudget::new(128_000), Arc::new(TruncatingGenerator))
     }
 
+    /// Test-only access to the round mutex, so a caller can drive the
+    /// busy-reentry path (`CompactionError::Busy`) from `compact_session`
+    /// (contract 075).
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock
+            .try_lock()
+            .expect("test lock is uncontended when acquired")
+    }
+
     /// True when `used_tokens` has reached the auto-compaction threshold.
     #[must_use]
     pub fn should_compact(&self, used_tokens: u64) -> bool {

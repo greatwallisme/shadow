@@ -88,6 +88,9 @@
 | R5 | 2026-08-16 | 9 findings 全处置 | 052–060 |
 | R6 | 2026-08-17 | 4 findings 全处置（已提交 0698d3a，061+062 两合约） | 061–062 |
 | R7 | 2026-08-17 | 13 findings（3 HIGH 正确性/安全 + 2 接线 + 8 效率）→ 10 修复合约 063–072 **全部实现闭环**（76 场景 10/10 lifecycle PASS，740 tests 零警告） | 063–072 |
+| R8 | 2026-08-17 | 6 findings（1 HIGH + 1 MEDIUM + 4 LOW）→ 4 修复合约 073–076 **全部实现闭环**（37 场景 4/4 lifecycle PASS，779 tests 零警告） | 073–076 |
+
+R8 修复合约全部为**类级约束**（沿 R6/R7 纪律）：073 `/compact` fork 孤儿（HIGH）→ 压缩命令返回 child id、event_loop 指针切换、孤儿化类级守卫（fork 返回值消费扫描）；074 重定向敏感目标（MEDIUM，`echo >> ~/.ssh/authorized_keys` 曾 Allow）→ `redirect_targets` 单遍提取器 + `is_sensitive_redirect_target` 单源家族表（31 族：系统/认证/shell 启动/工具链/定时任务），删六前缀正则，instance-list 第三次复发封死（R6 `$()` → R7 `<()` → R8 重定向前缀）；075 算术豁免单源（`is_control_byte` 与 `is_command_substitution_byte` 共用 `is_arithmetic_expansion`）+ Compaction 专用 `compact-*` turn id（audit 投影可区分压缩与真实 turn，resume last_turn 不回退）；076 request_cache 前缀改 `Arc<[ChatMessage]>`（命中路径借用前缀 + 仅尾部拷贝）+ `submit_prompt` 单点入口（类型级不变量取代 inject+persist grep 约定）。
 
 R7 修复合约全部为**类级约束**（非实例绑定）：每份完成条件约束整个缺陷类并表驱动枚举 + 结构守卫，兄弟路径在同一份合约内封死而非等下一轮。R7 最高危：进程替换 `<(...)`/`>(...)` 绕过 execpolicy（063，完整 shell 执行形态表：裸/双引号 `$()`、反引号、`<()`、`>()`、`2>()`、参数展开内嵌、heredoc + 负例算术/引号惰性）；
 resume 悬挂 ToolCall 永久报废会话（064，重建 well-formedness 不变量 + 生产内建断言）；交互模式从不持久化用户提示（065，全 CLI 注入模式持久化对称性，run/interactive 对称、rpc 无存储显式豁免）。接线断层：compaction/fork 零生产调用者（066，机制可达性守卫）；

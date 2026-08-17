@@ -160,17 +160,31 @@ async fn run_tui(
     }
 }
 
+/// The outcome of a successful `/compact`: the compaction events for the
+/// render model and the session the compacted continuation must write into —
+/// the forked child when a store is present, the input id otherwise. The
+/// caller switches its active session pointer to `session_id` (contract 073):
+/// dropping the child id would orphan the fork and silently re-expand the
+/// parent on the next resume.
+#[derive(Debug)]
+pub(crate) struct CompactOutcome {
+    pub events: Vec<shadow_protocol::Event>,
+    pub session_id: Option<String>,
+}
+
 /// Runs the `/compact` path for the interactive session (contract 066): one
 /// explicit compaction round over the live conversation, the Compaction event
 /// appended to the session, and — when a session store is present — a session
 /// fork so the compacted continuation writes into a child session that
-/// inherits the parent prefix (contract 003 session tree). Unit-testable so
-/// the terminal-bound event loop is not the only driver.
+/// inherits the parent prefix (contract 003 session tree). On success the
+/// returned [`CompactOutcome`] carries the child id; the caller must write it
+/// back into its active session pointer (contract 073). Unit-testable so the
+/// terminal-bound event loop is not the only driver.
 pub(crate) async fn run_compact_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
-) -> Result<Vec<shadow_protocol::Event>, String> {
+) -> Result<CompactOutcome, String> {
     let compactor = shadow_core::compaction::Compactor::default_truncating();
     let mut summary_path = None;
     let mut child_session = session_id.map(str::to_owned);
@@ -194,7 +208,7 @@ pub(crate) async fn run_compact_command(
         // same single source `build_agent` used, never a hardcoded name.
         match store.fork(sid, agent.model(), Some(fork_at)) {
             Ok(child) => child_session = Some(child),
-            Err(e) => return Err(format!("session fork failed: {e}")),
+            Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
     }
     let events = agent
@@ -205,27 +219,36 @@ pub(crate) async fn run_compact_command(
         )
         .await
         .map_err(|e| e.to_string())?;
+    // Persist the compaction events into the child BEFORE the caller's
+    // pointer switches: on failure the pointer stays on the parent, so no
+    // half-switched state exists (contract 073).
     if let (Some(store), Some(child)) = (store, child_session.as_deref())
         && let Err(e) = store.append_batch(child, &events)
     {
-        return Err(format!("failed to persist compaction events: {e}"));
+        return Err(format!(
+            "failed to persist compaction events to session {child}: {e}"
+        ));
     }
-    Ok(events)
+    Ok(CompactOutcome {
+        events,
+        session_id: child_session,
+    })
 }
 
-/// Persists the user prompt before an interactive turn runs (contract 065):
-/// the interactive session JSONL must carry one `UserPrompt` per turn like the
-/// `run` mode does, so the audit projection includes the user's input and a
-/// resume reconstructs a user-first conversation. Unit-testable so the
-/// terminal-bound event loop is not the only driver.
+/// Persists a submitted user prompt before an interactive turn runs (contract
+/// 065): the interactive session JSONL must carry one `UserPrompt` per turn
+/// like the `run` mode does, so the audit projection includes the user's input
+/// and a resume reconstructs a user-first conversation. The event is built by
+/// `AgentLoop::submit_prompt` — the single prompt-submission entry (contract
+/// 076) — so this helper is a thin store-append wrapper, not a second
+/// event-construction site.
 pub(crate) fn persist_user_prompt(
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
-    agent: &AgentLoop,
-    text: &str,
+    prompt_event: &shadow_protocol::Event,
 ) {
     if let Some(sid) = session_id
-        && let Err(e) = store.append(sid, &agent.user_prompt_event(text))
+        && let Err(e) = store.append(sid, prompt_event)
     {
         err_out(format!("shadow: warning: failed to persist prompt: {e}"));
     }
@@ -267,7 +290,7 @@ async fn event_loop(
     color: ColorMode,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     store: Option<shadow_rollout::SessionStore>,
-    session_id: Option<String>,
+    mut session_id: Option<String>,
 ) -> std::io::Result<()> {
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
@@ -311,8 +334,18 @@ async fn event_loop(
                 // injected as a prompt.
                 if text == "/compact" {
                     match run_compact_command(agent, store.as_ref(), session_id.as_deref()).await {
-                        Ok(events) => {
-                            for event in events {
+                        Ok(outcome) => {
+                            // The compacted continuation writes into the forked
+                            // child: switch the active session pointer so every
+                            // later persistence (prompt, turn batches, failed
+                            // turns, the next fork's parent) lands there
+                            // (contract 073). The switch only happens after the
+                            // events were persisted, so a failure keeps the
+                            // parent active with no half-switched state.
+                            if let Some(child) = outcome.session_id {
+                                session_id = Some(child);
+                            }
+                            for event in outcome.events {
                                 model.apply(event);
                             }
                             model.flush_text();
@@ -321,14 +354,19 @@ async fn event_loop(
                     }
                     continue;
                 }
-                if let Err(e) = agent.inject(&text) {
-                    err_out(format!("shadow: {e}"));
-                    continue;
-                }
+                // Submit the prompt through the single entry: inject plus the
+                // matching UserPrompt event in one call (contract 076).
+                let prompt_event = match agent.submit_prompt(&text) {
+                    Ok(event) => event,
+                    Err(e) => {
+                        err_out(format!("shadow: {e}"));
+                        continue;
+                    }
+                };
                 // The prompt enters the session JSONL before the turn runs, so
                 // the audit projection carries the user's input (contract 065).
                 if let Some(store) = &store {
-                    persist_user_prompt(store, session_id.as_deref(), agent, &text);
+                    persist_user_prompt(store, session_id.as_deref(), &prompt_event);
                 }
                 // Drive the turn in a nested scope: the run future borrows the
                 // agent mutably, and a cancel line interrupts it via the cloned
@@ -702,8 +740,8 @@ mod tests {
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
         let mut agent = plain_agent();
-        agent.inject("帮我重构").expect("injects");
-        super::persist_user_prompt(&store, Some(&id), &agent, "帮我重构");
+        let prompt_event = agent.submit_prompt("帮我重构").expect("submits");
+        super::persist_user_prompt(&store, Some(&id), &prompt_event);
         let events = agent.run_turn().await.expect("turn");
         store.append_batch(&id, &events).expect("persists");
         let loaded = store.resume(&id).expect("resumes");
@@ -741,8 +779,8 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
         for text in ["first", "second"] {
-            agent.inject(text).expect("injects");
-            super::persist_user_prompt(&store, Some(&id), &agent, text);
+            let prompt_event = agent.submit_prompt(text).expect("submits");
+            super::persist_user_prompt(&store, Some(&id), &prompt_event);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -773,8 +811,8 @@ mod tests {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
-        agent.inject("go").expect("injects");
-        super::persist_user_prompt(&store, Some(&id), &agent, "go");
+        let prompt_event = agent.submit_prompt("go").expect("submits");
+        super::persist_user_prompt(&store, Some(&id), &prompt_event);
         agent.run_turn().await.expect_err("turn fails");
         super::persist_failed_turn(&store, Some(&id), &agent);
         let loaded = store.resume(&id).expect("resumes");
@@ -789,16 +827,16 @@ mod tests {
 
     #[test]
     fn test_interactive_persist_helper_shared_with_run() {
-        // The interactive persistence entry constructs the same UserPrompt
-        // event semantics as the run path: one construction site, not two
-        // implementations (contract 065).
+        // Both persisting modes submit their prompt through the single entry
+        // `AgentLoop::submit_prompt` (contract 076): one construction site, not
+        // per-mode inject+persist conventions (contract 065).
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("interactive source readable");
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
-            non_test.contains("agent.user_prompt_event(text)"),
-            "the interactive entry uses the shared user_prompt_event construction"
+            non_test.contains("agent.submit_prompt(&text)"),
+            "the interactive loop submits through the single entry"
         );
         let run_source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
@@ -808,8 +846,8 @@ mod tests {
             .next()
             .unwrap_or(&run_source);
         assert!(
-            run_non_test.contains("agent.user_prompt_event(&prompt)"),
-            "run.rs keeps the same construction"
+            run_non_test.contains("agent.submit_prompt(&prompt)"),
+            "run.rs submits through the same single entry"
         );
     }
 
@@ -836,8 +874,8 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
         for text in ["prompt one", "prompt two"] {
-            agent.inject(text).expect("injects");
-            super::persist_user_prompt(&store, Some(&id), &agent, text);
+            let prompt_event = agent.submit_prompt(text).expect("submits");
+            super::persist_user_prompt(&store, Some(&id), &prompt_event);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -872,16 +910,14 @@ mod tests {
         let id = store.create("deepseek-v4-flash").expect("creates");
         // Interactive side (the persist entry the event loop calls).
         let mut interactive_agent = plain_agent();
-        interactive_agent
-            .inject("interactive prompt")
-            .expect("injects");
-        super::persist_user_prompt(&store, Some(&id), &interactive_agent, "interactive prompt");
-        // Run-mode side (the run.rs path: user_prompt_event then append).
+        let interactive_event = interactive_agent
+            .submit_prompt("interactive prompt")
+            .expect("submits");
+        super::persist_user_prompt(&store, Some(&id), &interactive_event);
+        // Run-mode side (the run.rs path: submit_prompt then append).
         let mut run_agent = plain_agent();
-        run_agent.inject("run prompt").expect("injects");
-        store
-            .append(&id, &run_agent.user_prompt_event("run prompt"))
-            .expect("appends");
+        let run_event = run_agent.submit_prompt("run prompt").expect("submits");
+        store.append(&id, &run_event).expect("appends");
         let loaded = store.resume(&id).expect("resumes");
         let prompts: Vec<String> = loaded
             .events
@@ -900,16 +936,18 @@ mod tests {
 
     #[test]
     fn test_inject_sites_have_symmetric_persist() {
-        // Structural symmetry guard: every production agent.inject call site
-        // in the CLI either holds user_prompt_event persistence on the same
-        // path or lives in the rpc mode, which owns no session store and is
-        // exempt by design (contract 065).
+        // Structural symmetry guard (contract 076 upgrade): a persisting CLI
+        // mode must hold NO scatter of production `inject` — prompt submission
+        // is single-fielded through `submit_prompt` (which internally injects),
+        // and rpc owns no session store so it is exempt. The old grep convention
+        // is replaced by a call-point count: run/interactive must have zero
+        // bare `agent.inject(&` production call sites (contract 076).
         for file in ["run.rs", "interactive.rs", "rpc.rs"] {
             let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
             let source =
                 std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file} readable: {e}"));
             let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
-            let injects = non_test.matches("agent.inject(&").count()
+            let prominent_injects = non_test.matches("agent.inject(&").count()
                 + non_test.matches("agent.inject(message)").count();
             if file == "rpc.rs" {
                 // rpc owns no SessionStore: the exemption is documented in the
@@ -921,9 +959,13 @@ mod tests {
                 );
                 continue;
             }
+            assert_eq!(
+                prominent_injects, 0,
+                "{file} has no scattered inject call site — prompt submission is single-pointed (contract 076)"
+            );
             assert!(
-                injects == 0 || non_test.contains("user_prompt_event"),
-                "{file} pairs every inject with prompt persistence"
+                non_test.contains("submit_prompt"),
+                "{file} submits through the single prompt entry"
             );
         }
     }
@@ -978,6 +1020,69 @@ mod tests {
             );
         }
         assert_eq!(loaded.last_turn, 1);
+    }
+
+    #[tokio::test]
+    async fn test_resume_last_turn_ignores_compaction_prefix() {
+        // A session carrying `compact-*` compaction events between turns must
+        // still resume to the last REAL turn: `compact-*` ids parse to 0 for
+        // the turn-number max, so turn-4 wins over a compact event (contract
+        // 075 integration).
+        let guard = TempDirGuard::new("resume-compact");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        // turn-3 events, a compact-x event, turn-4 events — in store order.
+        let events: Vec<(u64, String, shadow_protocol::EventKind)> = vec![
+            (
+                1u64,
+                "turn-3".to_owned(),
+                shadow_protocol::EventKind::TextDelta {
+                    index: 0,
+                    text: "before compact".to_owned(),
+                },
+            ),
+            (
+                2u64,
+                "compact-1".to_owned(),
+                shadow_protocol::EventKind::Compaction {
+                    reason: "manual".to_owned(),
+                    strategy: "full".to_owned(),
+                    tokens_before: 100,
+                    tokens_after: 20,
+                },
+            ),
+            (
+                3u64,
+                "turn-4".to_owned(),
+                shadow_protocol::EventKind::TextDelta {
+                    index: 0,
+                    text: "after compact".to_owned(),
+                },
+            ),
+        ];
+        for (seq, turn_id, kind) in events {
+            store
+                .append(
+                    &id,
+                    &shadow_protocol::Event {
+                        seq,
+                        ts: chrono::Utc::now(),
+                        turn_id,
+                        kind,
+                    },
+                )
+                .expect("appends");
+        }
+        let mut agent = plain_agent();
+        let loaded = crate::run::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        assert_eq!(
+            loaded.last_turn, 4,
+            "the compact-* event does not drag the last real turn"
+        );
+        // The resumed agent continues at turn-5, never colliding with the
+        // compact id.
+        agent.set_turn_counter(loaded.last_turn);
+        assert_eq!(agent.next_turn_id(), "turn-5");
     }
 
     #[test]
@@ -1127,6 +1232,24 @@ mod tests {
         agent
     }
 
+    /// An agent whose scripted provider answers with the given reply chunks
+    /// and whose restored history is long enough to compact
+    /// (contract 073 helpers).
+    fn compactable_agent_with_replies(
+        lines: usize,
+        replies: Vec<Vec<shadow_provider::ProviderChunk>>,
+    ) -> AgentLoop {
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", replies));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        let history: Vec<shadow_provider::ChatMessage> = (0..lines)
+            .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
+            .collect();
+        agent.restore_messages(history);
+        agent
+    }
+
     #[tokio::test]
     async fn test_compact_slash_command_dispatch() {
         // The dispatcher routes /compact to the Compact builtin instead of an
@@ -1213,16 +1336,23 @@ mod tests {
     #[tokio::test]
     async fn test_interactive_compact_command_wires_compact_session() {
         // The interactive /compact entry drives the compaction path (produces
-        // Compaction events), not a prompt injection (contract 066).
+        // Compaction events), not a prompt injection (contract 066). Without a
+        // store there is no fork, so the outcome carries no session id (the
+        // caller's pointer stays unset — contract 073 negative path).
         let mut agent = compactable_agent(40);
-        let events = super::run_compact_command(&mut agent, None, None)
+        let outcome = super::run_compact_command(&mut agent, None, None)
             .await
             .expect("compacts");
         assert!(
-            events
+            outcome
+                .events
                 .iter()
                 .any(|e| matches!(e.kind, shadow_protocol::EventKind::Compaction { .. })),
             "the compact path produced a Compaction event"
+        );
+        assert!(
+            outcome.session_id.is_none(),
+            "no store means no fork and no session switch"
         );
         // Nothing was injected as a prompt: no user message was added beyond
         // the restored history.
@@ -1243,12 +1373,12 @@ mod tests {
         let guard = TempDirGuard::new("fork");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
-        for i in 0..5 {
+        for i in 0..5u64 {
             store
                 .append(
                     &id,
                     &shadow_protocol::Event {
-                        seq: i as u64 + 1,
+                        seq: i + 1,
                         ts: chrono::Utc::now(),
                         turn_id: "turn-1".to_owned(),
                         kind: shadow_protocol::EventKind::TextDelta {
@@ -1261,29 +1391,38 @@ mod tests {
         }
         let mut agent = compactable_agent(30);
         // The compact command forks and writes the Compaction event into the
-        // child.
-        let events = super::run_compact_command(&mut agent, Some(&store), Some(&id))
+        // child; the outcome carries the child id for the caller's pointer
+        // switch (contract 073).
+        let outcome = super::run_compact_command(&mut agent, Some(&store), Some(&id))
             .await
             .expect("compacts with fork");
-        assert!(!events.is_empty(), "compaction events produced");
-        // Find the child (the newest session file that is not the parent).
-        let child = {
-            let mut found = None;
-            for entry in std::fs::read_dir(store.sessions_dir())
-                .expect("sessions dir")
-                .flatten()
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name != format!("{id}.jsonl")
-                    && std::path::Path::new(&name)
+        assert!(!outcome.events.is_empty(), "compaction events produced");
+        let child = outcome
+            .session_id
+            .expect("the forked child id is returned to the caller");
+        // The returned id IS the child on disk (no orphaned fork).
+        assert_ne!(
+            child, id,
+            "the continuation session is the fork, not the parent"
+        );
+        // The child on disk matches the returned id.
+        let parent_file = format!("{id}.jsonl");
+        let child_on_disk = std::fs::read_dir(store.sessions_dir())
+            .expect("sessions dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| {
+                *name != parent_file
+                    && std::path::Path::new(name)
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-                {
-                    found = Some(name.trim_end_matches(".jsonl").to_owned());
-                }
-            }
-            found.expect("child session created")
-        };
+            })
+            .map(|name| name.trim_end_matches(".jsonl").to_owned())
+            .expect("child session created");
+        assert_eq!(
+            child_on_disk, child,
+            "the returned session id names the forked child file"
+        );
         // The child resumes the parent prefix.
         let child_loaded = store.resume(&child).expect("child resumes");
         assert!(
@@ -1315,6 +1454,425 @@ mod tests {
             seqs.len(),
             sorted.len(),
             "no duplicate seqs across the fork chain"
+        );
+    }
+
+    // --- shadow-073: compact switches the active session pointer ---
+
+    /// The caller-side write-back the event loop performs after a successful
+    /// compact: the model for how `session_id` switches to the child
+    /// (contract 073).
+    fn switch_session(active: &mut Option<String>, outcome: super::CompactOutcome) {
+        if let Some(child) = outcome.session_id {
+            *active = Some(child);
+        }
+    }
+
+    /// The session file's raw bytes, read through the store's public resume
+    /// surface equivalent (the file path is `<sessions_dir>/<id>.jsonl`).
+    fn session_bytes(store: &shadow_rollout::SessionStore, id: &str) -> String {
+        std::fs::read_to_string(store.sessions_dir().join(format!("{id}.jsonl")))
+            .unwrap_or_default()
+    }
+
+    /// Appends the events of one interactive turn to the given session the way
+    /// the event loop does (prompt first, then the turn batch).
+    async fn run_turn_into(
+        store: &shadow_rollout::SessionStore,
+        session_id: &str,
+        agent: &mut AgentLoop,
+        text: &str,
+    ) {
+        let prompt_event = agent.submit_prompt(text).expect("submits");
+        super::persist_user_prompt(store, Some(session_id), &prompt_event);
+        let events = agent.run_turn().await.expect("turn");
+        store.append_batch(session_id, &events).expect("persists");
+    }
+
+    #[tokio::test]
+    async fn test_compact_switches_session_and_next_prompt_writes_child() {
+        // After /compact the active session pointer is the forked child: the
+        // next prompt's UserPrompt lands in the child, the parent stops
+        // growing, and resume(child) returns parent prefix + Compaction +
+        // UserPrompt with no seq collisions (contract 073, critical).
+        let guard = TempDirGuard::new("switch");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let mut agent = compactable_agent_with_replies(
+            30,
+            vec![
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "first reply".to_owned(),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "post-compact reply".to_owned(),
+                }],
+            ],
+        );
+        run_turn_into(&store, &parent, &mut agent, "first prompt").await;
+        let parent_len = store.resume(&parent).expect("resumes").events.len();
+        // /compact: the pointer switches to the returned child.
+        let outcome = super::run_compact_command(&mut agent, Some(&store), Some(&parent))
+            .await
+            .expect("compacts");
+        let mut active = Some(parent.clone());
+        switch_session(&mut active, outcome);
+        let child = active.expect("pointer switched");
+        assert_ne!(child, parent, "the active session is the child");
+        // The next prompt writes into the child.
+        run_turn_into(&store, &child, &mut agent, "post-compact prompt").await;
+        let parent_after = store.resume(&parent).expect("parent resumes");
+        assert_eq!(
+            parent_after.events.len(),
+            parent_len,
+            "the parent does not grow after the switch"
+        );
+        let child_loaded = store.resume(&child).expect("child resumes");
+        let kinds: Vec<&shadow_protocol::EventKind> =
+            child_loaded.events.iter().map(|e| &e.kind).collect();
+        let has_compaction = kinds
+            .iter()
+            .any(|k| matches!(k, shadow_protocol::EventKind::Compaction { .. }));
+        let has_prompt = kinds.iter().any(|k| {
+            matches!(
+                k,
+                shadow_protocol::EventKind::UserPrompt { text } if text == "post-compact prompt"
+            )
+        });
+        assert!(
+            has_compaction && has_prompt,
+            "child carries parent prefix + Compaction + the next UserPrompt: {kinds:?}"
+        );
+        // No seq collisions across the whole chain.
+        let mut seqs: Vec<u64> = child_loaded.events.iter().map(|e| e.seq).collect();
+        let total = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), total, "seq unique across the fork chain");
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_turns_append_to_child() {
+        // Both the success path (append_batch) and the failed-turn path
+        // (persist_failed_turn) write into the switched child, continuing
+        // after fork_point + own events; the parent file is byte-unchanged
+        // (contract 073).
+        let guard = TempDirGuard::new("turns-child");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &parent,
+                &shadow_protocol::Event {
+                    seq: 1,
+                    ts: chrono::Utc::now(),
+                    turn_id: "turn-1".to_owned(),
+                    kind: shadow_protocol::EventKind::TextDelta {
+                        index: 0,
+                        text: "seed line".to_owned(),
+                    },
+                },
+            )
+            .expect("seeds parent");
+        let parent_bytes = session_bytes(&store, &parent);
+        // A successful turn's provider.
+        let ok_agent = &mut compactable_agent_with_replies(
+            30,
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        );
+        let outcome = super::run_compact_command(ok_agent, Some(&store), Some(&parent))
+            .await
+            .expect("compacts");
+        let child = outcome.session_id.expect("child id");
+        let child_before = store.resume(&child).expect("child resumes");
+        run_turn_into(&store, &child, ok_agent, "success prompt").await;
+        // A failed turn on a second agent sharing the same child session.
+        let failing = &mut {
+            let provider = Arc::new(ScriptedProvider::failing("deepseek-v4-flash", "boom"));
+            let registry = Arc::new(builtin_registry());
+            let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+            let mut agent = AgentLoop::new(provider, registry, context);
+            agent.restore_messages(ok_agent.messages().to_vec());
+            agent
+        };
+        let prompt_event = failing.submit_prompt("failing prompt").expect("submits");
+        super::persist_user_prompt(&store, Some(&child), &prompt_event);
+        failing.run_turn().await.expect_err("turn fails");
+        super::persist_failed_turn(&store, Some(&child), failing);
+        // The parent is byte-identical.
+        let parent_after = session_bytes(&store, &parent);
+        assert_eq!(parent_bytes, parent_after, "parent file untouched");
+        // The child grew by both turns' events, seqs unique.
+        let child_loaded = store.resume(&child).expect("child resumes");
+        assert!(
+            child_loaded.events.len() > child_before.events.len(),
+            "both the success batch and the failed-turn events landed in the child"
+        );
+        assert!(
+            child_loaded.events.iter().any(|e| matches!(
+                &e.kind,
+                shadow_protocol::EventKind::UserPrompt { text } if text == "success prompt"
+            )) && child_loaded.events.iter().any(|e| matches!(
+                &e.kind,
+                shadow_protocol::EventKind::Error { kind, .. } if kind == "provider"
+            )),
+            "the child carries the success turn's prompt and the failed turn's error"
+        );
+        let mut seqs: Vec<u64> = child_loaded.events.iter().map(|e| e.seq).collect();
+        let total = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), total, "seq unique after both turns");
+    }
+
+    #[tokio::test]
+    async fn test_repeated_compact_forks_from_child() {
+        // A second /compact forks from the FIRST child (the active session),
+        // not the original parent: the chain resumes end-to-end with no
+        // over-inclusive ancestor suffix and no orphaned intermediate
+        // (contract 073).
+        let guard = TempDirGuard::new("chain-fork");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let mut agent = compactable_agent_with_replies(
+            30,
+            vec![
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "reply one".to_owned(),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "reply two".to_owned(),
+                }],
+            ],
+        );
+        run_turn_into(&store, &parent, &mut agent, "prompt one").await;
+        let mut active = Some(parent.clone());
+        // First compact: parent -> child1.
+        let outcome1 = super::run_compact_command(&mut agent, Some(&store), active.as_deref())
+            .await
+            .expect("first compact");
+        switch_session(&mut active, outcome1);
+        let child1 = active.clone().expect("switched to child1");
+        run_turn_into(&store, &child1, &mut agent, "prompt two").await;
+        // Second compact: child1 -> child2 (fork parent is child1).
+        let outcome2 = super::run_compact_command(&mut agent, Some(&store), active.as_deref())
+            .await
+            .expect("second compact");
+        switch_session(&mut active, outcome2);
+        let child2 = active.expect("switched to child2");
+        assert_ne!(child2, child1, "the second fork is a new session");
+        assert_ne!(child2, parent, "not the original parent");
+        // child2's header parent is child1 — the fork chain, not a sibling of
+        // the original parent.
+        let child2_loaded = store.resume(&child2).expect("child2 resumes");
+        assert_eq!(
+            child2_loaded.header.parent_id.as_deref(),
+            Some(child1.as_str()),
+            "the second fork's parent is the first child"
+        );
+        // End-to-end resume: child2 contains parent prefix + child1's events
+        // + its own, with unique seqs (no over-inclusion is structurally
+        // guaranteed by the fork_point mechanics exercised above).
+        let mut seqs: Vec<u64> = child2_loaded.events.iter().map(|e| e.seq).collect();
+        let total = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), total, "fork chain resumes with unique seqs");
+        // No orphaned intermediate: every session file in the directory is
+        // parent, child1 or child2 — each either active or a chain node.
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(store.sessions_dir())
+            .expect("sessions dir")
+            .flatten()
+        {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            if let Some(id) = name.strip_suffix(".jsonl") {
+                files.push(id.to_owned());
+            }
+        }
+        assert_eq!(
+            files.len(),
+            3,
+            "exactly parent + child1 + child2 exist (no orphan forks)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compact_fork_failure_keeps_parent_session() {
+        // store.fork fails (unknown parent): the error names the failure and
+        // the caller's pointer stays on the parent — the next prompt still
+        // writes the parent, with no half-switched state (contract 073).
+        let guard = TempDirGuard::new("fork-fail");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        let mut agent = compactable_agent_with_replies(
+            30,
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        );
+        // Corrupt the fork source: a session id with no file makes fork fail
+        // with UnknownParent while the active pointer names the real parent.
+        let missing = "no-such-session";
+        let err = super::run_compact_command(&mut agent, Some(&store), Some(missing))
+            .await
+            .expect_err("fork failure surfaces");
+        assert!(
+            err.contains("no-such-session"),
+            "the error carries the failed session id: {err}"
+        );
+        // The caller-side contract: on Err the pointer is never switched, so
+        // the next prompt keeps writing the (real) parent.
+        run_turn_into(&store, &parent, &mut agent, "still parent").await;
+        let loaded = store.resume(&parent).expect("parent resumes");
+        assert!(
+            loaded.events.iter().any(|e| matches!(
+                &e.kind,
+                shadow_protocol::EventKind::UserPrompt { text } if text == "still parent"
+            )),
+            "the next prompt still lands in the parent after a fork failure"
+        );
+    }
+
+    #[test]
+    fn test_compact_event_persist_failure_no_half_switch() {
+        // fork succeeds but appending the Compaction events to the child
+        // fails: the command returns Err (so the caller never switches) and
+        // the error names the child (contract 073). The child id is a fresh
+        // UUIDv7 generated inside `run_compact_command`, so the append
+        // failure is driven through the store's real failure surface
+        // (append_batch against a session whose file path is a DIRECTORY —
+        // open() returns EISDIR regardless of uid) and the error propagation
+        // is verified two ways: behaviorally against the store, structurally
+        // against the command's source (the append error path returns Err
+        // before the outcome is constructed).
+        let guard = TempDirGuard::new("persist-fail");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        // Behavioral: a session path occupied by a directory fails the batch
+        // append — the same error the command surfaces.
+        let blocked = "blockedchild";
+        std::fs::create_dir(store.sessions_dir().join(format!("{blocked}.jsonl")))
+            .expect("blocked child dir");
+        let event = shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 10,
+                tokens_after: 5,
+            },
+        };
+        let append_err = store.append_batch(blocked, &[event]);
+        assert!(
+            append_err.is_err(),
+            "a blocked child path fails the compaction-event append"
+        );
+        // Structural: the command's append-failure branch returns Err naming
+        // the child BEFORE any outcome is constructed — the caller's pointer
+        // cannot switch on this path (fn_body extraction like contract 068).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let body_start = non_test
+            .find("pub(crate) async fn run_compact_command")
+            .expect("compact command present");
+        let body = &non_test[body_start..];
+        let end = body.find("\n}").expect("command body ends");
+        let body = &body[..end];
+        assert!(
+            body.contains("failed to persist compaction events to session {child}"),
+            "the append error names the failing child session"
+        );
+        // The Err return precedes the Ok outcome construction: find indices.
+        let err_at = body
+            .find("return Err(format!(\n            \"failed to persist compaction events")
+            .or_else(|| body.find("failed to persist compaction events"))
+            .expect("append-failure branch present");
+        let ok_at = body
+            .find("Ok(CompactOutcome")
+            .expect("success outcome present");
+        assert!(
+            err_at < ok_at,
+            "the append failure returns before the outcome exists (no half switch)"
+        );
+        // The parent remains usable after the failed compact: a later prompt
+        // still persists into it.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let mut agent2 = compactable_agent_with_replies(
+                5,
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok".to_owned(),
+                }]],
+            );
+            run_turn_into(&store, &parent, &mut agent2, "parent alive").await;
+            let loaded = store.resume(&parent).expect("parent resumes");
+            assert!(
+                loaded.events.iter().any(|e| matches!(
+                    &e.kind,
+                    shadow_protocol::EventKind::UserPrompt { text } if text == "parent alive"
+                )),
+                "the parent keeps receiving events after the failed compact"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn test_compact_without_store_compacts_in_memory() {
+        // No store (or no session id): memory-only compaction, no file
+        // operations, no pointer semantics (contract 073 negative).
+        let mut agent = compactable_agent(40);
+        let before = agent.messages().len();
+        let outcome = super::run_compact_command(&mut agent, None, None)
+            .await
+            .expect("compacts in memory");
+        assert!(
+            agent.messages().len() < before,
+            "memory compaction shrank the conversation"
+        );
+        assert!(
+            outcome
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, shadow_protocol::EventKind::Compaction { .. })),
+            "the Compaction event is returned for the render layer"
+        );
+        assert!(
+            outcome.session_id.is_none(),
+            "no session id is produced without a store"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_compact_stores_no_session() {
+        // The rpc mode owns no session store: its compact path performs no
+        // fork and writes no session file (066 exemption, structurally pinned
+        // here for 073 — the rpc dispatch must not construct a store).
+        let rpc_source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rpc.rs"))
+                .expect("rpc source readable");
+        let non_test = rpc_source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&rpc_source);
+        assert_eq!(
+            non_test.matches("session_store()").count(),
+            0,
+            "rpc holds no session store (documented exemption)"
+        );
+        assert_eq!(
+            non_test.matches("store.fork(").count(),
+            0,
+            "rpc never forks a session"
         );
     }
 

@@ -12,6 +12,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `model.rs` — 第 2 层启发式分类 `safe` / `dangerous` / `unknown` + 第 3 层审批策略
   `ApprovalPolicy`：`never` / `ask`（默认）/ `granular`。危险操作默认 `ask`；
   用户一次批准可修正会话内 allowlist，同前缀不再重复询问
+- **重定向敏感目标分类器（074）**：`redirect_targets`（单遍字节扫描提取全部重定向操作符的
+  目标 token，与 `split_segments` 共享引号语义）+ `is_sensitive_redirect_target`（单源家族表
+  `SENSITIVE_REDIRECT_FAMILIES`，按**类**而非实例前缀判定：系统路径 / 用户认证 / shell 启动配置 /
+  工具链配置 / 定时任务族；`~`/`$HOME` 归一化，`..` 不逃逸）。命中判定 `Dangerous`（非 Ask），
+  allowlist 已批准前缀也不得放行敏感重定向。**新增敏感目标族 = 只在表中加一条 + 测试行，
+  禁止散落正则**（instance-list 三次复发：R6 `$()` / R7 `<()` / R8 重定向前缀清单）。
 - `security.rs` — 安全敏感配置键白名单 `SecurityKey` / `SecurityKeyPolicy`（HLD §3.3）：
   只有 global/env/受信 local 层可设置，`shadow-config` 消费
 

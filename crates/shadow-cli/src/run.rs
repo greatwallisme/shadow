@@ -644,13 +644,16 @@ pub async fn run(
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(1);
     }
-    if let Err(e) = agent.inject(&prompt) {
-        return fail(json, &e.to_string(), 2);
-    }
+    // Submit the prompt through the single entry: inject plus the matching
+    // UserPrompt event in one call (contract 076).
+    let prompt_event = match agent.submit_prompt(&prompt) {
+        Ok(event) => event,
+        Err(e) => return fail(json, &e.to_string(), 2),
+    };
     // Record the prompt in the session so a later --resume can restore it and
     // the audit projection includes the user's input.
     if let Some(sid) = &session_id
-        && let Err(e) = store.append(sid, &agent.user_prompt_event(&prompt))
+        && let Err(e) = store.append(sid, &prompt_event)
     {
         persisted = false;
         err_out(format!("shadow: warning: failed to persist prompt: {e}"));
