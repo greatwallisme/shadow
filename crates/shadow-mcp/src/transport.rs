@@ -145,13 +145,21 @@ impl StdioTransport {
             if trimmed.is_empty() {
                 continue;
             }
-            let response: RpcResponse =
-                serde_json::from_str(trimmed).map_err(|e| McpError::Transport {
-                    server: server.to_owned(),
-                    message: format!("malformed response: {e}"),
-                })?;
-            // A notification (no id) is not a response; skip it instead of
-            // failing the pending request.
+            let Ok(response) = serde_json::from_str::<RpcResponse>(trimmed) else {
+                // An unparseable line is skipped, not fatal (contract 089):
+                // stdio is a line protocol where every line is a frame, but
+                // a server may still emit non-JSON traffic (heartbeats);
+                // the loop keeps waiting for the matching response. The
+                // stream end (read == 0) above is the terminal condition.
+                continue;
+            };
+            // A notification (no id) or a server-to-client REQUEST (frame
+            // carries a `method`) is not a response; skip it instead of
+            // failing the pending request (contract 089: an id collision
+            // with a server request must not read as "no result").
+            if response.method.is_some() {
+                continue;
+            }
             let Some(response_id) = response.id.as_u64() else {
                 continue;
             };
@@ -253,26 +261,47 @@ impl HttpTransport {
         // An SSE body is split into events on blank lines and each event's
         // `data:` lines are reassembled with a single `\n` (the SSE spec);
         // a plain JSON body is one frame.
+        //
+        // Body-mode detection (contract 089): the mode is NOT sniffed from
+        // the body's first line — an SSE body may legally open with an
+        // `event:` line, a comment (`: keep-alive`) or an `id:` line before
+        // any `data:` line. A body that parses as a single JSON object is
+        // one frame; anything that contains SSE field lines is scanned as
+        // events.
         let trimmed = text.trim();
-        let frames: Vec<String> = if trimmed.starts_with("data:") {
-            sse_events(trimmed)
-                .into_iter()
-                .map(|event| event.trim().to_owned())
-                .collect()
-        } else {
-            vec![trimmed.to_owned()]
-        };
+        let frames: Vec<String> = response_frames(trimmed);
+        let single_json_frame = frames.len() == 1
+            && frames[0] == trimmed
+            && serde_json::from_str::<RpcResponse>(trimmed).is_ok();
         for frame in frames {
             if frame.is_empty() {
                 continue;
             }
-            let response: RpcResponse =
-                serde_json::from_str(&frame).map_err(|e| McpError::Transport {
-                    server: server.to_owned(),
-                    message: format!("malformed response: {e}"),
-                })?;
-            // A notification (no id) or a response to another request is
-            // skipped, not treated as the answer.
+            let Ok(response) = serde_json::from_str::<RpcResponse>(&frame) else {
+                // An unparseable frame is skipped, not fatal (contract 089):
+                // SSE data payloads need not be JSON at all (e.g. a
+                // `data: ping` heartbeat) — the family exemplar
+                // `read_sse_loop` skips unparseable frames the same way. A
+                // single-JSON body has nowhere to skip to and keeps the
+                // `malformed response` family below.
+                if single_json_frame {
+                    return Err(McpError::Transport {
+                        server: server.to_owned(),
+                        message: format!(
+                            "malformed response: {}",
+                            serde_json::from_str::<RpcResponse>(trimmed)
+                                .expect_err("re-checked above to not parse")
+                        ),
+                    });
+                }
+                continue;
+            };
+            // A server-to-client REQUEST or notification (frame carries a
+            // `method`), or a response to another request (no id match), is
+            // skipped, not treated as the answer (contracts 087 + 089).
+            if response.method.is_some() {
+                continue;
+            }
             let Some(response_id) = response.id.as_u64() else {
                 continue;
             };
@@ -457,10 +486,12 @@ impl SseTransport {
             if response_id != id {
                 continue;
             }
-            return result.map_err(|error| McpError::Transport {
-                server: server.to_owned(),
-                message: error.to_string(),
-            });
+            // Error fidelity (contract 089): a structured JSON-RPC error
+            // (`Protocol { code }`) built by `read_sse_loop` keeps its
+            // variant and code to the caller — only the server name is
+            // filled in. Reclassifying through `to_string()` into a
+            // Transport error would drop the `mcp_protocol` classification.
+            return result.map_err(|error| fill_server(error, server));
         }
     }
 
@@ -485,12 +516,22 @@ impl SseTransport {
         let recovery = async {
             let reconnected = Self::connect_unbounded(server, &self.base_url)
                 .await
-                .map_err(|error| McpError::Transport {
-                    server: server.to_owned(),
-                    message: format!(
-                        "event stream dropped and reconnect failed: {}",
-                        error.to_string().replace(&format!("`{server}`: "), "")
-                    ),
+                .map_err(|error| {
+                    // Strip the duplicated "`{server}`: " prefix the connect
+                    // error already carries (it reads as nested server
+                    // attribution inside the reconnect message).
+                    let server_prefix = format!("`{server}`: ");
+                    let detail = match &error {
+                        McpError::Transport { message, .. }
+                        | McpError::Protocol { message, .. }
+                        | McpError::Handshake { message, .. } => {
+                            message.replace(&server_prefix, "")
+                        }
+                    };
+                    McpError::Transport {
+                        server: server.to_owned(),
+                        message: format!("event stream dropped and reconnect failed: {detail}"),
+                    }
                 })?;
             let SseTransport {
                 message_url,
@@ -519,10 +560,10 @@ impl SseTransport {
                 if response_id != id {
                     continue;
                 }
-                return result.map_err(|error| McpError::Transport {
-                    server: server.to_owned(),
-                    message: error.to_string(),
-                });
+                // Error fidelity (contract 089): same as the primary wait
+                // loop — the structured variant and code survive to the
+                // caller, only the server name is filled in.
+                return result.map_err(|error| fill_server(error, server));
             }
         };
         tokio::time::timeout(RESPONSE_REDELIVERY_WINDOW, recovery)
@@ -569,6 +610,29 @@ impl JsonRpcTransport for SseTransport {
     }
 }
 
+/// Fills in the server name of an error built by `read_sse_loop` (it runs on
+/// a bare spawned task with no server context) without changing the variant
+/// or the JSON-RPC code — the SSE error pipe stays fidelity-preserving
+/// (contract 089): `Protocol { code }` remains `Protocol`, never rewrapped
+/// into a Transport error.
+fn fill_server(error: McpError, server: &str) -> McpError {
+    match error {
+        McpError::Transport { message, .. } => McpError::Transport {
+            server: server.to_owned(),
+            message,
+        },
+        McpError::Protocol { code, message, .. } => McpError::Protocol {
+            server: server.to_owned(),
+            code,
+            message,
+        },
+        McpError::Handshake { message, .. } => McpError::Handshake {
+            server: server.to_owned(),
+            message,
+        },
+    }
+}
+
 /// Splits an SSE body into events and reassembles each event's `data:` lines
 /// with a single `\n` (the SSE spec): a JSON envelope split across frames is
 /// recovered whole rather than truncated to its first line. Non-`data:` lines
@@ -595,6 +659,36 @@ fn sse_events(body: &str) -> Vec<String> {
     events
 }
 
+/// Splits a POST response body into candidate JSON-RPC frames (contract
+/// 089): a body that parses as a single JSON document is one frame; a body
+/// carrying SSE field lines (`data:` / `event:` / `id:` / `:` comment —
+/// anywhere, not only on the first line) is scanned as SSE events. The mode
+/// is deliberately not sniffed from the first line: an SSE body may legally
+/// open with an `event:` line, a comment, or an `id:` line before any
+/// `data:` line.
+fn response_frames(body: &str) -> Vec<String> {
+    // SSE field lines may sit anywhere in the body; an `event:` prelude, a
+    // `:` comment, or an `id:` line before the first `data:` line all mark
+    // an SSE body. The per-line prefixes checked here are the SSE field
+    // grammar itself, not a first-line sniff of the body.
+    let looks_like_sse = body.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        line.strip_prefix("data:")
+            .or_else(|| line.strip_prefix("event:"))
+            .or_else(|| line.strip_prefix("id:"))
+            .is_some()
+            || line.starts_with(':')
+    });
+    if looks_like_sse {
+        sse_events(body)
+            .into_iter()
+            .map(|event| event.trim().to_owned())
+            .collect()
+    } else {
+        vec![body.to_owned()]
+    }
+}
+
 // Upper bound on an HTTP response head: consumed from the protocol single
 // source at the top of this file (contracts 078/086).
 
@@ -613,6 +707,14 @@ pub(crate) async fn read_line_limited_for_test<R: tokio::io::AsyncBufRead + Unpi
     buf: &mut String,
 ) -> Result<Result<usize, String>, std::io::Error> {
     read_line_limited(reader, buf).await
+}
+
+/// Test-visible alias for [`response_frames`]: the body-mode family
+/// (data-first / event-first / comment-first / id-line-first / plain JSON)
+/// is pinned table-driven (contract 089).
+#[cfg(test)]
+pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
+    response_frames(body)
 }
 
 /// Test-visible alias for [`read_endpoint_event`] (private until contract
@@ -746,6 +848,14 @@ async fn read_sse_loop(
                         let text = data_lines.join("\n");
                         data_lines.clear();
                         if let Ok(response) = serde_json::from_str::<RpcResponse>(&text) {
+                            // A server-to-client REQUEST or notification
+                            // (frame carries a `method`) is never delivered
+                            // as a response (contract 089): an id collision
+                            // with a pending request must not read as "no
+                            // result".
+                            if response.method.is_some() {
+                                continue;
+                            }
                             let Some(id) = response.id.as_u64() else {
                                 continue;
                             };

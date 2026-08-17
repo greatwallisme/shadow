@@ -48,6 +48,12 @@ pub struct RpcResponse {
     /// transports skip those instead of treating them as malformed.
     #[serde(default)]
     pub id: Value,
+    /// Present when the frame is a server-to-client REQUEST or notification
+    /// (it carries a `method`) rather than a response — an id collision with
+    /// a pending request must not misclassify it as "a response with no
+    /// result" (contract 089). Transports skip frames with a `method`.
+    #[serde(default)]
+    pub method: Option<String>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]

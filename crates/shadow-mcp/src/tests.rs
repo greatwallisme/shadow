@@ -339,3 +339,98 @@ fn test_parse_url_single_source_family() {
         "names the scheme family: {error}"
     );
 }
+
+#[test]
+fn test_frame_classification_single_source() {
+    // Structural guard (contract 089): SSE body-mode detection must not
+    // depend on the response body's first line — no `starts_with("data:")`
+    // sniffing branch may exist — and the RpcResponse consumers must skip
+    // frames carrying a `method` (server-to-client requests/notifications).
+    let source = include_str!("transport.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("starts_with(\"data:\")"),
+        "body-mode detection must scan for SSE field lines anywhere in the body, not sniff the first line (contract 089)"
+    );
+    assert!(
+        non_test.contains("response.method.is_some()"),
+        "inbound frames carrying a `method` must be skipped (contract 089, three transports)"
+    );
+    // The method capture exists on the wire type itself.
+    let protocol = include_str!("protocol.rs");
+    assert!(
+        protocol.contains("pub method: Option<String>"),
+        "RpcResponse must capture the optional `method` field (contract 089)"
+    );
+}
+
+#[test]
+fn test_sse_error_pipe_no_rewrap() {
+    // Structural guard (contract 089): the SSE response channel's consumers
+    // must not reclassify a structured error through `to_string()` into a
+    // Transport variant — the `fill_server` fidelity helper is the only
+    // mapping applied.
+    let source = include_str!("transport.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let sse_consumers = non_test
+        .split("impl SseTransport")
+        .nth(1)
+        .and_then(|rest| rest.split("\nimpl ").next())
+        .unwrap_or("");
+    assert!(
+        !sse_consumers.contains("error.to_string()"),
+        "SseTransport consumers must pass structured errors through fill_server, not rewrap via to_string() (contract 089)"
+    );
+    assert!(
+        sse_consumers.contains("fill_server(error, server)"),
+        "the SSE error pipe maps only the server name via fill_server (contract 089)"
+    );
+}
+
+#[test]
+fn test_response_frames_body_mode_family() {
+    // Table-driven family (contract 089): every body shape resolves to the
+    // same frames — first-line sniffing is gone, an `event:`/comment/`id:`
+    // prelude does not divert a data-bearing SSE body into single-JSON
+    // parsing, and a plain JSON body stays a single frame. Exercised
+    // through the same helper the transport consumes.
+    let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+    let cases: &[(&str, &[&str])] = &[
+        // SSE bodies with any legal prelude shape.
+        ("data-first", &[payload]),
+        ("event-first", &[payload]),
+        ("comment-first", &[payload]),
+        ("id-line-first", &[payload]),
+        // A trailing blank line changes nothing.
+        ("data-first-trailing-blank", &[payload]),
+        // Multiple events yield multiple frames, in order.
+        ("two-events", &["ping", payload]),
+        // A plain JSON document (no SSE field lines anywhere) is one frame
+        // identical to the body.
+        ("plain-json", &[payload]),
+    ];
+    let bodies: Vec<(&str, String)> = vec![
+        ("data-first", format!("data: {payload}\n")),
+        (
+            "event-first",
+            format!("event: message\ndata: {payload}\n\n"),
+        ),
+        (
+            "comment-first",
+            format!(": keep-alive\ndata: {payload}\n\n"),
+        ),
+        ("id-line-first", format!("id: 1\ndata: {payload}\n\n")),
+        ("data-first-trailing-blank", format!("data: {payload}\n\n")),
+        ("two-events", format!("data: ping\n\ndata: {payload}\n\n")),
+        ("plain-json", payload.to_owned()),
+    ];
+    for ((name, body), expected) in bodies.iter().zip(cases.iter()) {
+        let (expected_name, expected_frames) = expected;
+        assert_eq!(name, expected_name, "case table stays aligned");
+        let frames = crate::transport::response_frames_for_test(body);
+        assert_eq!(
+            &frames, expected_frames,
+            "body shape `{name}` resolves to its frame family"
+        );
+    }
+}

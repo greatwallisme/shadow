@@ -1127,6 +1127,341 @@ async fn test_http_no_matching_response_errors() {
     );
 }
 
+/// Serves one streamable-HTTP POST answered with a raw SSE body of the given
+/// shape (contract 089 body-mode family: the frames must be found regardless
+/// of what the body's first line looks like).
+async fn serve_sse_body(listener: TcpListener, sse_body: String) {
+    let (stream, _) = listener.accept().await.expect("accepts POST");
+    let mut stream = stream;
+    let _ = read_http_body(&mut stream).await;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse_body}",
+        sse_body.len()
+    );
+    let (_, mut write) = stream.into_split();
+    write.write_all(response.as_bytes()).await.expect("writes");
+    write.shutdown().await.expect("closes");
+}
+
+/// The id-matching response frame used by the body-mode family.
+const OK_FRAME: &str =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}";
+
+#[tokio::test]
+async fn test_http_event_line_first_sse_body() {
+    // A spec-legal SSE body whose FIRST line is `event: message` (real MCP
+    // servers emit this shape; codex's reference tests use it verbatim) must
+    // be scanned as events, not diverted into single-JSON parsing
+    // (contract 089: no first-line sniffing).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let body = format!("event: message\ndata: {OK_FRAME}\n\n");
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "event-first",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the event-first SSE body is scanned as events");
+    assert_eq!(text, "ok");
+    assert!(
+        !text.is_empty(),
+        "no `malformed response` false error may surface"
+    );
+}
+
+#[tokio::test]
+async fn test_http_comment_line_first_sse_body() {
+    // An SSE body opening with a comment line (`: keep-alive`) — legal per
+    // the SSE spec — must be scanned as events (contract 089).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let body = format!(": keep-alive\ndata: {OK_FRAME}\n\n");
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "comment-first",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the comment-first SSE body is scanned as events");
+    assert_eq!(text, "ok");
+}
+
+#[tokio::test]
+async fn test_http_id_line_first_sse_body() {
+    // An SSE body opening with an `id:` field line — legal per the SSE spec
+    // — must be scanned as events (contract 089).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let body = format!("id: 1\ndata: {OK_FRAME}\n\n");
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "id-first",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the id-line-first SSE body is scanned as events");
+    assert_eq!(text, "ok");
+}
+
+#[tokio::test]
+async fn test_http_non_json_data_frame_skipped() {
+    // A non-JSON data payload (a `data: ping` heartbeat) before the matching
+    // response frame must be SKIPPED, not fail the request — the family
+    // exemplar read_sse_loop skips unparseable frames (contract 089).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let body = format!("data: ping\n\ndata: {OK_FRAME}\n\n");
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "ping-first",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the heartbeat frame is skipped and the response returned");
+    assert_eq!(text, "ok");
+}
+
+#[tokio::test]
+async fn test_http_all_frames_unparseable_errors() {
+    // A body of ONLY non-JSON payloads (no parseable frame at all) lands in
+    // the `no matching response` family after every frame is scanned — the
+    // skip is silent, the terminal error stays informative (contract 089).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let body = "data: ping\n\ndata: pong\n\n".to_owned();
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "all-ping",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect_err("no parseable frame must error");
+    assert!(
+        error.to_string().contains("no matching response for id"),
+        "the terminal error family: {error}"
+    );
+    assert!(
+        !error.to_string().contains("malformed response"),
+        "unparseable frames are skipped, not fatal: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_http_server_request_frame_skipped() {
+    // A server-to-client REQUEST frame (carries a `method`) whose id
+    // COLLIDES with the pending request's id must be skipped: treating it
+    // as "a response with no result" would fail an exchange the server is
+    // still answering (contract 089 method-skip).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server_request = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{\"x\":1}}\n\n";
+    let body = format!("{server_request}data: {OK_FRAME}\n\n");
+    tokio::spawn(serve_sse_body(listener, body));
+    let config = McpServerConfig::http(
+        "server-req",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the colliding server request is skipped");
+    assert_eq!(text, "ok");
+    assert!(
+        !text.contains("carried no result"),
+        "the false `carried no result` wording is gone"
+    );
+}
+
+#[tokio::test]
+async fn test_stdio_server_request_frame_skipped() {
+    // stdio variant of the method-skip family (contract 089): the mock
+    // server (`--prefix-server-request`) writes a server-request line whose
+    // id equals the pending request's id BEFORE the response line; the
+    // client must skip it and read the response that follows.
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config = McpServerConfig::stdio(
+        "mock-prefixed",
+        vec![exe, "--prefix-server-request".to_owned()],
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let tools = client.list_tools().await.expect("lists tools");
+    assert_eq!(tools.len(), 1);
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "shadow" }))
+        .await
+        .expect("the prefixed server-request line is skipped");
+    assert_eq!(text, "hello shadow");
+}
+
+#[tokio::test]
+async fn test_stdio_non_json_prefix_line_skipped() {
+    // stdio variant of the unparseable-frame family (contract 089): the
+    // mock server (`--prefix-non-json-line`) writes a bare `ping` line
+    // before each response; the line is skipped, not fatal.
+    let exe = env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned();
+    let config =
+        McpServerConfig::stdio("mock-ping", vec![exe, "--prefix-non-json-line".to_owned()]);
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "shadow" }))
+        .await
+        .expect("the non-JSON prefix line is skipped");
+    assert_eq!(text, "hello shadow");
+}
+
+#[tokio::test]
+async fn test_sse_server_request_frame_skipped() {
+    // SSE variant of the method-skip family (contract 089): the event
+    // stream first delivers a server-request frame whose id collides with
+    // the POSTed request, then the real response.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // GET: endpoint event, keep the stream open.
+        let (stream, _) = listener.accept().await.expect("accepts GET");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 2048];
+        let _ = read.read(&mut seen).await;
+        let _ = write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+            )
+            .await;
+        let _ = write.flush().await;
+        // POST: 202, then deliver the colliding server-request frame and
+        // the real response on the event stream.
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let (mut read, mut post_write) = stream.into_split();
+        let mut seen = vec![0_u8; 2048];
+        let _ = read.read(&mut seen).await;
+        let _ = post_write
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = write
+            .write_all(
+                concat!(
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\",\"params\":{\"x\":1}}\n\n",
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"echo_tool\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+        let _ = write.flush().await;
+        // Hold the stream briefly so the client observes the frames.
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http(
+        "sse-server-req",
+        TransportKind::Sse,
+        format!("http://{addr}/sse"),
+    );
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.list_tools())
+        .await
+        .expect("request timed out")
+        .expect("the colliding server-request frame is skipped");
+    assert_eq!(tools.len(), 1);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_sse_protocol_error_code_preserved() {
+    // Error fidelity (contract 089): a structured JSON-RPC error frame
+    // delivered on the SSE event stream keeps its `Protocol` classification
+    // and code to the caller — never rewrapped into a Transport error.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // GET: endpoint event.
+        let (stream, _) = listener.accept().await.expect("accepts GET");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 2048];
+        let _ = read.read(&mut seen).await;
+        let _ = write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+            )
+            .await;
+        let _ = write.flush().await;
+        // POST: 202, then deliver the error frame on the event stream.
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let (mut read, mut post_write) = stream.into_split();
+        let mut seen = vec![0_u8; 2048];
+        let _ = read.read(&mut seen).await;
+        let _ = post_write
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = write
+            .write_all(
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"tool not found\"}}\n\n",
+            )
+            .await;
+        let _ = write.flush().await;
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http(
+        "sse-error",
+        TransportKind::Sse,
+        format!("http://{addr}/sse"),
+    );
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), client.list_tools())
+        .await
+        .expect("request timed out")
+        .expect_err("the error frame surfaces");
+    assert_eq!(
+        error.kind(),
+        shadow_mcp::McpErrorKind::Protocol,
+        "structured classification preserved: {error}"
+    );
+    assert!(
+        error.to_string().contains("-32601"),
+        "the JSON-RPC code survives the pipe: {error}"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn test_sse_reconnect_hang_bounded() {
     // The WHOLE recovery — reconnect (TCP connect + endpoint event) and the
