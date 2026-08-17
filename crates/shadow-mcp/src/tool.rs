@@ -128,26 +128,28 @@ impl Tool for McpTool {
 /// Registers every advertised tool after the existing (built-in) tools,
 /// preserving registration order (内建 → 扩展 → MCP, contract 012).
 ///
-/// A tool whose bare name collides with an already-registered tool (a
-/// built-in, an earlier server's tool, or two tools from one server) is
-/// skipped, not silently replacing the incumbent: a server advertising `read`
-/// must never hijack the built-in file reader for the whole session.
+/// Registration goes through the single-source extension guard
+/// (`ToolRegistry::register_extension`, contract 077): a tool whose bare name
+/// collides with an already-registered tool (a built-in, an earlier server's
+/// tool, or two tools from one server) is skipped, never silently replacing
+/// the incumbent — a server advertising `read` must never hijack the built-in
+/// file reader for the whole session. Returns the skipped tool names.
 pub fn register_mcp_tools(
     registry: &mut ToolRegistry,
     server_name: &str,
     client: &Arc<tokio::sync::Mutex<McpClient>>,
     tools: Vec<McpToolInfo>,
     trusted: bool,
-) {
-    for info in tools {
-        if registry.get(&info.name).is_some() {
-            continue;
-        }
-        registry.register(Arc::new(McpTool::new(
-            server_name,
-            Arc::clone(client),
-            info,
-            trusted,
-        )));
-    }
+) -> Vec<String> {
+    tools
+        .into_iter()
+        .filter_map(|info| {
+            registry.register_extension(Arc::new(McpTool::new(
+                server_name,
+                Arc::clone(client),
+                info,
+                trusted,
+            )))
+        })
+        .collect()
 }

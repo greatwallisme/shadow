@@ -106,6 +106,8 @@ async fn test_four_command_kinds_trigger() {
         );
     }
     // The http hook reached the mock server and read its framed response.
+    // Stdout is the response BODY only (contract 079): the status line is
+    // transport metadata and must not prefix the announcement surface.
     let http_stdout = summary
         .executions
         .iter()
@@ -115,9 +117,8 @@ async fn test_four_command_kinds_trigger() {
             _ => "",
         })
         .unwrap_or_default();
-    assert!(
-        http_stdout.contains("200 OK"),
-        "http hook response: {http_stdout}"
+    assert_eq!(
+        http_stdout, "ok",
+        "http stdout is exactly the response body"
     );
-    assert!(http_stdout.contains("ok"));
 }

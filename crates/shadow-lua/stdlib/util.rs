@@ -55,12 +55,48 @@ pub(super) fn install_time(lua: &Lua) -> Result<Table, SandboxError> {
     Ok(time)
 }
 
-/// Installs the `shadow.env` module table (read-only environment access).
+/// Environment variables a sandbox script may read: non-sensitive operational
+/// variables only. Anything outside this list is default-deny; anything whose
+/// name matches a credential family is denied even if listed here (contract
+/// 077 — a Project-tier plugin must never read `DEEPSEEK_API_KEY` and funnel
+/// the secret into tool results / terminal output / session JSONL).
+const ENV_ALLOWLIST: [&str; 4] = ["PATH", "HOME", "LANG", "TMPDIR"];
+
+/// True when `name` matches a credential family, derived from the workspace
+/// single source `shadow_protocol::SENSITIVE_KEYS` (the same list the audit
+/// pipeline, config display guard and rollout export redact against — no
+/// second maintained list here). A name matches when any sensitive entry,
+/// normalized into its `_`-joined word root, appears as a word-root substring
+/// of the normalized name: `DEEPSEEK_API_KEY` contains `api_key`,
+/// `SHADOW_TEST_TOKEN` contains `token`, `X_CLIENT_SECRET` contains
+/// `client_secret`/`secret`.
+fn env_name_is_sensitive(name: &str) -> bool {
+    let normalized = normalize_env_name(name);
+    shadow_protocol::SENSITIVE_KEYS
+        .iter()
+        .any(|entry| normalized.contains(&normalize_env_name(entry)))
+}
+
+/// Lowercases and maps `-` separators to `_` so family matching is uniform
+/// (`api-key` and `api_key` are the same credential word).
+fn normalize_env_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace('-', "_")
+}
+
+/// Installs the `shadow.env` module table (read-only, allowlisted access).
 pub(super) fn install_env(lua: &Lua) -> Result<Table, SandboxError> {
     let env = lua.create_table()?;
     env.set(
         "get",
-        lua.create_function(|_lua, name: String| Ok(std::env::var(&name).ok()))?,
+        lua.create_function(|_lua, name: String| {
+            // Default-deny: only allowlisted operational variables are
+            // readable, and a credential-family name is rejected even if a
+            // future edit adds it to the list.
+            if !ENV_ALLOWLIST.contains(&name.as_str()) || env_name_is_sensitive(&name) {
+                return Ok(None);
+            }
+            Ok(std::env::var(&name).ok())
+        })?,
     )?;
     Ok(env)
 }
@@ -103,5 +139,50 @@ fn platform_name() -> &'static str {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         "linux"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENV_ALLOWLIST, env_name_is_sensitive};
+
+    #[test]
+    fn test_env_name_is_sensitive_covers_credential_families() {
+        for name in [
+            "DEEPSEEK_API_KEY",
+            "OPENAI_API-KEY",
+            "SHADOW_TEST_TOKEN",
+            "ACCESS_TOKEN",
+            "MY_client_secret",
+            "PRIVATE_KEY",
+            "AUTHORIZATION",
+            "COOKIE_JAR",
+            "BEARER",
+            "passwd",
+            "PASSPHRASE",
+        ] {
+            assert!(
+                env_name_is_sensitive(name),
+                "{name} must be treated as a credential family name"
+            );
+        }
+        for name in ["PATH", "HOME", "LANG", "TMPDIR", "EDITOR", "TERM"] {
+            assert!(
+                !env_name_is_sensitive(name),
+                "{name} is operational, not a credential family"
+            );
+        }
+    }
+
+    #[test]
+    fn test_env_allowlist_contains_no_credential_names() {
+        // Belt-and-braces: even if a future edit widens ENV_ALLOWLIST, every
+        // entry must still clear the credential-family predicate.
+        for name in ENV_ALLOWLIST {
+            assert!(
+                !env_name_is_sensitive(name),
+                "ENV_ALLOWLIST entry {name} matches a credential family"
+            );
+        }
     }
 }

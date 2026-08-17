@@ -4,7 +4,6 @@
 //! (`/chat/completions`) with automatic server-side caching. The adapter owns
 //! retry/backoff and the circuit breaker; the agent core stays vendor-agnostic.
 
-pub mod backoff;
 pub mod model_catalog;
 pub mod sse;
 
@@ -15,7 +14,7 @@ use futures::{Stream, StreamExt};
 use serde_json::json;
 use tokio::time::sleep;
 
-use self::backoff::{CircuitBreaker, ExponentialBackoff};
+use crate::backoff::{CircuitBreaker, ExponentialBackoff};
 use crate::capability::ProviderCapability;
 use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;

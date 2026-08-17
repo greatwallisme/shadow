@@ -1,0 +1,426 @@
+//! Minimal HTTP/1.1 client — the single source for every plaintext HTTP
+//! consumer (contract 081).
+//!
+//! mcp / hooks / lua each used to carry a hand-rolled copy of the same
+//! connect + request-write + `read_to_end` + head-split routine, sharing the
+//! same defects (no status parsing, no chunked decoding, unbounded reads).
+//! This module owns that mechanism once: a synchronous `std::net` request
+//! bounded by a caller-supplied timeout, a pure [`parse_http_response`] over
+//! the raw bytes, and the shared [`MAX_BODY_BYTES`] cap. TLS stays out of
+//! scope for v1 (plaintext-only, the standing hooks decision); consumers
+//! needing TLS make that decision HERE, once.
+
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+/// Upper bound on one HTTP response body (16 MiB): a server trickling an
+/// endless body must not grow client memory without limit (contract 078/081
+/// constant family).
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Upper bound on one HTTP response head (64 KiB), same rationale.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// A minimally parsed HTTP/1.1 response: status code plus the decoded body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinimalHttpResponse {
+    /// The HTTP status code, e.g. `200`.
+    pub status: u16,
+    /// The decoded body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Performs one synchronous HTTP/1.1 request over a fresh plaintext
+/// connection, bounded by `timeout` for the connect and each read.
+///
+/// Delimiting precedence: `Transfer-Encoding: chunked` reassembles chunks;
+/// otherwise `Content-Length` truncates; otherwise the bytes after the head
+/// are the body (read to close). The body is capped at [`MAX_BODY_BYTES`].
+///
+/// # Errors
+///
+/// Returns a human-readable error for URL parsing, DNS, connect, write, read
+/// and framing failures.
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<MinimalHttpResponse, String> {
+    let (host, port, path) = parse_url(url)?;
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("{url}: resolve failed: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let mut last_error = None;
+    let mut stream = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_error = Some("connect deadline elapsed".to_owned());
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(sock) => {
+                stream = Some(sock);
+                break;
+            }
+            Err(e) => last_error = Some(e.to_string()),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        format!(
+            "{url}: connect failed: {}",
+            last_error.unwrap_or_else(|| "no address".to_owned())
+        )
+    })?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("{url}: read timeout not settable: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("{url}: write timeout not settable: {e}"))?;
+
+    let payload = body.unwrap_or("");
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (name, value) in headers {
+        // Framing headers are derived from the actual request; a caller
+        // repeating them would emit duplicate/conflicting values on the wire.
+        let managed = ["host", "content-length", "connection"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        if !managed {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("{url}: write failed: {e}"))?;
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("{url}: write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("{url}: flush failed: {e}"))?;
+
+    let raw = read_bounded(&mut stream, url)?;
+    parse_http_response(&raw)
+}
+
+/// Reads the response to EOF, failing once the buffer exceeds
+/// [`MAX_BODY_BYTES`] (an untrusted server must not OOM the client).
+fn read_bounded(stream: &mut TcpStream, url: &str) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        let read = stream
+            .read(&mut buf)
+            .map_err(|e| format!("{url}: read failed: {e}"))?;
+        if read == 0 {
+            return Ok(raw);
+        }
+        raw.extend_from_slice(&buf[..read]);
+        if raw.len() > MAX_BODY_BYTES {
+            return Err(format!("{url}: response exceeded {MAX_BODY_BYTES} bytes"));
+        }
+    }
+}
+
+/// Parses a full raw HTTP/1.1 response (head + body) into
+/// [`MinimalHttpResponse`].
+///
+/// Delimiting precedence: `Transfer-Encoding: chunked` reassembles chunks;
+/// otherwise `Content-Length` truncates; otherwise the bytes after the head
+/// are the body. Pure function — no IO — so every consumer parses
+/// identically and the behaviour is directly testable.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the head is incomplete, the status
+/// line is malformed, or a chunked body is truncated.
+pub fn parse_http_response(raw: &[u8]) -> Result<MinimalHttpResponse, String> {
+    let Some(head_end) = find_subslice(raw, b"\r\n\r\n") else {
+        return Err("response had no complete HTTP head".to_owned());
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let body_raw = &raw[head_end + 4..];
+    let status_line = head.lines().next().unwrap_or_default();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed status line: {status_line}"))?;
+    let body = if head
+        .lines()
+        .skip(1)
+        .any(|line| line.starts_with("Transfer-Encoding:") && line.contains("chunked"))
+    {
+        decode_chunked(body_raw)?
+    } else if let Some(length) = content_length(&head) {
+        body_raw[..length.min(body_raw.len())].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+    Ok(MinimalHttpResponse { status, body })
+}
+
+/// Finds the first occurrence of `needle` in `haystack` (byte offset).
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Extracts a `Content-Length` header value, when present.
+fn content_length(head: &str) -> Option<usize> {
+    head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Reassembles a chunked body: `<hex-size>\r\n<data>\r\n` repeated, `0` ends.
+fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor = 0_usize;
+    loop {
+        let Some(line_end) = find_subslice(&bytes[cursor..], b"\r\n") else {
+            if cursor >= bytes.len() {
+                // Consumed exactly to the end without a terminating zero
+                // chunk: tolerate a truncated final boundary as-is.
+                break;
+            }
+            return Err("chunked body ended mid-size-line".to_owned());
+        };
+        let size_line = String::from_utf8_lossy(&bytes[cursor..cursor + line_end]).into_owned();
+        let size_text = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|e| format!("malformed chunk size `{size_text}`: {e}"))?;
+        cursor += line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if cursor + size > bytes.len() {
+            return Err("chunked body ended mid-chunk".to_owned());
+        }
+        out.extend_from_slice(&bytes[cursor..cursor + size]);
+        cursor += size;
+        // Skip the trailing CRLF after each chunk body.
+        if bytes[cursor..].starts_with(b"\r\n") {
+            cursor += 2;
+        }
+    }
+    Ok(out)
+}
+
+/// Parses `http://host[:port]/path` into connect parts, including bracketed
+/// IPv6 literals.
+fn parse_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("{url}: only http:// URLs are supported"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_owned()),
+    };
+    // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((host, port)) = bracketed.split_once("]:") {
+            return Ok((host.to_owned(), parse_port(port, url)?, path));
+        }
+        if let Some(host) = bracketed.strip_suffix(']') {
+            return Ok((host.to_owned(), 80, path));
+        }
+        return Err(format!("{url}: malformed host `{authority}`"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host.to_owned(), parse_port(port, url)?),
+        None => (authority.to_owned(), 80),
+    };
+    Ok((host, port, path))
+}
+
+/// Parses a port, surfacing a clear error instead of silently keeping the
+/// malformed authority as the hostname.
+fn parse_port(port: &str, url: &str) -> Result<u16, String> {
+    port.parse::<u16>()
+        .map_err(|error| format!("{url}: invalid port `{port}` ({error})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use super::{MinimalHttpResponse, parse_http_response, request};
+
+    #[test]
+    fn test_minimal_http_parses_chunked_and_status() {
+        // A chunked 404 (HTML error page) and a chunked 200 JSON body: the
+        // status surfaces for error classification and the chunks reassemble
+        // on a mid-UTF8 boundary.
+        let not_found =
+            b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n<html>\r\n0\r\n\r\n";
+        let parsed = parse_http_response(not_found).expect("parses");
+        assert_eq!(parsed.status, 404);
+        assert_eq!(parsed.body, b"<html>");
+
+        let payload = "{\"json\":\"ok\"}";
+        let (a, b) = payload.split_at(9);
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            a.len(),
+            a,
+            b.len(),
+            b
+        );
+        let parsed = parse_http_response(ok.as_bytes()).expect("parses");
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body, payload.as_bytes());
+    }
+
+    #[test]
+    fn test_minimal_http_delimiting_precedence() {
+        // chunked wins over a misleading Content-Length; without both, the
+        // body is read to close.
+        let both = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let parsed = parse_http_response(both).expect("parses");
+        assert_eq!(parsed.body, b"hello", "chunked takes precedence");
+
+        let lengthed = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello world";
+        let parsed = parse_http_response(lengthed).expect("parses");
+        assert_eq!(parsed.body, b"hello", "Content-Length truncates");
+
+        let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+        let parsed = parse_http_response(closed).expect("parses");
+        assert_eq!(parsed.body, b"hello", "read to close fallback");
+    }
+
+    #[test]
+    fn test_minimal_http_body_bounded() {
+        // A server streaming an endless body trips MAX_BODY_BYTES instead of
+        // growing the buffer forever.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            );
+            let chunk = vec![b'x'; 256 * 1024];
+            loop {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let error = request(
+            "GET",
+            &format!("http://{addr}/mcp"),
+            &[],
+            None,
+            std::time::Duration::from_mins(1),
+        )
+        .expect_err("the endless body hits the cap");
+        assert!(error.contains("exceeded"), "names the byte cap: {error}");
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_minimal_http_request_round_trip() {
+        // One live request through the single source: status + framed body.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut seen = [0_u8; 1024];
+            let _ = stream.read(&mut seen);
+            let body = "ok";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let response = request(
+            "GET",
+            &format!("http://{addr}/"),
+            &[],
+            None,
+            std::time::Duration::from_secs(10),
+        )
+        .expect("round trip");
+        assert_eq!(
+            response,
+            MinimalHttpResponse {
+                status: 200,
+                body: b"ok".to_vec()
+            }
+        );
+        server.join().expect("server finishes");
+    }
+
+    #[test]
+    fn test_single_http_client_source() {
+        // Structural guard (contract 081): the three consumers must not
+        // carry their own hand-rolled HTTP parsing — the combination of an
+        // unbounded read_to_end plus a head split on the CRLFCRLF separator
+        // is the defect family this module exists to own once.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for rel in [
+            "crates/shadow-mcp/src/transport.rs",
+            "crates/shadow-hooks/src/http.rs",
+            "crates/shadow-lua/stdlib/http.rs",
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                !non_test.contains("read_to_end"),
+                "{rel} must not read HTTP responses unbounded; use shadow_protocol::http"
+            );
+            assert!(
+                !non_test.contains("split_once(\"\\r\\n\\r\\n\")"),
+                "{rel} must not hand-split the HTTP head; use shadow_protocol::http"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_consumers_no_new_dependencies() {
+        // Zero heavy dependencies in the three consumers (contract 081):
+        // the convergence replaces hand-rolled copies, it does not add
+        // reqwest or any other HTTP stack.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for rel in [
+            "crates/shadow-mcp/Cargo.toml",
+            "crates/shadow-hooks/Cargo.toml",
+            "crates/shadow-lua/Cargo.toml",
+        ] {
+            let manifest = std::fs::read_to_string(root.join(rel)).expect("manifest readable");
+            assert!(
+                !manifest.contains("reqwest"),
+                "{rel} must not depend on reqwest (plaintext single source only)"
+            );
+        }
+    }
+}

@@ -155,12 +155,26 @@ impl EnvSource for BTreeMap<String, String> {
 }
 
 /// The effective configuration after all layers have been merged.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     data: Table,
     trusted: bool,
     env: Arc<dyn EnvSource>,
     violations: Vec<SecurityViolation>,
+}
+
+// Hand-written Debug (contract 080): the merged table contains provider
+// secrets in cleartext, so `{:?}` must format the SAME redacted table as
+// `Display`/`redacted_json` instead of the derived raw dump. All three
+// surfaces share `redact_security` as the single redaction source.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("data", &redact_security(&self.data))
+            .field("trusted", &self.trusted)
+            .field("violations", &self.violations)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Config {
@@ -374,7 +388,6 @@ impl fmt::Display for Config {
 }
 
 /// Loads and merges the configuration layers.
-#[derive(Debug)]
 pub struct ConfigLoader {
     env: Arc<dyn EnvSource>,
     default: Table,
@@ -386,6 +399,28 @@ pub struct ConfigLoader {
     local: Option<Table>,
     local_path: Option<PathBuf>,
     trusted: bool,
+}
+
+// Hand-written Debug (contract 080): layer tables may contain provider
+// secrets in cleartext, so each is redacted through the same single source
+// (`redact_security`) as the merged `Config` output.
+impl fmt::Debug for ConfigLoader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |table: &Option<Table>| table.as_ref().map(redact_security);
+        f.debug_struct("ConfigLoader")
+            .field("default", &redact(&Some(self.default.clone())))
+            .field("managed", &redact(&self.managed))
+            .field("managed_path", &self.managed_path)
+            .field("global", &redact(&self.global))
+            .field("global_path", &self.global_path)
+            .field("project_dir", &self.project_dir)
+            .field("local", &redact(&self.local))
+            .field("local_path", &self.local_path)
+            .field("trusted", &self.trusted)
+            // The env source is an opaque resolver handle (its entries are
+            // NOT printed: environment values can carry credentials).
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConfigLoader {
@@ -1371,6 +1406,52 @@ mod tests {
         assert!(
             !rendered.contains("shadow/x"),
             "uppercase provider.deepseek.keyring stripped"
+        );
+    }
+
+    #[test]
+    fn test_config_debug_redacts_api_key() {
+        // `{:?}` must format the SAME redacted table as Display /
+        // redacted_json (contract 080): the derived Debug used to dump the
+        // merged TOML verbatim, leaking provider keys into tracing calls and
+        // assertion messages.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[provider.deepseek]\napi_key = \"sk-secret-value\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("sk-secret-value"),
+            "Debug never leaks the plaintext key: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "the redaction marker appears: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_config_loader_debug_redacts_api_key() {
+        // Layer tables in the loader redact through the same single source
+        // (contract 080).
+        let loader = loader_with(BTreeMap::new()).with_global(
+            toml::from_str("[provider.deepseek]\napi_key = \"sk-layer-secret\"\n")
+                .expect("global table parses"),
+        );
+        let debug = format!("{loader:?}");
+        assert!(
+            !debug.contains("sk-layer-secret"),
+            "loader Debug never leaks layer secrets: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "the redaction marker appears: {debug}"
         );
     }
 

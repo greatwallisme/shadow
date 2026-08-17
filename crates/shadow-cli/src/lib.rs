@@ -291,34 +291,46 @@ fn doctor_cmd() -> ExitCode {
 /// Re-validates the config layers and re-scans the skill directories,
 /// reporting the change summary and warning when the reload requires a
 /// cache-prefix rebuild (so a break is attributed, never silent).
+///
+/// The diff is computed against the fingerprints PERSISTED by the previous
+/// reload (contract 080): a one-shot process has no in-memory baseline, so
+/// comparing two views of the same discovery always reported 0/0/0. The
+/// baseline lives in `<project>/.shadow/reload-fingerprints.json` (atomic
+/// write), never in the frozen shadow.toml schema. The skills trust gate
+/// consumes the effective config's `projectTrust` instead of an unconditional
+/// literal (contract 080): an untrusted project's `.shadow/skills/**` is not
+/// discovered, while global skills stay available.
 fn reload_cmd() -> ExitCode {
-    if let Err(e) = crate::run::load_config() {
-        err_out(format!("shadow: reload failed: {e}"));
-        return ExitCode::from(2);
-    }
+    let config = match crate::run::load_config() {
+        Ok(config) => config,
+        Err(e) => {
+            err_out(format!("shadow: reload failed: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let trusted = config.project_trusted();
     let (skills, errors) =
-        shadow_skills::SkillLoader::new(cwd, skills_global_dir(), true).discover();
+        shadow_skills::SkillLoader::new(&cwd, skills_global_dir(), trusted).discover();
     for error in &errors {
         err_out(format!("shadow: skill rejected: {error}"));
     }
     let candidates = skills
         .iter()
-        .map(|skill| (skill.source_path.clone(), skill.body.clone()))
-        .collect::<Vec<_>>();
-    let entries = skills
-        .iter()
         .map(|skill| {
-            (
-                skill.name.clone(),
-                shadow_config::reload::fingerprint(
-                    format!("{}|{}|{}", skill.name, skill.description, skill.body).as_bytes(),
-                ),
-            )
+            // The candidate feeds `reload_skills`, which re-parses the FULL
+            // document (frontmatter included); passing the stripped body
+            // would fail every skill with "missing frontmatter".
+            let content = std::fs::read_to_string(&skill.source_path).unwrap_or_default();
+            (skill.source_path.clone(), content)
         })
         .collect::<Vec<_>>();
-    match shadow_config::reload::reload_skills(&entries, &candidates) {
-        Ok((_new_entries, report)) => {
+    let old_entries = read_reload_baseline(&cwd);
+    match shadow_config::reload::reload_skills(&old_entries, &candidates) {
+        Ok((new_entries, report)) => {
+            if let Err(e) = write_reload_baseline(&cwd, &new_entries) {
+                err_out(format!("shadow: reload baseline not persisted: {e}"));
+            }
             out(report.summary_text());
             if report.prefix_rebuild() {
                 let attributed = report.attributed().join(", ");
@@ -338,6 +350,36 @@ fn reload_cmd() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The persisted reload baseline path inside the project's shadow directory.
+fn reload_baseline_path(project: &std::path::Path) -> std::path::PathBuf {
+    project.join(".shadow").join("reload-fingerprints.json")
+}
+
+/// Reads the previous reload's fingerprints; a missing file is an empty
+/// baseline (the first reload reports everything as added).
+fn read_reload_baseline(project: &std::path::Path) -> Vec<(String, u64)> {
+    let Ok(raw) = std::fs::read_to_string(reload_baseline_path(project)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Persists the fingerprints atomically (temp file + rename) so a crash never
+/// leaves a torn baseline.
+fn write_reload_baseline(
+    project: &std::path::Path,
+    entries: &[(String, u64)],
+) -> std::io::Result<()> {
+    let path = reload_baseline_path(project);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string(entries).map_err(std::io::Error::other)?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, body.as_bytes())?;
+    std::fs::rename(&temp, &path)
 }
 
 /// The platform global skills directory, mirroring the global config

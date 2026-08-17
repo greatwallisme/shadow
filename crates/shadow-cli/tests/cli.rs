@@ -540,3 +540,130 @@ fn test_run_degrades_without_persistence() {
         "degradation is surfaced on stderr"
     );
 }
+
+/// Runs `shadow reload` inside `dir` with an isolated global config dir.
+fn reload_in(dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(binary());
+    cmd.current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join(".xdg-empty"))
+        .arg("reload");
+    for (name, value) in extra_env {
+        cmd.env(name, value);
+    }
+    cmd.output().expect("shadow reload spawns")
+}
+
+#[test]
+fn test_reload_first_run_reports_all_added() {
+    // No persisted baseline exists: the first reload reports every skill as
+    // added, not the old 0/0/0 no-op self-comparison (contract 080).
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: first skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    std::fs::create_dir_all(dir.join(".shadow/skills/beta")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/beta/SKILL.md"),
+        "---\nname: beta\ndescription: second skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    let output = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("2 added"),
+        "first run reports both skills as added: {stdout}"
+    );
+}
+
+#[test]
+fn test_reload_diff_against_persisted_snapshot() {
+    // After a first reload establishes the baseline, editing one skill and
+    // adding another must report 1 modified + 1 added (contract 080).
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: first skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    let first = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    assert!(first.status.success(), "first reload succeeds");
+
+    // Modify alpha and add beta.
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: edited skill\n---\nbody\n",
+    )
+    .expect("skill edits");
+    std::fs::create_dir_all(dir.join(".shadow/skills/beta")).expect("beta dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/beta/SKILL.md"),
+        "---\nname: beta\ndescription: second skill\n---\nbody\n",
+    )
+    .expect("beta writes");
+    let second = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    let stdout = String::from_utf8(second.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("1 modified"),
+        "the edit is detected against the persisted baseline: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 added"),
+        "the new skill is detected: {stdout}"
+    );
+    // The baseline file exists and is not the frozen config schema.
+    let baseline = dir.join(".shadow/reload-fingerprints.json");
+    assert!(baseline.exists(), "the baseline is persisted");
+}
+
+#[test]
+fn test_reload_untrusted_project_skills_not_discovered() {
+    // Without projectTrust, the project-tier skills are not discovered (the
+    // trust gate is really consumed, contract 080): the report shows no
+    // project skills and the baseline stays empty.
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/secret")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/secret/SKILL.md"),
+        "---\nname: secret\ndescription: injected skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    let output = reload_in(&dir, &[]);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        !stdout.contains("secret") || !stdout.contains("1 added"),
+        "untrusted project skills are not reported: {stdout}"
+    );
+    let baseline = std::fs::read_to_string(dir.join(".shadow/reload-fingerprints.json"))
+        .expect("baseline written");
+    assert!(
+        !baseline.contains("secret"),
+        "the untrusted skill never enters the baseline: {baseline}"
+    );
+}
+
+#[test]
+fn test_reload_trusted_project_skills_discovered() {
+    // With projectTrust, the same layout IS discovered (the existing trusted
+    // semantics do not regress, contract 080).
+    let (dir, _guard) = temp_root();
+    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
+    std::fs::write(
+        dir.join(".shadow/skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: first skill\n---\nbody\n",
+    )
+    .expect("skill writes");
+    let output = reload_in(&dir, &[("SHADOW_TRUST_PROJECT", "1")]);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("1 added"),
+        "trusted project skills are discovered: {stdout}"
+    );
+}

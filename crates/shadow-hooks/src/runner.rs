@@ -10,7 +10,9 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
-use crate::event::{FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, TimeoutPolicy};
+use crate::event::{
+    FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, TimeoutPolicy, allowed_decisions,
+};
 use crate::http;
 use crate::registry::{Hook, HookRegistry};
 
@@ -82,6 +84,19 @@ pub enum HookStatus {
     SpawnedAsync,
 }
 
+/// An observable rewake signal: an `asyncRewake` hook finished in the
+/// background and asks the host to re-invoke the flow (contract 079). The
+/// runner records the signal; it does not re-schedule the flow itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewakeRecord {
+    /// The event the background hook reacted to.
+    pub event: HookEvent,
+    /// The hook matcher, if any — identifying which hook woke up.
+    pub matcher: Option<String>,
+    /// How the background execution ended ("ok" / "failed: …" / "timeout").
+    pub outcome: String,
+}
+
 /// One executed hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookExecution {
@@ -115,6 +130,10 @@ pub struct HookRunSummary {
     pub executions: Vec<HookExecution>,
     /// The aggregated decision.
     pub decision: HookDecision,
+    /// Rewake signals from `asyncRewake` hooks that finished in the
+    /// background during this run (observable; the host decides whether to
+    /// re-invoke the flow — contract 079).
+    pub rewakes: Vec<RewakeRecord>,
 }
 
 impl HookRunSummary {
@@ -200,11 +219,26 @@ impl HookRunner {
         let mut summary = HookRunSummary {
             executions: Vec::with_capacity(hooks.len()),
             decision: HookDecision::Continue,
+            rewakes: Vec::new(),
         };
         for hook in hooks {
             let execution = match hook.spec.mode {
-                HookMode::Async | HookMode::AsyncRewake => {
-                    self.dispatch_async(hook, event, context);
+                HookMode::Async => {
+                    self.dispatch_async(hook, event, context, None);
+                    HookExecution::new(hook, event, HookStatus::SpawnedAsync)
+                }
+                HookMode::AsyncRewake => {
+                    // asyncRewake: the hook runs detached like plain async and
+                    // its result NEVER feeds the decision (async hooks do not
+                    // block, contract 013) — but the run waits for completion
+                    // so the summary carries the observable rewake signal the
+                    // host needs to decide whether to re-invoke the flow
+                    // (contract 079 records-and-surfaces v1 semantics).
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.dispatch_async(hook, event, context, Some(tx));
+                    if let Ok(record) = rx.await {
+                        summary.rewakes.push(record);
+                    }
                     HookExecution::new(hook, event, HookStatus::SpawnedAsync)
                 }
                 HookMode::Sync => match self.run_sync(hook, event, context).await {
@@ -268,11 +302,19 @@ impl HookRunner {
     }
 
     /// Dispatches an async hook to the background. The hook result never
-    /// blocks the flow; `asyncRewake` only differs in that the caller receives
-    /// a rewake signal, which the runner records. A background failure or
-    /// timeout is logged (it must not vanish silently), but never escalates
-    /// into the sync decision — async hooks do not block by contract 013.
-    fn dispatch_async(&self, hook: &Hook, event: HookEvent, context: &HookContext) {
+    /// blocks the flow. For `asyncRewake` hooks (`rewake_sink` is `Some`), the
+    /// completion record is appended to the sink so the caller's run summary
+    /// carries an observable rewake signal (contract 079); plain `async`
+    /// remains fire-and-forget. A background failure or timeout is logged (it
+    /// must not vanish silently), but never escalates into the sync decision
+    /// — async hooks do not block by contract 013.
+    fn dispatch_async(
+        &self,
+        hook: &Hook,
+        event: HookEvent,
+        context: &HookContext,
+        rewake_sink: Option<tokio::sync::oneshot::Sender<RewakeRecord>>,
+    ) {
         hook.mark_run();
         let task = AsyncTask {
             hook_event: event,
@@ -289,17 +331,30 @@ impl HookRunner {
         let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
         tokio::spawn(async move {
-            match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(
-                    matcher = matcher.as_deref().unwrap_or(""),
-                    "async hook failed: {error}"
-                ),
-                Err(_elapsed) => tracing::warn!(
-                    matcher = matcher.as_deref().unwrap_or(""),
-                    "async hook timed out after {} ms",
-                    task.timeout.as_millis()
-                ),
+            let outcome = match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
+                Ok(Ok(())) => "ok".to_owned(),
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        matcher = matcher.as_deref().unwrap_or(""),
+                        "async hook failed: {error}"
+                    );
+                    format!("failed: {error}")
+                }
+                Err(_elapsed) => {
+                    let detail = format!("timeout after {} ms", task.timeout.as_millis());
+                    tracing::warn!(
+                        matcher = matcher.as_deref().unwrap_or(""),
+                        "async hook {detail}"
+                    );
+                    detail
+                }
+            };
+            if let Some(sink) = rewake_sink {
+                let _ = sink.send(RewakeRecord {
+                    event,
+                    matcher,
+                    outcome,
+                });
             }
         });
     }
@@ -334,16 +389,17 @@ async fn run_command_kind(
                 url: request.url.clone(),
                 message,
             })?;
-            // An HTTP status line carries the outcome; a non-2xx response is
-            // a failed hook, not a successful run.
-            let ok = response
-                .status
-                .split_whitespace()
-                .nth(1)
-                .is_some_and(|code| code.starts_with('2'));
-            let stdout = format!("{} {}", response.status, response.body);
-            if ok {
-                Ok((Some(0), stdout, String::new()))
+            // The transport metadata stays OUT of stdout: stdout is the
+            // response body itself, so a JSON announcement in the body is
+            // parseable by the SAME function as a command hook's stdout
+            // (contract 079 — http announcements used to be unreachable
+            // because the status line prefixed the body).
+            if (200..300).contains(&response.status) {
+                Ok((
+                    Some(0),
+                    String::from_utf8_lossy(&response.body).into_owned(),
+                    String::new(),
+                ))
             } else {
                 Err(HookError::Http {
                     url: request.url.clone(),
@@ -370,10 +426,16 @@ async fn run_command_kind(
 /// SIGKILL / SIGABRT) on unix, or was lost on windows: that is a failure, not
 /// a successful run, so `FailedAbort` semantics can actually fire.
 fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &str) -> HookStatus {
-    if exit_code == Some(2) && event == HookEvent::ConfigChange {
+    // The decision matrix is the single source of event×decision semantics:
+    // which events may block on an announcement, and which veto via exit 2.
+    // No event-name special cases live here (contract 079).
+    let decisions = allowed_decisions(event);
+    if exit_code == Some(2) && decisions.exit_two_veto {
         return HookStatus::Blocked;
     }
-    if let Some(announcement) = parse_announcement(&stdout) {
+    if let Some(announcement) = parse_announcement(&stdout)
+        && decisions.can_block
+    {
         match announcement.decision.as_deref() {
             Some("blocked") => return HookStatus::Blocked,
             Some("continue") => return HookStatus::Ran { exit_code, stdout },
@@ -415,13 +477,16 @@ fn parse_announcement(stdout: &str) -> Option<HookAnnouncement> {
     serde_json::from_str::<HookAnnouncement>(trimmed).ok()
 }
 
-/// Turns a hook status into the aggregated decision, honoring `continue_on_block`.
+/// Turns a hook status into the aggregated decision, honoring
+/// `continue_on_block`. Event×decision leverage comes from the single-source
+/// matrix (`allowed_decisions`), not event-name special cases (contract 079).
 fn apply_decision(
     hook: &Hook,
     status: &HookStatus,
     decision: &mut HookDecision,
     context: &HookContext,
 ) {
+    let decisions = allowed_decisions(hook.spec.event);
     match status {
         HookStatus::Blocked if hook.spec.continue_on_block => {
             // Soft-fail: the operation continues.
@@ -433,7 +498,7 @@ fn apply_decision(
         HookStatus::Failed { .. } if hook.spec.failure == FailurePolicy::FailedAbort => {
             *decision = HookDecision::Block;
         }
-        HookStatus::Ran { stdout, .. } if hook.spec.event == HookEvent::PreToolUse => {
+        HookStatus::Ran { stdout, .. } if decisions.can_rewrite => {
             if let Some(input) = parse_rewrite(stdout, context) {
                 *decision = HookDecision::Rewrite(input);
             }
@@ -441,6 +506,9 @@ fn apply_decision(
         _ => {}
     }
 }
+// `decisions` is consumed above only for `can_rewrite`; `can_block` and the
+// veto flag are enforced earlier, in `interpret`, so no event-name special
+// case exists in either function.
 
 /// Parses a `pre_tool_use` rewrite announcement into the rewritten input.
 #[must_use]
@@ -477,6 +545,20 @@ async fn run_process(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .current_dir(&context.cwd);
+    // Lead a new process group so a timeout can kill the whole tree (the
+    // direct-child-only kill_on_drop cannot reach backgrounded grandchildren).
+    #[cfg(unix)]
+    command.process_group(0);
+    // Seed the operational minimum before anything else: a bare program name
+    // (e.g. `python3` living only in PATH) must resolve, and on Windows the
+    // loader needs SYSTEMROOT/SYSTEMDRIVE or spawn itself fails. These are
+    // not secrets; seeding them does not widen the whitelist's anti-leak
+    // purpose (contract 079).
+    for name in operational_env_seeds() {
+        if let Some(value) = env.get(name) {
+            command.env(name, value);
+        }
+    }
     // Inject the shadow-provided context variables (never secrets).
     command.env("SHADOW_EVENT", event.as_str());
     if let Some(tool) = &context.tool_name {
@@ -508,6 +590,13 @@ async fn run_process(
     let mut child = command
         .spawn()
         .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;
+    // The child leads its own process group; this guard group-kills that tree
+    // when the run future is dropped (a timeout kill) so a backgrounded
+    // grandchild (`sh -c "sleep 300 &"`) cannot outlive the hook — the same
+    // discipline as the shadow-lua process module (contract 079). On a normal
+    // completion the guard is disarmed below: a hook that finished cleanly
+    // keeps whatever detached work it intentionally left behind.
+    let mut tree_guard = child.id().map(|pgid| TreeKillGuard { pgid });
     // Write stdin on a separate task, concurrently with the drain below: a
     // child that ignores stdin and floods stdout would otherwise deadlock the
     // parent on the pipe buffer (parent blocked writing stdin, child blocked
@@ -523,9 +612,57 @@ async fn run_process(
         .wait_with_output()
         .await
         .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;
+    // Normal completion: disarm the tree guard before it drops.
+    tree_guard.take();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok((output.status.code(), stdout, stderr))
+}
+
+/// The operational environment variables seeded into every hook process
+/// after `env_clear` (contract 079): PATH so bare program names resolve, and
+/// the Windows loader variables so spawn itself works. Non-secret by
+/// construction; anything beyond these still requires the whitelist.
+const OPERATIONAL_ENV_SEEDS: [&str; 3] = ["PATH", "SYSTEMROOT", "SYSTEMDRIVE"];
+
+/// Returns [`OPERATIONAL_ENV_SEEDS`] as a slice (kept as a function so call
+/// sites read intent and the table stays the single editable point).
+const fn operational_env_seeds() -> &'static [&'static str; 3] {
+    &OPERATIONAL_ENV_SEEDS
+}
+
+/// Kills the process tree rooted at `pgid` (group kill on unix, taskkill /T
+/// on windows). Shared by the timeout guard and any manual tree kill.
+fn kill_process_tree(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let pgid = i32::try_from(pgid).unwrap_or(-1);
+        // SAFETY: `libc::kill` only inspects the integer process-group id;
+        // the group belongs to a child this runner spawned, so the id can
+        // only designate our tree while the guard alive.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pgid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Group-kills the spawned tree when dropped — the timeout path drops the
+/// run future, and `kill_on_drop` only reaches the direct child.
+struct TreeKillGuard {
+    pgid: u32,
+}
+
+impl Drop for TreeKillGuard {
+    fn drop(&mut self) {
+        kill_process_tree(self.pgid);
+    }
 }
 
 /// A detached background hook task (async / asyncRewake).

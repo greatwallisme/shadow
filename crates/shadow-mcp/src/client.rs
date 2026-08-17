@@ -5,7 +5,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::error::McpError;
-use crate::protocol::{METHOD_INITIALIZE, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, McpToolInfo};
+use crate::protocol::{
+    METHOD_INITIALIZE, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, McpToolInfo, NOTIFICATION_INITIALIZED,
+    RpcNotification,
+};
 use crate::transport::{
     HttpTransport, JsonRpcTransport, SseTransport, StdioTransport, initialize_params,
 };
@@ -113,13 +116,32 @@ impl McpClient {
         })
     }
 
-    /// Performs the MCP `initialize` handshake.
+    /// Performs the MCP `initialize` handshake: the `initialize` request,
+    /// then the mandatory `notifications/initialized` notification before
+    /// any other request (MCP lifecycle; strict servers reject `tools/list`
+    /// without it). Notification write failures surface as transport errors.
     ///
     /// # Errors
     ///
     /// Returns a handshake or transport error.
     pub async fn initialize(&mut self) -> Result<(), McpError> {
         self.request(METHOD_INITIALIZE, initialize_params()).await?;
+        let notification = RpcNotification::new(
+            NOTIFICATION_INITIALIZED,
+            Some(Value::Object(serde_json::Map::default())),
+        );
+        self.transport
+            .notify(&self.server, &notification)
+            .await
+            .map_err(|error| McpError::Transport {
+                server: self.server.clone(),
+                message: format!(
+                    "sending `{NOTIFICATION_INITIALIZED}` failed: {}",
+                    error
+                        .to_string()
+                        .replace(&format!("`{}`: ", self.server), "")
+                ),
+            })?;
         Ok(())
     }
 

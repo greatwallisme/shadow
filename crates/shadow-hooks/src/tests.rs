@@ -1,6 +1,10 @@
 //! Unit tests for the hooks system (contract 013).
 
 use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,17 +89,22 @@ async fn test_config_change_veto() {
 #[tokio::test]
 async fn test_continue_on_block_soft_fail() {
     let mut registry = HookRegistry::new();
-    // A prompt hook that would block, but sets continueOnBlock → soft-fail.
+    // A pre_tool_use hook that would block, but sets continueOnBlock →
+    // soft-fail. (pre_tool_use is the only announcement-blockable event per
+    // the 013/079 decision matrix, so the softening is exercised there.)
     registry.add(Hook::new(
         HookSpec::new(
-            HookEvent::UserPromptSubmit,
+            HookEvent::PreToolUse,
             HookCommand::Prompt(shell_argv("echo '{\"decision\":\"blocked\"}'")),
         )
+        .matching("read")
         .continue_on_block(),
     ));
     let runner = runner_with_env(registry, BTreeMap::new());
+    let mut context = ctx();
+    context.tool_name = Some("read".to_owned());
     let summary = runner
-        .run(HookEvent::UserPromptSubmit, &ctx(), None)
+        .run(HookEvent::PreToolUse, &context, Some("read"))
         .await
         .expect("runs");
     assert_eq!(
@@ -564,5 +573,274 @@ async fn test_hook_matcher_narrows_even_without_caller_candidate() {
         registry.hooks_for(HookEvent::PreToolUse, None).len(),
         1,
         "only the unscoped hook runs without a candidate"
+    );
+}
+
+#[tokio::test]
+async fn test_stop_hook_blocked_announcement_still_continues() {
+    // `stop` is pinned to always-continue (contract 013); a `blocked`
+    // announcement must be recorded as a plain run and never veto the stop
+    // (contract 079 decision matrix — no event-name special case).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::Stop,
+        HookCommand::Command(shell_argv("echo '{\"decision\":\"blocked\"}'")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::Stop, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Continue,
+        "stop cannot be vetoed"
+    );
+    // The announcement is still recorded in the execution result.
+    let ran_stdout = match &summary.executions[0].status {
+        HookStatus::Ran { stdout, .. } => stdout.as_str(),
+        _ => "",
+    };
+    assert!(
+        ran_stdout.contains("blocked"),
+        "announcement recorded as a plain run: {:?}",
+        summary.executions[0].status
+    );
+    // The matrix is the single source: stop/stop_failure have no leverage.
+    for event in [HookEvent::Stop, HookEvent::StopFailure] {
+        let decisions = crate::event::allowed_decisions(event);
+        assert!(!decisions.can_block && !decisions.can_rewrite);
+    }
+}
+
+#[tokio::test]
+async fn test_http_hook_decision_can_block() {
+    // An http hook whose 2xx BODY is a JSON announcement must reach the same
+    // parser as a command hook's stdout — the status line no longer prefixes
+    // it away (contract 079).
+    let (port, server) = http_server_serving(
+        "HTTP/1.1 200 OK\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"decision\":\"blocked\"}",
+    );
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PreToolUse,
+            HookCommand::Http(HttpHook {
+                url: format!("http://127.0.0.1:{port}/hook"),
+                method: "POST".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            }),
+        )
+        .matching("read"),
+    ));
+    let runner = HookRunner::new(Arc::new(registry));
+    let mut context = ctx();
+    context.tool_name = Some("read".to_owned());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &context, Some("read"))
+        .await
+        .expect("runs");
+    server.join().expect("server finishes");
+    assert_eq!(
+        summary.decision,
+        HookDecision::Block,
+        "the http announcement blocks like a command hook: {:?}",
+        summary.executions[0].status
+    );
+    assert_eq!(summary.executions[0].status, HookStatus::Blocked);
+}
+
+#[tokio::test]
+async fn test_http_hook_non_2xx_failed_with_status() {
+    // A 500 response is a Failed hook whose message carries the status.
+    let (port, server) = http_server_serving(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Http(HttpHook {
+            url: format!("http://127.0.0.1:{port}/hook"),
+            method: "POST".to_owned(),
+            headers: Vec::new(),
+            body: None,
+        }),
+    )));
+    let runner = HookRunner::new(Arc::new(registry));
+    let summary = runner
+        .run(HookEvent::PreToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    server.join().expect("server finishes");
+    let failed_message = match &summary.executions[0].status {
+        HookStatus::Failed { message } => message.as_str(),
+        _ => "",
+    };
+    assert!(
+        failed_message.contains("500"),
+        "non-2xx is a failure carrying the status: {:?}",
+        summary.executions[0].status
+    );
+}
+
+/// Spawns a one-shot HTTP server returning a canned raw response.
+fn http_server_serving(response: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds ephemeral port");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn test_asyncrewake_records_rewake_signal() {
+    // asyncRewake: the run waits for the background completion (without
+    // letting it block the decision) so the summary carries an observable
+    // rewake signal distinct from plain Async (contract 079).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("echo done")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.decision, HookDecision::Continue);
+    assert_eq!(
+        summary.executions[0].status,
+        HookStatus::SpawnedAsync,
+        "the execution itself is still recorded as background"
+    );
+    assert_eq!(summary.rewakes.len(), 1, "one rewake signal surfaced");
+    assert_eq!(summary.rewakes[0].outcome, "ok");
+    assert_eq!(summary.rewakes[0].event, HookEvent::PostToolUse);
+}
+
+#[tokio::test]
+async fn test_plain_async_no_rewake() {
+    // Plain async stays fire-and-forget: no rewake record is produced.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("echo done")),
+        )
+        .mode(HookMode::Async),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::PostToolUse, &ctx(), None)
+        .await
+        .expect("runs");
+    assert!(
+        summary.rewakes.is_empty(),
+        "plain async produces no rewake: {:?}",
+        summary.rewakes
+    );
+}
+
+/// Writes a cross-platform bare-name hook executable into `dir`.
+fn write_dummy_hook(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        let script = dir.join("dummy-hook");
+        std::fs::write(&script, "#!/bin/sh\necho seeded\n").expect("script writes");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(dir.join("dummy-hook.bat"), "@echo seeded\r\n").expect("bat writes");
+    }
+}
+
+#[tokio::test]
+async fn test_hook_bare_name_resolves_via_seeded_path() {
+    // After env_clear, PATH is seeded so a bare program name resolves even
+    // when the whitelist does not include PATH (contract 079).
+    let dir = std::env::temp_dir().join(format!("shadow-hook-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir creates");
+    write_dummy_hook(&dir);
+    let program = if cfg!(windows) {
+        "dummy-hook.bat".to_owned()
+    } else {
+        "dummy-hook".to_owned()
+    };
+    // The env source provides PATH pointing at the script's directory; the
+    // whitelist deliberately does NOT include PATH.
+    let env = BTreeMap::from([(
+        "PATH".to_owned(),
+        format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    )]);
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::SessionStart,
+        HookCommand::Command(vec![program.clone()]),
+    )));
+    let runner = runner_with_env(registry, env);
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    let ran_stdout = match &summary.executions[0].status {
+        HookStatus::Ran { stdout, .. } => stdout.as_str(),
+        _ => "",
+    };
+    assert!(
+        ran_stdout.contains("seeded"),
+        "the bare name resolved via the seeded PATH: {:?}",
+        summary.executions[0].status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_hook_timeout_kills_process_group() {
+    // `sh -c "sleep 300 &"` survives its parent shell; the timeout must kill
+    // the whole process group so no grandchild outlives the hook (contract
+    // 079, aligned with the shadow-lua process module).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::SessionStart,
+            HookCommand::Command(shell_argv("sh -c 'sleep 300' & echo started; sleep 300")),
+        )
+        .timeout(Duration::from_millis(500)),
+    ));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let summary = runner
+        .run(HookEvent::SessionStart, &ctx(), None)
+        .await
+        .expect("runs");
+    assert_eq!(summary.executions[0].status, HookStatus::TimedOut);
+    // The process-group kill is synchronous inside the guard's drop; give
+    // the scheduler a beat, then prove no `sleep 300` from this test lives.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let output = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg("sleep 300")
+        .output()
+        .expect("pgrep runs");
+    let alive = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !alive.lines().any(|line| !line.trim().is_empty()),
+        "no surviving grandchild: {alive}"
     );
 }

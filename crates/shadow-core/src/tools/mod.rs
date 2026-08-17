@@ -238,6 +238,23 @@ impl ToolRegistry {
         self.tools.insert(tool.definition().name.clone(), tool);
     }
 
+    /// Registers an extension tool (lua / MCP / future plugin sources),
+    /// skipping it when its name collides with an already-registered tool
+    /// (contract 077 single-source collision guard).
+    ///
+    /// `register` keeps its direct-insert semantics for the built-in
+    /// registration path; every extension source MUST go through this guard
+    /// so a Project-tier plugin can never replace a built-in by redeclaring
+    /// its name. Returns the skipped tool's name on collision.
+    pub fn register_extension(&mut self, tool: Arc<dyn Tool>) -> Option<String> {
+        let name = tool.definition().name.clone();
+        if self.tools.contains_key(&name) {
+            return Some(name);
+        }
+        self.tools.insert(name, tool);
+        None
+    }
+
     /// Looks up a tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
@@ -536,5 +553,17 @@ mod tests {
         let a = registry.schema_json();
         let b = registry.schema_json();
         assert_eq!(a, b);
+
+        // Extension registration guards against collisions (contract 077):
+        // a redeclared built-in name is skipped and reported, and the
+        // incumbent stays registered.
+        let before = registry.len();
+        let skipped = registry.register_extension(static_tool("read"));
+        assert_eq!(skipped.as_deref(), Some("read"));
+        assert_eq!(registry.len(), before, "the colliding tool is skipped");
+        // A non-colliding extension registers normally.
+        let skipped = registry.register_extension(static_tool("custom"));
+        assert_eq!(skipped, None);
+        assert_eq!(registry.len(), before + 1);
     }
 }

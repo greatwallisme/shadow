@@ -12,6 +12,7 @@
 //! how to read `usage` fields for hit/miss accounting.
 
 pub mod anthropic;
+pub mod backoff;
 pub mod capability;
 pub mod chat_completions_sse;
 pub mod credential;
@@ -21,6 +22,7 @@ pub mod openai;
 pub mod provider;
 pub mod sse_frame;
 
+pub use backoff::{CircuitBreaker, ExponentialBackoff};
 pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
 pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,

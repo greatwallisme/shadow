@@ -13,6 +13,7 @@
 
 pub mod event;
 pub mod hashing;
+pub mod http;
 pub mod redact;
 pub mod session;
 

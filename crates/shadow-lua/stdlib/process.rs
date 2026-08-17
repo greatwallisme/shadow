@@ -24,7 +24,10 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 ///
 /// Both `run` and `run_with_timeout` bound execution by a wall-clock deadline,
 /// so a blocking subprocess cannot outlive the sandbox's own timeout (the
-/// instruction-hook watchdog cannot interrupt a native call).
+/// instruction-hook watchdog cannot interrupt a native call). A script-
+/// supplied timeout outside `(0, sandbox_timeout]` — negative, zero, NaN,
+/// infinite or overflowing — falls back to the sandbox timeout, so no
+/// script path can produce an unbounded deadline (contract 077).
 pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, SandboxError> {
     let process = lua.create_table()?;
     process.set(
@@ -33,8 +36,8 @@ pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, San
     )?;
     process.set(
         "run_with_timeout",
-        lua.create_function(|_lua, (command, timeout_secs): (String, f64)| {
-            run(&command, duration_from_secs(timeout_secs))
+        lua.create_function(move |_lua, (command, timeout_secs): (String, f64)| {
+            run(&command, script_timeout(timeout_secs, sandbox_timeout))
         })?,
     )?;
     Ok(process)
@@ -146,12 +149,18 @@ fn exit_error(code: Option<i32>, detail: &str) -> mlua::Error {
     })
 }
 
-/// Builds a finite duration from a script-supplied number of seconds, clamping
-/// negative / NaN / infinite values to zero so a hostile script cannot panic
-/// the host with an out-of-range `Duration`.
-fn duration_from_secs(secs: f64) -> Duration {
-    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
-    Duration::from_secs_f64(secs)
+/// Clamps a script-supplied timeout to `(0, sandbox_timeout]`, falling back
+/// to `sandbox_timeout` for anything non-finite, non-positive or overflowing
+/// (contract 077): the returned duration is always finite and positive, so
+/// `run` can never treat a script path as unbounded, and
+/// `Duration::from_secs_f64` can never panic on out-of-range input.
+fn script_timeout(secs: f64, sandbox_timeout: Duration) -> Duration {
+    const EPSILON: f64 = 1e-9;
+    if !secs.is_finite() || secs <= EPSILON {
+        return sandbox_timeout;
+    }
+    let capped = secs.min(sandbox_timeout.as_secs_f64());
+    Duration::from_secs_f64(capped.max(EPSILON))
 }
 
 /// Builds the platform shell command for `command`.

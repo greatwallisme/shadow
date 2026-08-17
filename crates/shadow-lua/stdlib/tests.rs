@@ -338,3 +338,103 @@ fn test_shadow_compression_round_trip() {
         );
     }
 }
+
+#[test]
+fn test_env_get_rejects_credential_vars() {
+    // A sandbox script reading credential-shaped environment variables gets
+    // nil, never the value (contract 077 env allowlist). DEEPSEEK_API_KEY is
+    // the canonical leak path: provider credentials are env-injected.
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    for name in ["DEEPSEEK_API_KEY", "SHADOW_TEST_TOKEN"] {
+        let value = sandbox
+            .eval(&format!(r#"shadow.env.get("{name}")"#))
+            .expect("env.get returns a value");
+        assert!(
+            matches!(value, mlua::Value::Nil),
+            "{name} must not be readable: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn test_env_get_allows_whitelisted_vars() {
+    // PATH is an allowlisted operational variable and stays readable.
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let value = sandbox
+        .eval(r#"shadow.env.get("PATH")"#)
+        .expect("env.get returns a value");
+    assert!(
+        matches!(value, mlua::Value::String(_)),
+        "PATH is readable: {value:?}"
+    );
+}
+
+#[test]
+fn test_env_get_default_deny_unknown() {
+    // A variable outside the allowlist returns nil even though it exists in
+    // the process environment (default-deny). SAFETY: tests run single-
+    // threaded with respect to this variable; no other thread reads it.
+    unsafe { std::env::set_var("SHADOW_UNLISTED_VAR", "unlisted-value") };
+    let (sandbox, _guard) = sandbox(SandboxTier::Project);
+    let value = sandbox
+        .eval(r#"shadow.env.get("SHADOW_UNLISTED_VAR")"#)
+        .expect("env.get returns a value");
+    assert!(
+        matches!(value, mlua::Value::Nil),
+        "unlisted var is default-deny: {value:?}"
+    );
+}
+
+#[test]
+fn test_run_with_timeout_negative_falls_back_to_sandbox() {
+    // A negative script timeout falls back to the sandbox timeout instead of
+    // an unbounded deadline (contract 077 timeout floor). The command
+    // outlives the sandbox timeout, so the call must come back as a timeout
+    // error within the sandbox bound.
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(500),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Global, &root, limits).expect("sandbox builds");
+    let start = std::time::Instant::now();
+    let error = sandbox
+        .exec(r#"shadow.process.run_with_timeout("sleep 30", -1)"#)
+        .expect_err("negative timeout must not be unbounded");
+    assert!(
+        error.to_string().contains("timed out"),
+        "timeout error surfaces: {error}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "returns within the sandbox bound: {:?}",
+        start.elapsed()
+    );
+    drop(guard);
+}
+
+#[test]
+fn test_run_with_timeout_huge_value_no_panic() {
+    // 1e300 seconds is finite but overflows Duration; it must be clamped to
+    // the sandbox timeout without panicking (contract 077).
+    let (root, guard) = temp_root();
+    let limits = SandboxLimits {
+        timeout: std::time::Duration::from_millis(500),
+        ..Default::default()
+    };
+    let sandbox = LuaSandbox::new(SandboxTier::Global, &root, limits).expect("sandbox builds");
+    let start = std::time::Instant::now();
+    // `true` completes immediately; the point is that the call returns at all
+    // (no from_secs_f64 panic) and within the sandbox bound.
+    let result = sandbox.exec(r#"shadow.process.run_with_timeout("true", 1e300)"#);
+    assert!(
+        result.is_ok(),
+        "no panic and the fast command completes: {result:?}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "clamped to the sandbox timeout: {:?}",
+        start.elapsed()
+    );
+    drop(guard);
+}

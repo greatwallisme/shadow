@@ -22,3 +22,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[target.'cfg(unix)'.dependencies]
+# Process-group kill for hook timeouts (unix only, contract 079).
+libc = "0.2"

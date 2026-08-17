@@ -82,14 +82,22 @@ impl Tool for LuaTool {
 }
 
 /// Registers every tool a sandbox script declared, after any existing tools.
+///
+/// Registration goes through the single-source extension guard
+/// (`ToolRegistry::register_extension`, contract 077): a tool redeclaring a
+/// built-in's name (`shadow.register_tool("bash", ...)`) is skipped, never
+/// allowed to hijack the incumbent. Returns the skipped tool names.
 pub fn register_lua_tools(
     registry: &mut ToolRegistry,
     sandbox: &Arc<LuaSandbox>,
     tools: Vec<RegisteredTool>,
-) {
-    for tool in tools {
-        registry.register(Arc::new(LuaTool::new(Arc::clone(sandbox), tool)));
-    }
+) -> Vec<String> {
+    tools
+        .into_iter()
+        .filter_map(|tool| {
+            registry.register_extension(Arc::new(LuaTool::new(Arc::clone(sandbox), tool)))
+        })
+        .collect()
 }
 
 /// Maps a sandbox error into a tool error, carrying the tool name.

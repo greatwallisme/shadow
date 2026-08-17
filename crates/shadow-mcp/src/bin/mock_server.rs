@@ -61,6 +61,10 @@ fn main() {
         let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        // A notification (no id) gets no response per JSON-RPC 2.0.
+        if request.get("id").is_none() {
+            continue;
+        }
         let response = handle(&request);
         let mut out = stdout.lock();
         let _ = writeln!(out, "{response}");

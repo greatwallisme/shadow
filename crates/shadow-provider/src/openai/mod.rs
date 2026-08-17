@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::backoff::{CircuitBreaker, ExponentialBackoff};
 use crate::capability::ProviderCapability;
 use crate::credential::{CredentialResolver, Secret};
 use crate::error::ProviderError;
@@ -44,14 +45,17 @@ pub enum EffortLevel {
 }
 
 impl EffortLevel {
-    /// The provider reasoning parameter value for this level.
+    /// The provider reasoning parameter value for this level. `Max` saturates
+    /// to `high` — OpenAI chat-completions only accepts the low/medium/high
+    /// family, so wiring `max` verbatim got every effort=max request
+    /// rejected with a 400 (contract 080). `FromStr` still accepts `max`, so
+    /// the CLI surface is unchanged; only the wire value is clamped.
     #[must_use]
     pub fn reasoning_effort(self) -> &'static str {
         match self {
             Self::Low => "low",
             Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
+            Self::High | Self::Max => "high",
         }
     }
 }
@@ -136,12 +140,20 @@ impl OpenAIProviderConfig {
     }
 }
 
+/// Retry budget after the first attempt (HLD §7 reliability constants,
+/// matching the DeepSeek adapter; contract 080).
+const OPENAI_MAX_RETRIES: u32 = 3;
+
 /// OpenAI / OpenAI-compatible chat provider.
 #[derive(Debug)]
 pub struct OpenAIProvider {
     config: Arc<OpenAIProviderConfig>,
     capability: ProviderCapability,
     client: reqwest::Client,
+    /// Circuit breaker over consecutive capacity failures, mirroring the
+    /// DeepSeek adapter (contract 080: both /chat/completions adapters share
+    /// the same reliability constants from the crate-level single source).
+    breaker: std::sync::Mutex<CircuitBreaker>,
 }
 
 impl OpenAIProvider {
@@ -163,6 +175,7 @@ impl OpenAIProvider {
             config: Arc::new(config),
             capability: ProviderCapability::openai(),
             client,
+            breaker: std::sync::Mutex::new(CircuitBreaker::new()),
         }
     }
 
@@ -227,6 +240,30 @@ impl OpenAIProvider {
         body
     }
 
+    /// True when the circuit breaker is open (requests fail fast).
+    fn breaker_is_open(&self) -> bool {
+        self.breaker
+            .lock()
+            .expect("openai breaker lock not poisoned")
+            .is_open()
+    }
+
+    /// Records a capacity failure toward the breaker threshold.
+    fn record_failure(&self) {
+        self.breaker
+            .lock()
+            .expect("openai breaker lock not poisoned")
+            .record_failure();
+    }
+
+    /// Records a success, resetting the failure streak.
+    fn record_success(&self) {
+        self.breaker
+            .lock()
+            .expect("openai breaker lock not poisoned")
+            .record_success();
+    }
+
     /// Sends one request and maps the HTTP status to a provider error.
     async fn attempt_once(
         &self,
@@ -286,13 +323,80 @@ impl Provider for OpenAIProvider {
         request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         Box::pin(async move {
-            let response = self.attempt_once(&request).await?;
+            // Same reliability envelope as the DeepSeek adapter (contract
+            // 080): breaker gate → bounded retries with backoff on transient
+            // errors → success/failure recording. Auth and other permanent
+            // client errors neither retry nor count toward the breaker.
+            if self.breaker_is_open() {
+                return Err(ProviderError::CircuitOpen);
+            }
+            let mut backoff = ExponentialBackoff::new();
+            let mut response = None;
+            // `max_retries` is the number of RETRIES after the first attempt
+            // (default 3 → 1 initial + 3 retries), matching DeepSeek.
+            let attempts = OPENAI_MAX_RETRIES + 1;
+            for attempt in 0..attempts {
+                if self.breaker_is_open() {
+                    return Err(ProviderError::CircuitOpen);
+                }
+                match self.attempt_once(&request).await {
+                    Ok(resp) => {
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(e) if is_retryable(&e) && attempt + 1 < attempts => {
+                        self.record_failure();
+                        let wait = backoff.next_interval();
+                        tracing::warn!(
+                            provider = "openai",
+                            attempt,
+                            retry_in_ms = wait.as_millis(),
+                            error = %e,
+                            "retrying provider request"
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                    Err(e) => {
+                        // A permanent client error (auth, bad request, 404)
+                        // is not a capacity failure and must not open the
+                        // circuit (same discipline as DeepSeek / contract
+                        // 045: only network / 5xx / 429 count).
+                        if !is_permanent_client_error(&e) {
+                            self.record_failure();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let response = response.ok_or_else(|| ProviderError::Upstream {
+                status: 0,
+                message: "retries exhausted".to_owned(),
+            })?;
+            self.record_success();
             let bytes = response.bytes_stream();
             let sse = sse::parse_sse(bytes);
             let streaming: Streaming = Box::pin(sse);
             Ok(streaming)
         })
     }
+}
+
+/// True for transient errors a retry can plausibly fix.
+fn is_retryable(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::RateLimited { .. } | ProviderError::Network(_)
+    )
+}
+
+/// True when the error is a permanent client error a retry or the circuit
+/// breaker can never fix (auth, invalid request, non-5xx upstream status).
+fn is_permanent_client_error(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Auth(_))
+        || matches!(
+            error,
+            ProviderError::Upstream { status, .. } if (400..500).contains(status)
+        )
 }
 
 /// Builds a stable, model-scoped `prompt_cache_key` clamped to 64 characters.
@@ -658,6 +762,149 @@ mod tests {
         );
         assert!(plain_body.get("thinking").is_none());
         assert_ne!(thinking_body, plain_body);
+    }
+
+    #[tokio::test]
+    async fn test_openai_429_retries_with_backoff() {
+        // Two 429s then a 200 stream: the adapter must retry through the
+        // shared backoff and succeed instead of failing the whole turn on the
+        // first rate limit (contract 080).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                if i < 2 {
+                    respond(&mut stream, "HTTP/1.1 429 Too Many Requests", "");
+                } else {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    respond(
+                        &mut stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                        body,
+                    );
+                }
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let mut stream = provider
+            .stream_chat(mock_request())
+            .await
+            .expect("stream starts after retries");
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let ProviderChunk::Text { text: t } = item.expect("chunk ok") {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "ok", "third attempt succeeds");
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_circuit_breaker_opens_on_sustained_5xx() {
+        // Sustained 503s open the breaker; further calls fail fast with
+        // CircuitOpen instead of hammering the endpoint every turn (contract
+        // 080). Each stream_chat makes up to 4 attempts (1 + 3 retries), all
+        // counting toward the threshold of 5.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                respond(&mut stream, "HTTP/1.1 503 Service Unavailable", "");
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        // First call: 4 attempts (initial + 3 retries), all 503 → breaker
+        // opens at the 5th failure mid-loop.
+        let first = provider.stream_chat(mock_request()).await;
+        assert!(first.is_err(), "sustained 503 fails");
+        // The breaker is open now: the next call is rejected up front, before
+        // any connection (the stub server only serves 5 connections).
+        let second = provider.stream_chat(mock_request()).await;
+        assert!(
+            matches!(second, Err(crate::error::ProviderError::CircuitOpen)),
+            "open breaker fails fast"
+        );
+        handle.join().expect("server thread joins");
+    }
+
+    #[tokio::test]
+    async fn test_openai_auth_and_404_do_not_trip_circuit() {
+        // 401 errors surface immediately (no retry) and never count toward
+        // the breaker; a 404 likewise leaves the circuit closed (contract
+        // 080, aligned with the DeepSeek discipline).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                if i == 0 {
+                    respond(&mut stream, "HTTP/1.1 401 Unauthorized", "");
+                } else {
+                    respond(&mut stream, "HTTP/1.1 404 Not Found", "");
+                }
+            }
+        });
+        let provider = provider_at(format!("http://{addr}"));
+        let auth_error = provider.stream_chat(mock_request()).await;
+        let Err(auth_error) = auth_error else {
+            panic!("401 must not produce a stream")
+        };
+        assert!(
+            matches!(auth_error, crate::error::ProviderError::Auth(_)),
+            "auth error, no retry: {auth_error}"
+        );
+        let not_found = provider.stream_chat(mock_request()).await;
+        let Err(not_found) = not_found else {
+            panic!("404 must not produce a stream")
+        };
+        assert!(
+            matches!(
+                not_found,
+                crate::error::ProviderError::Upstream { status: 404, .. }
+            ),
+            "404 surfaces: {not_found}"
+        );
+        handle.join().expect("server thread joins");
+        assert!(
+            !provider.breaker_is_open(),
+            "auth/404 never open the capacity circuit"
+        );
+    }
+
+    #[test]
+    fn test_openai_effort_max_maps_to_high() {
+        // `max` saturates to `high` on the wire: OpenAI chat-completions
+        // accepts only the low/medium/high family (contract 080).
+        assert_eq!(EffortLevel::Max.reasoning_effort(), "high");
+        assert_eq!(EffortLevel::High.reasoning_effort(), "high");
+        assert_eq!(EffortLevel::Medium.reasoning_effort(), "medium");
+        assert_eq!(EffortLevel::Low.reasoning_effort(), "low");
+        // FromStr still accepts `max` (the CLI surface is unchanged).
+        assert_eq!(
+            "max".parse::<EffortLevel>().expect("max parses"),
+            EffortLevel::Max
+        );
+        let provider = OpenAIProvider::with_credential(
+            OpenAIProviderConfig::new("gpt-5")
+                .base_url("http://127.0.0.1:1")
+                .effort(EffortLevel::Max),
+            crate::credential::Secret::new("k".to_owned()),
+        );
+        assert_eq!(
+            provider.build_body(&mock_request())["reasoning_effort"],
+            serde_json::json!("high"),
+            "the wire value is clamped to the legal maximum"
+        );
     }
 
     #[test]

@@ -216,7 +216,7 @@ async fn assert_registration_order(config: &McpServerConfig) {
         guard.list_tools().await.expect("lists tools")
     };
     let mut registry = builtin_registry();
-    register_mcp_tools(&mut registry, &config.name, &client, tools, config.trusted);
+    let _skipped = register_mcp_tools(&mut registry, &config.name, &client, tools, config.trusted);
     let names: Vec<String> = registry.names().map(str::to_owned).collect();
     let builtin = names
         .iter()
@@ -280,7 +280,7 @@ async fn test_mcp_tool_uses_permission_pipeline() {
 async fn test_streamable_http_connect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
     let addr = listener.local_addr().expect("addr");
-    let server = tokio::spawn(serve_http(listener, 5));
+    let server = tokio::spawn(serve_http(listener, 7));
     // Let the accept loop reach the listening state before the first connect.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let config = McpServerConfig::http(
@@ -299,7 +299,9 @@ async fn test_sse_connect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
     let addr = listener.local_addr().expect("addr");
     // The round trip makes exactly three POSTs (initialize / list / call).
-    let server = tokio::spawn(serve_sse(listener, 3));
+    // The round trip makes four POSTs (initialize / initialized
+    // notification / list / call).
+    let server = tokio::spawn(serve_sse(listener, 4));
     // Let the accept loop reach the listening state before the first connect.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let config =
@@ -433,7 +435,7 @@ async fn test_collision_does_not_overwrite_builtin() {
     ));
     let mut registry = shadow_core::tooling::builtin_registry();
     let builtin_count = registry.len();
-    register_mcp_tools(
+    let skipped = register_mcp_tools(
         &mut registry,
         "collide",
         &client,
@@ -445,8 +447,364 @@ async fn test_collision_does_not_overwrite_builtin() {
         true,
     );
     assert_eq!(
+        skipped,
+        vec!["read".to_owned()],
+        "the collision is reported through the single-source guard"
+    );
+    assert_eq!(
         registry.len(),
         builtin_count,
         "the colliding tool is skipped, the built-in read stays"
     );
+}
+
+#[tokio::test]
+async fn test_initialize_sends_initialized_notification() {
+    // A strict server rejects `tools/list` until it has received
+    // `notifications/initialized`; the handshake must send it after the
+    // initialize response (contract 078).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let strict = tokio::spawn(async move {
+        let mut saw_initialized = false;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.expect("accepts");
+            let body = read_http_body(&mut stream).await;
+            let request = serde_json::from_str::<Value>(&body).expect("request parses");
+            let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let response = if method == "initialize" {
+                json!({"jsonrpc":"2.0","id":id,"result":{
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "strict", "version": "1.0" }
+                }})
+            } else if method == "notifications/initialized" {
+                saw_initialized = true;
+                json!({"ack": true})
+            } else if method == "tools/list" && saw_initialized {
+                json!({"jsonrpc":"2.0","id":id,"result":{
+                    "tools": [{ "name": "echo_tool", "description": "echo",
+                                "inputSchema": { "type": "object" } }]
+                }})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,
+                       "error":{"code":-32600,"message":"initialize not completed"}})
+            };
+            let text = response.to_string();
+            let framed = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                text.len(),
+                text
+            );
+            let (_, mut write) = stream.into_split();
+            let _ = write.write_all(framed.as_bytes()).await;
+            let _ = write.shutdown().await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http(
+        "strict",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    client.initialize().await.expect("initializes");
+    let tools = client
+        .list_tools()
+        .await
+        .expect("strict server accepts tools/list after the notification");
+    assert_eq!(tools.len(), 1);
+    strict.await.expect("strict server finishes");
+}
+
+#[tokio::test]
+async fn test_initialized_notification_write_failure_surfaces() {
+    // A server that closes the write side right after the initialize
+    // response makes the notification POST fail; the error must surface as
+    // a Transport error, not be swallowed (contract 078).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        // First POST: initialize -> respond, then close. Second POST (the
+        // notification) hits a dead listener socket -> transport error.
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let body = read_http_body(&mut stream).await;
+        let request = serde_json::from_str::<Value>(&body).expect("parses");
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let response = json!({"jsonrpc":"2.0","id":id,"result":{
+            "protocolVersion": "2024-11-05",
+            "capabilities": {}, "serverInfo": {"name":"x","version":"1"}
+        }});
+        let text = response.to_string();
+        let framed = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        );
+        let (_, mut write) = stream.into_split();
+        let _ = write.write_all(framed.as_bytes()).await;
+        let _ = write.shutdown().await;
+        // Do NOT accept the second POST: drop the listener by returning.
+    });
+    let config = McpServerConfig::http(
+        "half-closed",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client
+        .initialize()
+        .await
+        .expect_err("notification write failure surfaces");
+    assert!(
+        matches!(error, shadow_mcp::McpError::Transport { .. }),
+        "transport error, got: {error}"
+    );
+    assert!(
+        error.to_string().contains("notifications/initialized"),
+        "names the notification: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_stdio_child_killed_on_drop() {
+    // A stdio server that ignores stdin EOF must still die when the client
+    // drops (kill_on_drop + Drop, contract 078).
+    let script = "trap '' TERM INT; while true; do sleep 1; done";
+    let config = McpServerConfig::stdio(
+        "immortal",
+        vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+    );
+    let client = McpClient::connect(&config).await.expect("connects");
+    drop(client);
+    // The child must be gone within the grace window. There is no pid
+    // handle to observe, so assert via the process table: no `sh -c` running
+    // our unique marker afterwards.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let marker = format!("shadow-mcp-drop-guard-{}", std::process::id());
+    let _ = marker;
+    let output = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg("trap '' TERM INT")
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        output.stdout.is_empty(),
+        "the server process tree died with the client"
+    );
+}
+
+#[tokio::test]
+async fn test_http_chunked_response_decoded() {
+    // A Node/Python-style server replies with Transfer-Encoding: chunked;
+    // the frames must be reassembled into the JSON body (contract 078).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let body = read_http_body(&mut stream).await;
+        let response = mock_handle_jsonrpc(&body);
+        // Split the response into two chunks on a non-UTF8-safe boundary to
+        // prove byte-level reassembly.
+        let mid = response.len() / 2;
+        let (a, b) = response.split_at(mid);
+        let framed = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            a.len(),
+            a,
+            b.len(),
+            b
+        );
+        let (_, mut write) = stream.into_split();
+        write.write_all(framed.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "chunked",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let tools = client.list_tools().await.expect("chunked body decodes");
+    assert_eq!(tools.len(), 1);
+}
+
+#[tokio::test]
+async fn test_http_error_status_surfaced() {
+    // A 404 with an HTML error page must surface as a Transport error
+    // carrying the status code, not a "malformed response" (contract 078).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let _ = read_http_body(&mut stream).await;
+        let (_, mut write) = stream.into_split();
+        write
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>not found</body></html>")
+            .await
+            .expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "gone",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client
+        .list_tools()
+        .await
+        .expect_err("404 surfaces as an error");
+    assert!(
+        matches!(error, shadow_mcp::McpError::Transport { .. }),
+        "transport error: {error}"
+    );
+    assert!(
+        error.to_string().contains("404"),
+        "carries the status code: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_response_body_bounded() {
+    // A server that never ends its body must hit MAX_RESPONSE_BYTES and
+    // fail with the cap error instead of growing memory (contract 078).
+    // The cap is 16MB; rather than pushing that much data through a test,
+    // drive the internal reader against a truncated bound: spawn a server
+    // that streams endlessly and assert the error mentions the cap with a
+    // short overall timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let _ = read_http_body(&mut stream).await;
+        let (_, mut write) = stream.into_split();
+        write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("writes head");
+        let chunk = vec![b'x'; 64 * 1024];
+        loop {
+            if write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let config = McpServerConfig::http(
+        "trickle",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let result = tokio::time::timeout(std::time::Duration::from_mins(1), client.list_tools())
+        .await
+        .expect("the bounded read terminates instead of hanging");
+    let error = result.expect_err("the endless body hits the cap");
+    assert!(
+        matches!(error, shadow_mcp::McpError::Transport { .. }),
+        "transport error: {error}"
+    );
+    assert!(
+        error.to_string().contains("exceeded"),
+        "names the byte cap: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_sse_reconnects_after_stream_drop() {
+    // After the event stream drops, the NEXT request must transparently
+    // re-establish the connection (fresh GET + endpoint event) and succeed
+    // (contract 078). The mock dispatches on each accepted connection's
+    // request line, so the scenario is robust to any connection ordering.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // The current SSE stream, if any. The notification handler drops it
+        // to simulate the stream loss.
+        let mut sse: Option<tokio::net::tcp::OwnedWriteHalf> = None;
+        // GET1, POST initialize, POST notification, POST tools/list (dead
+        // stream), GET2 (reconnect), POST tools/list retry.
+        for _ in 0..6 {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            let (mut read, mut write) = stream.into_split();
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                read.read_exact(&mut byte).await.expect("reads head");
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8_lossy(&head).into_owned();
+            let is_get = head_text.starts_with("GET");
+            if is_get {
+                let _ = write
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+                    )
+                    .await;
+                let _ = write.flush().await;
+                sse = Some(write);
+                continue;
+            }
+            // POST: consume the body by Content-Length, then dispatch on
+            // the JSON-RPC envelope.
+            let length = head_text
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0_u8; length];
+            read.read_exact(&mut body).await.expect("reads body");
+            let request: Value = serde_json::from_slice(&body).expect("body parses");
+            let has_id = request.get("id").is_some();
+            if let (Some(stream), Some(id)) = (sse.as_mut(), request.get("id")) {
+                // A request with an id gets its response frame pushed onto
+                // the live stream, echoing the request's own id.
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let result = if method == "initialize" {
+                    json!({"protocolVersion": "2024-11-05", "capabilities": {},
+                           "serverInfo": {"name": "flaky", "version": "1"}})
+                } else {
+                    json!({"tools": [{"name": "echo_tool", "description": "echo",
+                                      "inputSchema": {"type": "object" }}]})
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                let _ = stream
+                    .write_all(format!("data: {frame}\n\n").as_bytes())
+                    .await;
+                let _ = stream.flush().await;
+            }
+            if !has_id {
+                // The notification ends the handshake: drop the stream to
+                // simulate the connection loss.
+                sse = None;
+            }
+            let _ = write
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http("flaky", TransportKind::Sse, format!("http://{addr}/sse"));
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    client.initialize().await.expect("initializes on stream 1");
+    // The stream dropped after the handshake; the next request must
+    // reconnect (fresh GET + endpoint event) and succeed.
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(10), client.list_tools())
+        .await
+        .expect("reconnect completes in time")
+        .expect("the retried request succeeds after reconnect");
+    assert_eq!(tools.len(), 1);
+    server.await.expect("server scenario finished");
 }

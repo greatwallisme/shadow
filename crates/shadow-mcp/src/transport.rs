@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 
 use crate::error::McpError;
-use crate::protocol::{RpcRequest, RpcResponse};
+use crate::protocol::{RpcNotification, RpcRequest, RpcResponse};
 
 /// A transport that can issue JSON-RPC requests and return responses.
 pub trait JsonRpcTransport: Send + std::fmt::Debug {
@@ -25,11 +25,20 @@ pub trait JsonRpcTransport: Send + std::fmt::Debug {
         method: &'a str,
         params: Value,
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>>;
+
+    /// Writes one notification (no id, no response awaited) — fire and
+    /// forget. Write failures surface as transport errors, never silently
+    /// swallowed (contract 078).
+    fn notify<'a>(
+        &'a mut self,
+        server: &'a str,
+        notification: &'a RpcNotification,
+    ) -> futures::future::BoxFuture<'a, Result<(), McpError>>;
 }
 
 /// `stdio` transport: a child process speaking JSON-RPC on stdin/stdout.
 pub struct StdioTransport {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -60,6 +69,10 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // The server process must never outlive the client: dropping the
+            // transport kills the child even when it ignores stdin EOF
+            // (contract 078, same discipline as the hooks runner).
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| McpError::Transport {
                 server: server.to_owned(),
@@ -74,7 +87,7 @@ impl StdioTransport {
             message: "stdout pipe unavailable".to_owned(),
         })?;
         Ok(Self {
-            _child: child,
+            child,
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 0,
@@ -164,6 +177,40 @@ impl JsonRpcTransport for StdioTransport {
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>> {
         Box::pin(async move { self.request_once(server, method, params).await })
     }
+
+    fn notify<'a>(
+        &'a mut self,
+        server: &'a str,
+        notification: &'a RpcNotification,
+    ) -> futures::future::BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let line = serde_json::to_string(notification).map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("notification serialization: {e}"),
+            })?;
+            self.stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .map_err(|e| McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!("notification write failed: {e}"),
+                })?;
+            self.stdin.flush().await.map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("notification flush failed: {e}"),
+            })
+        })
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        // Dropping stdin closes the pipe so a well-behaved server observes
+        // EOF and exits on its own; kill_on_drop then guarantees the process
+        // ends even when the server ignores EOF (contract 078 child
+        // lifecycle).
+        let _ = self.child.start_kill();
+    }
 }
 
 /// `streamable HTTP` transport: JSON-RPC over POST, JSON or SSE response.
@@ -227,11 +274,29 @@ impl JsonRpcTransport for HttpTransport {
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>> {
         Box::pin(async move { self.request_once(server, method, params).await })
     }
+
+    fn notify<'a>(
+        &'a mut self,
+        server: &'a str,
+        notification: &'a RpcNotification,
+    ) -> futures::future::BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let body = serde_json::to_string(notification).map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("notification serialization: {e}"),
+            })?;
+            // A notification has no response body to await; the POST itself
+            // (and its 2xx status) is the whole exchange.
+            post_json(server, &self.url, &body).await.map(|_| ())
+        })
+    }
 }
 
 /// `SSE` transport: GET establishes a response stream, POST sends requests.
 #[derive(Debug)]
 pub struct SseTransport {
+    /// The base URL, kept so a dropped event stream can be re-established.
+    base_url: String,
     message_url: String,
     responses: mpsc::Receiver<(u64, Result<Value, McpError>)>,
     next_id: u64,
@@ -286,13 +351,12 @@ impl SseTransport {
             message: format!("{base_url}: flush failed: {e}"),
         })?;
         let mut reader = BufReader::new(stream);
-        let endpoint_path =
-            read_endpoint_event(&mut reader)
-                .await
-                .map_err(|message| McpError::Transport {
-                    server: server.to_owned(),
-                    message,
-                })?;
+        let endpoint_path = read_endpoint_event(&mut reader, server)
+            .await
+            .map_err(|message| McpError::Transport {
+                server: server.to_owned(),
+                message,
+            })?;
         // Resolve the endpoint path against the base authority.
         let message_url = if endpoint_path.starts_with("http://") {
             endpoint_path
@@ -308,6 +372,7 @@ impl SseTransport {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(read_sse_loop(reader, tx));
         Ok(Self {
+            base_url: base_url.to_owned(),
             message_url,
             responses: rx,
             next_id: 0,
@@ -322,21 +387,21 @@ impl SseTransport {
     ) -> Result<Value, McpError> {
         self.next_id += 1;
         let id = self.next_id;
-        let request = RpcRequest::new(id, method, Some(params));
+        let request = RpcRequest::new(id, method, Some(params.clone()));
         let body = serde_json::to_string(&request).map_err(|e| McpError::Transport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
         let _ = post_json(server, &self.message_url, &body).await?;
         loop {
-            let (response_id, result) =
-                self.responses
-                    .recv()
-                    .await
-                    .ok_or_else(|| McpError::Transport {
-                        server: server.to_owned(),
-                        message: "server closed the event stream".to_owned(),
-                    })?;
+            let Some((response_id, result)) = self.responses.recv().await else {
+                // The event stream dropped (NAT timeout / server restart).
+                // Requests in flight when the stream dropped are NOT retried
+                // (the POST may already have taken effect); instead the
+                // transport reconnects once and re-issues only THIS request,
+                // whose POST has not been sent yet on the new stream.
+                return self.reconnect_and_retry(server, method, params).await;
+            };
             if response_id != id {
                 continue;
             }
@@ -345,6 +410,40 @@ impl SseTransport {
                 message: error.to_string(),
             });
         }
+    }
+
+    /// Rebuilds the connection (GET + endpoint event) and re-sends the
+    /// current request exactly once; a failed reconnect surfaces as a
+    /// transport error (no reconnect storm, contract 078).
+    async fn reconnect_and_retry(
+        &mut self,
+        server: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
+        let reconnected = Self::connect_unbounded(server, &self.base_url)
+            .await
+            .map_err(|error| McpError::Transport {
+                server: server.to_owned(),
+                message: format!(
+                    "event stream dropped and reconnect failed: {}",
+                    error.to_string().replace(&format!("`{server}`: "), "")
+                ),
+            })?;
+        let SseTransport {
+            message_url,
+            responses,
+            next_id,
+            ..
+        } = reconnected;
+        self.message_url = message_url;
+        self.responses = responses;
+        // Keep id monotonic across reconnects so stale server-side ids are
+        // never confused with fresh ones.
+        self.next_id = self.next_id.max(next_id);
+        // Boxed: reconnect_and_retry re-enters request_once, and a recursive
+        // async fn needs indirection to have a finite future size.
+        Box::pin(self.request_once(server, method, params)).await
     }
 }
 
@@ -356,6 +455,24 @@ impl JsonRpcTransport for SseTransport {
         params: Value,
     ) -> futures::future::BoxFuture<'a, Result<Value, McpError>> {
         Box::pin(async move { self.request_once(server, method, params).await })
+    }
+
+    fn notify<'a>(
+        &'a mut self,
+        server: &'a str,
+        notification: &'a RpcNotification,
+    ) -> futures::future::BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async move {
+            let body = serde_json::to_string(notification).map_err(|e| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("notification serialization: {e}"),
+            })?;
+            // A notification has no response on the event stream; the POST
+            // itself (and its 2xx status) is the whole exchange.
+            post_json(server, &self.message_url, &body)
+                .await
+                .map(|_| ())
+        })
     }
 }
 
@@ -378,8 +495,26 @@ fn extract_result(server: &str, text: &str) -> Result<Value, McpError> {
     })
 }
 
+/// Upper bound on an HTTP response head: a server streaming an endless head
+/// without the `\r\n\r\n` terminator must not grow client memory without
+/// limit (contract 078).
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Test-visible alias for [`read_endpoint_event`] (private until contract
+/// 081 lifts the HTTP parsing into shadow-protocol).
+#[cfg(test)]
+pub(crate) async fn read_endpoint_event_for_test(
+    reader: &mut BufReader<tokio::net::TcpStream>,
+    server: &str,
+) -> Result<String, String> {
+    read_endpoint_event(reader, server).await
+}
+
 /// Reads the initial SSE `endpoint` event and returns the message path.
-async fn read_endpoint_event(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
+async fn read_endpoint_event(
+    reader: &mut BufReader<TcpStream>,
+    server: &str,
+) -> Result<String, String> {
     // Consume the HTTP response head first. A server that closes the socket
     // mid-head (read == 0) is an error, not a byte to re-append forever.
     let mut head = Vec::new();
@@ -393,6 +528,11 @@ async fn read_endpoint_event(reader: &mut BufReader<TcpStream>) -> Result<String
         head.push(byte[0]);
         if head.ends_with(b"\r\n\r\n") {
             saw_head_end = true;
+        }
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(format!(
+                "`{server}`: HTTP head exceeded {MAX_HEAD_BYTES} bytes without a terminator"
+            ));
         }
     }
     let mut endpoint = None;
@@ -518,45 +658,56 @@ async fn read_sse_loop(
     }
 }
 
-/// POSTs a JSON body and returns the response body as text.
+/// POSTs a JSON body and returns the decoded response body as text.
+///
+/// The HTTP mechanism (connect, bounded read, status/chunked/Content-Length
+/// parsing) is the workspace single source `shadow_protocol::http`
+/// (contract 081); this wrapper only carries the MCP error shape and the
+/// JSON content headers. A non-2xx status surfaces with the code and a
+/// truncated body excerpt.
 async fn post_json(server: &str, url: &str, body: &str) -> Result<String, McpError> {
-    let (host, port, path) = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| McpError::Transport {
-            server: server.to_owned(),
-            message: format!("{url}: connect failed: {e}"),
-        })?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| McpError::Transport {
-            server: server.to_owned(),
-            message: format!("{url}: write failed: {e}"),
-        })?;
-    stream.flush().await.map_err(|e| McpError::Transport {
+    let owned_url = url.to_owned();
+    let owned_body = body.to_owned();
+    let joined = tokio::task::spawn_blocking(move || {
+        shadow_protocol::http::request(
+            "POST",
+            &owned_url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            Some(&owned_body),
+            std::time::Duration::from_secs(30),
+        )
+    })
+    .await
+    .map_err(|e| McpError::Transport {
         server: server.to_owned(),
-        message: format!("{url}: flush failed: {e}"),
+        message: format!("{url}: blocking task failed: {e}"),
     })?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| McpError::Transport {
+    let parsed = joined.map_err(|message| McpError::Transport {
+        server: server.to_owned(),
+        message: format!("{url}: {message}"),
+    })?;
+    if !(200..300).contains(&parsed.status) {
+        let excerpt = truncate_for_error(&parsed.body, 512);
+        return Err(McpError::Transport {
             server: server.to_owned(),
-            message: format!("{url}: read failed: {e}"),
-        })?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    // Skip the HTTP head; the body follows the blank line.
-    let body_part = text
-        .split_once("\r\n\r\n")
-        .map_or(text.as_str(), |(_, body)| body);
-    Ok(body_part.to_owned())
+            message: format!("{url}: HTTP status {}: {excerpt}", parsed.status),
+        });
+    }
+    Ok(String::from_utf8_lossy(&parsed.body).into_owned())
+}
+
+/// A short, lossy excerpt of `bytes` for embedding in error messages.
+fn truncate_for_error(bytes: &[u8], max: usize) -> String {
+    let cut = &bytes[..bytes.len().min(max)];
+    let text = String::from_utf8_lossy(cut).into_owned();
+    if bytes.len() > max {
+        format!("{text}... (truncated)")
+    } else {
+        text
+    }
 }
 
 /// Parses `http://host[:port]/path`, including bracketed IPv6 literals.

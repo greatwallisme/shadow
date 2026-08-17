@@ -8,6 +8,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 
 /// MCP method: capability negotiation.
 pub const METHOD_INITIALIZE: &str = "initialize";
+/// MCP notification: handshake completion. The client MUST send it after the
+/// `initialize` response and before any other request (MCP lifecycle).
+pub const NOTIFICATION_INITIALIZED: &str = "notifications/initialized";
 /// MCP method: enumerate the server's tools.
 pub const METHOD_TOOLS_LIST: &str = "tools/list";
 /// MCP method: invoke one tool.
@@ -49,6 +52,31 @@ pub struct RpcResponse {
     pub result: Option<Value>,
     #[serde(default)]
     pub error: Option<RpcErrorBody>,
+}
+
+/// An outbound JSON-RPC notification: a message with a method and no `id`,
+/// which the client does not await a response for (e.g.
+/// `notifications/initialized` after the `initialize` response). A separate
+/// type from [`RpcRequest`] — the request shape keeps its always-present id
+/// (contract 078).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl RpcNotification {
+    /// Builds a notification with the fixed JSON-RPC version.
+    #[must_use]
+    pub fn new(method: impl Into<String>, params: Option<Value>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            method: method.into(),
+            params,
+        }
+    }
 }
 
 /// The `error` object of a JSON-RPC response.

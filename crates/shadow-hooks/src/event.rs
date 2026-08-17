@@ -192,3 +192,47 @@ pub struct HookContext {
     /// Working directory for spawned hook processes.
     pub cwd: PathBuf,
 }
+
+/// Which decision levers an event offers to its hooks (contract 079
+/// single-source decision matrix). Every event×decision rule lives HERE —
+/// the runner must not special-case event names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionSet {
+    /// A `{"decision":"blocked"}` announcement may veto the operation.
+    pub can_block: bool,
+    /// A `pre_tool_use` hook may rewrite the tool input.
+    pub can_rewrite: bool,
+    /// A `config_change` hook vetoes via exit code 2.
+    pub exit_two_veto: bool,
+}
+
+/// The decision semantics for `event`: the single source consumed by both
+/// `interpret` and `apply_decision` (contract 079).
+///
+/// - `pre_tool_use` may block or rewrite.
+/// - `config_change` vetoes through exit code 2 (its announcement stdout is
+///   recorded but carries no decision leverage).
+/// - `stop` / `stop_failure` are never vetoable: contract 013 pins them to
+///   always-continue, so a `blocked` announcement is recorded as `Ran` and
+///   changes nothing.
+/// - Every other event records announcements but cannot block or rewrite.
+#[must_use]
+pub fn allowed_decisions(event: HookEvent) -> DecisionSet {
+    match event {
+        HookEvent::PreToolUse => DecisionSet {
+            can_block: true,
+            can_rewrite: true,
+            exit_two_veto: false,
+        },
+        HookEvent::ConfigChange => DecisionSet {
+            can_block: false,
+            can_rewrite: false,
+            exit_two_veto: true,
+        },
+        _ => DecisionSet {
+            can_block: false,
+            can_rewrite: false,
+            exit_two_veto: false,
+        },
+    }
+}
