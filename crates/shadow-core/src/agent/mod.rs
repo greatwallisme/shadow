@@ -63,6 +63,8 @@ pub enum LoopError {
     ToolIterationsExhausted,
     #[error("provider returned an empty response (no text and no tool calls)")]
     EmptyResponse,
+    #[error("latch key must not be empty")]
+    EmptyLatchKey,
 }
 
 /// Default per-turn timeout.
@@ -194,6 +196,47 @@ impl AgentLoop {
     /// the prompt is latched.
     pub fn set_system_prompt(&self, prompt: String) {
         self.context_manager.set_system_prompt(prompt);
+    }
+
+    /// Latches a mutable session flag (contract 005 / 062). First write wins
+    /// until the latches are reset; a flip between turns changes the prefix
+    /// fingerprint's `latches` section so a cache break is attributed to
+    /// `LatchFlipped` instead of `ServerSide`. An empty key is rejected — it
+    /// would latch an unaddressable flag and poison the fingerprint.
+    pub fn set_latch(&mut self, key: &str, value: &str) -> Result<String, LoopError> {
+        if key.is_empty() {
+            return Err(LoopError::EmptyLatchKey);
+        }
+        Ok(self.context_manager.latch(key, value))
+    }
+
+    /// The latched value for `key`, if any.
+    #[must_use]
+    pub fn latched(&self, key: &str) -> Option<String> {
+        self.context_manager.latched(key)
+    }
+
+    /// Unified `/compact` + `/clear` wiring point (contract 062): marks the
+    /// next recorded turn as the post-compaction cold-cache re-warm (excluded
+    /// from the steady-state window), and when `clear_latches` is set (the
+    /// `/clear` semantics) also resets every latched session flag so the
+    /// fingerprint's `latches` section returns to the empty-set hash.
+    pub fn end_session_compact(&mut self, clear_latches: bool) {
+        if clear_latches {
+            self.context_manager.reset_latches();
+        }
+        self.mark_post_compact();
+    }
+
+    /// Rebuilds the frozen system prompt after a toolset change (contract 062):
+    /// the next request's wire prefix reflects the new tool table and the
+    /// fingerprint's `system_prompt` section changes accordingly. This is the
+    /// only path that may replace the session prompt — `set_system_prompt`'s
+    /// freeze semantics are untouched. The schema memo is dropped so the next
+    /// request re-reads the (changed) tool table from the registry.
+    pub fn toolset_changed_rebuild(&self, prompt: String) {
+        self.context_manager.rebuild_system_prompt(prompt);
+        *self.schema_memo.write().expect("schema memo lock") = None;
     }
 
     /// The conversation store; read for resume and immutability checks.
@@ -1362,6 +1405,195 @@ mod tests {
         assert!(
             (rate - 0.99).abs() < 1e-9,
             "hit rate from recorded usage: {rate}"
+        );
+    }
+
+    /// Builds a loop over a scripted provider whose responses are plain text
+    /// plus a terminal usage chunk (steady-state friendly), one response per
+    /// turn. Returns the loop and the tempdir guard keeping its cwd alive.
+    fn usage_loop(usages: &[(u64, u64)]) -> (AgentLoop, super::testutil::TempDirGuard) {
+        let (cwd, guard) = temp_cwd();
+        let responses = usages
+            .iter()
+            .map(|(hit, miss)| {
+                vec![
+                    text_chunk("ok"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: *hit,
+                        prompt_cache_miss_tokens: *miss,
+                    },
+                ]
+            })
+            .collect();
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", responses));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        (AgentLoop::new(provider, registry, context), guard)
+    }
+
+    #[tokio::test]
+    async fn test_compact_hook_marks_next_turn_post_compact() {
+        // `end_session_compact(false)` marks the next recorded turn as the
+        // post-compaction re-warm, excluded from the steady window (contract
+        // 062).
+        let (mut loop_, _guard) = usage_loop(&[(0, 2_000), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        assert!(!loop_.cache_diagnostics().records()[0].is_post_compact);
+
+        loop_.end_session_compact(false);
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records[1].is_post_compact,
+            "the turn after the compact hook is flagged post-compact"
+        );
+        assert!(
+            loop_.cache_diagnostics().steady_state_hit_rate().is_none(),
+            "first + post-compact turns are both excluded from steady state"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_turn_excluded_from_steady_rate() {
+        // A cold post-compaction turn does not drag the steady-state rate
+        // below the gate (contract 062).
+        let (mut loop_, _guard) = usage_loop(&[
+            (0, 2_000),
+            (1_980, 20),
+            (1_980, 20),
+            (0, 2_000),
+            (1_980, 20),
+        ]);
+        for message in ["one", "two", "three"] {
+            loop_.inject(message).expect("injects");
+            loop_.run_turn().await.expect("steady turn");
+        }
+        let baseline = loop_
+            .cache_diagnostics()
+            .steady_state_hit_rate()
+            .expect("steady rate computed");
+        assert!(
+            (baseline - 0.99).abs() < 1e-9,
+            "steady baseline: {baseline}"
+        );
+
+        // The compaction re-warm turn misses entirely but is excluded.
+        loop_.end_session_compact(false);
+        loop_.inject("compact").expect("injects");
+        loop_.run_turn().await.expect("post-compact turn");
+        let after = loop_
+            .cache_diagnostics()
+            .steady_state_hit_rate()
+            .expect("steady rate computed");
+        assert!(
+            (after - baseline).abs() < 1e-9,
+            "post-compact cold turn excluded: {after} == {baseline}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_latch_flip_changes_fingerprint() {
+        // Writing a latch through the production entry changes the recorded
+        // fingerprint's `latches` section, so a break is attributable to
+        // `LatchFlipped` (contract 062).
+        let (mut loop_, _guard) = usage_loop(&[(0, 2_000), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        let before = loop_.cache_diagnostics().records()[0].prefix.latches;
+
+        loop_.set_latch("effort", "high").expect("latch set");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+        let after = loop_.cache_diagnostics().records()[1].prefix.latches;
+
+        assert_ne!(before, after, "latch flip changes the fingerprint");
+    }
+
+    #[tokio::test]
+    async fn test_clear_latches_resets_fingerprint() {
+        // `end_session_compact(true)` resets the latches, returning the
+        // fingerprint's `latches` section to the empty-set hash (contract 062).
+        let (mut loop_, _guard) = usage_loop(&[(0, 2_000)]);
+        let empty = loop_.context_manager().latches_hash();
+        loop_.set_latch("effort", "high").expect("latch set");
+        assert_ne!(loop_.context_manager().latches_hash(), empty);
+
+        loop_.end_session_compact(true);
+        assert_eq!(
+            loop_.context_manager().latches_hash(),
+            empty,
+            "clearing latches returns the hash to the empty-set value"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_latch_first_write_wins_via_agent() {
+        // The latch keeps its first value until reset (contract 062).
+        let (mut loop_, _guard) = usage_loop(&[]);
+        loop_.set_latch("mode", "a").expect("first write");
+        loop_.set_latch("mode", "b").expect("second write ignored");
+        assert_eq!(loop_.latched("mode").as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn test_set_latch_rejects_empty_key() {
+        // An empty latch key is rejected and leaves no dirty state (contract
+        // 062).
+        let (mut loop_, _guard) = usage_loop(&[]);
+        assert!(matches!(
+            loop_.set_latch("", "v"),
+            Err(super::LoopError::EmptyLatchKey)
+        ));
+        assert_eq!(loop_.latched(""), None, "no dirty latch recorded");
+    }
+
+    #[tokio::test]
+    async fn test_toolset_change_rebuilds_system_prompt_via_loop() {
+        // Rebuilding after a toolset change replaces the system prompt and
+        // changes the fingerprint's `system_prompt` section (contract 062).
+        let (mut loop_, _guard) = usage_loop(&[(0, 2_000), (0, 2_000)]);
+        loop_.set_system_prompt("tools: read".to_owned());
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        let before = loop_.cache_diagnostics().records()[0].prefix.system_prompt;
+
+        loop_.toolset_changed_rebuild("tools: read, edit".to_owned());
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+        let after = loop_.cache_diagnostics().records()[1].prefix.system_prompt;
+
+        assert_ne!(before, after, "rebuild changes the system-prompt hash");
+        assert_eq!(
+            loop_.context_manager().system_prompt().as_deref(),
+            Some("tools: read, edit"),
+            "the rebuilt prompt is served on the next request"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_system_prompt_stable_when_toolset_unchanged() {
+        // Without a rebuild the frozen prompt bytes stay stable across turns
+        // (contract 062): the rebuild path does not break freeze semantics.
+        let (mut loop_, _guard) = usage_loop(&[(0, 2_000), (0, 2_000)]);
+        loop_.set_system_prompt("frozen".to_owned());
+        let hashes = loop_.context_manager().system_prompt();
+        for message in ["one", "two"] {
+            loop_.inject(message).expect("injects");
+            loop_.run_turn().await.expect("turn");
+            assert_eq!(
+                loop_.context_manager().system_prompt(),
+                hashes,
+                "prompt bytes unchanged across turns"
+            );
+        }
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(
+            records[0].prefix.system_prompt, records[1].prefix.system_prompt,
+            "system-prompt fingerprint stable without a rebuild"
         );
     }
 
