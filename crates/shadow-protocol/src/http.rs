@@ -264,7 +264,16 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// host_header)`. `host_header` is the original authority verbatim — explicit
 /// port and IPv6 brackets kept, no `:80` synthesized for portless authorities
 /// (RFC 9110 §7.2) — while `host`/`port` remain the connect parts.
-fn parse_url(url: &str) -> Result<(String, u16, String, String), String> {
+///
+/// Single source for URL/authority parsing (contract 087): consumers
+/// (e.g. shadow-mcp's SSE GET path) must consume this instead of
+/// re-implementing URL splitting locally.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the scheme is not `http://` or the
+/// authority is malformed (bad port, unterminated IPv6 bracket).
+pub fn parse_url(url: &str) -> Result<(String, u16, String, String), String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("{url}: only http:// URLs are supported"))?;

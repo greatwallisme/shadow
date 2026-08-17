@@ -481,6 +481,34 @@ async fn run_command_kind(
     }
 }
 
+/// Classifies an exit code into the shared failure message family (contract
+/// 088): the single classification truth for "how did this process end" that
+/// both the sync `interpret` path and the async outcome path consume — a
+/// third re-implementation of this logic is structurally forbidden.
+///
+/// `None` means the process died to a signal (SIGSEGV / SIGKILL / SIGABRT on
+/// unix, or the exit code was lost on windows): that is a failure, not a
+/// successful run.
+fn exit_failure_message(exit_code: Option<i32>, stderr: &str) -> String {
+    let detail = stderr.trim();
+    match exit_code {
+        None => {
+            if detail.is_empty() {
+                "hook process died to a signal (no exit code)".to_owned()
+            } else {
+                format!("hook process died to a signal (no exit code): {detail}")
+            }
+        }
+        Some(code) => {
+            if detail.is_empty() {
+                format!("hook exited with status {code}")
+            } else {
+                format!("hook exited with status {code}: {detail}")
+            }
+        }
+    }
+}
+
 /// Interprets a hook's exit code and stdout into a status, honouring the veto
 /// exit code 2 for `config_change` and the stdout decision contract. Stderr is
 /// never mixed into the stdout announcement (mixing would corrupt the JSON
@@ -508,26 +536,9 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     }
     match exit_code {
         Some(0) => HookStatus::Ran { exit_code, stdout },
-        None => {
-            let detail = stderr.trim();
-            HookStatus::Failed {
-                message: if detail.is_empty() {
-                    "hook process died to a signal (no exit code)".to_owned()
-                } else {
-                    format!("hook process died to a signal (no exit code): {detail}")
-                },
-            }
-        }
-        Some(code) => {
-            let detail = stderr.trim();
-            HookStatus::Failed {
-                message: if detail.is_empty() {
-                    format!("hook exited with status {code}")
-                } else {
-                    format!("hook exited with status {code}: {detail}")
-                },
-            }
-        }
+        None | Some(_) => HookStatus::Failed {
+            message: exit_failure_message(exit_code, stderr),
+        },
     }
 }
 
@@ -747,11 +758,11 @@ struct AsyncTask {
 impl AsyncTask {
     /// Runs the hook body once in the background.
     ///
-    /// A non-zero exit code is a failure here (not only at transport level):
-    /// the async outcome families (`ok` / `failed: …`) mirror the sync
-    /// `interpret` classification so a failed background hook records
-    /// `failed:` in its rewake record instead of a misleading `ok`
-    /// (contract 085).
+    /// The outcome classification consumes the SAME single source as the sync
+    /// `interpret` path ([`exit_failure_message`], contract 088): a missing
+    /// exit code means the hook died to a signal, which is a failure — the
+    /// rewake record carries `failed:` with the signal-death wording, never a
+    /// misleading `ok`.
     async fn run(&self, env: &dyn EnvSource) -> Result<(), HookError> {
         let context = HookContext {
             tool_name: self.tool_name.clone(),
@@ -760,7 +771,7 @@ impl AsyncTask {
             command: self.command.clone(),
             cwd: self.cwd.clone(),
         };
-        let (exit_code, _stdout, _stderr) = run_command_kind(
+        let (exit_code, _stdout, stderr) = run_command_kind(
             &self.command_kind,
             self.hook_event,
             &context,
@@ -771,9 +782,9 @@ impl AsyncTask {
         )
         .await?;
         match exit_code {
-            Some(0) | None => Ok(()),
-            Some(code) => Err(HookError::CommandSpawn(format!(
-                "hook exited with status {code}"
+            Some(0) => Ok(()),
+            None | Some(_) => Err(HookError::CommandSpawn(exit_failure_message(
+                exit_code, &stderr,
             ))),
         }
     }

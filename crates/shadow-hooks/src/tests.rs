@@ -846,15 +846,39 @@ async fn test_asyncrewake_record_arrives_after_completion() {
 
 #[tokio::test]
 async fn test_asyncrewake_failure_and_timeout_outcomes() {
-    // Family state 3 (contract 085): background failure and timeout keep the
-    // 079 outcome wording families (`failed:` / `timeout after`), surface in
-    // the rewake record, and never escalate into the decision (async hooks do
-    // not block, contract 013).
+    // Four-state family (contracts 085 + 088): background signal death,
+    // non-zero exit, clean exit and timeout each land in their outcome
+    // family — `failed:` with the signal-death wording, `failed:` with the
+    // exit-status wording, exact `ok`, and `timeout after` — and none of
+    // them escalate into the decision (async hooks do not block, contract
+    // 013). The signal-death state is the 088 alignment: a `None` exit code
+    // used to be misrecorded as `ok`.
     let mut registry = HookRegistry::new();
+    // Signal death: `kill -9 $$` inside the hook's own shell kills the hook
+    // process itself (no exit code). The wrapping shell must NOT be a second
+    // `sh -c` layer — a shell whose CHILD dies to a signal exits 128+sig and
+    // the state collapses into the non-zero-exit family. On Windows a signal
+    // death cannot be reliably produced; the slot falls back to a plain
+    // non-zero exit so the `failed:` family stays covered there.
+    let signal_death = if cfg!(unix) { "kill -9 $$" } else { "exit 1" };
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv(signal_death)),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
     registry.add(Hook::new(
         HookSpec::new(
             HookEvent::PostToolUse,
             HookCommand::Command(shell_argv("sh -c 'exit 3'")),
+        )
+        .mode(HookMode::AsyncRewake),
+    ));
+    registry.add(Hook::new(
+        HookSpec::new(
+            HookEvent::PostToolUse,
+            HookCommand::Command(shell_argv("exit 0")),
         )
         .mode(HookMode::AsyncRewake),
     ));
@@ -871,21 +895,41 @@ async fn test_asyncrewake_failure_and_timeout_outcomes() {
         .run(HookEvent::PostToolUse, &ctx(), None)
         .await
         .expect("runs");
-    // Completion window for both background hooks to settle.
-    for _ in 0..50 {
-        if summary.rewakes.len() == 2 {
+    // Completion window for all four background hooks to settle.
+    for _ in 0..100 {
+        if summary.rewakes.len() == 4 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let rewakes = summary.rewakes.snapshot();
-    assert_eq!(rewakes.len(), 2, "both records surface: {rewakes:?}");
+    assert_eq!(rewakes.len(), 4, "all four records surface: {rewakes:?}");
+    // State 1: signal death (no exit code) is a failure carrying the
+    // signal-death wording — never `ok`.
     assert!(
         rewakes
             .iter()
-            .any(|record| record.outcome.starts_with("failed:")),
-        "failure outcome keeps the `failed:` family: {rewakes:?}"
+            .any(|record| record.outcome.starts_with("failed:")
+                && record.outcome.contains("died to a signal")),
+        "signal death keeps the `failed:` + signal-death family: {rewakes:?}"
     );
+    assert!(
+        rewakes
+            .iter()
+            .filter(|record| record.outcome == "ok")
+            .count()
+            == 1,
+        "exactly the clean-exit hook records `ok`: {rewakes:?}"
+    );
+    // State 2: non-zero exit is a failure naming the status.
+    assert!(
+        rewakes
+            .iter()
+            .any(|record| record.outcome.starts_with("failed:")
+                && record.outcome.contains("exited with status")),
+        "non-zero exit keeps the `failed:` + status family: {rewakes:?}"
+    );
+    // State 4: timeout keeps its family.
     assert!(
         rewakes
             .iter()
@@ -896,6 +940,46 @@ async fn test_asyncrewake_failure_and_timeout_outcomes() {
         summary.decision,
         HookDecision::Continue,
         "background outcomes never escalate into the decision"
+    );
+}
+
+#[test]
+fn test_async_classification_single_source() {
+    // Structural guard (contract 088): the AsyncTask run path must not
+    // reintroduce the `Some(0) | None` pattern (a signal death classified as
+    // success), and the sync/async classification must share one truth —
+    // both paths consume `exit_failure_message`.
+    let source = include_str!("runner.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("Some(0) | None"),
+        "AsyncTask::run must classify a missing exit code (signal death) as a failure, not Ok — the `Some(0) | None` pattern is forbidden"
+    );
+    assert!(
+        non_test.contains("fn exit_failure_message"),
+        "the shared classification truth `exit_failure_message` must exist"
+    );
+    // Both the sync interpret path and the async run path consume the shared
+    // classification (no third re-implementation).
+    let interpret_consumes = non_test
+        .split("fn interpret")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfn ").next())
+        .unwrap_or("")
+        .contains("exit_failure_message");
+    assert!(
+        interpret_consumes,
+        "sync `interpret` consumes the shared classification"
+    );
+    let async_consumes = non_test
+        .split("impl AsyncTask")
+        .nth(1)
+        .and_then(|rest| rest.split("\nimpl ").next())
+        .unwrap_or("")
+        .contains("exit_failure_message");
+    assert!(
+        async_consumes,
+        "AsyncTask::run consumes the shared classification (no second copy)"
     );
 }
 

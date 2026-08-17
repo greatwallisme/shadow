@@ -261,3 +261,81 @@ fn test_sse_reconnect_budget_single_source() {
         "SseTransport request/reconnect methods without a budget parameter: {offenders:?} (contract 083: every reconnect-capable path carries the budget)"
     );
 }
+
+#[test]
+fn test_transport_url_parsing_single_source() {
+    // Structural guard (contract 087): URL parsing must not be re-implemented
+    // locally — the local `fn parse_http_url` (and any private sibling) is
+    // gone and the SSE connect path consumes shadow_protocol::http::parse_url.
+    // Same shape as the 086 guard that sealed local `const MAX_*` definitions.
+    let source = include_str!("transport.rs");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !non_test.contains("fn parse_http_url"),
+        "URL parsing must be consumed from shadow_protocol::http::parse_url, not re-defined locally"
+    );
+    assert!(
+        non_test.contains("shadow_protocol::http::parse_url"),
+        "the SSE connect path references the protocol single source for URL parsing"
+    );
+    assert!(
+        non_test.contains("Host: {authority}"),
+        "the SSE GET Host header carries the authority verbatim (port and IPv6 brackets kept)"
+    );
+    // HttpTransport's request path filters frames by id (the stdio skip
+    // family): the `as_u64`-based skip must exist in the non-test source.
+    assert!(
+        non_test.contains("response.id.as_u64()"),
+        "HttpTransport::request_once must skip frames by id (as_u64 family, contract 087)"
+    );
+}
+
+#[test]
+fn test_parse_url_single_source_family() {
+    // Table-driven family (contract 087): the former local parse_http_url
+    // cases, migrated to the shadow-protocol single source — connect host,
+    // port, path and the verbatim authority (IPv6 brackets / explicit port /
+    // malformed port families keep their coverage, no downgrade).
+    let cases: &[(&str, &str, u16, &str, &str)] = &[
+        (
+            "http://example.com/x",
+            "example.com",
+            80,
+            "/x",
+            "example.com",
+        ),
+        (
+            "http://127.0.0.1:9090/x",
+            "127.0.0.1",
+            9090,
+            "/x",
+            "127.0.0.1:9090",
+        ),
+        ("http://[::1]:8080/x", "::1", 8080, "/x", "[::1]:8080"),
+        ("http://[::1]/x", "::1", 80, "/x", "[::1]"),
+        ("http://host:80/x", "host", 80, "/x", "host:80"),
+        ("http://example.com", "example.com", 80, "/", "example.com"),
+    ];
+    for (url, host, port, path, authority) in cases {
+        let parsed = shadow_protocol::http::parse_url(url)
+            .unwrap_or_else(|e| panic!("`{url}` must parse: {e}"));
+        assert_eq!(&parsed.0, host, "connect host for `{url}`");
+        assert_eq!(&parsed.1, port, "port for `{url}`");
+        assert_eq!(&parsed.2, path, "path for `{url}`");
+        assert_eq!(&parsed.3, authority, "verbatim authority for `{url}`");
+    }
+    // Malformed port family: the error names the bad port.
+    let error = shadow_protocol::http::parse_url("http://host:notaport/x")
+        .expect_err("a non-numeric port must fail");
+    assert!(
+        error.contains("invalid port"),
+        "names the malformed port: {error}"
+    );
+    // Non-http scheme family.
+    let error = shadow_protocol::http::parse_url("https://host/x")
+        .expect_err("only http:// is supported by the single source");
+    assert!(
+        error.contains("only http://"),
+        "names the scheme family: {error}"
+    );
+}

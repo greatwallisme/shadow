@@ -907,6 +907,44 @@ async fn test_sse_reconnect_budget_exhausted() {
 }
 
 #[tokio::test]
+async fn test_http_notification_before_response_skipped() {
+    // A streamable HTTP server that pushes a server-to-client notification
+    // (no id) BEFORE the response on the POST's SSE body must not break the
+    // pending request: the frame is skipped and the matching-id response is
+    // returned (contract 087, the stdio skip semantics applied to HTTP).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let mut stream = stream;
+        let _ = read_http_body(&mut stream).await;
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n",
+        );
+        let (_, mut write) = stream.into_split();
+        write.write_all(response.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "notif-first",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the notification is skipped and the id-matching frame returned");
+    assert_eq!(text, "ok");
+    assert_ne!(
+        text, "",
+        "no `response carried no result` false error may surface"
+    );
+}
+
+#[tokio::test]
 async fn test_sse_no_duplicate_post_after_reconnect() {
     // The POST side-effect discipline (contract 083): after a stream drop
     // the reconnected stream is watched for the re-delivered response; the
@@ -1011,4 +1049,243 @@ async fn test_sse_no_duplicate_post_after_reconnect() {
         "initialize + notification + tools/list — exactly one POST per exchange, no duplicate POST after reconnect"
     );
     server.await.expect("server scenario finished");
+}
+
+#[tokio::test]
+async fn test_http_ignores_mismatched_id() {
+    // A response frame carrying ANOTHER request's id must be skipped and the
+    // frame matching this request's id returned (contract 087 id match).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let mut stream = stream;
+        let _ = read_http_body(&mut stream).await;
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"stale\"}]}}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fresh\"}]}}\n\n",
+        );
+        let (_, mut write) = stream.into_split();
+        write.write_all(response.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "mismatch",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let text = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect("the mismatched frame is skipped and the matching one returned");
+    assert_eq!(text, "fresh");
+}
+
+#[tokio::test]
+async fn test_http_no_matching_response_errors() {
+    // A POST answered only by notifications (no id-matching frame at all)
+    // must error in the `no matching response` family once every event has
+    // been scanned (contract 087) — never a bogus `response carried no result`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let mut stream = stream;
+        let _ = read_http_body(&mut stream).await;
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/other\"}\n\n",
+        );
+        let (_, mut write) = stream.into_split();
+        write.write_all(response.as_bytes()).await.expect("writes");
+        write.shutdown().await.expect("closes");
+    });
+    let config = McpServerConfig::http(
+        "no-match",
+        TransportKind::StreamableHttp,
+        format!("http://{addr}/mcp"),
+    );
+    let mut client = McpClient::connect(&config).await.expect("connects");
+    let error = client
+        .call_tool("echo_tool", json!({ "message": "x" }))
+        .await
+        .expect_err("no id-matching frame must error");
+    assert!(
+        matches!(error, shadow_mcp::McpError::Transport { .. }),
+        "transport error family: {error}"
+    );
+    assert!(
+        error.to_string().contains("no matching response for id"),
+        "names the unmatched id: {error}"
+    );
+    assert!(
+        !error.to_string().contains("carried no result"),
+        "the false `carried no result` wording is gone: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_sse_reconnect_hang_bounded() {
+    // The WHOLE recovery — reconnect (TCP connect + endpoint event) and the
+    // re-delivery wait — shares the single RESPONSE_REDELIVERY_WINDOW
+    // deadline (contract 087): a server restarted to accept TCP but never
+    // send the endpoint event fails the request within the window instead of
+    // hanging forever.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        // GET 1: endpoint event, then the stream ends.
+        let (stream, _) = listener.accept().await.expect("accepts GET 1");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let _ = read.read(&mut seen).await;
+        let _ = write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+            )
+            .await;
+        drop(write);
+        // POST 1 (tools/list): answer 202; the stream is dead.
+        let (stream, _) = listener.accept().await.expect("accepts POST 1");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let _ = read.read(&mut seen).await;
+        let _ = write
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        drop(write);
+        // GET 2 (the reconnect): accept TCP but NEVER send the endpoint
+        // event — hold the socket open in silence.
+        let (stream, _) = listener.accept().await.expect("accepts GET 2");
+        let (mut read, _write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let _ = read.read(&mut seen).await;
+        // Silence until the client gives up (or the test ends).
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http("hang", TransportKind::Sse, format!("http://{addr}/sse"));
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    // The window is 2s; a hang would only surface via this outer timeout.
+    // Assert well inside it: the request errors within 6s at the latest.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(6), client.list_tools()).await;
+    let error = result
+        .expect("the silent reconnect terminates within the window (no hang)")
+        .expect_err("the silent server surfaces as an error");
+    let message = error.to_string();
+    assert!(
+        message.contains("no response re-delivered within"),
+        "names the re-delivery window family: {message}"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_sse_get_host_header_carries_port() {
+    // The SSE GET's Host header must carry the authority verbatim — explicit
+    // port included (contract 087): dropping a non-default port breaks strict
+    // virtual-host routing (the 082 protocol fix applied to this path).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let recorded = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accepts GET");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let n = read.read(&mut seen).await.expect("reads GET");
+        *recorded_clone.lock().await = String::from_utf8_lossy(&seen[..n]).into_owned();
+        let _ = write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+            )
+            .await;
+        // Hold the stream briefly so the client observes the endpoint.
+        () = tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let config = McpServerConfig::http("vhost", TransportKind::Sse, format!("http://{addr}/sse"));
+    let _client = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects");
+    let recorded = recorded.lock().await.clone();
+    let host_line = recorded
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+        .expect("Host header present");
+    assert_eq!(
+        host_line,
+        format!("Host: {addr}"),
+        "Host carries the authority with its explicit port"
+    );
+}
+
+#[tokio::test]
+async fn test_sse_message_url_keeps_ipv6_brackets() {
+    // A relative endpoint event resolved against an IPv6 base authority must
+    // keep the brackets: `http://[::1]:{port}/message`, never the mangled
+    // bare-host form `http://::1:{port}/...` (contract 087).
+    let listener = TcpListener::bind("[::1]:0")
+        .await
+        .expect("binds IPv6 loopback");
+    let port = listener.local_addr().expect("addr").port();
+    let posted = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let posted_clone = Arc::clone(&posted);
+    tokio::spawn(async move {
+        // GET: endpoint event with a relative path.
+        let (stream, _) = listener.accept().await.expect("accepts GET");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let _ = read.read(&mut seen).await;
+        let _ = write
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /message\n\n",
+            )
+            .await;
+        let _ = write.flush().await;
+        // POST onto the resolved message_url: record the request line so the
+        // test proves the URL the client actually dialed resolves here.
+        let (stream, _) = listener.accept().await.expect("accepts POST");
+        let (mut read, mut write) = stream.into_split();
+        let mut seen = vec![0_u8; 1024];
+        let n = read.read(&mut seen).await.expect("reads POST");
+        *posted_clone.lock().await = String::from_utf8_lossy(&seen[..n]).into_owned();
+        let _ = write
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+            .await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let base = format!("http://[::1]:{port}/sse");
+    let config = McpServerConfig::http("v6", TransportKind::Sse, base);
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        McpClient::connect(&config),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connects over IPv6 with brackets preserved");
+    // initialize issues the POST onto the resolved message_url; if the prefix
+    // were the mangled bare-host form the connect would have failed above.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())
+        .await
+        .expect("initialize completes in time");
+    let posted = posted.lock().await.clone();
+    assert!(
+        posted.contains("POST /message"),
+        "the POST landed on the resolved endpoint: {posted}"
+    );
 }

@@ -239,34 +239,62 @@ impl HttpTransport {
         params: Value,
     ) -> Result<Value, McpError> {
         self.next_id += 1;
-        let request = RpcRequest::new(self.next_id, method, Some(params));
+        let id = self.next_id;
+        let request = RpcRequest::new(id, method, Some(params));
         let body = serde_json::to_string(&request).map_err(|e| McpError::Transport {
             server: server.to_owned(),
             message: format!("request serialization: {e}"),
         })?;
         let text = post_json(server, &self.url, &body).await?;
-        let trimmed = text.trim_start();
-        if trimmed.starts_with("data:") {
-            // SSE response: collect the whole first event. SSE concatenates
-            // consecutive `data:` lines of one event with a single `\n`, so a
-            // JSON envelope split across frames is reassembled rather than
-            // truncated to its first line.
-            let frame = trimmed
-                .lines()
-                .take_while(|line| !line.is_empty())
-                .filter_map(|line| line.strip_prefix("data:"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let frame = frame.trim();
+        // Scan every event of the response body for the frame whose id
+        // matches this request (contract 087): a server may legitimately push
+        // server-to-client notifications (no id) or unrelated responses
+        // before ours — the stdio transport's skip semantics, applied here.
+        // An SSE body is split into events on blank lines and each event's
+        // `data:` lines are reassembled with a single `\n` (the SSE spec);
+        // a plain JSON body is one frame.
+        let trimmed = text.trim();
+        let frames: Vec<String> = if trimmed.starts_with("data:") {
+            sse_events(trimmed)
+                .into_iter()
+                .map(|event| event.trim().to_owned())
+                .collect()
+        } else {
+            vec![trimmed.to_owned()]
+        };
+        for frame in frames {
             if frame.is_empty() {
-                return Err(McpError::Transport {
+                continue;
+            }
+            let response: RpcResponse =
+                serde_json::from_str(&frame).map_err(|e| McpError::Transport {
                     server: server.to_owned(),
-                    message: "empty SSE response".to_owned(),
+                    message: format!("malformed response: {e}"),
+                })?;
+            // A notification (no id) or a response to another request is
+            // skipped, not treated as the answer.
+            let Some(response_id) = response.id.as_u64() else {
+                continue;
+            };
+            if response_id != id {
+                continue;
+            }
+            if let Some(error) = response.error {
+                return Err(McpError::Protocol {
+                    server: server.to_owned(),
+                    code: error.code,
+                    message: error.message,
                 });
             }
-            return extract_result(server, frame);
+            return response.result.ok_or_else(|| McpError::Handshake {
+                server: server.to_owned(),
+                message: format!("response to `{method}` carried no result"),
+            });
         }
-        extract_result(server, trimmed)
+        Err(McpError::Transport {
+            server: server.to_owned(),
+            message: format!("no matching response for id {id}"),
+        })
     }
 }
 
@@ -334,15 +362,25 @@ impl SseTransport {
     }
 
     async fn connect_unbounded(server: &str, base_url: &str) -> Result<Self, McpError> {
-        let (host, port, path) = parse_http_url(base_url)?;
+        // URL/authority parsing consumes the shadow-protocol single source
+        // (contract 087): no local URL splitting may reappear here.
+        let (host, port, path, authority) =
+            shadow_protocol::http::parse_url(base_url).map_err(|message| McpError::Transport {
+                server: server.to_owned(),
+                message: format!("{base_url}: {message}"),
+            })?;
         let mut stream = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| McpError::Transport {
                 server: server.to_owned(),
                 message: format!("{base_url}: connect failed: {e}"),
             })?;
+        // The Host header carries the authority verbatim — explicit port and
+        // IPv6 brackets included (RFC 9110 §7.2, the same discipline as the
+        // protocol single source): dropping a non-default port breaks strict
+        // virtual-host routing.
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -362,17 +400,18 @@ impl SseTransport {
                 server: server.to_owned(),
                 message,
             })?;
-        // Resolve the endpoint path against the base authority.
+        // Resolve the endpoint path against the base authority — the
+        // authority verbatim (port and IPv6 brackets kept), never a bare
+        // host:port recombination that mangles `[::1]:8080` into `::1:8080`.
         let message_url = if endpoint_path.starts_with("http://") {
             endpoint_path
         } else {
-            let prefix = format!("http://{host}:{port}");
             let endpoint = if endpoint_path.starts_with('/') {
                 endpoint_path
             } else {
                 format!("/{endpoint_path}")
             };
-            format!("{prefix}{endpoint}")
+            format!("http://{authority}{endpoint}")
         };
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(read_sse_loop(reader, tx));
@@ -431,37 +470,41 @@ impl SseTransport {
     /// tool would fire twice). Each request carries a reconnect budget of 1
     /// (contract 083): one drop is recovered from, a second within the same
     /// request exhausts the budget and errors out — no reconnect hot loop.
-    /// The re-delivery wait is bounded by [`RESPONSE_REDELIVERY_WINDOW`]:
-    /// a server that never re-delivers fails the request instead of hanging.
+    ///
+    /// The WHOLE recovery — reconnect (TCP connect + endpoint event) and the
+    /// re-delivery wait alike — runs inside one [`RESPONSE_REDELIVERY_WINDOW`]
+    /// deadline (contract 087): a server that accepts TCP but never sends the
+    /// endpoint event, or never re-delivers, fails the request within the
+    /// window instead of hanging forever.
     async fn reconnect_and_await(
         &mut self,
         server: &str,
         id: u64,
         budget: u32,
     ) -> Result<Value, McpError> {
-        let reconnected = Self::connect_unbounded(server, &self.base_url)
-            .await
-            .map_err(|error| McpError::Transport {
-                server: server.to_owned(),
-                message: format!(
-                    "event stream dropped and reconnect failed: {}",
-                    error.to_string().replace(&format!("`{server}`: "), "")
-                ),
-            })?;
-        let SseTransport {
-            message_url,
-            responses,
-            next_id,
-            ..
-        } = reconnected;
-        self.message_url = message_url;
-        self.responses = responses;
-        // Keep id monotonic across reconnects so stale server-side ids are
-        // never confused with fresh ones.
-        self.next_id = self.next_id.max(next_id);
-        // Watch the reconnected stream for the pending id. Another drop
-        // within the same request exhausts the remaining budget.
-        let wait = async {
+        let recovery = async {
+            let reconnected = Self::connect_unbounded(server, &self.base_url)
+                .await
+                .map_err(|error| McpError::Transport {
+                    server: server.to_owned(),
+                    message: format!(
+                        "event stream dropped and reconnect failed: {}",
+                        error.to_string().replace(&format!("`{server}`: "), "")
+                    ),
+                })?;
+            let SseTransport {
+                message_url,
+                responses,
+                next_id,
+                ..
+            } = reconnected;
+            self.message_url = message_url;
+            self.responses = responses;
+            // Keep id monotonic across reconnects so stale server-side ids are
+            // never confused with fresh ones.
+            self.next_id = self.next_id.max(next_id);
+            // Watch the reconnected stream for the pending id. Another drop
+            // within the same request exhausts the remaining budget.
             loop {
                 let Some((response_id, result)) = self.responses.recv().await else {
                     return if budget == 0 {
@@ -482,7 +525,7 @@ impl SseTransport {
                 });
             }
         };
-        tokio::time::timeout(RESPONSE_REDELIVERY_WINDOW, wait)
+        tokio::time::timeout(RESPONSE_REDELIVERY_WINDOW, recovery)
             .await
             .unwrap_or_else(|_elapsed| {
                 Err(McpError::Transport {
@@ -526,23 +569,30 @@ impl JsonRpcTransport for SseTransport {
     }
 }
 
-/// Extracts the `result` from a JSON-RPC response envelope.
-fn extract_result(server: &str, text: &str) -> Result<Value, McpError> {
-    let response: RpcResponse = serde_json::from_str(text).map_err(|e| McpError::Transport {
-        server: server.to_owned(),
-        message: format!("malformed response: {e}"),
-    })?;
-    if let Some(error) = response.error {
-        return Err(McpError::Protocol {
-            server: server.to_owned(),
-            code: error.code,
-            message: error.message,
-        });
+/// Splits an SSE body into events and reassembles each event's `data:` lines
+/// with a single `\n` (the SSE spec): a JSON envelope split across frames is
+/// recovered whole rather than truncated to its first line. Non-`data:` lines
+/// (`event:`, comments) are not part of any frame's payload.
+fn sse_events(body: &str) -> Vec<String> {
+    let mut events = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            // Event boundary.
+            if !data_lines.is_empty() {
+                events.push(data_lines.join("\n"));
+                data_lines.clear();
+            }
+        } else if let Some(data) = trimmed.strip_prefix("data:") {
+            data_lines.push(data.trim().to_owned());
+        }
     }
-    response.result.ok_or_else(|| McpError::Handshake {
-        server: server.to_owned(),
-        message: "response carried no result".to_owned(),
-    })
+    // A final event without a trailing blank line is still an event.
+    if !data_lines.is_empty() {
+        events.push(data_lines.join("\n"));
+    }
+    events
 }
 
 // Upper bound on an HTTP response head: consumed from the protocol single
@@ -774,46 +824,6 @@ fn truncate_for_error(bytes: &[u8], max: usize) -> String {
     } else {
         text
     }
-}
-
-/// Parses `http://host[:port]/path`, including bracketed IPv6 literals.
-fn parse_http_url(url: &str) -> Result<(String, u16, String), McpError> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| McpError::Transport {
-            server: url.to_owned(),
-            message: "only http:// URLs are supported".to_owned(),
-        })?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, format!("/{path}")),
-        None => (rest, "/".to_owned()),
-    };
-    let bad_port = |port: &str, error: std::num::ParseIntError| McpError::Transport {
-        server: url.to_owned(),
-        message: format!("invalid port `{port}` ({error})"),
-    };
-    // A bracketed IPv6 literal: `[::1]:8080` or a bare `[::1]`.
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        if let Some((host, port)) = bracketed.split_once("]:") {
-            let parsed = port.parse::<u16>().map_err(|error| bad_port(port, error))?;
-            return Ok((host.to_owned(), parsed, path));
-        }
-        if let Some(host) = bracketed.strip_suffix(']') {
-            return Ok((host.to_owned(), 80, path));
-        }
-        return Err(McpError::Transport {
-            server: url.to_owned(),
-            message: format!("malformed host `{authority}`"),
-        });
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => {
-            let parsed = port.parse::<u16>().map_err(|error| bad_port(port, error))?;
-            (host.to_owned(), Some(parsed))
-        }
-        None => (authority.to_owned(), None),
-    };
-    Ok((host, port.unwrap_or(80), path))
 }
 
 /// The wire protocol version advertised during `initialize`.
