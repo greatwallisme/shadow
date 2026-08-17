@@ -36,6 +36,7 @@ shadow-server = { path = "../shadow-server" }
 shadow-webui = { path = "../shadow-webui" }
 shadow-contract = { path = "../shadow-contract" }
 shadow-skills = { path = "../shadow-skills" }
+shadow-commands = { path = "../shadow-commands" }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 

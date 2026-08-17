@@ -121,13 +121,52 @@ async fn test_session_memory_first() {
     std::fs::remove_file(&summary_path).expect("cleanup");
 }
 
+/// A generator that declares the fork subagent's flags (contract 026/027
+/// integration): shares the parent prefix and requires `skip_cache_write` on
+/// its one-shot request. Stands in for the fork generator, which issues a
+/// real provider call.
+#[derive(Debug, Default)]
+struct ForkStubGenerator;
+
+impl SummaryGenerator for ForkStubGenerator {
+    fn skip_cache_write(&self) -> bool {
+        true
+    }
+
+    fn shares_parent_prefix(&self) -> bool {
+        true
+    }
+
+    fn generate(
+        &self,
+        messages: &[ChatMessage],
+        cap_tokens: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
+    {
+        let joined = messages
+            .iter()
+            .map(|message| {
+                format!(
+                    "{}: {}",
+                    message.role,
+                    message.content.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = truncate_tokens(&joined, cap_tokens);
+        Box::pin(async move { Ok(capped) })
+    }
+}
+
 #[tokio::test]
 async fn test_fork_shared_prefix_hit() {
     // The generator declares it shares the parent prefix; the compact call
     // must therefore run with skip_cache_write semantics (one-shot requests
-    // never write a cache tail). The TruncatingGenerator is the deterministic
-    // stand-in for the fork subagent.
-    let generator = Arc::new(TruncatingGenerator);
+    // never write a cache tail). A fork-flagged generator is the stand-in for
+    // the fork subagent; the production TruncatingGenerator makes no provider
+    // request and therefore claims neither flag (contract 066).
+    let generator = Arc::new(ForkStubGenerator);
     assert!(generator.shares_parent_prefix());
     let compactor = Compactor::new(ContextBudget::new(200_000), generator);
     let messages = long_conversation(5);

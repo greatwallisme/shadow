@@ -65,6 +65,8 @@ pub enum LoopError {
     EmptyResponse,
     #[error("latch key must not be empty")]
     EmptyLatchKey,
+    #[error("compaction failed: {0}")]
+    CompactionFailed(String),
 }
 
 /// Default per-turn timeout.
@@ -108,6 +110,12 @@ pub struct AgentLoop {
     turn_timeout: Duration,
     stream_idle: Duration,
     turn_counter: usize,
+    /// Per-turn request memoization (contract 068): the request messages built
+    /// at the previous provider phase, so a multi-phase turn appends only the
+    /// messages the store gained since instead of re-cloning the whole
+    /// conversation every phase. Reset at the start of each turn; never shared
+    /// across turns.
+    request_cache: Option<RequestCache>,
     /// Per-session cache usage recorder (contract 020). Fed from the
     /// providers' terminal usage chunks; read via [`AgentLoop::cache_diagnostics`].
     cache_diagnostics: CacheDiagnostics,
@@ -117,6 +125,20 @@ pub struct AgentLoop {
 struct ProviderPhase {
     tool_calls: Vec<ToolCallRequest>,
     assistant_text: Option<String>,
+}
+
+/// A memoized request body for the current turn (contract 068). The `messages`
+/// prefix holds the system prompt at index 0 followed by `included_count` store
+/// messages; a later phase with an unchanged store revision reuses this prefix
+/// and appends only the messages added since.
+#[derive(Debug)]
+struct RequestCache {
+    /// The store revision the cached prefix was built from.
+    revision: u64,
+    /// How many store messages are already included after the system message.
+    included_count: usize,
+    /// The request message prefix built so far this turn (system at index 0).
+    messages: Vec<ChatMessage>,
 }
 
 /// The next append seq for `events`: contiguous, single-source allocation
@@ -151,6 +173,7 @@ impl AgentLoop {
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stream_idle: DEFAULT_STREAM_IDLE,
             turn_counter: 0,
+            request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
         }
     }
@@ -226,6 +249,51 @@ impl AgentLoop {
             self.context_manager.reset_latches();
         }
         self.mark_post_compact();
+    }
+
+    /// Runs one explicit compaction round over the live conversation and
+    /// replaces the session's messages with the compacted result (contract
+    /// 066): the production caller for `Compactor::compact`, the Compaction
+    /// event and the post-compact re-warm mark. `file_state` and
+    /// `session_summary_path` are caller-constructed (the CLI derives them
+    /// from the session directory); a missing disk summary passes `None` and
+    /// the round falls back to the full strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::CompactionFailed`] when the round cannot run
+    /// (busy / summary failure), with the compactor's message attached.
+    pub async fn compact_session(
+        &mut self,
+        compactor: &crate::compaction::Compactor,
+        file_state: &crate::compaction::FileState,
+        session_summary_path: Option<&std::path::Path>,
+    ) -> Result<Vec<Event>, LoopError> {
+        let outcome = compactor
+            .compact(self.messages.get(), file_state, session_summary_path)
+            .await
+            .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
+        // Replace the conversation with the compacted result and freeze it:
+        // the summary is the new wire prefix base. The fresh store's revision
+        // starts from zero and the request memo is dropped, so the next phase
+        // builds from the compacted base (contract 066 / 068).
+        self.messages = crate::context::MessageStore::new();
+        for message in &outcome.messages {
+            self.messages.push(message.clone());
+        }
+        self.messages.mark_sent();
+        self.request_cache = None;
+        let turn_id = self.next_turn_id();
+        let events = crate::compaction::compaction_events(
+            &turn_id,
+            self.clock.now(),
+            &outcome,
+            crate::compaction::CompactionReason::Manual,
+        );
+        // The next recorded turn is the post-compaction cold-cache re-warm
+        // (excluded from the steady-state window, contract 062).
+        self.end_session_compact(false);
+        Ok(events)
     }
 
     /// Rebuilds the frozen system prompt after a toolset change (contract 062):
@@ -360,6 +428,14 @@ impl AgentLoop {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    /// The provider's model identifier, from the loop's own provider — the
+    /// single source for any caller that needs to stamp the model on derived
+    /// state (session headers, fork metadata) instead of hardcoding a name.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        self.provider.model()
+    }
+
     /// The turn id the next `run_turn` will produce.
     #[must_use]
     pub fn next_turn_id(&self) -> String {
@@ -424,6 +500,10 @@ impl AgentLoop {
         // results; pruning it keeps the next request well-formed instead of
         // sending tool calls with no tool messages (contract 052).
         self.messages.prune_orphaned_tool_calls();
+        // The request memo is per-turn: a new turn starts from a full build so
+        // no tail from the previous turn leaks into this request (contract
+        // 068).
+        self.request_cache = None;
         self.turn_counter += 1;
         let turn_id = format!("turn-{}", self.turn_counter);
         let mut events = Vec::new();
@@ -464,7 +544,13 @@ impl AgentLoop {
                 Err(LoopError::TimedOut)
             }
         };
-        self.last_events.clone_from(&events);
+        // last_events is the error-path view only: a failed turn's terminal
+        // events (including the error event) are retained for callers to
+        // record or audit; a successful turn does not grow it, so the retained
+        // view stays the most recent failure (contract 068).
+        if result.is_err() {
+            self.last_events.clone_from(&events);
+        }
         result.map(|()| events)
     }
 
@@ -760,16 +846,40 @@ impl AgentLoop {
     /// tool schema. The tool table is parsed back from the single
     /// [`ContextManager`] cache, so the request never re-serializes the schema
     /// independently (contract 039).
-    fn build_request(&self, schema_bytes: &[u8]) -> ChatRequest {
+    fn build_request(&mut self, schema_bytes: &[u8]) -> ChatRequest {
         // The frozen system prompt opens the request as a system message, so
         // the bytes the provider sees match the bytes `prefix_fingerprint`
         // hashes (contract 052). The OpenAI-compatible adapters carry it as a
         // `role: "system"` message; the Anthropic adapter splits the leading
         // system message into its identity header and cached core.
-        let mut messages = self.messages.get().to_vec();
-        if let Some(prompt) = self.context_manager.system_prompt() {
-            messages.insert(0, ChatMessage::text("system", prompt));
-        }
+        //
+        // Per-turn memoization (contract 068): the first phase builds the full
+        // request (system prompt at index 0) and caches the prefix; later
+        // phases of the same turn reuse the cached prefix and append only the
+        // messages the store gained since (tool backfill / assistant text) —
+        // byte-identical to a full rebuild, without re-reading the store or
+        // re-materializing the system prompt every phase.
+        let store = self.messages.get();
+        let revision = self.messages.revision();
+        let messages = if let Some(cache) = self.request_cache.as_ref()
+            && cache.revision == revision
+            && cache.included_count <= store.len()
+        {
+            let mut messages = cache.messages.clone();
+            messages.extend_from_slice(&store[cache.included_count..]);
+            messages
+        } else {
+            let mut messages = store.to_vec();
+            if let Some(prompt) = self.context_manager.system_prompt() {
+                messages.insert(0, ChatMessage::text("system", prompt));
+            }
+            self.request_cache = Some(RequestCache {
+                revision,
+                included_count: store.len(),
+                messages: messages.clone(),
+            });
+            messages
+        };
         ChatRequest {
             model: self.provider.model().to_owned(),
             messages,
@@ -2106,7 +2216,7 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let loop_ = AgentLoop::new(provider, registry, context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.set_system_prompt("project instructions\nline two".to_owned());
         let schema = loop_.schema_bytes();
         let request = loop_.build_request(&schema);
@@ -2133,7 +2243,7 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let loop_ = AgentLoop::new(provider, registry, context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
         let schema = loop_.schema_bytes();
         let request = loop_.build_request(&schema);
         assert!(
@@ -2696,6 +2806,246 @@ mod tests {
                 EventKind::Error { kind, .. } if kind == "provider"
             )),
             "error event retained in the stream"
+        );
+    }
+    // --- shadow-068: request-body memoization and error-only last_events ---
+
+    /// A provider that captures every request it receives, so tests can
+    /// compare per-phase request bodies (contract 068).
+    #[derive(Debug)]
+    struct CapturingProvider {
+        inner: Arc<super::ScriptedProvider>,
+        seen: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+
+    impl CapturingProvider {
+        fn new(responses: Vec<Vec<ProviderChunk>>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", responses)),
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.seen.lock().expect("capture lock").clone()
+        }
+    }
+
+    impl Provider for CapturingProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            self.inner.capability()
+        }
+
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            self.seen
+                .lock()
+                .expect("capture lock")
+                .push(request.clone());
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move { inner.stream_chat(request).await })
+        }
+    }
+
+    fn sorted_request_digest(request: &ChatRequest) -> String {
+        serde_json::to_string(&request.messages).expect("messages serialize")
+    }
+
+    #[tokio::test]
+    async fn test_request_body_matches_full_rebuild_across_phases() {
+        // A multi-phase turn (tool backfill between phases) must produce, at
+        // every phase, request messages byte-identical to a full rebuild from
+        // the store — the memoized prefix is an optimization, never a wire
+        // change (contract 068).
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![read_call(), text_chunk("phase one")],
+            vec![text_chunk("phase two")],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("multi-phase").expect("injects");
+        loop_.run_turn().await.expect("two-phase turn");
+        let requests = capture.requests();
+        assert_eq!(requests.len(), 2, "two provider phases");
+        // The phase-1 request holds the user prompt alone (no system prompt
+        // is set on this loop).
+        assert_eq!(requests[0].messages.len(), 1);
+        assert_eq!(
+            requests[0].messages[0].content.as_deref(),
+            Some("multi-phase")
+        );
+        // The final store is [user, assistant_tool_calls("phase one"), tool,
+        // assistant("phase two")]. The phase-2 request was built when the
+        // store held the first three messages — exactly store[..3]: the
+        // memoized prefix plus the appended tool messages equals a full
+        // rebuild at that point (contract 068).
+        let store = loop_.messages();
+        assert_eq!(
+            store.len(),
+            4,
+            "user, announcement, tool result, final text"
+        );
+        let phase2 = sorted_request_digest(&requests[1]);
+        let rebuilt_at_phase2 = serde_json::to_string(&store[..3]).expect("rebuild serializes");
+        assert_eq!(
+            phase2, rebuilt_at_phase2,
+            "memoized phase-2 request is byte-identical to a full rebuild"
+        );
+        // The announcement and tool result are on the wire in order.
+        assert!(
+            requests[1].messages[1].tool_calls.is_some(),
+            "assistant tool-call announcement precedes the tool message"
+        );
+        assert_eq!(requests[1].messages[2].role, "tool");
+        // The final assistant text is NOT on the phase-2 request: it only
+        // enters the store after the phase completes.
+        assert!(
+            !phase2.contains("phase two"),
+            "the reply postdates the request that produced it"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_body_cache_resets_per_turn() {
+        // The request memo is per-turn: the first phase of the second turn
+        // builds from the current store and never carries a stale tail from
+        // the first turn (contract 068).
+        let (cwd, _guard) = temp_cwd();
+        let capture = CapturingProvider::new(vec![
+            vec![text_chunk("turn one reply")],
+            vec![text_chunk("turn two reply")],
+        ]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("first prompt").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("second prompt").expect("injects");
+        loop_.run_turn().await.expect("second turn");
+        let requests = capture.requests();
+        assert_eq!(requests.len(), 2);
+        let second = sorted_request_digest(&requests[1]);
+        assert!(
+            second.matches("first prompt").count() == 1,
+            "history keeps exactly one first prompt"
+        );
+        assert!(
+            second.matches("second prompt").count() == 1,
+            "second prompt present exactly once (no stale tail duplication)"
+        );
+        // The second turn's request was built when the store held the first
+        // three messages (its own reply is appended after the phase): it
+        // equals a full rebuild of that prefix exactly (contract 068).
+        let store = loop_.messages();
+        assert_eq!(store.len(), 4);
+        let rebuilt = serde_json::to_string(&store[..3]).expect("rebuild serializes");
+        assert_eq!(
+            second, rebuilt,
+            "no stale tail from the first turn leaks in"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_successful_turn_does_not_grow_last_events() {
+        // last_events is the error-path view: a successful turn after a failed
+        // one does not replace the retained failure events (contract 068).
+        #[derive(Debug)]
+        struct FailThenOk {
+            inner: Arc<super::ScriptedProvider>,
+            failed: std::sync::atomic::AtomicBool,
+        }
+        impl Provider for FailThenOk {
+            fn capability(&self) -> &shadow_provider::ProviderCapability {
+                self.inner.capability()
+            }
+            fn model(&self) -> &str {
+                self.inner.model()
+            }
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn stream_chat(
+                &self,
+                request: ChatRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+                let first = !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst);
+                let inner = Arc::clone(&self.inner);
+                Box::pin(async move {
+                    if first {
+                        return Err(ProviderError::Upstream {
+                            status: 500,
+                            message: "fails first".to_owned(),
+                        });
+                    }
+                    inner.stream_chat(request).await
+                })
+            }
+        }
+        let (cwd, _guard) = temp_cwd();
+        let inner = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("recovered")]],
+        ));
+        let provider = Arc::new(FailThenOk {
+            inner,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect_err("first turn fails");
+        let failed_len = loop_.last_events().len();
+        assert!(failed_len > 0, "failed turn retains its events");
+        loop_.inject("again").expect("injects");
+        loop_.run_turn().await.expect("second turn succeeds");
+        assert_eq!(
+            loop_.last_events().len(),
+            failed_len,
+            "a successful turn does not grow last_events"
+        );
+        assert!(
+            !loop_.last_events().iter().any(
+                |e| matches!(&e.kind, EventKind::TextDelta { text, .. } if text == "recovered")
+            ),
+            "the successful turn's deltas are not retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_turn_last_events_contains_error() {
+        // A failed turn's terminal error event is retained in last_events for
+        // callers to record or audit (contract 068 regression).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::failing(
+            "deepseek-v4-flash",
+            "boom",
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect_err("turn fails");
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "provider"
+            )),
+            "the error event is retained for the error-path readers"
         );
     }
 }

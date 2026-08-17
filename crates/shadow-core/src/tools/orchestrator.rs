@@ -8,15 +8,14 @@
 //! - **Executor**: runs the tool itself.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use shadow_protocol::ToolResultRef;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::{
-    AGGREGATE_LIMIT_CHARS, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolCallOutcome, ToolCallRequest,
-    ToolContext, ToolRegistry, materialize_result_limited,
+    AGGREGATE_LIMIT_CHARS, InterruptBehavior, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolCallOutcome,
+    ToolCallRequest, ToolContext, ToolError, ToolOutput, ToolRegistry, materialize_result_counted,
 };
 
 /// Maximum concurrent read-only tool executions per batch (contract 043): the
@@ -86,13 +85,16 @@ impl ToolOrchestrator {
                             call.tool_name
                         )),
                         budget_kind: "error".to_owned(),
+                        result_chars: None,
                     });
                 }
                 Some(tool) => resolved.push((call, tool)),
             }
         }
         // Iterate the batch in `original_order`: read-only runs are grouped
-        // into parallel segments, each state-changing call is a barrier.
+        // into parallel segments, each state-changing call is a barrier. A
+        // Block tool is never part of a parallel segment: it must block later
+        // calls until it resolves (contract 067).
         resolved.sort_by_key(|(call, _)| call.original_order);
         let semaphore = Arc::new(Semaphore::new(PARALLEL_LIMIT));
         let mut index = 0usize;
@@ -100,6 +102,8 @@ impl ToolOrchestrator {
             let mut segment_end = index;
             while segment_end < resolved.len()
                 && resolved[segment_end].1.definition().is_concurrency_safe
+                && resolved[segment_end].1.definition().interrupt_behavior
+                    != InterruptBehavior::Block
             {
                 segment_end += 1;
             }
@@ -115,18 +119,16 @@ impl ToolOrchestrator {
                 index = segment_end;
             }
             if index < resolved.len() {
-                // One state-changing call, guarded against panics so a buggy
-                // tool cannot tear down the whole turn (contract 043).
+                // One state-changing / Block call, guarded against panics so a
+                // buggy tool cannot tear down the whole turn (contract 043).
                 let (call, tool) = resolved[index].clone();
                 let order = call.original_order;
                 let call_id = call.call_id.clone();
                 let mut join = JoinSet::new();
-                let timeout = ctx.timeout;
                 join.spawn(run_one(
                     tool,
                     Arc::clone(&ctx),
                     call,
-                    timeout,
                     limits.single_result_chars,
                 ));
                 let outcome = match join.join_next().await {
@@ -166,12 +168,11 @@ async fn run_parallel_segment(
             .await
             .expect("semaphore never closed");
         let ctx = Arc::clone(&ctx);
-        let timeout = ctx.timeout;
         let call = call.clone();
         let tool = Arc::clone(tool);
         join.spawn(async move {
             let _permit = permit;
-            let ordered = run_one(tool, ctx, call, timeout, single_limit).await;
+            let ordered = run_one(tool, ctx, call, single_limit).await;
             (ordered.original_order, ordered.outcome)
         });
     }
@@ -195,6 +196,7 @@ fn panicked_outcome(call_id: String) -> ToolCallOutcome {
         ok: false,
         reference: ToolResultRef::Inline("tool panicked".to_owned()),
         budget_kind: "error".to_owned(),
+        result_chars: None,
     }
 }
 
@@ -204,19 +206,67 @@ struct OrderedOutcome {
     outcome: ToolCallOutcome,
 }
 
-/// Runs one tool call with a timeout and result budgeting.
+/// Runs one tool call with result budgeting. The per-call timeout applies only
+/// to `Cancel` tools: on expiry the future is dropped and a `tool timed out`
+/// error is backfilled. A `Block` tool runs to completion — no per-call
+/// timeout is applied, because tearing its future mid-flight would leave its
+/// side effect half-done and lose the real result; the full-turn timeout in
+/// `drive_turn` still bounds the overall budget, and the serial path already
+/// makes later calls wait (contract 067).
 async fn run_one(
     tool: Arc<dyn Tool>,
     ctx: Arc<ToolContext>,
     call: ToolCallRequest,
-    timeout: Duration,
     single_limit: usize,
 ) -> OrderedOutcome {
     let original_order = call.original_order;
     let call_id = call.call_id;
-    let executed = tokio::time::timeout(timeout, tool.run(ctx.as_ref(), call.arguments)).await;
-    let outcome = match executed {
-        Ok(Ok(output)) => {
+    let outcome = if tool.definition().interrupt_behavior == InterruptBehavior::Block {
+        finish_outcome(
+            tool.as_ref(),
+            ctx.as_ref(),
+            &call_id,
+            tool.run(ctx.as_ref(), call.arguments).await,
+            single_limit,
+        )
+    } else {
+        match tokio::time::timeout(ctx.timeout, tool.run(ctx.as_ref(), call.arguments)).await {
+            Ok(executed) => finish_outcome(
+                tool.as_ref(),
+                ctx.as_ref(),
+                &call_id,
+                executed,
+                single_limit,
+            ),
+            Err(_) => ToolCallOutcome {
+                call_id: call_id.clone(),
+                ok: false,
+                reference: ToolResultRef::Inline("tool timed out".to_owned()),
+                budget_kind: "error".to_owned(),
+                result_chars: None,
+            },
+        }
+    };
+    OrderedOutcome {
+        original_order,
+        outcome,
+    }
+}
+
+/// Converts an executed tool result into an outcome, applying the contract-033
+/// sanitize chokepoint for external-output tools and the single-result spill
+/// budget. The result's character count is captured here (the same value the
+/// spill decision used) so the aggregate budget meters from memory instead of
+/// re-reading the spill file (contract 068).
+fn finish_outcome(
+    tool: &dyn Tool,
+    ctx: &ToolContext,
+    call_id: &str,
+    executed: Result<ToolOutput, ToolError>,
+    single_limit: usize,
+) -> ToolCallOutcome {
+    match executed {
+        Ok(output) => {
             // Contract-033 chokepoint: results of tools that declare
             // external output are sanitized here, at the single dispatch
             // boundary every tool result passes through — an
@@ -231,51 +281,47 @@ async fn run_one(
             } else {
                 output.text
             };
-            match materialize_result_limited(&ctx.spill_dir, &call_id, &text, single_limit) {
-                Ok(reference) => {
+            match materialize_result_counted(&ctx.spill_dir, call_id, &text, single_limit) {
+                Ok((reference, result_chars)) => {
                     let budget_kind = if reference.is_spilled() {
                         "spilled".to_owned()
                     } else {
                         "inline".to_owned()
                     };
                     ToolCallOutcome {
-                        call_id: call_id.clone(),
+                        call_id: call_id.to_owned(),
                         ok: !output.is_error,
                         reference,
                         budget_kind,
+                        result_chars: Some(result_chars),
                     }
                 }
                 Err(e) => ToolCallOutcome {
-                    call_id: call_id.clone(),
+                    call_id: call_id.to_owned(),
                     ok: false,
                     reference: ToolResultRef::Inline(format!("spill failed: {e}")),
                     budget_kind: "error".to_owned(),
+                    result_chars: None,
                 },
             }
         }
-        Ok(Err(error)) => ToolCallOutcome {
-            call_id: call_id.clone(),
+        Err(error) => ToolCallOutcome {
+            call_id: call_id.to_owned(),
             ok: false,
             reference: ToolResultRef::Inline(error.to_string()),
             budget_kind: "error".to_owned(),
+            result_chars: None,
         },
-        Err(_) => ToolCallOutcome {
-            call_id: call_id.clone(),
-            ok: false,
-            reference: ToolResultRef::Inline("tool timed out".to_owned()),
-            budget_kind: "error".to_owned(),
-        },
-    };
-    OrderedOutcome {
-        original_order,
-        outcome,
     }
 }
 
 /// Enforces the per-turn aggregate budget: later results are degraded once the
 /// running total exceeds `limit`. Both inlined text and spilled result bytes
 /// count toward the cap, so a batch of oversized (spilled) results cannot
-/// escape the budget (contract 043).
+/// escape the budget (contract 043). Spilled results are metered from the
+/// count captured at materialize time — never by re-reading the spill file —
+/// so the meter stays correct even if the spill file was already cleaned up
+/// (contract 068).
 fn apply_aggregate_budget(
     mut outcomes: Vec<ToolCallOutcome>,
     limit: usize,
@@ -288,8 +334,13 @@ fn apply_aggregate_budget(
             continue;
         }
         let size = match &outcome.reference {
-            ToolResultRef::Inline(text) => Some(text.chars().count()),
-            ToolResultRef::Spilled { path } => spilled_bytes(path),
+            ToolResultRef::Inline(text) => {
+                Some(outcome.result_chars.unwrap_or_else(|| text.chars().count()))
+            }
+            // The carried count is authoritative; without it (an outcome built
+            // outside the orchestrator with no result text) the spill is not
+            // metered rather than triggering a disk read.
+            ToolResultRef::Spilled { .. } => outcome.result_chars,
         };
         if let Some(size) = size {
             total += size;
@@ -307,68 +358,6 @@ fn degrade(outcome: &mut ToolCallOutcome) {
     outcome.ok = false;
     outcome.reference = ToolResultRef::Inline("aggregate budget exceeded (degraded)".to_owned());
     "aggregate_degraded".clone_into(&mut outcome.budget_kind);
-}
-
-/// The character count of a spilled result, parsed back from its `file://`
-/// preview path — the same unit the inline path counts, so the aggregate
-/// budget meters inline and spilled results identically (contract 052).
-/// `None` when the file is gone or the URL is unparsable.
-fn spilled_bytes(path_url: &str) -> Option<usize> {
-    let path = spill_path_from_url(path_url)?;
-    let bytes = std::fs::read(path).ok()?;
-    Some(String::from_utf8_lossy(&bytes).chars().count())
-}
-
-/// Resolves a `file://` spill URL to a filesystem path, percent-decoding the
-/// URL-significant characters `file_url` encodes (`%20`/`%23`/`%25`/`%3F`) so
-/// an encoded spill path is found again instead of being skipped (contract
-/// 052). On Windows the `/C:/…` form loses one leading slash to recover the
-/// drive path, while the leading slash is kept on unix.
-fn spill_path_from_url(path_url: &str) -> Option<std::path::PathBuf> {
-    let raw = path_url.strip_prefix("file://")?;
-    let decoded = percent_decode(raw);
-    // On Windows the `file:///C:/…` form has a leading slash before the drive
-    // letter; drop it on the decoded bytes.
-    let path: &[u8] = if decoded.len() >= 3 && decoded.get(1) == Some(&b':') {
-        decoded.strip_prefix(b"/").unwrap_or(&decoded)
-    } else {
-        &decoded
-    };
-    Some(std::path::PathBuf::from(
-        String::from_utf8_lossy(path).into_owned(),
-    ))
-}
-
-/// Percent-decodes `%XX` sequences (`%20`/`%23`/`%25`/`%3F` and any other
-/// escaped byte); non-escaped bytes pass through unchanged.
-fn percent_decode(encoded: &str) -> Vec<u8> {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push(hi * 16 + lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-/// The hexadecimal value of an ASCII hex digit.
-#[must_use]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -698,6 +687,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_interrupt_timeout_aborts() {
+        // A `Cancel` tool is subject to the per-call timeout: on expiry the
+        // future is dropped and `tool timed out` is backfilled (contract 067).
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(SlowTool {
             def: ToolDefinition {
@@ -705,7 +696,7 @@ mod tests {
                 description: String::new(),
                 input_schema: serde_json::json!({}),
                 is_concurrency_safe: false,
-                interrupt_behavior: InterruptBehavior::Block,
+                interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
             },
         }));
@@ -888,13 +879,15 @@ mod tests {
             ok: true,
             reference,
             budget_kind: "spilled".to_owned(),
+            result_chars: Some(text.chars().count()),
         };
-        // A 30K cap is under the ~50K spill: if the encoded path were not
-        // counted the outcome would survive; counting it degrades it.
+        // A 30K cap is under the ~50K spill: the carried count meters the
+        // spill from memory (the encoded path no longer needs decoding) and
+        // degrades the outcome (contract 068).
         let result = super::apply_aggregate_budget(vec![outcome], 30_000);
         assert_eq!(
             result[0].budget_kind, "aggregate_degraded",
-            "the percent-encoded spill counts toward the aggregate cap"
+            "the spilled result counts toward the aggregate cap"
         );
     }
 
@@ -912,6 +905,7 @@ mod tests {
             ok: true,
             reference: ToolResultRef::Inline(text.clone()),
             budget_kind: "inline".to_owned(),
+            result_chars: Some(text.chars().count()),
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -921,6 +915,7 @@ mod tests {
             ok: true,
             reference,
             budget_kind: "spilled".to_owned(),
+            result_chars: Some(text.chars().count()),
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1021,6 +1016,352 @@ mod tests {
         assert!(
             !guarded_path.exists(),
             "temp ctx directory is cleaned after the test"
+        );
+    }
+
+    // --- shadow-067: InterruptBehavior consumed by the orchestrator ---
+
+    /// A slow tool that records its start and finish instants into shared
+    /// atomics, so Block-serialization order can be asserted (contract 067).
+    #[derive(Debug)]
+    struct TimedSlowTool {
+        def: ToolDefinition,
+        start: Arc<std::sync::atomic::AtomicU64>,
+        finish: Arc<std::sync::atomic::AtomicU64>,
+        delay_ms: u64,
+    }
+
+    impl TimedSlowTool {
+        #[allow(
+            clippy::new_ret_no_self,
+            reason = "test helper returns the dyn Tool directly"
+        )]
+        fn new(
+            name: &str,
+            behavior: InterruptBehavior,
+            delay_ms: u64,
+            start: Arc<std::sync::atomic::AtomicU64>,
+            finish: Arc<std::sync::atomic::AtomicU64>,
+        ) -> Arc<dyn Tool> {
+            Arc::new(Self {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: behavior,
+                    external_output: false,
+                },
+                start,
+                finish,
+                delay_ms,
+            })
+        }
+    }
+
+    impl Tool for TimedSlowTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.def
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            let start = Arc::clone(&self.start);
+            let finish = Arc::clone(&self.finish);
+            let delay = self.delay_ms;
+            Box::pin(async move {
+                start.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                finish.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+                Ok(ToolOutput::ok("done"))
+            })
+        }
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_millis() as u64
+    }
+
+    #[tokio::test]
+    async fn test_block_vs_cancel_behavior_difference() {
+        // The same slow tool with Block vs Cancel yields different outcomes:
+        // Block returns the real result, Cancel returns `tool timed out` —
+        // proving interrupt_behavior is consumed by the execution path, not
+        // just structurally present (contract 067).
+        let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "b",
+            InterruptBehavior::Block,
+            60,
+            Arc::clone(&start),
+            Arc::clone(&finish),
+        ));
+        registry.register(TimedSlowTool::new(
+            "c",
+            InterruptBehavior::Cancel,
+            60,
+            Arc::clone(&start),
+            Arc::clone(&finish),
+        ));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (mut ctx, _guard) = temp_ctx();
+        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        let block_outcome = orchestrator
+            .execute(Arc::clone(&ctx), vec![call(0, "cb", "b")])
+            .await;
+        let cancel_outcome = orchestrator.execute(ctx, vec![call(0, "cc", "c")]).await;
+        assert!(block_outcome[0].ok, "Block tool returns its real result");
+        assert!(
+            block_outcome[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("done")),
+            "Block result is the tool output, not a timeout"
+        );
+        assert!(!cancel_outcome[0].ok, "Cancel tool times out");
+        assert!(
+            cancel_outcome[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("timed out")),
+            "Cancel backfills tool timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_block_tool_runs_to_completion_on_slow() {
+        // A Block tool whose duration exceeds the per-call timeout still
+        // returns its real output — no timeout is applied (contract 067).
+        let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "slow",
+            InterruptBehavior::Block,
+            60,
+            start,
+            finish,
+        ));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (mut ctx, _guard) = temp_ctx();
+        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
+        assert!(
+            outcomes[0].ok,
+            "Block tool completes past the per-call timeout"
+        );
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("done")),
+            "Block returns the real result"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_tool_times_out_on_slow() {
+        // The same slow tool with Cancel keeps the per-call timeout (contract
+        // 067).
+        let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "slow",
+            InterruptBehavior::Cancel,
+            60,
+            start,
+            finish,
+        ));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (mut ctx, _guard) = temp_ctx();
+        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "slow")]).await;
+        assert!(!outcomes[0].ok, "Cancel tool times out");
+        assert!(
+            outcomes[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("timed out")),
+            "Cancel backfills tool timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_block_tool_blocks_subsequent_calls() {
+        // A Block tool resolves before the following call starts: the second
+        // call's start is not earlier than the first call's finish (contract
+        // 067).
+        let start_b = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish_b = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let start_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "block",
+            InterruptBehavior::Block,
+            40,
+            Arc::clone(&start_b),
+            Arc::clone(&finish_b),
+        ));
+        registry.register(TimedSlowTool::new(
+            "after",
+            InterruptBehavior::Cancel,
+            1,
+            Arc::clone(&start_a),
+            Arc::clone(&finish_a),
+        ));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator
+            .execute(ctx, vec![call(0, "c0", "block"), call(1, "c1", "after")])
+            .await;
+        assert!(outcomes[0].ok && outcomes[1].ok, "both calls complete");
+        assert!(
+            start_a.load(std::sync::atomic::Ordering::SeqCst)
+                >= finish_b.load(std::sync::atomic::Ordering::SeqCst),
+            "the following call starts only after the Block tool resolves"
+        );
+    }
+
+    #[test]
+    fn test_tool_definition_fields_all_consumed() {
+        // Every ToolDefinition field must be read somewhere on the execution
+        // path — a field present but unread is a dead contract surface
+        // (contract 067, structural guard). The schema-facing fields are read
+        // in tools/mod.rs; the execution fields are read in this orchestrator.
+        let mod_src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools/mod.rs"))
+                .expect("tools/mod.rs readable");
+        let orch_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/tools/orchestrator.rs"
+        ))
+        .expect("orchestrator readable");
+        let source = format!("{mod_src}\n{orch_src}");
+        for (field, needle) in [
+            ("name", "definition().name"),
+            ("description", "definition().description"),
+            ("input_schema", "definition().input_schema"),
+            ("is_concurrency_safe", "definition().is_concurrency_safe"),
+            ("interrupt_behavior", "definition().interrupt_behavior"),
+            ("external_output", "definition().external_output"),
+        ] {
+            assert!(
+                source.contains(needle),
+                "ToolDefinition.{field} is read on the execution path"
+            );
+        }
+    }
+
+    // --- shadow-068: aggregate budget meters spills from memory ---
+
+    /// Extracts the body (braces matched) of the first `fn <name>(` in
+    /// `source`, for structural guards over the production code.
+    fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let marker = format!("fn {name}(");
+        let head = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("fn {name} present in source"));
+        let open = source[head..]
+            .find('{')
+            .unwrap_or_else(|| panic!("fn {name} has a body"))
+            + head;
+        let mut depth = 0usize;
+        for (offset, byte) in source[open..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..=(open + offset)];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("fn {name} braces unbalanced");
+    }
+
+    #[test]
+    fn test_aggregate_budget_no_disk_read() {
+        // The aggregate meter must never re-read a spill file: counting comes
+        // from the outcome's carried char count (contract 068, structural).
+        let orch_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/tools/orchestrator.rs"
+        ))
+        .expect("orchestrator readable");
+        let body = fn_body(&orch_src, "apply_aggregate_budget");
+        assert!(
+            !body.contains("std::fs::read") && !body.contains("spilled_bytes"),
+            "apply_aggregate_budget must not re-read spill files"
+        );
+    }
+
+    #[test]
+    fn test_spilled_bytes_counted_without_reading_file() {
+        // A spilled result whose spill file is deleted before the aggregate
+        // budget runs is still metered by its carried count (contract 068).
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let spill = guard.path().join("spill");
+        let big = "z".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let reference = crate::tools::materialize_result_limited(
+            &spill,
+            "gone",
+            &big,
+            crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+        )
+        .expect("spills");
+        assert!(reference.is_spilled(), "oversized result spills");
+        // Delete the spill file: the meter must not need it.
+        let spill_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&spill)
+            .expect("spill dir exists")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(spill_paths.len(), 1, "one spill file written");
+        std::fs::remove_file(&spill_paths[0]).expect("spill file removed");
+        let outcome = ToolCallOutcome {
+            call_id: "gone".to_owned(),
+            ok: true,
+            reference,
+            budget_kind: "spilled".to_owned(),
+            result_chars: Some(big.chars().count()),
+        };
+        // A 10K cap is far under the ~50K spill: the carried count meters the
+        // spill even though its file is already gone (contract 068).
+        let result = super::apply_aggregate_budget(vec![outcome], 10_000);
+        assert_eq!(
+            result[0].budget_kind, "aggregate_degraded",
+            "spill metered from memory after its file is deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spilled_count_matches_char_count() {
+        // The carried count is the text's char count, not its byte count: a
+        // CJK spill of N chars carries N, not 3×N UTF-8 bytes (contract 068).
+        let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let text = "中".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
+        let mut registry = ToolRegistry::new();
+        registry.register(read_tool("cjk", &text, concurrent, max));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (ctx, _guard) = temp_ctx();
+        let outcomes = orchestrator.execute(ctx, vec![call(0, "c0", "cjk")]).await;
+        assert!(outcomes[0].reference.is_spilled(), "CJK text spills");
+        assert_eq!(
+            outcomes[0].result_chars,
+            Some(text.chars().count()),
+            "carried count is chars (3 bytes each), not bytes"
         );
     }
 }

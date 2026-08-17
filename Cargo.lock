@@ -2818,6 +2818,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "shadow-commands",
  "shadow-config",
  "shadow-contract",
  "shadow-core",

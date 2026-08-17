@@ -169,26 +169,15 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// A [`SummaryGenerator`] that truncates the conversation inline (no fork);
-/// a deterministic test double — the production generator is the fork
-/// subagent (contract 026/027 integration).
-#[cfg(test)]
+/// A [`SummaryGenerator`] that truncates the conversation inline (no fork):
+/// the production default for the explicit `/compact` path (contract 066).
+/// Deterministic, provider-free and dependency-free, so the compaction driver
+/// is reachable without wiring a fork subagent (the fork generator remains
+/// the 027 evolution).
 #[derive(Debug, Default)]
-pub(crate) struct TruncatingGenerator;
+pub struct TruncatingGenerator;
 
-#[cfg(test)]
 impl SummaryGenerator for TruncatingGenerator {
-    // The test double STANDS IN for the fork subagent (contract 026/027
-    // integration): it declares the fork's prefix-sharing and anti-pollution
-    // flags explicitly rather than inheriting defaults.
-    fn skip_cache_write(&self) -> bool {
-        true
-    }
-
-    fn shares_parent_prefix(&self) -> bool {
-        true
-    }
-
     fn generate(
         &self,
         messages: &[ChatMessage],
@@ -239,6 +228,15 @@ impl Compactor {
     pub fn with_clock(mut self, clock: Arc<dyn crate::agent::Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Builds a compactor with the production truncating generator
+    /// ([`TruncatingGenerator`]) over the default context budget — the
+    /// `/compact` production path (contract 066). The window matches
+    /// [`crate::agent::AgentLoop::new`]'s default manager (128K).
+    #[must_use]
+    pub fn default_truncating() -> Self {
+        Self::new(ContextBudget::new(128_000), Arc::new(TruncatingGenerator))
     }
 
     /// True when `used_tokens` has reached the auto-compaction threshold.

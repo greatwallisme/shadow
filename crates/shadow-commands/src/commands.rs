@@ -67,6 +67,10 @@ pub enum Builtin {
     Status,
     /// `/help`: list the registered command names.
     Help,
+    /// `/compact`: run one explicit compaction round over the live session
+    /// (contract 066). The dispatcher routes to the host's compaction path;
+    /// the command layer itself holds no compaction logic.
+    Compact,
 }
 
 /// A slash-command dispatcher with built-ins and layered registrations.
@@ -82,6 +86,7 @@ impl CommandDispatcher {
         let mut dispatcher = Self::default();
         dispatcher.register("status", Command::Builtin(Builtin::Status));
         dispatcher.register("help", Command::Builtin(Builtin::Help));
+        dispatcher.register("compact", Command::Builtin(Builtin::Compact));
         dispatcher
     }
 
@@ -162,6 +167,13 @@ impl CommandDispatcher {
                 let names = self.names().collect::<Vec<_>>().join(", ");
                 CommandResult::Output(format!("commands: {names}"))
             }
+            // The compaction round itself is host-driven (the host owns the
+            // AgentLoop and session store); dispatch acknowledges routing so
+            // the interactive / rpc entry points can run their compaction
+            // path on seeing this builtin (contract 066).
+            Builtin::Compact => CommandResult::Output(
+                "compact: session compaction triggered (contract 066)".to_owned(),
+            ),
         }
     }
 }

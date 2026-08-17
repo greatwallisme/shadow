@@ -313,6 +313,11 @@ pub struct ToolCallOutcome {
     /// Inline text, or `file://` preview path when spilled.
     pub reference: shadow_protocol::ToolResultRef,
     pub budget_kind: String,
+    /// The character count of the result text, captured at materialize time.
+    /// In-memory only — never serialized — so the aggregate budget meters a
+    /// spilled result from memory instead of re-reading the spill file
+    /// (contract 068). `None` for outcomes without result text (errors).
+    pub result_chars: Option<usize>,
 }
 
 /// Default single-result spill threshold (contract 006).
@@ -387,13 +392,33 @@ pub fn materialize_result_limited(
     text: &str,
     limit: usize,
 ) -> std::io::Result<shadow_protocol::ToolResultRef> {
-    if text.chars().count() <= limit {
-        return Ok(shadow_protocol::ToolResultRef::Inline(text.to_owned()));
+    Ok(materialize_result_counted(spill_dir, call_id, text, limit)?.0)
+}
+
+/// Like [`materialize_result_limited`] but also returns the character count of
+/// `text` — the same value the spill decision used — so the aggregate budget
+/// can meter a spilled result from memory instead of re-reading the spill
+/// file (contract 068).
+pub fn materialize_result_counted(
+    spill_dir: &std::path::Path,
+    call_id: &str,
+    text: &str,
+    limit: usize,
+) -> std::io::Result<(shadow_protocol::ToolResultRef, usize)> {
+    let chars = text.chars().count();
+    if chars <= limit {
+        return Ok((
+            shadow_protocol::ToolResultRef::Inline(text.to_owned()),
+            chars,
+        ));
     }
     let path = spill_result(spill_dir, call_id, text)?;
-    Ok(shadow_protocol::ToolResultRef::Spilled {
-        path: file_url(&path),
-    })
+    Ok((
+        shadow_protocol::ToolResultRef::Spilled {
+            path: file_url(&path),
+        },
+        chars,
+    ))
 }
 
 /// Renders an absolute `file://` URL for a path on any platform.

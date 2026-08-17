@@ -284,6 +284,25 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
             agent.reset();
             Ok(json!({ "ok": true }))
         }
+        // The rpc mode owns no session store (request-stream driven, the
+        // documented exemption from prompt-persistence symmetry, contract
+        // 065), so `/compact` here runs the compaction round without session
+        // fork or event persistence — the conversation compacts in memory
+        // (contract 066).
+        "agent.compact" => {
+            let compactor = shadow_core::compaction::Compactor::default_truncating();
+            match agent
+                .compact_session(
+                    &compactor,
+                    &shadow_core::compaction::FileState::default(),
+                    None,
+                )
+                .await
+            {
+                Ok(events) => Ok(json!({ "ok": true, "events": events })),
+                Err(e) => Err(e.to_string()),
+            }
+        }
         other => Err(format!("unknown method: {other}")),
     };
 

@@ -21,6 +21,9 @@ pub const STEADY_STATE_THRESHOLD: f64 = 0.99;
 pub const ALERT_DROP_POINTS: f64 = 0.05;
 /// A cache break must also lose at least this many absolute hit tokens.
 pub const ALERT_ABS_TOKENS: u64 = 2_000;
+/// The rolling-window cap on recorded turns (contract 068): long sessions
+/// evict the oldest records instead of growing the window without bound.
+pub const CACHE_WINDOW_MAX: usize = 1_000;
 /// Time gap above which a break is attributed to an idle interval.
 const IDLE_GAP: Duration = Duration::seconds(5 * 60);
 /// Time gap above which a break is attributed to a server-side TTL expiry.
@@ -140,7 +143,9 @@ impl CacheDiagnostics {
         Self::default()
     }
 
-    /// Appends one turn's usage to the rolling window.
+    /// Appends one turn's usage to the rolling window. The window is bounded
+    /// by [`CACHE_WINDOW_MAX`]: the oldest records are evicted so a long
+    /// session does not grow memory without limit (contract 068).
     pub fn record(&mut self, mut usage: TurnUsage) {
         if let Some(expected) = self.post_compact_pending.take() {
             // Consume the exclusion only when the fingerprint matches the
@@ -153,6 +158,10 @@ impl CacheDiagnostics {
             }
         }
         self.records.push(usage);
+        let overflow = self.records.len().saturating_sub(CACHE_WINDOW_MAX);
+        if overflow > 0 {
+            self.records.drain(..overflow);
+        }
     }
 
     /// The recorded turns in append order.
@@ -730,6 +739,61 @@ mod tests {
         assert!(
             !non_test.contains("byte-identical"),
             "doc does not claim byte equality"
+        );
+    }
+    #[test]
+    fn test_diagnostics_records_bounded() {
+        // The rolling window is bounded by CACHE_WINDOW_MAX: recording past
+        // the cap evicts the oldest turns instead of growing without limit
+        // (contract 068).
+        let mut diagnostics = CacheDiagnostics::new();
+        let total = super::CACHE_WINDOW_MAX + 250;
+        for i in 0..total {
+            diagnostics.record(steady_turn(
+                &format!("turn-{i}"),
+                1_000,
+                0,
+                fixed_at(i as i64),
+            ));
+        }
+        assert_eq!(
+            diagnostics.records().len(),
+            super::CACHE_WINDOW_MAX,
+            "records cap at the window bound"
+        );
+        // The oldest records were evicted, the newest retained.
+        assert_eq!(
+            diagnostics.records().first().expect("newest kept").turn_id,
+            "turn-250"
+        );
+        assert_eq!(
+            diagnostics.records().last().expect("latest kept").turn_id,
+            format!("turn-{}", total - 1)
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_window_rate_and_break_correct() {
+        // Within the window the steady-state rate and break attribution are
+        // unchanged by bounding: steady turns rate high, a big miss still
+        // alerts and attributes server-side (contract 068).
+        let mut diagnostics = CacheDiagnostics::new();
+        for i in 0..8 {
+            diagnostics.record(steady_turn(&format!("s{i}"), 99_000, 1_000, fixed_at(i)));
+        }
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(
+            rate >= STEADY_STATE_THRESHOLD,
+            "window rate correct: {rate}"
+        );
+        diagnostics.record(steady_turn("miss", 0, 100_000, fixed_at(3_600)));
+        let alert = diagnostics
+            .detect_cache_break()
+            .expect("break detected in window");
+        assert_eq!(
+            alert.cause,
+            CacheBreakCause::IdleGap,
+            "gap attribution still works"
         );
     }
 }

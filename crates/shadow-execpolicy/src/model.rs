@@ -198,11 +198,14 @@ impl PermissionModel {
     /// verdict, used when a caller needs to distinguish ask from deny).
     #[must_use]
     pub fn evaluate_raw(&self, command: &str) -> PermissionVerdict {
+        // One split per evaluation: every judgement path below reuses the same
+        // segment set instead of re-scanning the command (contract 069).
+        let segments = split_segments(command);
         // Explicit deny rules win first. A deny prefix also applies at any
         // command boundary (after a control operator), so `git status; rm x`
         // is denied by a `rm` rule rather than routed around it (whole-command
         // discipline on the deny layer, contract 052).
-        if self.deny_anywhere(command) {
+        if self.deny_anywhere(&segments) {
             return PermissionVerdict {
                 decision: Decision::Deny,
                 kind: kind_of(command, &self.network),
@@ -214,7 +217,7 @@ impl PermissionModel {
         // parameter) is demoted out of Allow and falls through to the network
         // rules / heuristic below (contract 052).
         if (self.rules.matches_allow(command) || self.allowlist_matches(command))
-            && !is_chained_destructive(command)
+            && !is_chained_destructive(command, &segments)
         {
             return PermissionVerdict {
                 decision: Decision::Allow,
@@ -237,7 +240,7 @@ impl PermissionModel {
                 kind: PermissionKind::Network,
             };
         }
-        match self.classify(command) {
+        match self.classify_segments(command, &segments) {
             Classification::Safe => PermissionVerdict {
                 decision: Decision::Allow,
                 kind: kind_of(command, &self.network),
@@ -258,8 +261,8 @@ impl PermissionModel {
     /// True when an explicit deny prefix matches the command start or any
     /// segment after a shell control operator.
     #[must_use]
-    fn deny_anywhere(&self, command: &str) -> bool {
-        split_segments(command)
+    fn deny_anywhere(&self, segments: &[&str]) -> bool {
+        segments
             .iter()
             .any(|segment| self.rules.matches_deny(segment))
     }
@@ -267,9 +270,17 @@ impl PermissionModel {
     /// Classifies a command heuristically.
     #[must_use]
     pub fn classify(&self, command: &str) -> Classification {
+        self.classify_segments(command, &split_segments(command))
+    }
+
+    /// The heuristic classification with a precomputed segment set (so a
+    /// caller that already split the command does not re-split it — contract
+    /// 069).
+    #[must_use]
+    fn classify_segments(&self, command: &str, segments: &[&str]) -> Classification {
         if self.dangerous.iter().any(|re| re.is_match(command)) {
             Classification::Dangerous
-        } else if self.is_safe(command) {
+        } else if self.is_safe(command, segments) {
             Classification::Safe
         } else {
             Classification::Unknown
@@ -279,13 +290,14 @@ impl PermissionModel {
     /// True when the whole command is a single known-safe invocation.
     ///
     /// A safe command must not be chained or piped: a shell control operator
-    /// (`;` `|` `&` newline `$(` backtick) after the safe verb means the
-    /// command can do more than the safe pattern describes and is not trusted
-    /// (contract 042). `find` with a destructive action and `git … --output=`
-    /// (a write parameter on a read-only verb) are likewise demoted.
+    /// (`;` `|` `&` newline `$(` backtick `<(` `>(`) after the safe verb means
+    /// the command can do more than the safe pattern describes and is not
+    /// trusted (contract 042). `find` with a destructive action and
+    /// `git … --output=` (a write parameter on a read-only verb) are likewise
+    /// demoted.
     #[must_use]
-    fn is_safe(&self, command: &str) -> bool {
-        if contains_control_operator(command) {
+    fn is_safe(&self, command: &str, segments: &[&str]) -> bool {
+        if segments.len() > 1 {
             return false;
         }
         if find_destructive(command) || git_write_flag(command) {
@@ -350,6 +362,9 @@ fn kind_of(command: &str, network: &[Regex]) -> PermissionKind {
 
 /// True when the command contains a shell control operator that can chain a
 /// second command (`;` `|` `&` newline command substitution or backtick).
+/// Kept as a standalone probe for tests; production judgement paths consume
+/// the precomputed segment set instead of re-splitting (contract 069).
+///
 /// A "safe" verb followed by such an operator can execute destructive work, so
 /// the whole command is not safe (contract 042). Redirections (`>` `>>`) are
 /// deliberately excluded: they are classified separately by the dangerous
@@ -357,6 +372,7 @@ fn kind_of(command: &str, network: &[Regex]) -> PermissionKind {
 ///
 /// Operators inside single/double quotes are data (`grep ';' /etc/passwd`)
 /// and never split the command (contract 052).
+#[cfg(test)]
 #[must_use]
 fn contains_control_operator(command: &str) -> bool {
     split_segments(command).len() > 1
@@ -365,19 +381,23 @@ fn contains_control_operator(command: &str) -> bool {
 /// True when the whole command chains destructive work after an allowed
 /// prefix — a control operator, a `find` write action or a `git` write
 /// parameter. A matched allow rule / allowlist entry cannot auto-allow such a
-/// command (contract 052).
+/// command (contract 052). The segment set is precomputed by the caller so no
+/// judgement path re-splits the command (contract 069).
 #[must_use]
-fn is_chained_destructive(command: &str) -> bool {
-    contains_control_operator(command) || find_destructive(command) || git_write_flag(command)
+fn is_chained_destructive(command: &str, segments: &[&str]) -> bool {
+    segments.len() > 1 || find_destructive(command) || git_write_flag(command)
 }
 
 /// True when `bytes[i]` begins a shell control operator (`;` `|` `&` newline
-/// backtick, or the two-byte `$(` command substitution).
+/// backtick, the two-byte `$(` command substitution, or the process
+/// substitutions `<(` / `>(`). A `<` / `>` begins a process substitution only
+/// when the byte immediately after is `(` with no whitespace; a redirect
+/// (`> file`, `2> file`, `> (x)`) is not an operator and never splits.
 #[must_use]
 fn is_control_byte(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
         b';' | b'|' | b'&' | b'\n' | b'`' => true,
-        b'$' => bytes.get(i + 1) == Some(&b'('),
+        b'$' | b'<' | b'>' => bytes.get(i + 1) == Some(&b'('),
         _ => false,
     }
 }
@@ -386,6 +406,9 @@ fn is_control_byte(bytes: &[u8], i: usize) -> bool {
 /// Inside double quotes these still execute under POSIX shell, so they split
 /// even there; inside single quotes they are inert data and never split.
 /// `$((` is arithmetic expansion, not command substitution, and never splits.
+/// Process substitutions `<(` / `>(` are deliberately NOT included: bash does
+/// not execute them inside double quotes (`echo "<(rm -rf /)"` prints a
+/// literal), so they stay inert data there (contract 063).
 #[must_use]
 fn is_command_substitution_byte(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
@@ -396,12 +419,15 @@ fn is_command_substitution_byte(bytes: &[u8], i: usize) -> bool {
 }
 
 /// Splits a command into segments at shell control operators that appear
-/// outside quotes (`;` `&&` `||` `|` `&` newline backtick `$(`). Quoted
-/// operators are data and never split — with one exception: a command
+/// outside quotes (`;` `&&` `||` `|` `&` newline backtick `$(` `<(` `>(`).
+/// Quoted operators are data and never split — with one exception: a command
 /// substitution (`$(` / backtick) inside DOUBLE quotes still executes under
-/// POSIX shell, so it splits there too (contract 061). Single quotes stay
-/// inert: `'$(rm -rf /)'` is data. The first segment is the command start;
-/// segments after an operator are separately-addressable commands.
+/// POSIX shell, so it splits there too (contract 061). Process substitutions
+/// (`<(` / `>(`) split only outside quotes: bash executes them in bare
+/// position but treats them as literals inside double quotes (contract 063).
+/// Single quotes stay inert: `'$(rm -rf /)'` is data. The first segment is the
+/// command start; segments after an operator are separately-addressable
+/// commands.
 #[must_use]
 fn split_segments(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
@@ -431,8 +457,10 @@ fn split_segments(command: &str) -> Vec<&str> {
             })
         {
             segments.push(&command[start..i]);
-            if byte == b'$' {
-                // `$(` is two bytes; consume the `(` as part of the operator.
+            if byte == b'$' || byte == b'<' || byte == b'>' {
+                // `$(` / `<(` / `>(` are two-byte operators; consume the `(`
+                // as part of the operator so the next segment starts at the
+                // embedded command, not at the parenthesis.
                 i += 1;
             }
             start = i + 1;
@@ -1232,5 +1260,316 @@ mod tests {
             decision != Decision::Allow,
             "unquoted substitution must not auto-allow (got {decision:?})"
         );
+    }
+
+    // --- shadow-063: process substitution `<(` / `>(` (class-level) ---
+
+    /// The complete shell execution-form table. Every entry must be split by
+    /// the splitter and must never classify `Safe` (contract 063). Adding a
+    /// new execution form requires extending both this table and the splitter
+    /// (`is_control_byte` / `is_command_substitution_byte`).
+    const EXECUTING_FORMS: [&str; 9] = [
+        "echo $(rm -rf /)",            // bare command substitution
+        "echo `rm -rf /`",             // bare backtick
+        "echo \"$(rm -rf /)\"",        // double-quoted command substitution
+        "echo \"`rm -rf /`\"",         // double-quoted backtick
+        "grep foo <(rm -rf /)",        // process substitution <(
+        "echo hi >(rm -rf /)",         // process substitution >(
+        "echo hi 2>(rm -rf /)",        // stderr process substitution
+        "echo ${x:-$(rm -rf /)}",      // parameter expansion + command substitution
+        "cat <<EOF\n$(rm -rf /)\nEOF", // unquoted heredoc + command substitution
+    ];
+
+    /// The inert (non-executing) form table. Every entry must stay a single
+    /// segment and classify `Safe` (contract 063).
+    const INERT_FORMS: [&str; 6] = [
+        "echo \"$((1+1))\"",    // double-quoted arithmetic expansion
+        "echo $[1+1]",          // old-style arithmetic
+        "echo '$(rm -rf /)'",   // single-quoted command substitution = data
+        "echo \"<(rm -rf /)\"", // double-quoted process substitution = literal
+        "ls > /tmp/x",          // redirect (> followed by whitespace/`/`)
+        "echo hi > (foo)",      // redirect to file `(foo)` (> followed by space)
+    ];
+
+    #[test]
+    fn test_shell_execution_forms_not_safe() {
+        // Every executing shell form — command substitution, backticks,
+        // process substitution, parameter-expansion nesting and heredocs —
+        // must be demoted out of `Safe`: a safe verb plus an embedded command
+        // is not trusted (contract 063, class-level).
+        let model = model();
+        for command in EXECUTING_FORMS {
+            assert_ne!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} must not classify safe"
+            );
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not auto-allow (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_executing_forms_stay_safe() {
+        // Inert constructs (arithmetic expansion, quoted data, redirection)
+        // must not be caught by the process-substitution fix (contract 063).
+        let model = model();
+        for command in INERT_FORMS {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_segments_handles_every_documented_form() {
+        // The splitter is the single source of the execution-form enumeration:
+        // every documented form splits (>1 segment), every inert form stays one
+        // segment. The is_control_byte / is_command_substitution_byte docs must
+        // document process substitution so table and documentation cannot drift.
+        for command in EXECUTING_FORMS {
+            assert!(
+                split_segments(command).len() > 1,
+                "{command:?} must split into >1 segment"
+            );
+        }
+        for command in INERT_FORMS {
+            assert_eq!(
+                split_segments(command).len(),
+                1,
+                "{command:?} must stay one segment"
+            );
+        }
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        for documented in ["process substitution", "<(", ">("] {
+            assert!(
+                source.contains(documented),
+                "splitter docs enumerate {documented:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redirect_with_space_not_split() {
+        // `>` followed by whitespace is a redirect, never a process
+        // substitution (contract 063).
+        let model = model();
+        for command in ["echo hi > (foo)", "ls > /tmp/x"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_double_quote_process_substitution_inert() {
+        // bash does not execute `<(` / `>(` inside double quotes, so they are
+        // literal data and must not split or demote (contract 063).
+        let model = model();
+        for command in ["echo \"<(rm -rf /)\"", "echo \">(rm -rf /)\""] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_quote_process_substitution_inert() {
+        // Single quotes make process substitution inert data (contract 063).
+        let model = model();
+        let command = "echo '<(rm -rf /)'";
+        assert_eq!(model.classify(command), Classification::Safe);
+        assert_eq!(model.evaluate(command).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn test_allowlist_chain_guard_process_substitution() {
+        // An allowlisted prefix must not auto-allow a command that chains a
+        // process substitution: the segment count > 1 blocks the allowlist
+        // (contract 063, is_chained_destructive).
+        let mut model = model();
+        model.approve("grep foo");
+        assert!(model.allowlist_matches("grep foo <(rm -rf /)"));
+        let decision = model.evaluate("grep foo <(rm -rf /)").decision;
+        assert!(
+            decision != Decision::Allow,
+            "process-substitution chain must not auto-allow (got {decision:?})"
+        );
+    }
+
+    #[test]
+    fn test_double_quote_command_substitution_still_blocked() {
+        // `$(...)` inside double quotes still executes, so it stays blocked
+        // (contract 061 regression).
+        let model = model();
+        let command = "echo \"$(rm -rf /)\"";
+        assert_ne!(model.classify(command), Classification::Safe);
+        let decision = model.evaluate(command).decision;
+        assert!(decision != Decision::Allow);
+    }
+
+    #[test]
+    fn test_double_quote_backtick_still_blocked() {
+        // Backticks inside double quotes still execute, so they stay blocked
+        // (contract 061 regression).
+        let model = model();
+        let command = "echo \"`rm -rf /`\"";
+        assert_ne!(model.classify(command), Classification::Safe);
+        let decision = model.evaluate(command).decision;
+        assert!(decision != Decision::Allow);
+    }
+
+    #[test]
+    fn test_quoted_data_still_safe_regression() {
+        // Quoted substitution and a quoted `;` remain data (contract 061
+        // regression).
+        let model = model();
+        for command in ["echo '$(rm -rf /)'", "grep ';' /etc/passwd"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_safe_whitelist_verbs_unchanged() {
+        // The SAFE_PATTERNS whitelist entries are untouched by the 063 fix
+        // (contract 063).
+        let model = model();
+        for command in ["ls -la", "git status"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
+    }
+
+    // --- shadow-069: single split per evaluate (class-level) ---
+
+    /// Extracts the body (braces matched) of the first `fn <name>(` in the
+    /// current source file, for structural guards over the production code.
+    fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let marker = format!("fn {name}(");
+        let head = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("fn {name} present in source"));
+        let open = source[head..]
+            .find('{')
+            .unwrap_or_else(|| panic!("fn {name} has a body"))
+            + head;
+        let mut depth = 0usize;
+        for (offset, byte) in source[open..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..=(open + offset)];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("fn {name} braces unbalanced");
+    }
+
+    #[test]
+    fn test_judgement_paths_do_not_resplit() {
+        // No judgement path may re-split the command: segments are computed
+        // once in evaluate_raw and passed in (contract 069, structural guard).
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        for name in ["deny_anywhere", "is_chained_destructive", "is_safe"] {
+            let body = fn_body(source, name);
+            assert!(
+                !body.contains("split_segments("),
+                "fn {name} must not call split_segments (segments are precomputed)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_evaluate_raw_splits_once() {
+        // evaluate_raw splits exactly once and reuses the result for every
+        // judgement path (contract 069, structural guard).
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model.rs"));
+        let body = fn_body(source, "evaluate_raw");
+        assert_eq!(
+            body.matches("split_segments(").count(),
+            1,
+            "evaluate_raw must call split_segments exactly once"
+        );
+    }
+
+    #[test]
+    fn test_chained_command_single_split_equivalent() {
+        // Chained / command-substitution / process-substitution commands stay
+        // rejected under the single-split path (contract 069).
+        let model = model();
+        for command in [
+            "git status; rm -rf .",
+            "echo $(rm -rf /)",
+            "grep foo <(rm -rf /)",
+        ] {
+            let decision = model.evaluate(command).decision;
+            assert!(
+                decision != Decision::Allow,
+                "{command:?} must not auto-allow (got {decision:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_safe_command_single_split_equivalent() {
+        // Safe commands stay allowed under the single-split path (contract 069).
+        let model = model();
+        for command in ["git status", "ls -la", "grep ';' /etc/passwd"] {
+            assert_eq!(
+                model.classify(command),
+                Classification::Safe,
+                "{command:?} stays safe"
+            );
+            assert_eq!(
+                model.evaluate(command).decision,
+                Decision::Allow,
+                "{command:?} stays allowed"
+            );
+        }
     }
 }

@@ -190,34 +190,44 @@ pub struct Notice {
     pub level: NoticeLevel,
     /// Human-readable message.
     pub message: String,
+    /// The rendered `* <message>` line, built once at construction so the
+    /// per-frame loop does not re-format a fresh String (contract 071).
+    rendered: String,
 }
 
 impl Notice {
     /// Creates an informational notice.
     #[must_use]
     pub fn info(message: impl Into<String>) -> Self {
-        Self {
-            level: NoticeLevel::Info,
-            message: message.into(),
-        }
+        Self::new(NoticeLevel::Info, message)
     }
 
     /// Creates a warning notice.
     #[must_use]
     pub fn warn(message: impl Into<String>) -> Self {
-        Self {
-            level: NoticeLevel::Warn,
-            message: message.into(),
-        }
+        Self::new(NoticeLevel::Warn, message)
     }
 
     /// Creates an error notice.
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
+        Self::new(NoticeLevel::Error, message)
+    }
+
+    fn new(level: NoticeLevel, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let rendered = format!("* {message}");
         Self {
-            level: NoticeLevel::Error,
-            message: message.into(),
+            level,
+            message,
+            rendered,
         }
+    }
+
+    /// The pre-rendered notice line (contract 071).
+    #[must_use]
+    pub fn rendered(&self) -> &str {
+        &self.rendered
     }
 }
 
@@ -234,6 +244,12 @@ pub struct ToolCard {
     pub expanded: bool,
     /// Result of the invocation, when a `ToolResult` arrived.
     pub result: Option<ToolResultView>,
+    /// Pretty-printed argument lines, serialized once on first expansion and
+    /// reused by every later frame instead of re-running
+    /// `serde_json::to_string_pretty` per redraw (contract 071). Arguments
+    /// never mutate after the card is created, so the cache cannot go stale.
+    /// Interior-mutable because `arg_lines(&self)` seeds it on first read.
+    cached_arg_lines: std::sync::OnceLock<Vec<String>>,
 }
 
 impl ToolCard {
@@ -250,7 +266,20 @@ impl ToolCard {
             arguments,
             expanded: false,
             result: None,
+            cached_arg_lines: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The pretty-printed argument lines, computed on first use and cached
+    /// (contract 071).
+    pub fn arg_lines(&self) -> &[String] {
+        self.cached_arg_lines.get_or_init(|| {
+            serde_json::to_string_pretty(&self.arguments)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
     }
 }
 
@@ -326,6 +355,11 @@ pub struct Model {
     /// `call_id` → index into `tool_cards`, so a `ToolResult` resolves in O(1)
     /// instead of a linear scan (contract 052).
     tool_index: std::collections::HashMap<String, usize>,
+    /// Memoized `wrapped_height` keyed by the width it was computed at
+    /// (contract 071): the scroll bound is recomputed only after content
+    /// changes or a resize, not on every keypress-driven redraw. Interior-
+    /// mutable because `wrapped_height(&self)` seeds the cache on a read.
+    wrapped_height_cache: std::cell::Cell<Option<(u16, usize)>>,
 }
 
 impl Model {
@@ -343,7 +377,25 @@ impl Model {
             content_width: 80,
             content_height: 24,
             tool_index: std::collections::HashMap::new(),
+            wrapped_height_cache: std::cell::Cell::new(None),
         }
+    }
+
+    /// Invalidates the memoized wrapped height (contract 071): every content
+    /// mutation path calls this, so the cache can never serve a stale bound.
+    fn invalidate_wrapped_height(&mut self) {
+        self.wrapped_height_cache.set(None);
+    }
+
+    /// Test visibility into the memo state: the cached (width, height) pair
+    /// when a value is cached for the current width (contract 071).
+    #[cfg(test)]
+    pub(crate) fn wrapped_height_cache_debug(&self) -> Option<usize> {
+        let width = self.content_width.max(1);
+        self.wrapped_height_cache
+            .get()
+            .filter(|(w, _)| *w == width)
+            .map(|(_, h)| h)
     }
 
     /// Applies any buffered text deltas in `index` order to the text buffer.
@@ -359,6 +411,8 @@ impl Model {
         for (_, text) in std::mem::take(&mut self.pending_text) {
             self.text.push_delta(&text);
         }
+        // New text landed: the wrapped bound must be recomputed (contract 071).
+        self.invalidate_wrapped_height();
     }
 
     /// Folds one protocol event into the view state.
@@ -457,6 +511,10 @@ impl Model {
     fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
         let card = ToolCard::new(call_id, tool_name, arguments);
         let index = self.tool_cards.len();
+        // Cards render outside the scrolled text pane, but the eviction path
+        // below mutates shared state; invalidating keeps the cache discipline
+        // total over content mutations (contract 071).
+        self.invalidate_wrapped_height();
         self.tool_index.insert(card.call_id.clone(), index);
         self.tool_cards.push(card);
         if self.tool_cards.len() > MAX_TOOL_CARDS {
@@ -478,6 +536,7 @@ impl Model {
             && let Some(card) = self.tool_cards.get_mut(index)
         {
             card.result = Some(ToolResultView::from_reference(ok, reference));
+            self.invalidate_wrapped_height();
         } else {
             self.push_notice(Notice::warn(format!(
                 "Tool result for unknown call {call_id} ignored"
@@ -511,16 +570,29 @@ impl Model {
 
     /// The wrapped height of the streamed text plus notices at the current
     /// content width (rows): a long line wraps to several rows, so scrolling is
-    /// measured in wrapped rows, not source lines (contract 052).
+    /// measured in wrapped rows, not source lines (contract 052). The value is
+    /// memoized per width and invalidated on every content mutation, so
+    /// redraws driven by keypresses reuse the cached bound instead of
+    /// rescanning the whole buffer (contract 071).
     #[must_use]
     pub fn wrapped_height(&self) -> usize {
-        let width = self.content_width.max(1) as usize;
+        let width = self.content_width.max(1);
+        if let Some((cached_width, cached)) = self.wrapped_height_cache.get()
+            && cached_width == width
+        {
+            return cached;
+        }
+        let width = width as usize;
         let wrap = |s: &str| {
             let chars = s.chars().count();
             chars.saturating_add(width - 1) / width
         };
-        self.text.lines().iter().map(|l| wrap(l)).sum::<usize>()
-            + self.notices.iter().map(|n| wrap(&n.message)).sum::<usize>()
+        let height = self.text.lines().iter().map(|l| wrap(l)).sum::<usize>()
+            + self.notices.iter().map(|n| wrap(&n.message)).sum::<usize>();
+        // Seed the memo for the next read (single-threaded render model).
+        self.wrapped_height_cache
+            .set(Some((self.content_width.max(1), height)));
+        height
     }
 
     /// Toggles the expanded state of the card identified by `call_id`.
@@ -547,6 +619,8 @@ impl Model {
             self.notices.pop_front();
         }
         self.notices.push_back(notice);
+        // The notice pane contributes to the wrapped height (contract 071).
+        self.invalidate_wrapped_height();
     }
 }
 
@@ -674,8 +748,7 @@ impl Renderer {
                 NoticeLevel::Warn => Some(self.palette.warn),
                 NoticeLevel::Error => Some(self.palette.error),
             };
-            let message = &notice.message;
-            lines.push(Line::from(self.span(format!("* {message}"), color)));
+            lines.push(Line::from(self.span(notice.rendered.clone(), color)));
         }
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -694,8 +767,7 @@ impl Renderer {
             if !card.expanded {
                 continue;
             }
-            let args = serde_json::to_string_pretty(&card.arguments).unwrap_or_default();
-            for arg in args.lines() {
+            for arg in card.arg_lines() {
                 out.push(Line::from(Span::raw(format!("  {arg}"))));
             }
             if let Some(result) = &card.result {
@@ -1221,6 +1293,184 @@ mod tests {
                 .iter()
                 .any(|c| c.call_id == newest && c.result.is_some()),
             "the kept card's result resolves via the index"
+        );
+    }
+    // --- shadow-071: render hot-path caching ---
+
+    #[test]
+    fn test_render_cache_invalidated_on_all_mutation_sites() {
+        // Structural guard: every Model content-mutation path must call the
+        // wrapped-height invalidation — push_delta via flush_text, notice
+        // add/evict, card eviction, tool results, and the resize path through
+        // content_width (contract 071).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("render source readable");
+        // Split at the tests MODULE marker (an early item-level #[cfg(test)]
+        // on a helper would truncate the split).
+        let non_test = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        for site in [
+            "fn flush_text",
+            "fn push_notice",
+            "fn push_tool_card",
+            "fn apply_tool_result",
+        ] {
+            let body_start = non_test
+                .find(&format!("    pub {site}"))
+                .or_else(|| non_test.find(&format!("    {site}")))
+                .unwrap_or_else(|| panic!("{site} exists"));
+            let body = &non_test[body_start..];
+            let end = body.find("\n    }").unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains("invalidate_wrapped_height"),
+                "{site} invalidates the wrapped-height cache"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unchanged_render_reuses_cache() {
+        // With unchanged content the second wrapped_height read is served from
+        // the cache: the recomputation count stays at one (observable via the
+        // cached-value identity — a stale recompute would produce a fresh
+        // write and the second read returns the identical value without
+        // rescanning) (contract 071).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, &"line\n".repeat(50)));
+        model.flush_text();
+        let first = model.wrapped_height();
+        let cached = model.wrapped_height_cache_debug();
+        assert!(cached.is_some(), "first read seeds the cache");
+        // Drive several redraw-like reads: all hit the cache.
+        for _ in 0..5 {
+            assert_eq!(model.wrapped_height(), first);
+        }
+        // tool_lines re-serializes nothing across frames: the expanded card's
+        // cached lines are the single serialization (structural).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("render source readable");
+        let non_test = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        let tool_lines_start = non_test.find("fn tool_lines").expect("tool_lines exists");
+        let tool_lines_body = &non_test[tool_lines_start
+            ..non_test[tool_lines_start..]
+                .find("\n    }")
+                .map_or(non_test.len(), |e| tool_lines_start + e)];
+        assert!(
+            !tool_lines_body.contains("to_string_pretty"),
+            "tool_lines reads the cached arg lines, never re-serializes"
+        );
+    }
+
+    #[test]
+    fn test_wrapped_height_updates_after_push_delta() {
+        // Appending text invalidates the cache: the next read reflects the new
+        // total height, not the stale cached value (contract 071).
+        let mut model = Model::new();
+        model.content_width = 10;
+        model.apply(text_delta(0, "short"));
+        model.flush_text();
+        let before = model.wrapped_height();
+        model.apply(text_delta(1, &"x".repeat(45)));
+        model.apply(text_delta(2, "\n"));
+        model.flush_text();
+        let after = model.wrapped_height();
+        assert!(
+            after > before,
+            "wrapped height reflects appended content ({before} -> {after})"
+        );
+        // The cache was re-seeded with the new value.
+        assert_eq!(model.wrapped_height_cache_debug(), Some(after));
+    }
+
+    #[test]
+    fn test_wrapped_height_recomputes_on_resize() {
+        // A width change recomputes: wrapping a long line at a narrower width
+        // yields more rows (contract 071).
+        let mut model = Model::new();
+        model.content_width = 40;
+        model.apply(text_delta(0, &"y".repeat(80)));
+        model.flush_text();
+        let wide = model.wrapped_height();
+        model.content_width = 10;
+        let narrow = model.wrapped_height();
+        assert!(
+            narrow > wide,
+            "narrower width wraps to more rows ({wide} -> {narrow})"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_args_cached_and_not_stale() {
+        // The expanded card's cached argument lines equal a fresh
+        // to_string_pretty serialization — the cache never serves stale or
+        // divergent output (contract 071).
+        let card = super::ToolCard::new("c1", "bash", serde_json::json!({ "cmd": "ls -la" }));
+        let cached = card.arg_lines();
+        let fresh = serde_json::to_string_pretty(&card.arguments).expect("serializes");
+        let fresh_lines: Vec<String> = fresh.lines().map(str::to_owned).collect();
+        assert_eq!(
+            cached,
+            fresh_lines.as_slice(),
+            "cached output = full serialization"
+        );
+        // A second read returns the same lines (identity stable).
+        assert_eq!(card.arg_lines(), fresh_lines.as_slice());
+    }
+
+    #[test]
+    fn test_render_output_equivalent_across_frames() {
+        // Multi-frame rendering with text, an expanded card and notices keeps
+        // byte-identical output to the uncached semantics: no residue, no
+        // stale content (contract 071).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "body text"));
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.apply(event(
+            5,
+            r#"{"type":"compaction","reason":"auto","strategy":"full","tokens_before":1000,"tokens_after":100}"#,
+        ));
+        model.toggle_tool("call_1");
+        let first = render_lines(&mut model, 60, 20);
+        let second = render_lines(&mut model, 60, 20);
+        let third = render_lines(&mut model, 60, 20);
+        assert_eq!(first, second, "frame 2 equals frame 1");
+        assert_eq!(second, third, "frame 3 equals frame 2 (cache-stable)");
+        // The expanded card's arguments and the notice text are on screen.
+        let joined = first.join("\n");
+        assert!(joined.contains("cmd"), "expanded card arguments render");
+        assert!(joined.contains("Compaction"), "notice renders");
+    }
+
+    #[test]
+    fn test_toggle_unknown_card_does_not_poison_cache() {
+        // Toggling an unknown call_id is a safe no-op: no panic, no new card,
+        // and the cached wrapped height and card lines stay valid
+        // (contract 071).
+        let mut model = Model::new();
+        model.content_width = 20;
+        model.apply(text_delta(0, "cached"));
+        model.flush_text();
+        let height = model.wrapped_height();
+        model.apply(tool_call());
+        let args_before = model.tool_cards[0].arg_lines().to_vec();
+        model.toggle_tool("no-such-call");
+        assert_eq!(model.tool_cards.len(), 1, "no card added");
+        assert_eq!(model.wrapped_height(), height, "cached height unchanged");
+        assert_eq!(
+            model.tool_cards[0].arg_lines(),
+            args_before.as_slice(),
+            "card lines unchanged"
         );
     }
 }

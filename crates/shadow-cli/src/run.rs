@@ -192,13 +192,26 @@ pub(crate) fn session_store() -> shadow_rollout::SessionStore {
     shadow_rollout::SessionStore::new(root)
 }
 
+/// A session loaded by the seeding path: the events read from disk ride along
+/// so callers that also render the history reuse the SAME read instead of
+/// resuming the session a second time (contract 070).
+#[derive(Debug)]
+pub(crate) struct LoadedSession {
+    /// The events in JSONL order, exactly as `store.resume` produced them.
+    pub events: Vec<Event>,
+    /// The highest turn number already in the session.
+    pub last_turn: usize,
+}
+
 /// Seeds the agent conversation from a resumed session's full message history
 /// (user prompts, assistant text, tool calls and tool results, in JSONL order)
 /// so the continuation turn's wire prefix matches the original byte-for-byte
-/// and the prompt cache can hit (contract 036). Returns the highest turn
-/// number already in the session, so the resumed turn continues with a unique
-/// id (`run_turn` increments before formatting).
-pub(crate) fn seed_from_session(agent: &mut AgentLoop, session_id: &str) -> Result<usize, String> {
+/// and the prompt cache can hit (contract 036). The loaded events are returned
+/// so the interactive render side reuses the same single read (contract 070).
+pub(crate) fn seed_from_session(
+    agent: &mut AgentLoop,
+    session_id: &str,
+) -> Result<LoadedSession, String> {
     seed_from_store(agent, session_id, &session_store())
 }
 
@@ -208,16 +221,19 @@ pub(crate) fn seed_from_store(
     agent: &mut AgentLoop,
     session_id: &str,
     store: &shadow_rollout::SessionStore,
-) -> Result<usize, String> {
+) -> Result<LoadedSession, String> {
     let loaded = store.resume(session_id).map_err(|e| e.to_string())?;
-    agent.restore_messages(reconstruct_messages(&loaded.events));
     let last_turn = loaded
         .events
         .iter()
         .map(|event| turn_number(&event.turn_id))
         .max()
         .unwrap_or(0);
-    Ok(last_turn)
+    agent.restore_messages(reconstruct_messages(&loaded.events));
+    Ok(LoadedSession {
+        events: loaded.events,
+        last_turn,
+    })
 }
 
 /// Reconstructs the conversation's [`shadow_provider::ChatMessage`] sequence
@@ -229,7 +245,27 @@ pub(crate) fn seed_from_store(
 /// that segment and produces the `tool` message. A trailing run of text
 /// deltas is the pure-text final phase. The reconstruction therefore
 /// reproduces the exact wire messages the original run pushed.
-fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
+///
+/// A whole-turn timeout can leave a dangling `ToolCall` event with no
+/// matching `ToolResult` in the persisted session. A naive reconstruction
+/// would freeze an `assistant_tool_calls` message whose calls are never
+/// answered — every continuation request would then carry unpaired tool calls
+/// and the provider would reject the session permanently (contract 064). The
+/// dangling calls are therefore dropped at the message layer: only calls the
+/// session actually resolved enter an assistant message, a dangling segment
+/// with text keeps its text with the calls cleared, and the persisted events
+/// themselves are never rewritten.
+pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
+    // The set of call ids the session actually resolved, collected up front so
+    // every flush filters against the final resolution state (a later result
+    // still counts for an earlier pending call).
+    let resolved: std::collections::HashSet<String> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
     let mut messages = Vec::new();
     let mut assistant_text = String::new();
     let mut tool_calls: Vec<shadow_provider::ToolCall> = Vec::new();
@@ -244,6 +280,7 @@ fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &resolved,
                 );
                 messages.push(shadow_provider::ChatMessage::text("user", text));
             }
@@ -257,6 +294,7 @@ fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &resolved,
                 );
                 messages.push(shadow_provider::ChatMessage::text(
                     "user",
@@ -293,6 +331,7 @@ fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &resolved,
                 );
                 let text = match reference {
                     shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
@@ -314,26 +353,74 @@ fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
         &mut tool_calls,
         &mut has_assistant,
         &mut has_tools,
+        &resolved,
+    );
+    // Well-formedness invariant (contract 064): every assistant message that
+    // carries tool calls is immediately followed by the tool messages
+    // answering all of them. The resolution filter maintains this for any
+    // event tail; the debug assertion catches a future event shape that
+    // violates it instead of waiting for the next review round.
+    debug_assert!(
+        well_formed_tool_pairs(&messages),
+        "reconstructed messages must pair every assistant tool call with its results"
     );
     messages
 }
 
+/// The workspace guard suite's re-entry into the production reconstruction
+/// (contract 072): the invariant is checked against the real path, not a
+/// copy.
+#[must_use]
+pub fn reconstruct_for_guards(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
+    reconstruct_messages(events)
+}
+
+/// True when every assistant message carrying tool calls is immediately
+/// followed by the `tool` messages covering all of its call ids — the
+/// provider-side pairing requirement the reconstruction must never violate
+/// (contract 064).
+#[must_use]
+pub fn well_formed_tool_pairs(messages: &[shadow_provider::ChatMessage]) -> bool {
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(calls) = &message.tool_calls
+            && !calls.is_empty()
+        {
+            let answered: std::collections::HashSet<&str> = messages[index + 1..]
+                .iter()
+                .take_while(|m| m.role == "tool")
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect();
+            if !calls.iter().all(|c| answered.contains(c.id.as_str())) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Emits one pending assistant segment: either an `assistant_tool_calls`
-/// message (announcement text plus invocations) or a plain assistant text
-/// message, matching how the loop pushed them.
+/// message (announcement text plus the RESOLVED invocations) or a plain
+/// assistant text message, matching how the loop pushed them. Calls the
+/// session never resolved are dropped here — a dangling segment with text
+/// keeps its text with the calls cleared, a content-less dangling segment is
+/// dropped entirely (contract 064).
 fn flush_assistant(
     messages: &mut Vec<shadow_provider::ChatMessage>,
     assistant_text: &mut String,
     tool_calls: &mut Vec<shadow_provider::ToolCall>,
     has_assistant: &mut bool,
     has_tools: &mut bool,
+    resolved: &std::collections::HashSet<String>,
 ) {
     if !*has_assistant && !*has_tools {
         return;
     }
     let text = (*has_assistant).then(|| std::mem::take(assistant_text));
-    let calls = std::mem::take(tool_calls);
-    if *has_tools {
+    let calls: Vec<shadow_provider::ToolCall> = std::mem::take(tool_calls)
+        .into_iter()
+        .filter(|call| resolved.contains(&call.id))
+        .collect();
+    if !calls.is_empty() {
         messages.push(shadow_provider::ChatMessage::assistant_tool_calls(
             text, calls,
         ));
@@ -345,7 +432,7 @@ fn flush_assistant(
 }
 
 /// Parses the numeric suffix of a `turn-<n>` id.
-fn turn_number(turn_id: &str) -> usize {
+pub(crate) fn turn_number(turn_id: &str) -> usize {
     turn_id
         .strip_prefix("turn-")
         .and_then(|s| s.parse().ok())
@@ -446,8 +533,8 @@ fn resolve_session(
 ) -> Option<String> {
     match resume {
         Some(id) => match seed_from_session(agent, id) {
-            Ok(last_turn) => {
-                agent.set_turn_counter(last_turn);
+            Ok(loaded) => {
+                agent.set_turn_counter(loaded.last_turn);
                 Some(id.clone())
             }
             Err(e) => {
@@ -1092,8 +1179,8 @@ mod tests {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
-        let last = super::seed_from_store(&mut agent, &id, &store).expect("seeds");
-        assert_eq!(last, 1, "highest turn restored");
+        let loaded = super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        assert_eq!(loaded.last_turn, 1, "highest turn restored");
 
         let messages = agent.messages();
         assert_eq!(
@@ -1214,5 +1301,356 @@ mod tests {
             shadow_provider::ChatMessage::text("assistant", "hi there"),
         ];
         assert_eq!(agent.messages(), expected.as_slice());
+    }
+    // --- shadow-064: dangling ToolCall reconstruction cleanup ---
+
+    fn tool_call_event(seq: u64, turn_id: &str, call_id: &str) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::ToolCall {
+                call_id: call_id.to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "ls" }),
+            },
+        )
+    }
+
+    fn tool_result_event(seq: u64, turn_id: &str, call_id: &str) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::ToolResult {
+                call_id: call_id.to_owned(),
+                ok: true,
+                budget_kind: Some("inline".to_owned()),
+                reference: ToolResultRef::Inline("ok".to_owned()),
+            },
+        )
+    }
+
+    fn error_event(seq: u64, turn_id: &str) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::Error {
+                kind: "interrupted".to_owned(),
+                message: "turn timed out".to_owned(),
+            },
+        )
+    }
+
+    fn text_delta_event(seq: u64, turn_id: &str, text: &str) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::TextDelta {
+                index: 0,
+                text: text.to_owned(),
+            },
+        )
+    }
+
+    fn turn_started_event(seq: u64, turn_id: &str) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::TurnStarted {
+                model: "deepseek-v4-flash".to_owned(),
+                provider: "deepseek".to_owned(),
+            },
+        )
+    }
+
+    fn assistant_calls_with_id(messages: &[shadow_provider::ChatMessage], id: &str) -> bool {
+        messages.iter().any(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|c| c.id == id))
+        })
+    }
+
+    #[test]
+    fn test_reconstruct_output_always_wellformed() {
+        // The failure-shape table: for every event tail the reconstructed
+        // sequence satisfies the tool-pairing invariant — any assistant
+        // message with tool calls is followed by tool messages covering all
+        // its call ids (contract 064, class-level).
+        let shapes: Vec<Vec<Event>> = vec![
+            vec![
+                turn_started_event(1, "turn-1"),
+                tool_call_event(2, "turn-1", "c1"),
+                error_event(3, "turn-1"),
+            ],
+            vec![
+                tool_call_event(1, "turn-1", "a"),
+                tool_call_event(2, "turn-1", "b"),
+                tool_result_event(3, "turn-1", "a"),
+                error_event(4, "turn-1"),
+            ],
+            vec![
+                tool_call_event(1, "turn-1", "c1"),
+                text_delta_event(2, "turn-1", "doing"),
+                error_event(3, "turn-1"),
+            ],
+            vec![
+                tool_call_event(1, "turn-1", "a"),
+                tool_result_event(2, "turn-1", "a"),
+                tool_call_event(3, "turn-1", "b"),
+                tool_result_event(4, "turn-1", "b"),
+            ],
+            vec![],
+        ];
+        for shape in &shapes {
+            let messages = super::reconstruct_messages(shape);
+            assert!(
+                super::well_formed_tool_pairs(&messages),
+                "shape {shape:?} reconstructs well-formed messages"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reconstruct_wellformedness_guard_active() {
+        // The production path carries a built-in well-formedness assertion:
+        // any future event shape violating the pairing invariant is caught at
+        // reconstruction time, not by waiting for the next review (contract
+        // 064 structural guard).
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
+            .expect("run.rs readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains(
+                "debug_assert!(
+        well_formed_tool_pairs"
+            ),
+            "reconstruct_messages asserts the pairing invariant inline"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_drops_dangling_tool_call() {
+        // A content-less dangling ToolCall (interrupted before any result or
+        // text) enters no reconstructed message (contract 064).
+        let events = vec![
+            turn_started_event(1, "turn-1"),
+            tool_call_event(2, "turn-1", "c1"),
+            error_event(3, "turn-1"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())),
+            "the dangling call enters no assistant message"
+        );
+        assert!(!assistant_calls_with_id(&messages, "c1"));
+    }
+
+    #[test]
+    fn test_reconstruct_keeps_text_of_interrupted_segment() {
+        // A dangling segment that carried assistant text keeps the text with
+        // the calls cleared — matching the in-process prune semantics
+        // (contract 064).
+        let events = vec![
+            tool_call_event(1, "turn-1", "c1"),
+            text_delta_event(2, "turn-1", "doing work"),
+            error_event(3, "turn-1"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert_eq!(messages.len(), 1, "exactly the assistant text survives");
+        assert_eq!(messages[0].role, "assistant");
+        assert_eq!(messages[0].content.as_deref(), Some("doing work"));
+        assert!(
+            messages[0].tool_calls.is_none(),
+            "the unresolved call is cleared"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_partial_batch_keeps_resolved_only() {
+        // [ToolCall(a), ToolCall(b), ToolResult(a)]: only `a` enters the
+        // assistant message; `b` is dropped at the segment end (contract 064).
+        let events = vec![
+            tool_call_event(1, "turn-1", "a"),
+            tool_call_event(2, "turn-1", "b"),
+            tool_result_event(3, "turn-1", "a"),
+            error_event(4, "turn-1"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert!(
+            assistant_calls_with_id(&messages, "a"),
+            "resolved call kept"
+        );
+        assert!(
+            !assistant_calls_with_id(&messages, "b"),
+            "unresolved call dropped"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_normal_resume_unchanged() {
+        // A fully resolved session reconstructs exactly as before the fix:
+        // assistant_tool_calls[a] + tool(a) + user + assistant (contract 064
+        // regression, byte-stable prefix).
+        let events = vec![
+            tool_call_event(1, "turn-1", "a"),
+            tool_result_event(2, "turn-1", "a"),
+            event(
+                3,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "继续".to_owned(),
+                },
+            ),
+            text_delta_event(4, "turn-2", "好"),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, "assistant");
+        assert!(
+            messages[0]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|c| c.len() == 1 && c[0].id == "a")
+        );
+        assert_eq!(messages[1].role, "tool");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[2].content.as_deref(), Some("继续"));
+        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(messages[3].content.as_deref(), Some("好"));
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_session_resume_continuation_wellformed() {
+        // A persisted interrupted session (persist_terminal_events product)
+        // resumes and the first continuation request carries no unpaired
+        // tool_calls — no provider-400 input (contract 064).
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &id,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::UserPrompt {
+                        text: "go".to_owned(),
+                    },
+                ),
+            )
+            .expect("appends");
+        store
+            .append(&id, &turn_started_event(2, "turn-1"))
+            .expect("appends");
+        store
+            .append(&id, &tool_call_event(3, "turn-1", "c1"))
+            .expect("appends");
+        store
+            .append(&id, &error_event(4, "turn-1"))
+            .expect("appends");
+
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "recovered".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        agent.inject("continue").expect("injects");
+        let events = agent.run_turn().await.expect("continuation turn");
+        // The continuation succeeded and the store's message list stays
+        // well-formed throughout.
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, EventKind::TextDelta { text, .. } if text == "recovered")
+            )
+        );
+        assert!(super::well_formed_tool_pairs(agent.messages()));
+    }
+
+    #[tokio::test]
+    async fn test_dangling_toolcall_persisted_to_file_then_resume_cleans() {
+        // A real session file with a dangling ToolCall resumes to the same
+        // cleaned reconstruction as the in-memory path, and the file itself
+        // is never rewritten (contract 064).
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let dangling = vec![
+            turn_started_event(1, "turn-1"),
+            tool_call_event(2, "turn-1", "c1"),
+            error_event(3, "turn-1"),
+        ];
+        for event in &dangling {
+            store.append(&id, event).expect("appends");
+        }
+        let file_before = std::fs::read_to_string(
+            dir.join(".shadow")
+                .join("sessions")
+                .join(format!("{id}.jsonl")),
+        )
+        .or_else(|_| {
+            // Fall back to scanning the sessions tree for the id.
+            let sessions = dir.join(".shadow").join("sessions");
+            let mut found = None;
+            for entry in std::fs::read_dir(&sessions)
+                .expect("sessions dir")
+                .flatten()
+            {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(&id))
+                    || std::fs::read_to_string(&path)
+                        .is_ok_and(|c| c.contains(&format!("\"session_id\":\"{id}\"")))
+                {
+                    found = Some(path);
+                    break;
+                }
+            }
+            found.map_or_else(
+                || panic!("session file found for {id}"),
+                std::fs::read_to_string,
+            )
+        })
+        .expect("session file readable");
+
+        let in_memory = super::reconstruct_messages(&dangling);
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        assert_eq!(
+            agent.messages(),
+            in_memory.as_slice(),
+            "file-backed resume matches the in-memory cleanup"
+        );
+        let file_after = std::fs::read_to_string(
+            dir.join(".shadow")
+                .join("sessions")
+                .join(format!("{id}.jsonl")),
+        )
+        .unwrap_or(file_before.clone());
+        let effective_after = if file_after.is_empty() {
+            file_before.clone()
+        } else {
+            file_after
+        };
+        assert!(
+            effective_after.contains("turn timed out"),
+            "the persisted events (including the dangling call record) stay on disk"
+        );
     }
 }

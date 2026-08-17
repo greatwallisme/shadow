@@ -111,6 +111,10 @@ pub struct MessageStore {
     messages: Vec<ChatMessage>,
     /// Messages at indices below this boundary are frozen.
     sent_count: usize,
+    /// Monotonic revision bumped on every structural change (push / mutate /
+    /// prune). Consumers cache derived state keyed on this so they can detect
+    /// a changed conversation without re-deriving it (contract 068).
+    revision: u64,
 }
 
 impl MessageStore {
@@ -123,11 +127,20 @@ impl MessageStore {
     /// Appends a message.
     pub fn push(&mut self, message: ChatMessage) {
         self.messages.push(message);
+        self.revision += 1;
     }
 
     /// Freezes every already-stored message.
     pub fn mark_sent(&mut self) {
         self.sent_count = self.messages.len();
+    }
+
+    /// The store revision: bumped on every structural change, so cached
+    /// consumers can tell when a previously-derived view is stale (contract
+    /// 068).
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Attempts to mutate a stored assistant message.
@@ -156,6 +169,7 @@ impl MessageStore {
         // tool-call announcement is dropped so the message can re-enter the
         // request without dangling tool calls (contract 052).
         message.tool_calls = None;
+        self.revision += 1;
         Ok(())
     }
 
@@ -170,6 +184,7 @@ impl MessageStore {
     /// reply is preserved and the request stays well-formed (contract 052).
     pub fn prune_orphaned_tool_calls(&mut self) {
         let mut index = 0usize;
+        let mut changed = false;
         while index < self.messages.len() {
             let call_ids: Vec<String> = self.messages[index]
                 .tool_calls
@@ -200,13 +215,18 @@ impl MessageStore {
             }
             if self.messages[index].content.is_some() {
                 self.messages[index].tool_calls = None;
+                changed = true;
                 index += 1;
             } else {
                 self.messages.remove(index);
+                changed = true;
                 if index < self.sent_count {
                     self.sent_count -= 1;
                 }
             }
+        }
+        if changed {
+            self.revision += 1;
         }
     }
 
