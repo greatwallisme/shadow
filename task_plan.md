@@ -1,55 +1,43 @@
-# M1 R4 修复计划（shadow-042 ~ 051）— 全部完成
+# shadow 评审-修复收敛计划（当前周期：M2 七轮 + 089）— 全部完成
 
-10 个修复合约全部实现并验证通过（2026-08-16）。全 workspace：build 零错误、test 全过、
-clippy 零警告，10/10 lifecycle pass（92 场景）。
+M2 四轮评审（七轮总）+ shadow-089 修复合约实现并验证通过（2026-08-18，
+commit `b5d7fd9`）。全 workspace：863 tests / clippy 零警告 / fmt 通过，
+089 lifecycle 15/15 PASS，姊妹合约 9 份全 PASS 零回归。
 
-| # | 合约 | 主题 | 状态 |
-|---|------|------|------|
-| 1 | 042 | 权限与安全 | ✅ 12/12 |
-| 2 | 043 | 工具管道 | ✅ 12/12 |
-| 3 | 044 | 核心循环 | ✅ 9/9 |
-| 4 | 045 | provider 可靠性 | ✅ 10/10 |
-| 5 | 046 | 会话存储 | ✅ 11/11 |
-| 6 | 047 | 配置层 | ✅ 8/8 |
-| 7 | 048 | CLI 模式 | ✅ 8/8 |
-| 8 | 049 | 脱敏审计 | ✅ 6/6 |
-| 9 | 050 | TUI 接线 | ✅ 9/9 |
-| 10 | 051 | 缓存诊断 | ✅ 7/7 |
+## 本周期状态（M2 R4 = 七轮总评审 + 089 修复）
 
-## 关键实现要点
+| # | 事项 | 状态 |
+|---|------|------|
+| 1 | M2 七轮评审（靶标 f3c5464 修复 diff + M2 全量，agent≤1） | 完成：6 CONFIRMED（帧分类四缺陷 + 效率两项排除） |
+| 2 | shadow-089 合约起草（类级绑定，lint 100%） | 完成 |
+| 3 | 089 实现（6 文件，+13 tests） | 完成：15/15 lifecycle PASS |
+| 4 | dev-plan.md R4/R4-fix 评审记录 | 完成 |
+| 5 | 提交 b5d7fd9 | 完成 |
+| 6 | 记忆沉淀（shadow-m2-review-round7-fixes.md） | 完成 |
 
-- **042**：`permissions.mode` 安全键化；SAFE_PATTERNS 整命令令牌匹配（控制符 demote）；
-  find/git 只读白名单；`.rules` 加载接线；`with_project_trust` CLI 接线 + `project_instructions`
-  消费为 system prompt；PolicyGate/AgentLoop approve 路径。
-- **043**：check_path 覆盖全部文件工具；阻塞 IO 移 spawn_blocking；local_shell 进程组 kill
-  （`kill -9 -- -pgid`，修复 util-linux 负 pid 解析）；spill call_id 消毒；Semaphore ≤8；
-  混合批次保序；串行 panic 保护；聚合预算计入 spill；Todo 原子写。
-- **044**：mark_sent 移到工具回填后（超时可恢复）；restore_messages 冻结边界；
-  `ToolIterationsExhausted` 可区分错误 + CLI ok:false；超时 kind 统一（timeout/interrupted）；
-  Provider::name() + TurnStarted 真实适配器；try_mutate 角色约束；Steer 事件化 + resume 重建。
-- **045**：DeepSeek connect+read 超时；max_tokens 转发；Chat-Completions SSE 解析单源
-  （chat_completions_sse.rs）；熔断 cooldown 重置 + 401 不计数；jitter 实例种子；
-  SecretStore::set 明确报错。
-- **046**：resume 环检测 + 深度上限；session_id 校验；fork_point 缓存（只读首行，去 O(M²)）；
-  cached_count mtime 校验；count 跳空行；append fsync + 撕裂尾行 trim；目录 0700；
-  VersionTooNew 前置可达；fork(None) 拒绝。
-- **047**：include 信任门控 + 路径校验；env 单段映射 + 白名单 + 空值忽略 + 确定性排序；
-  键小写化（大小写变体可见）。
-- **048**：config/doctor/reload 装配一致（with_project_dir + 全链凭据）；rpc cancel 打断
-  in-flight run（select + cancel_signal）；全局 flag 显式报错；api_key_env 严格；
-  失败轮持久化终端事件。
-- **049**：SENSITIVE_KEYS 扩至 18；redact_event 覆盖 UserPrompt/PermissionDenied；
-  sanitize_text 键值对解析（词边界防误伤 + 空格/JSON/Bearer 形态）；is_audit_event 单源到
-  protocol（含 error 不含 tool_result）。
-- **050**：interactive 建 AgentLoop + 输入捕获 + 实时渲染；TermContext/TerminalGuard/
-  install_signal_loop 接线；RAII + Ctrl-C；TextBuffer VecDeque + 空行保留；Model 按
-  index 排序 + scroll clamp。
-- **051**：AgentLoop::mark_post_compact 接线（预热轮排除稳态）；PrefixFingerprint 分区哈希
-  （system_prompt 仅 prompt，ToolChanged 可达）+ conversation 字段 + ConversationChanged
-  归因；文档去字节等价声称。
+### 089 四缺陷修复要点
 
-## OOM 事件（2026-08-16 处理）
+- **体检测去首行嗅探**：`response_frames()` 按任意位置 SSE 域行判定
+  （`event:`/注释/`id:` 行前导的合规 SSE 体不再误报 malformed response）。
+- **不可解析帧 skip**：HTTP frames 循环 + stdio 行协议对齐 read_sse_loop
+  家族范本（`data: ping` 心跳先到不再杀死请求）。
+- **method-skip 三传输统一**：`RpcResponse.method` 字段捕获；
+  stdio/HttpTransport/read_sse_loop 撞号 server 请求帧跳过。
+- **SSE 错误管道保真**：`fill_server()` 只回填 server 名，
+  `Protocol{code}` 变体与 code 原样到达调用者。
+- 守卫封死 `starts_with("data:")` 与 `error.to_string()` 重包两模式；
+  mock argv 开关无开关时逐字节等同旧行为。
 
-- 根因：16GB 机器上高频 cargo test（09:19/09:42 系统级 OOM）。
-- 真缺陷：043 进程组 kill 缺 `--` 致孤儿进程累积（已修）。
-- 教训：避免高频/循环全量 cargo test；`pkill/pgrep -f` 自匹配陷阱。已记入项目记忆。
+## 下一候选阶段（未开始，等用户指令）
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| M2 R5 评审 | 对 b5d7fd9 修复 diff 的八轮评审（修复 commit 是新评审面定式） | 未开始 |
+| 效率项合约 | 089 排除范围两项：post_json 全量收集先到帧延迟 + sse_events 物化放大 | 未开始 |
+| pending 遗留 | PRD §6.7 bash shell_command_prefix、§6.8 keyboard-protocol | 未开始 |
+
+## 历史周期归档索引
+
+- M1 R4（042-051，2026-08-16）：见 git log c364697 + memory
+- M1 R5-R8（052-076）：git log 6a8ea36..4adb1c4
+- M2 R1-R3（077-088）：git log ad9952c..f3c5464
