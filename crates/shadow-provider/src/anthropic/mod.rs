@@ -775,13 +775,17 @@ pub fn anthropic_capability() -> ProviderCapability {
 /// Cost and hit alignment (contract 116): a resume of a LONG session warms
 /// the FULL prefix up to the last user message — a one-time first-round cost
 /// (the old `truncate(1)` sent a single message and primed almost nothing)
-/// that buys cache hits for every subsequent round. In a tool-first resume
-/// shape the warm-up's message-level marker lands on the last USER message
-/// (the tool_result-bearing turn) while the real request's marker lands on
-/// its LAST message — a tail beyond that user (e.g. a trailing assistant
-/// reply after the tool pair) is not pre-warmed; that segment's first use
-/// misses the cache. The limitation is accepted: cutting at the last user is
-/// the only legal truncation that keeps the tool pairing intact.
+/// that buys cache hits for every subsequent round. Marker mechanics: the
+/// message-level marker is placed on the LAST message of the full list
+/// BEFORE this truncation runs, so the warm-up keeps it only when the last
+/// user IS the last message (the tool-at-tail resume shape — the tool_result
+/// turn). When a tail follows that user (e.g. a trailing assistant reply
+/// after the tool pair), the truncation cuts the marker-bearing message and
+/// the warm-up carries NO message-level marker — only the system/tools
+/// breakpoints — while the real request's marker still lands on its last
+/// message; that tail segment's first use misses the cache. The limitation
+/// is accepted: cutting at the last user is the only legal truncation that
+/// keeps the tool pairing intact.
 fn warmup_message_prefix(messages: &[Value]) -> Option<usize> {
     let last_user = messages
         .iter()

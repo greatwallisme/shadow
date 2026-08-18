@@ -1254,8 +1254,8 @@ fn test_warmup_prefix_alignment_tool_tail() {
     let req = request(vec![
         ChatMessage::text("system", "You are shadow.\nCore instructions here."),
         ChatMessage::text("user", "read the file"),
-        assistant,
-        tool,
+        assistant.clone(),
+        tool.clone(),
     ]);
     let real = provider.build_body(&req, CacheControlOptions::default());
     let mut warmup = real.clone();
@@ -1284,6 +1284,58 @@ fn test_warmup_prefix_alignment_tool_tail() {
     assert_eq!(warmup_messages[2]["role"], "user");
     assert_eq!(warmup_messages[2]["content"][0]["type"], "tool_result");
     assert_eq!(warmup_messages.last().expect("last")["role"], "user");
+
+    // A shape with a tail AFTER the last user: the warm-up becomes a PROPER
+    // prefix (cut at the tool_result turn) and — because the marker was
+    // placed on the last full-list message BEFORE truncation — carries no
+    // message-level marker, while the real request keeps its marker on the
+    // tail message (contract 116 marker-drop mechanics).
+    let trailing = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("user", "read the file"),
+        assistant.clone(),
+        tool.clone(),
+        ChatMessage::text("assistant", "done"),
+    ]);
+    let real_trailing = provider.build_body(&trailing, CacheControlOptions::default());
+    let mut warmup_trailing = real_trailing.clone();
+    let prefix_end = {
+        let messages = warmup_trailing["messages"].as_array().expect("messages");
+        super::warmup_message_prefix(messages).expect("a legal prefix exists")
+    };
+    assert_eq!(prefix_end, 3, "the warm-up cuts at the last user");
+    if let Some(messages) = warmup_trailing["messages"].as_array_mut() {
+        messages.truncate(prefix_end);
+    }
+    let real_trailing_messages = real_trailing["messages"].as_array().expect("real messages");
+    let warmup_trailing_messages = warmup_trailing["messages"]
+        .as_array()
+        .expect("warm-up messages");
+    assert_eq!(
+        warmup_trailing_messages.as_slice(),
+        &real_trailing_messages[..prefix_end],
+        "the shared prefix stays byte-identical when the warm-up is a proper prefix"
+    );
+    let has_marker = |messages: &[Value]| {
+        messages.iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
+        })
+    };
+    assert!(
+        !has_marker(warmup_trailing_messages),
+        "the proper-prefix warm-up carries no message-level marker (cut off with the tail)"
+    );
+    assert!(
+        has_marker(real_trailing_messages),
+        "the real request keeps its marker on the last message"
+    );
+    assert_eq!(
+        warmup_trailing_messages.last().expect("last")["role"],
+        "user",
+        "the proper-prefix warm-up still ends on the user-role tool_result"
+    );
 }
 
 #[test]
@@ -1303,8 +1355,8 @@ fn test_warmup_prefix_docs_note_cost() {
         "the long-session full-prefix cost is documented"
     );
     assert!(
-        docs.contains("not pre-warmed"),
-        "the marker-alignment limitation is documented"
+        docs.contains("carries NO message-level marker"),
+        "the marker-drop mechanism is documented"
     );
 }
 

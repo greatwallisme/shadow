@@ -4295,6 +4295,10 @@ mod tests {
         // exactly the two restore-path `unsent.to_vec()` clones (one per
         // round arm) and hands the triggers borrowed slices — reverting to
         // the unconditional per-turn `sent`/`unsent` copies makes this red.
+        // The count pins the RESTORE FORM (`unsent.to_vec()`), not any
+        // `to_vec()`: a copy moved into the no-trigger path (or a sent-prefix
+        // snapshot) changes the form and trips the count, so the two clones
+        // cannot silently relocate.
         let source = include_str!("mod.rs");
         let body = source
             .split("async fn compact_for_turn")
@@ -4302,9 +4306,9 @@ mod tests {
             .and_then(|rest| rest.split("\n    fn ").next())
             .unwrap_or_default();
         assert_eq!(
-            body.matches("to_vec()").count(),
+            body.matches("unsent().to_vec()").count(),
             2,
-            "only the restore path clones, once per round arm: {body}"
+            "only the restore path clones the unsent tail, once per round arm: {body}"
         );
         assert!(
             body.contains("let sent = &self.messages.get()[..self.messages.sent_count()]"),
