@@ -368,12 +368,21 @@ impl AgentLoop {
         let Some(compactor) = self.compactor.clone() else {
             return;
         };
-        let sent = self.messages.get()[..self.messages.sent_count()].to_vec();
-        let unsent = self.messages.unsent().to_vec();
+        // The triggers consume BORROWED slices, scoped inside their own
+        // blocks: the no-trigger path (the common case) never deep-copies
+        // the store — a per-turn full `ChatMessage` clone would be the
+        // R8-confirmed efficiency class (contract 115). The borrow ends
+        // before the `&mut self` outcome application below; only the
+        // restore path clones the unsent tail once, after a round fired.
+        //
         // Time-based micro-compaction runs first and short-circuits the
         // threshold round when it fires.
-        let micro = compactor.micro_compact(&sent, self.last_assistant_at).await;
+        let micro = {
+            let sent = &self.messages.get()[..self.messages.sent_count()];
+            compactor.micro_compact(sent, self.last_assistant_at).await
+        };
         if let Ok(Some(outcome)) = micro {
+            let unsent = self.messages.unsent().to_vec();
             self.apply_compaction_outcome(&outcome);
             self.restore_unsent(unsent);
             events.extend(crate::compaction::compaction_events(
@@ -395,14 +404,14 @@ impl AgentLoop {
         if !compactor.should_compact(used_tokens) {
             return;
         }
-        let round = compactor
-            .compact(
-                &sent,
-                &self.file_state,
-                self.session_summary_path.as_deref(),
-            )
-            .await;
+        let round = {
+            let sent = &self.messages.get()[..self.messages.sent_count()];
+            compactor
+                .compact(sent, &self.file_state, self.session_summary_path.as_deref())
+                .await
+        };
         if let Ok(outcome) = round {
+            let unsent = self.messages.unsent().to_vec();
             self.apply_compaction_outcome(&outcome);
             self.restore_unsent(unsent);
             events.extend(crate::compaction::compaction_events(
@@ -4273,6 +4282,56 @@ mod tests {
         assert!(
             source.contains(".with_clock(clock)"),
             "the loop uses the same clock"
+        );
+    }
+
+    // --- shadow-115: the compaction triggers consume BORROWED slices — the
+    // no-trigger path (the common case) must never deep-copy the store, or
+    // every turn pays the R8-confirmed full-store clone class. ---
+
+    #[test]
+    fn test_compact_for_turn_no_full_copy_when_idle() {
+        // Structural guard (contract 115): `compact_for_turn` body carries
+        // exactly the two restore-path `unsent.to_vec()` clones (one per
+        // round arm) and hands the triggers borrowed slices — reverting to
+        // the unconditional per-turn `sent`/`unsent` copies makes this red.
+        let source = include_str!("mod.rs");
+        let body = source
+            .split("async fn compact_for_turn")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .unwrap_or_default();
+        assert_eq!(
+            body.matches("to_vec()").count(),
+            2,
+            "only the restore path clones, once per round arm: {body}"
+        );
+        assert!(
+            body.contains("let sent = &self.messages.get()[..self.messages.sent_count()]"),
+            "the triggers consume borrowed slices"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compact_for_turn_borrow_path_runs_turn() {
+        // The borrow-based triggers (contract 115) leave the no-trigger path
+        // behavior unchanged: a turn with a wired compactor but no trigger
+        // completes normally and the store is untouched.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 200_000, Arc::new(SystemClock));
+        let before = loop_.messages().len();
+        loop_.inject("plain turn").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "no compaction triggered"
+        );
+        assert_eq!(
+            loop_.messages().len(),
+            before + 2,
+            "the store grew by the exchange only"
         );
     }
 

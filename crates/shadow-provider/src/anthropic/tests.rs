@@ -1230,6 +1230,84 @@ fn test_warmup_preserves_message_marker_prefix() {
     assert_eq!(kept[prefix_end - 1]["role"], "user");
 }
 
+#[test]
+fn test_warmup_prefix_alignment_tool_tail() {
+    // Tool-first resume shape: `[.., user, assistant(tool_use), tool_result]`.
+    // The warm-up and the real request share byte-identical message blocks up
+    // to the LAST user message (the tool_result-bearing user turn) — the
+    // cached segment the real request reuses is exactly what the warm-up
+    // primed, and the tool_use/tool_result pairing stays intact (contract
+    // 116).
+    let provider = provider();
+    let assistant = ChatMessage::assistant_tool_calls(
+        None,
+        vec![crate::provider::ToolCall {
+            id: "call_1".to_owned(),
+            r#type: "function".to_owned(),
+            function: crate::provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }],
+    );
+    let tool = ChatMessage::tool_result("call_1", "file contents");
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("user", "read the file"),
+        assistant,
+        tool,
+    ]);
+    let real = provider.build_body(&req, CacheControlOptions::default());
+    let mut warmup = real.clone();
+    let prefix_end = {
+        let messages = warmup["messages"].as_array().expect("messages");
+        super::warmup_message_prefix(messages).expect("a legal prefix exists")
+    };
+    if let Some(messages) = warmup["messages"].as_array_mut() {
+        messages.truncate(prefix_end);
+    }
+    let real_messages = real["messages"].as_array().expect("real messages");
+    let warmup_messages = warmup["messages"].as_array().expect("warm-up messages");
+    // The shared prefix (system blocks + tool table + messages to the last
+    // user) is byte-identical — cache markers included.
+    assert_eq!(warmup["system"], real["system"], "system blocks identical");
+    assert_eq!(warmup["tools"], real["tools"], "tool table identical");
+    assert_eq!(
+        warmup_messages.as_slice(),
+        &real_messages[..prefix_end],
+        "messages up to the last user are byte-identical"
+    );
+    // The tool pair is preserved in the warm-up (no dangling tool_use) and
+    // the wire shape stays legal (ends on the user-role tool_result).
+    assert_eq!(warmup_messages.len(), 3, "the tool pair rides the warm-up");
+    assert_eq!(warmup_messages[1]["role"], "assistant");
+    assert_eq!(warmup_messages[2]["role"], "user");
+    assert_eq!(warmup_messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(warmup_messages.last().expect("last")["role"], "user");
+}
+
+#[test]
+fn test_warmup_prefix_docs_note_cost() {
+    // The warm-up's one-time full-prefix cost on a long-session resume is
+    // documented on `warmup_message_prefix` (contract 116 decision-side
+    // effect): removing the note makes this red.
+    let source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/anthropic/mod.rs"))
+            .expect("anthropic source readable");
+    let docs = source
+        .split("fn warmup_message_prefix")
+        .next()
+        .unwrap_or(&source);
+    assert!(
+        docs.contains("one-time first-round cost"),
+        "the long-session full-prefix cost is documented"
+    );
+    assert!(
+        docs.contains("not pre-warmed"),
+        "the marker-alignment limitation is documented"
+    );
+}
+
 #[tokio::test]
 async fn test_warmup_tool_first_conversation_not_400() {
     // A resume shaped `[assistant(tool_use), tool_result]` must NOT send an

@@ -1,5 +1,33 @@
 # Progress（会话日志）
 
+## Session 2026-08-19（M3 R9 复评修复 + 115~116 实现闭环）
+
+- 用户指令「/code-review max 检查刚才的修复，不设上限，agent≤1」：
+  内联十角度 + 唯一 1 sweep agent（sweep 6 条 + 内联 4 条，去重后验证）→
+  **5 存活（2 CONFIRMED + 3 PLAUSIBLE）+ 2 REFUTED**（sweep 的 S2 事件式持久化/
+  S4 saw_text_delta 不可达）。
+- 修复 3 项（a42b6fe）：F1=ensure_role_alternation 无条件 to_vec 每轮全量拷贝
+  （R8 同族复发）改借用扫描+结构守卫；F2=[assistant] 3+ 连续 run 单遍 drop 不收敛
+  改 while 收敛+测试；F4=软完成补流过滤终结 Error 事件。F3（双预算计费口径）/
+  F5（file_state 合并恒真）记录不修改。
+- 用户指令「按照 specs/ 中的修复合约 115-116 将相关问题全部修复」：
+  - shadow-115：compact_for_turn 借用化（sent/unsent 借用切片限定在触发调用块内，
+    仅 restore 路径拷贝一次；工作树中已存在与合约一致的借用化改动，本会话核查
+    语义等价后补 2 测试：结构守卫 test_compact_for_turn_no_full_copy_when_idle +
+    test_compact_for_turn_borrow_path_runs_turn）。
+  - shadow-116：warmup_message_prefix 文档补注成本与 marker 对齐局限 +
+    test_warmup_prefix_alignment_tool_tail（tool-first resume 前缀段字节一致、
+    工具对不拆散）+ test_warmup_prefix_docs_note_cost 结构守卫。
+- 验证：115/116 lifecycle 各 3/3 PASS 零 skip；workspace 1002 tests / 0 failed；
+  clippy 零警告；fmt 干净。
+- 提交：见 git log 本周期 commit（含 task_plan/progress 同步）。
+
+### 错误与处置（本 session）
+
+| 错误 | 处置 |
+|------|------|
+| 用户质疑「三个合约怎么还是一堆问题」 | 如实回应：2 CONFIRMED 中 to_vec 系 R8 同族复发、[a,a] 不收敛系单对推演不足，均为实现质量缺陷；F3/F5 为合约措辞张力；立即修复 3 项并验证 |
+
 ## Session 2026-08-19（M3 八轮评审 + 112~114 修复闭环）
 
 - 用户指令「按照 specs/ 中的修复合约 112-114 将相关问题全部修复」。
