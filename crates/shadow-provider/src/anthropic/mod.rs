@@ -184,8 +184,9 @@ struct AdapterState {
 }
 
 /// Tracks the warm-up: not yet attempted, warmed (carrying the configuration
-/// subsequent requests must match), or failed (the adapter falls back to
-/// un-warmed requests).
+/// subsequent requests must match), failed (the adapter falls back to
+/// un-warmed requests), or inapplicable (thinking sessions cannot use the
+/// zero-output pre-warm at all).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum WarmupState {
     /// No warm-up has completed.
@@ -195,6 +196,27 @@ enum WarmupState {
     Warmed(RequestConfigSnapshot),
     /// A warm-up was attempted and failed.
     Failed,
+    /// The configuration cannot use a zero-output warm-up: the official wire
+    /// contract makes `max_tokens: 0` mutually exclusive with
+    /// `thinking.type: "enabled"`, so no warm-up request is ever sent.
+    /// Terminal like `Failed` (later requests do not retry the warm-up), but
+    /// the meaning is "not applicable" rather than "attempt failed"
+    /// (contract 094).
+    Inapplicable,
+}
+
+/// The payload-free, user-observable mirror of [`WarmupState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupStatus {
+    /// No warm-up has completed yet.
+    NotWarmed,
+    /// The static prefix has been warmed.
+    Warmed,
+    /// A warm-up was attempted and failed; requests fall back to un-warmed.
+    Failed,
+    /// The configuration cannot use a zero-output warm-up (thinking enabled);
+    /// no warm-up request is ever sent.
+    Inapplicable,
 }
 
 impl AnthropicProvider {
@@ -251,6 +273,19 @@ impl AnthropicProvider {
             .is_ok_and(|state| matches!(state.warmup, WarmupState::Warmed(_)))
     }
 
+    /// The warm-up status, payload-free for outside observers.
+    #[must_use]
+    pub fn warmup_status(&self) -> WarmupStatus {
+        self.state
+            .lock()
+            .map_or(WarmupStatus::Failed, |state| match state.warmup {
+                WarmupState::NotWarmed => WarmupStatus::NotWarmed,
+                WarmupState::Warmed(_) => WarmupStatus::Warmed,
+                WarmupState::Failed => WarmupStatus::Failed,
+                WarmupState::Inapplicable => WarmupStatus::Inapplicable,
+            })
+    }
+
     /// The latch snapshot the first request established, if any.
     #[must_use]
     pub fn latch_snapshot(&self) -> Option<(bool, Option<String>)> {
@@ -284,12 +319,19 @@ impl AnthropicProvider {
 
     /// Places the cache breakpoints for one request (contract 028).
     ///
+    /// `messages` counts the NON-SYSTEM messages that reach the wire as the
+    /// `messages` array — the same population `map_messages` places the marker
+    /// over — so the declared layout and the wire placement share both the
+    /// section decision and the shape precondition.
+    ///
     /// Layout: breakpoint 1 on the static core system block (TTL 1h); the
     /// identity header prefix is never cached because it precedes the marker;
     /// breakpoint 2 on the tool table (or degenerates to the last tool's
     /// `cache_control`); breakpoint 3 is the message-level marker on the last
     /// message's final block, moved to the second-to-last message under
-    /// `skipCacheWrite`. The layout is 3 sections at most — under the
+    /// `skipCacheWrite` — which requires a second-to-last message to exist
+    /// (with fewer than two messages the third breakpoint is not declared,
+    /// contract 094). The layout is 3 sections at most — under the
     /// 4-breakpoint API cap — and `build_body` asserts the invariant.
     #[must_use]
     pub fn plan_breakpoints(
@@ -309,10 +351,17 @@ impl AnthropicProvider {
             section: SectionKind::Tools,
             ttl: None,
         });
-        breakpoints.push(BreakpointSection {
-            section: marker_section(options),
-            ttl: None,
-        });
+        // The declared layout and the wire placement share `marker_section`
+        // AND the same shape precondition: penultimate placement needs a
+        // second-to-last message to exist. With fewer than two non-system
+        // messages there is no marker on the wire, so the layout must not
+        // declare one either (contract 094).
+        if !(marker_section(options) == SectionKind::MessageMarkerPenultimate && messages < 2) {
+            breakpoints.push(BreakpointSection {
+                section: marker_section(options),
+                ttl: None,
+            });
+        }
         debug_assert!(
             breakpoints.len() <= MAX_BREAKPOINTS,
             "breakpoint layout must stay within the API cap"
@@ -329,15 +378,22 @@ impl AnthropicProvider {
     /// never on a thinking block.
     #[must_use]
     pub fn build_body(&self, request: &ChatRequest, options: CacheControlOptions) -> Value {
-        let layout = self.plan_breakpoints(request.messages.len(), options);
+        let layout = self.plan_breakpoints(
+            request.messages.len() - system_message_count(&request.messages),
+            options,
+        );
         debug_assert!(
-            layout.breakpoints.last().is_none_or(|section| {
-                matches!(
-                    section.section,
-                    SectionKind::MessageMarker | SectionKind::MessageMarkerPenultimate
-                )
-            }),
-            "message-level marker must be the final planned breakpoint"
+            layout
+                .breakpoints
+                .iter()
+                .position(|section| {
+                    matches!(
+                        section.section,
+                        SectionKind::MessageMarker | SectionKind::MessageMarkerPenultimate
+                    )
+                })
+                .is_none_or(|pos| pos == layout.breakpoints.len() - 1),
+            "a declared message-level marker must be the final planned breakpoint"
         );
         // Map ALL leading system messages into `system` blocks: the first is
         // split into identity header + cached static core; every subsequent
@@ -404,9 +460,11 @@ impl AnthropicProvider {
         if self.config.thinking {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": 10_000 });
         }
-        if let Some(effort) = &self.config.effort {
-            body["reasoning_effort"] = json!(effort);
-        }
+        // `effort` deliberately never reaches the wire: the official Messages
+        // API Body Parameters set has no top-level key for it (any extra
+        // top-level key is a 400). The config field stays — it participates in
+        // the warm-up latch consistency check — but Anthropic reasoning effort
+        // is expressed solely through `thinking` (contract 094).
         body
     }
 
@@ -464,7 +522,29 @@ impl AnthropicProvider {
             effort: self.config.effort.clone(),
         };
         self.latch_config(&snapshot)?;
+        // Official wire constraint (Prompt Caching Limitations): `max_tokens: 0`
+        // is mutually exclusive with `thinking.type: "enabled"`. A thinking
+        // session has no legal zero-output pre-warm, so no request is sent at
+        // all — the configuration is latched (consistency checks unchanged)
+        // and the warm-up is terminally marked inapplicable (contract 094).
+        if self.config.thinking {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
+            state.warmup = WarmupState::Inapplicable;
+            return Ok(());
+        }
         let mut body = self.build_body(request, CacheControlOptions::default());
+        // Official wire constraint: `max_tokens: 0` is mutually exclusive with
+        // `stream: true`. The official default for `stream` is false, so
+        // REMOVING the key (rather than writing `false`) keeps the
+        // "never send a parameter the request does not need" discipline. The
+        // 200 response is a plain JSON document the caller never reads, so
+        // the non-streaming shape changes no consumer (contract 094).
+        if let Some(object) = body.as_object_mut() {
+            object.remove("stream");
+        }
         body["max_tokens"] = json!(0);
         // The warm-up carries the shared prefix: system blocks plus the first
         // user message — `messages` must be non-empty on the wire, and the
@@ -524,6 +604,12 @@ impl Provider for AnthropicProvider {
             // (contract 052). A failed warm-up falls back to un-warmed requests
             // and must not block the turn. The warm-up runs once, before the
             // retry loop: it is a best-effort prefix pre-write, not a turn.
+            // The REQUEST trigger is `NotWarmed && !thinking`: a thinking
+            // session's `warm_up` call short-circuits to the terminal
+            // Inapplicable state without any network dispatch (the official
+            // wire contract makes `max_tokens: 0` mutually exclusive with
+            // enabled thinking, so a warm-up request would be a guaranteed
+            // 400) while still latching the configuration (contract 094).
             let not_warmed = self
                 .state
                 .lock()
@@ -539,38 +625,41 @@ impl Provider for AnthropicProvider {
             // first attempt, so `max_retries = 0` still dispatches once and
             // surfaces the real error. The warm-up path deliberately does not
             // retry (best-effort pre-write, contract 052 fallback semantics).
+            // Loop shape (contract 095): both exits RETURN — `Ok` builds and
+            // returns the stream, the last attempt's real error is returned
+            // as-is. Loop exhaustion therefore surfaces the LAST REAL error;
+            // the `loop` form makes a synthetic post-loop fallback branch
+            // structurally impossible (there is no code after the loop).
             let mut backoff = crate::backoff::ExponentialBackoff::new();
             let attempts = self.config.max_retries + 1;
-            let mut response = None;
-            for attempt in 0..attempts {
+            let mut attempt = 0;
+            loop {
                 match self.attempt_once(&body).await {
-                    Ok(resp) => {
-                        response = Some(resp);
-                        break;
+                    Ok(response) => {
+                        let bytes = response.bytes_stream();
+                        let sse = sse::parse_sse(bytes);
+                        let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let streaming: Streaming = Box::pin(stream);
+                        return Ok(streaming);
                     }
-                    Err(e) if crate::backoff::is_retryable(&e) && attempt + 1 < attempts => {
-                        let wait = backoff.next_interval();
-                        tracing::warn!(
-                            provider = "anthropic",
-                            attempt,
-                            retry_in_ms = wait.as_millis(),
-                            error = %e,
-                            "retrying provider request"
-                        );
-                        tokio::time::sleep(wait).await;
+                    Err(e) => {
+                        if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
+                            let wait = backoff.next_interval();
+                            tracing::warn!(
+                                provider = "anthropic",
+                                attempt,
+                                retry_in_ms = wait.as_millis(),
+                                error = %e,
+                                "retrying provider request"
+                            );
+                            tokio::time::sleep(wait).await;
+                            attempt += 1;
+                        } else {
+                            return Err(e);
+                        }
                     }
-                    Err(e) => return Err(e),
                 }
             }
-            let response = response.ok_or_else(|| ProviderError::Upstream {
-                status: 0,
-                message: "retries exhausted".to_owned(),
-            })?;
-            let bytes = response.bytes_stream();
-            let sse = sse::parse_sse(bytes);
-            let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
-            let streaming: Streaming = Box::pin(stream);
-            Ok(streaming)
         })
     }
 }
@@ -688,12 +777,19 @@ fn map_messages<'a>(
     // the same source `plan_breakpoints` declares its layout from, so the
     // planned layout and the wire placement cannot drift apart. The marker
     // never lands on a thinking block (shadow emits text / tool_use /
-    // tool_result blocks only).
+    // tool_result blocks only). Penultimate placement requires a second-to-
+    // last message to exist: with fewer than two messages there is no
+    // volatile tail to exclude, and placing the marker on the only message
+    // would cache that entire volatile message — the exact pollution
+    // `skipCacheWrite` exists to prevent — so no marker is placed at all
+    // (contract 094).
     let target = match marker_section(options) {
-        SectionKind::MessageMarkerPenultimate => mapped.len().saturating_sub(2),
-        _ => mapped.len().saturating_sub(1),
+        SectionKind::MessageMarkerPenultimate if mapped.len() >= 2 => Some(mapped.len() - 2),
+        SectionKind::MessageMarkerPenultimate => None,
+        _ => Some(mapped.len().saturating_sub(1)),
     };
-    if let Some(message) = mapped.get_mut(target)
+    if let Some(target) = target
+        && let Some(message) = mapped.get_mut(target)
         && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
         && let Some(last) = blocks.last_mut()
     {

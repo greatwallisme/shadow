@@ -219,13 +219,20 @@ impl Provider for DeepSeekProvider {
                 return Err(ProviderError::CircuitOpen);
             }
             let mut backoff = ExponentialBackoff::new();
-            let mut response = None;
             // HLD §7: `max_retries` is the number of RETRIES after the first
             // attempt (default 3 → 1 initial + 3 retries), so `max_retries = 0`
             // still dispatches once and surfaces the real provider error
             // (contract 052).
+            //
+            // Loop shape (contract 095): both exits RETURN — `Ok` records the
+            // success, builds and returns the stream, and the last attempt's
+            // real error is returned as-is. Loop exhaustion therefore surfaces
+            // the LAST REAL error; the `loop` form makes a synthetic
+            // post-loop fallback branch structurally impossible (there is no
+            // code after the loop).
             let attempts = self.config.max_retries + 1;
-            for attempt in 0..attempts {
+            let mut attempt = 0;
+            loop {
                 // Re-check the breaker before every dispatch so an open breaker
                 // stops even in-flight retry loops.
                 if self.breaker_is_open() {
@@ -233,44 +240,41 @@ impl Provider for DeepSeekProvider {
                 }
                 match self.attempt_once(&request).await {
                     Ok(resp) => {
-                        response = Some(resp);
-                        break;
-                    }
-                    Err(e) if is_retryable(&e) && attempt + 1 < attempts => {
-                        self.record_failure();
-                        let wait = backoff.next_interval();
-                        tracing::warn!(
-                            provider = "deepseek",
-                            attempt,
-                            retry_in_ms = wait.as_millis(),
-                            error = %e,
-                            "retrying provider request"
-                        );
-                        sleep(wait).await;
+                        self.record_success();
+                        let bytes = resp.bytes_stream();
+                        let sse = sse::parse_sse(bytes);
+                        let stream = with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let streaming: Streaming = Box::pin(stream);
+                        return Ok(streaming);
                     }
                     Err(e) => {
-                        // A permanent client error (auth, invalid model, bad
-                        // request) is not a capacity failure: recording it
-                        // would open the circuit on a misconfiguration and hide
-                        // the real error behind a misleading `CircuitOpen`
-                        // (contract 045/052). Only network / 5xx / 429 count.
-                        if !is_permanent_client_error(&e) {
+                        if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
+                            let wait = backoff.next_interval();
+                            tracing::warn!(
+                                provider = "deepseek",
+                                attempt,
+                                retry_in_ms = wait.as_millis(),
+                                error = %e,
+                                "retrying provider request"
+                            );
+                            sleep(wait).await;
+                            attempt += 1;
+                        } else {
+                            // A permanent client error (auth, invalid model,
+                            // bad request) is not a capacity failure: recording
+                            // it would open the circuit on a misconfiguration
+                            // and hide the real error behind a misleading
+                            // `CircuitOpen` (contract 045/052). Only network /
+                            // 5xx / 429 count.
+                            if !is_permanent_client_error(&e) {
+                                self.record_failure();
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             }
-            let response = response.ok_or_else(|| ProviderError::Upstream {
-                status: 0,
-                message: "retries exhausted".to_owned(),
-            })?;
-            self.record_success();
-            let bytes = response.bytes_stream();
-            let sse = sse::parse_sse(bytes);
-            let stream = with_idle_timeout(sse, self.config.stream_idle_timeout);
-            let streaming: Streaming = Box::pin(stream);
-            Ok(streaming)
         })
     }
 }

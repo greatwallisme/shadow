@@ -342,53 +342,56 @@ impl Provider for OpenAIProvider {
                 return Err(ProviderError::CircuitOpen);
             }
             let mut backoff = ExponentialBackoff::new();
-            let mut response = None;
             // `max_retries` is the number of RETRIES after the first attempt
             // (default 3 → 1 initial + 3 retries), matching DeepSeek.
+            //
+            // Loop shape (contract 095): both exits RETURN — `Ok` records the
+            // success, builds and returns the stream, and the last attempt's
+            // real error is returned as-is. Loop exhaustion therefore surfaces
+            // the LAST REAL error; the `loop` form makes a synthetic
+            // post-loop fallback branch structurally impossible (there is no
+            // code after the loop).
             let attempts = OPENAI_MAX_RETRIES + 1;
-            for attempt in 0..attempts {
+            let mut attempt = 0;
+            loop {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
                 }
                 match self.attempt_once(&request).await {
                     Ok(resp) => {
-                        response = Some(resp);
-                        break;
-                    }
-                    Err(e) if is_retryable(&e) && attempt + 1 < attempts => {
-                        self.record_failure();
-                        let wait = backoff.next_interval();
-                        tracing::warn!(
-                            provider = "openai",
-                            attempt,
-                            retry_in_ms = wait.as_millis(),
-                            error = %e,
-                            "retrying provider request"
-                        );
-                        tokio::time::sleep(wait).await;
+                        self.record_success();
+                        let bytes = resp.bytes_stream();
+                        let sse = sse::parse_sse(bytes);
+                        let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
+                        let streaming: Streaming = Box::pin(stream);
+                        return Ok(streaming);
                     }
                     Err(e) => {
-                        // A permanent client error (auth, bad request, 404)
-                        // is not a capacity failure and must not open the
-                        // circuit (same discipline as DeepSeek / contract
-                        // 045: only network / 5xx / 429 count).
-                        if !is_permanent_client_error(&e) {
+                        if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
+                            let wait = backoff.next_interval();
+                            tracing::warn!(
+                                provider = "openai",
+                                attempt,
+                                retry_in_ms = wait.as_millis(),
+                                error = %e,
+                                "retrying provider request"
+                            );
+                            tokio::time::sleep(wait).await;
+                            attempt += 1;
+                        } else {
+                            // A permanent client error (auth, bad request,
+                            // 404) is not a capacity failure and must not
+                            // open the circuit (same discipline as DeepSeek /
+                            // contract 045: only network / 5xx / 429 count).
+                            if !is_permanent_client_error(&e) {
+                                self.record_failure();
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             }
-            let response = response.ok_or_else(|| ProviderError::Upstream {
-                status: 0,
-                message: "retries exhausted".to_owned(),
-            })?;
-            self.record_success();
-            let bytes = response.bytes_stream();
-            let sse = sse::parse_sse(bytes);
-            let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
-            let streaming: Streaming = Box::pin(stream);
-            Ok(streaming)
         })
     }
 }

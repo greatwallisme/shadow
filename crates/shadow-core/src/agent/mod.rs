@@ -582,10 +582,12 @@ impl AgentLoop {
     }
 
     /// Drives the provider/tool iterations of one turn, bounded by
-    /// [`MAX_TOOL_ITERATIONS`]. Each phase keeps its own stream-idle fallback
-    /// so a single hanging request cannot block the turn forever, while the
-    /// caller's whole-turn timeout caps the cumulative time across phases and
-    /// tool execution.
+    /// [`MAX_TOOL_ITERATIONS`]. The sole stream-idle authority is the
+    /// provider layer's `with_idle_timeout` wrapper (contract 091): a
+    /// hanging request surfaces as the provider's idle error through the
+    /// phase stream, and core is bounded only by the caller's whole-turn
+    /// timeout (which drops this future — the `TimedOut` error never flows
+    /// through the phase error handling below, contract 095).
     async fn drive_turn(
         &mut self,
         turn_id: &str,
@@ -609,11 +611,12 @@ impl AgentLoop {
                     // arrives as the provider layer's `Upstream` idle error
                     // (contract 091) and is tagged `timeout` (matching the
                     // whole-turn `interrupted` convention), not `provider`
-                    // (contract 044).
+                    // (contract 044). The message match goes through the
+                    // provider's shared constant so the vocabulary has one
+                    // source across crates (contract 095).
                     let kind = match &error {
-                        LoopError::TimedOut => "timeout".to_owned(),
                         LoopError::Provider(ProviderError::Upstream { status: 0, message })
-                            if message == "stream idle timeout" =>
+                            if message == shadow_provider::STREAM_IDLE_MESSAGE =>
                         {
                             "timeout".to_owned()
                         }
@@ -2103,7 +2106,7 @@ mod tests {
                 super::LoopError::Provider(shadow_provider::ProviderError::Upstream {
                     status: 0,
                     message
-                }) if message == "stream idle timeout"
+                }) if message == shadow_provider::STREAM_IDLE_MESSAGE
             ),
             "provider-layer idle error carries the hang: {err:?}"
         );
@@ -2176,6 +2179,67 @@ mod tests {
         assert!(
             !phase.contains("tokio::time::timeout"),
             "run_provider_phase must not wrap stream.next() in an outer timeout:\n{phase}"
+        );
+    }
+
+    #[test]
+    fn test_drive_turn_match_arms_reachable() {
+        // Structural guard (contract 095): the drive_turn error-classification
+        // match carries NO `LoopError::TimedOut` arm (the whole-turn timeout
+        // drops the drive_turn future — its error is constructed and returned
+        // by run_turn itself and never reaches phase error handling), and the
+        // idle arm matches through the provider's shared constant, with a
+        // `provider` fallback arm present.
+        let source = include_str!("mod.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let classification = production
+            .split("let kind = match &error {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n                    };").next())
+            .unwrap_or("");
+        assert!(
+            !classification.contains("LoopError::TimedOut"),
+            "drive_turn classification must not carry the unreachable TimedOut arm:\n{classification}"
+        );
+        assert!(
+            classification.contains("shadow_provider::STREAM_IDLE_MESSAGE"),
+            "the idle arm must match via the shared provider constant:\n{classification}"
+        );
+        assert!(
+            classification.contains("\"provider\""),
+            "the provider fallback arm must remain:\n{classification}"
+        );
+        // The idle message literal exists nowhere in core production source:
+        // the vocabulary crosses crates as a symbol, not a string.
+        let literal = ["stream", " idle", " timeout"].concat();
+        assert!(
+            !production.contains(&literal),
+            "core must reference the idle message only via the shared constant"
+        );
+    }
+
+    #[test]
+    fn test_drive_turn_doc_matches_091() {
+        // Comment-behavior consistency guard (contract 095): the drive_turn
+        // doc comment must NOT claim core keeps its own stream-idle fallback
+        // (the structure guard test_core_no_outer_stream_timeout asserts the
+        // opposite), and MUST state the provider-layer idle authority.
+        let source = include_str!("mod.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let doc = production
+            .split("async fn drive_turn")
+            .next()
+            .unwrap_or("")
+            .rsplit("/// Drives the provider/tool iterations")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !doc.contains("stream-idle fallback"),
+            "drive_turn doc must not claim a core stream-idle fallback:\n{doc}"
+        );
+        assert!(
+            doc.contains("with_idle_timeout"),
+            "drive_turn doc must name the provider-layer idle authority:\n{doc}"
         );
     }
 

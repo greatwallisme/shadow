@@ -35,7 +35,7 @@ pub use provider::{
 
 use futures::StreamExt as _;
 
-/// Default stream idle timeout: a stream delivering no chunk within this
+/// Default stream-idle window: a stream delivering no chunk within this
 /// window is considered dead and ends with an error instead of stalling the
 /// turn forever. Crate-level single source for every chat adapter (HLD §7
 /// reliability-constant symmetry, contract 084); adapters with their own
@@ -43,13 +43,21 @@ use futures::StreamExt as _;
 /// config, never by re-implementing the wrapper.
 pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The error message `with_idle_timeout` produces when a stream goes idle.
+/// The core's error classification matches this EXACT value to tag the event
+/// kind `timeout`, so the string is a cross-crate contract: both the producer
+/// (this wrapper) and the consumer (shadow-core) reference this one symbol —
+/// any rewrite necessarily changes the shared constant and trips both sides'
+/// guard tests (contract 095).
+pub const STREAM_IDLE_MESSAGE: &str = "stream idle timeout";
+
 /// Ends the stream with an error when no chunk arrives within `idle`.
 ///
 /// Shared wrapper for every adapter's `stream_chat` tail: a connection that
 /// stays open but stops delivering bytes (proxy hang, half-dead upstream)
 /// must surface as an error within `idle`, not stall the agent loop forever.
 /// The error is the DeepSeek-established mapping (`Upstream` with the
-/// `stream idle timeout` message family — a half-dead network is not a
+/// [`STREAM_IDLE_MESSAGE`] family — a half-dead network is not a
 /// synthesizable `reqwest::Error`), produced in this one place for all
 /// three adapters (contract 084).
 pub fn with_idle_timeout<S>(
@@ -72,7 +80,7 @@ where
                 Err(_) => Some((
                     Err(ProviderError::Upstream {
                         status: 0,
-                        message: "stream idle timeout".to_owned(),
+                        message: STREAM_IDLE_MESSAGE.to_owned(),
                     }),
                     (stream, idle, false),
                 )),
@@ -95,6 +103,45 @@ mod tests {
         assert_eq!(
             crate::deepseek::DeepSeekConfig::new("m").stream_idle_timeout,
             crate::STREAM_IDLE_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn test_with_idle_timeout_uses_shared_constant() {
+        // The idle error's message is a cross-crate contract (shadow-core
+        // matches the exact value to classify the event kind): the produced
+        // error must be byte-equal to the shared constant, and the literal
+        // may exist ONLY at the constant definition — a second literal
+        // anywhere in production source would be an untracked copy that can
+        // drift (contract 095).
+        use std::time::Duration;
+        let hanging =
+            futures::stream::pending::<Result<crate::ProviderChunk, crate::ProviderError>>();
+        let mut wrapped = Box::pin(crate::with_idle_timeout(hanging, Duration::from_millis(50)));
+        let error = wrapped
+            .next()
+            .await
+            .expect("idle window produces the error")
+            .expect_err("the item is the idle error");
+        match error {
+            crate::ProviderError::Upstream { status: 0, message } => {
+                assert_eq!(
+                    message,
+                    crate::STREAM_IDLE_MESSAGE,
+                    "idle message must be byte-equal to the shared constant"
+                );
+            }
+            other => panic!("idle error stays in the Upstream family: {other:?}"),
+        }
+        // Structural: the literal exists exactly once in this file's
+        // production source (the const definition).
+        let source = include_str!("lib.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let literal = ["stream", " idle", " timeout"].concat();
+        let occurrences = production.matches(&literal).count();
+        assert_eq!(
+            occurrences, 1,
+            "the idle message literal must exist only at the constant definition"
         );
     }
 

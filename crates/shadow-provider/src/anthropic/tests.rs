@@ -3,11 +3,32 @@
 use serde_json::{Value, json};
 
 use super::{
-    AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, anthropic_capability,
+    AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, WarmupStatus,
+    anthropic_capability,
 };
 use crate::capability::CacheControlMethod;
 use crate::provider::{ChatMessage, ChatRequest, Provider};
 use futures::StreamExt;
+
+/// The official Messages API Body Parameters set, verbatim (platform.claude.com
+/// Messages API reference, fetched 2026-08-18). Any top-level key a request
+/// body carries OUTSIDE this set is a guaranteed 400. This constant is the
+/// single source every legal-key assertion consumes — a hand-written list in
+/// a test is a self-invented contract and is forbidden (contract 094).
+const OFFICIAL_TOP_LEVEL_PARAMS: &[&str] = &[
+    "model",
+    "messages",
+    "max_tokens",
+    "system",
+    "metadata",
+    "stop_sequences",
+    "stream",
+    "temperature",
+    "thinking",
+    "tool_choice",
+    "tools",
+    "service_tier",
+];
 
 fn provider() -> AnthropicProvider {
     AnthropicProvider::new(AnthropicConfig::claude_sonnet())
@@ -165,19 +186,14 @@ fn test_skip_cache_write_no_top_level_field() {
         body.get("cache_control").is_none(),
         "top-level cache_control must not exist: {body}"
     );
-    // Every top-level key is a real Messages API parameter.
+    // Every top-level key is a real Messages API parameter — checked against
+    // the single-source official constant, never a hand-written list
+    // (contract 094).
     for key in body.as_object().expect("object").keys() {
-        let legal = [
-            "model",
-            "max_tokens",
-            "stream",
-            "system",
-            "tools",
-            "messages",
-            "thinking",
-            "reasoning_effort",
-        ];
-        assert!(legal.contains(&key.as_str()), "illegal top-level key {key}");
+        assert!(
+            OFFICIAL_TOP_LEVEL_PARAMS.contains(&key.as_str()),
+            "illegal top-level key {key}"
+        );
     }
     // The anti-pollution effect is real: the marker sits on the
     // second-to-last message (checked by test_skip_cache_write_marker_move).
@@ -299,10 +315,13 @@ async fn test_warmup_failure_fallback() {
 async fn test_failed_warmup_releases_latch_for_config_retry() {
     // A failed warm-up must release the latch: the user correcting the
     // thinking/effort configuration and retrying is the expected recovery —
-    // a failed attempt never established a warmed prefix to protect.
+    // a failed attempt never established a warmed prefix to protect. The
+    // failing config here is NOT thinking (a thinking session short-circuits
+    // to Inapplicable without a request, contract 094); it fails through a
+    // real network error instead.
     let config = AnthropicConfig {
         base_url: "http://127.0.0.1:1".to_owned(),
-        thinking: true,
+        effort: Some("high".to_owned()),
         ..AnthropicConfig::claude_sonnet()
     };
     let provider = AnthropicProvider::with_credential(
@@ -328,8 +347,18 @@ async fn test_failed_warmup_releases_latch_for_config_retry() {
 
 #[test]
 fn test_max_tokens_zero_warmup_body() {
+    // The zero-output warm-up body shape, mirroring exactly what `warm_up`
+    // builds: build_body → REMOVE the `stream` key (official Limitations make
+    // `max_tokens: 0` mutually exclusive with `stream: true`; the official
+    // default for `stream` is false, so removal is equivalent to false while
+    // keeping the "never send an unneeded parameter" discipline) → overwrite
+    // `max_tokens` to 0 → truncate messages to the shared prefix (contract
+    // 094).
     let provider = provider();
     let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    if let Some(object) = body.as_object_mut() {
+        object.remove("stream");
+    }
     body["max_tokens"] = json!(0);
     // The warm-up truncates to the shared prefix: system blocks plus the
     // FIRST user message (a non-empty `messages` array is a wire requirement,
@@ -338,6 +367,10 @@ fn test_max_tokens_zero_warmup_body() {
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         messages.truncate(1);
     }
+    assert!(
+        body.get("stream").is_none(),
+        "warm-up body must not carry the stream key: {body}"
+    );
     assert_eq!(body["max_tokens"], 0);
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(
@@ -579,32 +612,6 @@ fn test_parallel_tool_results_merge_into_single_user_message() {
     }
 }
 
-/// Serves `connections` Anthropic-format SSE 200 responses over ephemeral
-/// ports, for adapter-level wiring tests.
-fn serve_anthropic_sse(connections: usize) -> (String, std::thread::JoinHandle<()>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
-    let addr = listener.local_addr().expect("address");
-    let handle = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut stream, _) = listener.accept().expect("accepts");
-            let mut buf = [0u8; 8192];
-            let _ = std::io::Read::read(&mut stream, &mut buf);
-            let body = concat!(
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
-        }
-    });
-    (format!("http://{addr}"), handle)
-}
-
 /// Serves an HTTP `status` line for every one of `connections` requests
 /// (retry-path tests: 429 / 401 / 503 responses). The status line carries a
 /// reason phrase — reqwest rejects a bare code.
@@ -820,8 +827,11 @@ async fn test_anthropic_warm_up_invoked_production() {
     // The warm-up is wired into the first production request: after a
     // `stream_chat` against a live endpoint the provider reports warmed, so
     // the first real turn no longer suffers an inevitable all-miss cache round
-    // (contract 052).
-    let (base_url, thread) = serve_anthropic_sse(2);
+    // (contract 052). The endpoint is body-validating (094): the warm-up
+    // connection is answered 200 only when its body satisfies the official
+    // zero-output shape (no `stream` key, `max_tokens == 0`), so a warm-up
+    // regression cannot pass vacuously.
+    let (base_url, thread) = serve_anthropic_validating(2);
     let config = AnthropicConfig {
         base_url: format!("{base_url}/v1"),
         ..AnthropicConfig::claude_sonnet()
@@ -844,4 +854,436 @@ async fn test_anthropic_warm_up_invoked_production() {
         provider.is_warmed_up(),
         "the first production request warms the static prefix"
     );
+}
+
+/// Serves a body-validating endpoint over an ephemeral port: every warm-up
+/// shaped body (`max_tokens == 0`) is answered 200 only when it carries NO
+/// `stream` key and no `thinking` block (the official zero-output mutual
+/// exclusions, contract 094); a violating warm-up body gets 400. Real
+/// (streaming) requests are answered with the SSE body. An endpoint that
+/// ignores the request body is vacuously true for this defect family and is
+/// forbidden (contract 094 semantic-validation discipline).
+fn serve_anthropic_validating(connections: usize) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let header_end = buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map_or(buf.len(), |pos| pos + 4);
+                            let expected = content_length(&buf).map_or(0, |len| header_end + len);
+                            if buf.len() >= expected {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let body_start = text.find("\r\n\r\n").map_or(text.len(), |pos| pos + 4);
+            let payload = serde_json::from_str::<serde_json::Value>(&text[body_start..])
+                .unwrap_or(serde_json::Value::Null);
+            let zero_output = payload.get("max_tokens") == Some(&json!(0));
+            let violates = zero_output
+                && (payload.get("stream").is_some() || payload.get("thinking").is_some());
+            let response = if violates {
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+            } else if zero_output {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+            } else {
+                let sse_body = concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+            };
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// Parses `Content-Length` from a raw HTTP request byte buffer.
+fn content_length(buf: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(buf);
+    let line = text
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))?;
+    line.split(':')
+        .nth(1)
+        .and_then(|value| value.trim().parse().ok())
+}
+
+// ---------------------------------------------------------------------------
+// Contract 094: warm-up wire compliance, official top-level parameter set,
+// skipCacheWrite marker shape.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_warmup_body_omits_stream() {
+    // The warm-up body must satisfy BOTH official zero-output mutual
+    // exclusions shadow can reach: no `stream: true` AND no `thinking` block
+    // (thinking sessions skip the warm-up entirely — separate scenario). The
+    // 028 system-breakpoint shape must survive the transformation untouched
+    // (contract 094).
+    let provider = provider();
+    let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    if let Some(object) = body.as_object_mut() {
+        object.remove("stream");
+    }
+    body["max_tokens"] = json!(0);
+    assert!(
+        body.get("stream").is_none(),
+        "warm-up body must not carry stream: {body}"
+    );
+    assert_eq!(body["max_tokens"], 0);
+    assert!(body.get("thinking").is_none());
+    // The system breakpoint layout keeps the 028 shape: uncached identity
+    // header + 1h-TTL static core.
+    let system = body["system"].as_array().expect("system blocks");
+    assert!(system[0].get("cache_control").is_none());
+    assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+}
+
+#[tokio::test]
+async fn test_warmup_passes_strict_endpoint() {
+    // The body-validating endpoint answers a zero-output warm-up 200 ONLY
+    // when its body satisfies the official mutual exclusions (no `stream`
+    // key, no `thinking`); any violation gets 400 and the provider stays
+    // unwarmed. This closes the vacuous-endpoint gap: the old hand-written
+    // servers never parsed the body, so a stream-carrying warm-up passed
+    // (contract 094).
+    let (base_url, thread) = serve_anthropic_validating(2);
+    let config = AnthropicConfig {
+        base_url: format!("{base_url}/v1"),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("warm-up passes the strict endpoint and the real request streams");
+    let mut saw_text = false;
+    while let Some(chunk) = stream.next().await {
+        if let Ok(crate::provider::ProviderChunk::Text { .. }) = chunk {
+            saw_text = true;
+        }
+    }
+    thread.join().expect("server thread joins");
+    assert!(saw_text, "the real request returns a consumable SSE stream");
+    assert!(
+        provider.is_warmed_up(),
+        "warm-up passed the body-validating endpoint"
+    );
+}
+
+#[tokio::test]
+async fn test_thinking_session_skips_warmup() {
+    // A thinking session never sends a warm-up request: the official wire
+    // contract makes `max_tokens: 0` mutually exclusive with
+    // `thinking.type: "enabled"`, so the only legal behavior is to not ask.
+    // The endpoint serves exactly ONE connection (the real request); a second
+    // accept would panic/timeout and prove a warm-up was attempted
+    // (contract 094).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("exactly one connection: real only");
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match std::io::Read::read(&mut stream, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let sse_body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+            sse_body.len()
+        );
+        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+    });
+    let config = AnthropicConfig {
+        base_url: format!("http://{addr}"),
+        thinking: true,
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("real request streams");
+    while stream.next().await.is_some() {}
+    handle
+        .join()
+        .expect("server thread joins: exactly one connection");
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Inapplicable,
+        "thinking sessions terminally mark the warm-up inapplicable"
+    );
+    assert!(!provider.is_warmed_up(), "inapplicable is not warmed");
+}
+
+#[tokio::test]
+async fn test_thinking_skip_keeps_latch() {
+    // The thinking skip still runs `latch_config` (the 028 consistency
+    // semantics are orthogonal to whether a warm-up request was sent), so a
+    // later flip is rejected exactly as before (contract 094).
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        thinking: true,
+        ..AnthropicConfig::claude_sonnet()
+    });
+    let snapshot = super::RequestConfigSnapshot {
+        thinking: true,
+        effort: None,
+    };
+    provider
+        .latch_config(&snapshot)
+        .expect("thinking snapshot latches");
+    // The explicit warm_up on a thinking config marks Inapplicable (no
+    // request) while keeping the latch.
+    provider
+        .warm_up(&system_and_two_turns())
+        .await
+        .expect("thinking warm-up short-circuits to Ok");
+    assert_eq!(provider.warmup_status(), WarmupStatus::Inapplicable);
+    assert!(
+        provider.latch_snapshot().is_some(),
+        "latch survives the thinking skip"
+    );
+    let flip = super::RequestConfigSnapshot {
+        thinking: false,
+        effort: None,
+    };
+    let error = provider
+        .latch_config(&flip)
+        .expect_err("flip after Inapplicable is rejected");
+    assert!(
+        error.to_string().contains("flip"),
+        "error carries the flip semantics: {error}"
+    );
+}
+
+#[test]
+fn test_effort_never_serializes_reasoning_effort() {
+    // The official Messages API Body Parameters set has no `reasoning_effort`
+    // key: an effort-configured request must serialize without it anywhere in
+    // the body (contract 094).
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        effort: Some("high".to_owned()),
+        ..AnthropicConfig::claude_sonnet()
+    });
+    let needle: String = ["reasoning", "_effort"].concat();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert!(
+        body.get(&needle).is_none(),
+        "body must not carry {needle}: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&needle),
+        "serialization must not contain {needle} anywhere: {body}"
+    );
+}
+
+#[test]
+fn test_top_level_keys_match_official_reference() {
+    // Four options shapes (default / skip_cache_write / thinking / effort)
+    // enumerate their top-level keys: every key must belong to the official
+    // 12-parameter Messages API set — the single-source constant, never a
+    // per-test hand-written list (contract 094).
+    let shapes = [
+        (
+            "default",
+            AnthropicConfig::claude_sonnet(),
+            CacheControlOptions::default(),
+        ),
+        (
+            "skip_cache_write",
+            AnthropicConfig::claude_sonnet(),
+            CacheControlOptions {
+                skip_cache_write: true,
+            },
+        ),
+        (
+            "thinking",
+            AnthropicConfig {
+                thinking: true,
+                ..AnthropicConfig::claude_sonnet()
+            },
+            CacheControlOptions::default(),
+        ),
+        (
+            "effort",
+            AnthropicConfig {
+                effort: Some("high".to_owned()),
+                ..AnthropicConfig::claude_sonnet()
+            },
+            CacheControlOptions::default(),
+        ),
+    ];
+    for (label, config, options) in shapes {
+        let provider = AnthropicProvider::new(config);
+        let body = provider.build_body(&system_and_two_turns(), options);
+        for key in body.as_object().expect("object").keys() {
+            assert!(
+                OFFICIAL_TOP_LEVEL_PARAMS.contains(&key.as_str()),
+                "{label}: illegal top-level key {key}"
+            );
+        }
+    }
+    // The single-source constant matches the official Messages API Body
+    // Parameters reference exactly (12 parameters).
+    assert_eq!(OFFICIAL_TOP_LEVEL_PARAMS.len(), 12);
+}
+
+#[test]
+fn test_no_reasoning_effort_in_anthropic_source() {
+    // Structural guard: the string `reasoning_effort` never re-enters the
+    // production source. In the test file it may only appear in this guard,
+    // in absence assertions, or in test function NAMES (a test named after
+    // the key it asserts absent keeps the selector greppable) — never as a
+    // serialized value or a hand-written whitelist entry (contract 094).
+    let needle: String = ["reasoning", "_effort"].concat();
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains(&needle),
+        "{needle} must not exist in anthropic production source"
+    );
+    let tests = include_str!("tests.rs");
+    for (index, line) in tests.lines().enumerate() {
+        if !line.contains(&needle) {
+            continue;
+        }
+        let is_guard = line.contains("concat()")
+            || line.contains("fn test_")
+            || line.contains("contains(&needle)")
+            || line.contains("\"{needle}")
+            || line.contains("{needle}")
+            || line.trim_start().starts_with("//");
+        assert!(
+            is_guard,
+            "line {} mentions {needle} outside an absence guard: {line}",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn test_effort_latch_flip_rejected() {
+    // `effort` stays in the latch consistency domain even though it no longer
+    // reaches the wire: a flip after latching is rejected (contract 094 —
+    // serialization removal is orthogonal to latch semantics).
+    let provider = provider();
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: false,
+            effort: Some("high".to_owned()),
+        })
+        .expect("first latch");
+    let error = provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: false,
+            effort: Some("low".to_owned()),
+        })
+        .expect_err("effort flip rejected");
+    assert!(error.to_string().contains("flip"));
+}
+
+#[test]
+fn test_skip_marker_absent_on_single_message() {
+    // skipCacheWrite with a single wire message: no second-to-last message
+    // exists, so NO marker is placed (placing it on the only message would
+    // cache the entire volatile tail — the exact pollution the option exists
+    // to prevent), and the planned layout declares no penultimate breakpoint
+    // (contract 094).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "only turn"),
+    ]);
+    let options = CacheControlOptions {
+        skip_cache_write: true,
+    };
+    let body = provider.build_body(&req, options);
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1);
+    for block in messages[0]["content"].as_array().expect("blocks") {
+        assert!(
+            block.get("cache_control").is_none(),
+            "no marker on the only message: {messages:?}"
+        );
+    }
+    let layout = provider.plan_breakpoints(1, options);
+    assert!(
+        !layout
+            .breakpoints
+            .iter()
+            .any(|section| section.section == super::SectionKind::MessageMarkerPenultimate),
+        "layout must not declare a penultimate breakpoint: {:?}",
+        layout.breakpoints
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 095: retry-loop terminal branch hygiene (all three adapters).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_no_fabricated_retries_exhausted() {
+    // Structural guard: the fabricated "retries exhausted" synthetic error is
+    // gone from ALL THREE adapters' production source. The retry loops'
+    // only exits return the real last error or the built stream — loop
+    // exhaustion surfaces the last REAL error, so a fabricated
+    // `Upstream { 0, "retries exhausted" }` branch (unreachable on the old
+    // `for` shape, misleading when reached on any future shape) must not
+    // re-enter any adapter (contract 095). The needle is assembled at
+    // runtime so the literal never appears in the file it scans.
+    let needle: String = ["retries", " exhausted"].concat();
+    for (label, source) in [
+        ("anthropic", include_str!("mod.rs")),
+        ("deepseek", include_str!("../deepseek/mod.rs")),
+        ("openai", include_str!("../openai/mod.rs")),
+    ] {
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !production.contains(&needle),
+            "{label}: fabricated {needle} branch must not exist"
+        );
+    }
 }
