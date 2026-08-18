@@ -48,7 +48,39 @@ fn test_static_core_cache_control() {
     );
     // The static core carries cache_control with a 1h TTL.
     assert_eq!(system[1]["cache_control"]["type"], "ephemeral");
-    assert_eq!(system[1]["cache_control"]["ttl"], "3600s");
+    assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+}
+
+#[test]
+fn test_static_core_ttl_wire_value() {
+    // The only legal wire values for `cache_control.ephemeral.ttl` are "5m"
+    // and "1h"; the static system core breakpoint serializes as "1h" and the
+    // raw-seconds form never appears anywhere in the body (contract 090).
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+    let serialized = body.to_string();
+    assert!(
+        !serialized.contains("3600s"),
+        "raw-seconds TTL must not be serializable: {serialized}"
+    );
+    assert!(!serialized.contains("\"ttl\":\"5m\"") || system[1]["cache_control"]["ttl"] == "1h");
+}
+
+#[test]
+fn test_cache_ttl_no_raw_seconds() {
+    // Structural guard: the TTL reaches the wire only through the `CacheTtl`
+    // enum — no seconds-formatting call site may exist in the adapter source.
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("ttl_seconds}s") && !production.contains("3600s"),
+        "TTL must serialize only via the CacheTtl enum wire strings"
+    );
+    // The enum itself only ever yields the two legal values.
+    assert_eq!(super::CacheTtl::OneHour.as_wire(), "1h");
+    assert_eq!(super::CacheTtl::FiveMinutes.as_wire(), "5m");
 }
 
 #[test]
@@ -114,8 +146,43 @@ fn test_skip_cache_write_marker_move() {
         .collect();
     // The marker moved to the second-to-last message.
     assert_eq!(markers, vec![messages.len() - 2]);
-    // The request declares skip_cache_write.
-    assert_eq!(body["cache_control"]["skip_cache_write"], true);
+}
+
+#[test]
+fn test_skip_cache_write_no_top_level_field() {
+    // The Messages API request body has no top-level `cache_control`
+    // parameter: `skipCacheWrite` semantics live entirely in the marker shift
+    // (penultimate placement). A top-level field would be a guaranteed 400
+    // once the fork wires it (contract 090).
+    let provider = provider();
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions {
+            skip_cache_write: true,
+        },
+    );
+    assert!(
+        body.get("cache_control").is_none(),
+        "top-level cache_control must not exist: {body}"
+    );
+    // Every top-level key is a real Messages API parameter.
+    for key in body.as_object().expect("object").keys() {
+        let legal = [
+            "model",
+            "max_tokens",
+            "stream",
+            "system",
+            "tools",
+            "messages",
+            "thinking",
+            "reasoning_effort",
+        ];
+        assert!(legal.contains(&key.as_str()), "illegal top-level key {key}");
+    }
+    // The anti-pollution effect is real: the marker sits on the
+    // second-to-last message (checked by test_skip_cache_write_marker_move).
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2);
 }
 
 #[test]
@@ -264,14 +331,97 @@ fn test_max_tokens_zero_warmup_body() {
     let provider = provider();
     let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
     body["max_tokens"] = json!(0);
-    // The warm-up truncates to the shared prefix (system-only, first message).
+    // The warm-up truncates to the shared prefix: system blocks plus the
+    // FIRST user message (a non-empty `messages` array is a wire requirement,
+    // and that first user turn is part of the prefix the next real request
+    // reuses). The body then holds exactly one message.
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         messages.truncate(1);
     }
     assert_eq!(body["max_tokens"], 0);
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        1,
+        "warm-up keeps exactly the first user turn"
+    );
+    assert_eq!(messages[0]["role"], "user");
     // The static core breakpoint still points at the shared prefix end.
     let system = body["system"].as_array().expect("system blocks");
-    assert_eq!(system[1]["cache_control"]["ttl"], "3600s");
+    assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+}
+
+#[test]
+fn test_all_leading_system_messages_reach_wire() {
+    // After `/compact` the store holds [frozen system prompt, session
+    // summary, file state] followed by the new user turn. ALL three leading
+    // system messages must reach the wire: the first split into identity
+    // header + cached core, the rest appended as uncached text blocks —
+    // dropping them silently loses the compaction result (contract 090).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore"),
+        ChatMessage::text("system", "[compacted session summary]\n..."),
+        ChatMessage::text("system", "[file state] read: a.rs"),
+        ChatMessage::text("user", "continue"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system.len(), 4, "blocks: {system:?}");
+    // Identity header + cached core keep their 028 shape.
+    assert!(system[0].get("cache_control").is_none());
+    assert_eq!(system[1]["cache_control"]["ttl"], "1h");
+    // Summary and file-state blocks pass through uncached, in order.
+    assert_eq!(system[2]["text"], "[compacted session summary]\n...");
+    assert!(system[2].get("cache_control").is_none());
+    assert_eq!(system[3]["text"], "[file state] read: a.rs");
+    assert!(system[3].get("cache_control").is_none());
+    // No system message is silently dropped from `messages` either.
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+}
+
+#[test]
+fn test_max_tokens_default_semantic_split() {
+    // `max_tokens = None` requests use DEFAULT_MAX_TOKENS (20_000) as the
+    // output ceiling, and the compaction summary cap SUMMARY_TOKEN_CAP stays
+    // a separate constant — the two are different knobs (contract 093).
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert_eq!(body["max_tokens"], super::DEFAULT_MAX_TOKENS);
+    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
+    assert_eq!(super::SUMMARY_TOKEN_CAP, 20_000);
+    // Structural: the build path must not reference the summary cap.
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("unwrap_or(SUMMARY_TOKEN_CAP)"),
+        "session output ceiling must not borrow the compaction summary cap"
+    );
+}
+
+#[test]
+fn test_explicit_max_tokens_passthrough() {
+    // An explicit max_tokens passes through untouched (contract 093).
+    let provider = provider();
+    let mut req = system_and_two_turns();
+    req.max_tokens = Some(1000);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    assert_eq!(body["max_tokens"], 1000);
+}
+
+#[test]
+fn test_warmup_comment_matches_behavior() {
+    // The warm-up truncates to (system blocks +) the FIRST user message; the
+    // source comment must describe that shape, not claim a user-turn-free
+    // body (contract 090).
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("carries no user-turn messages"),
+        "warm-up comment must match the truncate(1) behavior"
+    );
 }
 
 #[test]
@@ -453,6 +603,216 @@ fn serve_anthropic_sse(connections: usize) -> (String, std::thread::JoinHandle<(
         }
     });
     (format!("http://{addr}"), handle)
+}
+
+/// Serves an HTTP `status` line for every one of `connections` requests
+/// (retry-path tests: 429 / 401 / 503 responses). The status line carries a
+/// reason phrase — reqwest rejects a bare code.
+fn serve_anthropic_status(
+    connections: usize,
+    status: u16,
+) -> (String, std::thread::JoinHandle<()>) {
+    let reason = match status {
+        429 => "Too Many Requests",
+        401 => "Unauthorized",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 8192];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn test_anthropic_429_retries_with_backoff() {
+    // Retry symmetry with the DeepSeek/OpenAI adapters (contract 091): an
+    // endpoint that rate-limits the first two requests and then serves SSE
+    // 200 yields a working stream. The fresh provider warms up first (one
+    // dispatch), then the real request retries 429 x2 into the 200 — the
+    // endpoint serves warm-up + 3 real dispatches and the stream delivers
+    // content. The warm-up request itself also sees a 429 (connection 1) and
+    // correctly does NOT retry (best-effort pre-write).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let thread = std::thread::spawn(move || {
+        let sse_body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        for connection in 0..4 {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 8192];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let response = if connection < 3 {
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+            };
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    let mut config = AnthropicConfig::claude_sonnet();
+    config.base_url = format!("http://{addr}");
+    config.max_retries = 3;
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("stream starts after warm-up 429 + real 429 x2 + 200");
+    let mut saw_text = false;
+    while let Some(chunk) = stream.next().await {
+        if let Ok(crate::provider::ProviderChunk::Text { .. }) = chunk {
+            saw_text = true;
+        }
+    }
+    assert!(saw_text, "the retried request delivers content");
+    thread.join().expect("server thread joins");
+}
+
+#[tokio::test]
+async fn test_anthropic_retries_exhausted_errors() {
+    // With `max_retries = 1` against an all-429 endpoint the real request
+    // dispatches exactly 2 times (1 initial + 1 retry) and the error stays in
+    // the RateLimited family (contract 091). The warm-up before it consumes
+    // one connection (and itself does not retry), so the endpoint serves
+    // exactly 3 connections; the join proves no fourth dispatch happened.
+    let (url, thread) = serve_anthropic_status(3, 429);
+    let mut config = AnthropicConfig::claude_sonnet();
+    config.base_url = url;
+    config.max_retries = 1;
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let result = provider.stream_chat(system_and_two_turns()).await;
+    let Err(error) = result else {
+        panic!("429 endpoint must fail")
+    };
+    assert!(
+        matches!(error, crate::ProviderError::RateLimited { status: 429, .. }),
+        "actual error: {error:?}"
+    );
+    thread
+        .join()
+        .expect("server thread joins: warm-up + exactly 2 dispatches");
+}
+
+#[tokio::test]
+async fn test_anthropic_auth_error_no_retry() {
+    // A permanent client error (401) neither retries nor rewrites the error
+    // family: the warm-up sees 401 (one dispatch, no retry — best-effort),
+    // the real request dispatches exactly once more and surfaces Auth
+    // (contract 091). The join over 2 connections proves the counts.
+    let (url, thread) = serve_anthropic_status(2, 401);
+    let mut config = AnthropicConfig::claude_sonnet();
+    config.base_url = url;
+    config.max_retries = 3;
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let result = provider.stream_chat(system_and_two_turns()).await;
+    let Err(error) = result else {
+        panic!("401 endpoint must fail")
+    };
+    assert!(
+        matches!(error, crate::ProviderError::Auth(_)),
+        "actual error: {error:?}"
+    );
+    thread
+        .join()
+        .expect("server thread joins: warm-up + exactly 1 real dispatch");
+}
+
+#[tokio::test]
+async fn test_anthropic_max_retries_zero_still_attempts() {
+    // `max_retries = 0` still dispatches once and surfaces the real provider
+    // error (contract 091, same semantics as DeepSeek/OpenAI). The warm-up
+    // consumes the first connection; the single real attempt the second.
+    let (url, thread) = serve_anthropic_status(2, 429);
+    let mut config = AnthropicConfig::claude_sonnet();
+    config.base_url = url;
+    config.max_retries = 0;
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let result = provider.stream_chat(system_and_two_turns()).await;
+    let Err(error) = result else {
+        panic!("429 endpoint must fail")
+    };
+    assert!(
+        matches!(error, crate::ProviderError::RateLimited { status: 429, .. }),
+        "actual error: {error:?}"
+    );
+    thread
+        .join()
+        .expect("server thread joins: warm-up + exactly 1 real attempt");
+}
+
+#[test]
+fn test_is_retryable_single_source() {
+    // `is_retryable` is defined exactly once (backoff.rs) and referenced by
+    // all three adapters — no private copies (contract 091).
+    let backoff = include_str!("../backoff.rs");
+    let production = backoff.split("\n#[cfg(test)]").next().unwrap_or(backoff);
+    let definitions = production
+        .lines()
+        .filter(|line| line.contains("fn is_retryable"))
+        .count();
+    assert_eq!(
+        definitions, 1,
+        "is_retryable must have exactly one definition"
+    );
+    for file in [
+        include_str!("mod.rs"),
+        include_str!("../deepseek/mod.rs"),
+        include_str!("../openai/mod.rs"),
+    ] {
+        let production = file.split("\n#[cfg(test)]").next().unwrap_or(file);
+        assert!(
+            !production.contains("fn is_retryable"),
+            "adapter keeps a private is_retryable copy"
+        );
+    }
+    // The shared source classifies the transient pair as retryable and the
+    // permanent family as not. A Network error cannot be constructed without
+    // reqwest, so retryability of the transport family is covered by the
+    // deepseek/openai exhaustion paths (Network retries) — here the
+    // non-retryable family is pinned so an accidental widening fails.
+    assert!(crate::is_retryable(&crate::ProviderError::RateLimited {
+        status: 429,
+        message: String::new()
+    }));
+    assert!(!crate::is_retryable(&crate::ProviderError::Auth(
+        "x".to_owned()
+    )));
+    assert!(!crate::is_retryable(&crate::ProviderError::InvalidRequest(
+        "x".to_owned()
+    )));
+    assert!(!crate::is_retryable(&crate::ProviderError::Upstream {
+        status: 500,
+        message: "server error".to_owned()
+    }));
 }
 
 #[tokio::test]

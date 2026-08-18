@@ -71,8 +71,6 @@ pub enum LoopError {
 
 /// Default per-turn timeout.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_mins(2);
-/// Default stream idle threshold.
-pub const DEFAULT_STREAM_IDLE: Duration = Duration::from_secs(30);
 /// Tool-call iterations permitted per turn before the loop stops.
 pub const MAX_TOOL_ITERATIONS: usize = 10;
 
@@ -108,7 +106,6 @@ pub struct AgentLoop {
     /// `cancel` the in-flight turn has not yet observed.
     cancel_epoch: Arc<AtomicUsize>,
     turn_timeout: Duration,
-    stream_idle: Duration,
     turn_counter: usize,
     /// Dedicated compaction id counter (contract 075): each compaction round
     /// allocates a `compact-<n>` turn id from this monotonic counter so the
@@ -170,14 +167,13 @@ impl AgentLoop {
             context,
             clock: Arc::new(SystemClock),
             messages: MessageStore::new(),
-            context_manager: Arc::new(ContextManager::new(128_000)),
+            context_manager: Arc::new(ContextManager::new(crate::context::DEFAULT_CONTEXT_WINDOW)),
             schema_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             pending_events: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicUsize::new(0)),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
-            stream_idle: DEFAULT_STREAM_IDLE,
             turn_counter: 0,
             compact_counter: 0,
             request_cache: None,
@@ -196,14 +192,6 @@ impl AgentLoop {
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
-        self
-    }
-
-    /// Sets the per-chunk stream-idle fallback (a single hanging phase times
-    /// out on its own even when the whole-turn budget is generous).
-    #[must_use]
-    pub fn with_stream_idle(mut self, idle: Duration) -> Self {
-        self.stream_idle = idle;
         self
     }
 
@@ -618,10 +606,17 @@ impl AgentLoop {
                     // A stream/provider failure surfaces as an error event
                     // instead of an empty success (contract 037): the partial
                     // turn records what failed and why. A stream-idle timeout
-                    // is tagged `timeout` (matching the whole-turn `interrupted`
-                    // convention), not `provider` (contract 044).
+                    // arrives as the provider layer's `Upstream` idle error
+                    // (contract 091) and is tagged `timeout` (matching the
+                    // whole-turn `interrupted` convention), not `provider`
+                    // (contract 044).
                     let kind = match &error {
                         LoopError::TimedOut => "timeout".to_owned(),
+                        LoopError::Provider(ProviderError::Upstream { status: 0, message })
+                            if message == "stream idle timeout" =>
+                        {
+                            "timeout".to_owned()
+                        }
                         _ => "provider".to_owned(),
                     };
                     events.push(Event {
@@ -706,9 +701,12 @@ impl AgentLoop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
-            let next = tokio::time::timeout(self.stream_idle, stream.next())
-                .await
-                .map_err(|_elapsed| LoopError::TimedOut)?;
+            // No outer idle timeout here: the sole idle authority is the
+            // provider layer's `with_idle_timeout` wrapper (contract 091), so
+            // an adapter-configured window (Anthropic's 60s) is never clamped
+            // by a shorter core default. A hung stream surfaces as the
+            // provider's idle error through `Some(Err(..))` below.
+            let next = stream.next().await;
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
                     events.push(Event {
@@ -1238,18 +1236,27 @@ mod tests {
         }
     }
 
-    /// A provider whose stream never yields (phase-fallback timeout tests,
-    /// contract 038).
+    /// A provider whose stream never yields and whose idle window is the
+    /// provider-layer wrapper's (phase-timeout tests, contracts 038/091: the
+    /// idle authority lives in the provider layer, not the core).
     #[derive(Debug)]
     struct HangingProvider {
         model: String,
+        idle: Duration,
     }
 
     impl HangingProvider {
         fn new(model: impl Into<String>) -> Self {
             Self {
                 model: model.into(),
+                idle: Duration::from_millis(50),
             }
+        }
+
+        /// Overrides the provider-layer idle window (contract 091 shape).
+        fn with_idle(mut self, idle: Duration) -> Self {
+            self.idle = idle;
+            self
         }
     }
 
@@ -1271,7 +1278,8 @@ mod tests {
         ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
             Box::pin(async move {
                 let pending = futures::stream::pending::<Result<ProviderChunk, ProviderError>>();
-                Ok(Box::pin(pending) as Streaming)
+                let wrapped = shadow_provider::with_idle_timeout(pending, self.idle);
+                Ok(Box::pin(wrapped) as Streaming)
             })
         }
     }
@@ -2078,32 +2086,40 @@ mod tests {
 
     #[tokio::test]
     async fn test_phase_timeout_still_applies() {
-        // A phase that hangs beyond the stream-idle fallback times out even
-        // when the whole-turn budget is generous (contract 038 fallback).
+        // A phase that hangs beyond the provider-layer idle window fails even
+        // when the whole-turn budget is generous (contract 038 fallback; the
+        // idle authority is the provider wrapper, contract 091).
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let mut loop_ = AgentLoop::new(provider, registry, context)
-            .with_turn_timeout(Duration::from_secs(1))
-            .with_stream_idle(Duration::from_millis(50));
+        let mut loop_ =
+            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(1));
         loop_.inject("go").expect("injects");
         let err = loop_.run_turn().await.expect_err("phase times out");
-        assert!(matches!(err, super::LoopError::TimedOut));
+        assert!(
+            matches!(
+                &err,
+                super::LoopError::Provider(shadow_provider::ProviderError::Upstream {
+                    status: 0,
+                    message
+                }) if message == "stream idle timeout"
+            ),
+            "provider-layer idle error carries the hang: {err:?}"
+        );
     }
 
     #[tokio::test]
     async fn test_stream_idle_timeout_kind_is_timeout() {
         // A stream-idle timeout is tagged `timeout`, not `provider` (contract
         // 044): the terminal error event distinguishes a hang from an upstream
-        // error.
+        // error. The idle error itself comes from the provider layer (091).
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(HangingProvider::new("deepseek-v4-flash"));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let mut loop_ = AgentLoop::new(provider, registry, context)
-            .with_turn_timeout(Duration::from_secs(1))
-            .with_stream_idle(Duration::from_millis(50));
+        let mut loop_ =
+            AgentLoop::new(provider, registry, context).with_turn_timeout(Duration::from_secs(1));
         loop_.inject("go").expect("injects");
         let _ = loop_.run_turn().await.expect_err("phase times out");
         assert!(
@@ -2135,6 +2151,68 @@ mod tests {
                 EventKind::Error { kind, .. } if kind == "interrupted"
             )),
             "whole-turn timeout event kind is `interrupted`"
+        );
+    }
+
+    #[test]
+    fn test_core_no_outer_stream_timeout() {
+        // Structural guard (contract 091): the core must not wrap
+        // `stream.next()` in its own `tokio::time::timeout` and must not
+        // carry a `stream_idle` field — the sole idle authority is the
+        // provider layer's `with_idle_timeout` wrapper, so an
+        // adapter-configured window (Anthropic's 60s) is never clamped by a
+        // shorter core default.
+        let source = include_str!("mod.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !production.contains("stream_idle"),
+            "core must not keep a stream_idle surface"
+        );
+        let phase = production
+            .split("async fn run_provider_phase")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .unwrap_or("");
+        assert!(
+            !phase.contains("tokio::time::timeout"),
+            "run_provider_phase must not wrap stream.next() in an outer timeout:\n{phase}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_idle_window_not_clamped() {
+        // Integration shape of the 091 idle-authority fix, driven through a
+        // full `AgentLoop` turn: a provider with a LONG idle window (the
+        // Anthropic-style 60s configuration, here 10s to bound the test)
+        // hangs and the turn is NOT cut at any 30s core default — the only
+        // remaining bound is the whole-turn timeout, which fires with the
+        // `interrupted` kind. Before the fix the outer 30s `stream_idle`
+        // would clamp the provider window and surface `timeout` instead.
+        let (cwd, _guard) = temp_cwd();
+        let provider =
+            Arc::new(HangingProvider::new("claude-sonnet-5").with_idle(Duration::from_secs(10)));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_turn_timeout(Duration::from_millis(200));
+        loop_.inject("go").expect("injects");
+        let started = std::time::Instant::now();
+        let _ = loop_
+            .run_turn()
+            .await
+            .expect_err("turn bounded by turn_timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no 30s idle clamp stacks on top of the provider window"
+        );
+        // The terminal event is the whole-turn `interrupted`, not a provider
+        // idle error — the long provider window never fired inside 200ms.
+        assert!(
+            loop_.last_events().iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "interrupted"
+            )),
+            "whole-turn timeout is the only bound on a long-idle provider"
         );
     }
 

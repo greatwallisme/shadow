@@ -28,8 +28,15 @@ pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
 /// Cap for the summary the adapter requests during compaction (contract 027
-/// consumes this via the shared capability constants).
+/// consumes this via the shared capability constants). This is NOT the
+/// session output limit — see [`DEFAULT_MAX_TOKENS`].
 pub const SUMMARY_TOKEN_CAP: u64 = 20_000;
+/// Output ceiling for requests that carry no explicit `max_tokens` (the core
+/// builds session requests without one). A separate constant from
+/// [`SUMMARY_TOKEN_CAP`]: the compaction summary budget and the session
+/// output ceiling are different knobs, and sharing one value would couple
+/// every future tuning decision (contract 093).
+pub const DEFAULT_MAX_TOKENS: u64 = 20_000;
 
 /// Anthropic adapter configuration.
 #[derive(Debug, Clone)]
@@ -95,8 +102,31 @@ pub struct BreakpointLayout {
 pub struct BreakpointSection {
     /// Which section the marker lands on.
     pub section: SectionKind,
-    /// TTL in seconds (3600 for the static core).
-    pub ttl_seconds: u64,
+    /// The breakpoint TTL; `None` keeps the API default (5m, no `ttl` key).
+    pub ttl: Option<CacheTtl>,
+}
+
+/// The TTL values the Messages API `cache_control.ephemeral.ttl` field
+/// accepts. The wire format is exactly `"5m"` or `"1h"` — the ecosystem
+/// (official API, AWS Bedrock, gateways) rejects anything else, so the enum
+/// makes an illegal serialization unrepresentable (contract 090).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTtl {
+    /// Five minutes (the API default when `ttl` is omitted).
+    FiveMinutes,
+    /// One hour (the static system core breakpoint).
+    OneHour,
+}
+
+impl CacheTtl {
+    /// The wire string for the `ttl` field.
+    #[must_use]
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
 }
 
 /// The sections a breakpoint can land on.
@@ -270,18 +300,18 @@ impl AnthropicProvider {
         let mut breakpoints = Vec::new();
         breakpoints.push(BreakpointSection {
             section: SectionKind::StaticCoreSystem,
-            ttl_seconds: 3600,
+            ttl: Some(CacheTtl::OneHour),
         });
         if messages == 0 {
             return BreakpointLayout { breakpoints };
         }
         breakpoints.push(BreakpointSection {
             section: SectionKind::Tools,
-            ttl_seconds: 0,
+            ttl: None,
         });
         breakpoints.push(BreakpointSection {
             section: marker_section(options),
-            ttl_seconds: 0,
+            ttl: None,
         });
         debug_assert!(
             breakpoints.len() <= MAX_BREAKPOINTS,
@@ -309,10 +339,15 @@ impl AnthropicProvider {
             }),
             "message-level marker must be the final planned breakpoint"
         );
-        // Split the leading system message (if any) into identity header +
-        // cached static core.
+        // Map ALL leading system messages into `system` blocks: the first is
+        // split into identity header + cached static core; every subsequent
+        // leading system message (e.g. the compacted-session summary and
+        // file-state messages after `/compact`) appends as a plain uncached
+        // text block, in order. Dropping them would silently lose the
+        // compaction result on the wire (contract 090).
         let mut system_blocks: Vec<Value> = Vec::new();
         let mut tool_table: Vec<Value> = Vec::new();
+        let leading_system = system_message_count(&request.messages);
         if let Some(first) = request.messages.first()
             && first.role == "system"
         {
@@ -320,8 +355,14 @@ impl AnthropicProvider {
             let (header, core) = split_identity(first.content.as_deref().unwrap_or(""));
             system_blocks.push(json!({ "type": "text", "text": header }));
             let mut core_block = json!({ "type": "text", "text": core });
-            apply_cache_control(&mut core_block, 3600);
+            apply_cache_control(&mut core_block, Some(CacheTtl::OneHour));
             system_blocks.push(core_block);
+            for message in &request.messages[1..leading_system] {
+                system_blocks.push(json!({
+                    "type": "text",
+                    "text": message.content.clone().unwrap_or_default(),
+                }));
+            }
         }
         if let Some(tools) = &request.tools {
             // Borrow the tool schemas directly; only the last tool gets a
@@ -331,13 +372,13 @@ impl AnthropicProvider {
             }
             if let Some(last) = tools.last() {
                 let mut with_control = last.clone();
-                apply_cache_control(&mut with_control, 0);
+                apply_cache_control(&mut with_control, None);
                 tool_table.push(with_control);
             }
         }
         let mut body = json!({
             "model": request.model,
-            "max_tokens": request.max_tokens.unwrap_or(SUMMARY_TOKEN_CAP),
+            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             "stream": true,
         });
         if !system_blocks.is_empty() {
@@ -347,7 +388,11 @@ impl AnthropicProvider {
             body["tools"] = json!(tool_table);
         }
         // Messages: map to Anthropic content-block shape and place the
-        // message-level marker on the target message's final block.
+        // message-level marker on the target message's final block. The
+        // `skipCacheWrite` anti-pollution semantics live ENTIRELY in the
+        // marker shift (penultimate placement) — the Messages API has no
+        // top-level cache_control parameter, so the request body must not
+        // carry one (contract 090).
         let messages = map_messages(
             request
                 .messages
@@ -356,10 +401,6 @@ impl AnthropicProvider {
             options,
         );
         body["messages"] = json!(messages);
-        if options.skip_cache_write {
-            // Anti-pollution: do not write the volatile tail to the cache.
-            body["cache_control"] = json!({ "skip_cache_write": true });
-        }
         if self.config.thinking {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": 10_000 });
         }
@@ -425,7 +466,10 @@ impl AnthropicProvider {
         self.latch_config(&snapshot)?;
         let mut body = self.build_body(request, CacheControlOptions::default());
         body["max_tokens"] = json!(0);
-        // The warm-up carries no user-turn messages: only the shared prefix.
+        // The warm-up carries the shared prefix: system blocks plus the first
+        // user message — `messages` must be non-empty on the wire, and the
+        // prefix (including that first user turn) is exactly what the next
+        // real request reuses, so warming it primes the same cache entry.
         if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
             messages.truncate(1);
         }
@@ -478,7 +522,8 @@ impl Provider for AnthropicProvider {
             // Warm the static prefix on the first real request so the follow-up
             // turn hits the cache instead of an inevitable all-miss first round
             // (contract 052). A failed warm-up falls back to un-warmed requests
-            // and must not block the turn.
+            // and must not block the turn. The warm-up runs once, before the
+            // retry loop: it is a best-effort prefix pre-write, not a turn.
             let not_warmed = self
                 .state
                 .lock()
@@ -488,7 +533,39 @@ impl Provider for AnthropicProvider {
             }
             self.latch_config(&snapshot)?;
             let body = self.build_body(&request, CacheControlOptions::default());
-            let response = self.attempt_once(&body).await?;
+            // Bounded retries with backoff on transient errors — the same
+            // reliability envelope as the DeepSeek/OpenAI adapters (HLD §7,
+            // contract 091). `max_retries` is the number of RETRIES after the
+            // first attempt, so `max_retries = 0` still dispatches once and
+            // surfaces the real error. The warm-up path deliberately does not
+            // retry (best-effort pre-write, contract 052 fallback semantics).
+            let mut backoff = crate::backoff::ExponentialBackoff::new();
+            let attempts = self.config.max_retries + 1;
+            let mut response = None;
+            for attempt in 0..attempts {
+                match self.attempt_once(&body).await {
+                    Ok(resp) => {
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(e) if crate::backoff::is_retryable(&e) && attempt + 1 < attempts => {
+                        let wait = backoff.next_interval();
+                        tracing::warn!(
+                            provider = "anthropic",
+                            attempt,
+                            retry_in_ms = wait.as_millis(),
+                            error = %e,
+                            "retrying provider request"
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let response = response.ok_or_else(|| ProviderError::Upstream {
+                status: 0,
+                message: "retries exhausted".to_owned(),
+            })?;
             let bytes = response.bytes_stream();
             let sse = sse::parse_sse(bytes);
             let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
@@ -521,12 +598,13 @@ pub fn anthropic_capability() -> ProviderCapability {
     }
 }
 
-/// Applies `cache_control` to a block, with the TTL in seconds (0 = default).
-fn apply_cache_control(block: &mut Value, ttl_seconds: u64) {
-    let control = if ttl_seconds > 0 {
-        json!({ "type": "ephemeral", "ttl": format!("{ttl_seconds}s") })
-    } else {
-        json!({ "type": "ephemeral" })
+/// Applies `cache_control` to a block. `None` keeps the API default TTL
+/// (5m, no `ttl` key); `Some(ttl)` serializes the enum's wire string — the
+/// only two values the Messages API accepts (contract 090).
+fn apply_cache_control(block: &mut Value, ttl: Option<CacheTtl>) {
+    let control = match ttl {
+        Some(ttl) => json!({ "type": "ephemeral", "ttl": ttl.as_wire() }),
+        None => json!({ "type": "ephemeral" }),
     };
     block["cache_control"] = control;
 }
@@ -619,7 +697,7 @@ fn map_messages<'a>(
         && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
         && let Some(last) = blocks.last_mut()
     {
-        apply_cache_control(last, 0);
+        apply_cache_control(last, None);
     }
     mapped
 }

@@ -22,7 +22,7 @@ pub mod openai;
 pub mod provider;
 pub mod sse_frame;
 
-pub use backoff::{CircuitBreaker, ExponentialBackoff};
+pub use backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
 pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
 pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,

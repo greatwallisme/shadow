@@ -80,10 +80,6 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
     (
-        "with_stream_idle",
-        "AgentLoop builder knob for embedders; SDK harness completes the surface",
-    ),
-    (
         "with_context_manager",
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
@@ -735,7 +731,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        29,
+        28,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

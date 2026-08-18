@@ -17,6 +17,11 @@ pub const RESERVED_FOR_SUMMARY: u64 = 20_000;
 pub const AUTOCOMPACT_GUARD: u64 = 13_000;
 /// Output tokens reserved per request.
 pub const OUTPUT_RESERVE: u64 = 4_000;
+/// The default context window shared by `AgentLoop::new` and
+/// `Compactor::default_truncating` (contract 093). Both MUST reference this
+/// single constant — a duplicated literal would let the loop's manager and
+/// the compactor's budget drift apart silently.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 
 /// Context window budgeting (contract 005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

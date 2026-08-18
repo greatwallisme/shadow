@@ -4,9 +4,26 @@
 //!   max interval 30 s, at most 3 attempts.
 //! - Circuit breaker: 5 consecutive failures → open, cool down 30 s; while
 //!   open, requests are rejected before dispatch.
+//! - Retryability: [`is_retryable`] is the single adapter-shared source for
+//!   which provider errors a bounded retry can plausibly fix (contract 091).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::error::ProviderError;
+
+/// True for transient errors a bounded retry can plausibly fix: rate limiting
+/// (429 / 503) and transport failures. Permanent client errors (auth, invalid
+/// request, malformed frames) return false — retrying those only delays the
+/// inevitable failure. The three adapters share this single source; no
+/// adapter may keep a private copy (contract 091).
+#[must_use]
+pub fn is_retryable(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::RateLimited { .. } | ProviderError::Network(_)
+    )
+}
 
 /// Exponential backoff with bounded jitter for rate-limit retries.
 ///

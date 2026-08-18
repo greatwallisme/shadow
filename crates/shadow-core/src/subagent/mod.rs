@@ -8,9 +8,8 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
 use shadow_protocol::{Event, EventKind, ToolResultRef};
-use shadow_provider::{ChatMessage, Provider, ProviderChunk, ProviderError};
+use shadow_provider::{ChatMessage, Provider};
 use thiserror::Error;
 
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
@@ -451,26 +450,6 @@ impl SubagentRunner for TaskRunner {
             Ok(result)
         })
     }
-}
-
-/// Extracts the final assistant text from a provider stream, for callers that
-/// drive a child loop without the full event plumbing.
-///
-/// # Errors
-///
-/// Returns the provider error when the stream fails.
-pub async fn collect_final_text(
-    stream: shadow_provider::Streaming,
-) -> Result<String, ProviderError> {
-    let mut stream = Box::pin(stream);
-    let mut text = String::new();
-    while let Some(chunk) = stream.next().await {
-        match chunk? {
-            ProviderChunk::Text { text: delta } => text.push_str(&delta),
-            ProviderChunk::ToolCall { .. } | ProviderChunk::Usage { .. } => {}
-        }
-    }
-    Ok(text)
 }
 
 /// Rebuilds a chat message carrying the capped result into the parent

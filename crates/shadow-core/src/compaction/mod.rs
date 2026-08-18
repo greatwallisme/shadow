@@ -232,11 +232,16 @@ impl Compactor {
 
     /// Builds a compactor with the production truncating generator
     /// ([`TruncatingGenerator`]) over the default context budget — the
-    /// `/compact` production path (contract 066). The window matches
-    /// [`crate::agent::AgentLoop::new`]'s default manager (128K).
+    /// `/compact` production path (contract 066). The window is the shared
+    /// `DEFAULT_CONTEXT_WINDOW` constant — the same single source
+    /// [`crate::agent::AgentLoop::new`] builds its manager from (contract
+    /// 093), so the two can never drift apart.
     #[must_use]
     pub fn default_truncating() -> Self {
-        Self::new(ContextBudget::new(128_000), Arc::new(TruncatingGenerator))
+        Self::new(
+            ContextBudget::new(crate::context::DEFAULT_CONTEXT_WINDOW),
+            Arc::new(TruncatingGenerator),
+        )
     }
 
     /// Test-only access to the round mutex, so a caller can drive the
@@ -487,10 +492,53 @@ fn tail_start(messages: &[ChatMessage]) -> usize {
     start
 }
 
-/// Estimates the token count of a string (4 chars/token approximation).
+/// Estimates the token count of a string, weighted by character script
+/// (contract 093). Latin and other non-CJK scripts approximate at
+/// `CHARS_PER_TOKEN` (4) chars per token; CJK ideographs, kana, and hangul
+/// approximate at 1 char per token — a uniform 4-chars/token rule
+/// underestimates pure-CJK text ~4x and delays auto-compaction until the
+/// real usage is ~4x past the threshold. Pure-ASCII inputs produce exactly
+/// the same value as the previous `chars/4` rule.
 #[must_use]
 pub fn estimate_tokens(text: &str) -> u64 {
-    (text.chars().count() as u64).div_ceil(CHARS_PER_TOKEN)
+    let mut tokens = 0u64;
+    let mut latin_chars = 0u64;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            // Flush the pending latin run at 4 chars/token, then count the
+            // CJK char at 1 token.
+            tokens += latin_chars.div_ceil(CHARS_PER_TOKEN);
+            latin_chars = 0;
+            tokens += 1;
+        } else {
+            latin_chars += 1;
+        }
+    }
+    tokens + latin_chars.div_ceil(CHARS_PER_TOKEN)
+}
+
+/// True for CJK code points (Unified Ideographs + extensions, compatibility
+/// ideographs, kana, hangul) that tokenize at roughly one char per token.
+/// Code-point ranges are checked inline — no unicode-segmentation dependency
+/// (contract 093 boundary).
+const fn is_cjk(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        // CJK Unified Ideographs and Extension A.
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            // Extensions B-F and I.
+            | 0x20000..=0x3134F
+            // Compatibility Ideographs.
+            | 0xF900..=0xFAFF
+            // Kana (incl. halfwidth).
+            | 0x3040..=0x30FF
+            | 0xFF66..=0xFF9D
+            // Hangul syllables + compat jamo.
+            | 0xAC00..=0xD7AF
+            | 0x3130..=0x318F
+    )
 }
 
 /// Estimates the total token count of a message list. Tool metadata rides on

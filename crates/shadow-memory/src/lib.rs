@@ -451,22 +451,26 @@ pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
 }
 
 /// Case-insensitive substring replacement.
+///
+/// All positions share one coordinate system per iteration: `rest` (original
+/// casing) and `search` (lowercased) always start at the same absolute offset
+/// because both advance in lockstep, so a `pos` returned by `search.find` is
+/// used as-is to split `rest` — mixing in an absolute offset here was the
+/// double-occurrence corruption (panic up close, silent byte loss far apart).
 fn replace_case_insensitive(text: &str, word: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     // One lowercase pass per word (not per iteration): the lowered copy is
     // reused by slicing the original at the found offsets — ASCII-only
     // lowering preserves byte offsets, so both stay in sync.
-    let lowered = rest.to_ascii_lowercase();
+    let lowered = text.to_ascii_lowercase();
     let mut search = lowered.as_str();
-    let mut offset = 0;
     while let Some(pos) = search.find(word) {
-        let (before, after) = rest.split_at(offset + pos);
-        out.push_str(&before[offset..]);
+        let (before, after) = rest.split_at(pos);
+        out.push_str(before);
         out.push_str(replacement);
         rest = &after[word.len()..];
-        offset += pos + word.len();
-        search = &lowered[offset..];
+        search = &search[pos + word.len()..];
     }
     out.push_str(rest);
     out

@@ -200,6 +200,71 @@ fn test_dream_absolutizes_dates() {
 }
 
 #[test]
+fn test_replace_case_insensitive_double_close() {
+    // The near-distance double occurrence panicked before the fix: the
+    // relative find position was mixed into an absolute split index.
+    let out = super::replace_case_insensitive("today and today", "today", "2026-08-18");
+    assert_eq!(out, "2026-08-18 and 2026-08-18");
+}
+
+#[test]
+fn test_replace_case_insensitive_double_far() {
+    // The far-distance double occurrence silently dropped bytes before the
+    // fix — only a full-equality assertion exposes the loss.
+    let text = format!("today{}today tail", "x".repeat(200));
+    let expected = format!("D{}D tail", "x".repeat(200));
+    let out = super::replace_case_insensitive(&text, "today", "D");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn test_replace_case_insensitive_triple() {
+    // Three occurrences exercise the third loop iteration: every occurrence
+    // replaces and the output is byte-for-byte equal to the expectation.
+    let out =
+        super::replace_case_insensitive("yesterday, yesterday and yesterday", "yesterday", "D");
+    assert_eq!(out, "D, D and D");
+}
+
+#[test]
+fn test_replace_case_insensitive_mixed_case() {
+    let out = super::replace_case_insensitive("Today and TODAY and today", "today", "D");
+    assert_eq!(out, "D and D and D");
+}
+
+#[test]
+fn test_dream_survives_double_relative_dates() {
+    // A topic body carrying the same relative date twice used to panic the
+    // Consolidate phase; the dream must complete with both occurrences
+    // absolutized (no half-replaced, byte-losing form).
+    let store = store();
+    store
+        .append(&entry(
+            "rel-dates",
+            "double relative dates",
+            MemoryType::Project,
+            "met yesterday, deployed yesterday",
+        ))
+        .expect("append");
+    let now = Utc
+        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
+        .single()
+        .expect("timestamp");
+    let report = DreamPass::run(&store, now).expect("dream survives double dates");
+    let topic = std::fs::read_to_string(store.dir().join("rel-dates.md")).expect("topic");
+    let expected = (now.with_timezone(&chrono::Local).date_naive() - chrono::Days::new(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    assert_eq!(
+        topic.matches(&expected).count(),
+        2,
+        "both occurrences absolutized in {topic}"
+    );
+    assert!(!topic.to_ascii_lowercase().contains("yesterday"));
+    assert_eq!(report.topics, 1);
+}
+
+#[test]
 fn test_consolidate_lock() {
     let store = store();
     store

@@ -413,22 +413,13 @@ impl Tool for StaticTool {
 }
 
 #[test]
-fn test_collect_final_text_concatenates() {
-    let chunks = vec![
-        Ok(ProviderChunk::Text {
-            text: "a".to_owned(),
-        }),
-        Ok(ProviderChunk::Text {
-            text: "b".to_owned(),
-        }),
-        Ok(ProviderChunk::Usage {
-            prompt_cache_hit_tokens: 1,
-            prompt_cache_miss_tokens: 1,
-        }),
-    ];
-    let stream = futures::stream::iter(chunks);
-    let streaming: Streaming = Box::pin(stream);
-    let text = super::collect_final_text(streaming);
-    let text = futures::executor::block_on(text).expect("stream succeeds");
-    assert_eq!(text, "ab");
+fn test_collect_final_text_removed() {
+    // Dead-surface guard (contract 093): `collect_final_text` had zero
+    // production callers and bypassed the ResultBudget cap semantics, so the
+    // symbol must not come back — not even as a test-only helper.
+    let source = include_str!("mod.rs");
+    assert!(
+        !source.contains("collect_final_text"),
+        "collect_final_text must stay deleted (bypassed the ResultBudget cap)"
+    );
 }

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::backoff::{CircuitBreaker, ExponentialBackoff};
+use crate::backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
 use crate::capability::ProviderCapability;
 use crate::credential::{CredentialResolver, Secret};
 use crate::error::ProviderError;
@@ -391,14 +391,6 @@ impl Provider for OpenAIProvider {
             Ok(streaming)
         })
     }
-}
-
-/// True for transient errors a retry can plausibly fix.
-fn is_retryable(error: &ProviderError) -> bool {
-    matches!(
-        error,
-        ProviderError::RateLimited { .. } | ProviderError::Network(_)
-    )
 }
 
 /// True when the error is a permanent client error a retry or the circuit

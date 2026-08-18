@@ -126,9 +126,9 @@ async fn test_session_memory_first() {
 /// its one-shot request. Stands in for the fork generator, which issues a
 /// real provider call.
 #[derive(Debug, Default)]
-struct ForkStubGenerator;
+struct ForkFlaggedGenerator;
 
-impl SummaryGenerator for ForkStubGenerator {
+impl SummaryGenerator for ForkFlaggedGenerator {
     fn skip_cache_write(&self) -> bool {
         true
     }
@@ -163,10 +163,10 @@ impl SummaryGenerator for ForkStubGenerator {
 async fn test_fork_shared_prefix_hit() {
     // The generator declares it shares the parent prefix; the compact call
     // must therefore run with skip_cache_write semantics (one-shot requests
-    // never write a cache tail). A fork-flagged generator is the stand-in for
-    // the fork subagent; the production TruncatingGenerator makes no provider
-    // request and therefore claims neither flag (contract 066).
-    let generator = Arc::new(ForkStubGenerator);
+    // never write a cache tail). ForkFlaggedGenerator models the fork
+    // subagent's declared flags; the production TruncatingGenerator makes no
+    // provider request and therefore claims neither flag (contract 066).
+    let generator = Arc::new(ForkFlaggedGenerator);
     assert!(generator.shares_parent_prefix());
     let compactor = Compactor::new(ContextBudget::new(200_000), generator);
     let messages = long_conversation(5);
@@ -565,6 +565,104 @@ fn test_estimate_tokens_counts_tool_fields() {
         estimate_tokens_messages(std::slice::from_ref(&result))
             > estimate_tokens(result.content.as_deref().unwrap_or(""))
     );
+}
+
+#[test]
+fn test_estimate_tokens_ascii_unchanged() {
+    // Pure-latin inputs produce exactly the previous chars/4 values —
+    // the CJK weighting must be invisible for ASCII text (contract 093).
+    let cases: &[(&str, u64)] = &[
+        ("hello world", 3), // 11 chars -> ceil(11/4)
+        ("a", 1),
+        ("abcd", 1),
+        ("abcde", 2),
+        ("", 0),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            estimate_tokens(input),
+            *expected,
+            "ascii input {input:?} changed its estimate"
+        );
+    }
+    // A long latin text also matches the ceil(chars/4) rule exactly.
+    let long = "x".repeat(1000);
+    assert_eq!(estimate_tokens(&long), 250);
+}
+
+#[test]
+fn test_estimate_tokens_cjk_weighted() {
+    // 100 CJK ideographs estimate at 1 token each — not 25 — so a pure-CJK
+    // session compacts near its real usage instead of 4x past it (contract
+    // 093).
+    let cjk = "中".repeat(100);
+    assert_eq!(estimate_tokens(&cjk), 100);
+    // Kana and hangul share the 1-char/token weight.
+    assert_eq!(estimate_tokens(&"あ".repeat(30)), 30);
+    assert_eq!(estimate_tokens(&"한".repeat(30)), 30);
+}
+
+#[test]
+fn test_estimate_tokens_mixed_script() {
+    // 50 latin chars + 30 CJK chars: the latin run weighs ceil(50/4)=13 and
+    // the CJK run 30, and the weight is order-independent (contract 093).
+    let latin = "x".repeat(50);
+    let cjk = "中".repeat(30);
+    assert_eq!(estimate_tokens(&format!("{latin}{cjk}")), 13 + 30);
+    assert_eq!(estimate_tokens(&format!("{cjk}{latin}")), 30 + 13);
+    // Interleaved runs flush each latin segment at its CJK boundary: five
+    // segments of 10 latin chars weigh ceil(10/4)=3 each, plus 5 CJK chars
+    // at 1 token — the per-segment rounding is the documented weighting.
+    let mut interleaved = String::new();
+    for (index, ch) in latin.chars().enumerate() {
+        interleaved.push(ch);
+        if index % 10 == 9 {
+            interleaved.push('中');
+        }
+    }
+    assert_eq!(estimate_tokens(&interleaved), 5 * 3 + 5);
+}
+
+#[test]
+fn test_default_context_window_single_source() {
+    // Structural guard (contract 093): the 128_000 literal exists only as
+    // DEFAULT_CONTEXT_WINDOW; both AgentLoop::new and
+    // Compactor::default_truncating build from the constant.
+    let agent = include_str!("../agent/mod.rs");
+    let agent_production = agent.split("\n#[cfg(test)]").next().unwrap_or(agent);
+    assert!(
+        !agent_production.contains("128_000") && !agent_production.contains("128000"),
+        "AgentLoop::new must reference DEFAULT_CONTEXT_WINDOW, not a literal"
+    );
+    let compaction = include_str!("mod.rs");
+    let compaction_production = compaction
+        .split("\n#[cfg(test)]")
+        .next()
+        .unwrap_or(compaction);
+    assert!(
+        !compaction_production.contains("128_000"),
+        "default_truncating must reference DEFAULT_CONTEXT_WINDOW, not a literal"
+    );
+    // The context module defines the constant exactly once.
+    let context = include_str!("../context/mod.rs");
+    let definitions = context
+        .lines()
+        .filter(|line| line.contains("pub const DEFAULT_CONTEXT_WINDOW"))
+        .count();
+    assert_eq!(definitions, 1);
+    assert_eq!(super::super::context::DEFAULT_CONTEXT_WINDOW, 128_000);
+}
+
+#[test]
+fn test_budget_default_unchanged() {
+    // The default budget's numeric shape is frozen: the 128K window minus
+    // the 20K summary reservation minus the 13K autocompact guard (contract
+    // 093 zero-regression on the 005/066 baseline).
+    let budget = ContextBudget::new(crate::context::DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(budget.context_window, 128_000);
+    assert_eq!(budget.effective_window, 108_000);
+    assert_eq!(budget.autocompact_threshold, 95_000);
+    assert_eq!(budget.output_reserve, 4_000);
 }
 
 #[test]

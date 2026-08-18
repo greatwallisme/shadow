@@ -87,6 +87,15 @@ where
                             return Some((Ok(chunk), state));
                         }
                     }
+                    // Terminal usage guard (contract 093): a stream that
+                    // delivered content but never a usage frame must not end
+                    // as a silent success — the cache-diagnostics window would
+                    // miss a turn (contract 052/020). Same family as the
+                    // shared chat-completions parser's `require_usage`.
+                    if !state.usage_emitted {
+                        state.terminated = true;
+                        return Some((Err(ProviderError::MissingUsage), state));
+                    }
                     return None;
                 }
                 Err(e) => {
@@ -166,12 +175,15 @@ struct ContentBlock {
     name: Option<String>,
 }
 
-/// One `content_block_delta` payload: either a text delta or a partial
-/// JSON-string of tool-call arguments (`input_json_delta.partial_json`).
+/// One `content_block_delta` payload: a text delta, a thinking delta
+/// (`thinking_delta.thinking`, passthrough as Text — contract 093), or a
+/// partial JSON-string of tool-call arguments (`input_json_delta.partial_json`).
 #[derive(Debug, Default, Deserialize)]
 struct AnthropicDelta {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
     #[serde(default)]
     partial_json: Option<String>,
 }
@@ -268,6 +280,16 @@ fn parse_data(
                 && !text.is_empty()
             {
                 out.push(ProviderChunk::Text { text });
+            }
+            if let Some(thinking) = delta.thinking
+                && !thinking.is_empty()
+            {
+                // Thinking content rides the Text channel in arrival order
+                // (contract 093): the core has no first-class thinking
+                // concept, and text passthrough is the minimal correct face.
+                // `signature_delta` is intentionally ignored — signatures are
+                // not user-visible content.
+                out.push(ProviderChunk::Text { text: thinking });
             }
             if let Some(partial) = delta.partial_json {
                 // Only accumulate fragments for blocks whose
@@ -501,7 +523,7 @@ mod tests {
         // A future event type falls through to the untagged Unknown variant
         // and is dropped (with a debug log) instead of failing the stream.
         let payloads = [
-            r#"{"type":"message_start","message":{}}"#,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
             r#"{"type":"some_future_event","payload":{"x":1}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
             r#"{"type":"message_stop"}"#,
@@ -547,6 +569,7 @@ mod tests {
         // content_block_start must not create a nameless accumulator; the
         // fragment is dropped instead of flushing a zombie tool call.
         let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
             r#"{"type":"content_block_stop","index":0}"#,
             r#"{"type":"message_stop"}"#,
@@ -568,6 +591,7 @@ mod tests {
         // Interleaved blocks (start 0, start 1, delta 0, delta 1, stop 0,
         // stop 1) accumulate per index and flush with their own arguments.
         let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"read"}}"#,
             r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_b","name":"edit"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
@@ -675,6 +699,104 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Err(crate::error::ProviderError::BadFrame(_)))),
             "bad JSON frame surfaces as BadFrame, got {chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_missing_usage_guard() {
+        // A stream that delivered content but whose message_start carried no
+        // usage must end with MissingUsage instead of a silent success — the
+        // cache-diagnostics window would otherwise miss the turn (contract
+        // 093, same family as the shared parser's require_usage).
+        let payloads = [
+            r#"{"type":"message_start","message":{}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| matches!(chunk, Err(crate::error::ProviderError::MissingUsage))),
+            "content without usage ends as MissingUsage, got {chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_empty_stream_badframe_first() {
+        // A zero-data stream keeps the non-stream-response BadFrame error
+        // first; MissingUsage never fires for it (contract 093).
+        let payloads: [&str; 0] = [];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        assert!(
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                Err(crate::error::ProviderError::BadFrame(msg)) if msg.contains("without any SSE data")
+            )),
+            "empty stream is BadFrame, got {chunks:?}"
+        );
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, Err(crate::error::ProviderError::MissingUsage))),
+            "MissingUsage must not preempt the empty-stream BadFrame"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_thinking_delta_text_passthrough() {
+        // Thinking increments ride the Text channel in arrival order, and
+        // the text deltas around them still flow (contract 093 shape per the
+        // official thinking stream: thinking block, then a text block).
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me "}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqMC..."}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ProviderChunk::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text, "let me thinkanswer",
+            "thinking deltas pass through in arrival order"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_signature_delta_silent() {
+        // A signature-only stream produces no Text chunk for the signature
+        // and ends normally (contract 093: signatures are not user-visible).
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqMC..."}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !chunks.iter().any(
+                |chunk| matches!(chunk, ProviderChunk::Text { text } if text.contains("EqMC"))
+            ),
+            "signature produces no chunk, got {chunks:?}"
         );
     }
 

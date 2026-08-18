@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::time::sleep;
 
-use crate::backoff::{CircuitBreaker, ExponentialBackoff};
+use crate::backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
 use crate::capability::ProviderCapability;
 use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
@@ -273,13 +273,6 @@ impl Provider for DeepSeekProvider {
             Ok(streaming)
         })
     }
-}
-
-fn is_retryable(error: &ProviderError) -> bool {
-    matches!(
-        error,
-        ProviderError::RateLimited { .. } | ProviderError::Network(_)
-    )
 }
 
 /// True when the error is a permanent client error (auth, invalid request, a
