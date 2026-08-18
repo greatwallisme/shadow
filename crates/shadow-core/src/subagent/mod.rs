@@ -301,25 +301,49 @@ impl SubagentRuntime {
                 Err(LoopError::Cancelled) => {
                     return Err(SubagentError::Failed("subagent cancelled".to_owned()));
                 }
-                Err(error) => return Err(SubagentError::Failed(error.to_string())),
+                Err(error) => {
+                    // A tool-only child exhausts its iteration budget with NO
+                    // text deltas (every phase requests a tool): the
+                    // exhaustion is a soft completion — the child's product
+                    // is its tool results, which the fallback below
+                    // aggregates into the parent context (contract 113). Any
+                    // other failure aborts the child.
+                    if matches!(error, LoopError::ToolIterationsExhausted) && !saw_text_delta {
+                        let mut tail = child.last_events().to_vec();
+                        budget.cap_events(&mut tail);
+                        events.extend(tail);
+                        break;
+                    }
+                    return Err(SubagentError::Failed(error.to_string()));
+                }
             }
         }
         if !saw_text_delta {
-            // A tool-only child produced no text deltas: fall back to the
-            // last assistant message, charged through a FRESH independent
-            // budget so the result still reaches the parent even when the
-            // event budget was spent on tool payloads (contract 097). The
-            // discriminator is the pre-truncation shape — a text that the
-            // budget wiped is NOT a tool-only child (contract 105).
-            let fallback = child
-                .messages()
+            // A tool-only child produced no text deltas: the final text is
+            // the aggregate of its tool results (the child's actual product)
+            // from the ALREADY-CAPPED event stream — the event surface IS
+            // the injection surface, so the same bytes are never charged
+            // twice (contract 105). The aggregate is then bounded by a FRESH
+            // independent budget so the result still reaches the parent even
+            // when the event budget was spent on tool payloads (contract
+            // 097/113). The child's assistant message content is NOT a
+            // fallback source: it is only ever populated by TextDelta
+            // accumulation, so on this branch it is always empty (contract
+            // 113 dead-source regression).
+            let parts: Vec<String> = events
                 .iter()
-                .rev()
-                .find(|message| message.role == "assistant")
-                .and_then(|message| message.content.clone())
-                .unwrap_or_default();
+                .filter_map(|event| match &event.kind {
+                    EventKind::ToolResult { reference, .. } => match reference {
+                        ToolResultRef::Inline(text) => Some(text.clone()),
+                        ToolResultRef::Spilled { path } => {
+                            Some(format!("[result spilled to {path}]"))
+                        }
+                    },
+                    _ => None,
+                })
+                .collect();
             let mut independent = ResultBudget::new();
-            return Ok(independent.cap_string(fallback));
+            return Ok(independent.cap_string(parts.join("\n")));
         }
         Ok(capped_final_text)
     }

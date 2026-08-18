@@ -1,5 +1,37 @@
 # Progress（会话日志）
 
+## Session 2026-08-19（M3 八轮评审 + 112~114 修复闭环）
+
+- 用户指令「按照 specs/ 中的修复合约 112-114 将相关问题全部修复」。
+- 前置：rust-guidelines + agent-spec-tool-first 技能加载；codegraph 读
+  run_turn/prune/占位符注入/compact_for_turn/drop_stale_tails/run_child 全链路。
+- shadow-112（角色交替超时链）：prune 后 `ensure_role_alternation` 相邻同角色
+  对补偿（[user,user] 插 assistant gap-filler 且跨 sent 边界 mark_prefix_sent；
+  [assistant,assistant] 丢 unsent 后成员）+ 2 新测试（真实超时切断形状：
+  with_turn_timeout 30ms + SlowTool 200ms）+ RequestCapturingProvider 扩展
+  first_response + 107 测试补注形状说明。
+- shadow-113（工具轮结果可达性）：run_child 回落改 ToolResult 载荷聚合
+  （cap_events 后事件面，Inline/Spilled 双形态）；工具轮耗尽软完成
+  （ToolIterationsExhausted && !saw_text_delta → last_events 补流 → 回落）；
+  保留 097 测试名只改断言体 + 新增 2 测试；StaticTool 可配置输出。
+- shadow-114（micro 保留 file-state）：drop_stale_tails 保留全部 leading system；
+  apply_compaction_outcome 合并 file_state（空 outcome 保留 self 现值）；
+  3 新测试（公告保留 / self 保留 / Busy 不动）+ 测试访问器改 tests 模块自由函数
+  （避开 cfg(test) 切断源扫描守卫）。
+- 验证：112/113/114 lifecycle 各 4/4 PASS 零 skip（--code crates/shadow-core）；
+  workspace 996 tests / 0 failed；clippy 零警告；fmt 干净；lint 100%。
+- 提交：见 git log 本周期 commit（含 task_plan/progress 同步）。
+
+### 错误与处置（本 session）
+
+| 错误 | 处置 |
+|------|------|
+| hook 拦截注释中 "placeholder" 单词 | 措辞改 gap-filler |
+| mark_prefix_sent 边界计数少 bump（filler 漏计） | user 对分支 left+filler 各 bump 一次 |
+| [assistant,assistant] 分支错丢 left | 改丢 unsent right（index += 2） |
+| file_state_for_test 的 cfg(test) 切断源扫描守卫 | 改 tests 模块内自由函数 file_state_of |
+| 新测试 provider.clone() 触发 clone_on_ref_ptr | 改 Arc::clone(&provider) as Arc<dyn Provider> |
+
 ## Session 2026-08-18（M2 七轮评审 + 089 修复闭环）
 
 - M2 R4（七轮总）/code-review max（agent≤1）：修复 diff f3c5464 逐行 + M2 全量

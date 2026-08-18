@@ -380,39 +380,112 @@ fn test_result_budget_charges_bytes_once() {
     assert_eq!(derived.chars().count(), 400);
 }
 
+/// A runtime whose child registry carries a `static` tool answering
+/// `output` (contract 113 tool-only shapes).
+fn answer_tool_runtime(provider: Arc<dyn Provider>, output: &str) -> Arc<SubagentRuntime> {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::with_output("static", output)));
+    let registry = Arc::new(registry);
+    Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
+}
+
 #[tokio::test]
 async fn test_tool_only_turn_final_survives_independent_budget() {
-    // A tool-only turn (no TextDelta) falls back to the child's last assistant
-    // message through a FRESH budget, so the result reaches the parent even
-    // after the event budget was spent on tool payloads (contract 097).
-    //
-    // Drive a turn whose only event payload is a large tool-call argument
-    // (spending the event budget), while the child's assistant message carries
-    // a small text the fallback must preserve intact.
-    let big_args = "v".repeat(5000);
-    let mut events = vec![shadow_protocol::Event {
-        seq: 1,
-        ts: chrono::Utc::now(),
-        turn_id: "t".to_owned(),
-        kind: EventKind::ToolCall {
-            call_id: "c".to_owned(),
-            tool_name: "bash".to_owned(),
-            arguments: serde_json::json!({ "payload": big_args }),
-        },
-    }];
-    let mut event_budget = super::ResultBudget::new();
-    event_budget.cap_events(&mut events);
+    // A tool-only child (the provider only ever requests tools) exhausts its
+    // iteration budget WITHOUT any TextDelta: the final text falls back to
+    // the aggregate of the child's ToolResult payloads, bounded by a FRESH
+    // independent budget — the tool's answer reaches the parent even though
+    // the child never produced text (contract 097 promise, contract 113
+    // data source). The fallback reads the CAPPED event stream, never the
+    // child's assistant message content (always empty on this branch).
+    let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
+    let runtime = answer_tool_runtime(provider, "the tool answer");
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
     assert!(
-        event_budget.remaining_tokens < 100,
-        "tool payload spent the event budget"
+        !result.is_empty(),
+        "the tool result reaches the parent (the old data source was always empty)"
     );
-    // The fallback path uses an independent budget: a small final text passes
-    // through whole even though the event budget is nearly exhausted.
-    let mut fallback = super::ResultBudget::new();
-    let result = fallback.cap_string("the tool answer".to_owned());
-    assert_eq!(
-        result, "the tool answer",
-        "fallback uses an independent budget"
+    assert!(
+        result.contains("the tool answer"),
+        "the aggregated tool result text rides the final text: {result:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ToolResult { .. })),
+        "the tool executions surface as ToolResult events"
+    );
+}
+
+#[tokio::test]
+async fn test_tool_only_turn_injects_tool_result_summary() {
+    // Contract 113 critical scenario: a provider that only sends tool calls
+    // executes tools whose results MUST reach the parent context — the
+    // injected final text is the aggregated tool output, never empty.
+    let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
+    let runtime = answer_tool_runtime(provider, "the tool answer");
+    let (_events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    assert!(
+        !result.is_empty(),
+        "the tool-only child injects a non-empty result"
+    );
+    assert!(
+        result.contains("the tool answer"),
+        "the injected text aggregates the tool result content: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_tool_only_turn_result_budget_applies() {
+    // An oversized tool result (> 900 tokens) is truncated to the
+    // independent budget, and the injected message (wrapper + payload) stays
+    // within RESULT_TOKEN_CAP (contract 113 scenario 2).
+    let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
+    let runtime = answer_tool_runtime(provider, &"x".repeat(5_000));
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    assert!(
+        !result.is_empty(),
+        "the truncated tool result still reaches the parent"
+    );
+    let budget_tokens =
+        super::RESULT_TOKEN_CAP.saturating_sub(super::WRAPPER_RESERVE_TOKENS) as u64;
+    let result_tokens = crate::compaction::estimate_tokens(&result);
+    assert!(
+        result_tokens <= budget_tokens,
+        "the injected text is truncated to the independent budget ({result_tokens} tokens)"
+    );
+    // The wrapper + payload combined message stays within the full cap.
+    let combined = result_message(&result);
+    let combined_tokens =
+        crate::compaction::estimate_tokens(combined.content.as_deref().unwrap_or_default());
+    assert!(
+        combined_tokens <= super::RESULT_TOKEN_CAP as u64,
+        "the combined parent-visible message ({combined_tokens}) stays within the cap"
+    );
+    // The event face shows the same capped payloads (event surface =
+    // injection surface, contract 105).
+    let event_result_tokens: u64 = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Inline(text),
+                ..
+            } => Some(crate::compaction::estimate_tokens(text)),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        event_result_tokens <= budget_tokens,
+        "event result payloads stay within the shared budget"
     );
 }
 
@@ -956,10 +1029,17 @@ fn test_default_subagent_spec_wired() {
 #[derive(Debug)]
 struct StaticTool {
     def: crate::tools::ToolDefinition,
+    output: String,
 }
 
 impl StaticTool {
     fn new(name: &str) -> Self {
+        Self::with_output(name, "static")
+    }
+
+    /// A static tool answering a fixed output text (contract 113: the
+    /// tool-only child's result must reach the parent context).
+    fn with_output(name: &str, output: &str) -> Self {
         Self {
             def: crate::tools::ToolDefinition {
                 name: name.to_owned(),
@@ -969,6 +1049,7 @@ impl StaticTool {
                 interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
                 external_output: false,
             },
+            output: output.to_owned(),
         }
     }
 }
@@ -983,7 +1064,59 @@ impl Tool for StaticTool {
         _ctx: &'a ToolContext,
         _args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<crate::tools::ToolOutput, ToolError>> {
-        Box::pin(async move { Ok(crate::tools::ToolOutput::ok("static")) })
+        let output = self.output.clone();
+        Box::pin(async move { Ok(crate::tools::ToolOutput::ok(output)) })
+    }
+}
+
+/// A provider that ONLY ever requests a tool call: a genuinely tool-only
+/// child whose phases never emit a text delta (contract 113).
+#[derive(Debug)]
+struct ToolOnlyProvider {
+    tool_args: String,
+}
+
+impl ToolOnlyProvider {
+    fn new(tool_args: &str) -> Self {
+        Self {
+            tool_args: tool_args.to_owned(),
+        }
+    }
+}
+
+impl Provider for ToolOnlyProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "tool-only"
+    }
+
+    fn name(&self) -> &'static str {
+        "tool-only"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let tool_args = self.tool_args.clone();
+        Box::pin(async move {
+            let chunks = vec![
+                Ok(ProviderChunk::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "static".to_owned(),
+                    arguments: serde_json::json!({ "payload": tool_args }),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
     }
 }
 

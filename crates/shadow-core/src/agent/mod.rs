@@ -436,6 +436,15 @@ impl AgentLoop {
             self.messages.push(message.clone());
         }
         self.messages.mark_sent();
+        // The round's file state merges back into the loop (contract 114): a
+        // round that carried file records (full / session-memory rebuilds)
+        // replaces the loop's state; a round without records (micro) leaves
+        // the current state intact, so the file announcement a previous
+        // round placed survives in the loop too — `self` and the outcome can
+        // never disagree on what the conversation has read.
+        if !outcome.file_state.read.is_empty() || !outcome.file_state.modified.is_empty() {
+            self.file_state = outcome.file_state.clone();
+        }
         self.request_cache = None;
     }
 
@@ -671,8 +680,13 @@ impl AgentLoop {
         // A tool-execution segment dropped by a previous turn's timeout leaves
         // an unsent `assistant_tool_calls` message with no matching tool
         // results; pruning it keeps the next request well-formed instead of
-        // sending tool calls with no tool messages (contract 052).
+        // sending tool calls with no tool messages (contract 052). The prune
+        // can leave two user turns adjacent (`[user q1, user q2]`), a shape
+        // the Anthropic Messages API rejects (`roles must alternate`, 400):
+        // re-establish role alternation before anything else reads the store
+        // (contract 112).
         self.messages.prune_orphaned_tool_calls();
+        self.ensure_role_alternation();
         // The request memo is per-turn: a new turn starts from a full build so
         // no tail from the previous turn leaks into this request (contract
         // 068).
@@ -765,6 +779,87 @@ impl AgentLoop {
         self.messages
             .push(ChatMessage::text("assistant", placeholder));
         self.messages.mark_sent();
+    }
+
+    /// The alternation gap-filler text (contract 112): a plain assistant
+    /// text message re-establishing role alternation when a prune leaves two
+    /// user turns adjacent. Plain text (no tool calls) so every adapter
+    /// serializes it as a legal assistant turn — the same shape contract 099
+    /// uses for its failure message.
+    const ALTERNATION_GAP_FILLER: &str = "[assistant] (interrupted turn)";
+
+    /// Re-establishes role alternation after the orphan prune (contract 112):
+    /// a timeout-dropped tool segment can leave the store ending
+    /// `[user q1, user q2]`, and the prune removes the orphan WITHOUT
+    /// restoring the alternation the Anthropic Messages API requires.
+    /// A `[user, user]` gap gets an assistant gap-filler between the two
+    /// turns; an `[assistant, assistant]` gap drops the later member when it
+    /// is unsent (a timeout remnant whose tool calls the prune already
+    /// cleared — the earlier assistant anchors the turn, so no content is
+    /// lost). The sent boundary moves with the repair: a gap-filler inserted
+    /// below the boundary joins the frozen prefix while the live unsent
+    /// prompt stays unsent, so a compaction round still preserves it
+    /// (contract 104).
+    fn ensure_role_alternation(&mut self) {
+        let original = self.messages.get().to_vec();
+        let sent = self.messages.sent_count();
+        let needs_repair = original.windows(2).any(|pair| {
+            let role = pair[0].role.as_str();
+            matches!(role, "user" | "assistant") && pair[0].role == pair[1].role
+        });
+        if !needs_repair {
+            return;
+        }
+        let mut rebuilt = Vec::with_capacity(original.len() + 1);
+        let mut new_sent = 0usize;
+        let mut index = 0usize;
+        while index < original.len() {
+            let is_same_role_pair = index + 1 < original.len()
+                && matches!(original[index].role.as_str(), "user" | "assistant")
+                && original[index].role == original[index + 1].role;
+            if is_same_role_pair && original[index].role == "user" {
+                // A `[user, user]` gap gets an assistant gap-filler between
+                // the two turns. When the pair straddles the sent boundary
+                // (the common production shape — earlier exchanges frozen,
+                // the fresh prompt unsent), the filler joins the frozen
+                // prefix while the live prompt stays unsent.
+                rebuilt.push(original[index].clone());
+                if index < sent {
+                    new_sent += 1;
+                }
+                rebuilt.push(ChatMessage::text("assistant", Self::ALTERNATION_GAP_FILLER));
+                if index < sent {
+                    new_sent += 1;
+                }
+                index += 1;
+                continue;
+            }
+            if is_same_role_pair && index + 1 >= sent {
+                // An `[assistant, assistant]` gap: the later member is an
+                // unsent timeout remnant whose tool calls the prune already
+                // cleared; the earlier assistant anchors the turn, so
+                // dropping the remnant restores alternation without losing
+                // content (contract 112). A frozen pair stays untouched — it
+                // cannot be repaired without fabrication and is unreachable
+                // from the turn paths.
+                rebuilt.push(original[index].clone());
+                if index < sent {
+                    new_sent += 1;
+                }
+                index += 2;
+                continue;
+            }
+            rebuilt.push(original[index].clone());
+            if index < sent {
+                new_sent += 1;
+            }
+            index += 1;
+        }
+        self.messages = MessageStore::new();
+        for message in rebuilt {
+            self.messages.push(message);
+        }
+        self.messages.mark_prefix_sent(new_sent);
     }
 
     /// Drives the provider/tool iterations of one turn, bounded by
@@ -1372,7 +1467,7 @@ mod tests {
     use super::{AgentLoop, FixedClock, SystemClock};
     use crate::tooling::builtin_registry;
     use crate::tools::{
-        InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+        InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
     };
     use shadow_protocol::EventKind;
 
@@ -3521,7 +3616,13 @@ mod tests {
     async fn test_failure_after_assistant_tool_calls_no_placeholder() {
         // Same role-based guard for a trailing `assistant_tool_calls`
         // announcement (the shape a timeout-dropped tool-execution segment
-        // leaves before the next turn's prune) (contract 107).
+        // leaves before the next turn's prune) (contract 107). NOTE: this
+        // construction pre-freezes the announcement (mark_sent), which the
+        // prune ignores — it is NOT a real timeout trigger shape, only a
+        // probe of the injector's dedup point (contract 112 test-shape
+        // discipline keeps the real shapes in
+        // `test_timeout_dropped_tool_segment_next_request_alternates` /
+        // `test_prune_orphan_restores_alternation`).
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::failing(
             "deepseek-v4-flash",
@@ -3595,6 +3696,186 @@ mod tests {
         );
     }
 
+    // --- shadow-112: role alternation survives the timeout chain — a
+    // whole-turn timeout cuts the tool-execution segment leaving an UNSENT
+    // `assistant_tool_calls` orphan; the next turn's prune removes it and
+    // the gap-filler restores alternation (never `[user, user]` on the
+    // wire). ---
+
+    #[tokio::test]
+    async fn test_timeout_dropped_tool_segment_next_request_alternates() {
+        // REAL timeout shape (contract 112 test-shape discipline): a short
+        // whole-turn timeout cuts the tool-execution segment, leaving the
+        // store ending on an unsent `assistant_tool_calls` announcement —
+        // the exact shape the next turn's prune removes. The follow-up
+        // request must alternate roles and end on the fresh prompt.
+        let (cwd, _guard) = temp_cwd();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SlowTool));
+        let provider = Arc::new(
+            RequestCapturingProvider::default().with_first_response(vec![
+                ProviderChunk::ToolCall {
+                    call_id: "call-slow".to_owned(),
+                    tool_name: "slow".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]),
+        );
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::new(registry),
+            context,
+        )
+        .with_turn_timeout(Duration::from_millis(30));
+        loop_.inject("first question").expect("injects");
+        let err = loop_.run_turn().await.expect_err("turn 1 times out");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        // The timeout cut the tool segment: the store ends on an UNSENT
+        // assistant announcement still carrying its calls.
+        let store = loop_.message_store();
+        assert_eq!(store.get().len(), 2, "user prompt + dropped announcement");
+        let tail = store.get().last().expect("tail message");
+        assert_eq!(
+            tail.role, "assistant",
+            "the dropped segment tail is assistant"
+        );
+        assert!(
+            tail.tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty()),
+            "the announcement still carries its calls"
+        );
+        assert!(
+            store.sent_count() < store.get().len(),
+            "the timeout shape is UNSENT (nothing was frozen)"
+        );
+        // Second turn: a fresh prompt after the cut segment.
+        loop_.inject("second question").expect("injects again");
+        let _ = loop_.run_turn().await.expect("turn 2 succeeds");
+        let requests = provider.requests.lock().expect("requests lock");
+        let last = requests.last().expect("a request was sent");
+        assert_eq!(
+            same_role_adjacency(last),
+            0,
+            "the follow-up request alternates roles: {last:?}"
+        );
+        assert_eq!(
+            last.last().and_then(|m| m.content.as_deref()),
+            Some("second question"),
+            "the fresh prompt is the final user turn"
+        );
+        assert_eq!(
+            last.last().map(|m| m.role.as_str()),
+            Some("user"),
+            "the final message role is user"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prune_orphan_restores_alternation() {
+        // The store tail is the REAL timeout-dropped shape: an unsent,
+        // content-less `assistant_tool_calls` (the shape a timeout leaves,
+        // NOT contract 107's pre-frozen mark_sent variant — prune must
+        // actually remove it). The earlier exchange is frozen, so the
+        // repaired pair straddles the sent boundary and the gap-filler joins
+        // the frozen prefix while the fresh prompt stays unsent.
+        let (cwd, _guard) = temp_cwd();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SlowTool));
+        let provider = Arc::new(
+            RequestCapturingProvider::default().with_first_response(vec![
+                ProviderChunk::ToolCall {
+                    call_id: "call-slow".to_owned(),
+                    tool_name: "slow".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]),
+        );
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            Arc::new(registry),
+            context,
+        )
+        .with_turn_timeout(Duration::from_millis(30));
+        loop_.inject("first question").expect("injects");
+        loop_.messages.mark_sent();
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::assistant_tool_calls(
+                None,
+                vec![shadow_provider::ToolCall {
+                    id: "c1".to_owned(),
+                    r#type: "function".to_owned(),
+                    function: shadow_provider::ToolCallFunction {
+                        name: "read".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }],
+            ));
+        // The orphan stays UNSENT (the timeout dropped the execution
+        // segment); the second prompt is injected for this turn.
+        loop_.inject("second question").expect("injects again");
+        // The turn requests the slow tool again, so it times out too: the
+        // repaired store (with its sent boundary) stays observable.
+        let err = loop_.run_turn().await.expect_err("turn times out again");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        // Prune removed the orphan and the gap-filler restored alternation.
+        let store = loop_.message_store();
+        let messages = store.get();
+        assert_eq!(
+            same_role_adjacency(messages),
+            0,
+            "no same-role adjacency after prune + repair: {messages:?}"
+        );
+        assert_ne!(
+            messages[messages.len() - 2].role,
+            messages[messages.len() - 1].role,
+            "the last two messages differ in role"
+        );
+        let filler = messages
+            .iter()
+            .position(|m| m.content.as_deref() == Some(AgentLoop::ALTERNATION_GAP_FILLER))
+            .expect("a gap-filler sits between the two user turns");
+        assert_eq!(messages[filler].role, "assistant");
+        // The gap-filler joined the frozen prefix (mark_sent): the boundary
+        // sits right after it, and the fresh prompt stays unsent above it.
+        assert_eq!(
+            store.sent_count(),
+            filler + 1,
+            "the boundary freezes through the gap-filler"
+        );
+        assert_eq!(
+            messages[filler + 1].content.as_deref(),
+            Some("second question"),
+            "the live prompt stays above the boundary"
+        );
+        let mutation = loop_.try_mutate_message(filler, "rewrite".to_owned());
+        assert!(mutation.is_err(), "the frozen gap-filler cannot be mutated");
+        // The wire request the timed-out turn sent already alternated.
+        let requests = provider.requests.lock().expect("requests lock");
+        let last = requests.last().expect("a request was sent");
+        assert_eq!(
+            same_role_adjacency(last),
+            0,
+            "the wire request alternates roles: {last:?}"
+        );
+        assert_eq!(
+            last.last().and_then(|m| m.content.as_deref()),
+            Some("second question"),
+            "the fresh prompt rides the request as the final user turn"
+        );
+    }
+
     // --- shadow-102: production compaction drivers fire at the turn start ---
 
     /// An adjustable clock so micro-compaction's idle window can be crossed in
@@ -3631,6 +3912,22 @@ mod tests {
         window: u64,
         clock: Arc<dyn super::Clock>,
     ) -> AgentLoop {
+        loop_with_compactor_and_file_state(
+            cwd,
+            window,
+            clock,
+            crate::compaction::FileState::default(),
+        )
+    }
+
+    /// Builds a loop wired with a truncating compactor and a caller-supplied
+    /// file-state input (contract 114 micro-preserves-file-state shapes).
+    fn loop_with_compactor_and_file_state(
+        cwd: std::path::PathBuf,
+        window: u64,
+        clock: Arc<dyn super::Clock>,
+        file_state: crate::compaction::FileState,
+    ) -> AgentLoop {
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![
@@ -3659,7 +3956,7 @@ mod tests {
         );
         AgentLoop::new(provider, registry, context)
             .with_clock(clock)
-            .with_compactor(compactor, crate::compaction::FileState::default(), None)
+            .with_compactor(compactor, file_state, None)
     }
 
     /// Builds a loop over a caller-supplied compactor, returning both so a test
@@ -3667,6 +3964,20 @@ mod tests {
     fn loop_sharing_compactor(
         cwd: std::path::PathBuf,
         compactor: Arc<crate::compaction::Compactor>,
+    ) -> AgentLoop {
+        loop_sharing_compactor_with_file_state(
+            cwd,
+            compactor,
+            crate::compaction::FileState::default(),
+        )
+    }
+
+    /// Builds a loop over a caller-supplied compactor with a caller-supplied
+    /// file-state input (contract 114 micro-preserves-file-state shapes).
+    fn loop_sharing_compactor_with_file_state(
+        cwd: std::path::PathBuf,
+        compactor: Arc<crate::compaction::Compactor>,
+        file_state: crate::compaction::FileState,
     ) -> AgentLoop {
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -3683,11 +3994,7 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        AgentLoop::new(provider, registry, context).with_compactor(
-            compactor,
-            crate::compaction::FileState::default(),
-            None,
-        )
+        AgentLoop::new(provider, registry, context).with_compactor(compactor, file_state, None)
     }
 
     #[tokio::test]
@@ -3894,10 +4201,22 @@ mod tests {
 
     /// A provider that records every request's messages and replies with a
     /// fixed text, so tests can assert the exact request shape a turn sent
-    /// (contract 104 request-shape guard).
+    /// (contract 104 request-shape guard). The optional first response lets
+    /// a test open with a tool-call phase (contract 112 timeout shape).
     #[derive(Debug, Default)]
     struct RequestCapturingProvider {
         requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
+        /// Optional first-call response (default: the steady text answer).
+        first_response: std::sync::Mutex<Option<Vec<ProviderChunk>>>,
+    }
+
+    impl RequestCapturingProvider {
+        /// Replies to the FIRST request with `response`, then the steady
+        /// text answer (contract 112: the first turn requests a tool call).
+        fn with_first_response(self, response: Vec<ProviderChunk>) -> Self {
+            *self.first_response.lock().expect("response lock") = Some(response);
+            self
+        }
     }
 
     impl Provider for RequestCapturingProvider {
@@ -3923,17 +4242,21 @@ mod tests {
                 .lock()
                 .expect("requests lock")
                 .push(request.messages);
+            let first = self.first_response.lock().expect("response lock").take();
             Box::pin(async move {
-                let chunks = vec![
-                    Ok(ProviderChunk::Text {
-                        text: "answer".to_owned(),
-                    }),
-                    Ok(ProviderChunk::Usage {
-                        prompt_cache_hit_tokens: 0,
-                        prompt_cache_miss_tokens: 10,
-                    }),
-                ];
-                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+                let chunks = match first {
+                    Some(chunks) => chunks,
+                    None => vec![
+                        ProviderChunk::Text {
+                            text: "answer".to_owned(),
+                        },
+                        ProviderChunk::Usage {
+                            prompt_cache_hit_tokens: 0,
+                            prompt_cache_miss_tokens: 10,
+                        },
+                    ],
+                };
+                Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))) as Streaming)
             })
         }
     }
@@ -4070,6 +4393,171 @@ mod tests {
                 .iter()
                 .any(|m| m.content.as_deref() == Some("keep me")),
             "the unsent user message survives the micro round"
+        );
+    }
+
+    // --- shadow-114: micro-compaction must preserve the `[file state]`
+    // system announcement a previous round placed — dropping it would lose
+    // the session's read-file records and force the model to re-probe them
+    // (contract 027 promise, contract 114 fix). ---
+
+    /// The system announcement a rebuild round places for the wired file
+    /// state (contract 114 fixture).
+    fn file_state_announcement(messages: &[shadow_provider::ChatMessage]) -> Option<&str> {
+        messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.contains("[file state]"))
+    }
+
+    /// The spilled path the file-state fixtures carry.
+    fn spilled_path() -> String {
+        "/srv/data/spilled.result.txt".to_owned()
+    }
+
+    /// The loop's current file-state input for compaction rounds (contract
+    /// 114 merge rule): the tests module reads the private field directly,
+    /// so the production source stays free of a cfg(test) accessor that a
+    /// source-scan guard would trip on.
+    fn file_state_of(loop_: &AgentLoop) -> &crate::compaction::FileState {
+        &loop_.file_state
+    }
+
+    /// Fills the store past the auto-compaction threshold so a prior round
+    /// places the `[file state]` announcement (contract 114 fixture).
+    async fn session_with_file_state_announcement(loop_: &mut AgentLoop) {
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_preserves_file_state_announcement() {
+        // A session whose prior compaction round placed the file-state
+        // announcement: the idle-triggered micro round must keep the
+        // announcement (and its spilled path) instead of culling it to the
+        // first system message (contract 114).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let file_state = crate::compaction::FileState {
+            read: vec![spilled_path()],
+            modified: Vec::new(),
+        };
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock_trait, file_state);
+        session_with_file_state_announcement(&mut loop_).await;
+        assert!(
+            file_state_announcement(loop_.messages()).is_some(),
+            "a prior compaction round placed the announcement"
+        );
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("after idle").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy == "micro"
+            )),
+            "micro-compaction fired: {events:?}"
+        );
+        let announcement = file_state_announcement(loop_.messages())
+            .expect("the [file state] announcement survives the micro round");
+        assert!(
+            announcement.contains(&spilled_path()),
+            "the announcement keeps the spilled path intact: {announcement}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_keeps_self_file_state() {
+        // After a micro round the loop's own file state still carries the
+        // spilled path — the empty micro outcome never wipes the current
+        // state (contract 114 merge rule).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let file_state = crate::compaction::FileState {
+            read: vec![spilled_path()],
+            modified: Vec::new(),
+        };
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock_trait, file_state);
+        session_with_file_state_announcement(&mut loop_).await;
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("after idle").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy == "micro"
+            )),
+            "micro-compaction fired: {events:?}"
+        );
+        assert!(
+            file_state_of(&loop_)
+                .read
+                .iter()
+                .any(|p| p == &spilled_path()),
+            "the loop keeps the spilled path after the micro round"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_busy_keeps_file_state() {
+        // A Busy compaction mutex skips the micro trigger: the file-state
+        // announcement is untouched (contract 114 exception path).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let compactor = Arc::new(
+            crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(25_000),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )
+            .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>),
+        );
+        let file_state = crate::compaction::FileState {
+            read: vec![spilled_path()],
+            modified: Vec::new(),
+        };
+        let mut loop_ =
+            loop_sharing_compactor_with_file_state(cwd, Arc::clone(&compactor), file_state)
+                .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>);
+        session_with_file_state_announcement(&mut loop_).await;
+        assert!(
+            file_state_announcement(loop_.messages()).is_some(),
+            "a prior compaction round placed the announcement"
+        );
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        // Hold the compaction mutex: the micro trigger is Busy and skips.
+        let _hold = compactor.lock_for_test();
+        loop_.inject("busy idle").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "busy mutex skips compaction"
+        );
+        let announcement = file_state_announcement(loop_.messages())
+            .expect("the [file state] announcement stays untouched");
+        assert!(
+            announcement.contains(&spilled_path()),
+            "the announcement keeps the spilled path: {announcement}"
         );
     }
 

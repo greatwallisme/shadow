@@ -140,6 +140,16 @@ impl MessageStore {
         self.sent_count = self.messages.len();
     }
 
+    /// Freezes the first `count` messages (contract 112): an alternation
+    /// gap-filler inserted below the sent boundary joins the frozen prefix
+    /// while the live unsent prompt above it stays unsent — the whole-store
+    /// [`Self::mark_sent`] cannot express that split, and freezing the live
+    /// prompt would let a compaction round fold it into a summary (the
+    /// truncating generator keeps the OLDEST prefix and would cut it).
+    pub fn mark_prefix_sent(&mut self, count: usize) {
+        self.sent_count = count.max(self.sent_count).min(self.messages.len());
+    }
+
     /// The store revision: bumped on every structural change, so cached
     /// consumers can tell when a previously-derived view is stale (contract
     /// 068).

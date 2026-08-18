@@ -305,13 +305,14 @@ impl Compactor {
     /// Drops stale turn tails older than the idle threshold.
     fn drop_stale_tails(messages: &[ChatMessage]) -> CompactionOutcome {
         let tokens_before = estimate_tokens_messages(messages);
-        // Keep the leading system message plus the most recent exchange: idle
-        // sessions drop the stale middle, never the latest turn.
+        // Keep EVERY leading system message (the summary AND the file-state
+        // announcement a previous round placed — a system message is
+        // identified by position, never culled by count, so the file records
+        // survive micro rounds, contract 114) plus the most recent exchange:
+        // idle sessions drop the stale middle, never the latest turn.
         let mut kept: Vec<ChatMessage> = Vec::new();
-        if let Some(system) = messages.first()
-            && system.role == "system"
-        {
-            kept.push(system.clone());
+        for message in messages.iter().take(system_end(messages)) {
+            kept.push(message.clone());
         }
         let tail_start = tail_start(messages);
         kept.extend_from_slice(&messages[tail_start..]);
@@ -321,6 +322,9 @@ impl Compactor {
             tokens_before,
             tokens_after,
             messages: kept,
+            // The micro round carries no file records of its own: the caller
+            // keeps the loop's current state when the outcome is empty
+            // (contract 114 merge rule).
             file_state: FileState::default(),
             // Micro-compaction issues no provider request.
             skip_cache_write: false,
