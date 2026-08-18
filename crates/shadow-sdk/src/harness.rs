@@ -42,13 +42,19 @@ impl AgentHarness {
     /// through the shared permission pipeline (contract 032). The harness
     /// itself holds the context immutably, so the gate must be chosen at
     /// construction.
+    ///
+    /// The agent is assembled through the SINGLE core assembly point
+    /// ([`shadow_core::subagent::wire_runtime_capabilities`]): the subagent
+    /// `task` runner and the compaction driver reach the SDK surface the same
+    /// way they reach the CLI — a bare `AgentLoop::new` here would leave the
+    /// task tool `SubagentUnavailable` (contract 110).
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,
         registry: Arc<ToolRegistry>,
         context: Arc<ToolContext>,
     ) -> Self {
-        let agent = AgentLoop::new(provider, registry, Arc::clone(&context));
+        let agent = shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
         Self {
             agent,
             context,
@@ -139,5 +145,42 @@ fn map_loop_error(error: shadow_core::agent::LoopError) -> SdkError {
     match error {
         shadow_core::agent::LoopError::Cancelled => SdkError::Interrupted,
         other => SdkError::Turn(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use shadow_core::agent::ScriptedProvider;
+    use shadow_core::tooling::builtin_registry;
+    use shadow_core::tools::ToolContext;
+    use shadow_provider::{Provider, ProviderChunk};
+
+    use super::AgentHarness;
+
+    #[tokio::test]
+    async fn test_sdk_harness_wires_runtime_capabilities() {
+        // The harness assembles the agent through the core single assembly
+        // point (contract 110): construction succeeds without a session
+        // directory and the loop runs a turn (a bare AgentLoop::new here
+        // would leave the task tool SubagentUnavailable).
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut harness = AgentHarness::new(provider, registry, Arc::clone(&context));
+        harness.inject("hello").expect("injects");
+        let events = harness.start().await.expect("turn runs");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
+            "the turn produced a reply"
+        );
     }
 }

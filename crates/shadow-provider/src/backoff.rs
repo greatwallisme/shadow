@@ -25,6 +25,24 @@ pub fn is_retryable(error: &ProviderError) -> bool {
     )
 }
 
+/// True for permanent client errors a retry or circuit breaker can never fix:
+/// authentication failures, invalid requests, and 4xx upstream statuses. Such
+/// errors must NOT count toward the circuit breaker — recording one would
+/// open the circuit on a misconfiguration and hide the real error behind a
+/// misleading `CircuitOpen` (contract 045/100). Adapter-shared single source:
+/// the DeepSeek/OpenAI/Anthropic adapters all consult this to decide whether
+/// to record a breaker failure.
+#[must_use]
+pub fn is_permanent_client_error(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Auth(_) | ProviderError::InvalidRequest(_)
+    ) || matches!(
+        error,
+        ProviderError::Upstream { status, .. } if (400..500).contains(status)
+    )
+}
+
 /// Exponential backoff with bounded jitter for rate-limit retries.
 ///
 /// Each instance carries its own jitter seed so concurrent clients do not
@@ -199,7 +217,76 @@ impl Default for CircuitBreaker {
 mod tests {
     use std::time::Duration;
 
-    use super::{CircuitBreaker, ExponentialBackoff};
+    use super::{CircuitBreaker, ExponentialBackoff, is_permanent_client_error};
+    use crate::error::ProviderError;
+
+    #[test]
+    fn test_backoff_is_permanent_client_error_verdicts() {
+        // The single-source predicate's verdict table (contract 108): auth /
+        // invalid request / 4xx upstream are permanent (never trip the
+        // breaker); rate limits, network errors and 5xx are not.
+        let permanent = [
+            ProviderError::Auth("bad key".to_owned()),
+            ProviderError::InvalidRequest("bad body".to_owned()),
+            ProviderError::Upstream {
+                status: 400,
+                message: "bad request".to_owned(),
+            },
+            ProviderError::Upstream {
+                status: 429,
+                message: "rate limited".to_owned(),
+            },
+            ProviderError::Upstream {
+                status: 499,
+                message: "client closed".to_owned(),
+            },
+        ];
+        for error in &permanent {
+            assert!(
+                is_permanent_client_error(error),
+                "expected permanent verdict for {error:?}"
+            );
+        }
+        let transient = [
+            ProviderError::RateLimited {
+                status: 429,
+                message: "rate limited".to_owned(),
+            },
+            ProviderError::Upstream {
+                status: 500,
+                message: "server error".to_owned(),
+            },
+            ProviderError::Upstream {
+                status: 503,
+                message: "unavailable".to_owned(),
+            },
+        ];
+        for error in &transient {
+            assert!(
+                !is_permanent_client_error(error),
+                "expected transient verdict for {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_breaker_predicate_single_source() {
+        // The permanent-client-error predicate is ONE source in backoff.rs:
+        // neither the DeepSeek nor the OpenAI adapter may keep a private copy
+        // (contract 108 — reintroducing one makes this red).
+        let deepseek = include_str!("deepseek/mod.rs");
+        let openai = include_str!("openai/mod.rs");
+        for (name, source) in [("deepseek/mod.rs", deepseek), ("openai/mod.rs", openai)] {
+            assert!(
+                !source.contains("fn is_permanent_client_error"),
+                "{name} must not define a private predicate"
+            );
+            assert!(
+                source.contains("crate::backoff::is_permanent_client_error"),
+                "{name} must consult the shared source"
+            );
+        }
+    }
 
     #[test]
     fn test_backoff_grows_and_caps() {

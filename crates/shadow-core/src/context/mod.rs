@@ -240,6 +240,24 @@ impl MessageStore {
     pub fn get(&self) -> &[ChatMessage] {
         &self.messages
     }
+
+    /// The number of messages frozen into the wire prefix (contract 104). The
+    /// tail beyond this boundary is unsent and must never be folded into a
+    /// compaction summary — the auto-compaction driver reads it to preserve
+    /// the just-injected user prompt as the final turn of the round.
+    #[must_use]
+    pub fn sent_count(&self) -> usize {
+        self.sent_count
+    }
+
+    /// The unsent message tail (indices `[sent_count..)`), the single read
+    /// point for the not-yet-frozen messages. Compaction inputs split at this
+    /// boundary; a user prompt injected for the current turn lives here until
+    /// the provider request freezes it (contract 104).
+    #[must_use]
+    pub fn unsent(&self) -> &[ChatMessage] {
+        &self.messages[self.sent_count..]
+    }
 }
 
 /// Manages prefix stability, latches and budgeting for one session.

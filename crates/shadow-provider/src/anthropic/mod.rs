@@ -27,15 +27,13 @@ pub use crate::capability::REQUEST_TIMEOUT;
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
-/// Cap for the summary the adapter requests during compaction (contract 027
-/// consumes this via the shared capability constants). This is NOT the
-/// session output limit — see [`DEFAULT_MAX_TOKENS`].
-pub const SUMMARY_TOKEN_CAP: u64 = 20_000;
 /// Output ceiling for requests that carry no explicit `max_tokens` (the core
-/// builds session requests without one). A separate constant from
-/// [`SUMMARY_TOKEN_CAP`]: the compaction summary budget and the session
-/// output ceiling are different knobs, and sharing one value would couple
-/// every future tuning decision (contract 093).
+/// builds session requests without one). This is the session output budget,
+/// deliberately separate from the compaction summary cap — the summary cap is
+/// owned by core (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and this
+/// adapter never references it, since provider does not reverse-depend on
+/// core (contract 103). Sharing one 20_000 constant across both knobs would
+/// couple every future tuning decision (contract 093).
 pub const DEFAULT_MAX_TOKENS: u64 = 20_000;
 
 /// Anthropic adapter configuration.
@@ -160,6 +158,11 @@ pub struct AnthropicProvider {
     config: Arc<AnthropicConfig>,
     capability: ProviderCapability,
     client: reqwest::Client,
+    /// Consecutive-failure circuit breaker shared with the DeepSeek/OpenAI
+    /// adapters (contract 100): a sustained failure streak fast-fails without
+    /// burning network calls. Permanent client errors (auth / invalid
+    /// request) never trip it, matching the sibling adapters' discipline.
+    breaker: std::sync::Mutex<crate::backoff::CircuitBreaker>,
     /// Latch + warm-up state behind ONE mutex: the pair updates atomically
     /// (a warm-up failure flips to Failed and releases the latch in a single
     /// critical section — two locks could be observed half-updated).
@@ -183,15 +186,20 @@ struct AdapterState {
     warmup: WarmupState,
 }
 
-/// Tracks the warm-up: not yet attempted, warmed (carrying the configuration
-/// subsequent requests must match), failed (the adapter falls back to
-/// un-warmed requests), or inapplicable (thinking sessions cannot use the
-/// zero-output pre-warm at all).
+/// Tracks the warm-up: not yet attempted, in-flight (a concurrent first
+/// request holds the trigger), warmed (carrying the configuration subsequent
+/// requests must match), failed (the adapter falls back to un-warmed
+/// requests), or inapplicable (thinking sessions cannot use the zero-output
+/// pre-warm at all).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum WarmupState {
     /// No warm-up has completed.
     #[default]
     NotWarmed,
+    /// A warm-up request is in flight; only the call that transitioned
+    /// `NotWarmed -> Warming` may send it. Others read this as "not done yet"
+    /// and skip the trigger (contract 100 concurrent exclusion).
+    Warming,
     /// A `max_tokens: 0` warm-up completed with this configuration.
     Warmed(RequestConfigSnapshot),
     /// A warm-up was attempted and failed.
@@ -210,6 +218,8 @@ enum WarmupState {
 pub enum WarmupStatus {
     /// No warm-up has completed yet.
     NotWarmed,
+    /// A warm-up request is in flight.
+    Warming,
     /// The static prefix has been warmed.
     Warmed,
     /// A warm-up was attempted and failed; requests fall back to un-warmed.
@@ -234,6 +244,7 @@ impl AnthropicProvider {
             config: Arc::new(config),
             capability: anthropic_capability(),
             client,
+            breaker: std::sync::Mutex::new(crate::backoff::CircuitBreaker::new()),
             state: std::sync::Mutex::new(AdapterState::default()),
         }
     }
@@ -265,14 +276,6 @@ impl AnthropicProvider {
         }))
     }
 
-    /// Whether the static prefix has been warmed.
-    #[must_use]
-    pub fn is_warmed_up(&self) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| matches!(state.warmup, WarmupState::Warmed(_)))
-    }
-
     /// The warm-up status, payload-free for outside observers.
     #[must_use]
     pub fn warmup_status(&self) -> WarmupStatus {
@@ -280,20 +283,30 @@ impl AnthropicProvider {
             .lock()
             .map_or(WarmupStatus::Failed, |state| match state.warmup {
                 WarmupState::NotWarmed => WarmupStatus::NotWarmed,
+                WarmupState::Warming => WarmupStatus::Warming,
                 WarmupState::Warmed(_) => WarmupStatus::Warmed,
                 WarmupState::Failed => WarmupStatus::Failed,
                 WarmupState::Inapplicable => WarmupStatus::Inapplicable,
             })
     }
 
-    /// The latch snapshot the first request established, if any.
-    #[must_use]
-    pub fn latch_snapshot(&self) -> Option<(bool, Option<String>)> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| state.latch.clone())
-            .map(|snapshot| (snapshot.thinking, snapshot.effort))
+    /// True when the circuit breaker is open and cooling down.
+    fn breaker_is_open(&self) -> bool {
+        self.breaker.lock().is_ok_and(|breaker| breaker.is_open())
+    }
+
+    /// Records a failure on the circuit breaker.
+    fn record_breaker_failure(&self) {
+        if let Ok(mut breaker) = self.breaker.lock() {
+            breaker.record_failure();
+        }
+    }
+
+    /// Records a success on the circuit breaker, resetting the failure streak.
+    fn record_breaker_success(&self) {
+        if let Ok(mut breaker) = self.breaker.lock() {
+            breaker.record_success();
+        }
     }
 
     /// Latches the request configuration: the first value sticks; a later
@@ -421,15 +434,16 @@ impl AnthropicProvider {
             }
         }
         if let Some(tools) = &request.tools {
-            // Borrow the tool schemas directly; only the last tool gets a
-            // mutable copy to carry the breakpoint marker.
-            for tool in &tools[..tools.len().saturating_sub(1)] {
-                tool_table.push(tool.clone());
-            }
-            if let Some(last) = tools.last() {
-                let mut with_control = last.clone();
-                apply_cache_control(&mut with_control, None);
-                tool_table.push(with_control);
+            // Translate the core's OpenAI-shaped tool table into the Messages
+            // API tool shape (`{name, description, input_schema}`), then place
+            // the tools breakpoint marker on the LAST (translated) tool. The
+            // marker is applied AFTER translation so it lands on an
+            // Anthropic-shaped object, never on an OpenAI `{type,function}`
+            // wrapper — forwarding that wrapper verbatim to the `tools` array
+            // is a guaranteed 400 (contract 096).
+            tool_table = translate_tools(tools);
+            if let Some(last) = tool_table.last_mut() {
+                apply_cache_control(last, None);
             }
         }
         let mut body = json!({
@@ -546,12 +560,38 @@ impl AnthropicProvider {
             object.remove("stream");
         }
         body["max_tokens"] = json!(0);
-        // The warm-up carries the shared prefix: system blocks plus the first
-        // user message — `messages` must be non-empty on the wire, and the
-        // prefix (including that first user turn) is exactly what the next
-        // real request reuses, so warming it primes the same cache entry.
-        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            messages.truncate(1);
+        // The warm-up carries the shared prefix: system blocks plus a legal
+        // non-system prefix that reaches the wire (`messages` must be
+        // non-empty). The naive `truncate(1)` used to drop the message-level
+        // marker (discarding the exact prefix the next real request reuses)
+        // and, on a tool-first resume shaped `[assistant(tool_use), tool]`,
+        // left a dangling `tool_use` with no `tool_result` — a guaranteed 400.
+        // Instead keep everything up to and including the LAST user message:
+        // the Messages API requires the conversation to END on a user message
+        // (assistant prefill is unsupported), and that truncation keeps any
+        // trailing tool_use/tool_result pairing plus the message-level marker
+        // (contract 100). If no user message exists there is no legal prefix,
+        // so the warm-up degrades: no illegal request is sent and the state is
+        // marked failed (fallback to un-warmed, contract 052).
+        let prefix_end = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| warmup_message_prefix(messages));
+        if let Some(prefix_end) = prefix_end {
+            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                messages.truncate(prefix_end);
+            }
+        } else {
+            // No legal non-system prefix (no user message to end on): fall
+            // back without dispatching an illegal request.
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|e| ProviderError::InvalidRequest(e.to_string()))?;
+            state.warmup = WarmupState::Failed;
+            // Release the latch: no warmed prefix exists.
+            state.latch = None;
+            return Ok(());
         }
         let result = self.attempt_once(&body).await;
         // One critical section flips the warm-up status and (on failure)
@@ -610,14 +650,29 @@ impl Provider for AnthropicProvider {
             // wire contract makes `max_tokens: 0` mutually exclusive with
             // enabled thinking, so a warm-up request would be a guaranteed
             // 400) while still latching the configuration (contract 094).
-            let not_warmed = self
-                .state
-                .lock()
-                .is_ok_and(|state| matches!(state.warmup, WarmupState::NotWarmed));
-            if not_warmed {
+            // Concurrency (contract 100): the transition `NotWarmed -> Warming`
+            // happens inside ONE critical section, so exactly one concurrent
+            // first request wins the rights to dispatch the pre-warm; the
+            // losers read `Warming` (or a later terminal state) and skip.
+            let should_warm = self.state.lock().is_ok_and(|mut state| {
+                if matches!(state.warmup, WarmupState::NotWarmed) {
+                    state.warmup = WarmupState::Warming;
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_warm {
                 let _ = self.warm_up(&request).await;
             }
             self.latch_config(&snapshot)?;
+            // The circuit breaker rejection happens here, AFTER the warm-up
+            // trigger: the warm-up is best-effort and deliberately not
+            // breaker-gated (contract 100), but the real request fast-fails
+            // on an open breaker instead of burning network calls.
+            if self.breaker_is_open() {
+                return Err(ProviderError::CircuitOpen);
+            }
             let body = self.build_body(&request, CacheControlOptions::default());
             // Bounded retries with backoff on transient errors — the same
             // reliability envelope as the DeepSeek/OpenAI adapters (HLD §7,
@@ -625,6 +680,10 @@ impl Provider for AnthropicProvider {
             // first attempt, so `max_retries = 0` still dispatches once and
             // surfaces the real error. The warm-up path deliberately does not
             // retry (best-effort pre-write, contract 052 fallback semantics).
+            // The circuit breaker is integrated like the sibling adapters: a
+            // success resets the streak, a transient failure and any
+            // non-permanent error count toward it, and permanent client errors
+            // (auth / invalid request) never trip it (contract 100).
             // Loop shape (contract 095): both exits RETURN — `Ok` builds and
             // returns the stream, the last attempt's real error is returned
             // as-is. Loop exhaustion therefore surfaces the LAST REAL error;
@@ -634,8 +693,14 @@ impl Provider for AnthropicProvider {
             let attempts = self.config.max_retries + 1;
             let mut attempt = 0;
             loop {
+                // Re-check the breaker before every dispatch so an open
+                // breaker stops even in-flight retry loops.
+                if self.breaker_is_open() {
+                    return Err(ProviderError::CircuitOpen);
+                }
                 match self.attempt_once(&body).await {
                     Ok(response) => {
+                        self.record_breaker_success();
                         let bytes = response.bytes_stream();
                         let sse = sse::parse_sse(bytes);
                         let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
@@ -644,6 +709,7 @@ impl Provider for AnthropicProvider {
                     }
                     Err(e) => {
                         if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
+                            self.record_breaker_failure();
                             let wait = backoff.next_interval();
                             tracing::warn!(
                                 provider = "anthropic",
@@ -655,6 +721,14 @@ impl Provider for AnthropicProvider {
                             tokio::time::sleep(wait).await;
                             attempt += 1;
                         } else {
+                            // A permanent client error (auth, invalid request)
+                            // is not a capacity failure: recording it would
+                            // open the circuit on a misconfiguration and hide
+                            // the real error behind `CircuitOpen` (contract
+                            // 045/100).
+                            if !crate::backoff::is_permanent_client_error(&e) {
+                                self.record_breaker_failure();
+                            }
                             return Err(e);
                         }
                     }
@@ -687,6 +761,23 @@ pub fn anthropic_capability() -> ProviderCapability {
     }
 }
 
+/// Chooses how many leading Anthropic-shaped messages the warm-up retains.
+///
+/// The warm-up must keep the message-level marker and the prefix it covers
+/// (so the next real request hits the same cache entry) while never sending
+/// an illegal Messages API shape (contract 100). The API requires the
+/// conversation to END on a user message — assistant prefill is unsupported —
+/// so the prefix is grown through the LAST user message, which also preserves
+/// any trailing `tool_use`/`tool_result` pairing carried by that turn. A
+/// conversation with no user message has no legal non-empty prefix, and
+/// `None` signals the caller to degrade (no request).
+fn warmup_message_prefix(messages: &[Value]) -> Option<usize> {
+    let last_user = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+    Some(last_user + 1)
+}
+
 /// Applies `cache_control` to a block. `None` keeps the API default TTL
 /// (5m, no `ttl` key); `Some(ttl)` serializes the enum's wire string — the
 /// only two values the Messages API accepts (contract 090).
@@ -696,6 +787,45 @@ fn apply_cache_control(block: &mut Value, ttl: Option<CacheTtl>) {
         None => json!({ "type": "ephemeral" }),
     };
     block["cache_control"] = control;
+}
+
+/// Translates the core's OpenAI-shaped tool table into the Messages API tool
+/// shape, or passes through entries the caller already gave in Anthropic
+/// shape. The `ToolRegistry::schema()` entries arrive as
+/// `{ "type": "function", "function": { "name", "description", "parameters" } }`;
+/// the Messages API `tools` array requires `{ name, description, input_schema }`
+/// (contract 096). A malformed entry (missing `function.name`) is skipped,
+/// never forwarded verbatim — shipping the OpenAI `{type,function}` wrapper
+/// to the `tools` array is a guaranteed 400.
+fn translate_tools(tools: &[Value]) -> Vec<Value> {
+    let mut translated: Vec<Value> = Vec::new();
+    for tool in tools {
+        // A tool already in Anthropic wire shape (`{name, input_schema}`) is
+        // passed through unchanged: the caller expressed it in Messages API
+        // terms already, and re-wrapping would double-nest it.
+        if tool.get("name").is_some() || tool.get("input_schema").is_some() {
+            translated.push(tool.clone());
+            continue;
+        }
+        let Some(function) = tool.get("function") else {
+            // Neither shape: malformed, skip rather than forward verbatim.
+            continue;
+        };
+        let Some(name) = function.get("name").and_then(Value::as_str) else {
+            // Missing `function.name`: skip (contract 096 tolerance) — never
+            // crash on an unknown tool.
+            continue;
+        };
+        translated.push(json!({
+            "name": name,
+            "description": function.get("description").and_then(Value::as_str).unwrap_or(""),
+            "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({
+                "type": "object",
+                "properties": serde_json::Map::new(),
+            })),
+        }));
+    }
+    translated
 }
 
 /// Splits a system prompt into the uncached identity header (first line) and

@@ -790,3 +790,154 @@ fn reconstruct(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
 }
 
 use shadow_protocol::{Event, EventKind};
+
+// ---------------------------------------------------------------------------
+// Contract 101/102/110 wiring guards: the subagent `task` runner and the
+// compaction driver must reach production through ONE shared CORE assembly
+// point (`shadow_core::subagent::wire_runtime_capabilities`), not three
+// drifting CLI sites and not a bare loop in the SDK.
+// ---------------------------------------------------------------------------
+
+/// Reads a CLI source file's full text.
+fn cli_source(file: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+        .unwrap_or_else(|e| panic!("{file} readable: {e}"))
+}
+
+/// Reads a workspace source file's full text (relative to the CLI crate).
+fn workspace_source(relative: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+        .unwrap_or_else(|e| panic!("{relative} readable: {e}"))
+}
+
+#[test]
+fn guard_runtime_capabilities_single_shared_point() {
+    // The ONE assembly function lives in core (reachable by CLI AND SDK); the
+    // CLI must not keep a second local copy (contract 110).
+    let core = workspace_source("../shadow-core/src/subagent/mod.rs");
+    assert!(
+        core.contains("pub fn wire_runtime_capabilities"),
+        "core defines the shared assembly function"
+    );
+    let helper = core
+        .split("pub fn wire_runtime_capabilities")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n}\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        helper.contains("shared.subagent = Some("),
+        "the assembly attaches the subagent runner to the tool context"
+    );
+    assert!(
+        helper.contains("with_compactor("),
+        "the assembly attaches the compaction driver"
+    );
+    let run = cli_source("run.rs");
+    assert!(
+        !run.contains("pub(crate) fn wire_runtime_capabilities"),
+        "run.rs must not define a second CLI-local assembly"
+    );
+}
+
+#[test]
+fn guard_three_modes_share_runtime_wiring() {
+    // interactive / run / rpc each route through the core assembly (no mode
+    // builds a bare AgentLoop without it on the production path), so the
+    // subagent + compaction wiring cannot drift across the entry points
+    // (contracts 101/102/110).
+    let run = cli_source("run.rs");
+    let interactive = cli_source("interactive.rs");
+    let rpc = cli_source("rpc.rs");
+    let run_main = run
+        .split("pub async fn run(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or("");
+    assert!(
+        run_main.contains("wire_runtime_capabilities"),
+        "run mode wires capabilities via the core assembly"
+    );
+    assert!(
+        interactive.contains("shadow_core::subagent::wire_runtime_capabilities"),
+        "interactive mode wires capabilities via the core assembly"
+    );
+    assert!(
+        rpc.contains("shadow_core::subagent::wire_runtime_capabilities"),
+        "rpc mode wires capabilities via the core assembly"
+    );
+    // No production-path bare AgentLoop::new outside the assembly in the
+    // three mode entry points (the subagent slot would stay empty). The rpc
+    // production main function is `pub async fn run` (contract 111: the old
+    // "pub async fn rpc" anchor never matched and the guard was vacuous).
+    let rpc_main = rpc
+        .split("pub async fn run")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or("");
+    assert!(
+        !rpc_main.contains("AgentLoop::new"),
+        "rpc production path must not bypass the shared wiring helper"
+    );
+}
+
+/// Contract 101 selector: the three modes share one subagent wiring point.
+/// (Named to match the spec's test selector; logic shared with
+/// `guard_three_modes_share_runtime_wiring`.)
+#[test]
+fn test_build_agent_shares_subagent_wiring() {
+    guard_three_modes_share_runtime_wiring();
+}
+
+/// Contract 102 selector: the compactor reaches the agent through the same
+/// shared assembly point as the subagent runner (not a third scattered site).
+#[test]
+fn test_build_agent_wires_compactor() {
+    let core = workspace_source("../shadow-core/src/subagent/mod.rs");
+    assert!(
+        core.contains("with_compactor("),
+        "the core assembly attaches the compactor"
+    );
+    let run = cli_source("run.rs");
+    let interactive = cli_source("interactive.rs");
+    let rpc = cli_source("rpc.rs");
+    assert!(
+        run.contains("wire_runtime_capabilities")
+            && interactive.contains("shadow_core::subagent::wire_runtime_capabilities")
+            && rpc.contains("shadow_core::subagent::wire_runtime_capabilities"),
+        "the compactor reaches all three modes via the core assembly"
+    );
+}
+
+/// Contract 110 selector: the resumed-session path derives the summary path
+/// and attaches the compaction inputs at the shared assembly point instead of
+/// leaving them defaulted (reverse-implementation capture: reverting to a
+/// bare `None` wiring makes this red).
+#[test]
+fn test_resume_agent_derives_session_summary_path() {
+    let interactive = cli_source("interactive.rs");
+    assert!(
+        interactive.contains("session_summary_path_for(id)"),
+        "the resume path derives the session summary path"
+    );
+    assert!(
+        interactive.contains("set_compaction_inputs("),
+        "the resume path attaches the compaction inputs"
+    );
+    let run = cli_source("run.rs");
+    assert!(
+        run.contains("attach_compaction_inputs("),
+        "the run path attaches the compaction inputs after the session resolves"
+    );
+    assert!(
+        run.contains("fn session_summary_path_for("),
+        "the summary-path derivation is a single shared helper"
+    );
+    let interactive_compact = interactive;
+    assert!(
+        !interactive_compact.contains("\".shadow\"")
+            || interactive_compact.contains("session_summary_path_for"),
+        "the /compact command reuses the shared derivation, no second layout"
+    );
+}

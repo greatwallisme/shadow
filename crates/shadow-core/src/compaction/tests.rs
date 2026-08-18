@@ -44,7 +44,13 @@ async fn test_auto_compaction_trigger() {
         .compact(&messages, &FileState::default(), None)
         .await
         .expect("compaction succeeds");
-    let events = compaction_events("turn-9", Utc::now(), &outcome, CompactionReason::Threshold);
+    let events = compaction_events(
+        1,
+        "turn-9",
+        Utc::now(),
+        &outcome,
+        CompactionReason::Threshold,
+    );
     // The Compaction event carries reason / strategy / token deltas; the
     // hooks layer maps the same turn to pre_compact / post_compact.
     assert_eq!(events.len(), 1);
@@ -670,6 +676,266 @@ fn test_truncate_tokens_boundary() {
     assert_eq!(truncate_tokens("abc", 100), "abc");
     let long = "x".repeat(400);
     assert_eq!(truncate_tokens(&long, 10).chars().count(), 43);
+}
+
+// ---------------------------------------------------------------------------
+// Contract 098: the summary cap is enforced CJK-weighted and applied by BOTH
+// the session-memory and full strategies from a single source.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_truncate_tokens_cjk_capped() {
+    // A pure-CJK text of 80_000 chars (~80_000 tokens) must be capped near
+    // 20_000 tokens — NOT the old fixed `cap*4` chars (which let all 80_000
+    // through, a 4x overrun). After the CJK-weighted fix the result holds
+    // ~20_000 CJK chars and estimates to ≤ 20_000 tokens (contract 098).
+    let cjk = "中".repeat(80_000);
+    let truncated = truncate_tokens(&cjk, 20_000);
+    // 20_000 CJK chars + the "..." ellipsis.
+    assert!(truncated.chars().count() <= 20_000 + 3);
+    assert!(
+        estimate_tokens(&truncated) <= 20_000 + 3,
+        "truncated CJK text estimates within the cap"
+    );
+    // The cap is real: far fewer than the full 80_000 tokens enter.
+    assert!(estimate_tokens(&truncated) < 25_000);
+}
+
+#[test]
+fn test_truncate_tokens_latin_unchanged() {
+    // Pure-Latin input truncates to exactly `cap * CHARS_PER_TOKEN` chars —
+    // byte-identical to the old fixed `chars/4` rule (zero regression,
+    // contract 098).
+    let latin = "a".repeat(10_000);
+    let truncated = truncate_tokens(&latin, 100);
+    assert_eq!(truncated.chars().count(), 100 * 4 + 3);
+    // Short Latin text is returned unchanged (no ellipsis).
+    assert_eq!(truncate_tokens("hello world", 1000), "hello world");
+}
+
+#[test]
+fn test_truncate_tokens_char_boundary() {
+    // Truncation never splits a multi-byte character: the result is always
+    // valid UTF-8 with no orphaned continuation bytes (contract 098).
+    let mixed = "ab中🦀cd中🦀".repeat(5_000);
+    let truncated = truncate_tokens(&mixed, 500);
+    // A char-boundary cut yields valid UTF-8 (no orphaned continuation byte).
+    let _valid: &str = std::str::from_utf8(truncated.as_bytes()).expect("char boundary holds");
+    // No dangling continuation byte at the cut point.
+    assert!(!truncated.ends_with('\u{FFFD}'));
+}
+
+#[tokio::test]
+async fn test_session_memory_summary_capped() {
+    // A disk summary far exceeding the 20k cap must NOT re-enter the context
+    // uncapped via the session-memory strategy (the compacted context would
+    // exceed the pre-compaction one). After the fix it is capped to the
+    // reserved window (contract 098).
+    let dir = std::env::temp_dir().join(format!("shadow-compact-cjk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    // 500k Latin bytes (~125k tokens), with 5+ lines to clear the min gate.
+    let summary = (0..8)
+        .map(|i| format!("line {i}: {}", "x".repeat(60_000)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&summary_path, &summary).expect("write summary");
+    let compactor = compactor();
+    let messages = long_conversation(5);
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(outcome.strategy, CompactionStrategy::SessionMemory);
+    let carried: u64 = outcome
+        .messages
+        .iter()
+        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
+        .sum();
+    assert!(
+        carried <= SUMMARY_CAP_TOKENS + 100,
+        "session-memory summary must be capped to {SUMMARY_CAP_TOKENS}, got {carried}"
+    );
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[test]
+fn test_session_memory_min_gate_before_truncate() {
+    // The minimum-fidelity gate is judged on the disk summary BEFORE
+    // truncation; an over-cap but min-passing summary is adopted AND then
+    // capped (gate and cap are orthogonal, ordered gate-then-cap, contract
+    // 098).
+    let over_cap_min_passing = format!("{}\n{}", "中".repeat(30_000), "\n".repeat(6));
+    let outcome =
+        Compactor::session_memory_outcome(&over_cap_min_passing, &FileState::default(), 100_000);
+    let outcome = outcome.expect("min-gate passes on the pre-truncation summary");
+    let carried: u64 = outcome
+        .messages
+        .iter()
+        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
+        .sum();
+    assert!(
+        carried <= SUMMARY_CAP_TOKENS + 100,
+        "adopted session-memory summary is then capped to the reserved window"
+    );
+}
+
+#[tokio::test]
+async fn test_session_memory_and_full_share_cap() {
+    // Both strategies cap the carried summary to SUMMARY_CAP_TOKENS (contract
+    // 098): neither lets an over-cap summary through.
+    let dir = std::env::temp_dir().join(format!("shadow-compact-share-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    let summary = (0..8)
+        .map(|i| format!("line {i}: {}", "中".repeat(30_000)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&summary_path, &summary).expect("write summary");
+    let compactor = compactor();
+    let messages = long_conversation(5);
+    // Session-memory path.
+    let session_outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("session-memory compaction succeeds");
+    let session_tokens: u64 = session_outcome
+        .messages
+        .iter()
+        .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
+        .sum();
+    // Full path (no session summary path -> generator + cap).
+    let full_outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("full compaction succeeds");
+    let full_tokens: u64 = full_outcome
+        .messages
+        .iter()
+        .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
+        .sum();
+    assert!(session_tokens <= SUMMARY_CAP_TOKENS + 100);
+    assert!(full_tokens <= SUMMARY_CAP_TOKENS + 100);
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[test]
+fn test_compaction_cap_single_source() {
+    // Structural guard: the compaction non-test source holds exactly ONE
+    // summary-cap definition — the `SUMMARY_CAP_TOKENS` constant. No second
+    // independent `20_000` summary-cap literal may drift from it (contract
+    // 098).
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    let literal_count = production.matches("20_000").count();
+    assert_eq!(
+        literal_count, 1,
+        "the only 20_000 in compaction is the SUMMARY_CAP_TOKENS definition"
+    );
+    assert!(production.contains("pub const SUMMARY_CAP_TOKENS: u64 = 20_000;"));
+}
+
+// ---------------------------------------------------------------------------
+// Contract 106: a compaction event's seq is never fixed in the builder (the turn stream
+// allocates it), and the wire reason vocabulary includes the micro round's
+// "time" value.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_compaction_seq_not_fixed() {
+    // Structural guard: the compaction event builder takes its seq from the
+    // caller (a parameter) and the event body uses that parameter — a
+    // a fixed sequence literal reintroducing the TurnStarted collision
+    // would break both assertions (contract 106 reverse-implementation
+    // capture).
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    let builder = production
+        .split("pub fn compaction_events")
+        .nth(1)
+        .unwrap_or("");
+    let body = builder
+        .split("-> Vec<Event> {")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or("");
+    assert!(
+        builder.contains("seq: u64"),
+        "seq is a caller-supplied parameter"
+    );
+    assert!(
+        body.contains("seq,"),
+        "the event body uses the caller-supplied seq"
+    );
+    assert!(
+        !body.contains("seq:"),
+        "no fixed seq literal in the event body"
+    );
+}
+
+#[test]
+fn test_protocol_compaction_reason_vocab_includes_time() {
+    // The wire vocabulary for `EventKind::Compaction` reason (documented in
+    // shadow-protocol, the single source) includes the micro round's "time"
+    // value (contract 106).
+    let source = include_str!("../../../shadow-protocol/src/event.rs");
+    assert!(
+        source.contains("threshold/session_memory/manual/time"),
+        "protocol reason vocabulary includes time"
+    );
+}
+
+#[test]
+fn test_file_state_rebuilt_from_session_events() {
+    // Contract 110: spilled tool results in a session's persisted events are
+    // the file-state `read` list (deduplicated); inline results are not
+    // files; `modified` has no v1 production source and stays empty.
+    let events = vec![
+        shadow_protocol::Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: shadow_protocol::EventKind::ToolResult {
+                call_id: "c1".to_owned(),
+                ok: true,
+                budget_kind: Some("spilled".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Spilled {
+                    path: "/tmp/notes.md".to_owned(),
+                },
+            },
+        },
+        shadow_protocol::Event {
+            seq: 2,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: shadow_protocol::EventKind::ToolResult {
+                call_id: "c2".to_owned(),
+                ok: true,
+                budget_kind: Some("inline".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Inline("text".to_owned()),
+            },
+        },
+        shadow_protocol::Event {
+            seq: 3,
+            ts: Utc::now(),
+            turn_id: "t".to_owned(),
+            kind: shadow_protocol::EventKind::ToolResult {
+                call_id: "c3".to_owned(),
+                ok: true,
+                budget_kind: Some("spilled".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Spilled {
+                    path: "/tmp/notes.md".to_owned(),
+                },
+            },
+        },
+    ];
+    let state = super::file_state_from_events(&events);
+    assert_eq!(
+        state.read,
+        vec!["/tmp/notes.md".to_owned()],
+        "spilled paths collected and deduplicated"
+    );
+    assert!(state.modified.is_empty(), "modified stays empty in v1");
 }
 
 #[test]

@@ -358,3 +358,255 @@ fn test_auto_consolidate_on_session_end() {
             .contains("projects/root-project-shadow/memory")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Contract 103: memory topic names are sanitized against path traversal, from
+// a single source shared by both write paths (append and the dream pass).
+// ---------------------------------------------------------------------------
+
+use super::safe_topic_name;
+
+#[test]
+fn test_memory_name_rejects_path_traversal() {
+    // Names carrying path separators, dot segments, control chars, or that are
+    // empty/whitespace must be REJECTED — never written outside the store
+    // (contract 103).
+    for bad in [
+        "../evil",
+        "./x",
+        "..",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "with space",
+        "tab\there",
+        "",
+    ] {
+        let store = store();
+        let result = store.append(&entry(bad, "d", MemoryType::Project, "body"));
+        assert!(
+            matches!(result, Err(MemoryError::InvalidName(_))),
+            "name {bad:?} must be rejected as an unsafe path component"
+        );
+    }
+    // No traversal landing appeared outside the store: the store dir holds no
+    // `evil.md` at its parent.
+    let store = store();
+    let _ = store.append(&entry("../evil", "d", MemoryType::Project, "body"));
+    assert!(
+        !store
+            .dir()
+            .parent()
+            .is_some_and(|p| p.join("evil.md").exists()),
+        "no traversal file landed outside the store"
+    );
+}
+
+#[test]
+fn test_memory_legal_name_passthrough() {
+    // Legal names are unchanged by the sanitizer (it only refuses, never
+    // rewrites, contract 103).
+    for good in ["memory-project", "shadow-m3-review", "a", "A_b-9"] {
+        assert_eq!(safe_topic_name(good).as_deref(), Some(good));
+        let store = store();
+        store
+            .append(&entry(good, "d", MemoryType::Project, "body"))
+            .expect("legal name appends");
+        assert!(store.dir().join(format!("{good}.md")).exists());
+    }
+}
+
+#[test]
+fn test_memory_dream_phase_sanitizes_names_too() {
+    // The dream pass's consolidate write path goes through the SAME sanitizer
+    // as `append` — a hand-edited on-disk topic file with a traversal name is
+    // refused there too (contract 103, single source).
+    let store = store();
+    store
+        .append(&entry("legit-topic", "d", MemoryType::Project, "body"))
+        .expect("legal append");
+    // Hand-craft a malicious topic file directly on disk (bypassing append).
+    let malicious = entry("../escape", "d", MemoryType::Project, "body");
+    std::fs::write(store.dir().join("planted.md"), malicious.to_markdown())
+        .expect("plant a malicious topic file");
+    let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("ts");
+    let result = DreamPass::run(&store, now);
+    assert!(
+        matches!(result, Err(MemoryError::InvalidName(_))),
+        "the dream pass refuses a traversal name from a planted file"
+    );
+    // Nothing escaped the store.
+    assert!(
+        !store
+            .dir()
+            .parent()
+            .is_some_and(|p| p.join("escape.md").exists()),
+        "no traversal file landed outside the store from the dream pass"
+    );
+}
+
+#[test]
+fn test_memory_sanitize_single_source() {
+    // Structural guard: the production source joins a topic path from a name
+    // ONLY through `safe_topic_name` — no second `dir.join(format!("{}.md"`
+    // over a raw `entry.name` may exist (contract 103, single source).
+    let source = include_str!("lib.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    // Every topic-path join uses the sanitized `name` binding, not the raw
+    // `entry.name`.
+    assert!(
+        !production.contains("dir.join(format!(\"{}.md\", entry.name))"),
+        "no raw entry.name reaches a topic-path join"
+    );
+    assert!(
+        production.contains("fn safe_topic_name"),
+        "the single sanitizer exists"
+    );
+}
+
+#[test]
+fn test_append_and_index() {
+    // Zero-regression for contract 103: a legal append lands the topic file
+    // and its index line under the sanitized store directory.
+    let store = store();
+    store
+        .append(&entry(
+            "alpha-topic",
+            "first hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append");
+    assert!(store.dir().join("alpha-topic.md").exists());
+    let index = store.read_index();
+    assert!(index.iter().any(|line| line.contains("alpha-topic")));
+    // A second append adds a sibling line without dropping the first.
+    store
+        .append(&entry(
+            "beta-topic",
+            "second hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append second");
+    let index = store.read_index();
+    assert!(index.iter().any(|line| line.contains("alpha-topic")));
+    assert!(index.iter().any(|line| line.contains("beta-topic")));
+}
+
+// ---------------------------------------------------------------------------
+// Contract 109: the index line format and the dedup key share one coordinate
+// system (`index_line` single source, `(name.md)` form), and the file path,
+// line and key all use the sanitized name.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_append_same_topic_dedups_index() {
+    // Re-appending the same topic replaces its index line instead of piling
+    // up duplicates (the old line format `(name)` never matched the dedup
+    // search `(name.md)` — contract 109).
+    let store = store();
+    store
+        .append(&entry(
+            "alpha-topic",
+            "first hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append");
+    store
+        .append(&entry(
+            "alpha-topic",
+            "updated hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append again");
+    let index = store.read_index();
+    assert_eq!(
+        index
+            .iter()
+            .filter(|line| line.contains("alpha-topic"))
+            .count(),
+        1,
+        "a re-appended topic has exactly one index line: {index:?}"
+    );
+    assert!(
+        index.iter().any(|line| line.contains("(alpha-topic.md)")),
+        "the line uses the unified (name.md) form: {index:?}"
+    );
+}
+
+#[test]
+fn test_append_trimmed_name_index_matches_file() {
+    // A whitespace-padded name is trimmed by the sanitizer; the file, the
+    // index line and the dedup key all use the SAME trimmed name (contract
+    // 109 coordinate unity — the old code wrote the trimmed file but indexed
+    // the raw name).
+    let store = store();
+    store
+        .append(&entry(
+            " padded ",
+            "whitespace hook",
+            MemoryType::Project,
+            "body",
+        ))
+        .expect("append");
+    assert!(
+        store.dir().join("padded.md").exists(),
+        "the file lands under the trimmed name"
+    );
+    assert!(
+        !store.dir().join(" padded .md").exists(),
+        "no file under the raw padded name"
+    );
+    let index = store.read_index();
+    assert!(
+        index.iter().any(|line| line.contains("(padded.md)")),
+        "the index line references the trimmed file: {index:?}"
+    );
+}
+
+#[test]
+fn test_index_file_lines_uniform_format() {
+    // Every index line is the unified `(name.md)` form — no bare `(name)`
+    // lines from the old append format may mix in (contract 109 file-output
+    // dimension).
+    let store = store();
+    for topic in ["one-topic", "two-topic", "three-topic"] {
+        store
+            .append(&entry(topic, "hook", MemoryType::Project, "body"))
+            .expect("append");
+    }
+    let index = store.read_index();
+    assert!(!index.is_empty());
+    for line in &index {
+        assert!(
+            line.contains(".md)"),
+            "every index line uses the (name.md) form: {line}"
+        );
+        assert!(
+            !line.contains("— ") || line.starts_with("- ["),
+            "line shape is a topic entry: {line}"
+        );
+    }
+}
+
+#[test]
+fn test_index_line_single_source() {
+    // Structural guard: the index line format is built by ONE `index_line`
+    // function used by both write paths — a second hand-written format string
+    // would let the line and the dedup key drift again (contract 109
+    // reverse-implementation capture).
+    let source = include_str!("lib.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        production.contains("fn index_line("),
+        "the single index-line builder exists"
+    );
+    assert!(
+        !production.contains("format!(\"- [{}]({}) — {}\"")
+            && !production.contains("format!(\"- [{}]({}.md) — {}\""),
+        "no second hand-written index-line format string"
+    );
+}

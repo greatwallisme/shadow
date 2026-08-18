@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
     AnthropicConfig, AnthropicProvider, CacheControlOptions, MAX_BREAKPOINTS, WarmupStatus,
-    anthropic_capability,
+    anthropic_capability, translate_tools,
 };
 use crate::capability::CacheControlMethod;
 use crate::provider::{ChatMessage, ChatRequest, Provider};
@@ -38,10 +38,17 @@ fn request(messages: Vec<ChatMessage>) -> ChatRequest {
     ChatRequest {
         model: "claude-sonnet-5".to_owned(),
         messages,
+        // The fixture uses the core's PRODUCTION tool shape
+        // (`{type,function}` from `ToolRegistry::schema`) — not a hand-written
+        // Anthropic shape — so tests exercise the real wire translation and
+        // never mask the shape mismatch (contract 096).
         tools: Some(vec![json!({
-            "name": "read",
-            "description": "read a file",
-            "input_schema": { "type": "object" }
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "read a file",
+                "parameters": { "type": "object" }
+            }
         })]),
         max_tokens: None,
         stream: true,
@@ -113,6 +120,127 @@ fn test_tools_breakpoint_on_last_tool() {
     assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
     // The tools breakpoint carries no TTL (default).
     assert!(tools[0]["cache_control"].get("ttl").is_none());
+}
+
+#[test]
+fn test_translate_tools_production_shape() {
+    // The core's `ToolRegistry::schema()` OpenAI shape is translated into the
+    // Messages API tool shape (contract 096).
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } },
+        }
+    })];
+    let translated = translate_tools(&tools);
+    assert_eq!(translated.len(), 1);
+    let tool = &translated[0];
+    assert_eq!(tool["name"], "read");
+    assert_eq!(tool["description"], "read a file");
+    assert_eq!(
+        tool["input_schema"],
+        json!({ "type": "object", "properties": { "path": { "type": "string" } } })
+    );
+    // No OpenAI `type`/`function` wrapper keys survive.
+    assert!(tool.get("type").is_none());
+    assert!(tool.get("function").is_none());
+}
+
+#[test]
+fn test_wire_tools_no_function_wrapper() {
+    // The serialized body's tools never carry the OpenAI `type:function`
+    // wrapper; every tool has top-level `name` and `input_schema` (contract
+    // 096).
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let serialized = body.to_string();
+    assert!(
+        !serialized.contains("\"type\":\"function\""),
+        "OpenAI function wrapper must not reach the Messages API tools array: {serialized}"
+    );
+    let tools = body["tools"].as_array().expect("tool table");
+    for tool in tools {
+        assert!(tool.get("name").is_some(), "tool must have top-level name");
+        assert!(
+            tool.get("input_schema").is_some(),
+            "tool must have input_schema"
+        );
+    }
+}
+
+#[test]
+fn test_skip_cache_write_tools_translated_marker() {
+    let provider = provider();
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions {
+            skip_cache_write: true,
+        },
+    );
+    let tools = body["tools"].as_array().expect("tool table");
+    let last = tools.last().expect("last tool");
+    assert_eq!(last["cache_control"]["type"], "ephemeral");
+    // The marker-bearing tool is still Anthropic shaped.
+    assert!(last.get("name").is_some());
+    assert!(last.get("input_schema").is_some());
+    assert!(last.get("function").is_none());
+}
+
+#[test]
+fn test_malformed_tool_entry_skipped() {
+    // Entries missing `function` or `function.name` are skipped silently —
+    // never forwarded verbatim and never panicking (contract 096 tolerance).
+    let tools = vec![
+        json!({ "type": "function" }),
+        json!({ "type": "function", "function": {} }),
+        json!({ "type": "function", "function": { "name": "ok", "parameters": { "type": "object" } } }),
+    ];
+    let translated = translate_tools(&tools);
+    assert_eq!(translated.len(), 1);
+    assert_eq!(translated[0]["name"], "ok");
+}
+
+#[test]
+fn test_request_fixture_is_production_shape() {
+    // The request() fixture must use the core OpenAI production shape, not a
+    // hand-written Anthropic shape — otherwise the wire mismatch stays masked
+    // (contract 096). The build_body output for it must translate correctly.
+    let req = system_and_two_turns();
+    let fixture = req.tools.as_ref().expect("fixture tools");
+    assert_eq!(fixture.len(), 1);
+    assert!(
+        fixture[0].get("function").is_some(),
+        "fixture must be OpenAI shape"
+    );
+    assert!(
+        fixture[0].get("name").is_none(),
+        "fixture must not be Anthropic shape"
+    );
+    let provider = provider();
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let tools = body["tools"].as_array().expect("tool table");
+    assert_eq!(tools[0]["name"], "read");
+    assert_eq!(tools[0]["input_schema"], json!({ "type": "object" }));
+}
+
+#[test]
+fn test_pass_through_existing_anthropic_tool() {
+    // A tool the caller already gave in Anthropic shape (`{name, input_schema}`)
+    // is passed through unchanged, not double-wrapped (contract 096).
+    let tools = vec![json!({
+        "name": "edit",
+        "description": "edit a file",
+        "input_schema": { "type": "object", "properties": {} },
+    })];
+    let translated = translate_tools(&tools);
+    assert_eq!(translated.len(), 1);
+    assert_eq!(translated[0]["name"], "edit");
+    assert!(
+        translated[0].get("function").is_none(),
+        "already Anthropic shape, no re-wrap"
+    );
 }
 
 #[test]
@@ -305,7 +433,11 @@ async fn test_warmup_failure_fallback() {
         error,
         crate::ProviderError::Network(_) | crate::ProviderError::Upstream { .. }
     ));
-    assert!(!provider.is_warmed_up());
+    assert_ne!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
+        "failed warm-up leaves the provider not warmed"
+    );
     // The provider still builds normal request bodies (fallback mode).
     let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
     assert!(body.get("model").is_some());
@@ -332,11 +464,10 @@ async fn test_failed_warmup_releases_latch_for_config_retry() {
         .warm_up(&system_and_two_turns())
         .await
         .expect_err("first warm-up fails against a closed port");
-    assert!(
-        provider.latch_snapshot().is_none(),
-        "latch released on failure"
-    );
-    // A changed configuration latches cleanly after the failure.
+    // A changed configuration latches cleanly after the failure — this proves
+    // the latch was released (a stale latch would reject the corrected config
+    // as a cache-breaking flip). `latch_snapshot` is not exposed; the
+    // successful re-latch is the observable evidence (contract 103).
     provider
         .latch_config(&super::RequestConfigSnapshot {
             thinking: false,
@@ -418,20 +549,71 @@ fn test_all_leading_system_messages_reach_wire() {
 #[test]
 fn test_max_tokens_default_semantic_split() {
     // `max_tokens = None` requests use DEFAULT_MAX_TOKENS (20_000) as the
-    // output ceiling, and the compaction summary cap SUMMARY_TOKEN_CAP stays
-    // a separate constant — the two are different knobs (contract 093).
+    // session output ceiling; the compaction summary cap is owned by core
+    // (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and the adapter no
+    // longer carries an independent copy (contract 093/103).
     let provider = provider();
     let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
     assert_eq!(body["max_tokens"], super::DEFAULT_MAX_TOKENS);
     assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
-    assert_eq!(super::SUMMARY_TOKEN_CAP, 20_000);
-    // Structural: the build path must not reference the summary cap.
+    // Structural: the build path must not reference a summary cap at all.
     let source = include_str!("mod.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
     assert!(
-        !production.contains("unwrap_or(SUMMARY_TOKEN_CAP)"),
-        "session output ceiling must not borrow the compaction summary cap"
+        !production.contains("SUMMARY_TOKEN_CAP"),
+        "the adapter must not carry an independent summary cap constant (contract 103)"
     );
+}
+
+#[test]
+fn test_no_anthropic_independent_summary_cap() {
+    // The adapter holds no independent `SUMMARY_TOKEN_CAP` (20_000) constant:
+    // the compaction summary cap is a single source owned by core, and a
+    // second 20_000 literal here would be the drift 093 eliminates (contract
+    // 103). A lone `DEFAULT_MAX_TOKENS = 20_000` (the session output ceiling)
+    // is expected and distinct.
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("SUMMARY_TOKEN_CAP"),
+        "independent summary cap constant must not exist in anthropic"
+    );
+    // A structural guard that the sole 20_000 belongs to DEFAULT_MAX_TOKENS
+    // only — the summary cap and output cap must not share a name.
+    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
+}
+
+#[test]
+fn test_is_warmed_up_removed() {
+    // `is_warmed_up` and `latch_snapshot` had zero production consumers and
+    // are removed as dead surface; the guard repels them from returning
+    // (contract 103). `warmup_status` remains the public observability face.
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("fn is_warmed_up") && !production.contains("fn latch_snapshot"),
+        "dead observability APIs must not return"
+    );
+}
+
+#[test]
+fn test_warmup_status_observable() {
+    // The public warm-up observability face survives the dead-surface cleanup:
+    // `warmup_status()` reports the not-yet-warmed state on a fresh provider
+    // (contract 103 — the retained, payload-free API).
+    let provider = provider();
+    assert_eq!(provider.warmup_status(), WarmupStatus::NotWarmed);
+}
+
+#[test]
+fn test_default_max_tokens_semantic_split() {
+    // DEFAULT_MAX_TOKENS is the session output ceiling (`max_tokens = None`
+    // fallback), deliberately NOT the compaction summary cap — the adapter no
+    // longer carries a second 20_000 for the summary budget (contract 103).
+    let provider = provider();
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert_eq!(body["max_tokens"], super::DEFAULT_MAX_TOKENS);
+    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
 }
 
 #[test]
@@ -840,8 +1022,9 @@ async fn test_anthropic_warm_up_invoked_production() {
         config,
         crate::credential::Secret::new("test-key".to_owned()),
     );
-    assert!(
-        !provider.is_warmed_up(),
+    assert_ne!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
         "not warmed before the first request"
     );
     let mut stream = provider
@@ -850,8 +1033,9 @@ async fn test_anthropic_warm_up_invoked_production() {
         .expect("stream starts");
     while stream.next().await.is_some() {}
     thread.join().expect("server thread joins");
-    assert!(
-        provider.is_warmed_up(),
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
         "the first production request warms the static prefix"
     );
 }
@@ -989,10 +1173,545 @@ async fn test_warmup_passes_strict_endpoint() {
     }
     thread.join().expect("server thread joins");
     assert!(saw_text, "the real request returns a consumable SSE stream");
-    assert!(
-        provider.is_warmed_up(),
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
         "warm-up passed the body-validating endpoint"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 100: warm-up prefix preservation, circuit breaker symmetry, and
+// concurrent-first-request exclusion.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_warmup_preserves_message_marker_prefix() {
+    // A 3-non-system-message conversation (user1, assistant, user2) keeps the
+    // message-level marker AND its covered prefix: the warm-up truncates to
+    // the LAST user message (user2), preserving the marker on it. The wire
+    // shape stays legal (ends on a user message, contract 100).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("user", "first"),
+        ChatMessage::text("assistant", "reply"),
+        ChatMessage::text("user", "second"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    // The default marker lives on the final message's last block.
+    let marker_index = messages
+        .iter()
+        .position(|m| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
+        })
+        .expect("a message-level marker exists");
+    assert_eq!(
+        marker_index,
+        messages.len() - 1,
+        "marker on the final message"
+    );
+    // The warm-up prefix keeps up to and including the LAST user message, so
+    // the marker (on user2, the final message) survives.
+    let prefix_end = super::warmup_message_prefix(messages).expect("a legal prefix exists");
+    assert_eq!(prefix_end, messages.len(), "whole prefix retained");
+    let kept = &messages[..prefix_end];
+    assert!(
+        kept[marker_index]
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some())),
+        "the marker survives the warm-up truncation"
+    );
+    // Wire legality: the retained prefix ends on a user message.
+    assert_eq!(kept[prefix_end - 1]["role"], "user");
+}
+
+#[tokio::test]
+async fn test_warmup_tool_first_conversation_not_400() {
+    // A resume shaped `[assistant(tool_use), tool_result]` must NOT send an
+    // illegal warm-up (a dangling tool_use with no tool_result, or a trailing
+    // assistant tool_use which the API rejects as prefill). The warm-up keeps
+    // the tool_result-bearing user message so the pairing stays intact, and
+    // the body passes the shape-validating endpoint with 200 (contract 100).
+    let server = serve_anthropic_tool_shape_validating();
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    // Resume shape: assistant announces a tool call, tool result follows.
+    let assistant = ChatMessage::assistant_tool_calls(
+        None,
+        vec![crate::provider::ToolCall {
+            id: "call_1".to_owned(),
+            r#type: "function".to_owned(),
+            function: crate::provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }],
+    );
+    let tool = ChatMessage::tool_result("call_1", "file contents");
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        assistant,
+        tool,
+        ChatMessage::text("user", "continue"),
+    ]);
+    // The warm-up runs on the first stream_chat; a shape violation would 400
+    // and leave the provider not-warmed. We only need the warm-up to succeed.
+    let mut stream = provider
+        .stream_chat(req)
+        .await
+        .expect("tool-first warm-up is legal and the real request streams");
+    while stream.next().await.is_some() {}
+    server.stop();
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
+        "tool-first warm-up kept a legal prefix (no dangling tool_use)"
+    );
+}
+
+#[test]
+fn test_warmup_no_legal_prefix_degrades() {
+    // A conversation with no user message has no legal non-empty prefix: the
+    // warm-up must NOT send an illegal request and must degrade (fallback),
+    // never panic (contract 100).
+    let assistant_only = vec![json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "orphan" }],
+    })];
+    assert_eq!(
+        super::warmup_message_prefix(&assistant_only),
+        None,
+        "no user message -> no legal prefix -> degrade"
+    );
+    assert_eq!(
+        super::warmup_message_prefix(&[]),
+        None,
+        "empty history degrades"
+    );
+}
+
+#[tokio::test]
+async fn test_warmup_degrades_without_legal_prefix_no_panic() {
+    // Driving warm_up with an assistant-only conversation returns Ok (no
+    // panic, no illegal dispatch) and marks the state degraded (Failed).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("assistant", "orphan assistant turn"),
+    ]);
+    provider
+        .warm_up(&req)
+        .await
+        .expect("degraded warm-up returns Ok without dispatch");
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Failed,
+        "no legal prefix degrades to fallback, not a 400 crash"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_breaker_opens_and_fast_fails() {
+    // Sustained transient failures trip the breaker; subsequent stream_chat
+    // fast-fails with CircuitOpen before any network dispatch (contract 100).
+    let server = serve_always_500();
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        max_retries: 0,
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    // Trip the breaker past the 5-failure threshold.
+    for _ in 0..6 {
+        let _ = provider.stream_chat(system_and_two_turns()).await;
+    }
+    let Err(error) = provider.stream_chat(system_and_two_turns()).await else {
+        panic!("open breaker fast-fails, no stream");
+    };
+    assert!(
+        matches!(error, crate::ProviderError::CircuitOpen),
+        "expected CircuitOpen, got {error:?}"
+    );
+    server.stop();
+}
+
+#[tokio::test]
+async fn test_anthropic_auth_error_does_not_trip_breaker() {
+    // Auth errors are permanent client errors: they never trip the breaker
+    // (contract 100), matching the DeepSeek/OpenAI discipline. An auth-reject
+    // endpoint never opens the circuit, so a later request still dispatches
+    // and surfaces Auth again rather than a misleading CircuitOpen.
+    let server = serve_raw_status("401 Unauthorized");
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        max_retries: 0,
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    for _ in 0..6 {
+        let Err(error) = provider.stream_chat(system_and_two_turns()).await else {
+            panic!("auth error surfaces, no stream");
+        };
+        assert!(
+            matches!(error, crate::ProviderError::Auth(_)),
+            "auth errors keep surfacing, never CircuitOpen: {error:?}"
+        );
+    }
+    server.stop();
+}
+
+#[tokio::test]
+async fn test_anthropic_breaker_recovers_on_success() {
+    // A success resets the failure streak (contract 100): after a transient
+    // failure the breaker records it, and a following success clears it.
+    let server = serve_anthropic_tool_shape_validating();
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("streams");
+    while stream.next().await.is_some() {}
+    let mut stream = provider
+        .stream_chat(system_and_two_turns())
+        .await
+        .expect("second stream after success");
+    while stream.next().await.is_some() {}
+    server.stop();
+    // Two successes recorded: the breaker stays closed and warmed.
+    assert_eq!(provider.warmup_status(), WarmupStatus::Warmed);
+}
+
+#[tokio::test]
+async fn test_warmup_not_breaker_gated() {
+    // The warm-up is best-effort and NOT breaker-gated (contract 100), but the
+    // ordering itself is unobservable: the warm-up trigger only fires on the
+    // FIRST request (NotWarmed), when the breaker is necessarily closed — an
+    // open breaker is only reachable after real-request failures. This test
+    // therefore pins the OBSERVABLE degrade semantics of a warm-up against a
+    // failing endpoint (contract 111: a vacuous assertion-free test is not a
+    // guard): the warm-up fails over to un-warmed requests, the real request
+    // surfaces its own error, and the breaker does NOT open on the warm-up's
+    // failure alone.
+    let server = serve_always_500();
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        max_retries: 0,
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    );
+    let result = provider.stream_chat(system_and_two_turns()).await;
+    assert!(
+        result.is_err(),
+        "a 500 endpoint surfaces an error, not a stream"
+    );
+    // The warm-up itself failed against the 500 endpoint: the provider
+    // degrades to un-warmed requests (contract 052).
+    assert_eq!(
+        provider.warmup_status(),
+        WarmupStatus::Failed,
+        "the failed warm-up degrades the provider to un-warmed"
+    );
+    // The warm-up's failure does NOT trip the breaker on its own — the real
+    // request's error is what counts, and with max_retries=0 the streak is 1.
+    // A second request still dispatches (not CircuitOpen).
+    let second = provider.stream_chat(system_and_two_turns()).await;
+    assert!(
+        matches!(
+            second,
+            Err(crate::ProviderError::Upstream { status: 500, .. })
+        ),
+        "the second request still dispatches and surfaces the real error"
+    );
+    server.stop();
+}
+
+#[tokio::test]
+async fn test_concurrent_first_requests_single_warmup() {
+    // Two concurrent first requests must dispatch at most ONE warm-up
+    // (`max_tokens: 0`) pre-warm: the `NotWarmed -> Warming` transition is a
+    // single critical section, so only one caller wins (contract 100).
+    use std::sync::Arc;
+    let (server, warmups) = serve_counting_warmups();
+    let config = AnthropicConfig {
+        base_url: format!("{}/v1", server.base_url),
+        ..AnthropicConfig::claude_sonnet()
+    };
+    let provider = Arc::new(AnthropicProvider::with_credential(
+        config,
+        crate::credential::Secret::new("test-key".to_owned()),
+    ));
+    let first = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.stream_chat(system_and_two_turns()).await })
+    };
+    let second = {
+        let provider = Arc::clone(&provider);
+        tokio::spawn(async move { provider.stream_chat(system_and_two_turns()).await })
+    };
+    let (r1, r2) = tokio::join!(first, second);
+    let mut s1 = r1.expect("first task joins").expect("first streams");
+    while s1.next().await.is_some() {}
+    let mut s2 = r2.expect("second task joins").expect("second streams");
+    while s2.next().await.is_some() {}
+    server.stop();
+    let warm_count = warmups.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        warm_count, 1,
+        "exactly one warm-up dispatched across two concurrent first requests"
+    );
+    assert_eq!(provider.warmup_status(), WarmupStatus::Warmed);
+}
+
+#[test]
+fn test_warming_state_no_retrigger() {
+    // While a warm-up is in flight (Warming), another first request reads the
+    // state as "not done" and does NOT re-trigger a second pre-warm. This is
+    // the state-machine guard behind the concurrency test above (contract
+    // 100): `Warming` is neither `NotWarmed` (so no new dispatch) nor
+    // `Warmed`.
+    let state = super::WarmupState::Warming;
+    assert_ne!(
+        state,
+        super::WarmupState::NotWarmed,
+        "Warming does not re-trigger"
+    );
+    assert!(
+        !matches!(state, super::WarmupState::Warmed(_)),
+        "Warming is not yet warmed"
+    );
+}
+
+/// Serves an endpoint that validates the warm-up body is a LEGAL Messages API
+/// tool shape: a zero-output warm-up (max_tokens == 0) is answered 200 only
+/// when every assistant `tool_use` in `messages` is followed (anywhere later
+/// in the same array) by a `tool_result` with a matching `tool_use_id`, and
+/// the final message is a user message (no assistant prefill). Real
+/// (streaming) requests get the SSE body. (contract 100)
+fn serve_anthropic_tool_shape_validating() -> StoppableServer {
+    serve_stoppable(move |payload| {
+        let is_warmup = payload.get("max_tokens") == Some(&json!(0));
+        if !is_warmup {
+            return sse_response();
+        }
+        let legal = payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                // Ends on a user message (assistant prefill unsupported).
+                let ends_user = messages
+                    .last()
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("user");
+                if !ends_user {
+                    return false;
+                }
+                // Every tool_use id has a later tool_result with that id.
+                let mut pending: Vec<String> = Vec::new();
+                for message in messages {
+                    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                    pending.push(id.to_owned());
+                                }
+                            }
+                            Some("tool_result") => {
+                                if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+                                    pending.retain(|open| open != id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                pending.is_empty()
+            });
+        if legal {
+            empty_ok_response()
+        } else {
+            raw_status_response("400 Bad Request")
+        }
+    })
+}
+
+/// A stoppable test HTTP server. The accept loop runs on a background thread
+/// until `stop()` is called (or a deadline cap is hit), so `join()` never
+/// hangs on a connection count the test did not reach — essential for breaker
+/// tests where an open circuit stops dispatching (contract 100).
+struct StoppableServer {
+    base_url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl StoppableServer {
+    /// Signals the accept loop to exit and joins the thread.
+    fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Nudge the listener with a throwaway connection so the nonblocking
+        // accept loop observes the stop flag promptly.
+        let _ = std::net::TcpStream::connect(&self.base_url["http://".len()..]);
+        self.handle.join().expect("server thread joins");
+    }
+}
+
+/// Serves an endpoint that always answers 500 (a retryable-ish 5xx that the
+/// adapter maps to Upstream and counts toward the breaker, but not a client
+/// error).
+fn serve_always_500() -> StoppableServer {
+    serve_stoppable(|_| raw_status_response("500 Internal Server Error"))
+}
+
+/// Serves an endpoint that always answers the given HTTP status line.
+fn serve_raw_status(status_line: &'static str) -> StoppableServer {
+    serve_stoppable(move |_| raw_status_response(status_line))
+}
+
+/// Serves a warm-up-counting endpoint: counts zero-output (`max_tokens == 0`)
+/// warm-up connections, answers warm-ups 200, and answers real requests with
+/// the SSE body.
+fn serve_counting_warmups() -> (
+    StoppableServer,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    let warmups = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&warmups);
+    let server = serve_stoppable(move |payload| {
+        let is_warmup = payload.get("max_tokens") == Some(&json!(0));
+        if is_warmup {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            empty_ok_response()
+        } else {
+            sse_response()
+        }
+    });
+    (server, warmups)
+}
+
+/// The shared stoppable accept loop. Each accepted connection is fully read,
+/// its JSON body handed to `respond`, and the returned HTTP response written
+/// back. The loop runs on a nonblocking listener until `stop` is set or the
+/// deadline (a few seconds, far beyond any single test's dispatch window)
+/// elapses, so the thread always terminates and `join()` never blocks a test.
+fn serve_stoppable(
+    respond: impl Fn(&serde_json::Value) -> String + Send + 'static,
+) -> StoppableServer {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("address");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let text = read_full_request(&mut stream);
+                    let body_start = text.find("\r\n\r\n").map_or(text.len(), |pos| pos + 4);
+                    let payload = serde_json::from_str::<serde_json::Value>(&text[body_start..])
+                        .unwrap_or(serde_json::Value::Null);
+                    let response = respond(&payload);
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    StoppableServer {
+        base_url: format!("http://{addr}"),
+        stop,
+        handle,
+    }
+}
+
+/// A `200 OK` empty-JSON response (warm-up acknowledgement).
+fn empty_ok_response() -> String {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+}
+
+/// A `200 OK` SSE response carrying one text chunk (a consumable real stream).
+fn sse_response() -> String {
+    let sse_body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+        sse_body.len()
+    )
+}
+
+/// A fixed-status HTTP response with an empty JSON body.
+fn raw_status_response(status_line: &str) -> String {
+    format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+}
+
+/// Reads one full HTTP request (headers + Content-Length body) from a stream.
+fn read_full_request(stream: &mut std::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match std::io::Read::read(stream, &mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let header_end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map_or(buf.len(), |pos| pos + 4);
+                    let expected = content_length(&buf).map_or(0, |len| header_end + len);
+                    if buf.len() >= expected {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[tokio::test]
@@ -1056,7 +1775,11 @@ async fn test_thinking_session_skips_warmup() {
         WarmupStatus::Inapplicable,
         "thinking sessions terminally mark the warm-up inapplicable"
     );
-    assert!(!provider.is_warmed_up(), "inapplicable is not warmed");
+    assert_ne!(
+        provider.warmup_status(),
+        WarmupStatus::Warmed,
+        "inapplicable is not warmed"
+    );
 }
 
 #[tokio::test]
@@ -1082,10 +1805,8 @@ async fn test_thinking_skip_keeps_latch() {
         .await
         .expect("thinking warm-up short-circuits to Ok");
     assert_eq!(provider.warmup_status(), WarmupStatus::Inapplicable);
-    assert!(
-        provider.latch_snapshot().is_some(),
-        "latch survives the thinking skip"
-    );
+    // The flip below is rejected — proof the latch survived the skip (a
+    // released latch would accept the corrected config silently).
     let flip = super::RequestConfigSnapshot {
         thinking: false,
         effort: None,

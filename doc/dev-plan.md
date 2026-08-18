@@ -107,6 +107,63 @@ M2 R1 修复合约全部为**类级约束**（沿 M1 R6-R8 纪律）：077 lua �
 
 R8 修复合约全部为**类级约束**（沿 R6/R7 纪律）：073 `/compact` fork 孤儿（HIGH）→ 压缩命令返回 child id、event_loop 指针切换、孤儿化类级守卫（fork 返回值消费扫描）；074 重定向敏感目标（MEDIUM，`echo >> ~/.ssh/authorized_keys` 曾 Allow）→ `redirect_targets` 单遍提取器 + `is_sensitive_redirect_target` 单源家族表（31 族：系统/认证/shell 启动/工具链/定时任务），删六前缀正则，instance-list 第三次复发封死（R6 `$()` → R7 `<()` → R8 重定向前缀）；075 算术豁免单源（`is_control_byte` 与 `is_command_substitution_byte` 共用 `is_arithmetic_expansion`）+ Compaction 专用 `compact-*` turn id（audit 投影可区分压缩与真实 turn，resume last_turn 不回退）；076 request_cache 前缀改 `Arc<[ChatMessage]>`（命中路径借用前缀 + 仅尾部拷贝）+ `submit_prompt` 单点入口（类型级不变量取代 inject+persist grep 约定）。
 
+### M3 代码评审修复轮次（R1–R6，合约 090–103）
+
+| 轮次 | 日期 | 处置 | 修复合约 |
+| --- | --- | --- | --- |
+| R1 | 2026-08-18 | M3 首轮 max 评审：16 项处置（13 修复 + frontmatter 四 crate 统一） | 草案 |
+| R2 | 2026-08-18 | M3 二轮复评 14 findings 处置（usage 帧方向纠正） | 8a1eb28 |
+| R3 | 2026-08-18 | M3 三轮 14 findings 处置（12 修复 + 2 驳回，tail_start 复发 / dream 锁 TOCTOU / ToolCall 截断） | 5ee6d24 |
+| R4 | 2026-08-18 | M3 四轮 14 findings 处置（090–093：CacheTtl 枚举 / 删顶层 cache_control / 多前导 system 全量保真 / 可靠性对称 / memory 替换循环安全 / 常量语义死面，41 场景 4/4 lifecycle PASS，891 tests 零警告） | 090–093（已提交 92dc9c1） |
+| R5 | 2026-08-18 | M3 五轮（agent=0 内联，7 findings）+ 起草期发现 warm-up stream 互斥全灭级缺陷：8 findings 全处置（094–095：warm-up wire 合规 + idle 消息单源 + retry 循环双 return，21 场景 lifecycle PASS，904 tests 零警告） | 094–095（已提交 ae5ed2b） |
+| R6 | 2026-08-18 | M3 六轮 max 评审（agent≤1 + 1 sweep agent，不设上限）：14 findings 上报（9 CONFIRMED + 3 PLAUSIBLE + 2 潜在/清理）；最重=anthropic 工具 wire 格式不翻译 + subagent 结果预算双计费 + task 工具生产零接线 | 096–103（8 份类级修复合约，**已实现，8/8 lifecycle 零 skip**） |
+| R7 | 2026-08-19 | M3 七轮 max 评审（agent≤1 内联十角度 + 唯一 1 sweep agent，不设上限）：15 findings 上报（13 CONFIRMED + 2 PLAUSIBLE）；最重=auto-compaction 吞掉新注入 user prompt→Anthropic 空 messages 硬 400（102 驱动半完成，sweep 补漏）+ subagent 回落分支双计费 ~1800 token + compaction_events seq:1 与 TurnStarted 必撞；反思五层（合约射程=评审射程/测试钉轮不崩/时钟注入不贯穿组合体/起草前未 git show 实证/家族表缺修复触碰机制维） | 104–111（8 份类级修复合约，**已实现，8/8 lifecycle 零 skip**） |
+
+### M3 R6 修复合约（096–103，沿 M3 R4/R5 类级纪律，已实现）
+
+R6 八份合约全部为**类级约束**（完整缺陷族 + 表驱动 + 单源守卫，杜绝半完成形态）：
+
+- **096 anthropic 工具 wire 翻译**（F1 HIGH）：`ToolRegistry::schema()` 产出 OpenAI
+  `{type:function,function:{...}}` 形状被 anthropic `build_body` 逐字透传到
+  `body["tools"]`，Messages API 要求 `{name,description,input_schema}` → 生产请求
+  必 400；测试夹具用手写 Anthropic 形状掩盖。→ `translate_tools` 单源 + 测试夹具改
+  生产形状 + ToolRegistry→build_request→build_body 端到端 wire 守卫 + 畸形条目跳过降级。
+- **097 subagent 结果预算**（F2+F6）：`ResultBudget` 对同一份文本（TextDelta 事件 +
+  final 注入）双计费 → >900 token 输出注入父会话为空；且按字符直减无 CJK 加权 →
+  上限 4× 欠收。→ final 从已计数事件流派生（非重复计费）+ 空事件流独立回退预算 +
+  `estimate_tokens` CJK 加权计费（复用 compaction 单源）+ 字符边界截断。
+- **098 压缩摘要上限执法**（F5+F7）：`truncate_tokens` 固定 `cap*CHARS_PER_TOKEN`
+  对 CJK 4× 超帽（80k 字符=80k token 进上下文）；session-memory 策略不施加 cap、
+  与 full 分支不一致。→ truncate 按 `estimate_tokens` 加权口径（复用 is_cjk 单源）
+  + session-memory 施加 `SUMMARY_CAP_TOKENS` + 两策略 cap 一致性守卫 + cap 单源。
+- **099 失败轮次角色交替**（F4）：provider 失败后 `drive_turn` 只 push Error 事件、
+  不注入 assistant 消息 → 下轮 user 后 `[user,user]` 相邻（参考 claude code
+  `createAssistantAPIErrorMessage` 注入）。→ drive_turn 失败路径注入 sent 的
+  assistant 错误占位 + Cancelled/TimedOut 不注入守卫 + 去重。
+- **100 anthropic 韧性**（F9+F10+F11）：warm-up `truncate(1)` 丢消息级 marker → 只
+  预热 system+tools 前缀 + tool-优先会话 warm-up 400；缺 CircuitBreaker 集成；
+  并发首请求双发 warm-up。→ warm-up 保留 marker 前缀且 wire 合法降级 + breaker
+  集成（成功/永久客户端错误不记 failure）+ 单 critical section 并发互斥
+  （WarmupState::Warming 中间态）。
+- **101 subagent 生产接线**（F3+F13）：`task` 工具生产零接线恒 SubagentUnavailable；
+  `TaskRunner` 裸 prompt 若是合法 JSON 字面量（`"hello"`/`"42"`/`["a"]`）被误剥离。
+  → CLI build_agent 单点附件 context.subagent（默认 general-purpose spec）+ 非
+  对象 JSON 原样透传 + 三模式共享接线守卫。
+- **102 压缩生产触发**（F8）：`micro_compact`/`should_compact` 全无生产调用方，
+  TIME_BASED_IDLE 与 AUTOCOMPACT_GUARD 架空。→ run_turn 起始驱动（微压缩先行短路
+  → 自动压缩 → provider 请求）+ CLI build_agent 单点装配 Compactor + 压缩失败
+  尽力而为不中止轮 + 单轮一次压缩上限。
+- **103 memory 硬化 + 死面收敛**（F12+F14）：MemoryStore 条目名未清洗 → 路径穿越
+  面；anthropic 独立 `SUMMARY_TOKEN_CAP` 与 core 的 SUMMARY_CAP_TOKENS 双 20k 漂移；
+  `is_warmed_up`/`latch_snapshot` 零消费者。→ `safe_topic_name` 消毒单源（append/dream
+  同源，拼接前拦截）+ 跨 crate 摘要 cap 单源收敛 + 死 API 逐项 grep 确认后删除 +
+  守卫防回潮。
+
+所有 8 份合约已通过 `agent-spec lint --min-score 0.7`（7 份 100%、102 为 96%，
+零错误），**待实现**。实现顺序：096→097→098→099→100→101→102→103（依赖链）；
+每份绑定 `测试:` 选择器后跑 `agent-spec lifecycle --code <crate> specs/shadow-NNN-*.spec.md`
+验证再提交，跨 crate 用 `--code .`。
+
 R7 修复合约全部为**类级约束**（非实例绑定）：每份完成条件约束整个缺陷类并表驱动枚举 + 结构守卫，兄弟路径在同一份合约内封死而非等下一轮。R7 最高危：进程替换 `<(...)`/`>(...)` 绕过 execpolicy（063，完整 shell 执行形态表：裸/双引号 `$()`、反引号、`<()`、`>()`、`2>()`、参数展开内嵌、heredoc + 负例算术/引号惰性）；
 resume 悬挂 ToolCall 永久报废会话（064，重建 well-formedness 不变量 + 生产内建断言）；交互模式从不持久化用户提示（065，全 CLI 注入模式持久化对称性，run/interactive 对称、rpc 无存储显式豁免）。接线断层：compaction/fork 零生产调用者（066，机制可达性守卫）；
 `InterruptBehavior::Block` 零消费（067，ToolDefinition 全字段消费守卫）。效率存量：core（068：spill 计数携带免读盘/build_request 增量/last_events 错误专用/诊断有界）、execpolicy（069：单次拆词 + 判定路径不二次拆词）、

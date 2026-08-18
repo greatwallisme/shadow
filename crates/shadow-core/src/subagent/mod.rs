@@ -13,7 +13,7 @@ use shadow_provider::{ChatMessage, Provider};
 use thiserror::Error;
 
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
-use crate::compaction::CHARS_PER_TOKEN;
+use crate::compaction::fit_tokens;
 use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
 
 /// Result budget for a subagent's final text (contract 026): 1000 tokens,
@@ -261,23 +261,42 @@ impl SubagentRuntime {
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
         let max_turns = spec.max_turns.unwrap_or(1);
-        let mut final_text = String::new();
         // ONE result budget bounds every surface the parent can read — the
-        // event stream payloads AND the injected final text share it, so the
-        // combined re-entry never exceeds the 1000-token cap (contract 026).
+        // event stream payloads (TextDelta / tool args / tool results /
+        // errors). The final text is DERIVED from the already-capped TextDelta
+        // stream, not re-read and re-charged from `child.messages()`: charging
+        // the same bytes twice would halve the effective budget and inject an
+        // empty result once the deltas consumed it (contract 097).
         let mut budget = ResultBudget::new();
+        let mut capped_final_text = String::new();
+        // The fallback discriminator is the PRE-truncation event shape: did
+        // the child produce ANY text delta at all? A text that the budget
+        // later wiped is still "text produced" — re-reading the child's full
+        // answer under a fresh budget for it would double-charge the same
+        // bytes and push the combined parent-visible payload past the cap
+        // (contract 105). Only a genuinely text-free (tool-only) child falls
+        // back.
+        let mut saw_text_delta = false;
         for _ in 0..max_turns {
             match child.run_turn().await {
                 Ok(mut turn_events) => {
-                    budget.cap_events(&mut turn_events);
-                    events.extend(turn_events);
-                    final_text = child
-                        .messages()
+                    if turn_events
                         .iter()
-                        .rev()
-                        .find(|message| message.role == "assistant")
-                        .and_then(|message| message.content.clone())
-                        .unwrap_or_default();
+                        .any(|e| matches!(&e.kind, EventKind::TextDelta { .. }))
+                    {
+                        saw_text_delta = true;
+                    }
+                    budget.cap_events(&mut turn_events);
+                    // The final text is the accumulated (already-capped)
+                    // TextDelta payload — the bytes were charged exactly once
+                    // when the events were capped above, so deriving the final
+                    // text here does NOT spend the budget again.
+                    for event in &turn_events {
+                        if let EventKind::TextDelta { text, .. } = &event.kind {
+                            capped_final_text.push_str(text);
+                        }
+                    }
+                    events.extend(turn_events);
                 }
                 Err(LoopError::Cancelled) => {
                     return Err(SubagentError::Failed("subagent cancelled".to_owned()));
@@ -285,7 +304,24 @@ impl SubagentRuntime {
                 Err(error) => return Err(SubagentError::Failed(error.to_string())),
             }
         }
-        Ok(budget.cap_string(final_text))
+        if !saw_text_delta {
+            // A tool-only child produced no text deltas: fall back to the
+            // last assistant message, charged through a FRESH independent
+            // budget so the result still reaches the parent even when the
+            // event budget was spent on tool payloads (contract 097). The
+            // discriminator is the pre-truncation shape — a text that the
+            // budget wiped is NOT a tool-only child (contract 105).
+            let fallback = child
+                .messages()
+                .iter()
+                .rev()
+                .find(|message| message.role == "assistant")
+                .and_then(|message| message.content.clone())
+                .unwrap_or_default();
+            let mut independent = ResultBudget::new();
+            return Ok(independent.cap_string(fallback));
+        }
+        Ok(capped_final_text)
     }
 }
 
@@ -294,33 +330,37 @@ impl SubagentRuntime {
 /// tool arguments, tool results, error messages) and the injected final
 /// text. Text past the remaining budget is truncated; the cap reserves
 /// wrapper tokens so the parent's surrounding framing stays within budget.
+///
+/// Accounting is CJK-weighted (contract 097): the budget is measured in
+/// TOKENS via [`estimate_tokens`] / [`fit_tokens`], not raw chars, so a
+/// pure-CJK child result is metered at 1 token/char and cannot overrun the
+/// 1000-token cap ~4x the way a fixed chars/4 rule allowed.
 struct ResultBudget {
-    remaining_chars: usize,
+    remaining_tokens: u64,
 }
 
 impl ResultBudget {
-    /// The full budget: `(cap - reserve) * chars-per-token`.
+    /// The full budget: `cap - reserve` tokens.
     fn new() -> Self {
         Self {
-            remaining_chars: RESULT_TOKEN_CAP
-                .saturating_sub(WRAPPER_RESERVE_TOKENS)
-                .saturating_mul(CHARS_PER_TOKEN as usize),
+            remaining_tokens: RESULT_TOKEN_CAP.saturating_sub(WRAPPER_RESERVE_TOKENS) as u64,
         }
     }
 
-    /// Takes text through the budget, truncating to what remains.
+    /// Takes text through the budget, truncating to what remains (on a char
+    /// boundary, CJK-weighted) and decrementing the budget by the KEPT
+    /// prefix's token cost — never double-charging bytes already charged.
     fn take(&mut self, text: &mut String) {
-        if self.remaining_chars == 0 {
+        if self.remaining_tokens == 0 {
             text.clear();
             return;
         }
-        if text.chars().count() > self.remaining_chars {
-            let kept: String = text.chars().take(self.remaining_chars).collect();
+        let (fit_chars, kept_tokens) = fit_tokens(text, self.remaining_tokens);
+        if text.chars().count() > fit_chars {
+            let kept: String = text.chars().take(fit_chars).collect();
             *text = kept;
-            self.remaining_chars = 0;
-        } else {
-            self.remaining_chars -= text.chars().count();
         }
+        self.remaining_tokens = self.remaining_tokens.saturating_sub(kept_tokens);
     }
 
     /// Caps every text-bearing event payload (all event kinds, so a large
@@ -355,7 +395,9 @@ impl ResultBudget {
         }
     }
 
-    /// Caps the final injected text through the same shared budget.
+    /// Caps a standalone result string through this budget (used for the
+    /// independent tool-only-turn fallback, never for the event-derived final
+    /// text — that path is charged once already, contract 097).
     fn cap_string(&mut self, text: String) -> String {
         let mut owned = text;
         self.take(&mut owned);
@@ -391,6 +433,13 @@ impl TaskRunner {
             .expect("lock");
         std::mem::take(&mut *events)
     }
+
+    /// Test-only access to the wrapped runtime, so the production wiring test
+    /// can assert the default spec is registered (contract 101).
+    #[cfg(test)]
+    pub(crate) fn runtime_for_test(&self) -> &SubagentRuntime {
+        &self.runtime
+    }
 }
 
 impl SubagentRunner for TaskRunner {
@@ -410,26 +459,33 @@ impl SubagentRunner for TaskRunner {
         let events = Arc::clone(&self.events);
         let prompt = prompt.to_owned();
         Box::pin(async move {
-            // The prompt is either a bare payload or a JSON object naming the
-            // agent; the default spec handles bare payloads.
+            // The prompt is either a bare payload or a JSON OBJECT naming the
+            // agent; the default spec handles bare payloads. ONLY a JSON
+            // object is treated as a structured task request — a bare payload
+            // that happens to parse as a JSON scalar/array (`"hello"`, `42`,
+            // `["a"]`) must pass through verbatim, not be stripped of its
+            // quotes/brackets (contract 101).
             let default_spec = runtime
                 .specs
                 .first()
                 .map(|spec| spec.name.clone())
                 .unwrap_or_default();
             let (name, payload) = match serde_json::from_str::<serde_json::Value>(&prompt) {
-                Ok(value) => {
-                    let agent = value
+                Ok(serde_json::Value::Object(map)) => {
+                    let agent = map
                         .get("agent")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(&default_spec);
-                    let task = value
+                    // A missing `prompt` falls back to the whole raw prompt
+                    // string (quotes and all), not a stripped form.
+                    let task = map
                         .get("prompt")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(&prompt);
                     (agent.to_owned(), task.to_owned())
                 }
-                Err(_) => (default_spec, prompt.clone()),
+                // Bare payload (not a JSON object): pass through unchanged.
+                _ => (default_spec, prompt.clone()),
             };
             let (produced, result) =
                 runtime
@@ -457,6 +513,66 @@ impl SubagentRunner for TaskRunner {
 #[must_use]
 pub fn result_message(capped: &str) -> ChatMessage {
     ChatMessage::text("user", format!("[subagent result] {capped}"))
+}
+
+/// The production default subagent spec name (contract 101). The CLI wires a
+/// single `general-purpose` definition so the `task` tool is callable in
+/// production; richer custom-agent registration stays with contract 018.
+pub const DEFAULT_SUBAGENT_NAME: &str = "general-purpose";
+
+/// Builds the production subagent runtime for the CLI (contract 101): a
+/// `SubagentRuntime` over the parent's provider and registry, with a single
+/// permissive `general-purpose` default spec registered. The runtime builds
+/// child contexts from `base_context`'s cwd / spill dir / permission / sandbox
+/// / timeout, so callers hand it a lightweight context carrying those fields
+/// (NOT the parent `ToolContext` itself — the parent's `subagent` slot is what
+/// the returned runner fills, so the two contexts stay distinct).
+///
+/// This is the SINGLE production assembly point for the `task` tool's runner;
+/// the interactive / run / rpc modes all consume it through one shared CLI
+/// helper so the wiring cannot drift across three sites.
+#[must_use]
+pub fn cli_runtime(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    base_context: Arc<ToolContext>,
+) -> TaskRunner {
+    let runtime = SubagentRuntime::new(provider, registry, base_context)
+        .with_specs(vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)]);
+    TaskRunner::new(Arc::new(runtime))
+}
+
+/// Builds a production AgentLoop for CLI and SDK embedders (contract 110):
+/// the subagent `task` runner and the compaction driver in ONE assembly
+/// point, so no production surface can build a bare loop that loses them
+/// (the wiring-gap class the M3 review rounds kept re-finding). The subagent
+/// runtime builds CHILD contexts from a lightweight base carrying the
+/// parent's cwd / spill / permission / sandbox / timeout — distinct from the
+/// parent `ToolContext`, whose `subagent` slot the runner fills (contract
+/// 101).
+///
+/// The compaction round inputs (`file_state`, `session_summary_path`) start
+/// default/`None`: embedders that learn the session identity only AFTER
+/// construction (the CLI resolves the session id after the agent exists)
+/// attach them via [`crate::agent::AgentLoop::set_compaction_inputs`].
+#[must_use]
+pub fn wire_runtime_capabilities(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    context: &Arc<ToolContext>,
+) -> AgentLoop {
+    let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
+    base.permission.clone_from(&context.permission);
+    base.sandbox.clone_from(&context.sandbox);
+    base.timeout = context.timeout;
+    let runner = cli_runtime(Arc::clone(&provider), Arc::clone(&registry), Arc::new(base));
+    let mut shared = (**context).clone();
+    shared.subagent = Some(Arc::new(runner));
+    AgentLoop::new(provider, registry, Arc::new(shared)).with_compactor(
+        Arc::new(crate::compaction::Compactor::default_truncating()),
+        crate::compaction::FileState::default(),
+        None,
+    )
 }
 
 #[cfg(test)]

@@ -36,6 +36,8 @@ pub enum MemoryError {
     InvalidType(String),
     #[error("another dream pass holds the lock")]
     Locked,
+    #[error("memory topic name is not a safe path component: {0}")]
+    InvalidName(String),
 }
 
 /// The four topic-file types.
@@ -156,6 +158,39 @@ pub fn sanitize_root(root: &Path) -> String {
     }
 }
 
+/// Validates a memory topic name as a safe single path component, returning it
+/// unchanged when safe (contract 103). A topic name is joined into the store
+/// path as `<name>.md`, so it must never carry a path separator, a `.`/`..`
+/// segment, a leading dot (hidden file), a control character, or be empty /
+/// whitespace-only — any of those is a path-traversal / wrong-landing
+/// surface. `None` means the caller must REJECT the write (never silently
+/// rewrite the name to a different file).
+///
+/// The allowed set is ASCII alphanumeric plus `-` and `_` only: anything else
+/// makes the name unsafe as a path component. Both write paths
+/// (`MemoryStore::append` and `DreamPass::run_phases`) go through this single
+/// source so the guard cannot drift between them.
+/// Builds a topic index line from a VALIDATED name and description (contract
+/// 109): the single format source shared by `append` and the dream pass, so
+/// the line format and the dedup key (`({name}.md)`) can never drift apart.
+fn index_line(name: &str, description: &str) -> String {
+    format!("- [{name}]({name}.md) — {description}")
+}
+
+#[must_use]
+pub fn safe_topic_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject path separators, dot segments, control chars, and anything
+    // outside the safe set — a rejected name is never rewritten, only refused.
+    let safe = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    safe.then(|| trimmed.to_owned())
+}
+
 /// The structured memory store (contract 025).
 #[derive(Debug)]
 pub struct MemoryStore {
@@ -201,15 +236,24 @@ impl MemoryStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file IO fails.
+    /// Returns an error when the file IO fails, or [`MemoryError::InvalidName`]
+    /// when the topic name is not a safe path component (contract 103: the
+    /// name is validated BEFORE the path is joined, so a `../`-style name can
+    /// never escape the store directory).
     pub fn append(&self, entry: &MemoryEntry) -> Result<(), MemoryError> {
-        let topic = self.dir.join(format!("{}.md", entry.name));
+        let name = safe_topic_name(&entry.name)
+            .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
+        let topic = self.dir.join(format!("{name}.md"));
         std::fs::write(topic, entry.to_markdown())?;
-        let line = format!("- [{}]({}) — {}", entry.name, entry.name, entry.description);
+        // The index line and the dedup key share the sanitized name AND the
+        // same format string (`index_line` single source) — the file path,
+        // the line format and the search key are one coordinate system
+        // (contract 109).
+        let line = index_line(&name, &entry.description);
         let mut index = self.read_index();
         match index
             .iter()
-            .position(|l| l.contains(&format!("({}.md)", entry.name)))
+            .position(|l| l.contains(&format!("({name}.md)")))
         {
             Some(pos) => index[pos] = line,
             None => index.push(line),
@@ -393,20 +437,20 @@ impl DreamPass {
                 None => consolidated.push(entry),
             }
         }
+        // Write the topic files and rebuild the index in ONE pass: the
+        // sanitized name is validated once and used for BOTH the file path
+        // and the index line — the same coordinate system as `append`
+        // (contracts 103/109). A hand-edited topic file with a traversal name
+        // is refused here, never written outside the store.
+        let mut lines = Vec::new();
         for entry in &consolidated {
-            let topic = store.dir.join(format!("{}.md", entry.name));
+            let name = safe_topic_name(&entry.name)
+                .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
+            let topic = store.dir.join(format!("{name}.md"));
             std::fs::write(topic, entry.to_markdown())?;
+            lines.push(index_line(&name, &entry.description));
         }
         // Prune: rebuild the index from the surviving entries, capped.
-        let lines: Vec<String> = consolidated
-            .iter()
-            .map(|entry| {
-                format!(
-                    "- [{}]({}.md) — {}",
-                    entry.name, entry.name, entry.description
-                )
-            })
-            .collect();
         store.write_index_capped(&lines)?;
         Ok(DreamReport {
             index_lines_before: index_before.len(),

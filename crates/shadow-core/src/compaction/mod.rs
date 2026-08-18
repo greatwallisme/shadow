@@ -50,7 +50,7 @@ pub enum CompactionError {
 }
 
 /// Why a compaction round started. The wire contract allows
-/// `threshold/session_memory/manual` (`EventKind::Compaction`); a
+/// `threshold/session_memory/manual/time` (`EventKind::Compaction`); a
 /// session-memory round is a *strategy* (`CompactionStrategy::SessionMemory`,
 /// carried by the same event's `strategy` field), so it is not a reason
 /// variant here.
@@ -60,6 +60,8 @@ pub enum CompactionReason {
     Threshold,
     /// The user invoked compaction manually.
     Manual,
+    /// Time-based micro-compaction (idle past `TIME_BASED_IDLE`).
+    Time,
 }
 
 impl CompactionReason {
@@ -69,6 +71,7 @@ impl CompactionReason {
         match self {
             Self::Threshold => "threshold",
             Self::Manual => "manual",
+            Self::Time => "time",
         }
     }
 }
@@ -383,8 +386,15 @@ impl Compactor {
         (summary_tokens >= SESSION_MEMORY_MIN_TOKENS
             || preserved_messages >= SESSION_MEMORY_MIN_MESSAGES)
             .then(|| {
+                // Apply the SAME summary cap as the full strategy (contract
+                // 098): an oversized disk summary must not re-enter the
+                // context uncapped, or the compacted context could exceed the
+                // pre-compaction one. The minimum-fidelity gate is judged on
+                // the disk summary BEFORE truncation; once adopted, the summary
+                // is capped to the reserved window and not re-rejected.
+                let capped = truncate_tokens(summary, SUMMARY_CAP_TOKENS);
                 Self::rebuild(
-                    summary,
+                    &capped,
                     CompactionStrategy::SessionMemory,
                     file_state,
                     tokens_before,
@@ -440,15 +450,21 @@ impl Compactor {
 /// `post_compact` lifecycle is represented by the `Compaction` event carrying
 /// reason / strategy / token deltas (the hooks layer maps the same points to
 /// its `PreCompact` / `PostCompact` hook events).
+///
+/// The `seq` is supplied by the caller from the turn event stream's own
+/// allocation (`next_seq`): a compaction event is an ordinary member of the
+/// stream and must never carry a fixed sequence number, or it collides
+/// with the turn's other events (contract 038 / 106).
 #[must_use]
 pub fn compaction_events(
+    seq: u64,
     turn_id: &str,
     ts: DateTime<Utc>,
     outcome: &CompactionOutcome,
     reason: CompactionReason,
 ) -> Vec<Event> {
     vec![Event {
-        seq: 1,
+        seq,
         ts,
         turn_id: turn_id.to_owned(),
         kind: EventKind::Compaction {
@@ -566,30 +582,93 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
         .sum()
 }
 
-/// Truncates text to at most `cap_tokens` on a character boundary.
+/// Truncates text to at most `cap_tokens` on a character boundary, using the
+/// SAME CJK-weighted accounting as [`estimate_tokens`] (contract 098). Latin
+/// chars advance the budget at 4 chars/token; CJK chars at 1 char/token, so a
+/// pure-CJK summary is capped near `cap_tokens` chars (~`cap_tokens` tokens)
+/// instead of overrunning the reserved window 4x. Pure-Latin input truncates
+/// to exactly `cap_tokens * CHARS_PER_TOKEN` chars — identical to the old
+/// fixed `chars/4` rule (zero regression for non-CJK). Truncation always
+/// lands on a char boundary (never splits a multi-byte character) and appends
+/// an ellipsis when it happened.
 #[must_use]
 pub fn truncate_tokens(text: &str, cap_tokens: u64) -> String {
-    let max_chars = (cap_tokens.saturating_mul(CHARS_PER_TOKEN)) as usize;
-    truncate_chars(text, max_chars)
-}
-
-/// Truncates to at most `max_chars` characters on a char boundary, appending
-/// an ellipsis when truncation happened. Shared by compaction and the
-/// subagent result cap so the boundary behavior cannot drift.
-#[must_use]
-pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    let (fit_chars, _tokens) = fit_tokens(text, cap_tokens);
+    let total_chars = text.chars().count();
+    if fit_chars >= total_chars {
         return text.to_owned();
     }
-    let mut truncated = text.chars().take(max_chars).collect::<String>();
-    truncated.push_str("...");
-    truncated
+    let mut kept: String = text.chars().take(fit_chars).collect();
+    kept.push_str("...");
+    kept
+}
+
+/// Walks `text` and returns `(chars_that_fit, tokens_consumed)`: the length
+/// (in chars) of the longest leading prefix whose CJK-weighted token cost is
+/// `<= cap_tokens`, and that prefix's exact token cost. This is the shared
+/// weighted-fit walker — [`truncate_tokens`] builds the ellipsis form on top
+/// of it, and the subagent result budget (contract 097) consumes the token
+/// cost directly so it never re-derives the CJK weighting. Always lands on a
+/// char boundary.
+#[must_use]
+pub fn fit_tokens(text: &str, cap_tokens: u64) -> (usize, u64) {
+    let mut fit_chars = 0usize;
+    let mut committed_tokens = 0u64;
+    let mut latin_chars = 0u64;
+    for ch in text.chars() {
+        // The token count if we take `ch`: committed CJK/full-latin tokens
+        // plus the pending latin run (4 chars/token) plus this char's weight.
+        let prospective = if is_cjk(ch) {
+            committed_tokens + latin_chars.div_ceil(CHARS_PER_TOKEN) + 1
+        } else {
+            committed_tokens + (latin_chars + 1).div_ceil(CHARS_PER_TOKEN)
+        };
+        if prospective > cap_tokens {
+            break;
+        }
+        if is_cjk(ch) {
+            // Flush the pending latin run, then count this CJK char.
+            committed_tokens += latin_chars.div_ceil(CHARS_PER_TOKEN) + 1;
+            latin_chars = 0;
+        } else {
+            latin_chars += 1;
+        }
+        fit_chars += 1;
+    }
+    // Flush any trailing latin run into the consumed-token total.
+    (
+        fit_chars,
+        committed_tokens + latin_chars.div_ceil(CHARS_PER_TOKEN),
+    )
 }
 
 /// The default session-memory summary path for a session directory.
 #[must_use]
 pub fn session_summary_path(session_dir: &Path) -> PathBuf {
     session_dir.join("summary.md")
+}
+
+/// Rebuilds a [`FileState`] from a session's persisted events (contract 110):
+/// every spilled tool result is a file the conversation actually read, so the
+/// round preserves those paths instead of forcing the model to re-probe them.
+/// `modified` has no production source in v1 and stays empty.
+#[must_use]
+pub fn file_state_from_events(events: &[Event]) -> FileState {
+    let mut read = Vec::new();
+    for event in events {
+        if let EventKind::ToolResult {
+            reference: shadow_protocol::ToolResultRef::Spilled { path },
+            ..
+        } = &event.kind
+            && !read.contains(path)
+        {
+            read.push(path.clone());
+        }
+    }
+    FileState {
+        read,
+        modified: Vec::new(),
+    }
 }
 
 #[cfg(test)]

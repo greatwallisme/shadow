@@ -78,15 +78,21 @@ async fn build_agent(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = Arc::new(crate::run::gated_context(
-        cwd, no_approve, mode, rules, sandbox,
-    ));
-    let mut agent = AgentLoop::new(provider, registry, context);
+    let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox);
+    let mut agent =
+        shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
         agent.set_turn_counter(loaded.last_turn);
         *session_id = Some(id.to_owned());
+        // Contract 110: the resumed session's file state and summary path
+        // feed the auto-compaction round.
+        let summary_path = crate::run::session_summary_path_for(id);
+        agent.set_compaction_inputs(
+            shadow_core::compaction::file_state_from_events(&loaded.events),
+            summary_path.exists().then_some(summary_path),
+        );
         Ok((agent, loaded.events))
     } else {
         let store = crate::run::session_store();
@@ -191,9 +197,7 @@ pub(crate) async fn run_compact_command(
     if let (Some(store), Some(sid)) = (store, session_id) {
         // A disk summary (session memory) wins over the full strategy; the CLI
         // derives the path from the session directory like `session_summary_path`.
-        let path = std::path::Path::new(".shadow")
-            .join("sessions")
-            .join(format!("{sid}.summary.md"));
+        let path = crate::run::session_summary_path_for(sid);
         summary_path = path.exists().then_some(path);
         // Fork the session at the parent's current seq: the compacted
         // continuation writes into the child, which resumes the parent prefix

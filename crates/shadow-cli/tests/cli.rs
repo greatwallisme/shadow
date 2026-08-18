@@ -115,6 +115,39 @@ fn test_empty_stream_cli_json_fails() {
 }
 
 #[test]
+fn test_production_task_tool_invokes_subagent() {
+    // The production `task` tool must NOT report SubagentUnavailable: the CLI
+    // wires a default subagent runtime into the tool context (contract 101).
+    // The fixture drives: turn 1 = the parent model calls `task`; turn 2 = the
+    // subagent's internal reply; turn 3 = the parent's final text.
+    let (dir, _guard) = temp_root();
+    let fixture = dir.join("task.json");
+    std::fs::write(
+        &fixture,
+        r#"[
+            [{"type":"tool_call","call_id":"t0","tool_name":"task","arguments":{"prompt":"summarize"}}],
+            [{"type":"text","text":"subagent did the work"}],
+            [{"type":"text","text":"parent final answer"}]
+        ]"#,
+    )
+    .expect("fixture writes");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "delegate work", "--json", "--fixture"])
+        .arg(&fixture)
+        .output()
+        .expect("shadow run spawns");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    // The task tool ran the subagent rather than failing with
+    // SubagentUnavailable — neither stdout nor stderr carries that error.
+    assert!(
+        !stdout.contains("SubagentUnavailable") && !stderr.contains("SubagentUnavailable"),
+        "production task tool must not be SubagentUnavailable: stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
 fn test_run_json_resume_failure_emits_report() {
     // `--resume` of an unknown session emits a structured ok:false report on
     // stdout, never a zero-byte stdout (contract 052).

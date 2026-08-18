@@ -473,6 +473,49 @@ pub(crate) fn gated_context(
     context
 }
 
+/// The session summary path for a session id — the SINGLE derivation shared
+/// by the auto-compaction wiring and the explicit /compact command (contract
+/// 110: the CLI derives the round inputs at its assembly point instead of
+/// leaving them defaulted).
+pub(crate) fn session_summary_path_for(session_id: &str) -> std::path::PathBuf {
+    std::path::Path::new(".shadow")
+        .join("sessions")
+        .join(format!("{session_id}.summary.md"))
+}
+
+/// Attaches the compaction round inputs once the session identity is known
+/// (contract 110): `file_state` rebuilt from the session's persisted events
+/// (spilled tool results) and the session summary path when the disk summary
+/// exists. The agent itself was assembled by
+/// [`shadow_core::subagent::wire_runtime_capabilities`] (the single core
+/// assembly point shared with the SDK).
+/// Attaches the compaction inputs when a session resolved (contract 110).
+fn attach_resolved_compaction_inputs(
+    agent: &mut AgentLoop,
+    store: &shadow_rollout::SessionStore,
+    session_id: Option<&str>,
+) {
+    if let Some(sid) = session_id {
+        attach_compaction_inputs(agent, store, sid);
+    }
+}
+
+pub(crate) fn attach_compaction_inputs(
+    agent: &mut AgentLoop,
+    store: &shadow_rollout::SessionStore,
+    session_id: &str,
+) {
+    let events = store
+        .load(session_id)
+        .map(|session| session.events)
+        .unwrap_or_default();
+    let summary_path = session_summary_path_for(session_id);
+    agent.set_compaction_inputs(
+        shadow_core::compaction::file_state_from_events(&events),
+        summary_path.exists().then_some(summary_path),
+    );
+}
+
 /// Loads the merged configuration for a CLI mode, wiring project trust
 /// (contract 042): `with_project_trust` is called from the operator's trust
 /// decision so the trust gate has a production caller and untrusted project
@@ -585,7 +628,7 @@ pub(crate) fn apply_project_instructions(
 /// dangling unanswered prompt (contract 048).
 fn persist_terminal_events(
     store: &shadow_rollout::SessionStore,
-    session_id: Option<&String>,
+    session_id: Option<&str>,
     agent: &AgentLoop,
 ) {
     if let Some(sid) = session_id
@@ -595,6 +638,30 @@ fn persist_terminal_events(
             "shadow: warning: failed to persist terminal events: {e}"
         ));
     }
+}
+
+/// Persists a failed turn's terminal events and emits the run failure
+/// report (one shape for the json and plain modes), so `run` stays under the
+/// line budget and the failure path has a single home.
+fn fail_turn(
+    json: bool,
+    store: &shadow_rollout::SessionStore,
+    session_id: Option<&str>,
+    agent: &AgentLoop,
+    error: &shadow_core::agent::LoopError,
+) -> ExitCode {
+    persist_terminal_events(store, session_id, agent);
+    if json {
+        let report = serde_json::json!({
+            "ok": false,
+            "session_id": session_id,
+            "error": error.to_string(),
+        });
+        out(serde_json::to_string(&report).expect("report serializes"));
+        return ExitCode::from(1);
+    }
+    err_out(format!("shadow: {error}"));
+    ExitCode::from(1)
 }
 
 pub async fn run(
@@ -626,8 +693,12 @@ pub async fn run(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = Arc::new(gated_context(cwd, no_approve, mode, rules, sandbox));
-    let mut agent = AgentLoop::new(Arc::clone(&provider), registry, context);
+    let context = gated_context(cwd, no_approve, mode, rules, sandbox);
+    let mut agent = shadow_core::subagent::wire_runtime_capabilities(
+        Arc::clone(&provider),
+        registry,
+        &Arc::new(context),
+    );
     apply_project_instructions(&mut agent, config.as_ref());
     let store = session_store();
     let mut persisted = true;
@@ -644,6 +715,7 @@ pub async fn run(
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(1);
     }
+    attach_resolved_compaction_inputs(&mut agent, &store, session_id.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
     // UserPrompt event in one call (contract 076).
     let prompt_event = match agent.submit_prompt(&prompt) {
@@ -660,24 +732,7 @@ pub async fn run(
     }
     let events = match agent.run_turn().await {
         Ok(events) => events,
-        Err(e) => {
-            // Persist the terminal events the failed turn produced, so the
-            // prompt already written has a matching terminal event and a
-            // resume does not replay a dangling unanswered prompt (contract
-            // 048).
-            persist_terminal_events(&store, session_id.as_ref(), &agent);
-            if json {
-                let report = serde_json::json!({
-                    "ok": false,
-                    "session_id": session_id,
-                    "error": e.to_string(),
-                });
-                out(serde_json::to_string(&report).expect("report serializes"));
-                return ExitCode::from(1);
-            }
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(1);
-        }
+        Err(e) => return fail_turn(json, &store, session_id.as_deref(), &agent, &e),
     };
     // Persist the produced events to the session (append-only, one pass so a
     // long session is not re-scanned once per event).

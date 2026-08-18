@@ -67,7 +67,7 @@ pub enum EventKind {
     /// (contract 044): recorded so a resumed session can reconstruct the
     /// `[system instruction]` message it produced.
     Steer { instruction: String },
-    /// A compaction round (reason ∈ threshold/session_memory/manual).
+    /// A compaction round (reason ∈ threshold/session_memory/manual/time).
     Compaction {
         reason: String,
         strategy: String,

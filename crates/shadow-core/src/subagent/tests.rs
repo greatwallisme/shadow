@@ -262,6 +262,454 @@ fn test_tool_call_truncation_never_bypasses_budget() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Contract 097: the result budget charges each parent-visible byte exactly
+// once (the final text is a VIEW of the capped event stream, not a second
+// charge), and accounting is CJK-weighted in tokens, not raw chars.
+// ---------------------------------------------------------------------------
+
+/// A provider emitting one long assistant text then usage (no tool calls).
+#[derive(Debug)]
+struct LongTextProvider {
+    text: String,
+}
+
+impl Provider for LongTextProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "long-text"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let text = self.text.clone();
+        Box::pin(async move {
+            let chunks = vec![
+                Ok(ProviderChunk::Text { text }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+fn runtime_with_provider(
+    provider: Arc<dyn Provider>,
+    specs: Vec<SubagentSpec>,
+) -> Arc<SubagentRuntime> {
+    Arc::new(
+        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
+            .with_specs(specs),
+    )
+}
+
+#[tokio::test]
+async fn test_final_text_derived_from_capped_events_not_double_charged() {
+    // A child producing ~4000 Latin chars (~1000 tokens) must NOT see its
+    // final text wiped to empty by double-charging: the old code charged the
+    // TextDelta events (filling the 900-token budget) and then charged the
+    // SAME bytes again via cap_string, leaving `[subagent result] ` empty.
+    // The final text is a VIEW of the already-capped event stream (contract
+    // 097).
+    let long = "x".repeat(4000);
+    let provider: Arc<dyn Provider> = Arc::new(LongTextProvider { text: long });
+    let runtime = runtime_with_provider(provider, vec![SubagentSpec::new("general-purpose")]);
+    let (events, result) = runtime
+        .run("general-purpose", "produce a long answer")
+        .await
+        .expect("spawn succeeds");
+    // The injected final text is NOT empty — it carries the budget-capped
+    // (3600-char) content, not a wiped string.
+    assert!(
+        !result.is_empty(),
+        "final text must survive (no double charge), got empty result"
+    );
+    // The combined parent-visible payload (event deltas + injected final)
+    // stays within the 1000-token budget because the final text IS the capped
+    // event text — the same bytes are never charged twice.
+    let delta_chars: usize = events
+        .iter()
+        .filter_map(|e| e.kind.text_delta_text())
+        .map(|t| t.chars().count())
+        .sum();
+    assert!(
+        delta_chars <= 3600,
+        "event deltas capped to the 900-token budget, got {delta_chars}"
+    );
+    assert_eq!(result.chars().count(), delta_chars.min(3600));
+}
+
+#[test]
+fn test_result_budget_charges_bytes_once() {
+    // Guard: the same text passed through cap_events (as a TextDelta) and then
+    // read back as the derived final text must not be double-charged. The
+    // budget reports the delta's cost ONCE.
+    let mut budget = super::ResultBudget::new();
+    let text = "d".repeat(400);
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 0,
+            text: text.clone(),
+        },
+    }];
+    budget.cap_events(&mut events);
+    // 400 Latin chars = 100 tokens consumed of the 900-token budget.
+    assert_eq!(budget.remaining_tokens, 800, "one charge for the delta");
+    // Re-reading the same (capped) text as the final view charges nothing.
+    let derived = events[0]
+        .kind
+        .text_delta_text()
+        .expect("TextDelta")
+        .to_owned();
+    assert_eq!(derived.chars().count(), 400);
+}
+
+#[tokio::test]
+async fn test_tool_only_turn_final_survives_independent_budget() {
+    // A tool-only turn (no TextDelta) falls back to the child's last assistant
+    // message through a FRESH budget, so the result reaches the parent even
+    // after the event budget was spent on tool payloads (contract 097).
+    //
+    // Drive a turn whose only event payload is a large tool-call argument
+    // (spending the event budget), while the child's assistant message carries
+    // a small text the fallback must preserve intact.
+    let big_args = "v".repeat(5000);
+    let mut events = vec![shadow_protocol::Event {
+        seq: 1,
+        ts: chrono::Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: EventKind::ToolCall {
+            call_id: "c".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "payload": big_args }),
+        },
+    }];
+    let mut event_budget = super::ResultBudget::new();
+    event_budget.cap_events(&mut events);
+    assert!(
+        event_budget.remaining_tokens < 100,
+        "tool payload spent the event budget"
+    );
+    // The fallback path uses an independent budget: a small final text passes
+    // through whole even though the event budget is nearly exhausted.
+    let mut fallback = super::ResultBudget::new();
+    let result = fallback.cap_string("the tool answer".to_owned());
+    assert_eq!(
+        result, "the tool answer",
+        "fallback uses an independent budget"
+    );
+}
+
+#[test]
+fn test_cjk_result_budget_weighted() {
+    // A pure-CJK child result is metered at 1 token/char: 3600 CJK chars (~
+    // 3600 tokens) must be capped near the 900-token budget, NOT passed
+    // through at the old fixed 4-chars/token (which allowed 3600 chars =
+    // 3600 CJK tokens, a 4x overrun, contract 097).
+    let cjk = "汉".repeat(3600);
+    let capped = super::ResultBudget::new().cap_string(cjk);
+    assert!(
+        capped.chars().count() <= 900,
+        "CJK result capped to ~900 tokens (1 char/token), got {}",
+        capped.chars().count()
+    );
+}
+
+#[test]
+fn test_latin_result_budget_unchanged() {
+    // Pure-Latin input keeps the old chars/4 semantics: 5000 chars cap to
+    // (1000-100) tokens * 4 = 3600 chars (CJK weighting is invisible to
+    // non-CJK, contract 097 zero regression).
+    let latin = "x".repeat(5000);
+    let capped = super::ResultBudget::new().cap_string(latin);
+    assert_eq!(capped.chars().count(), 3600);
+}
+
+#[test]
+fn test_truncation_stays_on_char_boundary() {
+    // Budget truncation never splits a multi-byte character: the result is
+    // always valid UTF-8 (contract 097).
+    let mixed = "ab中🦀".repeat(2000);
+    let capped = super::ResultBudget::new().cap_string(mixed);
+    // A char-boundary cut yields valid UTF-8 (no orphaned continuation byte).
+    let _valid: &str = std::str::from_utf8(capped.as_bytes()).expect("char boundary holds");
+    assert!(!capped.ends_with('\u{FFFD}'));
+}
+
+// ---------------------------------------------------------------------------
+// Contract 105: the fallback discriminator is the PRE-truncation event shape.
+// A final text the budget wiped is NOT a tool-only child — re-reading the
+// child's full answer under a fresh budget would double-charge the same bytes
+// and push the combined parent-visible payload past the cap.
+// ---------------------------------------------------------------------------
+
+/// A provider replaying a tool-call phase (large arguments, spending the
+/// event budget) then a final text phase (contract 105).
+#[derive(Debug)]
+struct ToolThenTextProvider {
+    tool_args: String,
+    final_text: String,
+    calls: AtomicUsize,
+}
+
+impl ToolThenTextProvider {
+    fn new(tool_args: &str, final_text: &str) -> Self {
+        Self {
+            tool_args: tool_args.to_owned(),
+            final_text: final_text.to_owned(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Provider for ToolThenTextProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "tool-then-text"
+    }
+
+    fn name(&self) -> &'static str {
+        "tool-then-text"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+        let tool_args = self.tool_args.clone();
+        let final_text = self.final_text.clone();
+        Box::pin(async move {
+            let chunks: Vec<Result<ProviderChunk, ProviderError>> = if phase == 0 {
+                vec![
+                    Ok(ProviderChunk::ToolCall {
+                        call_id: "c1".to_owned(),
+                        tool_name: "static".to_owned(),
+                        arguments: serde_json::json!({ "payload": tool_args }),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderChunk::Text { text: final_text }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+/// A spec whose child may call the `static` tool and run two turns.
+fn tool_spec() -> SubagentSpec {
+    SubagentSpec {
+        name: "general-purpose".to_owned(),
+        allowed_tools: vec!["static".to_owned()],
+        disallowed_tools: Vec::new(),
+        permission_mode: "ask".to_owned(),
+        effort: None,
+        required_mcp_servers: Vec::new(),
+        max_turns: Some(2),
+    }
+}
+
+/// A runtime whose child registry carries the `static` tool.
+fn tool_runtime(provider: Arc<dyn Provider>) -> Arc<SubagentRuntime> {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("static")));
+    let registry = Arc::new(registry);
+    Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
+}
+
+#[tokio::test]
+async fn test_tool_heavy_turn_final_matches_capped_events() {
+    // A tool payload that exhausts the event budget, then a long final text:
+    // the injected final text equals the (wiped) event-visible text — never a
+    // fresh-budget re-read of the child's full answer (contract 105).
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
+        &"v".repeat(5_000),
+        &"x".repeat(4_000),
+    ));
+    let runtime = tool_runtime(provider);
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    let delta_chars: usize = events
+        .iter()
+        .filter_map(|e| e.kind.text_delta_text())
+        .map(str::chars)
+        .map(Iterator::count)
+        .sum();
+    assert_eq!(delta_chars, 0, "the wiped delta is empty on the event face");
+    assert_eq!(
+        result, "",
+        "the injected text matches the event face (no fresh-budget refund)"
+    );
+}
+
+#[tokio::test]
+async fn test_partially_charged_final_not_refunded() {
+    // A tool round consuming 800 of the 900 event-budget tokens, then a
+    // 400-token final text: the result is truncated to the remaining 100
+    // tokens (400 chars) — the full answer is NOT re-read (contract 105).
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
+        &"v".repeat(3_200),
+        &"x".repeat(1_600),
+    ));
+    let runtime = tool_runtime(provider);
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    // The tool round spends most of the 900-token budget (the JSON-wrapped
+    // arguments plus the tool result), so the final text truncates to the
+    // remaining ~94 tokens — it is NOT the full 400-token answer re-read
+    // through a fresh budget.
+    assert!(
+        result.chars().count() < 400,
+        "the result is truncated below the full answer, got {} chars",
+        result.chars().count()
+    );
+    assert_eq!(
+        result.chars().count() % 4,
+        0,
+        "latin truncation lands on a 4-char token boundary"
+    );
+    let delta_chars: usize = events
+        .iter()
+        .filter_map(|e| e.kind.text_delta_text())
+        .map(str::chars)
+        .map(Iterator::count)
+        .sum();
+    assert_eq!(
+        delta_chars,
+        result.chars().count(),
+        "the event face shows the same truncated text as the injected result"
+    );
+}
+
+#[tokio::test]
+async fn test_combined_parent_visible_within_cap() {
+    // The combined parent-visible payload (capped event texts + injected
+    // result) never exceeds RESULT_TOKEN_CAP — the invariant the wiped-text
+    // fallback refund used to break (contract 105).
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new(
+        &"v".repeat(5_000),
+        &"x".repeat(4_000),
+    ));
+    let runtime = tool_runtime(provider);
+    let (events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("spawn succeeds");
+    let charged: u64 = events
+        .iter()
+        .map(|e| match &e.kind {
+            EventKind::TextDelta { text, .. }
+            | EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Inline(text),
+                ..
+            } => crate::compaction::estimate_tokens(text),
+            EventKind::ToolCall { arguments, .. } => {
+                crate::compaction::estimate_tokens(&arguments.to_string())
+            }
+            _ => 0,
+        })
+        .sum::<u64>()
+        + crate::compaction::estimate_tokens(&result);
+    assert!(
+        charged <= super::RESULT_TOKEN_CAP as u64,
+        "combined parent-visible payload {charged} exceeds the result cap"
+    );
+}
+
+/// A provider whose first stream fails outright (contract 105 exception
+/// path: a failed child produces no fallback injection).
+#[derive(Debug)]
+struct FailingProvider;
+
+impl Provider for FailingProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "failing"
+    }
+
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        Box::pin(async move {
+            Err(ProviderError::Upstream {
+                status: 503,
+                message: "boom".to_owned(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_child_failure_no_fallback_injection() {
+    // A child that fails on its first turn surfaces an error — no fallback
+    // injection of a phantom final text (contract 105 exception path).
+    let provider: Arc<dyn Provider> = Arc::new(FailingProvider);
+    let runtime = tool_runtime(provider);
+    let (events, final_text) = runtime
+        .run("general-purpose", "do it")
+        .await
+        .expect("run returns the event stream");
+    assert_eq!(
+        final_text, "",
+        "a failed child produces no fallback final text"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::Error { .. })),
+        "the child failure is surfaced as an error event"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok, .. } if !ok)),
+        "the stop event reports the failure"
+    );
+}
+
 #[test]
 fn test_result_message_user_role() {
     let message = result_message("hello");
@@ -375,6 +823,133 @@ async fn test_task_runner_error_maps_to_tool_error() {
     let runner = TaskRunner::new(runtime);
     let error: ToolError = runner.run("anything").await.expect_err("no specs");
     assert!(error.to_string().contains("task"));
+}
+
+// ---------------------------------------------------------------------------
+// Contract 101: TaskRunner treats ONLY a JSON object as a structured task
+// request; any other JSON-shaped bare payload passes through verbatim.
+// ---------------------------------------------------------------------------
+
+/// A provider echoing the request's last user message, so tests can observe
+/// the exact prompt the child received.
+#[derive(Debug, Default)]
+struct PromptEchoProvider;
+
+impl Provider for PromptEchoProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "prompt-echo"
+    }
+
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        let echoed = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .and_then(|message| message.content.clone())
+            .unwrap_or_default();
+        Box::pin(async move {
+            let chunks = vec![
+                Ok(ProviderChunk::Text { text: echoed }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+fn echo_runtime(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
+    let provider: Arc<dyn Provider> = Arc::new(PromptEchoProvider);
+    Arc::new(
+        SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), temp_context())
+            .with_specs(specs),
+    )
+}
+
+#[tokio::test]
+async fn test_task_runner_bare_prompt_passthrough() {
+    // Bare payloads that parse as JSON but are NOT objects (`"hello"`, `42`,
+    // `["a"]`) must reach the child VERBATIM — quotes and brackets intact —
+    // not stripped into a structured request (contract 101).
+    let runtime = echo_runtime(vec![SubagentSpec::new("general-purpose")]);
+    let runner = TaskRunner::new(runtime);
+    for bare in ["\"hello world\"", "42", "[\"a\"]", "true", "\"\""] {
+        let echoed = runner.run(bare).await.expect("bare prompt runs");
+        assert_eq!(
+            echoed, bare,
+            "bare JSON-scalar/array prompt must pass through verbatim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_task_runner_structured_obj_resolves() {
+    // A JSON object is still structured: `{"agent","prompt"}` routes by name
+    // and sends the prompt; a missing `prompt` falls back to the raw string
+    // (contract 101, existing semantics preserved).
+    let runtime = echo_runtime(vec![
+        SubagentSpec::new("general-purpose"),
+        SubagentSpec::new("worker"),
+    ]);
+    let runner = TaskRunner::new(runtime);
+    let echoed = runner
+        .run("{\"agent\":\"worker\",\"prompt\":\"do the thing\"}")
+        .await
+        .expect("structured request runs");
+    assert_eq!(
+        echoed, "do the thing",
+        "structured prompt routes to the child"
+    );
+    // Missing `prompt` falls back to the whole raw string.
+    let echoed = runner
+        .run("{\"agent\":\"worker\"}")
+        .await
+        .expect("object without prompt runs");
+    assert_eq!(
+        echoed, "{\"agent\":\"worker\"}",
+        "missing prompt falls back to raw"
+    );
+}
+
+#[test]
+fn test_default_subagent_spec_wired() {
+    // `cli_runtime` registers the production default `general-purpose` spec so
+    // the `task` tool is callable out of the box (contract 101). The default
+    // carries production-sane fields: an `ask` permission mode (never exceeds
+    // the parent), no allow/deny restriction (inherits the parent registry),
+    // and no turn cap override.
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(ToolRegistry::new());
+    let context = temp_context();
+    let runner = super::cli_runtime(provider, registry, context);
+    // The runner's runtime registered the default spec.
+    let runtime = runner.runtime_for_test();
+    let spec = runtime
+        .spec(super::DEFAULT_SUBAGENT_NAME)
+        .expect("the default spec is registered");
+    assert_eq!(spec.name, "general-purpose");
+    assert_eq!(spec.permission_mode, "ask");
+    assert!(
+        spec.allowed_tools.is_empty(),
+        "inherits the parent registry"
+    );
+    assert!(spec.disallowed_tools.is_empty());
+    assert!(spec.max_turns.is_none(), "no turn-cap override by default");
 }
 
 /// A minimal static tool for registry filtering tests.

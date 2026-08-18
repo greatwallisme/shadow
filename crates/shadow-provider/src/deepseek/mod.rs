@@ -267,7 +267,7 @@ impl Provider for DeepSeekProvider {
                             // and hide the real error behind a misleading
                             // `CircuitOpen` (contract 045/052). Only network /
                             // 5xx / 429 count.
-                            if !is_permanent_client_error(&e) {
+                            if !crate::backoff::is_permanent_client_error(&e) {
                                 self.record_failure();
                             }
                             return Err(e);
@@ -277,17 +277,6 @@ impl Provider for DeepSeekProvider {
             }
         })
     }
-}
-
-/// True when the error is a permanent client error (auth, invalid request, a
-/// 4xx upstream status) that a retry or circuit breaker can never fix — such
-/// errors must not count toward the breaker (contract 045/052).
-fn is_permanent_client_error(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Auth(_))
-        || matches!(
-            error,
-            ProviderError::Upstream { status, .. } if (400..500).contains(status)
-        )
 }
 
 #[cfg(test)]

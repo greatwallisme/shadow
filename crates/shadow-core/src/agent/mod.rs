@@ -120,6 +120,21 @@ pub struct AgentLoop {
     /// Per-session cache usage recorder (contract 020). Fed from the
     /// providers' terminal usage chunks; read via [`AgentLoop::cache_diagnostics`].
     cache_diagnostics: CacheDiagnostics,
+    /// The production compaction driver (contract 102): when present, the turn
+    /// start drives time-based micro-compaction and the auto-compaction
+    /// threshold so `micro_compact` / `should_compact` are no longer
+    /// test-only. `None` in tests that do not wire a compactor.
+    compactor: Option<Arc<crate::compaction::Compactor>>,
+    /// The file state carried into an auto-compaction round (tracks paths the
+    /// session read/modified). Rebuilt by the CLI per session; empty in tests.
+    file_state: crate::compaction::FileState,
+    /// The session summary path consulted by the session-memory strategy
+    /// during auto-compaction; `None` falls back to the full strategy.
+    session_summary_path: Option<std::path::PathBuf>,
+    /// When the most recent assistant message was produced; feeds the
+    /// time-based micro-compaction idle check (contract 102). `None` until the
+    /// first assistant reply lands.
+    last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Result of one provider request phase.
@@ -178,6 +193,10 @@ impl AgentLoop {
             compact_counter: 0,
             request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
+            compactor: None,
+            file_state: crate::compaction::FileState::default(),
+            session_summary_path: None,
+            last_assistant_at: None,
         }
     }
 
@@ -193,6 +212,38 @@ impl AgentLoop {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
         self
+    }
+
+    /// Installs the production compaction driver (contract 102). With a
+    /// compactor present, each `run_turn` start drives time-based
+    /// micro-compaction then the auto-compaction threshold before the provider
+    /// phase. `file_state` and `session_summary_path` feed the round; the CLI
+    /// derives them from the session directory at the shared assembly point.
+    #[must_use]
+    pub fn with_compactor(
+        mut self,
+        compactor: Arc<crate::compaction::Compactor>,
+        file_state: crate::compaction::FileState,
+        session_summary_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.compactor = Some(compactor);
+        self.file_state = file_state;
+        self.session_summary_path = session_summary_path;
+        self
+    }
+
+    /// Re-wires the compaction round inputs after the session identity is
+    /// known (contract 110): the embedder derives `file_state` from the
+    /// session's persisted events and the summary path from the session
+    /// directory, then attaches them here — the driver stays fully wired
+    /// without re-building the loop.
+    pub fn set_compaction_inputs(
+        &mut self,
+        file_state: crate::compaction::FileState,
+        session_summary_path: Option<std::path::PathBuf>,
+    ) {
+        self.file_state = file_state;
+        self.session_summary_path = session_summary_path;
     }
 
     /// Installs a prefix-stability manager (contract 039). Tests wire a shared
@@ -279,9 +330,12 @@ impl AgentLoop {
         self.messages.mark_sent();
         self.request_cache = None;
         // The Compaction event carries a dedicated `compact-<n>` turn id, not
-        // the next real turn's id (contract 075).
+        // the next real turn's id (contract 075). Its seq comes from the
+        // event-stream allocation: this round's returned stream starts empty,
+        // so the first (and only) event takes seq 1 (contract 106).
         let turn_id = self.compaction_turn_id();
         let events = crate::compaction::compaction_events(
+            next_seq(&[]),
             &turn_id,
             self.clock.now(),
             &outcome,
@@ -291,6 +345,98 @@ impl AgentLoop {
         // (excluded from the steady-state window, contract 062).
         self.end_session_compact(false);
         Ok(events)
+    }
+
+    /// Drives the production compaction triggers at the start of a turn
+    /// (contract 102): time-based micro-compaction first (short-circuiting the
+    /// threshold round), then the auto-compaction threshold. Both reuse the
+    /// caller-installed [`crate::compaction::Compactor`] — its mutex makes a
+    /// concurrent/reentrant round `Busy`, which is skipped rather than
+    /// aborting the turn. A triggered round replaces the session messages,
+    /// emits the Compaction event, and marks the next recorded turn
+    /// post-compaction. No-op when no compactor is installed (tests).
+    ///
+    /// Only the SENT prefix participates in a round (contract 104): the
+    /// just-injected unsent user message is the live prompt of this turn and
+    /// survives verbatim as the final user turn. Folding it into the summary
+    /// would both cut it (the truncating generator keeps the OLDEST prefix)
+    /// and leave a system-only request — a hard 400 on the Messages API.
+    /// The Compaction event's `seq` comes from the turn stream's own
+    /// allocation and its `turn_id` from the dedicated `compact-<n>` family
+    /// (contract 106).
+    async fn compact_for_turn(&mut self, events: &mut Vec<Event>) {
+        let Some(compactor) = self.compactor.clone() else {
+            return;
+        };
+        let sent = self.messages.get()[..self.messages.sent_count()].to_vec();
+        let unsent = self.messages.unsent().to_vec();
+        // Time-based micro-compaction runs first and short-circuits the
+        // threshold round when it fires.
+        let micro = compactor.micro_compact(&sent, self.last_assistant_at).await;
+        if let Ok(Some(outcome)) = micro {
+            self.apply_compaction_outcome(&outcome);
+            self.restore_unsent(unsent);
+            events.extend(crate::compaction::compaction_events(
+                next_seq(events),
+                &self.compaction_turn_id(),
+                self.clock.now(),
+                &outcome,
+                crate::compaction::CompactionReason::Time,
+            ));
+            self.end_session_compact(false);
+            // Micro-compaction fired: short-circuit the threshold round.
+            return;
+        }
+        // Auto-compaction threshold: at most ONE round per turn. A Busy mutex
+        // or a summary failure is best-effort skipped (never aborts the turn).
+        // The threshold judgement counts the FULL store (the request includes
+        // the unsent tail); only the sent prefix is compacted.
+        let used_tokens = crate::compaction::estimate_tokens_messages(self.messages.get());
+        if !compactor.should_compact(used_tokens) {
+            return;
+        }
+        let round = compactor
+            .compact(
+                &sent,
+                &self.file_state,
+                self.session_summary_path.as_deref(),
+            )
+            .await;
+        if let Ok(outcome) = round {
+            self.apply_compaction_outcome(&outcome);
+            self.restore_unsent(unsent);
+            events.extend(crate::compaction::compaction_events(
+                next_seq(events),
+                &self.compaction_turn_id(),
+                self.clock.now(),
+                &outcome,
+                crate::compaction::CompactionReason::Threshold,
+            ));
+            self.end_session_compact(false);
+        }
+    }
+
+    /// Re-appends the messages that were excluded from a compaction round
+    /// (the unsent tail) so the round's live user prompt remains the final
+    /// message of the store (contract 104). The messages stay unsent — the
+    /// provider phase of the turn freezes them with its own `mark_sent`.
+    fn restore_unsent(&mut self, unsent: Vec<ChatMessage>) {
+        for message in unsent {
+            self.messages.push(message);
+        }
+    }
+
+    /// Replaces the session messages with a compaction outcome and resets the
+    /// per-turn request memo so the next provider phase rebuilds from the
+    /// compacted base (contract 066 / 068). Shared by the auto-compaction and
+    /// micro-compaction drivers (contract 102).
+    fn apply_compaction_outcome(&mut self, outcome: &crate::compaction::CompactionOutcome) {
+        self.messages = crate::context::MessageStore::new();
+        for message in &outcome.messages {
+            self.messages.push(message.clone());
+        }
+        self.messages.mark_sent();
+        self.request_cache = None;
     }
 
     /// Rebuilds the frozen system prompt after a toolset change (contract 062):
@@ -553,6 +699,14 @@ impl AgentLoop {
             },
         });
 
+        // Production compaction drivers (contract 102): time-based
+        // micro-compaction runs FIRST and short-circuits the auto-compaction
+        // threshold. Both are best-effort — a Busy mutex or a summary failure
+        // skips the trigger and never aborts the turn. A triggered round
+        // replaces the session messages and marks the next recorded turn as
+        // post-compaction (excluded from the steady-state cache window).
+        self.compact_for_turn(&mut events).await;
+
         let outcome =
             tokio::time::timeout(self.turn_timeout, self.drive_turn(&turn_id, &mut events)).await;
         let result = match outcome {
@@ -579,6 +733,38 @@ impl AgentLoop {
             self.last_events.clone_from(&events);
         }
         result.map(|()| events)
+    }
+
+    /// Injects an assistant error placeholder message after a failed turn so
+    /// the NEXT user message never lands adjacent to the previous user message
+    /// (`[user, user]`). The Anthropic Messages API rejects consecutive
+    /// same-role turns (`roles must alternate`, 400), so a failed provider
+    /// round must still leave an assistant turn above the next injection
+    /// (contract 099 — matching the reference harness's
+    /// `createAssistantAPIErrorMessage`). The message is a PLAIN text block
+    /// (no tool calls) so every adapter serializes it as a legal assistant
+    /// turn, and it is marked sent so it joins the next request's wire prefix
+    /// (contract 005 immutability).
+    fn inject_assistant_failure_placeholder(&mut self, error: &LoopError) {
+        let placeholder = format!("[assistant error: {error}]");
+        // The dedup is ROLE-based, not content-based (contract 107): the
+        // placeholder's job is to keep the next user injection from landing
+        // adjacent to a user message — when the tail is ANY assistant message
+        // that job is already done, and appending would manufacture a
+        // `[assistant, assistant]` adjacency (a 400 on the Messages API).
+        // Content matching alone would stack a second assistant after a
+        // trailing assistant_tool_calls announcement or a plain-text reply.
+        let tail_is_assistant = self
+            .messages
+            .get()
+            .last()
+            .is_some_and(|message| message.role == "assistant");
+        if tail_is_assistant {
+            return;
+        }
+        self.messages
+            .push(ChatMessage::text("assistant", placeholder));
+        self.messages.mark_sent();
     }
 
     /// Drives the provider/tool iterations of one turn, bounded by
@@ -631,6 +817,13 @@ impl AgentLoop {
                             message: error.to_string(),
                         },
                     });
+                    // Keep role alternation: inject an assistant error
+                    // placeholder so the next user injection never produces a
+                    // `[user, user]` adjacency (contract 099). Cancelled and
+                    // whole-turn-TimedOut do NOT reach here (the former returns
+                    // above; the latter drops this future), so only genuine
+                    // provider/empty-response failures inject.
+                    self.inject_assistant_failure_placeholder(&error);
                     return Err(error);
                 }
             };
@@ -640,6 +833,9 @@ impl AgentLoop {
                 if let Some(text) = phase.assistant_text {
                     self.messages.push(ChatMessage::text("assistant", text));
                     self.messages.mark_sent();
+                    // Track the assistant timestamp for the time-based
+                    // micro-compaction idle check (contract 102).
+                    self.last_assistant_at = Some(self.clock.now());
                 }
                 return Ok(());
             }
@@ -670,6 +866,9 @@ impl AgentLoop {
             self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
             self.messages.mark_sent();
+            // Track the assistant timestamp for the time-based micro-compaction
+            // idle check (contract 102).
+            self.last_assistant_at = Some(self.clock.now());
         }
         // The iteration budget is exhausted: the last phase still requested
         // tool calls but no further iterations remain. Surface the exhaustion
@@ -684,7 +883,12 @@ impl AgentLoop {
                 message: format!("exceeded {MAX_TOOL_ITERATIONS} tool iterations in one turn"),
             },
         });
-        Err(LoopError::ToolIterationsExhausted)
+        // Keep role alternation on the exhaustion path too: the turn produced
+        // no final assistant text, so inject the placeholder before the next
+        // user injection (contract 099).
+        let exhausted = LoopError::ToolIterationsExhausted;
+        self.inject_assistant_failure_placeholder(&exhausted);
+        Err(exhausted)
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
@@ -1160,10 +1364,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use chrono::TimeZone;
-    use shadow_provider::{ChatRequest, Provider, ProviderChunk, ProviderError, Streaming};
+    use chrono::{DateTime, TimeZone, Utc};
+    use shadow_provider::{
+        ChatMessage, ChatRequest, Provider, ProviderChunk, ProviderError, Streaming,
+    };
 
-    use super::{AgentLoop, FixedClock};
+    use super::{AgentLoop, FixedClock, SystemClock};
     use crate::tooling::builtin_registry;
     use crate::tools::{
         InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
@@ -3094,6 +3300,1034 @@ mod tests {
             )),
             "error event retained in the stream"
         );
+    }
+
+    // --- shadow-099: a failed turn injects an assistant error placeholder so
+    // the next user message never lands adjacent to the previous user message
+    // (`roles must alternate`, matching the reference harness). ---
+
+    /// Counts consecutive same-role adjacent pairs in a message list.
+    fn same_role_adjacency(messages: &[shadow_provider::ChatMessage]) -> usize {
+        messages
+            .windows(2)
+            .filter(|pair| pair[0].role == pair[1].role && pair[0].role != "system")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_failed_turn_injects_assistant_error_message() {
+        // Turn 1 fails (provider error). Turn 2 injects a fresh user message:
+        // the wire messages must place an assistant placeholder between the two
+        // user messages, never `[user, user]` (contract 099).
+        let (cwd, _guard) = temp_cwd();
+        let inner = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("recovered"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]],
+        ));
+        let provider = Arc::new(FailOnceProvider {
+            inner,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("first question").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("turn 1 fails");
+        // Turn 2: inject a second user message and run it.
+        loop_.inject("second question").expect("injects again");
+        let _ = loop_.run_turn().await.expect("turn 2 succeeds");
+        let messages = loop_.messages();
+        // No `[user, user]` adjacency anywhere in the conversation.
+        assert_eq!(
+            same_role_adjacency(messages),
+            0,
+            "no consecutive same-role messages: {messages:?}"
+        );
+        // The assistant placeholder between the two user turns carries the
+        // failure description.
+        let first_user = messages
+            .iter()
+            .position(|m| m.role == "user" && m.content.as_deref() == Some("first question"))
+            .expect("first user message");
+        let second_user = messages
+            .iter()
+            .position(|m| m.role == "user" && m.content.as_deref() == Some("second question"))
+            .expect("second user message");
+        let between = &messages[first_user + 1..second_user];
+        assert!(
+            between.iter().any(|m| m.role == "assistant"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("[assistant error:"))),
+            "an assistant error placeholder sits between the two user turns: {between:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_response_injects_assistant() {
+        // An empty provider stream (no text, no tool calls) is a failure too:
+        // it must also inject the assistant placeholder (contract 099).
+        let (cwd, _guard) = temp_cwd();
+        // A provider whose single response is empty -> EmptyResponse.
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("empty response fails");
+        assert!(matches!(err, super::LoopError::EmptyResponse));
+        let last = loop_.messages().last().expect("a message exists");
+        assert_eq!(last.role, "assistant");
+        assert!(
+            last.content
+                .as_deref()
+                .is_some_and(|c| c.contains("[assistant error:")),
+            "empty response injects the placeholder: {last:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exhausted_iterations_injects_assistant() {
+        // A provider that always requests a tool call drives the turn to
+        // ToolIterationsExhausted; the placeholder is injected so the next
+        // user message is not orphaned (contract 099).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            // Every phase re-requests the read tool: the iteration budget is
+            // exhausted before any final text.
+            vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS + 1],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("loop forever").expect("injects");
+        let err = loop_.run_turn().await.expect_err("iterations exhausted");
+        assert!(matches!(err, super::LoopError::ToolIterationsExhausted));
+        let last = loop_.messages().last().expect("a message exists");
+        assert_eq!(last.role, "assistant");
+        assert!(
+            last.content
+                .as_deref()
+                .is_some_and(|c| c.contains("[assistant error:")),
+            "exhaustion injects the placeholder: {last:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_and_timeout_do_not_inject_assistant() {
+        // Cancel and whole-turn timeout do NOT inject the placeholder: the
+        // drive_turn future is dropped before the injection point (contract
+        // 099 guard). The store must not gain a spurious assistant turn.
+        let (cwd, _guard) = temp_cwd();
+        // A provider that hangs longer than the whole-turn timeout.
+        let provider = Arc::new(
+            super::ScriptedProvider::new("deepseek-v4-flash", vec![vec![text_chunk("late")]])
+                .with_delay(std::time::Duration::from_millis(200)),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_turn_timeout(std::time::Duration::from_millis(30));
+        loop_.inject("go").expect("injects");
+        let err = loop_.run_turn().await.expect_err("whole-turn timeout");
+        assert!(matches!(err, super::LoopError::TimedOut));
+        // The store holds ONLY the user message: no assistant placeholder.
+        let assistant_count = loop_
+            .messages()
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .count();
+        assert_eq!(
+            assistant_count, 0,
+            "timeout must not inject an assistant placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_injected_assistant_marked_sent() {
+        // The injected placeholder is marked sent (contract 005 immutability):
+        // it enters the next request's frozen wire prefix and cannot be
+        // mutated afterward.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::failing(
+            "deepseek-v4-flash",
+            "boom",
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("provider fails");
+        let index = loop_.messages().len() - 1;
+        // Mutating the injected (sent) assistant message is rejected.
+        let result = loop_.try_mutate_message(index, "rewrite".to_owned());
+        assert!(
+            result.is_err(),
+            "an injected placeholder is frozen (marked sent)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failure_after_assistant_text_no_placeholder() {
+        // The dedup is ROLE-based (contract 107): a trailing assistant
+        // message of ANY kind already satisfies role alternation, so a
+        // failure must not stack a second assistant after it. Constructs the
+        // trailing plain-text reply directly (the shape a run_turn-without-
+        // fresh-injection would leave), then re-invokes the injector.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::failing(
+            "deepseek-v4-flash",
+            "boom",
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_.messages.push(shadow_provider::ChatMessage::text(
+            "assistant",
+            "previous reply",
+        ));
+        loop_.messages.mark_sent();
+        let before = loop_.messages().len();
+        loop_.inject_assistant_failure_placeholder(&super::LoopError::Provider(
+            shadow_provider::ProviderError::Upstream {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        ));
+        assert_eq!(
+            loop_.messages().len(),
+            before,
+            "no placeholder appended after an assistant text tail"
+        );
+        assert_eq!(
+            loop_.messages().last().and_then(|m| m.content.as_deref()),
+            Some("previous reply"),
+            "the assistant tail is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failure_after_assistant_tool_calls_no_placeholder() {
+        // Same role-based guard for a trailing `assistant_tool_calls`
+        // announcement (the shape a timeout-dropped tool-execution segment
+        // leaves before the next turn's prune) (contract 107).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::failing(
+            "deepseek-v4-flash",
+            "boom",
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::assistant_tool_calls(
+                None,
+                vec![shadow_provider::ToolCall {
+                    id: "c1".to_owned(),
+                    r#type: "function".to_owned(),
+                    function: shadow_provider::ToolCallFunction {
+                        name: "read".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }],
+            ));
+        loop_.messages.mark_sent();
+        let before = loop_.messages().len();
+        loop_.inject_assistant_failure_placeholder(&super::LoopError::Provider(
+            shadow_provider::ProviderError::Upstream {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        ));
+        assert_eq!(
+            loop_.messages().len(),
+            before,
+            "no placeholder appended after an assistant_tool_calls tail"
+        );
+        assert_eq!(
+            loop_.messages().last().map(|m| m.role.as_str()),
+            Some("assistant"),
+            "the tail stays assistant"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failure_injection_deduplicated() {
+        // Repeated failure rounds never stack two identical assistant
+        // placeholders back to back (defensive dedup, contract 099): even a
+        // re-injection attempt for the same error collapses to one message.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::failing(
+            "deepseek-v4-flash",
+            "boom",
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        let _ = loop_.run_turn().await.expect_err("provider fails");
+        // Directly re-invoke the placeholder injector with the same error:
+        // the dedup guard must refuse the duplicate.
+        let before = loop_.messages().len();
+        loop_.inject_assistant_failure_placeholder(&super::LoopError::Provider(
+            shadow_provider::ProviderError::Upstream {
+                status: 500,
+                message: "boom".to_owned(),
+            },
+        ));
+        assert_eq!(
+            loop_.messages().len(),
+            before,
+            "a duplicate placeholder for the same error is not appended"
+        );
+    }
+
+    // --- shadow-102: production compaction drivers fire at the turn start ---
+
+    /// An adjustable clock so micro-compaction's idle window can be crossed in
+    /// a deterministic test.
+    #[derive(Debug)]
+    struct AdjustableClock {
+        instant: std::sync::Mutex<DateTime<Utc>>,
+    }
+
+    impl AdjustableClock {
+        fn new(instant: DateTime<Utc>) -> Self {
+            Self {
+                instant: std::sync::Mutex::new(instant),
+            }
+        }
+        fn advance(&self, by: chrono::Duration) {
+            let mut guard = self.instant.lock().expect("clock lock");
+            *guard += by;
+        }
+    }
+
+    impl super::Clock for AdjustableClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.instant.lock().expect("clock lock")
+        }
+    }
+
+    /// Builds a loop wired with a truncating compactor over a SMALL context
+    /// window so the auto-compaction threshold is reachable in a test. The
+    /// provider repeats a fixed text answer so multi-turn tests never run out
+    /// of scripted responses.
+    fn loop_with_compactor(
+        cwd: std::path::PathBuf,
+        window: u64,
+        clock: Arc<dyn super::Clock>,
+    ) -> AgentLoop {
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    },
+                ];
+                64
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        // The compactor shares the SAME test clock as the loop: the idle
+        // window check (`time_based_applies`) reads the COMPACTOR's clock, so
+        // a SystemClock default here would make the advance decorative
+        // (contract 111 clock-injection-through-composition).
+        let compactor = Arc::new(
+            crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(window),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )
+            .with_clock(Arc::clone(&clock)),
+        );
+        AgentLoop::new(provider, registry, context)
+            .with_clock(clock)
+            .with_compactor(compactor, crate::compaction::FileState::default(), None)
+    }
+
+    /// Builds a loop over a caller-supplied compactor, returning both so a test
+    /// can hold the compactor's mutex to force the Busy path (contract 102).
+    fn loop_sharing_compactor(
+        cwd: std::path::PathBuf,
+        compactor: Arc<crate::compaction::Compactor>,
+    ) -> AgentLoop {
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    },
+                ];
+                64
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        AgentLoop::new(provider, registry, context).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_busy_skips_not_aborts() {
+        // A Busy compactor mutex (a concurrent round holds it) makes the
+        // auto-compaction trigger best-effort SKIP, not abort: the turn
+        // continues to the provider and succeeds (contract 102).
+        let (cwd, _guard) = temp_cwd();
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(4_000),
+            Arc::new(crate::compaction::TruncatingGenerator),
+        ));
+        let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        // Hold the compaction mutex so the turn's auto-compaction is Busy.
+        let _hold = compactor.lock_for_test();
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("busy compactor does not abort the turn");
+        // No compaction ran (Busy), and the provider turn still completed.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "busy mutex skips compaction (no Compaction event): {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::TextDelta { .. })),
+            "the provider turn still ran to completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_fires_in_turn() {
+        // An over-threshold session with a wired compactor: the turn start
+        // drives one compaction round, replacing the messages with the summary
+        // and emitting a Compaction event (contract 102). Without the driver
+        // this only happened via the explicit `/compact` path.
+        let (cwd, _guard) = temp_cwd();
+        // A tiny window so a handful of long messages cross the threshold.
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        // Fill the store past the threshold with large user turns.
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        let before = crate::compaction::estimate_tokens_messages(loop_.messages());
+        // A fresh prompt for the round (unsent): the round compacts the sent
+        // prefix and must preserve it as the final user turn (contract 104).
+        loop_.inject("final prompt").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let after = crate::compaction::estimate_tokens_messages(loop_.messages());
+        assert!(
+            after < before,
+            "auto-compaction shrank the context ({after} < {before})"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { reason, .. } if reason == "threshold"
+            )),
+            "a threshold Compaction event is emitted: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_once_per_turn() {
+        // Even when the post-compaction summary could still be large, the turn
+        // runs at most ONE auto-compaction round — never an unbounded loop
+        // (contract 102).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let compaction_rounds = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+            .count();
+        assert_eq!(
+            compaction_rounds, 1,
+            "at most one compaction round per turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_fires_in_turn() {
+        // An idle gap past TIME_BASED_IDLE triggers time-based
+        // micro-compaction at the turn start, dropping stale turn tails while
+        // keeping the latest exchange (contract 027/102). The clock is shared
+        // between the loop and the compactor, so the idle window is real: an
+        // un-advanced clock does NOT trigger, the advanced one does (contract
+        // 111 clock-injection-through-composition).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let mut loop_ = loop_with_compactor(cwd, 200_000, clock_trait);
+        // One exchange lands an assistant timestamp at `base`.
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("first turn");
+        let before = loop_.messages().len();
+        // Within the idle window (clock NOT advanced): no micro-compaction.
+        loop_.inject("still fresh").expect("injects again");
+        let fresh_events = loop_.run_turn().await.expect("fresh turn");
+        assert!(
+            !fresh_events.iter().any(
+                |e| matches!(&e.kind, EventKind::Compaction { strategy, .. } if strategy == "micro")
+            ),
+            "no micro-compaction inside the idle window: {fresh_events:?}"
+        );
+        // Cross the 30-minute idle threshold, then run another turn.
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("after idle").expect("injects again");
+        let events = loop_.run_turn().await.expect("second turn");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy == "micro"
+            )),
+            "time-based micro-compaction fired at the turn start: {events:?}"
+        );
+        // Micro-compaction dropped stale tails; the store did not grow by the
+        // full un-compacted amount.
+        assert!(loop_.messages().len() <= before + 2);
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_short_circuits_auto() {
+        // When micro-compaction fires (Some), the threshold round does NOT also
+        // run in the same turn — the order is micro-first, short-circuit
+        // (contract 102). Even over-threshold, only the micro round appears.
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        // Tiny window so the over-threshold condition ALSO holds.
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let mut loop_ = loop_with_compactor(cwd, 25_000, clock_trait);
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        // Force an assistant timestamp, then cross the idle threshold.
+        let _ = loop_.run_turn().await.expect("a turn");
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("after idle").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let micro = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::Compaction { strategy, .. } if strategy == "micro"))
+            .count();
+        let threshold = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::Compaction { strategy, .. } if strategy != "micro"))
+            .count();
+        assert_eq!(micro, 1, "micro-compaction fired");
+        assert_eq!(threshold, 0, "micro short-circuited the threshold round");
+    }
+
+    #[test]
+    fn test_micro_compaction_clock_injected_guard() {
+        // Structural guard (contract 111): the compactor test helper shares
+        // the loop's clock — a SystemClock default in the compactor makes the
+        // 30-minute idle window decorative (the real-clock skew triggers
+        // unconditionally). Reverting the `with_clock` wiring makes this red.
+        let source = include_str!("mod.rs");
+        assert!(
+            source.contains("with_clock(Arc::clone(&clock))"),
+            "the compactor shares the loop's test clock"
+        );
+        assert!(
+            source.contains(".with_clock(clock)"),
+            "the loop uses the same clock"
+        );
+    }
+
+    // --- shadow-104: a compaction round must preserve the just-injected
+    // unsent user message as the final turn of the round — never fold it into
+    // the summary (the truncating generator keeps the OLDEST prefix, cutting
+    // the tail prompt) and never leave the request without a user message (a
+    // system-only request is a hard 400 on the Messages API). ---
+
+    /// A provider that records every request's messages and replies with a
+    /// fixed text, so tests can assert the exact request shape a turn sent
+    /// (contract 104 request-shape guard).
+    #[derive(Debug, Default)]
+    struct RequestCapturingProvider {
+        requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
+    }
+
+    impl Provider for RequestCapturingProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                std::sync::OnceLock::new();
+            CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+        }
+
+        fn model(&self) -> &'static str {
+            "capture-model"
+        }
+
+        fn name(&self) -> &'static str {
+            "capturing"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(request.messages);
+            Box::pin(async move {
+                let chunks = vec![
+                    Ok(ProviderChunk::Text {
+                        text: "answer".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    }),
+                ];
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+
+    /// Builds a loop over a capturing provider with a caller-supplied clock
+    /// and window, returning both so a test can assert the request shape.
+    fn loop_with_capture(
+        cwd: std::path::PathBuf,
+        window: u64,
+        clock: Arc<dyn super::Clock>,
+    ) -> (AgentLoop, Arc<RequestCapturingProvider>) {
+        let provider = Arc::new(RequestCapturingProvider::default());
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let compactor = Arc::new(
+            crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(window),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )
+            .with_clock(Arc::clone(&clock)),
+        );
+        (
+            AgentLoop::new(
+                Arc::clone(&provider) as Arc<dyn Provider>,
+                registry,
+                context,
+            )
+            .with_clock(clock)
+            .with_compactor(compactor, crate::compaction::FileState::default(), None),
+            provider,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_preserves_unsent_user_prompt() {
+        // An over-threshold session with a fresh user prompt injected for the
+        // turn: the auto-compaction round must NOT swallow it — the request
+        // ends on that user message, and the round still fired (contract
+        // 104).
+        let (mut loop_, provider) =
+            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        loop_.inject("fresh prompt").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { reason, .. } if reason == "threshold"
+            )),
+            "an auto-compaction round fired: {events:?}"
+        );
+        let requests = provider.requests.lock().expect("requests lock");
+        let last = requests.last().expect("a request was sent");
+        assert!(!last.is_empty(), "the request messages are non-empty");
+        let last_message = last.last().expect("last message");
+        assert_eq!(last_message.role, "user", "the request ends on a user turn");
+        assert!(
+            last_message
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("fresh prompt")),
+            "the fresh prompt survives as the final user turn: {last:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_unsent_never_in_summary() {
+        // The unsent prompt must never be folded into the compacted summary
+        // (a truncating prefix cut would drop it entirely) — it survives only
+        // as the final user turn (contract 104).
+        let (mut loop_, provider) =
+            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        loop_.inject("SECRET_UNSENT_PROMPT").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn succeeds");
+        let requests = provider.requests.lock().expect("requests lock");
+        let last = requests.last().expect("a request was sent");
+        for message in last {
+            if message.role == "system" {
+                assert!(
+                    !message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("SECRET_UNSENT_PROMPT")),
+                    "the unsent prompt is not folded into the summary"
+                );
+            }
+        }
+        assert_eq!(
+            last.last().and_then(|m| m.content.as_deref()),
+            Some("SECRET_UNSENT_PROMPT"),
+            "the prompt survives as the final user turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_keeps_unsent_user() {
+        // A time-based micro round over an idle session must keep the
+        // just-injected unsent user message as the final message (contract
+        // 104).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("first turn");
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("keep me").expect("injects");
+        let events = loop_.run_turn().await.expect("second turn");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy == "micro"
+            )),
+            "micro-compaction fired: {events:?}"
+        );
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref() == Some("keep me")),
+            "the unsent user message survives the micro round"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_busy_keeps_unsent_user() {
+        // A Busy compactor skips the round — the unsent prompt is untouched
+        // and the provider turn still runs (contract 104 exception path).
+        let (cwd, _guard) = temp_cwd();
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(4_000),
+            Arc::new(crate::compaction::TruncatingGenerator),
+        ));
+        let mut loop_ = loop_sharing_compactor(cwd, Arc::clone(&compactor));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        loop_.inject("busy prompt").expect("injects");
+        let _hold = compactor.lock_for_test();
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("busy compactor does not abort the turn");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "busy mutex skips compaction"
+        );
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref() == Some("busy prompt")),
+            "the unsent prompt survives the skipped round"
+        );
+    }
+
+    #[test]
+    fn test_end_to_end_anthropic_nonempty_messages_after_compact() {
+        // A compacted message list (summary + preserved user turn) must map
+        // to a NON-EMPTY `messages` array ending on a user message in the
+        // Anthropic adapter — the system-only shape that a swallowed prompt
+        // would produce is a hard 400 (contract 104 request-shape guard).
+        let provider = shadow_provider::anthropic::AnthropicProvider::new(
+            shadow_provider::anthropic::AnthropicConfig::claude_sonnet(),
+        );
+        let messages = vec![
+            ChatMessage::text("system", "[compacted session summary]\n..."),
+            ChatMessage::text("user", "fresh prompt"),
+        ];
+        let request = ChatRequest {
+            model: "claude-sonnet-5".to_owned(),
+            messages,
+            tools: None,
+            max_tokens: None,
+            stream: true,
+        };
+        let body = provider.build_body(
+            &request,
+            shadow_provider::anthropic::CacheControlOptions::default(),
+        );
+        let wire = body["messages"].as_array().expect("messages array");
+        assert!(!wire.is_empty(), "compacted request messages are non-empty");
+        assert_eq!(
+            wire.last()
+                .and_then(|m| m.get("role"))
+                .and_then(serde_json::Value::as_str),
+            Some("user"),
+            "the request ends on a user message"
+        );
+    }
+
+    // --- shadow-106: a compaction event is an ordinary member of the turn
+    // stream — its seq comes from the stream's own allocation (never a
+    // fixed value), its turn id from the dedicated `compact-<n>` family,
+    // and a micro round's reason is "time" (contract 038/075/106). ---
+
+    #[tokio::test]
+    async fn test_auto_compaction_event_identity() {
+        // The auto-compaction round's event: dedicated turn-id family,
+        // contiguous stream seqs (no collision with TurnStarted), and the
+        // threshold reason (contract 106).
+        let (mut loop_, _provider) =
+            loop_with_capture(std::env::temp_dir(), 25_000, Arc::new(SystemClock));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let compaction = events
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+            .expect("a compaction event");
+        assert!(
+            compaction.turn_id.starts_with("compact-"),
+            "dedicated turn-id family: {}",
+            compaction.turn_id
+        );
+        let mut seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        seqs.sort_unstable();
+        let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+        assert_eq!(seqs, expected, "contiguous seq allocation: {seqs:?}");
+        assert!(
+            matches!(&compaction.kind, EventKind::Compaction { reason, .. } if reason == "threshold"),
+            "auto round reason is threshold"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_event_reason_time() {
+        // A time-based micro round carries reason "time" and the dedicated
+        // turn-id family (contract 106).
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("first turn");
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("after idle").expect("injects");
+        let events = loop_.run_turn().await.expect("second turn");
+        let compaction = events
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+            .expect("a compaction event");
+        assert!(
+            matches!(
+                &compaction.kind,
+                EventKind::Compaction { strategy, reason, .. }
+                    if strategy == "micro" && reason == "time"
+            ),
+            "micro round is strategy=micro reason=time: {compaction:?}"
+        );
+        assert!(compaction.turn_id.starts_with("compact-"));
+    }
+
+    #[tokio::test]
+    async fn test_compact_session_manual_reason_unchanged() {
+        // The explicit /compact round keeps its manual reason and dedicated
+        // turn-id family; its returned stream allocates seq from an empty
+        // stream (contract 106 zero-regression).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 200_000, Arc::new(SystemClock));
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("a turn");
+        let compactor = Arc::new(
+            crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(200_000),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )
+            .with_clock(Arc::new(SystemClock)),
+        );
+        let events = loop_
+            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .await
+            .expect("compact session");
+        let event = events.first().expect("one event");
+        assert_eq!(event.seq, 1, "first event of the returned stream");
+        assert!(event.turn_id.starts_with("compact-"));
+        assert!(
+            matches!(&event.kind, EventKind::Compaction { reason, .. } if reason == "manual"),
+            "explicit round reason is manual"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_without_session_dir_still_wires() {
+        // The core assembly builds a fully-wired loop even with no session
+        // directory: the subagent runner and the compactor are attached, the
+        // compaction inputs stay defaulted (None summary path / empty file
+        // state), and the loop still runs a turn (contract 110 degrade path).
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("answer"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = crate::subagent::wire_runtime_capabilities(provider, registry, &context);
+        assert!(
+            agent.context.subagent.is_some(),
+            "the task runner is attached"
+        );
+        assert!(agent.compactor.is_some(), "the compactor is attached");
+        assert!(
+            agent.session_summary_path.is_none(),
+            "no session directory -> None summary path"
+        );
+        agent.inject("go").expect("injects");
+        let _ = agent.run_turn().await.expect("the loop still runs a turn");
+    }
+
+    // --- shadow-096: the Anthropic tool wire is translated end-to-end from
+    // the core's OpenAI-shaped registry schema, never forwarded verbatim. ---
+
+    #[test]
+    fn test_end_to_end_anthropic_wire_tools() {
+        // The full chain: ToolRegistry::schema() (OpenAI shape) -> the request
+        // tools -> Anthropic build_body. Every tool on the wire must be
+        // Anthropic-shaped (`{name, input_schema}`), never carrying the OpenAI
+        // `{type,function}` wrapper (contract 096 end-to-end guard).
+        let registry = builtin_registry();
+        let schema = registry.schema();
+        assert!(
+            schema.iter().all(|t| t.get("function").is_some()),
+            "the core schema is the OpenAI production shape"
+        );
+        let request = ChatRequest {
+            model: "claude-sonnet-5".to_owned(),
+            messages: vec![
+                ChatMessage::text("system", "You are shadow.\nCore instructions."),
+                ChatMessage::text("user", "hello"),
+            ],
+            tools: Some(schema),
+            max_tokens: None,
+            stream: true,
+        };
+        let provider = shadow_provider::anthropic::AnthropicProvider::new(
+            shadow_provider::anthropic::AnthropicConfig::claude_sonnet(),
+        );
+        let body = provider.build_body(
+            &request,
+            shadow_provider::anthropic::CacheControlOptions::default(),
+        );
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("\"type\":\"function\""),
+            "no OpenAI function wrapper reaches the Messages API tools array: {serialized}"
+        );
+        let tools = body["tools"].as_array().expect("tool table on the wire");
+        assert!(!tools.is_empty(), "the registry tools are on the wire");
+        for tool in tools {
+            assert!(
+                tool.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|n| !n.is_empty()),
+                "each tool has a non-empty top-level name: {tool}"
+            );
+            assert!(
+                tool.get("input_schema")
+                    .is_some_and(serde_json::Value::is_object),
+                "each tool has an object input_schema: {tool}"
+            );
+        }
     }
     // --- shadow-068: request-body memoization and error-only last_events ---
 

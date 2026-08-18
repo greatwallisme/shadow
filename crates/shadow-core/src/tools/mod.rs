@@ -167,7 +167,7 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
 }
 
 /// Shared context handed to every tool invocation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub spill_dir: PathBuf,

@@ -384,7 +384,7 @@ impl Provider for OpenAIProvider {
                             // 404) is not a capacity failure and must not
                             // open the circuit (same discipline as DeepSeek /
                             // contract 045: only network / 5xx / 429 count).
-                            if !is_permanent_client_error(&e) {
+                            if !crate::backoff::is_permanent_client_error(&e) {
                                 self.record_failure();
                             }
                             return Err(e);
@@ -394,16 +394,6 @@ impl Provider for OpenAIProvider {
             }
         })
     }
-}
-
-/// True when the error is a permanent client error a retry or the circuit
-/// breaker can never fix (auth, invalid request, non-5xx upstream status).
-fn is_permanent_client_error(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Auth(_))
-        || matches!(
-            error,
-            ProviderError::Upstream { status, .. } if (400..500).contains(status)
-        )
 }
 
 /// Builds a stable, model-scoped `prompt_cache_key` clamped to 64 characters.
