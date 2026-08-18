@@ -793,23 +793,28 @@ impl AgentLoop {
     /// `[user q1, user q2]`, and the prune removes the orphan WITHOUT
     /// restoring the alternation the Anthropic Messages API requires.
     /// A `[user, user]` gap gets an assistant gap-filler between the two
-    /// turns; an `[assistant, assistant]` gap drops the later member when it
-    /// is unsent (a timeout remnant whose tool calls the prune already
-    /// cleared — the earlier assistant anchors the turn, so no content is
+    /// turns; an `[assistant, assistant]` run drops every later member that
+    /// is unsent (timeout remnants whose tool calls the prune already
+    /// cleared — the first assistant anchors the turn, so no content is
     /// lost). The sent boundary moves with the repair: a gap-filler inserted
     /// below the boundary joins the frozen prefix while the live unsent
     /// prompt stays unsent, so a compaction round still preserves it
     /// (contract 104).
     fn ensure_role_alternation(&mut self) {
-        let original = self.messages.get().to_vec();
+        // The repair is rare: scan the BORROW first so the common
+        // (alternating) store never pays a full deep copy — the copy is only
+        // made when a same-role pair actually exists (contract 112; a
+        // per-turn unconditional clone would re-introduce the R8-confirmed
+        // full-store copy class).
         let sent = self.messages.sent_count();
-        let needs_repair = original.windows(2).any(|pair| {
+        let needs_repair = self.messages.get().windows(2).any(|pair| {
             let role = pair[0].role.as_str();
             matches!(role, "user" | "assistant") && pair[0].role == pair[1].role
         });
         if !needs_repair {
             return;
         }
+        let original = self.messages.get().to_vec();
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
         let mut index = 0usize;
@@ -822,7 +827,9 @@ impl AgentLoop {
                 // the two turns. When the pair straddles the sent boundary
                 // (the common production shape — earlier exchanges frozen,
                 // the fresh prompt unsent), the filler joins the frozen
-                // prefix while the live prompt stays unsent.
+                // prefix while the live prompt stays unsent. Inserting a
+                // filler breaks the run, so longer `[user, user, ...]`
+                // chains converge pair by pair.
                 rebuilt.push(original[index].clone());
                 if index < sent {
                     new_sent += 1;
@@ -834,19 +841,25 @@ impl AgentLoop {
                 index += 1;
                 continue;
             }
-            if is_same_role_pair && index + 1 >= sent {
-                // An `[assistant, assistant]` gap: the later member is an
-                // unsent timeout remnant whose tool calls the prune already
-                // cleared; the earlier assistant anchors the turn, so
-                // dropping the remnant restores alternation without losing
-                // content (contract 112). A frozen pair stays untouched — it
-                // cannot be repaired without fabrication and is unreachable
-                // from the turn paths.
+            if is_same_role_pair && original[index].role == "assistant" {
+                // An `[assistant, assistant, ...]` run: the first member
+                // anchors the turn; every later member that is unsent is a
+                // timeout remnant (the prune already cleared its calls) and
+                // is culled so the run CONVERGES to one assistant — the
+                // request always alternates, for any run length (contract
+                // 112). Members below the sent boundary are frozen and stay
+                // untouched.
                 rebuilt.push(original[index].clone());
                 if index < sent {
                     new_sent += 1;
                 }
-                index += 2;
+                while index + 1 < original.len()
+                    && original[index + 1].role == "assistant"
+                    && index + 1 >= sent
+                {
+                    index += 1;
+                }
+                index += 1;
                 continue;
             }
             rebuilt.push(original[index].clone());
@@ -3873,6 +3886,76 @@ mod tests {
             last.last().and_then(|m| m.content.as_deref()),
             Some("second question"),
             "the fresh prompt rides the request as the final user turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_assistant_run_converges_to_one() {
+        // A run of 3+ unsent assistant remnants converges to ONE assistant:
+        // culling only the middle member of a longer run would leave a fresh
+        // adjacency (contract 112 repair convergence). Defensive-branch
+        // probe: the shape is a broken-session remnant, not a turn-path
+        // trigger shape.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(RequestCapturingProvider::default());
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        );
+        loop_.inject("go").expect("injects");
+        loop_.messages.mark_sent();
+        for i in 0..3 {
+            loop_.messages.push(shadow_provider::ChatMessage::text(
+                "assistant",
+                format!("remnant {i}"),
+            ));
+        }
+        loop_.inject("follow up").expect("injects again");
+        let _ = loop_.run_turn().await.expect("turn succeeds");
+        let messages = loop_.messages();
+        assert_eq!(
+            same_role_adjacency(messages),
+            0,
+            "the assistant run converged: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.as_deref() == Some("remnant 1")
+                    || m.content.as_deref() == Some("remnant 2"))
+                .count(),
+            0,
+            "only the anchoring assistant survives: {messages:?}"
+        );
+        let requests = provider.requests.lock().expect("requests lock");
+        let last = requests.last().expect("a request was sent");
+        assert_eq!(
+            same_role_adjacency(last),
+            0,
+            "the wire request alternates: {last:?}"
+        );
+    }
+
+    #[test]
+    fn test_alternation_scan_precedes_copy() {
+        // The alternation repair scans the BORROW before copying the store:
+        // an unconditional full-store deep copy on every turn would
+        // re-introduce the per-turn copy class the R8 review confirmed for
+        // compact_for_turn (contract 112 efficiency guard). Reverting the
+        // ordering makes this red.
+        let source = include_str!("mod.rs");
+        let repair = source
+            .split("fn ensure_role_alternation")
+            .nth(1)
+            .unwrap_or_default();
+        let scan = repair.find("needs_repair = self.messages.get().windows(2)");
+        let copy = repair.find("let original = self.messages.get().to_vec();");
+        assert!(
+            scan.is_some_and(|s| copy.is_some_and(|c| s < c)),
+            "the borrow scan precedes the store copy"
         );
     }
 

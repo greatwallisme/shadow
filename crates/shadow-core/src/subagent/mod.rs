@@ -306,10 +306,18 @@ impl SubagentRuntime {
                     // text deltas (every phase requests a tool): the
                     // exhaustion is a soft completion — the child's product
                     // is its tool results, which the fallback below
-                    // aggregates into the parent context (contract 113). Any
+                    // aggregates into the parent context (contract 113). The
+                    // exhausted turn's terminal Error event is NOT replayed:
+                    // the soft completion reports ok=true, and an Error
+                    // event in the parent stream would contradict it. Any
                     // other failure aborts the child.
                     if matches!(error, LoopError::ToolIterationsExhausted) && !saw_text_delta {
-                        let mut tail = child.last_events().to_vec();
+                        let mut tail: Vec<Event> = child
+                            .last_events()
+                            .iter()
+                            .filter(|e| !matches!(&e.kind, EventKind::Error { .. }))
+                            .cloned()
+                            .collect();
                         budget.cap_events(&mut tail);
                         events.extend(tail);
                         break;
