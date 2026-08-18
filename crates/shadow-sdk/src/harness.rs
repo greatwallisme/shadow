@@ -36,25 +36,29 @@ pub struct AgentHarness {
 impl AgentHarness {
     /// Builds a harness over a provider, tool registry and shared context.
     ///
-    /// The context is used as-is; embedders build it with
-    /// [`crate::gated_context`] (or attach their own gate via
+    /// The caller's context seeds the execution context; embedders build it
+    /// with [`crate::gated_context`] (or attach their own gate via
     /// [`ToolContext::with_permission`]) so state-changing tools run
     /// through the shared permission pipeline (contract 032). The harness
-    /// itself holds the context immutably, so the gate must be chosen at
+    /// holds the context immutably, so the gate must be chosen at
     /// construction.
     ///
     /// The agent is assembled through the SINGLE core assembly point
     /// ([`shadow_core::subagent::wire_runtime_capabilities`]): the subagent
     /// `task` runner and the compaction driver reach the SDK surface the same
     /// way they reach the CLI — a bare `AgentLoop::new` here would leave the
-    /// task tool `SubagentUnavailable` (contract 110).
+    /// task tool `SubagentUnavailable` (contract 110). The harness holds the
+    /// WIRED context that assembly returns (the clone whose `subagent` slot
+    /// the runner fills), so [`Self::context`] reports the execution context,
+    /// never the pre-wiring one (contract 118).
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,
         registry: Arc<ToolRegistry>,
-        context: Arc<ToolContext>,
+        context: &Arc<ToolContext>,
     ) -> Self {
-        let agent = shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
+        let (agent, context) =
+            shadow_core::subagent::wire_runtime_capabilities(provider, registry, context);
         Self {
             agent,
             context,
@@ -173,7 +177,7 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let mut harness = AgentHarness::new(provider, registry, Arc::clone(&context));
+        let mut harness = AgentHarness::new(provider, registry, &context);
         harness.inject("hello").expect("injects");
         let events = harness.start().await.expect("turn runs");
         assert!(
@@ -181,6 +185,27 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
             "the turn produced a reply"
+        );
+    }
+
+    #[test]
+    fn test_sdk_harness_context_matches_execution() {
+        // The harness holds the WIRED execution context (the clone whose
+        // `subagent` slot the task runner fills): `context()` never reports
+        // the pre-wiring context, so an embedder inspecting the context sees
+        // exactly what the loop runs with (contract 118).
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let harness = AgentHarness::new(provider, registry, &context);
+        assert!(
+            harness.context().subagent.is_some(),
+            "the harness context carries the wired subagent runner"
         );
     }
 }

@@ -484,34 +484,27 @@ pub(crate) fn session_summary_path_for(session_id: &str) -> std::path::PathBuf {
 }
 
 /// Attaches the compaction round inputs once the session identity is known
-/// (contract 110): `file_state` rebuilt from the session's persisted events
-/// (spilled tool results) and the session summary path when the disk summary
-/// exists. The agent itself was assembled by
+/// (contract 110): `file_state` rebuilt from the session's events (spilled
+/// tool results) and the session summary path when the disk summary exists.
+/// The agent itself was assembled by
 /// [`shadow_core::subagent::wire_runtime_capabilities`] (the single core
-/// assembly point shared with the SDK).
-/// Attaches the compaction inputs when a session resolved (contract 110).
+/// assembly point shared with the SDK). The events come from the resolve
+/// path's SINGLE load — never a second `store.load` for the same session
+/// (contract 118).
 fn attach_resolved_compaction_inputs(
     agent: &mut AgentLoop,
-    store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
+    events: Option<&[Event]>,
 ) {
-    if let Some(sid) = session_id {
-        attach_compaction_inputs(agent, store, sid);
+    if let (Some(sid), Some(events)) = (session_id, events) {
+        attach_compaction_inputs(agent, sid, events);
     }
 }
 
-pub(crate) fn attach_compaction_inputs(
-    agent: &mut AgentLoop,
-    store: &shadow_rollout::SessionStore,
-    session_id: &str,
-) {
-    let events = store
-        .load(session_id)
-        .map(|session| session.events)
-        .unwrap_or_default();
+pub(crate) fn attach_compaction_inputs(agent: &mut AgentLoop, session_id: &str, events: &[Event]) {
     let summary_path = session_summary_path_for(session_id);
     agent.set_compaction_inputs(
-        shadow_core::compaction::file_state_from_events(&events),
+        shadow_core::compaction::file_state_from_events(events),
         summary_path.exists().then_some(summary_path),
     );
 }
@@ -563,9 +556,12 @@ async fn sandbox_or_exit(
     }
 }
 
-/// Resolves the session id for a run: resume an existing session or create
-/// a fresh one. Persistence is best-effort — a read-only cwd downgrades to
-/// running without persistence instead of failing the turn.
+/// Resolves the session identity for a run: resume an existing session or
+/// create a fresh one. Persistence is best-effort — a read-only cwd
+/// downgrades to running without persistence instead of failing the turn.
+/// The loaded events ride along (empty for a fresh session) so the
+/// compaction-input attach reuses this SINGLE load instead of a second
+/// `store.load` (contract 118).
 fn resolve_session(
     store: &shadow_rollout::SessionStore,
     agent: &mut AgentLoop,
@@ -573,12 +569,18 @@ fn resolve_session(
     resume: Option<&String>,
     persisted: &mut bool,
     json: bool,
-) -> Option<String> {
+) -> Option<(String, Vec<Event>)> {
     match resume {
         Some(id) => match seed_from_session(agent, id) {
             Ok(loaded) => {
                 agent.set_turn_counter(loaded.last_turn);
-                Some(id.clone())
+                // Seed the compaction counter from the same loaded stream: a
+                // continued session must never reuse a `compact-N` id a
+                // previous run recorded (contract 117).
+                agent.set_compact_counter(shadow_core::compaction::last_compact_index(
+                    &loaded.events,
+                ));
+                Some((id.clone(), loaded.events))
             }
             Err(e) => {
                 if json {
@@ -596,7 +598,7 @@ fn resolve_session(
             }
         },
         None => match store.create(provider_model) {
-            Ok(id) => Some(id),
+            Ok(id) => Some((id, Vec::new())),
             Err(e) => {
                 *persisted = false;
                 err_out(format!(
@@ -694,7 +696,7 @@ pub async fn run(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = gated_context(cwd, no_approve, mode, rules, sandbox);
-    let mut agent = shadow_core::subagent::wire_runtime_capabilities(
+    let (mut agent, _wired_context) = shadow_core::subagent::wire_runtime_capabilities(
         Arc::clone(&provider),
         registry,
         &Arc::new(context),
@@ -702,7 +704,7 @@ pub async fn run(
     apply_project_instructions(&mut agent, config.as_ref());
     let store = session_store();
     let mut persisted = true;
-    let session_id = resolve_session(
+    let resolved = resolve_session(
         &store,
         &mut agent,
         provider.model(),
@@ -710,12 +712,16 @@ pub async fn run(
         &mut persisted,
         json,
     );
+    let (session_id, session_events) = match resolved {
+        Some((id, events)) => (Some(id), Some(events)),
+        None => (None, None),
+    };
     // A failed --resume exits after the diagnostic; a failed create only
     // downgrades persistence (the turn still runs).
     if resume.is_some() && session_id.is_none() {
         return ExitCode::from(1);
     }
-    attach_resolved_compaction_inputs(&mut agent, &store, session_id.as_deref());
+    attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
     // UserPrompt event in one call (contract 076).
     let prompt_event = match agent.submit_prompt(&prompt) {
@@ -1630,6 +1636,60 @@ mod tests {
             )
         );
         assert!(super::well_formed_tool_pairs(agent.messages()));
+    }
+
+    #[test]
+    fn test_compact_counter_seeding_guard() {
+        // Resume assemblies seed the compaction counter NEXT TO the turn
+        // counter from the same loaded stream: a continued session never
+        // reuses a `compact-N` id (contract 117). Removing either setter
+        // from a resume branch makes this red.
+        for file in ["src/run.rs", "src/interactive.rs"] {
+            let source =
+                std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), file))
+                    .expect("source readable");
+            assert!(
+                source.contains("set_turn_counter(loaded.last_turn)"),
+                "{file}: the turn counter is seeded"
+            );
+            assert!(
+                source.contains("set_compact_counter("),
+                "{file}: the compaction counter is seeded"
+            );
+            assert!(
+                source.contains("last_compact_index(&loaded.events)"),
+                "{file}: seeded from the loaded stream"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resume_attach_uses_loaded_events() {
+        // The compaction-input attach consumes the resolve path's SINGLE
+        // load — no second `store.load` for the resumed session (contract
+        // 118). The attach body takes the loaded events slice and never
+        // touches the store.
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
+            .expect("run source readable");
+        let attach = source
+            .split("pub(crate) fn attach_compaction_inputs")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// ").next())
+            .unwrap_or_default();
+        assert!(
+            !attach.contains("store"),
+            "attach consumes the loaded events, never the store: {attach}"
+        );
+        assert!(
+            attach.contains("events: &[Event]"),
+            "attach accepts the loaded events slice"
+        );
+        assert!(
+            source.contains(
+                "attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref())"
+            ),
+            "the run path hands the resolved events to the attach"
+        );
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ fn harness() -> AgentHarness {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk", turns));
     let registry = Arc::new(builtin_registry());
     let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
-    AgentHarness::new(provider, registry, context)
+    AgentHarness::new(provider, registry, &context)
 }
 
 /// Runs an async handler to completion on a one-shot runtime.

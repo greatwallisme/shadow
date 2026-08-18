@@ -446,6 +446,39 @@ fn test_memory_dream_phase_sanitizes_names_too() {
 }
 
 #[test]
+fn test_dream_pass_validate_before_write() {
+    // A dream pass whose consolidated entries contain an invalid name must
+    // fail BEFORE any topic file is written: the good entry's file stays
+    // byte-identical (no partial write without its index line, contract
+    // 118). The good file sorts before the planted malicious one, so a
+    // write-while-validating implementation would rewrite it first.
+    let store = store();
+    let good = entry(
+        "good-topic",
+        "d",
+        MemoryType::Project,
+        "body: saw it yesterday",
+    );
+    store.append(&good).expect("legal append");
+    let malicious = entry("../escape", "d", MemoryType::Project, "body");
+    std::fs::write(store.dir().join("planted.md"), malicious.to_markdown()).expect("plant");
+    let before =
+        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("read the good file");
+    let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("ts");
+    let result = DreamPass::run(&store, now);
+    assert!(
+        matches!(result, Err(MemoryError::InvalidName(_))),
+        "an invalid consolidated name fails the pass"
+    );
+    let after =
+        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("read the good file");
+    assert_eq!(
+        before, after,
+        "no topic file was rewritten before the failure (validate-before-write)"
+    );
+}
+
+#[test]
 fn test_memory_sanitize_single_source() {
     // Structural guard: the production source joins a topic path from a name
     // ONLY through `safe_topic_name` — no second `dir.join(format!("{}.md"`

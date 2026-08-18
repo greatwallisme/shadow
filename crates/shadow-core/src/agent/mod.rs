@@ -393,6 +393,10 @@ impl AgentLoop {
                 crate::compaction::CompactionReason::Time,
             ));
             self.end_session_compact(false);
+            // A round just compacted the session: reset the idle anchor so a
+            // now-small session is not re-triggered by the OLD pre-compaction
+            // timestamp on the next long idle (contract 118).
+            self.last_assistant_at = Some(self.clock.now());
             // Micro-compaction fired: short-circuit the threshold round.
             return;
         }
@@ -422,6 +426,8 @@ impl AgentLoop {
                 crate::compaction::CompactionReason::Threshold,
             ));
             self.end_session_compact(false);
+            // Same idle-anchor reset as the micro arm (contract 118).
+            self.last_assistant_at = Some(self.clock.now());
         }
     }
 
@@ -618,6 +624,15 @@ impl AgentLoop {
     /// turn keeps a turn id that does not collide with the stored ones).
     pub fn set_turn_counter(&mut self, counter: usize) {
         self.turn_counter = counter;
+    }
+
+    /// Seeds the compaction counter on resume (contract 117): the resume
+    /// assembly seeds it next to [`Self::set_turn_counter`] from
+    /// [`crate::compaction::last_compact_index`], so a continued session
+    /// never reuses a `compact-N` turn id a previous run already recorded
+    /// (the `compact-*` id family lifecycle = create + resume seeding).
+    pub fn set_compact_counter(&mut self, counter: usize) {
+        self.compact_counter = counter;
     }
 
     /// Restores stored conversation messages during session resume.
@@ -4339,6 +4354,88 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_resume_seeds_compact_counter() {
+        // Resume seeds the compaction counter from the session's highest
+        // `compact-N` turn id: the next round continues the family instead
+        // of reusing a recorded `compact-1` (contract 117).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let ts: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let historical = vec![shadow_protocol::Event {
+            seq: 1,
+            ts,
+            turn_id: "compact-3".to_owned(),
+            kind: EventKind::Compaction {
+                reason: "threshold".to_owned(),
+                strategy: "full".to_owned(),
+                tokens_before: 10,
+                tokens_after: 5,
+            },
+        }];
+        loop_.set_compact_counter(crate::compaction::last_compact_index(&historical));
+        // The FIRST round fired after seeding must continue the family at
+        // compact-4 — later rounds advance the counter naturally.
+        let mut first_compact_id: Option<String> = None;
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let events = loop_.run_turn().await.expect("turn succeeds");
+            if first_compact_id.is_none()
+                && let Some(event) = events
+                    .iter()
+                    .find(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+            {
+                first_compact_id = Some(event.turn_id.clone());
+            }
+        }
+        assert_eq!(
+            first_compact_id.as_deref(),
+            Some("compact-4"),
+            "the id family continues after seeding: {first_compact_id:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_micro_compaction_resets_idle_clock() {
+        // A micro round resets the idle anchor: a SHORT gap after the round
+        // does not re-trigger micro from the stale pre-compaction timestamp
+        // (contract 118). Without the reset the old anchor crosses the
+        // window again and the just-compacted session fires redundantly.
+        let (cwd, _guard) = temp_cwd();
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+        loop_.inject("hello").expect("injects");
+        let _ = loop_.run_turn().await.expect("first turn");
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::minutes(1),
+        );
+        loop_.inject("idle").expect("injects");
+        let events = loop_.run_turn().await.expect("micro turn");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy == "micro"
+            )),
+            "micro fired after the idle window: {events:?}"
+        );
+        // A short gap after the round: the reset anchor keeps the window
+        // fresh.
+        clock.advance(chrono::Duration::minutes(10));
+        loop_.inject("soon").expect("injects");
+        let events = loop_.run_turn().await.expect("short-gap turn");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "no redundant micro within the fresh window: {events:?}"
+        );
+    }
+
     // --- shadow-104: a compaction round must preserve the just-injected
     // unsent user message as the final turn of the round — never fold it into
     // the summary (the truncating generator keeps the OLDEST prefix, cutting
@@ -4896,7 +4993,8 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let mut agent = crate::subagent::wire_runtime_capabilities(provider, registry, &context);
+        let (mut agent, _wired) =
+            crate::subagent::wire_runtime_capabilities(provider, registry, &context);
         assert!(
             agent.context.subagent.is_some(),
             "the task runner is attached"

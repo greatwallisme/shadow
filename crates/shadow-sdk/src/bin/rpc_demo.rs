@@ -27,7 +27,7 @@ fn main() {
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-demo", turns));
     let registry = Arc::new(builtin_registry());
     let context = Arc::new(gated_context(std::env::temp_dir(), std::env::temp_dir()));
-    let mut harness = AgentHarness::new(provider, registry, context);
+    let mut harness = AgentHarness::new(provider, registry, &context);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

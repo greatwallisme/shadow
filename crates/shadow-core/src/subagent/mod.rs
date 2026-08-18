@@ -587,12 +587,17 @@ pub fn cli_runtime(
 /// default/`None`: embedders that learn the session identity only AFTER
 /// construction (the CLI resolves the session id after the agent exists)
 /// attach them via [`crate::agent::AgentLoop::set_compaction_inputs`].
+///
+/// Returns the loop together with the WIRED context the loop actually runs
+/// with (the shared clone whose `subagent` slot the runner fills), so an
+/// embedder that exposes the context (the SDK harness) reports the execution
+/// context, never the pre-wiring one (contract 118).
 #[must_use]
 pub fn wire_runtime_capabilities(
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
     context: &Arc<ToolContext>,
-) -> AgentLoop {
+) -> (AgentLoop, Arc<ToolContext>) {
     let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
     base.permission.clone_from(&context.permission);
     base.sandbox.clone_from(&context.sandbox);
@@ -600,11 +605,13 @@ pub fn wire_runtime_capabilities(
     let runner = cli_runtime(Arc::clone(&provider), Arc::clone(&registry), Arc::new(base));
     let mut shared = (**context).clone();
     shared.subagent = Some(Arc::new(runner));
-    AgentLoop::new(provider, registry, Arc::new(shared)).with_compactor(
+    let wired = Arc::new(shared);
+    let agent = AgentLoop::new(provider, registry, Arc::clone(&wired)).with_compactor(
         Arc::new(crate::compaction::Compactor::default_truncating()),
         crate::compaction::FileState::default(),
         None,
-    )
+    );
+    (agent, wired)
 }
 
 #[cfg(test)]

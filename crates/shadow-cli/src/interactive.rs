@@ -79,12 +79,16 @@ async fn build_agent(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox);
-    let mut agent =
+    let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
         agent.set_turn_counter(loaded.last_turn);
+        // Seed the compaction counter from the same loaded stream: a
+        // continued session must never reuse a `compact-N` id a previous run
+        // recorded (contract 117).
+        agent.set_compact_counter(shadow_core::compaction::last_compact_index(&loaded.events));
         *session_id = Some(id.to_owned());
         // Contract 110: the resumed session's file state and summary path
         // feed the auto-compaction round.

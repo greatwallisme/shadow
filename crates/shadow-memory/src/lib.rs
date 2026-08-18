@@ -437,11 +437,16 @@ impl DreamPass {
                 None => consolidated.push(entry),
             }
         }
-        // Write the topic files and rebuild the index in ONE pass: the
-        // sanitized name is validated once and used for BOTH the file path
-        // and the index line — the same coordinate system as `append`
-        // (contracts 103/109). A hand-edited topic file with a traversal name
-        // is refused here, never written outside the store.
+        // Validate EVERY consolidated entry name BEFORE writing anything: a
+        // single invalid name must not leave earlier topic files written
+        // without their index lines (contract 118 validate-before-write). The
+        // write pass re-derives the sanitized name through the same
+        // coordinate system as `append` (contracts 103/109) — the first pass
+        // guarantees it cannot fail.
+        for entry in &consolidated {
+            safe_topic_name(&entry.name)
+                .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
+        }
         let mut lines = Vec::new();
         for entry in &consolidated {
             let name = safe_topic_name(&entry.name)

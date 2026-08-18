@@ -939,6 +939,70 @@ fn test_file_state_rebuilt_from_session_events() {
 }
 
 #[test]
+fn test_file_state_from_events_dedup_deterministic() {
+    // Dedup is O(n) and order-independent: any event order yields the same
+    // sorted path list, so the announcement text is deterministic (contract
+    // 118).
+    let spilled = |path: &str| shadow_protocol::Event {
+        seq: 1,
+        ts: Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: shadow_protocol::EventKind::ToolResult {
+            call_id: "c".to_owned(),
+            ok: true,
+            budget_kind: Some("spilled".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Spilled {
+                path: path.to_owned(),
+            },
+        },
+    };
+    let mut events = vec![spilled("/b"), spilled("/a"), spilled("/b")];
+    let state = super::file_state_from_events(&events);
+    assert_eq!(state.read, vec!["/a".to_owned(), "/b".to_owned()]);
+    events.reverse();
+    let reversed = super::file_state_from_events(&events);
+    assert_eq!(
+        state.read, reversed.read,
+        "dedup result is order-independent"
+    );
+}
+
+#[test]
+fn test_last_compact_index_extracts() {
+    // The compaction counter seeds from the highest `compact-N` turn id in
+    // the event stream: a continued session continues the family instead of
+    // reusing a recorded id (contract 117).
+    let events = vec![
+        event_with_turn("turn-7"),
+        event_with_turn("compact-1"),
+        event_with_turn("compact-3"),
+    ];
+    assert_eq!(super::last_compact_index(&events), 3);
+}
+
+#[test]
+fn test_compact_counter_zero_without_history() {
+    // No `compact-` turn ids (or only non-numeric suffixes) seed zero: the
+    // next round starts at compact-1 (contract 117 exception path).
+    assert_eq!(super::last_compact_index(&[]), 0);
+    let events = vec![event_with_turn("turn-1"), event_with_turn("compact-x")];
+    assert_eq!(super::last_compact_index(&events), 0);
+}
+
+/// A minimal event carrying only its turn id (contract 117 fixtures).
+fn event_with_turn(turn_id: &str) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 1,
+        ts: Utc::now(),
+        turn_id: turn_id.to_owned(),
+        kind: shadow_protocol::EventKind::TurnStarted {
+            model: "test".to_owned(),
+            provider: "test".to_owned(),
+        },
+    }
+}
+
+#[test]
 fn test_fixed_clock_determinism() {
     let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
     let clock = Arc::new(FixedClock::new(base));

@@ -652,23 +652,51 @@ pub fn session_summary_path(session_dir: &Path) -> PathBuf {
     session_dir.join("summary.md")
 }
 
+/// The highest `compact-N` index in an event stream (contract 117): resume
+/// seeds the loop's compaction counter from it so a continued session never
+/// reuses a `compact-N` turn id a previous run already recorded (the
+/// `compact-*` id family lifecycle = create + resume seeding). A `compact-`
+/// prefix with a non-numeric suffix (e.g. `compact-x`) is ignored; no match
+/// returns 0.
+#[must_use]
+pub fn last_compact_index(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter_map(|event| {
+            event
+                .turn_id
+                .strip_prefix("compact-")
+                .and_then(|suffix| suffix.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Rebuilds a [`FileState`] from a session's persisted events (contract 110):
 /// every spilled tool result is a file the conversation actually read, so the
 /// round preserves those paths instead of forcing the model to re-probe them.
-/// `modified` has no production source in v1 and stays empty.
+/// Dedup is O(n) via a set and the result is sorted, so the announcement text
+/// is deterministic for any event order (contract 118). `modified` has no
+/// production source in v1 and stays empty.
 #[must_use]
 pub fn file_state_from_events(events: &[Event]) -> FileState {
-    let mut read = Vec::new();
-    for event in events {
-        if let EventKind::ToolResult {
-            reference: shadow_protocol::ToolResultRef::Spilled { path },
-            ..
-        } = &event.kind
-            && !read.contains(path)
-        {
-            read.push(path.clone());
-        }
-    }
+    let mut read: Vec<String> = events
+        .iter()
+        .filter_map(|event| {
+            if let EventKind::ToolResult {
+                reference: shadow_protocol::ToolResultRef::Spilled { path },
+                ..
+            } = &event.kind
+            {
+                Some(path.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    read.sort();
     FileState {
         read,
         modified: Vec::new(),

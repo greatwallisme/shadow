@@ -1,5 +1,29 @@
 # Progress（会话日志）
 
+## Session 2026-08-19（M3 R11 复评修复 + 117~118 实现闭环）
+
+- 用户指令「按照 specs/ 中的修复合约 117-118 将相关问题全部修复」：
+  - shadow-117（compact counter 种子化）：set_compact_counter + compaction::
+    last_compact_index（最高 compact-N 数值后缀，非数字忽略，无匹配 0）；run.rs
+    resolve_session 与 interactive.rs resume 分支成对种子化；守卫
+    test_compact_counter_seeding_guard（两文件 setter 成对）+ 4 测试。
+  - shadow-118（五条收尾）：(a) micro/threshold 压缩后 last_assistant_at 重置；
+    (b) wire_runtime_capabilities 改返回 (AgentLoop, Arc<ToolContext>) 元组，
+    harness 持装配后 context（5 调用点更新，签名 &Arc 避 needless_pass_by_value）；
+    (c) resolve_session 返回 (id, events)，attach 消费已加载事件消除二次 store.load；
+    (d) file_state_from_events HashSet 去重+排序；(e) DreamPass 先校验后写两遍。
+- 验证：117 lifecycle 4/4、118 lifecycle 5/5 PASS 零 skip（--code . 跨 crate）；
+  workspace 1011 tests / 0 failed；clippy 零警告；fmt 干净。
+- 提交：见 git log 本周期 commit（含 task_plan/progress 同步）。
+
+### 错误与处置（本 session）
+
+| 错误 | 处置 |
+|------|------|
+| test_resume_seeds_compact_counter 断言 compact-4 实际 compact-54 | 50 轮填充各自触发压缩推高计数器——改钉「种子化后首个压缩轮」= compact-4 |
+| wire_runtime_capabilities 改元组后 5 调用点连锁类型错 | 逐点解构；harness 签名改 &Arc 避 needless_pass_by_value（R7 教训复用） |
+| agent 测试内 shadow_core::compaction 路径错误 | 改 crate::compaction（测试模块在 crate 内） |
+
 ## Session 2026-08-19（M3 R9 复评修复 + 115~116 实现闭环）
 
 - 用户指令「/code-review max 检查刚才的修复，不设上限，agent≤1」：

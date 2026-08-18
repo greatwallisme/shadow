@@ -46,7 +46,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox);
-    let mut agent =
+    let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
 
