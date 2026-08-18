@@ -4401,13 +4401,48 @@ mod tests {
     async fn test_micro_compaction_resets_idle_clock() {
         // A micro round resets the idle anchor: a SHORT gap after the round
         // does not re-trigger micro from the stale pre-compaction timestamp
-        // (contract 118). Without the reset the old anchor crosses the
-        // window again and the just-compacted session fires redundantly.
+        // (contract 118). The micro turn FAILS (empty provider response), so
+        // no assistant message completes it and the compaction-time reset is
+        // the ONLY anchor update — without the reset the stale pre-compaction
+        // anchor crosses the window again and the just-compacted session
+        // fires redundantly.
         let (cwd, _guard) = temp_cwd();
         let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
         let clock = Arc::new(AdjustableClock::new(base));
-        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
-        let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    },
+                ],
+                // Turn 2: an empty response fails the turn after the micro
+                // round, leaving the reset as the only anchor update.
+                vec![],
+                vec![
+                    text_chunk("answer"),
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                    },
+                ],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let compactor = Arc::new(
+            crate::compaction::Compactor::new(
+                crate::context::ContextBudget::new(200_000),
+                Arc::new(crate::compaction::TruncatingGenerator),
+            )
+            .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>),
+        );
+        let mut loop_ = AgentLoop::new(provider, registry, context)
+            .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>)
+            .with_compactor(compactor, crate::compaction::FileState::default(), None);
         loop_.inject("hello").expect("injects");
         let _ = loop_.run_turn().await.expect("first turn");
         clock.advance(
@@ -4415,16 +4450,19 @@ mod tests {
                 + chrono::Duration::minutes(1),
         );
         loop_.inject("idle").expect("injects");
-        let events = loop_.run_turn().await.expect("micro turn");
+        let err = loop_.run_turn().await.expect_err("micro turn fails");
+        assert!(matches!(err, super::LoopError::EmptyResponse));
         assert!(
-            events.iter().any(|e| matches!(
+            loop_.last_events().iter().any(|e| matches!(
                 &e.kind,
                 EventKind::Compaction { strategy, .. } if strategy == "micro"
             )),
-            "micro fired after the idle window: {events:?}"
+            "micro fired after the idle window: {:?}",
+            loop_.last_events()
         );
         // A short gap after the round: the reset anchor keeps the window
-        // fresh.
+        // fresh even though the micro turn failed without an assistant
+        // message.
         clock.advance(chrono::Duration::minutes(10));
         loop_.inject("soon").expect("injects");
         let events = loop_.run_turn().await.expect("short-gap turn");

@@ -1643,21 +1643,27 @@ mod tests {
         // Resume assemblies seed the compaction counter NEXT TO the turn
         // counter from the same loaded stream: a continued session never
         // reuses a `compact-N` id (contract 117). Removing either setter
-        // from a resume branch makes this red.
+        // from a resume branch makes this red. Only the PRODUCTION slice is
+        // scanned: the asserted literals live in this test too, so scanning
+        // the whole file would let the test satisfy its own assertions
+        // (contract 117 guard self-reference). The call patterns are
+        // format-tolerant (`last_compact_index(` rather than the full call,
+        // which rustfmt may split across lines).
         for file in ["src/run.rs", "src/interactive.rs"] {
             let source =
                 std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), file))
                     .expect("source readable");
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
             assert!(
-                source.contains("set_turn_counter(loaded.last_turn)"),
+                production.contains("set_turn_counter(loaded.last_turn)"),
                 "{file}: the turn counter is seeded"
             );
             assert!(
-                source.contains("set_compact_counter("),
+                production.contains("set_compact_counter("),
                 "{file}: the compaction counter is seeded"
             );
             assert!(
-                source.contains("last_compact_index(&loaded.events)"),
+                production.contains("last_compact_index("),
                 "{file}: seeded from the loaded stream"
             );
         }
@@ -1684,12 +1690,11 @@ mod tests {
             attach.contains("events: &[Event]"),
             "attach accepts the loaded events slice"
         );
-        assert!(
-            source.contains(
-                "attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref())"
-            ),
-            "the run path hands the resolved events to the attach"
-        );
+        // NOTE: a whole-file `contains` for the call-site string is NOT
+        // asserted — the literal would live in this test itself and satisfy
+        // itself (guard self-reference, contract 118). The body-slice checks
+        // above carry the guard: a regression re-reading the store in attach
+        // trips the `store` absence check.
     }
 
     #[tokio::test]
