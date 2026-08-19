@@ -12,6 +12,8 @@
 pub mod auth;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
@@ -32,6 +34,19 @@ pub struct ServeState {
     pub auth: TokenAuth,
     /// Embedded Web UI assets.
     pub assets: WebAssets,
+    /// Session-wide monotonic event counter backing every WS frame's `seq`
+    /// (HLD §2.2 append order). Shared across connections so a reconnect
+    /// continues the session order instead of restarting at zero (contract
+    /// 123: `seq` belongs to the session, not to any one connection).
+    pub event_seq: Arc<AtomicU64>,
+}
+
+impl ServeState {
+    /// Allocates the next session-wide `seq`.
+    #[must_use]
+    pub fn next_seq(&self) -> u64 {
+        self.event_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
 }
 
 /// Errors surfaced by serve.
@@ -122,10 +137,12 @@ fn asset_response(assets: &WebAssets, path: &str) -> axum::response::Response {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
+async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> impl IntoResponse {
     // Auth already ran in `ws_auth_middleware` before the upgrade; this
-    // handler only performs the protocol upgrade.
-    ws.on_upgrade(ws_session)
+    // handler only performs the protocol upgrade. The session-wide seq
+    // counter travels with the state so every connection — including
+    // reconnects — draws from the same session order (contract 123).
+    ws.on_upgrade(move |socket| ws_session(socket, state))
 }
 
 /// Client-to-server message envelope.
@@ -169,11 +186,11 @@ const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 /// Invalid frames (non-JSON, wrong shape, non-text) close the connection
 /// with an `error` event entering the stream first (contract 029
 /// `invalid ws frame`); the server keeps serving other connections.
-async fn ws_session(mut socket: WebSocket) {
-    // Session-wide monotonic event counter: `seq` documents append order
-    // within the session (HLD §2.2), so it never restarts per message —
-    // including error frames, which draw from the same counter.
-    let mut seq: u64 = 0;
+///
+/// `seq` is never local to this function: every frame draws from the
+/// session-wide counter in [`ServeState`] so reconnects continue the
+/// session order (contract 123).
+async fn ws_session(mut socket: WebSocket, state: ServeState) {
     loop {
         let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, socket.recv()).await {
             Ok(Some(frame)) => frame,
@@ -189,7 +206,7 @@ async fn ws_session(mut socket: WebSocket) {
         let frame = match frame {
             Ok(frame) => frame,
             Err(e) => {
-                emit_error(&mut socket, &mut seq, "ws_transport", &e.to_string()).await;
+                emit_error(&mut socket, &state, "ws_transport", &e.to_string()).await;
                 break;
             }
         };
@@ -198,7 +215,7 @@ async fn ws_session(mut socket: WebSocket) {
                 let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
-                        let events = turn_events(&mut seq, &text);
+                        let events = turn_events(&state, &text);
                         for event in events {
                             if !send_event(&mut socket, event).await {
                                 return;
@@ -208,7 +225,7 @@ async fn ws_session(mut socket: WebSocket) {
                     Err(e) => {
                         // Malformed JSON frame: error into the stream, then
                         // close this connection (contract 029).
-                        emit_error(&mut socket, &mut seq, "ws_protocol", &e.to_string()).await;
+                        emit_error(&mut socket, &state, "ws_protocol", &e.to_string()).await;
                         let _ = socket.send(Message::Close(None)).await;
                         return;
                     }
@@ -217,7 +234,7 @@ async fn ws_session(mut socket: WebSocket) {
             Message::Binary(_) => {
                 emit_error(
                     &mut socket,
-                    &mut seq,
+                    &state,
                     "ws_protocol",
                     "binary frames are not part of the protocol",
                 )
@@ -251,11 +268,11 @@ async fn send_event(socket: &mut WebSocket, event: Event) -> bool {
 }
 
 /// Emits an `error` event frame on the socket, drawing `seq` from the
-/// session-wide counter.
-async fn emit_error(socket: &mut WebSocket, seq: &mut u64, kind: &str, message: &str) {
-    *seq += 1;
+/// session-wide counter (error frames share the session order with normal
+/// frames — contract 123 single-source seq).
+async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, message: &str) {
     let event = Event {
-        seq: *seq,
+        seq: state.next_seq(),
         ts: chrono::Utc::now(),
         turn_id: String::new(),
         kind: shadow_protocol::EventKind::Error {
@@ -277,19 +294,17 @@ impl From<Event> for ServerFrame {
 ///
 /// In the v1 transport the server emits the turn lifecycle in protocol
 /// order — `turn_started` first, then the user-prompt echo and the text
-/// deltas — with `seq` allocated from the session-wide counter. The reply
-/// is a transport-layer echo produced by the builtin provider; the full
-/// agent loop wiring belongs to the SDK session driver, which MUST build
-/// its tool context with the shared permission gate and sandbox routing
-/// (`shadow_sdk::gated_context` / `ToolContext::with_sandbox`, contract
-/// 032) before driving turns through this transport.
-fn turn_events(seq: &mut u64, text: &str) -> Vec<Event> {
+/// deltas — with `seq` allocated from the session-wide counter in
+/// [`ServeState`]. The reply is a transport-layer echo produced by the
+/// builtin provider; the full agent loop wiring belongs to the SDK session
+/// driver, which MUST build its tool context with the shared permission
+/// gate and sandbox routing (`shadow_sdk::gated_context` /
+/// `ToolContext::with_sandbox`, contract 032) before driving turns through
+/// this transport.
+fn turn_events(state: &ServeState, text: &str) -> Vec<Event> {
     let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
     let now = chrono::Utc::now();
-    let mut next = || {
-        *seq += 1;
-        *seq
-    };
+    let next = || state.next_seq();
     vec![
         Event {
             seq: next(),

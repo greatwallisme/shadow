@@ -29,6 +29,7 @@ shadow-protocol = { path = "../shadow-protocol" }
 shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sanitize = { path = "../shadow-sanitize" }
+shadow-ssh = { path = "../shadow-ssh" }
 
 [lints]
 workspace = true

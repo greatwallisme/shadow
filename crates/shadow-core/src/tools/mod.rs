@@ -166,6 +166,25 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// The remote SSH target the `ssh` tool connects to (contract 121):
+/// expressed in `shadow.toml` as the optional `[ssh]` section
+/// (`host` / `user` / `port` / `key_path` / `agent`).
+///
+/// Credentials beyond a key-file PATH never enter this struct (contract
+/// 030/121): private key material and passwords stay out of the tool
+/// context, session, and logs — only the path travels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshEndpoint {
+    /// Hostname or IP of the remote host.
+    pub host: String,
+    /// Login user on the remote host.
+    pub user: String,
+    /// SSH port (22 when unset in config).
+    pub port: u16,
+    /// Path to a private key file; `None` means SSH-agent auth.
+    pub key_path: Option<PathBuf>,
+}
+
 /// Shared context handed to every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -176,6 +195,10 @@ pub struct ToolContext {
     pub subagent: Option<Arc<dyn SubagentRunner>>,
     /// Per-call execution timeout.
     pub timeout: std::time::Duration,
+    /// Remote SSH target for the `ssh` tool (contract 121): absent when
+    /// `shadow.toml` has no `[ssh]` section — the tool then answers with
+    /// an explicit configuration error instead of being silently absent.
+    pub ssh: Option<SshEndpoint>,
 }
 
 impl ToolContext {
@@ -189,6 +212,7 @@ impl ToolContext {
             sandbox: None,
             subagent: None,
             timeout: std::time::Duration::from_secs(30),
+            ssh: None,
         }
     }
 

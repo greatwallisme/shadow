@@ -2889,6 +2889,7 @@ dependencies = [
  "shadow-protocol",
  "shadow-provider",
  "shadow-sanitize",
+ "shadow-ssh",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

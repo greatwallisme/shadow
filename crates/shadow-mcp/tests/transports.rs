@@ -265,6 +265,7 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         sandbox: None,
         subagent: None,
         timeout: std::time::Duration::from_secs(5),
+        ssh: None,
     };
     let result = tool
         .run(&context, serde_json::json!({ "message": "hi" }))

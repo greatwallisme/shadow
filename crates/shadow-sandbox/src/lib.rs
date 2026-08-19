@@ -16,9 +16,11 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::time::timeout;
 
 /// Sandbox execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -69,6 +71,12 @@ pub struct Sandbox {
     /// Container runtime selected at init (container mode only).
     runtime: Option<&'static str>,
 }
+
+/// Process-level deadline for one sandboxed run (contract 122): a jailed
+/// command that neither exits nor fills the output cap is killed here, so
+/// `Sandbox::run` can never hang forever. Aligned with the tool-context
+/// timeout semantics (`ToolContext::timeout`, 30s default).
+pub const SANDBOX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sandbox errors.
 #[derive(Debug, thiserror::Error)]
@@ -259,32 +267,41 @@ impl Sandbox {
 
     /// Runs a command inside the sandbox.
     ///
+    /// Output collection goes through the workspace-canonical capped
+    /// collector (`shadow_core::tooling::collect_child_output`, contract
+    /// 122): the byte cap bites DURING collection — a jailed command that
+    /// streams forever (`yes`) is killed at the cap instead of buffering
+    /// without bound. A process-level deadline bounds the whole run; past
+    /// it the child is killed and the run reports a timeout error.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Exec`] when the launch fails or the command cannot
-    /// be spawned; boundary violations surface via [`Self::check_path`]
-    /// before the call.
+    /// Returns [`Error::Exec`] when the launch fails, the command cannot
+    /// be spawned, or the run exceeds [`SANDBOX_RUN_TIMEOUT`]; boundary
+    /// violations surface via [`Self::check_path`] before the call.
     pub async fn run(&self, argv: &[String]) -> Result<ExecOutcome, Error> {
         let mut wrapped = self.wrap_command(&argv[0]);
         wrapped.extend(argv[1..].iter().cloned());
-        let output = Command::new(&wrapped[0])
-            .args(&wrapped[1..])
-            .stdin(Stdio::null())
-            .output()
-            .await
+        let mut builder = Command::new(&wrapped[0]);
+        builder.args(&wrapped[1..]);
+        let mut child = shadow_core::tooling::spawn_child_capped(&mut builder)
             .map_err(|e| Error::Exec(e.to_string()))?;
-        // Backend diagnostics (mount failures, missing image) land on stderr;
-        // keep the output combined so they reach the caller.
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        if !output.stderr.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
+        let collect = Box::pin(timeout(
+            SANDBOX_RUN_TIMEOUT,
+            shadow_core::tooling::collect_child_output(&mut child),
+        ));
+        let Ok(collected) = collect.await else {
+            // Deadline hit: the collector future is dropped (its kill did
+            // not run), so kill here before reporting the timeout.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(Error::Exec(format!(
+                "sandbox run exceeded {SANDBOX_RUN_TIMEOUT:?} deadline"
+            )));
+        };
         Ok(ExecOutcome {
-            exit_code: output.status.code(),
-            output: combined,
+            exit_code: collected.exit_code,
+            output: collected.output,
         })
     }
 }

@@ -464,13 +464,49 @@ pub(crate) fn gated_context(
     mode: &str,
     rules: shadow_execpolicy::rules::RuleFile,
     sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
+    config: Option<&shadow_config::Config>,
 ) -> ToolContext {
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
         crate::permission_model(no_approve, mode, rules),
     )));
     context.sandbox = sandbox;
+    // [ssh] endpoint resolution (contract 121): absent when shadow.toml has
+    // no [ssh] section — the ssh tool then reports its explicit
+    // configuration error. Only a key-file PATH travels; key material and
+    // passwords never enter the context (contract 030 boundary).
+    context.ssh = config.and_then(ssh_endpoint_from_config);
     context
+}
+
+/// Resolves the optional `[ssh]` section (`host` / `user` / `port` /
+/// `key_path` / `agent`) into the tool-context endpoint (contract 121).
+/// A section without `host` or `user` is ignored — an incomplete target
+/// would only produce confusing connect failures downstream.
+fn ssh_endpoint_from_config(
+    config: &shadow_config::Config,
+) -> Option<shadow_core::tools::SshEndpoint> {
+    let host = config.get_str("ssh.host")?.to_owned();
+    let user = config.get_str("ssh.user").unwrap_or_default().to_owned();
+    if host.is_empty() || user.is_empty() {
+        return None;
+    }
+    Some(shadow_core::tools::SshEndpoint {
+        host,
+        user,
+        port: config
+            .get("ssh.port")
+            .and_then(toml::Value::as_integer)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(22),
+        // agent=true (or key_path unset) → SSH-agent auth; otherwise the
+        // configured key file path.
+        key_path: if config.get_bool("ssh.agent").unwrap_or(false) {
+            None
+        } else {
+            config.get_str("ssh.key_path").map(std::path::PathBuf::from)
+        },
+    })
 }
 
 /// The session summary path for a session id — the SINGLE derivation shared
@@ -695,7 +731,7 @@ pub async fn run(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = gated_context(cwd, no_approve, mode, rules, sandbox);
+    let context = gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
     let (mut agent, _wired_context) = shadow_core::subagent::wire_runtime_capabilities(
         Arc::clone(&provider),
         registry,

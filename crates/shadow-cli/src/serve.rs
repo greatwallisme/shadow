@@ -7,6 +7,8 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use shadow_server::ServeState;
 use shadow_server::auth::{TokenAuth, TokenSource};
@@ -33,6 +35,7 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
     let state = ServeState {
         auth,
         assets: WebAssets::embedded(),
+        event_seq: Arc::new(AtomicU64::new(0)),
     };
     // The token is the only credential for the WS surface: surface it once
     // at startup (generated tokens are never printed again).

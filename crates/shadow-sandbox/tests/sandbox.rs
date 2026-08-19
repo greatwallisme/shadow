@@ -319,3 +319,91 @@ fn test_no_approve_flag() {
     assert!(!apply_no_approve(false, true));
     assert!(!apply_no_approve(false, false));
 }
+
+// --- Contract 122: capped child-output collection ---
+
+#[tokio::test]
+async fn test_sandbox_unbounded_output_capped() {
+    // `yes` streams forever: `Sandbox::run` must collect through the shared
+    // capped collector so the returned output is bounded DURING collection
+    // (never buffering without bound), carries the truncation marker, and
+    // the streaming child is dead afterwards.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let outcome = sandbox
+        .run(&["yes".to_owned()])
+        .await
+        .expect("run collects under cap");
+    assert!(
+        outcome.output.len() <= shadow_core::tooling::CHILD_OUTPUT_CAP_BYTES + 128,
+        "combined output must be capped: {} bytes",
+        outcome.output.len()
+    );
+    assert!(
+        outcome
+            .output
+            .contains(shadow_core::tooling::CHILD_OUTPUT_TRUNCATION_MARKER),
+        "truncation marker must be present"
+    );
+    // The streaming child was killed at the cap (not left running).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let probe = std::process::Command::new("pgrep")
+        .arg("-x")
+        .arg("yes")
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+        "yes must be terminated at the cap"
+    );
+}
+
+#[tokio::test]
+async fn test_child_collect_spawn_failure_errors() {
+    // An unspawnable argv (binary does not exist) is an explicit Exec
+    // error — never a hang, panic, or silent success.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let result = sandbox.run(&["shadow-no-such-binary-xyz".to_owned()]).await;
+    assert!(
+        matches!(result, Err(Error::Exec(_))),
+        "spawn failure must be an explicit error, got {result:?}"
+    );
+}
+
+#[test]
+fn test_child_output_collection_guard() {
+    // Family guard (contract 122): every production `Command::new` site in
+    // core + sandbox either collects through the capped collector, spawns
+    // via the shared capped spawn face, or is a status-only probe (no
+    // output collection, so no cap surface). A bare `.output()` direct
+    // call on a collecting face is the regression this guard rejects.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let faces = [
+        root.join("crates/shadow-core/src/tooling/mod.rs"),
+        root.join("crates/shadow-sandbox/src/lib.rs"),
+    ];
+    for path in faces {
+        let path = path.display().to_string();
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        // Strip the test module: only production code is guarded.
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&source)
+            .to_owned();
+        for line in production.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.starts_with("let output = Command::new(")
+                    && !trimmed.contains(".output().await"),
+                "{path}: bare uncapped collection face: {trimmed}"
+            );
+        }
+    }
+}

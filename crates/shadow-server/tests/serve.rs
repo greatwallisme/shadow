@@ -2,6 +2,8 @@
 //! WS streaming, Web UI hosting, and token authentication.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
@@ -22,6 +24,7 @@ fn state_with(auth: TokenAuth) -> ServeState {
     ServeState {
         auth,
         assets: WebAssets::embedded(),
+        event_seq: Arc::new(AtomicU64::new(0)),
     }
 }
 
@@ -217,8 +220,161 @@ async fn test_invalid_ws_frame() {
     assert!(closed, "connection must close after an invalid frame");
 }
 
-// --- Contract 031 auth unit scenarios ---
+// --- Contract 123: session-level WS seq ---
 
+/// Reads the next text frame's `seq` (skips non-text frames).
+async fn next_seq(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<u64> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(text) = frame {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
+            return value["seq"].as_u64();
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn test_ws_reconnect_seq_continues() {
+    // The reconnect shape derived from the real WebUI flow (app.js
+    // exponential backoff): connection 1 consumes seq 1..3, then the
+    // socket drops and the client reconnects — connection 2 must continue
+    // at 4, never restarting the session order per connection.
+    let addr = spawn_server(configured("recon")).await;
+    let url = format!("ws://{addr}/ws?token=recon");
+
+    let (mut ws1, _resp) = connect_async(url.as_str().into_client_request().expect("req"))
+        .await
+        .expect("ws connect 1");
+    ws1.send(Message::text(r#"{"type":"user_input","text":"first"}"#))
+        .await
+        .expect("send 1");
+    let mut conn1_seqs = Vec::new();
+    for _ in 0..3 {
+        let seq = next_seq(&mut ws1).await.expect("frame on connection 1");
+        conn1_seqs.push(seq);
+    }
+    let _ = ws1.close(None).await;
+
+    let (mut ws2, _resp) = connect_async(url.as_str().into_client_request().expect("req"))
+        .await
+        .expect("ws connect 2 (reconnect)");
+    ws2.send(Message::text(r#"{"type":"user_input","text":"second"}"#))
+        .await
+        .expect("send 2");
+    let first_on_reconnect = next_seq(&mut ws2).await.expect("frame on connection 2");
+    let mut all_seqs = conn1_seqs.clone();
+    all_seqs.push(first_on_reconnect);
+
+    // First frame after reconnect continues past everything connection 1
+    // consumed (no restart at 1).
+    assert!(
+        first_on_reconnect > *conn1_seqs.last().expect("connection 1 got frames"),
+        "reconnect must not restart seq: connection 1 saw {conn1_seqs:?}, reconnect started at {first_on_reconnect}"
+    );
+    // Across both connections the seq set has no duplicates: the counter
+    // is session-wide, not per-connection.
+    let mut deduped = all_seqs.clone();
+    deduped.sort_unstable();
+    deduped.dedup();
+    assert_eq!(
+        deduped.len(),
+        all_seqs.len(),
+        "duplicate seq across connections: {all_seqs:?}"
+    );
+    let _ = ws2.close(None).await;
+}
+
+#[tokio::test]
+async fn test_ws_error_frame_session_seq() {
+    // Error frames draw from the same session counter as normal frames:
+    // a connection that already consumed normal frames, then errors,
+    // must emit its error frame with the next session seq (continuing
+    // the normal frames it just sent, not a fresh sequence).
+    let addr = spawn_server(configured("errseq")).await;
+    let url = format!("ws://{addr}/ws?token=errseq");
+    let (mut ws, _resp) = connect_async(url.into_client_request().expect("req"))
+        .await
+        .expect("ws connect");
+    ws.send(Message::text(
+        r#"{"type":"user_input","text":"before error"}"#,
+    ))
+    .await
+    .expect("send normal");
+    let mut last_normal = 0;
+    for _ in 0..3 {
+        let seq = next_seq(&mut ws).await.expect("normal frame");
+        last_normal = seq;
+    }
+    // Trigger the error path: a malformed frame makes the server emit an
+    // error event (from the same session counter) then close.
+    ws.send(Message::text("not-json")).await.expect("send bad");
+    let mut error_seq = None;
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(text) = frame {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
+            if value["type"].as_str() == Some("error") {
+                error_seq = Some(value["seq"].as_u64().expect("error frame seq"));
+                break;
+            }
+        }
+    }
+    let error_seq = error_seq.expect("error frame must arrive before close");
+    assert!(
+        error_seq > last_normal,
+        "error frame seq {error_seq} must continue session order after normal seq {last_normal}"
+    );
+    let _ = ws.close(None).await;
+}
+
+#[test]
+fn test_ws_seq_session_level_guard() {
+    // Structural guard: `ws_session` must not own a local seq counter —
+    // seq comes from the shared ServeState. A `let mut seq` (or any seq
+    // binding) inside the function body is the per-connection regression
+    // this contract forbids.
+    let source = std::fs::read_to_string("src/lib.rs").expect("server source readable");
+    let body = source
+        .split("async fn ws_session")
+        .nth(1)
+        .expect("ws_session exists");
+    let body = body.split("\n}").next().expect("function body bounds");
+    assert!(
+        !body.contains("seq"),
+        "ws_session must not touch a local seq; draw from ServeState (contract 123)"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_single_connection_seq_monotonic() {
+    // Zero-regression: within one connection the session counter still
+    // yields strictly increasing seq (the pre-123 single-connection
+    // semantics, now backed by the shared counter).
+    let addr = spawn_server(configured("mono")).await;
+    let url = format!("ws://{addr}/ws?token=mono");
+    let (mut ws, _resp) = connect_async(url.into_client_request().expect("req"))
+        .await
+        .expect("ws connect");
+    let mut last = 0u64;
+    for turn in 0..2 {
+        ws.send(Message::text(format!(
+            r#"{{"type":"user_input","text":"turn {turn}"}}"#
+        )))
+        .await
+        .expect("send");
+        for _ in 0..3 {
+            let seq = next_seq(&mut ws).await.expect("frame");
+            assert!(seq > last, "seq must strictly increase: {seq} <= {last}");
+            last = seq;
+        }
+    }
+    let _ = ws.close(None).await;
+}
+
+// --- Contract 031 auth unit scenarios ---
 #[test]
 fn test_valid_token_handshake() {
     let auth = configured("abc");

@@ -29,8 +29,9 @@ estimate: 0.5d
   超限截断不 OOM；`Sandbox::run` 同时补进程级超时（对齐上下文超时语义，超时 kill 进程组）。
 - **结构守卫（家族表钉死）**：守卫断言 core 生产源码中所有 `Command::` 子进程收集调用点均经
   cap 辅助或自带 cap（扫 `Command::new` 出现面与 `output()` 直调缺席面）——新增无 cap 收集面必红。
-- **零回归纪律**：032 既有场景原样通过——`test_sandbox_wrap_command`、`test_bash_tool_roundtrip`、
-  `test_sandbox_path_boundary`（正常路径输出语义不变，仅超限行为新增）。
+- **零回归纪律**：032 既有场景原样通过——`test_local_direct_stderr_combined`（Sandbox::run 正常路径
+  合并输出语义不变）、`test_shell_infinite_output_truncated`（bash 工具无界输出有界返回不变）、
+  `test_core_gate_routes_through_sandbox`（gate 路由不变）——仅超限行为新增。
 
 ## 边界
 
@@ -73,9 +74,9 @@ estimate: 0.5d
   并且 无裸 `Command::output()` 直调收集面
 
 场景: 正常路径零回归
-  测试: test_bash_tool_roundtrip
-  当 正常命令（既有场景 `test_sandbox_wrap_command`、`test_bash_tool_roundtrip`、
-      `test_sandbox_path_boundary` 原样通过）
+  测试: test_local_direct_stderr_combined
+  当 正常命令（既有场景 `test_local_direct_stderr_combined`、`test_shell_infinite_output_truncated`、
+      `test_core_gate_routes_through_sandbox` 原样通过）
   那么 输出语义不变（仅超限行为新增）
 
 <!-- lint-ack: verification-metadata-suggestion — cap 截断由命令夹具计算验证，无需人工审核 -->
