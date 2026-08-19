@@ -305,3 +305,214 @@ fn test_audit_rollout_projection_same_set() {
         .is_audit_event()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Contract 119: redaction shape completeness (full value-shape family).
+// ---------------------------------------------------------------------------
+
+/// The full value-shape family from the contract's constraint table: every
+/// row must come back with its secret replaced by `<redacted>` (or, for the
+/// valueless-key row, with no marker inserted and no neighboring line
+/// swallowed).
+#[test]
+fn test_sanitize_text_basic_forms() {
+    // (1) `key=value`
+    let out = sanitize_text("api_key=sk-plain");
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+    assert!(!out.contains("sk-plain"), "{out}");
+    // (2) `key: value`
+    let out = sanitize_text("api_key: sk-colon");
+    assert!(!out.contains("sk-colon"), "{out}");
+    // (3) `"key": "value"`
+    let out = sanitize_text(r#""api_key": "sk-quoted""#);
+    assert!(!out.contains("sk-quoted"), "{out}");
+    // (5) `Authorization: Bearer <token>`
+    let out = sanitize_text("Authorization: Bearer sk-bearer");
+    assert!(!out.contains("sk-bearer"), "{out}");
+    // (6) `Cookie: <value>`
+    let out = sanitize_text("Cookie: session=abc123");
+    assert!(!out.contains("abc123"), "{out}");
+}
+
+/// Shape (4): a JSON value containing escaped quotes must redact whole —
+/// the first (escaped) quote is not a terminator and the value tail cannot
+/// survive in plaintext (contract 119, critical).
+#[test]
+fn test_sanitize_json_escaped_quote_value() {
+    let text = r#""api_key": "sk-a\"b""#;
+    let out = sanitize_text(text);
+    assert!(
+        !out.contains("sk-a"),
+        "escaped-quote value head must not leak: {out}"
+    );
+    assert!(
+        !out.contains("b\""),
+        "value tail after the escaped quote must not leak: {out}"
+    );
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+
+    // Backslash-escape backslash: `\\` does not terminate early either.
+    // (The leak probe is the value content `\y` — a bare `y"` probe would
+    // false-match the JSON key's own closing quote in `api_key":`.)
+    let text = r#""api_key": "sk-x\\y""#;
+    let out = sanitize_text(text);
+    assert!(!out.contains("sk-x"), "{out}");
+    assert!(!out.contains("\\y"), "{out}");
+}
+
+/// Shape (7): a YAML-style multiline value (`key:\n  value`) redacts the
+/// continuation line — the secret living on the next line must not survive
+/// (contract 119, critical-adjacent).
+#[test]
+fn test_sanitize_yaml_continuation_value() {
+    let text = "api_key:\n  sk-abc123";
+    let out = sanitize_text(text);
+    assert!(
+        !out.contains("sk-abc123"),
+        "continuation secret leaked: {out}"
+    );
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+
+    // Multiple indented continuation lines all belong to the value.
+    let text = "api_key:\n  sk-line-one\n  sk-line-two";
+    let out = sanitize_text(text);
+    assert!(!out.contains("sk-line-one"), "{out}");
+    assert!(!out.contains("sk-line-two"), "{out}");
+
+    // A value on the same line still wins; no cross-line swallowing.
+    let text = "api_key: sk-same\nnext: keep-me";
+    let out = sanitize_text(text);
+    assert!(!out.contains("sk-same"), "{out}");
+    assert!(out.contains("keep-me"), "{out}");
+}
+
+/// Shape (8): a valueless key (`key:` followed by the next key line)
+/// inserts no marker and does not swallow the next line (contract 119).
+#[test]
+fn test_sanitize_key_without_value_keeps_next_key() {
+    let text = "api_key:\nother_key: value";
+    let out = sanitize_text(text);
+    assert!(
+        out.contains("other_key: value"),
+        "next key line must survive untouched: {out}"
+    );
+    // The valueless key itself keeps its text shape; no bare marker is
+    // inserted where no secret exists.
+    assert!(
+        out.starts_with("api_key:"),
+        "valueless key keeps its shape: {out}"
+    );
+    assert_eq!(
+        out.matches(shadow_protocol::REDACTED).count(),
+        0,
+        "no marker without a secret: {out}"
+    );
+}
+
+/// Shape (9), contract 119 R5: a NON-empty inline value followed by an
+/// indented continuation line (YAML plain-scalar folding) — the
+/// continuation belongs to the value and must not survive in plaintext.
+#[test]
+fn test_sanitize_folded_continuation_value() {
+    let text = "api_key: sk-one\n  sk-two-leak";
+    let out = sanitize_text(text);
+    assert!(
+        !out.contains("sk-two-leak"),
+        "folded continuation leaked: {out}"
+    );
+    assert!(!out.contains("sk-one"), "inline head leaked: {out}");
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+}
+
+/// Shape (10), contract 119 R5: a blank line between the key line and the
+/// indented continuation does not end the value region.
+#[test]
+fn test_sanitize_blank_line_continuation_value() {
+    let text = "api_key:\n\n  sk-blank-leak";
+    let out = sanitize_text(text);
+    assert!(
+        !out.contains("sk-blank-leak"),
+        "blank-line continuation leaked: {out}"
+    );
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+
+    // Blank lines followed by a KEY line: still not swallowed.
+    let m = sanitize_text("api_key:\n\nother: keep");
+    assert!(m.contains("other: keep"), "{m}");
+}
+
+/// Shape (11), contract 119 R5: YAML block scalars (`|` literal and `>`
+/// folded) — the indented body belongs to the value.
+#[test]
+fn test_sanitize_block_scalar_body() {
+    let literal = sanitize_text("api_key: |\n  sk-block");
+    assert!(
+        !literal.contains("sk-block"),
+        "block scalar body leaked: {literal}"
+    );
+    assert!(literal.contains(shadow_protocol::REDACTED), "{literal}");
+    let folded = sanitize_text("api_key: >\n  sk-folded");
+    assert!(
+        !folded.contains("sk-folded"),
+        "folded scalar body leaked: {folded}"
+    );
+    assert!(folded.contains(shadow_protocol::REDACTED), "{folded}");
+}
+
+/// Structural guard (contract 119): the longest-first sensitive key table is
+/// built once through a process-wide `OnceLock` — `sanitize_text` consults
+/// it at every byte position, so per-position allocation+sorting is the
+/// exact inefficiency this contract forbids.
+#[test]
+fn test_sensitive_keys_cached_once() {
+    // Callers on both sides of the cache boundary observe the same ordering
+    // semantics (longest-first matching still wins).
+    let out = sanitize_text("api_key=sk & key=sk2");
+    assert!(!out.contains("sk2"), "{out}");
+    assert_eq!(out.matches(shadow_protocol::REDACTED).count(), 2, "{out}");
+
+    // Structural guard: the production source routes key-table construction
+    // through a OnceLock and keeps the SENSITIVE_KEYS single source.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let source = std::fs::read_to_string(root.join("crates/shadow-audit/src/lib.rs"))
+        .expect("audit source readable");
+    let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+    assert!(
+        non_test.contains("OnceLock"),
+        "key table must be cached via OnceLock"
+    );
+    assert!(
+        !non_test.contains("fn sensitive_keys_longest_first() -> Vec"),
+        "no per-call Vec allocation in the key-table path"
+    );
+    assert!(
+        non_test.contains("SENSITIVE_KEYS"),
+        "key list stays sourced from the single source"
+    );
+}
+
+/// Truncated / orphan-escape inputs must not panic and must not leak the
+/// already-matched value head (contract 119 exception path).
+#[test]
+fn test_sanitize_truncated_quote_no_panic() {
+    // Unclosed quote: value head still redacted, no panic.
+    let out = sanitize_text(r#""api_key": "sk-trunc"#);
+    assert!(!out.contains("sk-trunc"), "{out}");
+    assert!(out.contains(shadow_protocol::REDACTED), "{out}");
+
+    // Orphan backslash at end of an unquoted value.
+    let out = sanitize_text("api_key: sk-orph\\");
+    assert!(!out.contains("sk-orph"), "{out}");
+
+    // Orphan backslash at end of input inside a quoted value.
+    let out = sanitize_text(r#""api_key": "sk-tail\""#);
+    assert!(!out.contains("sk-tail"), "{out}");
+
+    // Empty and key-only inputs are shape-preserving no-ops.
+    assert_eq!(sanitize_text(""), "");
+    assert_eq!(sanitize_text("api_key:"), "api_key:");
+    assert_eq!(sanitize_text("plain text"), "plain text");
+}

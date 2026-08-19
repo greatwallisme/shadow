@@ -117,10 +117,17 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
 /// The sensitive keys as lowercase strings, longest first (a longer key must
 /// win so `api_key` is matched before `key`, and a replaced marker is never
 /// re-scanned inside an already-matched key).
-fn sensitive_keys_longest_first() -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = SENSITIVE_KEYS.to_vec();
-    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-    keys
+///
+/// The table is cached process-wide in a `OnceLock`: the sanitize loop
+/// consults it at every byte position, so it is sorted exactly once instead
+/// of being re-allocated and re-sorted per position.
+fn sensitive_keys_longest_first() -> &'static [&'static str] {
+    static CACHE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut keys: Vec<&'static str> = SENSITIVE_KEYS.to_vec();
+        keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        keys
+    })
 }
 
 /// Sanitizes inline `key=value` / `key: value` / `"key": "value"` /
@@ -157,7 +164,12 @@ pub fn sanitize_text(text: &str) -> String {
                     }
                     let value_end = redact_value_end(text, k, key);
                     out.push_str(&text[i..k]);
-                    out.push_str(shadow_protocol::REDACTED);
+                    // A valueless key (`key:` at line end with no
+                    // continuation) gets no marker: there is no secret to
+                    // hide and a bare marker would corrupt the text shape.
+                    if value_end > k {
+                        out.push_str(shadow_protocol::REDACTED);
+                    }
                     i = value_end;
                     continue;
                 }
@@ -192,40 +204,107 @@ fn sensitive_key_at(text: &str) -> Option<(&'static str, usize)> {
 
 /// The byte index where a redacted value ends, starting at `start`.
 ///
-/// A JSON-quoted value runs to its closing quote; an authorization-style
-/// header (`Authorization: Bearer <token>`, `Cookie: <value>`) runs to the
-/// end of the line so the token after `Bearer ` is redacted too; any other
-/// value runs to the next whitespace / structural delimiter.
+/// A JSON-quoted value runs to its closing quote, honoring backslash
+/// escapes (`\"` is not a terminator, `\\` does not truncate) so a value
+/// like `"sk-a\"b"` is redacted whole; an authorization-style header
+/// (`Authorization: Bearer <token>`, `Cookie: <value>`) runs to the end of
+/// the line so the token after `Bearer ` is redacted too; any other value
+/// runs to the next whitespace / structural delimiter — except that the
+/// value region continues onto indented YAML-style continuation lines
+/// (`key:\n  value`, folded `key: value\n  cont`, blank-line-separated
+/// `key:\n\n  cont`, block scalars `key: |\n  body`) instead of leaving
+/// the secret in plaintext on a later line. Continuation swallowing stops
+/// at the first following line that does not start with whitespace
+/// indentation (the next key) or at end of input.
 fn redact_value_end(text: &str, start: usize, key: &str) -> usize {
     let bytes = text.as_bytes();
     if bytes.get(start) == Some(&b'"') {
-        if let Some(rel) = bytes[start + 1..].iter().position(|&b| b == b'"') {
-            return start + 1 + rel + 1;
+        // Scan for the closing quote; a backslash escapes the next byte, so
+        // `\"` inside the value is not a terminator. A trailing lone `\`
+        // before end of input simply ends the scan (no panic).
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
+            }
         }
         return text.len();
     }
     let to_line_end = matches!(key, "authorization" | "bearer" | "cookie");
     let mut end = start;
+    let mut at_eol = false;
     while end < bytes.len() {
         let b = bytes[end];
         if to_line_end {
             if b == b'\n' || b == b'\r' {
+                at_eol = true;
                 break;
             }
-        } else if b == b' '
-            || b == b'\t'
-            || b == b'\n'
-            || b == b'\r'
-            || b == b'"'
-            || b == b'}'
-            || b == b']'
-            || b == b','
-        {
+        } else if b == b'\n' || b == b'\r' {
+            // A line terminator ends the inline value region. Any following
+            // indented line joins the value (YAML continuation semantics,
+            // empty or not); a non-indented line (the next key) does not.
+            at_eol = true;
+            break;
+        } else if b == b' ' || b == b'\t' || b == b'"' || b == b'}' || b == b']' || b == b',' {
             break;
         }
         end += 1;
     }
+    if at_eol {
+        return yaml_continuation_end(bytes, end);
+    }
     end
+}
+
+/// The end of a YAML-style continuation value: from a line terminator at
+/// `nl` (with the inline value region having started at `start`), the
+/// following line joins the value region when it starts with whitespace
+/// indentation (the continuation body); a line that does not start with
+/// whitespace (the next key) or end of input ends the region. Blank lines
+/// between the key line and an indented continuation are stepped over
+/// (`key:\n\n  cont` still belongs to the value). Returns `nl` itself when
+/// no continuation line follows (empty value, next key, or only blank
+/// lines).
+fn yaml_continuation_end(bytes: &[u8], nl: usize) -> usize {
+    let mut i = nl;
+    // End of the value region consumed so far: `nl` until at least one
+    // continuation line has been included.
+    let mut end = nl;
+    loop {
+        // Step over the line terminator at i.
+        if i >= bytes.len() {
+            return end;
+        }
+        i += if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        // A blank line does not join the value but does not end it either
+        // (`key:\n\n  cont` still belongs to the value); an indented line
+        // joins; anything else (the next key) or end of input ends it.
+        if i >= bytes.len() {
+            return end;
+        }
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            continue;
+        }
+        if bytes[i] != b' ' && bytes[i] != b'\t' {
+            return end;
+        }
+        // Consume the indented line body; another terminator may introduce
+        // a further continuation line.
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+        end = i;
+        if i >= bytes.len() {
+            return end;
+        }
+    }
 }
 
 /// The audit writer: appends sanitized records to an audit JSONL file.

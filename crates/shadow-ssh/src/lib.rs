@@ -10,7 +10,9 @@
 //! budgets as any `tool_result`.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use russh::ChannelMsg;
@@ -26,7 +28,9 @@ pub enum SshError {
     /// TCP-level connection failure or unreachable host.
     #[error("ssh connect error: {0}")]
     Connect(String),
-    /// Public-key / agent authentication failed.
+    /// Public-key / agent authentication failed, or the server host key
+    /// failed known_hosts validation (contract 120: a mismatched key is a
+    /// MITM indicator and must refuse the connection).
     #[error("ssh auth error: {0}")]
     Auth(String),
     /// Channel exec / IO failure.
@@ -65,20 +69,91 @@ pub struct RemoteOutcome {
     pub output: String,
 }
 
-/// The client handler. v1 accepts the presented host key; known_hosts
-/// pinning is a roadmap item (the connection still requires successful
-/// key-based user auth).
-#[derive(Debug)]
-struct ClientHandler;
+/// How the connect path resolves the known_hosts file against which the
+/// server host key is validated (contract 120).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownHostsPolicy {
+    /// Resolve `~/.ssh/known_hosts` (`HOME`, `USERPROFILE` fallback). When
+    /// the file is missing or does not contain the host, the key is
+    /// accepted with a warning — the production default.
+    Default,
+    /// Validate against exactly this file (missing file / unknown host
+    /// degrades to the warning path, a changed key refuses the connection).
+    /// The test injection surface: no ambient home resolution.
+    Path(PathBuf),
+    /// Disable validation entirely; every key is accepted with a warning.
+    Disabled,
+}
+
+impl KnownHostsPolicy {
+    /// The concrete file this policy validates against, if any.
+    fn resolved_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Default => default_known_hosts_path(),
+            Self::Path(path) => Some(path.clone()),
+            Self::Disabled => None,
+        }
+    }
+}
+
+/// The client handler with known_hosts server-key validation (contract 120).
+///
+/// When a known_hosts file is present it is checked strictly: a host entry
+/// whose recorded key differs from the presented key refuses the connection
+/// (`SshError::Auth`), and an unknown host is accepted only with a visible
+/// warning. When no known_hosts file exists at all, every key is accepted
+/// with a warning — v1 has no interactive TOFU prompt, so the fallback is
+/// explicit visibility, never silent acceptance.
+struct ClientHandler {
+    /// The connect target, used to locate the host's lines in known_hosts.
+    host: String,
+    port: u16,
+    /// The resolved known_hosts file to validate against; `None` disables
+    /// the check (every key accepted with warning).
+    known_hosts: Option<PathBuf>,
+    /// Warnings collected during the handshake, drained by the caller after
+    /// connect (success or failure) so they can enter the session event
+    /// stream.
+    warnings: Arc<Mutex<Vec<String>>>,
+}
 
 impl client::Handler for ClientHandler {
     type Error = SshError;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let Some(path) = &self.known_hosts else {
+            self.warn("no known_hosts file; accepting unverified host key");
+            return Ok(true);
+        };
+        match russh::keys::known_hosts::check_known_hosts_path(
+            &self.host,
+            self.port,
+            server_public_key,
+            path,
+        ) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.warn("host not in known_hosts; accepting unverified host key");
+                Ok(true)
+            }
+            Err(russh::keys::Error::KeyChanged { line }) => Err(SshError::Auth(format!(
+                "host key changed (known_hosts line {line}); refusing connection"
+            ))),
+            Err(e) => Err(SshError::Auth(format!(
+                "known_hosts validation failed: {e}"
+            ))),
+        }
+    }
+}
+
+impl ClientHandler {
+    fn warn(&mut self, message: &str) {
+        if let Ok(mut warnings) = self.warnings.lock() {
+            warnings.push(message.to_owned());
+        }
     }
 }
 
@@ -86,6 +161,14 @@ impl client::Handler for ClientHandler {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default exec deadline.
 const EXEC_TIMEOUT: Duration = Duration::from_mins(2);
+/// Hard cap on remote output collected into memory during one exec /
+/// read_file call (contract 120): past this the output is truncated with an
+/// explicit marker. The budget point lives inside the collection loop — a
+/// cap applied only after full collection would leave the collection itself
+/// unbounded.
+pub const SSH_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+/// Marker appended when collected output is truncated at the cap.
+pub const SSH_TRUNCATED_MARKER: &str = "[truncated]";
 
 /// An authenticated SSH session with a remote host.
 pub struct SshSession {
@@ -106,20 +189,80 @@ impl std::fmt::Debug for SshSession {
     }
 }
 
+/// The default known_hosts path (`~/.ssh/known_hosts`), resolved
+/// cross-platform: `HOME` first (Unix), `USERPROFILE` fallback (Windows —
+/// no `HOME` there; resolving only `HOME` would silently disable host-key
+/// validation on Windows, contract 120). `None` only when neither is set:
+/// the host-key check then degrades to the warning path instead of failing.
+fn default_known_hosts_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"))?;
+    Some(Path::new(&home).join(".ssh").join("known_hosts"))
+}
+
+/// Optional per-connect settings shared by both connect entry points.
+///
+/// `warnings` receives the host-key warning MESSAGES collected during the
+/// handshake (missing known_hosts, unknown host). The crate deliberately
+/// does not fabricate [`Event`]s here: a session event needs a real `seq`
+/// and `turn_id` owned by the session stream, so the caller (the core
+/// wiring, contract 121) turns each message into an event through
+/// [`ssh_warning_event`] with stream-owned coordinates (contract 120:
+/// warnings are data, not pre-forged events).
+#[derive(Debug, Default)]
+pub struct SshConnectOptions {
+    /// known_hosts resolution policy; [`KnownHostsPolicy::Default`] when
+    /// unset.
+    pub known_hosts: Option<KnownHostsPolicy>,
+    /// Sink for host-key warning messages; dropped when unset.
+    pub warnings: Option<Arc<Mutex<Vec<String>>>>,
+}
+
 /// Opens a TCP connection to `host` under the connect deadline, mapping
 /// transport failure and deadline to their error variants. Shared by every
-/// connect path (key file, agent).
-async fn connect_handle(host: &RemoteHost) -> Result<Handle<ClientHandler>, SshError> {
+/// connect path (key file, agent). Handler warnings are drained on BOTH
+/// the success and failure paths — a missing-known_hosts host whose
+/// connection then fails still surfaces its warning (contract 120: never
+/// silent).
+async fn connect_handle(
+    host: &RemoteHost,
+    options: &SshConnectOptions,
+) -> Result<Handle<ClientHandler>, SshError> {
+    let handler = ClientHandler {
+        host: host.host.clone(),
+        port: host.port,
+        known_hosts: options
+            .known_hosts
+            .clone()
+            .unwrap_or(KnownHostsPolicy::Default)
+            .resolved_path(),
+        warnings: options
+            .warnings
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new()))),
+    };
+    let warnings = Arc::clone(&handler.warnings);
     let config = Arc::new(client::Config::default());
     let addr = (host.host.as_str(), host.port);
-    let connect = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client::connect(config, addr, ClientHandler),
-    );
-    match connect.await {
-        Ok(Ok(handle)) => Ok(handle),
-        Ok(Err(e)) => Err(SshError::Connect(e.to_string())),
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, addr, handler));
+    let result = match connect.await {
+        Ok(inner) => inner,
         Err(_) => Err(SshError::Timeout),
+    };
+    drain_warnings(&warnings, options.warnings.as_ref());
+    result
+}
+
+/// Moves handler warnings into the caller's sink, when one was provided.
+/// Safe on both connect outcomes and against a poisoned lock (an empty
+/// drain beats blocking the connect path).
+fn drain_warnings(collected: &Arc<Mutex<Vec<String>>>, sink: Option<&Arc<Mutex<Vec<String>>>>) {
+    let Some(sink) = sink else { return };
+    let drained = collected
+        .lock()
+        .map(|mut w| std::mem::take(&mut *w))
+        .unwrap_or_default();
+    if let Ok(mut sink) = sink.lock() {
+        sink.extend(drained);
     }
 }
 
@@ -129,13 +272,18 @@ impl SshSession {
     /// # Errors
     ///
     /// Returns [`SshError::Connect`] on unreachable hosts,
-    /// [`SshError::Auth`] when the key is rejected, [`SshError::Timeout`]
-    /// past the connect deadline.
-    pub async fn connect_with_key(host: RemoteHost, key_path: &Path) -> Result<Self, SshError> {
+    /// [`SshError::Auth`] when the key is rejected or the server key fails
+    /// known_hosts validation, [`SshError::Timeout`] past the connect
+    /// deadline.
+    pub async fn connect_with_key(
+        host: RemoteHost,
+        key_path: &Path,
+        options: &SshConnectOptions,
+    ) -> Result<Self, SshError> {
         let key = russh::keys::load_secret_key(key_path, None)
             .map_err(|e| SshError::Auth(format!("cannot load key {}: {e}", key_path.display())))?;
         let auth_key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-        Self::connect_authenticated(host, auth_key).await
+        Self::connect_authenticated(host, auth_key, options).await
     }
 
     /// Connects and authenticates via the SSH agent (`SSH_AUTH_SOCK`).
@@ -149,7 +297,10 @@ impl SshSession {
     /// Same failure classes as [`SshSession::connect_with_key`], plus
     /// [`SshError::Auth`] when no agent is reachable or it holds no
     /// identities.
-    pub async fn connect_with_agent(host: RemoteHost) -> Result<Self, SshError> {
+    pub async fn connect_with_agent(
+        host: RemoteHost,
+        options: &SshConnectOptions,
+    ) -> Result<Self, SshError> {
         let mut agent = agent_client()
             .await
             .map_err(|e| SshError::Auth(format!("cannot reach SSH agent: {e}")))?;
@@ -161,7 +312,7 @@ impl SshSession {
             return Err(SshError::Auth("agent holds no identities".to_owned()));
         }
 
-        let mut handle = connect_handle(&host).await?;
+        let mut handle = connect_handle(&host, options).await?;
         // Try every identity in order (OpenSSH semantics): a server that
         // rejects the first key may accept the second. `AgentClient`
         // implements `Signer`: the challenge is forwarded to the agent,
@@ -210,8 +361,9 @@ impl SshSession {
     async fn connect_authenticated(
         host: RemoteHost,
         key: PrivateKeyWithHashAlg,
+        options: &SshConnectOptions,
     ) -> Result<Self, SshError> {
-        let mut handle = connect_handle(&host).await?;
+        let mut handle = connect_handle(&host, options).await?;
         let result = handle
             .authenticate_publickey(host.user.clone(), key)
             .await
@@ -233,10 +385,22 @@ impl SshSession {
     /// Executes a command on the remote host (zero-install: plain exec,
     /// no shadow code on the remote side).
     ///
+    /// Output collection is capped at [`SSH_OUTPUT_CAP_BYTES`] inside the
+    /// collection loop: past the cap the output is truncated with an
+    /// explicit marker instead of buffering without bound. A channel that
+    /// closes without delivering an `ExitStatus` frame is an error — a
+    /// dropped connection is not a silent exit 0 (contract 120).
+    ///
+    /// Once the cap latches, further data is discarded but the channel
+    /// keeps draining to its natural end: closing the channel proactively
+    /// would forfeit the `ExitStatus` frame, which this contract defines as
+    /// an error — truncation is bounded memory, not a truncated session.
+    ///
     /// # Errors
     ///
-    /// Returns [`SshError::Exec`] on channel failures or
-    /// [`SshError::Timeout`] past the exec deadline.
+    /// Returns [`SshError::Exec`] on channel failures, when the channel
+    /// closes without an exit status, or [`SshError::Timeout`] past the
+    /// exec deadline.
     pub async fn exec(&self, command: &str) -> Result<RemoteOutcome, SshError> {
         let handle = &self.handle;
         let mut channel = handle
@@ -248,37 +412,56 @@ impl SshSession {
             .await
             .map_err(|e| SshError::Exec(e.to_string()))?;
         let mut output = Vec::new();
-        let mut exit_code = 0;
+        let mut truncated = false;
+        let mut exit_code: Option<i32> = None;
         let exec = tokio::time::timeout(EXEC_TIMEOUT, async {
             loop {
                 match channel.wait().await {
-                    Some(ChannelMsg::Data { data }) => output.extend_from_slice(&data),
-                    Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        output.extend_from_slice(&data);
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        collect_capped(&mut output, &data, &mut truncated);
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        exit_code = exit_status as i32;
+                        exit_code = Some(exit_status as i32);
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                    // EOF is NOT a terminator: RFC 4254 §5.3 lets the server
+                    // deliver exit-status after EOF (OpenSSH reaps the child
+                    // only after stdout closes). Only a Close frame or a
+                    // dropped channel (None) ends the stream (contract 120).
+                    Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
             }
         });
         match exec.await {
-            Ok(()) => Ok(RemoteOutcome {
-                exit_code,
-                output: String::from_utf8_lossy(&output).into_owned(),
-            }),
+            Ok(()) => {
+                let Some(exit_code) = exit_code else {
+                    // Channel closed (or dropped) without an exit status:
+                    // reporting the default 0 here would turn a broken
+                    // connection into a fake success (contract 120).
+                    return Err(SshError::Exec(
+                        "channel closed without an exit status".to_owned(),
+                    ));
+                };
+                let output = finish_capped_output(&output, truncated);
+                Ok(RemoteOutcome { exit_code, output })
+            }
             Err(_) => Err(SshError::Timeout),
         }
     }
 
-    /// Reads a remote file into a string.
+    /// Reads a remote file into a string. The read-back is subject to the
+    /// same [`SSH_OUTPUT_CAP_BYTES`] collection cap as exec output.
     ///
     /// # Errors
     ///
-    /// Propagates [`SshError::Exec`] when the `cat` pipeline fails.
+    /// Propagates [`SshError::Exec`] when `path` is empty or the `cat`
+    /// pipeline fails.
     pub async fn read_file(&self, path: &str) -> Result<String, SshError> {
+        if path.is_empty() {
+            // An empty path would interpolate into `cat -- ` and hang on
+            // stdin until the deadline; reject immediately (contract 120).
+            return Err(SshError::Exec("empty remote path".to_owned()));
+        }
         let outcome = self.exec(&format!("cat -- {}", shell_quote(path))).await?;
         if outcome.exit_code == 0 {
             Ok(outcome.output)
@@ -291,7 +474,10 @@ impl SshSession {
     }
 
     /// Writes a string to a remote file through stdin, then reads it back
-    /// to verify the round-trip.
+    /// to verify the round-trip. The round-trip read-back runs only when
+    /// the content is within [`SSH_OUTPUT_CAP_BYTES`]; larger writes are
+    /// verified by exit status alone (a full read-back would double the
+    /// memory for content already known to exceed the cap).
     ///
     /// The channel is split so stdin writes and remote output drain
     /// concurrently: a remote pipeline that writes more than the channel
@@ -300,9 +486,13 @@ impl SshSession {
     ///
     /// # Errors
     ///
-    /// Propagates [`SshError::Exec`] on pipeline failure or verification
-    /// mismatch.
+    /// Propagates [`SshError::Exec`] when `path` is empty, on pipeline
+    /// failure, or on verification mismatch.
     pub async fn write_file(&self, path: &str, contents: &str) -> Result<(), SshError> {
+        if path.is_empty() {
+            // Same immediate rejection as read_file (contract 120).
+            return Err(SshError::Exec("empty remote path".to_owned()));
+        }
         let channel = self
             .handle
             .channel_open_session()
@@ -341,7 +531,10 @@ impl SshSession {
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         status = Some(exit_status as i32);
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                    // Same EOF semantics as exec: exit-status may legally
+                    // arrive after EOF (contract 120); only Close or a
+                    // dropped channel ends the drain.
+                    Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
             }
@@ -370,22 +563,63 @@ impl SshSession {
                 "write to {path} failed with status {status:?}"
             )));
         }
-        // Round-trip verification: read back and compare.
-        let verify = self.read_file(path).await?;
-        if verify == contents {
-            Ok(())
-        } else {
-            Err(SshError::Exec(format!(
-                "write to {path} verification mismatch"
-            )))
+        // Round-trip verification: read back and compare, only when the
+        // content fits the read-back cap (contract 120: an oversized write
+        // verifies by exit status, not by doubling memory).
+        if contents.len() <= SSH_OUTPUT_CAP_BYTES {
+            let verify = self.read_file(path).await?;
+            if verify != contents {
+                return Err(SshError::Exec(format!(
+                    "write to {path} verification mismatch"
+                )));
+            }
         }
+        Ok(())
     }
 }
 
-/// Minimal single-word shell quoting for paths we interpolate.
+/// Appends `data` to `output` under the collection cap: whole chunks while
+/// under the cap, a partial slice at the boundary, nothing once past it.
+/// `truncated` latches so the caller can append the marker.
+fn collect_capped(output: &mut Vec<u8>, data: &[u8], truncated: &mut bool) {
+    if output.len() >= SSH_OUTPUT_CAP_BYTES {
+        *truncated = true;
+        return;
+    }
+    let room = SSH_OUTPUT_CAP_BYTES - output.len();
+    if data.len() > room {
+        output.extend_from_slice(&data[..room]);
+        *truncated = true;
+    } else {
+        output.extend_from_slice(data);
+    }
+}
+
+/// Renders collected bytes into the final output string: when truncation
+/// latched, the marker lands inside the cap budget on a UTF-8 character
+/// boundary — `String::truncate` at a raw byte cut panics on multi-byte
+/// characters (CJK), so the cut walks back to the nearest boundary first.
+fn finish_capped_output(raw: &[u8], truncated: bool) -> String {
+    let mut output = String::from_utf8_lossy(raw).into_owned();
+    if truncated {
+        let mut cut = SSH_OUTPUT_CAP_BYTES.saturating_sub(SSH_TRUNCATED_MARKER.len());
+        while cut > 0 && !output.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        output.truncate(cut);
+        output.push_str(SSH_TRUNCATED_MARKER);
+    }
+    output
+}
+
+/// Minimal single-word shell quoting for paths we interpolate. The empty
+/// string is quoted (`''`) so it never interpolates into a bare `cat -- `
+/// that would hang on stdin (contract 120 defense-in-depth; callers reject
+/// empty paths earlier).
 fn shell_quote(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
     {
         s.to_owned()
     } else {
@@ -397,13 +631,29 @@ fn shell_quote(s: &str) -> String {
 /// event stream, contract 030).
 #[must_use]
 pub fn ssh_error_event(seq: u64, turn_id: &str, error: &SshError) -> Event {
+    ssh_event(seq, turn_id, "ssh", &error.to_string())
+}
+
+/// Builds the session event for a host-key warning (kind="ssh_host_key"):
+/// the message comes from [`SshConnectOptions::warnings`] collected during
+/// the handshake (missing known_hosts, unknown host — contract 120: never
+/// silent). The caller supplies stream-owned `seq`/`turn_id`; the crate
+/// never fabricates event coordinates itself.
+#[must_use]
+pub fn ssh_warning_event(seq: u64, turn_id: &str, message: &str) -> Event {
+    ssh_event(seq, turn_id, "ssh_host_key", message)
+}
+
+/// Single constructor for SSH stream events: both the error and the
+/// host-key warning shapes share one field layout so they cannot drift.
+fn ssh_event(seq: u64, turn_id: &str, kind: &str, message: &str) -> Event {
     Event {
         seq,
         ts: chrono::Utc::now(),
         turn_id: turn_id.to_owned(),
         kind: EventKind::Error {
-            kind: "ssh".to_owned(),
-            message: error.to_string(),
+            kind: kind.to_owned(),
+            message: message.to_owned(),
         },
     }
 }
