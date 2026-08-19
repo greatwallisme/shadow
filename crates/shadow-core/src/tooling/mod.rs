@@ -13,8 +13,8 @@ use shadow_execpolicy::Decision;
 use shadow_protocol::EventKind;
 
 use crate::tools::{
-    InterruptBehavior, Tool, ToolCallRequest, ToolContext, ToolDefinition, ToolError, ToolOutput,
-    ToolRegistry,
+    InterruptBehavior, SshConfigError, SshTarget, Tool, ToolCallRequest, ToolContext,
+    ToolDefinition, ToolError, ToolOutput, ToolRegistry,
 };
 
 /// Builds the registry with the built-in tool set in fixed insertion order.
@@ -800,6 +800,14 @@ struct SshTool;
 /// The actions one `ssh` invocation can take.
 const SSH_ACTIONS: &str = "exec <command> | read <path> | write <path> <contents>";
 
+/// One validated `ssh` invocation (contract 124): the action whitelist and
+/// per-action required arguments are resolved before any network I/O.
+enum SshInvocation<'a> {
+    Exec(&'a str),
+    Read(&'a str),
+    Write(&'a str, &'a str),
+}
+
 impl Tool for SshTool {
     fn definition(&self) -> &ToolDefinition {
         static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
@@ -829,70 +837,26 @@ impl Tool for SshTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
+            // Parameter validation FIRST (contract 124): the action
+            // whitelist and per-action required arguments are checked
+            // before any network I/O — an invalid call never dials.
             let action = arg(&args, "action")?;
-            // No [ssh] config: explicit error with configuration guidance —
-            // the capability is registered but unconfigured, which must be
-            // visible, not silent (contract 121).
-            let Some(endpoint) = &ctx.ssh else {
-                return Err(ToolError::Execution {
-                    tool: "ssh".to_owned(),
-                    message: "no [ssh] section in shadow.toml: configure host/user/port \
-                              (and key_path or agent) to enable the ssh tool"
-                        .to_owned(),
-                });
-            };
-            // Same permission pipeline as bash (contract 032/121): the
-            // command text is evaluated before any remote I/O, so ssh
-            // cannot bypass approval.
-            if action == "exec" || action == "write" {
-                let command = if action == "exec" {
-                    arg(&args, "command")?.to_owned()
-                } else {
-                    format!(
-                        "ssh write {} ({} bytes)",
-                        arg(&args, "path")?,
-                        arg(&args, "contents")?.len()
-                    )
-                };
-                if let Some(gate) = &ctx.permission {
-                    let verdict = gate.evaluate(&command);
-                    match verdict.decision {
-                        Decision::Deny => {
-                            return Err(ToolError::PermissionRequired {
-                                tool: "ssh".to_owned(),
-                                reason: "denied by execution policy".to_owned(),
-                            });
-                        }
-                        Decision::Ask => {
-                            return Err(ToolError::PermissionRequired {
-                                tool: "ssh".to_owned(),
-                                reason: "permission required (ask)".to_owned(),
-                            });
-                        }
-                        Decision::Allow => {}
-                    }
-                }
-            }
-            let session = ssh_session_for(endpoint).await?;
-            let (text, success) = match action {
+            let (evaluation, invocation) = match action {
                 "exec" => {
                     let command = arg(&args, "command")?;
-                    let (output, code) = session.exec(command).await.map_err(exec_error)?;
-                    (output, code == 0)
+                    (command.to_owned(), SshInvocation::Exec(command))
                 }
                 "read" => {
                     let path = arg(&args, "path")?;
-                    let content = session.read_file(path).await.map_err(exec_error)?;
-                    (content, true)
+                    (format!("ssh read {path}"), SshInvocation::Read(path))
                 }
                 "write" => {
                     let path = arg(&args, "path")?;
                     let contents = arg(&args, "contents")?;
-                    session
-                        .write_file(path, contents)
-                        .await
-                        .map_err(exec_error)?;
-                    ("written".to_owned(), true)
+                    (
+                        format!("ssh write {path}"),
+                        SshInvocation::Write(path, contents),
+                    )
                 }
                 other => {
                     return Err(ToolError::InvalidArguments {
@@ -901,11 +865,81 @@ impl Tool for SshTool {
                     });
                 }
             };
+            // Endpoint resolution: the classified config error (contract
+            // 125) or the unconfigured guidance (contract 121) — never a
+            // silent absence.
+            let endpoint = match &ctx.ssh {
+                Some(SshTarget::Configured(endpoint)) => endpoint,
+                Some(SshTarget::Misconfigured(error)) => {
+                    return Err(ToolError::Execution {
+                        tool: "ssh".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+                None => {
+                    return Err(ToolError::Execution {
+                        tool: "ssh".to_owned(),
+                        message: SshConfigError::Unconfigured.to_string(),
+                    });
+                }
+            };
+            // Sandbox boundary (contract 032/124): remote execution cannot
+            // run inside the local boundary — explicit refusal, never a
+            // silent bypass.
+            if ctx.sandbox.is_some() {
+                return Err(ToolError::Execution {
+                    tool: "ssh".to_owned(),
+                    message: "ssh tool is disabled while a sandbox is active: remote execution \
+                              cannot run inside the sandbox boundary; disable the sandbox or \
+                              remove [ssh] to use it"
+                        .to_owned(),
+                });
+            }
+            // Permission pipeline (contract 124): ALL actions are
+            // evaluated before any remote I/O — read cannot bypass
+            // approval, and the evaluated text is the real operation text
+            // (the `ssh <action> <path>` shape, never a fabricated string).
+            if let Some(gate) = &ctx.permission {
+                match gate.evaluate(&evaluation).decision {
+                    Decision::Deny => {
+                        return Err(ToolError::PermissionRequired {
+                            tool: "ssh".to_owned(),
+                            reason: "denied by execution policy".to_owned(),
+                        });
+                    }
+                    Decision::Ask => {
+                        return Err(ToolError::PermissionRequired {
+                            tool: "ssh".to_owned(),
+                            reason: "permission required (ask)".to_owned(),
+                        });
+                    }
+                    Decision::Allow => {}
+                }
+            }
+            // Session reuse (contract 124): one dial per context, cached;
+            // a failed dial is never cached so the next call retries.
+            let session = ssh_session_for(ctx, endpoint).await?;
+            let (text, success) = match invocation {
+                SshInvocation::Exec(command) => {
+                    let (output, code) = session.exec(command).await.map_err(exec_error)?;
+                    (output, code == 0)
+                }
+                SshInvocation::Read(path) => {
+                    let content = session.read_file(path).await.map_err(exec_error)?;
+                    (content, true)
+                }
+                SshInvocation::Write(path, contents) => {
+                    session
+                        .write_file(path, contents)
+                        .await
+                        .map_err(exec_error)?;
+                    ("written".to_owned(), true)
+                }
+            };
             // Remote output is untrusted external input (contract 033):
             // it enters the model context sanitized and boundary-wrapped,
             // exactly like bash output — the ssh path cannot skip the
             // sanitize pipeline.
-            let (text, success) = (text, success);
             let sanitized = sanitize_external(&text);
             Ok(if success {
                 ToolOutput::ok(sanitized)
@@ -925,22 +959,63 @@ fn exec_error(message: String) -> ToolError {
 }
 
 // Test seam for `SshTool`: when set, the tool drives this scripted
-// session instead of dialing the configured host (contract 121
-// verification without real remote I/O).
+// session instead of dialing the configured host (contract 121/124/128
+// verification without real remote I/O). The seam lives EXCLUSIVELY in
+// [`dial_session`] (the I/O boundary) — the adapter mapping functions are
+// exercised directly by unit tests.
 #[cfg(test)]
 thread_local! {
     static SCRIPTED_SSH: std::cell::RefCell<Option<Arc<dyn RemoteExecSession>>> =
         const { std::cell::RefCell::new(None) };
+    static SCRIPTED_DIAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCRIPTED_DIAL_FAILURE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Builds the remote session for an endpoint. Production path connects
-/// via key file or SSH agent (contract 030); the test seam short-circuits
-/// to the scripted session.
+/// Builds the remote session for an endpoint, reusing the context's cache
+/// (contract 124): the first successful dial is stored and reused; a
+/// failed dial is never cached so the next call retries.
 async fn ssh_session_for(
+    ctx: &crate::tools::ToolContext,
+    endpoint: &crate::tools::SshEndpoint,
+) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
+    let Some(cache) = &ctx.ssh_session else {
+        return dial_session(endpoint).await;
+    };
+    // Scope the guard so it is provably dropped before the dial await
+    // (a `MutexGuard` is not `Send`, so it must never cross an await).
+    let cached = {
+        let guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.as_ref().map(Arc::clone)
+    };
+    if let Some(session) = cached {
+        return Ok(session);
+    }
+    // Dial outside the lock: the handshake must not block concurrent
+    // callers. A concurrent double-dial is accepted (last store wins).
+    let session = dial_session(endpoint).await?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(Arc::clone(&session));
+    }
+    Ok(session)
+}
+
+/// Dials a remote session for an endpoint (contract 128: the ONLY test
+/// seam boundary — production connect branches and the adapter mapping
+/// must never be short-circuited anywhere else). Production connects via
+/// key file or SSH agent (contract 030).
+async fn dial_session(
     endpoint: &crate::tools::SshEndpoint,
 ) -> Result<Arc<dyn RemoteExecSession>, ToolError> {
     #[cfg(test)]
     {
+        SCRIPTED_DIAL_COUNT.with(|count| count.set(count.get() + 1));
+        if let Some(failure) = SCRIPTED_DIAL_FAILURE.with(|f| f.borrow().clone()) {
+            return Err(exec_error(failure));
+        }
         let scripted = SCRIPTED_SSH.with(|s| s.borrow().clone());
         if let Some(session) = scripted {
             return Ok(session);
@@ -955,14 +1030,26 @@ async fn ssh_session_for(
     let session = if let Some(key_path) = &endpoint.key_path {
         shadow_ssh::SshSession::connect_with_key(host, key_path, &options)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| map_session_error(&e))
     } else {
         shadow_ssh::SshSession::connect_with_agent(host, &options)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| map_session_error(&e))
     }
     .map_err(exec_error)?;
     Ok(Arc::new(LiveSshSession(session)))
+}
+
+/// Maps a remote outcome to the tool surface (contract 128): pure
+/// mapping functions exercised directly by unit tests — the adapter never
+/// short-circuits around them.
+fn map_exec_outcome(outcome: shadow_ssh::RemoteOutcome) -> (String, i32) {
+    (outcome.output, outcome.exit_code)
+}
+
+/// Maps a session-level failure to the tool error text (contract 128).
+fn map_session_error(error: &shadow_ssh::SshError) -> String {
+    error.to_string()
 }
 
 /// Production adapter: a live `SshSession` as a [`RemoteExecSession`].
@@ -978,8 +1065,8 @@ impl RemoteExecSession for LiveSshSession {
             self.0
                 .exec(command)
                 .await
-                .map(|outcome| (outcome.output, outcome.exit_code))
-                .map_err(|e| e.to_string())
+                .map(map_exec_outcome)
+                .map_err(|e| map_session_error(&e))
         })
     }
 
@@ -987,7 +1074,12 @@ impl RemoteExecSession for LiveSshSession {
         &'a self,
         path: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<String, String>> {
-        Box::pin(async move { self.0.read_file(path).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.0
+                .read_file(path)
+                .await
+                .map_err(|e| map_session_error(&e))
+        })
     }
 
     fn write_file<'a>(
@@ -999,7 +1091,7 @@ impl RemoteExecSession for LiveSshSession {
             self.0
                 .write_file(path, contents)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| map_session_error(&e))
         })
     }
 }
@@ -1363,10 +1455,14 @@ mod tests {
     use shadow_protocol::ToolResultRef;
 
     use super::RemoteExecSession;
+    use super::SCRIPTED_DIAL_COUNT;
+    use super::SCRIPTED_DIAL_FAILURE;
     use super::SCRIPTED_SSH;
     use super::SshTool;
     use super::builtin_registry;
     use super::local_shell;
+    use super::map_exec_outcome;
+    use super::map_session_error;
     use crate::tools::Tool as _;
     use futures::FutureExt as _;
 
@@ -2176,14 +2272,40 @@ mod tests {
     /// Installs a scripted session; the returned guard uninstalls it on
     /// drop, so tests never leak the seam into each other. The session Arc
     /// is intentionally leaked for the test's lifetime (process exits with
-    /// the test binary).
+    /// the test binary). The dial counter resets with every install so
+    /// per-test assertions start from a clean base.
     fn scripted_ssh(payload: &'static str) -> ScriptGuard {
         let session: Arc<ScriptedSsh> = Arc::new(ScriptedSsh { payload });
         SCRIPTED_SSH.with(|s| {
             *s.borrow_mut() = Some(Arc::clone(&session) as Arc<dyn RemoteExecSession>);
         });
+        SCRIPTED_DIAL_FAILURE.with(|f| {
+            *f.borrow_mut() = None;
+        });
+        reset_scripted_dial();
         std::mem::forget(session);
         ScriptGuard
+    }
+
+    /// Installs a dial failure for the next `dial_session` call (contract
+    /// 124: a failed dial must never be cached); the returned guard
+    /// uninstalls the failure on drop — the scripted session installed
+    /// separately stays alive.
+    fn scripted_dial_failure(message: &'static str) -> DialFailureGuard {
+        SCRIPTED_DIAL_FAILURE.with(|f| {
+            *f.borrow_mut() = Some(message.to_owned());
+        });
+        reset_scripted_dial();
+        DialFailureGuard
+    }
+
+    /// How many times `dial_session` ran since the last reset.
+    fn scripted_dial_count() -> usize {
+        SCRIPTED_DIAL_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn reset_scripted_dial() {
+        SCRIPTED_DIAL_COUNT.with(|count| count.set(0));
     }
 
     /// Uninstalls the scripted ssh session on drop.
@@ -2197,18 +2319,32 @@ mod tests {
         }
     }
 
+    /// Uninstalls the scripted dial failure on drop.
+    struct DialFailureGuard;
+
+    impl Drop for DialFailureGuard {
+        fn drop(&mut self) {
+            SCRIPTED_DIAL_FAILURE.with(|f| {
+                *f.borrow_mut() = None;
+            });
+        }
+    }
+
     fn ssh_context(
         permission: Option<Arc<dyn crate::tools::PermissionGate>>,
     ) -> crate::tools::ToolContext {
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir, std::env::temp_dir());
         ctx.permission = permission;
-        ctx.ssh = Some(crate::tools::SshEndpoint {
-            host: "prod-host".to_owned(),
-            user: "deploy".to_owned(),
-            port: 22,
-            key_path: None,
-        });
+        ctx.ssh = Some(crate::tools::SshTarget::Configured(
+            crate::tools::SshEndpoint {
+                host: "prod-host".to_owned(),
+                user: "deploy".to_owned(),
+                port: 22,
+                key_path: None,
+            },
+        ));
+        ctx.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
         ctx
     }
 
@@ -2339,5 +2475,342 @@ mod tests {
                 "{mode_file} must assemble through the shared gated_context factory"
             );
         }
+    }
+
+    // --- Contract 124: validation / gate / boundary / session reuse ---
+
+    /// A permission gate that records every evaluated text and always
+    /// allows, so tests can assert on the exact evaluation string.
+    #[derive(Debug)]
+    struct RecordingGate(std::sync::Mutex<Vec<String>>);
+
+    impl crate::tools::PermissionGate for RecordingGate {
+        fn evaluate(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(command.to_owned());
+            shadow_execpolicy::PermissionVerdict {
+                decision: shadow_execpolicy::Decision::Allow,
+                kind: shadow_execpolicy::PermissionKind::Command,
+            }
+        }
+    }
+
+    impl RecordingGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_unknown_action_no_dial() {
+        // Validation-first (contract 124): an unknown action is rejected
+        // before any network I/O — the dial counter stays at zero.
+        let ctx = ssh_context(None);
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        let err = tool
+            .run(&ctx, serde_json::json!({ "action": "foobar" }))
+            .await
+            .expect_err("unknown action must error");
+        assert!(
+            matches!(&err, crate::tools::ToolError::InvalidArguments { .. }),
+            "unknown action surfaces as an argument error: {err}"
+        );
+        assert_eq!(
+            scripted_dial_count(),
+            0,
+            "an invalid call must never dial the remote host"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_missing_arg_no_dial() {
+        // Validation-first (contract 124): a `read` without `path` is
+        // rejected before dialing, naming the missing key.
+        let ctx = ssh_context(None);
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        let err = tool
+            .run(&ctx, serde_json::json!({ "action": "read" }))
+            .await
+            .expect_err("missing path must error");
+        assert!(
+            err.to_string().contains("path"),
+            "error names the missing key: {err}"
+        );
+        assert_eq!(scripted_dial_count(), 0, "no dial for an invalid call");
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_read_permission_pipeline() {
+        // Full-action gate (contract 124): `read` routes through the SAME
+        // permission pipeline as exec — a deny rule on the read target
+        // blocks the call before any remote I/O.
+        let gate = denying_gate(&["ssh read"]);
+        let ctx = ssh_context(Some(gate));
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        let err = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "action": "read", "path": "/etc/shadow" }),
+            )
+            .await
+            .expect_err("denied read must not execute");
+        assert!(
+            matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
+            "read denial surfaces as a permission error: {err}"
+        );
+        assert_eq!(scripted_dial_count(), 0, "denied read must not dial");
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_gate_family_table() {
+        // Family table (contract 124): ALL three actions go through the
+        // same gate — no action can bypass approval.
+        let gate = denying_gate(&["ssh exec", "ssh read", "ssh write"]);
+        let ctx = ssh_context(Some(gate));
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        for (label, args) in [
+            (
+                "exec",
+                serde_json::json!({ "action": "exec", "command": "ssh exec deploy" }),
+            ),
+            (
+                "read",
+                serde_json::json!({ "action": "read", "path": "/etc/hosts" }),
+            ),
+            (
+                "write",
+                serde_json::json!({ "action": "write", "path": "/tmp/x", "contents": "y" }),
+            ),
+        ] {
+            let err = tool
+                .run(&ctx, args)
+                .await
+                .expect_err(&format!("{label} must be denied"));
+            assert!(
+                matches!(&err, crate::tools::ToolError::PermissionRequired { tool, .. } if tool == "ssh"),
+                "{label} denial surfaces as a permission error: {err}"
+            );
+        }
+        assert_eq!(scripted_dial_count(), 0, "denied calls must not dial");
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_write_permission_text() {
+        // Evaluation text (contract 124): write evaluates the real
+        // operation text `ssh write <path>` — never a fabricated string
+        // with placeholder content.
+        let recorder = RecordingGate::new();
+        let ctx = ssh_context(Some(
+            Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>
+        ));
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        tool.run(
+            &ctx,
+            serde_json::json!({ "action": "write", "path": "/tmp/x", "contents": "hello" }),
+        )
+        .await
+        .expect("write succeeds against scripted session");
+        assert_eq!(
+            recorder.recorded(),
+            vec!["ssh write /tmp/x".to_owned()],
+            "the evaluated text is the real operation, no fabricated placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_rejects_when_sandbox_active() {
+        // Sandbox boundary (contract 124): with a sandbox attached the
+        // tool refuses explicitly — remote execution cannot silently
+        // bypass sandbox-as-boundary.
+        let (dir, _guard) = temp_dir();
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.ssh = Some(crate::tools::SshTarget::Configured(
+            crate::tools::SshEndpoint {
+                host: "prod-host".to_owned(),
+                user: "deploy".to_owned(),
+                port: 22,
+                key_path: None,
+            },
+        ));
+        ctx.sandbox = Some(Arc::new(TestSandbox { root: dir }));
+        let _ssh = scripted_ssh("ok");
+        let tool = SshTool;
+        let err = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "action": "exec", "command": "ls" }),
+            )
+            .await
+            .expect_err("sandboxed context must refuse ssh");
+        assert!(
+            err.to_string().contains("sandbox"),
+            "error names the sandbox refusal: {err}"
+        );
+        assert_eq!(scripted_dial_count(), 0, "sandbox refusal must not dial");
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_session_reused() {
+        // Session reuse (contract 124): consecutive calls in one context
+        // share a single dial.
+        let ctx = ssh_context(None);
+        let _guard = scripted_ssh("ok");
+        let tool = SshTool;
+        for (label, args) in [
+            (
+                "exec",
+                serde_json::json!({ "action": "exec", "command": "ls" }),
+            ),
+            (
+                "read",
+                serde_json::json!({ "action": "read", "path": "/tmp/a" }),
+            ),
+            (
+                "write",
+                serde_json::json!({ "action": "write", "path": "/tmp/b", "contents": "c" }),
+            ),
+        ] {
+            tool.run(&ctx, args)
+                .await
+                .unwrap_or_else(|e| panic!("{label} succeeds: {e}"));
+        }
+        assert_eq!(
+            scripted_dial_count(),
+            1,
+            "three calls in one context dial exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_tool_session_failure_not_cached() {
+        // A failed dial is never cached (contract 124): the next call
+        // retries and succeeds.
+        let ctx = ssh_context(None);
+        let _ssh = scripted_ssh("ok");
+        let fail = scripted_dial_failure("connect refused");
+        let tool = SshTool;
+        let err = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "action": "exec", "command": "ls" }),
+            )
+            .await
+            .expect_err("first call must fail");
+        assert!(
+            err.to_string().contains("connect refused"),
+            "dial failure surfaces: {err}"
+        );
+        drop(fail);
+        tool.run(
+            &ctx,
+            serde_json::json!({ "action": "exec", "command": "ls" }),
+        )
+        .await
+        .expect("second call retries and succeeds");
+        assert_eq!(
+            scripted_dial_count(),
+            2,
+            "the failed dial is not cached; the retry dials again"
+        );
+    }
+
+    // --- Contract 128: production mapping executed + seam position ---
+
+    #[test]
+    fn test_live_session_error_translation() {
+        // The production error mapping is exercised directly (contract
+        // 128): session errors translate to the tool error text without
+        // swallowing the detail.
+        let text = map_session_error(&shadow_ssh::SshError::Timeout);
+        assert!(
+            text.contains("timeout"),
+            "timeout error text carries the cause: {text}"
+        );
+        let text = map_session_error(&shadow_ssh::SshError::Connect("no route".to_owned()));
+        assert!(
+            text.contains("no route"),
+            "connect error text carries the cause: {text}"
+        );
+    }
+
+    #[test]
+    fn test_live_session_result_mapping() {
+        // The production outcome mapping is exercised directly (contract
+        // 128): exit code and output pass through unchanged.
+        let (output, code) = map_exec_outcome(shadow_ssh::RemoteOutcome {
+            exit_code: 7,
+            output: "remote output".to_owned(),
+        });
+        assert_eq!(output, "remote output");
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn test_ssh_dial_seam_guard() {
+        // Seam position guard (contract 128): the test seam must live
+        // ONLY in `dial_session` — the run body and helpers between the
+        // tool impl and the seam must contain no cfg(test) short-circuit.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+            .expect("tooling source");
+        let start = source
+            .find("impl Tool for SshTool")
+            .expect("ssh tool impl exists");
+        // The seam declaration itself (thread_local block) carries the
+        // cfg(test) attribute — the guarded production region ends at the
+        // seam's doc comment, not at the static.
+        let end = source
+            .find("// Test seam for `SshTool`")
+            .expect("ssh seam doc comment exists");
+        let production_region = &source[start..end];
+        assert!(
+            !production_region.contains("#[cfg(test)]"),
+            "the test seam must live only in dial_session (contract 128)"
+        );
+    }
+
+    #[test]
+    fn test_ssh_production_mapping_executed() {
+        // The adapter wires the SAME pure mapping functions the unit
+        // tests execute (contract 128): the mapping is production code,
+        // not a string-grepped claim.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+            .expect("tooling source");
+        let start = source
+            .find("impl RemoteExecSession for LiveSshSession")
+            .expect("live adapter impl exists");
+        let end = source
+            .find("impl Tool for BashTool")
+            .expect("bash impl exists");
+        let adapter = &source[start..end];
+        assert!(
+            adapter.contains("map_exec_outcome"),
+            "exec maps through the tested pure function"
+        );
+        assert!(
+            adapter.contains("map_session_error"),
+            "errors map through the tested pure function"
+        );
     }
 }

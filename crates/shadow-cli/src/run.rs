@@ -471,42 +471,111 @@ pub(crate) fn gated_context(
         crate::permission_model(no_approve, mode, rules),
     )));
     context.sandbox = sandbox;
-    // [ssh] endpoint resolution (contract 121): absent when shadow.toml has
-    // no [ssh] section — the ssh tool then reports its explicit
-    // configuration error. Only a key-file PATH travels; key material and
-    // passwords never enter the context (contract 030 boundary).
-    context.ssh = config.and_then(ssh_endpoint_from_config);
+    // [ssh] endpoint resolution (contract 121/125): absent when shadow.toml
+    // has no [ssh] section — the ssh tool then reports its explicit
+    // configuration error; a misconfigured section carries its classified
+    // error so the tool names the exact problem. A resolved endpoint is
+    // attached through the SAME `with_ssh` injection point the SDK exposes
+    // (contract 128: the CLI is the first embedder). Only a key-file PATH
+    // travels; key material and passwords never enter the context
+    // (contract 030 boundary). Session cache: one dial per context,
+    // reused across calls (contract 124).
+    match config.map(ssh_endpoint_from_config) {
+        Some(Ok(endpoint)) => {
+            context = context.with_ssh(endpoint);
+        }
+        Some(Err(error)) => {
+            context.ssh = Some(shadow_core::tools::SshTarget::Misconfigured(error));
+        }
+        None => {}
+    }
+    context.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
     context
 }
 
 /// Resolves the optional `[ssh]` section (`host` / `user` / `port` /
 /// `key_path` / `agent`) into the tool-context endpoint (contract 121).
-/// A section without `host` or `user` is ignored — an incomplete target
-/// would only produce confusing connect failures downstream.
+/// The classified error taxonomy (contract 125) distinguishes absent /
+/// incomplete / invalid: an incomplete target must never fall through to
+/// confusing connect failures downstream, and an invalid value must never
+/// silently fall back to a default.
 fn ssh_endpoint_from_config(
     config: &shadow_config::Config,
-) -> Option<shadow_core::tools::SshEndpoint> {
-    let host = config.get_str("ssh.host")?.to_owned();
-    let user = config.get_str("ssh.user").unwrap_or_default().to_owned();
-    if host.is_empty() || user.is_empty() {
-        return None;
+) -> Result<shadow_core::tools::SshEndpoint, shadow_core::tools::SshConfigError> {
+    if config.get("ssh").is_none() {
+        return Err(shadow_core::tools::SshConfigError::Unconfigured);
     }
-    Some(shadow_core::tools::SshEndpoint {
+    let host = config
+        .get_str("ssh.host")
+        .filter(|host| !host.is_empty())
+        .ok_or(shadow_core::tools::SshConfigError::Incomplete("host"))?
+        .to_owned();
+    let user = config
+        .get_str("ssh.user")
+        .filter(|user| !user.is_empty())
+        .ok_or(shadow_core::tools::SshConfigError::Incomplete("user"))?
+        .to_owned();
+    let port = match config.get("ssh.port") {
+        None => 22,
+        Some(toml::Value::Integer(port)) if (1..=65535).contains(port) => *port as u16,
+        Some(other) => {
+            return Err(shadow_core::tools::SshConfigError::Invalid {
+                key: "port",
+                expectation: "an integer in 1..=65535",
+                value: other.to_string(),
+            });
+        }
+    };
+    let key_path = if config.get_bool("ssh.agent").unwrap_or(false) {
+        None
+    } else {
+        resolve_ssh_key_path(config)?
+    };
+    Ok(shadow_core::tools::SshEndpoint {
         host,
         user,
-        port: config
-            .get("ssh.port")
-            .and_then(toml::Value::as_integer)
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(22),
-        // agent=true (or key_path unset) → SSH-agent auth; otherwise the
-        // configured key file path.
-        key_path: if config.get_bool("ssh.agent").unwrap_or(false) {
-            None
-        } else {
-            config.get_str("ssh.key_path").map(std::path::PathBuf::from)
-        },
+        port,
+        key_path,
     })
+}
+
+/// Resolves `ssh.key_path` against the config-system path convention
+/// (contract 125): `~` expands to the home directory, absolute paths pass
+/// through, and a relative path anchors on the main configuration file's
+/// directory (the same anchor `include` resolution uses) — never the
+/// process CWD. An empty value means unset (SSH-agent auth).
+fn resolve_ssh_key_path(
+    config: &shadow_config::Config,
+) -> Result<Option<std::path::PathBuf>, shadow_core::tools::SshConfigError> {
+    let Some(raw) = config.get_str("ssh.key_path") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return config
+            .home_dir()
+            .map(|home| Some(home.join(rest)))
+            .ok_or_else(|| shadow_core::tools::SshConfigError::Invalid {
+                key: "key_path",
+                expectation: "resolvable against the home directory",
+                value: raw.to_owned(),
+            });
+    }
+    let path = std::path::Path::new(raw);
+    if path.is_absolute() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    match config.main_config_dir() {
+        Some(dir) => Ok(Some(dir.join(raw))),
+        None => Err(shadow_core::tools::SshConfigError::Invalid {
+            key: "key_path",
+            expectation: "an absolute path, a ~-prefixed path, or resolvable against the main \
+                          config directory",
+            value: raw.to_owned(),
+        }),
+    }
 }
 
 /// The session summary path for a session id — the SINGLE derivation shared
@@ -1810,6 +1879,180 @@ mod tests {
         assert!(
             effective_after.contains("turn timed out"),
             "the persisted events (including the dangling call record) stay on disk"
+        );
+    }
+
+    // --- Contract 125: [ssh] endpoint resolution taxonomy ---
+
+    use shadow_core::tools::{SshConfigError, SshEndpoint};
+
+    /// Loads a config from `dir`'s `shadow.toml` with an env containing
+    /// the given extra variables (HOME for `~` expansion tests).
+    fn loader_with_env(dir: &Path, extra: BTreeMap<String, String>) -> shadow_config::Config {
+        shadow_config::ConfigLoader::new(Arc::new(extra))
+            .with_project_dir(dir)
+            .load()
+            .expect("config loads")
+    }
+
+    fn ssh_config(dir: &Path, toml: &str) -> shadow_config::Config {
+        std::fs::write(dir.join("shadow.toml"), toml).expect("writes shadow.toml");
+        loader(dir)
+    }
+
+    #[test]
+    fn test_ssh_config_unconfigured_class() {
+        // No [ssh] section at all → the Unconfigured class with config
+        // guidance (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(&dir, "permissions.mode = \"ask\"\n");
+        let err =
+            super::ssh_endpoint_from_config(&config).expect_err("absent section is Unconfigured");
+        assert_eq!(err, SshConfigError::Unconfigured);
+        assert!(
+            err.to_string().contains("shadow.toml"),
+            "error carries configuration guidance: {err}"
+        );
+    }
+
+    #[test]
+    fn test_ssh_config_incomplete_missing_user() {
+        // host present, user missing → Incomplete naming the missing key
+        // (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(&dir, "[ssh]\nhost = \"prod\"\n");
+        let err = super::ssh_endpoint_from_config(&config).expect_err("missing user is Incomplete");
+        assert_eq!(err, SshConfigError::Incomplete("user"));
+        assert!(err.to_string().contains("user"), "names the key: {err}");
+    }
+
+    #[test]
+    fn test_ssh_config_incomplete_missing_host() {
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(&dir, "[ssh]\nuser = \"deploy\"\n");
+        let err = super::ssh_endpoint_from_config(&config).expect_err("missing host is Incomplete");
+        assert_eq!(err, SshConfigError::Incomplete("host"));
+        assert!(err.to_string().contains("host"), "names the key: {err}");
+    }
+
+    #[test]
+    fn test_ssh_config_invalid_port_string() {
+        // A TOML string port is invalid — never a silent fallback to 22
+        // (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(
+            &dir,
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nport = \"2222\"\n",
+        );
+        let err = super::ssh_endpoint_from_config(&config).expect_err("string port is Invalid");
+        assert!(
+            matches!(err, SshConfigError::Invalid { key: "port", .. }),
+            "port invalid class: {err}"
+        );
+        assert!(err.to_string().contains("2222"), "names the value: {err}");
+    }
+
+    #[test]
+    fn test_ssh_config_invalid_port_out_of_range() {
+        for bad in ["port = 0", "port = 65536", "port = -1"] {
+            let (dir, _guard) = temp_dir();
+            let config = ssh_config(
+                &dir,
+                &format!("[ssh]\nhost = \"prod\"\nuser = \"deploy\"\n{bad}\n"),
+            );
+            let err = super::ssh_endpoint_from_config(&config)
+                .expect_err(&format!("{bad} must be rejected"));
+            assert!(
+                matches!(err, SshConfigError::Invalid { key: "port", .. }),
+                "{bad} is Invalid, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ssh_config_port_bounds_valid() {
+        for port in [1, 65535] {
+            let (dir, _guard) = temp_dir();
+            let config = ssh_config(
+                &dir,
+                &format!("[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nport = {port}\n"),
+            );
+            let endpoint = super::ssh_endpoint_from_config(&config).expect("bound port parses");
+            assert_eq!(endpoint.port, port);
+        }
+    }
+
+    #[test]
+    fn test_ssh_config_key_path_relative_to_config_dir() {
+        // A relative key_path anchors on the main configuration file's
+        // directory — the same anchor `include` uses, never the process
+        // CWD (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(
+            &dir,
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nkey_path = \"keys/id_rsa\"\n",
+        );
+        let endpoint =
+            super::ssh_endpoint_from_config(&config).expect("relative key_path resolves");
+        assert_eq!(
+            endpoint.key_path,
+            Some(dir.join("keys/id_rsa")),
+            "relative key_path anchors on the main config directory"
+        );
+    }
+
+    #[test]
+    fn test_ssh_config_key_path_tilde_expansion() {
+        // A ~-prefixed key_path expands to the home directory from the
+        // config-layer environment (contract 125).
+        let (dir, _guard) = temp_dir();
+        let env = BTreeMap::from([("HOME".to_owned(), "/home/probe".to_owned())]);
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nkey_path = \"~/.ssh/id_rsa\"\n",
+        )
+        .expect("writes shadow.toml");
+        let config = loader_with_env(&dir, env);
+        let endpoint = super::ssh_endpoint_from_config(&config).expect("tilde key_path resolves");
+        assert_eq!(
+            endpoint.key_path,
+            Some(std::path::PathBuf::from("/home/probe/.ssh/id_rsa")),
+            "~ expands against the config-layer home"
+        );
+    }
+
+    #[test]
+    fn test_ssh_config_agent_flag_precedence() {
+        // agent=true wins over a configured key_path (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(
+            &dir,
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nagent = true\nkey_path = \"keys/id_rsa\"\n",
+        );
+        let endpoint = super::ssh_endpoint_from_config(&config).expect("agent config parses");
+        assert_eq!(endpoint.key_path, None, "agent=true selects agent auth");
+        assert_eq!(endpoint.port, 22, "absent port defaults to 22");
+    }
+
+    #[test]
+    fn test_ssh_endpoint_resolution_roundtrip() {
+        // A fully valid section resolves end to end (contract 125).
+        let (dir, _guard) = temp_dir();
+        let config = ssh_config(
+            &dir,
+            "[ssh]\nhost = \"prod\"\nuser = \"deploy\"\nport = 2222\nkey_path = \"~/.ssh/id_rsa\"\n",
+        );
+        let env = BTreeMap::from([("HOME".to_owned(), "/home/probe".to_owned())]);
+        drop(config);
+        let config = loader_with_env(&dir, env);
+        let endpoint: SshEndpoint =
+            super::ssh_endpoint_from_config(&config).expect("full section parses");
+        assert_eq!(endpoint.host, "prod");
+        assert_eq!(endpoint.user, "deploy");
+        assert_eq!(endpoint.port, 2222);
+        assert_eq!(
+            endpoint.key_path,
+            Some(std::path::PathBuf::from("/home/probe/.ssh/id_rsa"))
         );
     }
 }

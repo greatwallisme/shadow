@@ -208,4 +208,39 @@ mod tests {
             "the harness context carries the wired subagent runner"
         );
     }
+
+    // --- Contract 128: SDK ssh injection point ---
+
+    #[test]
+    fn test_sdk_context_with_ssh() {
+        // The `ToolContext::with_ssh` injection point carries the endpoint
+        // into the context (contract 128): an embedder that parsed `[ssh]`
+        // in its host attaches it here, so the ssh tool is reachable in
+        // SDK-driven sessions instead of always reporting the config error.
+        let endpoint = shadow_core::tools::SshEndpoint {
+            host: "prod".to_owned(),
+            user: "deploy".to_owned(),
+            port: 22,
+            key_path: None,
+        };
+        let context =
+            ToolContext::new(std::env::temp_dir(), std::env::temp_dir()).with_ssh(endpoint.clone());
+        assert_eq!(
+            context.ssh,
+            Some(shadow_core::tools::SshTarget::Configured(endpoint)),
+            "the injected endpoint is the context's ssh target"
+        );
+    }
+
+    #[test]
+    fn test_sdk_gated_context_no_config() {
+        // `gated_context` never reads shadow.toml (library discipline,
+        // contract 128): the ssh slot stays empty unless the embedder
+        // injects an endpoint through `with_ssh`.
+        let context = crate::gated_context(std::env::temp_dir(), std::env::temp_dir());
+        assert!(
+            context.ssh.is_none(),
+            "the SDK context does not read config; ssh stays unset"
+        );
+    }
 }

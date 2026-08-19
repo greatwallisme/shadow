@@ -161,6 +161,11 @@ pub struct Config {
     trusted: bool,
     env: Arc<dyn EnvSource>,
     violations: Vec<SecurityViolation>,
+    /// The project-level main configuration directory (the directory
+    /// containing the loaded `shadow.toml`), when a project layer was
+    /// configured — the anchor for config-relative paths (contract 125,
+    /// the same anchor `include` resolution uses).
+    main_config_dir: Option<PathBuf>,
 }
 
 // Hand-written Debug (contract 080): the merged table contains provider
@@ -190,6 +195,25 @@ impl Config {
     #[must_use]
     pub fn violations(&self) -> &[SecurityViolation] {
         &self.violations
+    }
+
+    /// The project-level main configuration directory, when a project
+    /// layer was configured — the anchor for config-relative paths
+    /// (contract 125, the same anchor `include` resolution uses).
+    #[must_use]
+    pub fn main_config_dir(&self) -> Option<&Path> {
+        self.main_config_dir.as_deref()
+    }
+
+    /// The user's home directory per platform convention, read from the
+    /// config-layer environment source (contract 125 `~` expansion).
+    #[must_use]
+    pub fn home_dir(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        let home = self.env.get("USERPROFILE").map(PathBuf::from);
+        #[cfg(not(target_os = "windows"))]
+        let home = self.env.get("HOME").map(PathBuf::from);
+        home
     }
 
     /// Reads the merged value at a dotted key path, e.g.
@@ -632,6 +656,7 @@ impl ConfigLoader {
             trusted: self.trusted,
             env: self.env,
             violations,
+            main_config_dir: self.project_dir.clone(),
         })
     }
 }

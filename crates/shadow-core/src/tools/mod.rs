@@ -185,6 +185,45 @@ pub struct SshEndpoint {
     pub key_path: Option<PathBuf>,
 }
 
+/// Why the `[ssh]` section failed to resolve into an endpoint (contract
+/// 125): a three-class failure taxonomy — absent, incomplete, invalid —
+/// so the `ssh` tool reports the exact misconfiguration instead of a
+/// generic "no config" message, and no invalid value ever silently falls
+/// back to a default.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SshConfigError {
+    /// No `[ssh]` section in any configuration layer.
+    #[error(
+        "no [ssh] section in shadow.toml: configure host/user/port \
+         (and key_path or agent) to enable the ssh tool"
+    )]
+    Unconfigured,
+    /// The `[ssh]` section exists but a required key is missing or empty.
+    #[error("[ssh] section incomplete: missing `{0}`")]
+    Incomplete(&'static str),
+    /// A key holds an unusable value; the expectation and the offending
+    /// value are named so the fix is unambiguous.
+    #[error("[ssh] {key} must be {expectation}, got {value}")]
+    Invalid {
+        /// The offending key (e.g. `port`, `key_path`).
+        key: &'static str,
+        /// What the key requires.
+        expectation: &'static str,
+        /// The value as written in configuration.
+        value: String,
+    },
+}
+
+/// Remote SSH target state for the `ssh` tool (contract 121/125).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshTarget {
+    /// A fully resolved endpoint ready to dial.
+    Configured(SshEndpoint),
+    /// The `[ssh]` section failed to resolve; the tool reports the
+    /// classified error instead of a generic message.
+    Misconfigured(SshConfigError),
+}
+
 /// Shared context handed to every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -195,11 +234,23 @@ pub struct ToolContext {
     pub subagent: Option<Arc<dyn SubagentRunner>>,
     /// Per-call execution timeout.
     pub timeout: std::time::Duration,
-    /// Remote SSH target for the `ssh` tool (contract 121): absent when
-    /// `shadow.toml` has no `[ssh]` section — the tool then answers with
-    /// an explicit configuration error instead of being silently absent.
-    pub ssh: Option<SshEndpoint>,
+    /// Remote SSH target for the `ssh` tool (contract 121/125): absent
+    /// when `shadow.toml` has no `[ssh]` section — the tool then answers
+    /// with an explicit configuration error instead of being silently
+    /// absent; a failed `[ssh]` resolution carries its classified error.
+    pub ssh: Option<SshTarget>,
+    /// Lazily-dialed SSH session cache for the `ssh` tool (contract 124):
+    /// one dial per context, reused across calls; a failed dial is never
+    /// cached. The outer `Arc` keeps the slot shareable across
+    /// `ToolContext` clones (subagent contexts reuse the session).
+    pub ssh_session: Option<SshSessionSlot>,
 }
+
+/// One cached SSH session slot (contract 124): the `Arc` keeps the slot
+/// shareable across `ToolContext` clones (subagent contexts reuse the
+/// session); the `Mutex` guards the lazy one-time dial; the inner
+/// `Option` stays empty until the first successful dial.
+pub type SshSessionSlot = Arc<std::sync::Mutex<Option<Arc<dyn crate::tooling::RemoteExecSession>>>>;
 
 impl ToolContext {
     /// Builds a context rooted at `cwd`.
@@ -213,6 +264,7 @@ impl ToolContext {
             subagent: None,
             timeout: std::time::Duration::from_secs(30),
             ssh: None,
+            ssh_session: None,
         }
     }
 
@@ -227,6 +279,16 @@ impl ToolContext {
     #[must_use]
     pub fn with_sandbox(mut self, gate: Arc<dyn SandboxGate>) -> Self {
         self.sandbox = Some(gate);
+        self
+    }
+
+    /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract
+    /// 124/128): the embedder/SDK injection point — contexts built by
+    /// `shadow_sdk::gated_context` never read `shadow.toml`, so hosts
+    /// parse the `[ssh]` section and attach the endpoint here.
+    #[must_use]
+    pub fn with_ssh(mut self, endpoint: SshEndpoint) -> Self {
+        self.ssh = Some(SshTarget::Configured(endpoint));
         self
     }
 }
