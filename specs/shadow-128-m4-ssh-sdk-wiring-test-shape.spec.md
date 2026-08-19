@@ -36,10 +36,14 @@ estimate: 1d
   (b) **适配器映射**：`LiveSshSession` 的 exec/read_file/write_file 结果映射（错误翻译为
   工具错误文本、`RemoteOutcome` → `(String, i32)`、成功判定）下沉为**无 I/O 纯映射函数**
   （或等价可注入形态），被单元测试直接执行——生产映射代码 100% 有测试覆盖。
-- **缝守卫（防半完成）**：源码守卫断言 `SshTool::run` 主体（参数校验、权限评估、结果映射）
-  无 `#[cfg(test)]` 短路——测试缝仅允许出现在 dial 工厂函数内；`test_ssh_wiring_guard` 的
-  grep 断言升级为「注册 + 缝位置」双断言。
+- **缝守卫（防半完成，R7 修订）**：源码守卫断言 `SshTool::run` 主体、**`ssh_session_for`（生产
+  缓存逻辑）**、结果映射均无 `#[cfg(test)]` 短路——守卫区域必须覆盖到 dial 工厂边界（终点为
+  `dial_session` 的声明处），不允许只覆盖 run 主体（缓存逻辑加缝守卫不红的盲区）；测试缝仅允许
+  出现在 dial 工厂函数内；`test_ssh_wiring_guard` 的 grep 断言升级为「注册 + 缝位置」双断言。
   （覆盖：`test_ssh_dial_seam_guard`）
+- **注入点完整装配（R7 修订）**：`with_ssh` 注入点同时装配会话槽（与 124 同决策）；SDK 注入点
+  测试断言端点与会话槽两者齐备——不允许「端点可配但每次调用重拨」的分裂形态。
+  （覆盖：`test_sdk_context_with_ssh`）
 - **错误翻译单测**：适配器映射单测覆盖 exec 会话错误 → 工具错误文本（含错误信息透传）、
   read/write 错误 → 文本、`RemoteOutcome` exit_code 透传。
 - **零回归纪律**：121/124 既有场景原样通过——`test_ssh_tool_registered_in_registry`、
@@ -68,6 +72,7 @@ estimate: 1d
   当 检查上下文
   那么 ssh 字段为注入的端点（工具可达而非恒报配置错误，`test_sdk_context_with_ssh` 断言
       `ToolContext::with_ssh(SshEndpoint)` 注入点）
+  并且 会话槽已装配（`test_sdk_context_with_ssh` 断言注入点完整装配、不每次重拨）
 
 场景: gated_context 不读 config
   测试: test_sdk_gated_context_no_config
@@ -92,8 +97,10 @@ estimate: 1d
 ### Rule: seam-only-at-dial — 缝只在 dial 工厂
 场景: 缝位置守卫
   测试: test_ssh_dial_seam_guard
-  当 检查 `SshTool::run` 源码（`test_ssh_dial_seam_guard` 断言）
-  那么 run 主体与结果映射无 `#[cfg(test)]` 短路（测试缝仅存在于 dial 工厂函数内）
+  当 检查 `SshTool::run` 与 `ssh_session_for` 源码（`test_ssh_dial_seam_guard` 断言，守卫区域
+      覆盖到 dial 工厂边界）
+  那么 run 主体、`ssh_session_for` 与结果映射均无 `#[cfg(test)]` 短路（测试缝仅存在于
+      dial 工厂函数内）
 
 场景: 生产路径经映射执行（非字符串 grep）
   测试: test_ssh_production_mapping_executed

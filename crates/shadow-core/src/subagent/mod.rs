@@ -164,6 +164,30 @@ impl SubagentRuntime {
         self.specs.iter().find(|spec| spec.name == name)
     }
 
+    /// Builds the child execution context from the parent context. The
+    /// parent's sandbox boundary carries into the child so a subagent bash
+    /// cannot escape isolation the parent session opted into (contract 032
+    /// shared pipeline); the parent's ssh target and session slot carry
+    /// with the same discipline (contract 124 R7) so a subagent's ssh tool
+    /// reaches the configured host and reuses the parent's cached session.
+    #[must_use]
+    pub fn child_context_for(&self, spec: &SubagentSpec) -> ToolContext {
+        let gate = Arc::new(RestrictedGate::new(
+            self.context.permission.clone(),
+            &spec.permission_mode,
+        ));
+        let mut child_context =
+            ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
+        child_context.permission = Some(gate);
+        child_context.sandbox.clone_from(&self.context.sandbox);
+        child_context.ssh.clone_from(&self.context.ssh);
+        child_context
+            .ssh_session
+            .clone_from(&self.context.ssh_session);
+        child_context.timeout = self.context.timeout;
+        child_context
+    }
+
     /// Builds the child tool registry: the intersection of the parent's
     /// registry with the spec's allow/deny lists.
     #[must_use]
@@ -242,19 +266,7 @@ impl SubagentRuntime {
         events: &mut Vec<Event>,
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry(spec));
-        let gate = Arc::new(RestrictedGate::new(
-            self.context.permission.clone(),
-            &spec.permission_mode,
-        ));
-        let mut child_context =
-            ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
-        child_context.permission = Some(gate);
-        // The parent's sandbox boundary carries into the child: a subagent
-        // bash must not escape isolation the parent session opted into
-        // (contract 032 shared pipeline).
-        child_context.sandbox = self.context.sandbox.clone();
-        child_context.timeout = self.context.timeout;
-        let child_context = Arc::new(child_context);
+        let child_context = Arc::new(self.child_context_for(spec));
         let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
             .with_clock(Arc::clone(&self.clock));
         child

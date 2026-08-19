@@ -206,14 +206,16 @@ impl Config {
     }
 
     /// The user's home directory per platform convention, read from the
-    /// config-layer environment source (contract 125 `~` expansion).
+    /// config-layer environment source (contract 125 `~` expansion). An
+    /// empty value counts as unset — joining a relative path onto an
+    /// empty home would silently resolve against the process CWD.
     #[must_use]
     pub fn home_dir(&self) -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let home = self.env.get("USERPROFILE").map(PathBuf::from);
         #[cfg(not(target_os = "windows"))]
         let home = self.env.get("HOME").map(PathBuf::from);
-        home
+        home.filter(|home| !home.as_os_str().is_empty())
     }
 
     /// Reads the merged value at a dotted key path, e.g.
@@ -569,6 +571,10 @@ impl ConfigLoader {
     pub fn load(self) -> Result<Config, ConfigError> {
         let mut acc = Table::new();
         let mut violations = Vec::new();
+        // Set only when the project main file actually loaded (contract
+        // 125 R7): an absent project file must not anchor config-relative
+        // paths on the process CWD.
+        let mut main_config_dir = None;
 
         layers::deep_merge(&mut acc, self.default);
 
@@ -607,6 +613,11 @@ impl ConfigLoader {
         if let Some(dir) = &self.project_dir {
             let main = dir.join("shadow.toml");
             if main.exists() {
+                // The main config directory exists only when the project
+                // file actually loaded: with no project file, config-relative
+                // paths must NOT fall back to the process CWD (contract 125
+                // R7 — the anchor is the config file's directory or nothing).
+                main_config_dir = Some(dir.clone());
                 let mut project_table =
                     load_toml_with_includes(&main, dir, 0, &mut Vec::new(), self.trusted)?;
                 if !self.trusted {
@@ -656,7 +667,7 @@ impl ConfigLoader {
             trusted: self.trusted,
             env: self.env,
             violations,
-            main_config_dir: self.project_dir.clone(),
+            main_config_dir,
         })
     }
 }

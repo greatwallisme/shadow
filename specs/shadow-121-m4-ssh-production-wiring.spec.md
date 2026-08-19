@@ -68,7 +68,8 @@ CLI 装配点（builtin_registry / wire_runtime_capabilities）无 ssh 工具注
 
 场景: ssh exec 过权限管道
   测试: test_ssh_tool_permission_pipeline
-  假设 权限门拒绝命令
+  假设 权限门拒绝 "ssh exec" 前缀规则（R7 修订：124 将 exec 评估文本统一为 `ssh exec <command>`
+      ——deny 规则形态随评估文本前缀调整，原「deny 裸命令」规则不再命中）
   当 调用 ssh exec
   那么 返回权限拒绝错误（与 bash 同管道）
 

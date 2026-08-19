@@ -285,10 +285,14 @@ impl ToolContext {
     /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract
     /// 124/128): the embedder/SDK injection point — contexts built by
     /// `shadow_sdk::gated_context` never read `shadow.toml`, so hosts
-    /// parse the `[ssh]` section and attach the endpoint here.
+    /// parse the `[ssh]` section and attach the endpoint here. The session
+    /// slot is assembled in the same step (contract 124 R7: the injection
+    /// point is a complete, reusable ssh context — endpoint AND cache slot,
+    /// never a split assembly that redials on every call).
     #[must_use]
     pub fn with_ssh(mut self, endpoint: SshEndpoint) -> Self {
         self.ssh = Some(SshTarget::Configured(endpoint));
+        self.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
         self
     }
 }

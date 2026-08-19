@@ -230,6 +230,10 @@ mod tests {
             Some(shadow_core::tools::SshTarget::Configured(endpoint)),
             "the injected endpoint is the context's ssh target"
         );
+        assert!(
+            context.ssh_session.is_some(),
+            "the injection point assembles the session slot (contract 124 R7 complete assembly)"
+        );
     }
 
     #[test]

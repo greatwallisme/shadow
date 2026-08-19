@@ -43,9 +43,29 @@ estimate: 1d
   `OnceLock` 式或等价单初始化），首次成功拨号后缓存、后续调用复用；拨号失败不缓存（下次重试）；
   生命周期 = 上下文生命周期。测试缝计数拨号次数以断言复用。
   （覆盖：`test_ssh_tool_session_reused` / `test_ssh_tool_session_failure_not_cached`）
-- **拨号失败与连接中断**：复用中的会话在 exec 返回连接错误时由调用方丢弃缓存（下次重拨），
-  不允许把失效会话当成功路径复用。
-- **清理**：删除 `SshTool::run` 内同值重绑定死代码 let 语句（随前置校验管线重构一并落地）。
+- **拨号失败与连接中断（R7 修订：落地强制）**：复用中的会话在 exec 返回连接错误时由调用方**丢弃缓存**
+  （下次重拨），不允许把失效会话当成功路径复用——「拨号失败不缓存」已有实现，「连接中断丢弃缓存」必须
+  同源落地（exec/read/write 任一返回会话错误即清空缓存槽，下一次调用重拨）。
+  （覆盖：`test_ssh_tool_session_evicted_on_exec_error`）
+- **注入点完整装配（R7 修订）**：`with_ssh` 注入点必须同时装配会话槽——注入点语义 = 完整可用的 ssh
+  上下文（端点 + 缓存槽），不允许「端点可配但槽缺失 → SDK 注入点路径每次调用重拨」的分裂装配；
+  CLI 的 `gated_context` 不得手工补槽掩盖缺口（补槽责任归属 `with_ssh` 单点）。
+  （覆盖：`test_ssh_context_with_ssh_wires_slot`）
+- **subagent 上下文复制 ssh（R7 修订）**：subagent 子上下文与 sandbox 同纪律——父上下文的 `ssh` 端点
+  与会话槽必须复制进子上下文（子代理内 ssh 工具可达，与父会话复用同一缓存槽）；漏复制 = 子代理内
+  ssh 恒报「no [ssh] section」的半完成形态。
+  （覆盖：`test_subagent_context_carries_ssh`）
+- **exec 评估文本带工具前缀（R7 修订）**：exec 的评估文本统一为 `ssh exec <command>`（与 read/write 的
+  `ssh read <path>` / `ssh write <path>` 同构）——SSH 面在权限门上与本地 bash 可分（deny 规则
+  `ssh exec` 对真实命令生效），不再允许裸命令文本（裸文本使 deny `ssh exec` 规则永不命中）。
+  121 的 `test_ssh_tool_permission_pipeline` 场景同步修订 deny 规则形态（原「deny
+  dangerous-remote-command」改为 `ssh exec` 前缀规则，语义不变）。
+  （覆盖：`test_ssh_tool_exec_permission_text`）
+- **评估文本单行化（R7 修订）**（`test_ssh_tool_path_singlelined_in_evaluation`）：read/write/exec
+  评估文本中 path/command 的控制字符（换行、回车、TAB 等）替换为空格——评估文本必须单行，不允许
+  换行 path 伪造多行审批展示。
+- **清理（R7 修订）**：删除 `SshTool::run` 内同值重绑定死代码 let 语句（随前置校验管线重构一并落地）；
+  测试侧提取共享 `ssh_endpoint` 字面量 helper（`ssh_context` 与 sandbox 拒绝测试不再重复四字段字面量）。
 - **零回归纪律**：121 既有场景原样通过——`test_ssh_tool_registered_in_registry`、
   `test_ssh_tool_without_config_errors`、`test_ssh_tool_permission_pipeline`、
   `test_ssh_tool_output_sanitized`、`test_ssh_wiring_guard`（注册/配置错误/exec 管道/清洗/接线不变）。
@@ -53,16 +73,22 @@ estimate: 1d
 ## 边界
 
 ### 允许修改
-- crates/shadow-core/src/tooling/mod.rs（SshTool 校验/权限/缓存/清理）
-- crates/shadow-core/src/tools/mod.rs（ToolContext 会话槽字段 + 构造）
-- crates/shadow-core/src/tooling/（测试：拨号计数缝、sandbox 拒绝、会话复用）
+- crates/shadow-core/src/tooling/mod.rs（SshTool 校验/权限/缓存/清理/评估文本形态）
+- crates/shadow-core/src/tools/mod.rs（ToolContext 会话槽字段 + 构造 + with_ssh 完整装配）
+- crates/shadow-core/src/subagent/mod.rs（子上下文复制 ssh 端点与会话槽 + 测试）
+- crates/shadow-core/src/tooling/（测试：拨号计数缝、sandbox 拒绝、会话复用、失效清理）
 
 ### 禁止做
 - 不允许 read（或任何动作）绕过权限评估——三动作全过同一 gate
 - 不允许在参数校验完成前拨号（无效调用必须零网络 I/O）
 - 不允许 sandbox 激活时静默执行 ssh（必须显式拒绝 + 指导）；「沙箱内代理连接」不算满足
 - 不允许 write 权限评估文本含伪造内容（`(N bytes)` 占位删除；评估文本 = 动作 + 目标路径）
+- 不允许 exec 评估文本缺失工具前缀（评估文本必须为 `ssh exec <command>` 形态）
+- 不允许评估文本含换行/控制字符（path/command 必须单行化后进入评估文本）
 - 不允许每次调用重新拨号（上下文内会话必须复用；测试断言拨号计数）
+- 不允许复用中的会话 exec 报错后仍留在缓存（连接中断必须丢弃缓存、下次重拨）
+- 不允许 with_ssh 注入点分裂装配（注入点必须同时装配端点与会话槽）
+- 不允许 subagent 子上下文丢失 ssh 端点与会话槽（与 sandbox 复制同纪律）
 - 不允许在 121 之外改变 `[ssh]` 段键集合或工具动作集合（动作仍为 exec/read/write）
 
 ## 完成条件
@@ -122,6 +148,36 @@ estimate: 1d
   假设 测试缝首次拨号失败、后续成功
   当 第一次调用返回连接错误后再次调用
   那么 第二次调用重新拨号并成功（`test_ssh_tool_session_failure_not_cached` 断言）
+
+场景: 连接中断丢弃缓存（critical）
+  测试: test_ssh_tool_session_evicted_on_exec_error
+  假设 测试缝首次拨号成功、exec 返回连接错误、后续拨号成功
+  当 第一次 exec 返回连接错误后再次调用
+  那么 第二次调用重新拨号并成功（`test_ssh_tool_session_evicted_on_exec_error` 断言缓存槽已清空）
+
+场景: with_ssh 注入点完整装配
+  测试: test_ssh_context_with_ssh_wires_slot
+  当 经 `with_ssh` 注入端点
+  那么 上下文同时携带端点与会话槽（`test_ssh_context_with_ssh_wires_slot` 断言槽存在）
+
+场景: subagent 子上下文复制 ssh
+  测试: test_subagent_context_carries_ssh
+  假设 父上下文携带 ssh 端点与会话槽
+  当 构造 subagent 子上下文
+  那么 子上下文 ssh 端点与父相同（`test_subagent_context_carries_ssh` 断言复制纪律）
+
+### Rule: eval-text-shape — 评估文本形态与单行化
+场景: exec 评估文本带工具前缀
+  测试: test_ssh_tool_exec_permission_text
+  假设 权限门捕获评估文本
+  当 调用 ssh 工具传入动作 "exec" 与命令 "ls"
+  那么 评估文本等于 "ssh exec ls"（`test_ssh_tool_exec_permission_text` 断言前缀形态）
+
+场景: 换行 path 单行化
+  测试: test_ssh_tool_path_singlelined_in_evaluation
+  假设 权限门捕获评估文本
+  当 调用 ssh 工具传入动作 "read" 与含换行的 path
+  那么 评估文本为单行（控制字符替换为空格，`test_ssh_tool_path_singlelined_in_evaluation` 断言）
 
 ### Rule: zero-regression — 121 行为不变
 场景: 121 既有场景原样通过

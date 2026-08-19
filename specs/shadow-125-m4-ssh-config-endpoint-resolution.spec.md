@@ -34,11 +34,21 @@ estimate: 0.5d
   `test_ssh_config_incomplete_missing_host` / `test_ssh_config_invalid_port_string`）
 - **port 严格校验**：`port` 仅接受 TOML 整数且值域 1-65535；字符串、浮点、越界一律
   `Invalid` 错误——不允许任何静默回落 22。
-- **key_path 路径基准**：相对路径按**主配置文件所在目录**锚定（与 include 的 `parent.join`
-  惯例同锚）；`~` 前缀展开为 home 目录；绝对路径原样；空串视为未设置（走 agent 认证）。
-  实现需要 config 暴露主配置文件目录（加载链已知主文件路径）。
+- **key_path 路径基准（R7 修订）**（`test_ssh_config_key_path_no_main_dir_invalid` /
+  `test_ssh_config_key_path_bare_tilde`）：相对路径按**主配置文件所在目录**锚定（与 include 的
+  `parent.join` 惯例同锚）；~ 前缀展开为 home 目录、**裸 ~ 展开为 home 本身**、~user/ 前缀
+  报 Invalid（点名不支持）；绝对路径原样；空串视为未设置（走 agent 认证）。
+  **锚定存在性（R7 修订）**：`main_config_dir` 仅在项目主配置文件实际存在时返回 Some——无项目
+  文件时（[ssh] 段来自全局/managed/env 层）锚为 None，相对 key_path 报 Invalid（明确失败），
+  **不允许无主文件时锚退化为进程 CWD**（125 禁止做原文）。`home_dir()` 过滤空串（HOME="" 视为
+  未设置 → 相对 `~` 展开报 Invalid）。
   （覆盖：`test_ssh_config_key_path_relative_to_config_dir` / `test_ssh_config_key_path_tilde_expansion`
-  / `test_ssh_config_agent_flag_precedence`）
+  / `test_ssh_config_agent_flag_precedence` / `test_ssh_config_key_path_no_main_dir_invalid` /
+  `test_ssh_config_key_path_bare_tilde`）
+- **键类型语义校验（R7 修订）**：`host`/`user`/`key_path` 键存在但非字符串 → `Invalid`（点名键与
+  值）；仅键缺失/空串 → `Incomplete`/未设置——类型错误与缺失必须可区分（不得把类型错报成
+  「missing host」误导用户，也不得把类型错静默降级为 agent 认证）。
+  （覆盖：`test_ssh_config_invalid_host_type` / `test_ssh_config_invalid_key_path_type`）
 - **错误消息分类落地**：工具无配置错误消息按分类输出——`Unconfigured` 报「无 [ssh] 段 +
   配置指引」，`Incomplete` 点名缺失键（如「[ssh] 缺 user」），`Invalid` 点名非法键与值
   （如「[ssh] port 必须是 1-65535 整数，得到 "2222"」）。
@@ -55,6 +65,9 @@ estimate: 0.5d
 ### 禁止做
 - 不允许 port 静默回落默认值（字符串/越界必须显式错误）
 - 不允许 key_path 相对路径按进程 CWD 解析（必须按配置目录锚定或报错）
+- 不允许无主配置文件时 main_config_dir 返回 Some（锚退化 CWD 即违反本条）
+- 不允许 host/user/key_path 键存在但类型错时静默降级或误报缺失（必须 Invalid 点名键与值）
+- 不允许 `~user/` 前缀被当相对路径拼入配置目录（必须 Invalid 点名不支持）
 - 不允许错误消息把 Incomplete/Invalid 混淆为 Unconfigured（分类必须可区分）
 - 不允许在 121 之外改变 `[ssh]` 键集合或端点的默认值语义（port 默认 22 仅当键缺失）
 
@@ -121,6 +134,36 @@ estimate: 0.5d
   假设 配置 agent = true 且同时存在 key_path
   当 解析 ssh 端点
   那么 key_path 为 None（走 SSH-agent 认证，`test_ssh_config_agent_flag_precedence` 断言）
+
+场景: 无主配置文件时相对 key_path 报 Invalid
+  测试: test_ssh_config_key_path_no_main_dir_invalid
+  假设 项目目录无 shadow.toml（[ssh] 段来自全局层）且 key_path 为相对路径
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（`test_ssh_config_key_path_no_main_dir_invalid` 断言锚不为 CWD）
+
+场景: 裸 ~ 展开为 home
+  测试: test_ssh_config_key_path_bare_tilde
+  假设 配置 key_path = "~"
+  当 解析 ssh 端点
+  那么 key_path 展开为 home 目录本身（`test_ssh_config_key_path_bare_tilde` 断言）
+
+场景: ~user/ 前缀报 Invalid
+  测试: test_ssh_config_key_path_user_prefix_invalid
+  假设 配置 key_path = "~alice/keys"
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（点名不支持 `~user/` 形态，`test_ssh_config_key_path_user_prefix_invalid` 断言）
+
+场景: host 类型错误报 Invalid
+  测试: test_ssh_config_invalid_host_type
+  假设 配置 [ssh] host = 123（整数）
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误并点名键 "host"（`test_ssh_config_invalid_host_type` 断言类型与缺失可区分）
+
+场景: key_path 类型错误报 Invalid
+  测试: test_ssh_config_invalid_key_path_type
+  假设 配置 [ssh] key_path = 123（整数）
+  当 解析 ssh 端点
+  那么 返回 Invalid 分类错误（`test_ssh_config_invalid_key_path_type` 断言不静默降级 agent 认证）
 
 ### Rule: zero-regression — 121 行为不变
 场景: 无配置明确错误语义不变

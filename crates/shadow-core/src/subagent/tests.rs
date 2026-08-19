@@ -83,6 +83,44 @@ fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     Arc::new(SubagentRuntime::new(provider, registry, context).with_specs(specs))
 }
 
+#[test]
+fn test_subagent_context_carries_ssh() {
+    // The parent's ssh target and session slot carry into the child with
+    // the same discipline as the sandbox boundary (contract 124 R7): a
+    // subagent's ssh tool reaches the configured host and reuses the
+    // parent's cached session instead of reporting "no [ssh] section".
+    let endpoint = crate::tools::SshEndpoint {
+        host: "prod".to_owned(),
+        user: "deploy".to_owned(),
+        port: 22,
+        key_path: None,
+    };
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-ssh"),
+        std::env::temp_dir(),
+    )
+    .with_ssh(endpoint);
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"));
+    assert_eq!(
+        child.ssh,
+        Some(crate::tools::SshTarget::Configured(
+            crate::tools::SshEndpoint {
+                host: "prod".to_owned(),
+                user: "deploy".to_owned(),
+                port: 22,
+                key_path: None,
+            }
+        )),
+        "the child context carries the parent's ssh endpoint"
+    );
+    assert!(
+        child.ssh_session.is_some(),
+        "the child context carries the parent's session slot"
+    );
+}
+
 #[tokio::test]
 async fn test_task_spawns_by_name() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
