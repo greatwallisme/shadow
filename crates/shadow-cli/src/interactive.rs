@@ -347,8 +347,12 @@ async fn event_loop(
 
     loop {
         refresh_stats(agent, model, mode, branch, tokens_out);
-        terminal.draw(|frame| renderer.draw(frame, model))?;
+        // The edited prompt reaches the model before the draw: a draw that
+        // runs ahead of the clone renders the previous keystroke, and the
+        // last typed character would stay invisible until the next event
+        // (the "last input hidden until Enter" regression).
         model.prompt.clone_from(&prompt);
+        terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
         let recv = tokio::time::timeout(
@@ -440,8 +444,8 @@ async fn event_loop(
                     ..model.activity
                 };
                 loop {
-                    terminal.draw(|frame| renderer.draw(frame, model))?;
                     model.prompt.clone_from(&prompt);
+                    terminal.draw(|frame| renderer.draw(frame, model))?;
                     tokio::select! {
                         result = &mut run => {
                             // The future has completed: dropping it releases
@@ -517,6 +521,10 @@ async fn event_loop(
                 }
             }
             UiAction::Char(c) => prompt.push(c),
+            // Pasted text joins the prompt wholesale — newlines stay in the
+            // string (Enter submits them; the input line renders them as
+            // spaces so the box never grows).
+            UiAction::Insert(text) => prompt.push_str(&text),
             UiAction::Backspace => {
                 prompt.pop();
             }
@@ -542,6 +550,9 @@ pub enum UiAction {
     Submit(String),
     /// Append a character to the prompt.
     Char(char),
+    /// Append pasted text (bracketed paste: an IME commit or a clipboard
+    /// paste arrives as one whole string and must not be dropped).
+    Insert(String),
     /// Remove the last prompt character.
     Backspace,
     /// No action (e.g. the first Ctrl-C armed the exit confirmation).
@@ -574,6 +585,14 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
                 state.exit_pending = true;
                 UiAction::None
             }
+        }
+        // Bracketed paste (enabled by the terminal guard): Chinese IME
+        // commits and clipboard pastes arrive as one `Paste` event instead
+        // of per-character keys — insert the whole text rather than letting
+        // the fallback discard it.
+        Event::Paste(text) => {
+            state.exit_pending = false;
+            UiAction::Insert(text.clone())
         }
         Event::Key(key) if key.code == KeyCode::Up => UiAction::Scroll(-1),
         Event::Key(key) if key.code == KeyCode::Down => UiAction::Scroll(1),
@@ -854,6 +873,28 @@ mod tests {
         assert_eq!(
             key_router(&press(KeyCode::Enter), &mut state, false, "git diff"),
             UiAction::Submit("git diff".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_key_router_paste_inserts_whole_text() {
+        // Contract 131 + 中文输入: Chinese IME commits and clipboard pastes
+        // arrive as one bracketed-paste event (the terminal guard enables
+        // bracketed paste) — the whole string must insert, not be dropped by
+        // the fallback arm.
+        let mut state = RouterState::default();
+        let chinese = Event::Paste("列出目录里的文件".to_owned());
+        assert_eq!(
+            key_router(&chinese, &mut state, false, ""),
+            UiAction::Insert("列出目录里的文件".to_owned())
+        );
+        assert!(!state.exit_pending, "paste disarms the exit confirmation");
+        // Multi-line paste keeps its newlines; the input line renders them
+        // as spaces and Enter submits the full text.
+        let multi = Event::Paste("第一行\n第二行".to_owned());
+        assert_eq!(
+            key_router(&multi, &mut state, false, ""),
+            UiAction::Insert("第一行\n第二行".to_owned())
         );
     }
 

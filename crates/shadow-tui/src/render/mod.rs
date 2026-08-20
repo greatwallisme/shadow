@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use ratatui::Frame;
 use ratatui::Terminal;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -1193,6 +1193,17 @@ impl Renderer {
             frame.render_widget(Paragraph::new(self.help_lines()), help);
         }
         frame.render_widget(Paragraph::new(self.footer_line(model, area.width)), footer);
+        // Park the cursor at the end of the edited prompt: ratatui 0.29
+        // shows the cursor automatically whenever a position is set, so the
+        // input line always carries a visible caret (contract 131).
+        if input_height > 0 {
+            let prompt_width = Line::from(Span::raw(model.prompt.clone())).width() as u16;
+            let cursor_x = (input.x + 2 + prompt_width).min(input.x + input.width - 1);
+            frame.set_cursor_position(Position {
+                x: cursor_x,
+                y: input.y,
+            });
+        }
     }
 
     /// One-line header: brand + model (provider) on the left, the animated
@@ -1329,10 +1340,13 @@ impl Renderer {
     }
 
     /// The input line: `❯ ` prefix plus the live prompt (contract 131).
+    /// Pasted text may carry newlines (bracketed paste of multi-line
+    /// content); they render as spaces so the single-line box never grows —
+    /// the submitted string keeps them (Enter submits the full text).
     fn input_line<'a>(&self, model: &Model) -> Line<'a> {
         Line::from(vec![
             self.span("❯ ", Some(self.palette.accent)),
-            Span::raw(model.prompt.clone()),
+            Span::raw(model.prompt.replace(['\r', '\n'], " ")),
         ])
     }
 
@@ -2374,6 +2388,24 @@ mod tests {
         assert!(
             lines.iter().any(|line| line.contains("❯ ls -la")),
             "prompt visible: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_input_prompt_chinese_and_newline_safe() {
+        // Contract 131 + Chinese IME: a Chinese prompt (2-column cells)
+        // renders on the input line, and newlines pasted into the prompt
+        // render as spaces so the single-line box never grows.
+        let mut model = Model::new();
+        model.prompt = "列出目录里的文件\n第二行".to_owned();
+        let lines = render_lines(&mut model, 60, 8);
+        // Wide glyphs occupy two cells in the TestBackend projection, so the
+        // line reads with a continuation space after each CJK character.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("❯ 列 出 目 录 里 的 文 件  第 二 行")),
+            "chinese prompt with newline-as-space visible: {lines:?}"
         );
     }
 

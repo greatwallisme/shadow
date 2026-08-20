@@ -3145,6 +3145,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "crossterm",
+ "libc",
  "pulldown-cmark",
  "ratatui",
  "serde",

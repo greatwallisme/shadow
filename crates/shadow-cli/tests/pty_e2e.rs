@@ -129,3 +129,55 @@ fn test_pty_e2e_session_scripted_keys() {
     std::thread::sleep(Duration::from_millis(300));
     let _ = reader.snapshot();
 }
+
+#[test]
+fn test_pty_e2e_bracketed_paste_chinese_input() {
+    // Chinese IME commits and clipboard pastes arrive as one bracketed
+    // paste (the terminal guard enables it): the bytes must insert the
+    // whole text into the prompt line instead of being dropped.
+    //
+    // The renderer draws incremental cell diffs, so the pasted text appears
+    // as per-cell frames (e.g. `ESC[23;3H列`) rather than one contiguous
+    // run. The column of each cell is layout-independent (row may vary with
+    // the pty winsize), so the assertions match on the column frames.
+    let (child, reader) = spawn_shadow();
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('❯'), "input line rendered: {boot:?}");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all("\x1b[200~列出目录里的文件\x1b[201~".as_bytes())
+        .expect("bracketed paste written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let out = wait_for(&reader, ";17H件", Duration::from_secs(5));
+    // Every pasted character landed on the input line (columns 3..=17,
+    // two cells per CJK char after the `❯ ` prefix) and the caret became
+    // visible at the end of the prompt (ratatui shows it when positioned).
+    for (column, glyph) in [
+        (3, "列"),
+        (5, "出"),
+        (7, "目"),
+        (9, "录"),
+        (11, "里"),
+        (13, "的"),
+        (15, "文"),
+        (17, "件"),
+    ] {
+        assert!(
+            out.contains(&format!(";{column}H{glyph}")),
+            "pasted glyph {glyph} rendered at column {column}: {out:?}"
+        );
+    }
+    assert!(
+        out.contains("\u{1b}[?25h"),
+        "caret shown on the input line: {out:?}"
+    );
+    assert!(
+        out.contains(";19H"),
+        "caret parked after the last glyph (column 19): {out:?}"
+    );
+}

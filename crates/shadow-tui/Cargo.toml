@@ -21,6 +21,7 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+libc = "0.2"
 pulldown-cmark = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
 

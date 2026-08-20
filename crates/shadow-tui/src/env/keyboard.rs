@@ -6,8 +6,6 @@
 
 use std::io::{IsTerminal as _, Write as _};
 
-use tokio::io::AsyncReadExt as _;
-
 /// An in-enhancement-mode report frame (kitty DSR response).
 ///
 /// The enhanced keyboard protocol answers the startup `CSI ? u` query with
@@ -51,6 +49,12 @@ pub fn keyboard_probe_applicable(input_is_tty: bool, output_is_tty: bool) -> boo
 /// difference. The probe owns stdin briefly and does not replay bytes read
 /// during the window (the same documented trade-off codex's
 /// `terminal_probe` makes).
+///
+/// The window reads with a non-blocking fd (fcntl) instead of a blocking
+/// `tokio::io::stdin` read: a cancelled blocking read leaves its reader
+/// thread parked on the fd, stealing every later key from the crossterm
+/// event reader for the whole session (the Chinese-IME / paste regression
+/// surfaced this — all input vanished after the probe timed out).
 pub async fn probe_keyboard_enhancement() -> bool {
     if !keyboard_probe_applicable(
         std::io::stdin().is_terminal(),
@@ -68,13 +72,56 @@ pub async fn probe_keyboard_enhancement() -> bool {
             return false;
         }
     }
-    let mut buffer = [0u8; 128];
-    let read = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-        let mut stdin = tokio::io::stdin();
-        let _ = stdin.read(&mut buffer).await;
-        csi_u_response_supported(&buffer)
-    });
-    matches!(read.await, Ok(true))
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let fd = std::io::stdin().as_raw_fd();
+        // SAFETY: `fcntl` on the process stdin fd is a plain flag
+        // read/modify/write with no aliasing side effects.
+        let original_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // SAFETY: setting O_NONBLOCK on stdin; the fd stays open for the
+        // whole probe and crossterm's reader tolerates either mode.
+        let nonblock_armed = original_flags >= 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } >= 0;
+        if !nonblock_armed {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut bytes = Vec::with_capacity(64);
+        let supported = loop {
+            let mut chunk = [0u8; 64];
+            // SAFETY: `fd` is stdin, valid while the process lives; `chunk`
+            // is a local buffer large enough for the returned count, and
+            // the raw read touches no other state.
+            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                bytes.extend_from_slice(&chunk[..n as usize]);
+                if csi_u_response_supported(&bytes) {
+                    break true;
+                }
+            } else if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+                || std::time::Instant::now() >= deadline
+            {
+                break false;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        // SAFETY: restoring the original blocking mode; the fd is still
+        // open and owned by the process.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags) };
+        supported
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: there is no fcntl/O_NONBLOCK, and a blocking stdin read
+        // would risk the same lingering-reader loss against the console
+        // input buffer — skip the probe and keep standard key events (the
+        // contract 130 degradation path).
+        false
+    }
 }
 
 #[cfg(test)]
