@@ -15,6 +15,12 @@ pub enum SecurityKey {
     /// The runtime auto-approve switch `permissions.mode` — the only live
     /// `allow` gate — must never be set by a project layer (contract 042).
     PermissionMode,
+    /// The bash shell command prefix `tools.bash.command_prefix`
+    /// (contract 129): operator-trusted shell code prepended to every
+    /// `bash` command. A project-layer `shadow.toml` could otherwise
+    /// inject arbitrary shell into the bash tool (contract 033 injection
+    /// surface), so only global/env/trusted-local layers may set it.
+    BashCommandPrefix,
     /// A leaf whose name is a universally sensitive credential word
     /// (`shadow_protocol::SENSITIVE_KEYS`, shared with audit/rollout/ssh
     /// redaction), so config display never shows a value the audit pipeline
@@ -39,6 +45,9 @@ impl SecurityKeyPolicy {
         }
         if k == "permissions.mode" {
             return Some(SecurityKey::PermissionMode);
+        }
+        if k == "tools.bash.command_prefix" {
+            return Some(SecurityKey::BashCommandPrefix);
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);
@@ -84,7 +93,7 @@ impl SecurityKeyPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::SecurityKeyPolicy;
+    use super::{SecurityKey, SecurityKeyPolicy};
 
     #[test]
     fn test_project_cannot_override_security_keys() {
@@ -122,6 +131,27 @@ mod tests {
                 "{key} is security-sensitive"
             );
         }
+    }
+
+    #[test]
+    fn test_bash_command_prefix_is_security_key() {
+        // Contract 129: the bash command prefix is operator shell code run
+        // ahead of every bash command — a project-layer shadow.toml must
+        // never inject it (contract 033 injection surface), so the key is
+        // security-classified like sandbox.force.
+        assert_eq!(
+            SecurityKeyPolicy::classify("tools.bash.command_prefix"),
+            Some(SecurityKey::BashCommandPrefix),
+            "the prefix key must be classified as security-sensitive"
+        );
+        assert!(
+            !SecurityKeyPolicy::project_can_override("tools.bash.command_prefix"),
+            "a project layer must not override the bash command prefix"
+        );
+        assert!(
+            SecurityKeyPolicy::project_can_override("tools.bash.timeout"),
+            "neighbouring non-executable keys stay project-overridable"
+        );
     }
 
     #[test]

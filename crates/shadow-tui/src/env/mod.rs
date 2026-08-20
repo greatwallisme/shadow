@@ -8,9 +8,13 @@
 use std::fmt::Debug;
 use std::io::{self, IsTerminal as _, Write};
 
+mod keyboard;
 mod lifecycle;
 mod signal;
 
+pub use keyboard::{
+    csi_u_response_supported, keyboard_probe_applicable, probe_keyboard_enhancement,
+};
 pub use lifecycle::{CrosstermControl, TerminalControl, TerminalGuard};
 pub use signal::{EofAction, install_signal_loop, on_sighup, on_sigwinch, on_stdin_eof};
 

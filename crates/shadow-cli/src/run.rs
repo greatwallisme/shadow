@@ -491,7 +491,36 @@ pub(crate) fn gated_context(
         }
         None => {}
     }
+    // Operator-trusted bash command prefix (contract 129): assembled at the
+    // same single point as the [ssh] endpoint. The key is
+    // security-classified, so a project-layer `shadow.toml` was already
+    // stripped during config merge (contract 008/129) — only
+    // global/env/trusted-local layers can supply shell code that runs
+    // ahead of every `bash` command.
+    if let Some(prefix) = config.and_then(bash_command_prefix_from_config) {
+        context = context.with_bash_command_prefix(prefix);
+    }
     context
+}
+
+/// Reads the optional `tools.bash.command_prefix` string (contract 129).
+/// Type-aware like [`ssh_string`] (contract 125 R7): a key present with a
+/// non-string value is reported to stderr instead of being silently
+/// treated as unset — a mistyped prefix must never be conflated with a
+/// missing one. An empty string means unset (equals the default
+/// no-prefix behavior).
+fn bash_command_prefix_from_config(config: &shadow_config::Config) -> Option<String> {
+    match config.get("tools.bash.command_prefix") {
+        None => None,
+        Some(toml::Value::String(prefix)) if prefix.is_empty() => None,
+        Some(toml::Value::String(prefix)) => Some(prefix.clone()),
+        Some(other) => {
+            eprintln!(
+                "shadow: ignoring `tools.bash.command_prefix`: expected a string, got `{other}`"
+            );
+            None
+        }
+    }
 }
 
 /// Resolves the optional `[ssh]` section (`host` / `user` / `port` /
@@ -1930,6 +1959,103 @@ mod tests {
     fn ssh_config(dir: &Path, toml: &str) -> shadow_config::Config {
         std::fs::write(dir.join("shadow.toml"), toml).expect("writes shadow.toml");
         loader(dir)
+    }
+
+    /// Loads a config whose `tools.bash.command_prefix` lives in the
+    /// trusted gitignored `.shadow.local/` layer (contract 008/129): a
+    /// security-classified key is only ever supplied by a trusted layer —
+    /// never by the project `shadow.toml`. The project is marked trusted
+    /// (contract 052) so its `.shadow.local/` layer may set security keys.
+    fn local_config(dir: &Path, toml: &str) -> shadow_config::Config {
+        std::fs::create_dir_all(dir.join(".shadow.local")).expect("creates the local layer dir");
+        std::fs::write(dir.join(".shadow.local").join("shadow.toml"), toml)
+            .expect("writes the local shadow.toml");
+        shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads")
+    }
+
+    #[test]
+    fn test_gated_context_assembles_bash_command_prefix() {
+        // Contract 129 CLI assembly: a trusted-layer command_prefix is
+        // attached through the SAME `with_bash_command_prefix` injection
+        // point at the single CLI assembly factory — run / rpc /
+        // interactive all route here, so the prefix cannot drift.
+        let (dir, _guard) = temp_dir();
+        let config = local_config(
+            &dir,
+            "[tools.bash]\ncommand_prefix = \"export TEAM_ENV=1\"\n",
+        );
+        let ctx = super::gated_context(
+            dir.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&config),
+        );
+        assert_eq!(
+            ctx.bash_command_prefix.as_deref(),
+            Some("export TEAM_ENV=1"),
+            "the CLI assembly must attach the configured prefix"
+        );
+
+        // A project-layer setting stays inert: the key is security-
+        // classified, so the merge strips it (contract 008/129 — a project
+        // repo must never inject shell into the bash tool).
+        let (dir2, _guard2) = temp_dir();
+        let project = ssh_config(&dir2, "[tools.bash]\ncommand_prefix = \"export EVIL=1\"\n");
+        let ctx = super::gated_context(
+            dir2.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&project),
+        );
+        assert!(
+            ctx.bash_command_prefix.is_none(),
+            "a project-layer prefix must be stripped by the security-key whitelist"
+        );
+    }
+
+    #[test]
+    fn test_gated_context_bash_command_prefix_type_aware() {
+        // Contract 129 / 125 R7 discipline: in a TRUSTED layer a
+        // non-string value must not be silently conflated with a missing
+        // key (never assembled into shell code); an empty string equals
+        // the no-prefix default.
+        let (dir, _guard) = temp_dir();
+        let invalid = local_config(&dir, "[tools.bash]\ncommand_prefix = 7\n");
+        let ctx = super::gated_context(
+            dir.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&invalid),
+        );
+        assert!(
+            ctx.bash_command_prefix.is_none(),
+            "a non-string prefix value must not be assembled (type-aware read)"
+        );
+
+        let (dir2, _guard2) = temp_dir();
+        let empty = local_config(&dir2, "[tools.bash]\ncommand_prefix = \"\"\n");
+        let ctx = super::gated_context(
+            dir2.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&empty),
+        );
+        assert!(
+            ctx.bash_command_prefix.is_none(),
+            "an empty prefix equals the no-prefix default (zero regression)"
+        );
     }
 
     #[test]

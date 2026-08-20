@@ -1261,12 +1261,24 @@ impl Tool for BashTool {
                     Decision::Allow => {}
                 }
             }
+            // Operator-trusted command prefix (contract 129): the
+            // permission gate above classified ONLY the model `command`
+            // (the prefix never pollutes classification or approval);
+            // after the gate the two are concatenated into one `sh -c`
+            // input so the shell session retains the operator's aliases/
+            // env. The concatenated input then runs as a unit through the
+            // same sandbox / local path — a prefix cannot bypass the
+            // boundary (contract 032).
+            let input = match &ctx.bash_command_prefix {
+                Some(prefix) => format!("{prefix}\n{command}"),
+                None => command.to_owned(),
+            };
             // Sandbox-first execution (contract 032): when a sandbox gate is
             // attached the command runs inside the boundary; otherwise it
             // runs as a plain local subprocess (the local_direct default).
             let (text, success) = if let Some(sandbox) = &ctx.sandbox {
                 let outcome = sandbox
-                    .exec(command, &ctx.cwd, ctx.timeout)
+                    .exec(&input, &ctx.cwd, ctx.timeout)
                     .await
                     .map_err(|e| ToolError::Execution {
                         tool: "bash".to_owned(),
@@ -1274,7 +1286,7 @@ impl Tool for BashTool {
                     })?;
                 (outcome.output, outcome.success)
             } else {
-                let collected = Box::pin(local_shell(command, &ctx.cwd, ctx.timeout)).await?;
+                let collected = Box::pin(local_shell(&input, &ctx.cwd, ctx.timeout)).await?;
                 (collected.output, collected.success)
             };
             // Command output is untrusted external input (contract 033): it
@@ -1604,6 +1616,7 @@ mod tests {
 
     use shadow_protocol::ToolResultRef;
 
+    use super::BashTool;
     use super::RemoteExecSession;
     use super::SCRIPTED_DIAL_COUNT;
     use super::SCRIPTED_DIAL_FAILURE;
@@ -3374,6 +3387,166 @@ mod tests {
         assert!(
             !production_region.contains("#[cfg(test)]"),
             "the test seam must live only in dial_session (contract 128)"
+        );
+    }
+
+    /// A sandbox gate that records every executed command and always
+    /// succeeds, so tests assert the exact command string that crossed the
+    /// sandbox boundary (contract 129/032).
+    #[derive(Debug)]
+    struct RecordingSandbox(std::sync::Mutex<Vec<String>>);
+
+    impl RecordingSandbox {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+        }
+
+        fn executed(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::tools::SandboxGate for RecordingSandbox {
+        fn exec(
+            &self,
+            command: &str,
+            _cwd: &std::path::Path,
+            _timeout: std::time::Duration,
+        ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+            // Record BEFORE any await so the lock is not held across the
+            // future boundary.
+            let output = command.to_owned();
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(output);
+            Box::pin(async move {
+                Ok(crate::tools::SandboxedOutput {
+                    output: "sandboxed-ok".to_owned(),
+                    success: true,
+                })
+            })
+        }
+        fn check_path(&self, _path: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bash_command_prefix_sources_env() {
+        // Contract 129: an operator prefix runs as the head of the same
+        // `sh -c` input, so its env/aliases reach the model command —
+        // verified by REAL shell execution (`export` then echo), not by
+        // inspecting a concatenated string (test shape discipline).
+        let (dir, _guard) = temp_dir();
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_bash_command_prefix("export SHADOW_PREFIX=1".to_owned()),
+        );
+        let tool = BashTool;
+        let output = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "command": "printf '%s' \"$SHADOW_PREFIX\"" }),
+            )
+            .await
+            .expect("bash runs with the prefix");
+        assert!(
+            !output.is_error && output.text.contains('1'),
+            "the prefix must be evaluated in the same shell session: {:?}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_no_prefix_default() {
+        // Contract 129 zero regression: no configured prefix means the
+        // command runs exactly as before — no leading newline is injected.
+        let (dir, _guard) = temp_dir();
+        let ctx = Arc::new(crate::tools::ToolContext::new(
+            dir.clone(),
+            std::env::temp_dir(),
+        ));
+        let tool = BashTool;
+        let output = tool
+            .run(&ctx, serde_json::json!({ "command": "printf '%s' plain" }))
+            .await
+            .expect("bash runs without a prefix");
+        assert!(
+            !output.is_error && output.text.contains("plain"),
+            "no-prefix output must be the plain command output: {:?}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_command_prefix_permission_scope() {
+        // Contract 129: the permission gate classifies ONLY the model
+        // command — the operator prefix never enters the evaluation text,
+        // so a destructive prefix neither hides behind nor inflates the
+        // model command's classification.
+        let (dir, _guard) = temp_dir();
+        let recorder = RecordingGate::new();
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_permission(Arc::clone(&recorder) as Arc<dyn crate::tools::PermissionGate>)
+                .with_bash_command_prefix("rm -rf /prefix-zone".to_owned()),
+        );
+        let tool = BashTool;
+        tool.run(&ctx, serde_json::json!({ "command": "printf ok" }))
+            .await
+            .expect("allow gate passes and the run executes");
+        assert_eq!(
+            recorder.recorded(),
+            vec!["printf ok".to_owned()],
+            "the gate must evaluate only the model command, never the prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_command_prefix_sandbox_boundary() {
+        // Contract 129/032: the concatenated input crosses the sandbox as
+        // ONE unit — the operator prefix cannot bypass the boundary by
+        // being routed around it.
+        let (dir, _guard) = temp_dir();
+        let sandbox = RecordingSandbox::new();
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_sandbox(Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>)
+                .with_bash_command_prefix("export X=1".to_owned()),
+        );
+        let tool = BashTool;
+        tool.run(&ctx, serde_json::json!({ "command": "printf hi" }))
+            .await
+            .expect("sandboxed bash runs");
+        assert_eq!(
+            sandbox.executed(),
+            vec!["export X=1\nprintf hi".to_owned()],
+            "the prefix and command must run as one sandboxed input"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_command_prefix_output_surface() {
+        // Contract 129: the concatenation changes no output behavior — an
+        // error exit still surfaces as an error-typed ToolOutput on the
+        // prefixed path exactly as on the unprefixed one.
+        let (dir, _guard) = temp_dir();
+        let ctx = Arc::new(
+            crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_bash_command_prefix("export X=1".to_owned()),
+        );
+        let tool = BashTool;
+        let failing = tool
+            .run(&ctx, serde_json::json!({ "command": "exit 7" }))
+            .await
+            .expect("a failing bash run still returns a ToolOutput");
+        assert!(
+            failing.is_error,
+            "non-zero exit must surface as an error-typed output on the prefixed path"
         );
     }
 

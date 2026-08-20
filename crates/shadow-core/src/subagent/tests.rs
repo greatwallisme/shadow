@@ -121,6 +121,27 @@ fn test_subagent_context_carries_ssh() {
     );
 }
 
+#[test]
+fn test_subagent_context_carries_bash_command_prefix() {
+    // Contract 129 inheritance (aligned with ssh/sandbox discipline): the
+    // parent's operator bash prefix carries into the child so a
+    // subagent's bash tool retains the same shell environment instead of
+    // silently dropping it.
+    let parent = ToolContext::new(
+        std::env::temp_dir().join("shadow-subagent-prefix"),
+        std::env::temp_dir(),
+    )
+    .with_bash_command_prefix("export TEAM_ENV=1".to_owned());
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
+    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"));
+    assert_eq!(
+        child.bash_command_prefix.as_deref(),
+        Some("export TEAM_ENV=1"),
+        "the child context carries the parent's bash command prefix"
+    );
+}
+
 #[tokio::test]
 async fn test_task_spawns_by_name() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);

@@ -20,13 +20,14 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - sdk
 - remote control
 
-# 当前阶段：34 合约全部实现闭环，评审修复阶段
+# 当前阶段：34 原生合约 + 补充合约（PRD 遗留）全部实现闭环，评审修复阶段
 
 - M1（001-011）→ M2（012-024）→ M3（025-028）→ M4（029-034）**四里程碑全部实现完成**，
   每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过；当前处于多轮代码评审 + 修复收敛阶段
   （M1-M4 各轮评审 findings 已全部处置，见 git log 与 `doc/dev-plan.md` §合约评审记录）。
-- 26 crate workspace（`crates/shadow-*`），779 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
-- 遗留 pending：PRD §6.7 bash `shell_command_prefix`、§6.8 keyboard-protocol。
+- 26 crate workspace（`crates/shadow-*`），1115 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
+- 遗留 pending 已闭环：PRD §6.7 bash `shell_command_prefix`（合约 129）与 §6.8 keyboard-protocol
+  （合约 130，增强键盘协议）已实现，129/130 lifecycle 各 6/6 零 skip（2026-08-20）。
 - 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
 
 # 常用命令

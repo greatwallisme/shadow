@@ -21,6 +21,10 @@ tags: [functional, tools]
 
 [REQ-SHADOW-019] 每轮聚合工具结果 MUST ≤ 200K 字符。
 
+[REQ-SHADOW-019] bash 工具 MUST 接受 `shell_command_prefix` 配置：执行某条 bash 命令时以其为前缀，与命令以换行拼接为同一 shell 输入，以保留 shell 环境（aliases/env，对齐 pi）。
+
+[REQ-SHADOW-019] `shell_command_prefix` 配置的项目层覆盖 MUST 被拒——仅 global/env/信任层可设（仓库内 shadow.toml 不得设置该键以向 bash 工具注入 shell 代码，防注入面）。
+
 ## Scenarios
 
 Scenario: 读改验证闭环

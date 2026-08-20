@@ -184,6 +184,9 @@ impl SubagentRuntime {
         child_context
             .ssh_session
             .clone_from(&self.context.ssh_session);
+        child_context
+            .bash_command_prefix
+            .clone_from(&self.context.bash_command_prefix);
         child_context.timeout = self.context.timeout;
         child_context
     }

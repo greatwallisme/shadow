@@ -20,6 +20,8 @@ TUI 是 P0 个人开发者的主力工作台，必须提供 ratatui 块状流式
 
 [REQ-SHADOW-009] TUI MUST 正确渲染 CJK 宽字符。
 
+[REQ-SHADOW-009] TUI MUST 支持增强键盘协议（kitty keyboard protocol / CSI u）协商：启动探测终端支持性，支持则启用精确键事件（修饰键区分、事件类型），退出/异常时恢复（Pop）；仅支持时启用，不支持/非 TTY 保持标准键事件（零行为差异承诺）。
+
 ## Scenarios
 
 Scenario: 流式渲染

@@ -7,6 +7,10 @@
 use std::fmt::Debug;
 use std::io;
 
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+
 use crate::error::TuiError;
 
 /// Controls the low-level terminal modes required by the TUI.
@@ -50,6 +54,20 @@ pub trait TerminalControl: Debug {
     ///
     /// Returns an I/O error when bracketed paste cannot be disabled.
     fn disable_bracketed_paste(&mut self) -> io::Result<()>;
+    /// Enables the enhanced keyboard protocol (kitty / CSI u, contract 130):
+    /// precise key events — disambiguated escapes, event types, alternate
+    /// key names — on supporting terminals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the protocol cannot be enabled.
+    fn enable_keyboard_enhancement(&mut self) -> io::Result<()>;
+    /// Restores the legacy (standard) key encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the protocol cannot be disabled.
+    fn disable_keyboard_enhancement(&mut self) -> io::Result<()>;
 }
 
 /// The production [`TerminalControl`] backed by crossterm.
@@ -80,6 +98,21 @@ impl TerminalControl for CrosstermControl {
     fn disable_bracketed_paste(&mut self) -> io::Result<()> {
         crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste)
     }
+
+    fn enable_keyboard_enhancement(&mut self) -> io::Result<()> {
+        crossterm::execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        )
+    }
+
+    fn disable_keyboard_enhancement(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags)
+    }
 }
 
 /// RAII ownership of the terminal's interactive modes.
@@ -89,11 +122,16 @@ impl TerminalControl for CrosstermControl {
 /// restores the terminal; [`TerminalGuard::restore`] may also be called
 /// explicitly and is idempotent.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one boolean per negotiated terminal mode (raw / alternate screen / bracketed paste / enhanced keyboard, contract 011/130): the parallel enable–restore symmetry reads clearer than a bitfield"
+)]
 pub struct TerminalGuard<C: TerminalControl> {
     control: C,
     raw: bool,
     alt_screen: bool,
     bracketed: bool,
+    keyboard_enhancement: bool,
 }
 
 impl<C: TerminalControl> TerminalGuard<C> {
@@ -101,21 +139,27 @@ impl<C: TerminalControl> TerminalGuard<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error when raw mode, the alternate screen or bracketed paste
-    /// cannot be enabled. Modes already enabled before the failure are rolled
-    /// back before returning.
+    /// Returns an error when raw mode, the alternate screen, bracketed
+    /// paste or the enhanced keyboard protocol cannot be enabled. Modes
+    /// already enabled before the failure are rolled back before returning.
     pub fn enter(
         control: C,
         use_alt_screen: bool,
         use_bracketed_paste: bool,
+        use_keyboard_enhancement: bool,
     ) -> Result<Self, TuiError> {
         let mut guard = Self {
             control,
             raw: false,
             alt_screen: false,
             bracketed: false,
+            keyboard_enhancement: false,
         };
-        guard.enable_all(use_alt_screen, use_bracketed_paste)?;
+        guard.enable_all(
+            use_alt_screen,
+            use_bracketed_paste,
+            use_keyboard_enhancement,
+        )?;
         Ok(guard)
     }
 
@@ -127,6 +171,12 @@ impl<C: TerminalControl> TerminalGuard<C> {
     /// still restored before the error is returned.
     pub fn restore(&mut self) -> Result<(), TuiError> {
         let mut failure = None;
+        if self.keyboard_enhancement {
+            if let Err(error) = self.control.disable_keyboard_enhancement() {
+                failure = Some(error);
+            }
+            self.keyboard_enhancement = false;
+        }
         if self.bracketed {
             if let Err(error) = self.control.disable_bracketed_paste() {
                 failure = Some(error);
@@ -169,6 +219,12 @@ impl<C: TerminalControl> TerminalGuard<C> {
         self.bracketed
     }
 
+    /// Whether the enhanced keyboard protocol is currently active.
+    #[must_use]
+    pub fn keyboard_enhancement_active(&self) -> bool {
+        self.keyboard_enhancement
+    }
+
     /// Borrows the underlying control (used by tests to inspect recorded calls).
     #[must_use]
     pub const fn control(&self) -> &C {
@@ -179,6 +235,7 @@ impl<C: TerminalControl> TerminalGuard<C> {
         &mut self,
         use_alt_screen: bool,
         use_bracketed_paste: bool,
+        use_keyboard_enhancement: bool,
     ) -> Result<(), TuiError> {
         self.control.enable_raw_mode().map_err(TuiError::Io)?;
         self.raw = true;
@@ -193,6 +250,12 @@ impl<C: TerminalControl> TerminalGuard<C> {
                 .enable_bracketed_paste()
                 .map_err(TuiError::Io)?;
             self.bracketed = true;
+        }
+        if use_keyboard_enhancement {
+            self.control
+                .enable_keyboard_enhancement()
+                .map_err(TuiError::Io)?;
+            self.keyboard_enhancement = true;
         }
         Ok(())
     }
@@ -261,12 +324,20 @@ mod tests {
             self.push("disable_bp");
             Ok(())
         }
+        fn enable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+            self.push("enable_kb");
+            Ok(())
+        }
+        fn disable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+            self.push("disable_kb");
+            Ok(())
+        }
     }
 
     #[test]
     fn test_exit_restores_terminal() {
         let control = MockControl::default();
-        let mut guard = TerminalGuard::enter(control, true, true).expect("enter succeeds");
+        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
         assert!(guard.raw_mode_active());
         assert!(guard.alternate_screen_active());
         assert!(guard.bracketed_paste_active());
@@ -297,7 +368,7 @@ mod tests {
         let control = MockControl::default();
         let log = Arc::clone(&control.log);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::enter(control, true, true).expect("enter succeeds");
+            let _guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
             panic!("simulated forced exit");
         }));
         assert!(outcome.is_err(), "simulated panic must propagate");
@@ -322,7 +393,7 @@ mod tests {
         let control = MockControl::default();
         let log = Arc::clone(&control.log);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::enter(control, true, false).expect("enter succeeds");
+            let _guard = TerminalGuard::enter(control, true, false, false).expect("enter succeeds");
             panic!("simulated render panic");
         }));
         assert!(outcome.is_err(), "the panic propagates");
@@ -358,9 +429,71 @@ mod tests {
             fn disable_bracketed_paste(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
+            fn enable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn disable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
-        let result = TerminalGuard::enter(FailingAltControl, true, true);
+        let result = TerminalGuard::enter(FailingAltControl, true, true, true);
         assert!(result.is_err(), "enter must surface the failure");
+    }
+
+    #[test]
+    fn test_terminal_guard_keyboard_enhancement_pop_on_exit() {
+        // Contract 130: the enhanced keyboard protocol follows the same
+        // owner shape as bracketed paste — negotiate in (Push on enter),
+        // restore out (Pop on exit), idempotent across repeated restore.
+        let control = MockControl::default();
+        let mut guard = TerminalGuard::enter(control, true, true, true)
+            .expect("enter with keyboard enhancement succeeds");
+        assert!(guard.keyboard_enhancement_active());
+
+        guard.restore().expect("restore succeeds");
+        assert!(!guard.keyboard_enhancement_active());
+        guard.restore().expect("second restore succeeds");
+        assert_eq!(
+            guard.control().events(),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "enable_kb",
+                "disable_kb",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_terminal_guard_keyboard_enhancement_pop_on_panic() {
+        // Contract 130: a forced exit (panic) must restore the keyboard
+        // protocol via Drop — the terminal is never left with enhanced keys
+        // after an abnormal exit (the 011 restore family).
+        let control = MockControl::default();
+        let log = Arc::clone(&control.log);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TerminalGuard::enter(control, true, true, true).expect("enter succeeds");
+            panic!("simulated forced exit");
+        }));
+        assert!(outcome.is_err(), "simulated panic must propagate");
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "enable_kb",
+                "disable_kb",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw"
+            ],
+            "Drop must restore the enhanced keyboard protocol after a panic"
+        );
     }
 }

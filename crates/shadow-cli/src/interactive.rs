@@ -9,12 +9,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
 use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
+    probe_keyboard_enhancement,
 };
 use shadow_tui::render::{Model, Palette, Renderer};
 
@@ -127,10 +128,16 @@ async fn run_tui(
 
     // RAII terminal ownership: raw mode / alternate screen / bracketed paste
     // are restored on every exit path, including a panic unwind (contract 050).
+    // Enhanced keyboard protocol (contract 130): probe support before the
+    // modes are entered so a supporting terminal receives precise key events
+    // (modifier resolution, event types); a timeout / non-TTY reply degrades
+    // to standard keys with zero behavior difference.
+    let use_keyboard_enhancement = probe_keyboard_enhancement().await;
     let mut guard = match TerminalGuard::enter(
         CrosstermControl,
         context.use_alternate_screen(),
         context.use_bracketed_paste(),
+        use_keyboard_enhancement,
     ) {
         Ok(guard) => guard,
         Err(e) => {
@@ -321,7 +328,8 @@ async fn event_loop(
         let Some(event) = event else { break };
         match event {
             Event::Key(key)
-                if key.modifiers.contains(KeyModifiers::CONTROL)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.code == KeyCode::Char('c') =>
             {
                 break;
@@ -451,12 +459,16 @@ async fn event_loop(
     Ok(())
 }
 
-/// True when `event` is a Ctrl-C.
+/// True when `event` is a Ctrl-C press (contract 130): only a genuine key
+/// press interrupts — a held key's auto-repeat (`KeyEventKind::Repeat`)
+/// must not re-trigger the interrupt or exit paths.
 fn is_ctrl_c(event: &Event) -> bool {
     matches!(
         event,
         Event::Key(key)
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
     )
 }
 
@@ -486,6 +498,38 @@ mod tests {
             KeyModifiers::NONE,
         ));
         assert!(!is_ctrl_c(&plain), "plain c is not an interrupt");
+    }
+
+    #[test]
+    fn test_interactive_precise_key_dispatch() {
+        // Contract 130: under the enhanced keyboard protocol key events
+        // carry a kind — only a genuine Press interrupts; a held key's
+        // auto-repeat must not re-trigger the interrupt/quit paths (and a
+        // plain character typed while Ctrl is absent stays harmless).
+        let press = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+        ));
+        assert!(is_ctrl_c(&press), "a Press Ctrl-C interrupts");
+        let repeat = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Repeat,
+        ));
+        assert!(
+            !is_ctrl_c(&repeat),
+            "a Repeat Ctrl-C must not re-trigger the interrupt"
+        );
+        let release = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert!(
+            !is_ctrl_c(&release),
+            "a Release Ctrl-C must not re-trigger the interrupt"
+        );
     }
 
     #[tokio::test]

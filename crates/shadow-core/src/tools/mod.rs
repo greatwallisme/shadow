@@ -253,6 +253,15 @@ pub struct ToolContext {
     /// cached. The outer `Arc` keeps the slot shareable across
     /// `ToolContext` clones (subagent contexts reuse the session).
     pub ssh_session: Option<SshSessionSlot>,
+    /// Optional operator-trusted bash command prefix (contract 129): when
+    /// set, every `bash` tool command runs as `{prefix}\n{command}` in the
+    /// same `sh -c` input — the shell session retains aliases/env, aligned
+    /// with pi's `shell_command_prefix`. The prefix is operator code: it
+    /// never participates in permission-gate classification (the gate
+    /// evaluates only the model command) and is never set from a
+    /// project-layer `shadow.toml` (security-classified key, contract
+    /// 129/033 — a project repo must not inject shell into the bash tool).
+    pub bash_command_prefix: Option<String>,
 }
 
 /// One cached SSH session slot (contract 124): the `Arc` keeps the slot
@@ -274,6 +283,7 @@ impl ToolContext {
             timeout: std::time::Duration::from_secs(30),
             ssh: None,
             ssh_session: None,
+            bash_command_prefix: None,
         }
     }
 
@@ -302,6 +312,19 @@ impl ToolContext {
     pub fn with_ssh(mut self, endpoint: SshEndpoint) -> Self {
         self.ssh = Some(SshTarget::Configured(endpoint));
         self.ssh_session = Some(Arc::new(std::sync::Mutex::new(None)));
+        self
+    }
+
+    /// Attaches an operator-trusted bash command prefix (contract 129): the
+    /// embedder/SDK injection point, aligned with [`Self::with_ssh`]. The
+    /// value travels as-is and is concatenated ahead of every `bash`
+    /// command (`{prefix}\n{command}`). Security boundary: only trusted
+    /// layers may source it — never a project-layer `shadow.toml`
+    /// (contract 129/033), so hosts parse the `tools.bash.command_prefix`
+    /// key from the trusted config layers and attach it here.
+    #[must_use]
+    pub fn with_bash_command_prefix(mut self, prefix: String) -> Self {
+        self.bash_command_prefix = Some(prefix);
         self
     }
 }
