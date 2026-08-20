@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 use crate::event::{
@@ -683,15 +683,98 @@ async fn run_process(
             let _ = stdin.write_all(payload.as_bytes()).await;
         });
     }
-    let output = child
-        .wait_with_output()
+    // Box the collector future: it carries two 8 KiB read buffers, and an
+    // unboxed await would inline that size into every caller's state
+    // machine, blowing the large-futures lint across the dispatch chain.
+    let (exit_code, stdout, stderr) = Box::pin(collect_hook_output(&mut child))
         .await
         .map_err(|e| HookError::CommandSpawn(format!("{program}: {e}")))?;
     // Normal completion: disarm the tree guard before it drops.
     tree_guard.take();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Ok((output.status.code(), stdout, stderr))
+    Ok((exit_code, stdout, stderr))
+}
+
+/// Byte cap on one hook stream (stdout and stderr each get their own
+/// budget — the separate-face shape, because stdout is the JSON
+/// announcement channel and must not be squeezed out by stderr traffic;
+/// contract 127 R8): past it the stream is truncated with an explicit
+/// marker and the rest is discarded, but collection keeps draining to EOF
+/// so the hook's real exit code survives — truncation never turns a
+/// successful hook into a failure. Textually identical to `shadow-core`'s
+/// combined-face `CHILD_OUTPUT_CAP_BYTES`; the family guard
+/// (`test_child_output_collection_guard`) asserts the declarations stay
+/// equal, because hooks cannot depend on core.
+pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// The truncation marker stamped into a capped hook stream (contract 127).
+pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+
+/// Collects a hook child's stdout and stderr under the per-stream byte cap
+/// (contract 127): once a stream latches the cap, buffering stops and the
+/// marker is stamped, but the stream keeps draining to EOF. The drain is
+/// bounded by the caller's `tokio::time::timeout` around `run_command_kind`
+/// — dropping this future drops the pipes, and the child's `kill_on_drop`
+/// plus the tree guard finish the kill — so there is no unbounded drain
+/// loop on any path.
+async fn collect_hook_output(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<(Option<i32>, String, String)> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_truncated = false;
+    let mut err_truncated = false;
+    let mut buf_out = [0u8; 8192];
+    let mut buf_err = [0u8; 8192];
+    // One loop over both streams: whichever is ready reads a chunk. The
+    // `if` preconditions drop a closed stream from polling; when both are
+    // closed the `else` branch ends the drain.
+    loop {
+        tokio::select! {
+            read = async { stdout.as_mut().expect("stdout live").read(&mut buf_out).await }, if stdout.is_some() => {
+                match read {
+                    Ok(0) | Err(_) => stdout = None,
+                    Ok(n) => push_capped(&mut out, &buf_out[..n], &mut out_truncated),
+                }
+            }
+            read = async { stderr.as_mut().expect("stderr live").read(&mut buf_err).await }, if stderr.is_some() => {
+                match read {
+                    Ok(0) | Err(_) => stderr = None,
+                    Ok(n) => push_capped(&mut err, &buf_err[..n], &mut err_truncated),
+                }
+            }
+            else => break,
+        }
+    }
+    let status = child.wait().await?;
+    let mut stdout = String::from_utf8_lossy(&out).into_owned();
+    if out_truncated {
+        stdout.push('\n');
+        stdout.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
+    }
+    let mut stderr = String::from_utf8_lossy(&err).into_owned();
+    if err_truncated {
+        stderr.push('\n');
+        stderr.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
+    }
+    Ok((status.code(), stdout, stderr))
+}
+
+/// Appends `data` to `out` under the cap: whole chunks while under it, a
+/// partial slice at the boundary, nothing once past it (`truncated`
+/// latches so the caller can append the marker).
+fn push_capped(out: &mut Vec<u8>, data: &[u8], truncated: &mut bool) {
+    if *truncated {
+        return;
+    }
+    let room = CHILD_OUTPUT_CAP_BYTES.saturating_sub(out.len());
+    if data.len() > room {
+        out.extend_from_slice(&data[..room]);
+        *truncated = true;
+    } else {
+        out.extend_from_slice(data);
+    }
 }
 
 /// The operational environment variables seeded into every hook process

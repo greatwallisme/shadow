@@ -108,7 +108,11 @@ async fn test_core_gate_routes_through_sandbox() {
         .expect("local direct init");
     let gate = CoreSandboxGate::new(sandbox);
     let outcome = gate
-        .exec("echo gate-ok", &PathBuf::from("."))
+        .exec(
+            "echo gate-ok",
+            &PathBuf::from("."),
+            std::time::Duration::from_secs(5),
+        )
         .await
         .expect("gate exec");
     assert!(outcome.success);
@@ -320,19 +324,25 @@ fn test_no_approve_flag() {
     assert!(!apply_no_approve(false, false));
 }
 
-// --- Contract 122: capped child-output collection ---
+// --- Contract 122/127: capped child-output collection ---
 
 #[tokio::test]
 async fn test_sandbox_unbounded_output_capped() {
     // `yes` streams forever: `Sandbox::run` must collect through the shared
     // capped collector so the returned output is bounded DURING collection
     // (never buffering without bound), carries the truncation marker, and
-    // the streaming child is dead afterwards.
+    // the streaming child is dead afterwards. The cap no longer kills
+    // (contract 127): the drain runs until the run deadline fires and the
+    // process-group guard kills the tree (contract 126). The token keeps
+    // the pgrep probe from matching any other test's `yes`.
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await
         .expect("local direct init");
     let outcome = sandbox
-        .run(&["yes".to_owned()])
+        .run_with_timeout(
+            &["yes".to_owned(), "122-cap-tk".to_owned()],
+            std::time::Duration::from_millis(500),
+        )
         .await
         .expect("run collects under cap");
     assert!(
@@ -346,16 +356,53 @@ async fn test_sandbox_unbounded_output_capped() {
             .contains(shadow_core::tooling::CHILD_OUTPUT_TRUNCATION_MARKER),
         "truncation marker must be present"
     );
-    // The streaming child was killed at the cap (not left running).
+    assert_eq!(
+        outcome.exit_code, None,
+        "a deadline-aborted run carries no exit code"
+    );
+    // The streaming child was killed at the run deadline (not left running).
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
-        .arg("-x")
-        .arg("yes")
+        .arg("-f")
+        .arg("122-cap-tk")
         .output()
         .expect("pgrep runs");
     assert!(
         String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
-        "yes must be terminated at the cap"
+        "yes must be terminated at the run deadline"
+    );
+}
+
+#[tokio::test]
+async fn test_sandbox_large_output_success() {
+    // A finite command that outgrows the cap (700 KiB) still completes
+    // naturally: the drain runs past the cap, the run is NOT aborted, and
+    // the real exit code (0) is preserved alongside the truncation marker
+    // (contract 127 — truncation is not a failure).
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let outcome = sandbox
+        .run_with_timeout(
+            &[
+                "awk".to_owned(),
+                "BEGIN{for(i=0;i<100000;i++)print \"line \" i}".to_owned(),
+            ],
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("finite large output completes");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(
+        outcome.output.len() <= shadow_core::tooling::CHILD_OUTPUT_CAP_BYTES + 128,
+        "output must be capped: {} bytes",
+        outcome.output.len()
+    );
+    assert!(
+        outcome
+            .output
+            .contains(shadow_core::tooling::CHILD_OUTPUT_TRUNCATION_MARKER),
+        "truncation marker must be present"
     );
 }
 
@@ -373,13 +420,268 @@ async fn test_child_collect_spawn_failure_errors() {
     );
 }
 
+// --- Contract 126: process-tree group kill ---
+
+#[tokio::test]
+async fn test_sandbox_timeout_kills_process_group() {
+    // `sh -c "sleep 1000"` produces no output, so only the run deadline
+    // fires — and the process-group guard must kill sh AND its `sleep`
+    // grandchild together. The old direct-child-only kill orphaned the
+    // grandchild for the full 1000s (contract 126).
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let result = sandbox
+        .run_with_timeout(
+            &["sh".to_owned(), "-c".to_owned(), "sleep 1000".to_owned()],
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Exec(msg)) if msg.contains("deadline")),
+        "silent run past the deadline must report a timeout error, got {result:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let probe = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg("sleep 1000")
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+        "sleep and sh must both be gone after the timeout (group kill)"
+    );
+}
+
+#[tokio::test]
+async fn test_sandbox_drain_timeout_kills_process_group() {
+    // `yes > /dev/null` is a silent grandchild: no pipe output ever latches
+    // the cap, so only the run deadline bounds the drain (contract 127) —
+    // and when it fires, the group guard must kill yes AND sh (contract
+    // 126). The token keeps the probe distinct from other `yes` tests.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let result = sandbox
+        .run_with_timeout(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "yes 126tk2 > /dev/null".to_owned(),
+            ],
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Exec(msg)) if msg.contains("deadline")),
+        "silent grandchild run past the deadline must report a timeout error, got {result:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let probe = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg("126tk2")
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+        "yes and sh must both be gone after the deadline (group kill)"
+    );
+}
+
+#[tokio::test]
+async fn test_sandbox_bwrap_tree_cleanup() {
+    // Bubblewrap: the inner command inherits bwrap's process group and
+    // bwrap itself carries `--die-with-parent`, so when the deadline fires
+    // the inner `sleep` dies with bwrap (first mechanism) or by the group
+    // kill (fallback) — never left running inside the jail (contract 126).
+    let temp = tempfile::tempdir().expect("temp workspace");
+    let config = SandboxConfig {
+        mode: Mode::Bubblewrap,
+        writable: vec![temp.path().to_path_buf()],
+        readonly: system_readonly_mounts(),
+        image: None,
+        no_approve: false,
+    };
+    match Sandbox::init(config).await {
+        Ok(sandbox) => {
+            let result = sandbox
+                .run_with_timeout(
+                    &["sh".to_owned(), "-c".to_owned(), "sleep 2000".to_owned()],
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+            assert!(
+                matches!(&result, Err(Error::Exec(msg)) if msg.contains("deadline")),
+                "deadline must fire inside the jail, got {result:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let probe = std::process::Command::new("pgrep")
+                .arg("-f")
+                .arg("sleep 2000")
+                .output()
+                .expect("pgrep runs");
+            assert!(
+                String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+                "inner sleep must die with bwrap"
+            );
+        }
+        Err(Error::Init(_)) => {
+            // Host without bwrap: init fails explicitly (contract 032),
+            // so there is no jail whose tree could be left behind.
+        }
+        Err(other) => {
+            assert!(matches!(other, Error::Init(_)), "unexpected init failure");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_run_timeout_parameter() {
+    // The run deadline is injectable (default `SANDBOX_RUN_TIMEOUT`): a
+    // short parameter fires the timeout path without waiting out the real
+    // 30s default (contract 126).
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let started = std::time::Instant::now();
+    let result = sandbox
+        .run_with_timeout(
+            &["sleep".to_owned(), "5".to_owned()],
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Exec(msg)) if msg.contains("deadline")),
+        "short deadline must fire instead of waiting 5 seconds, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "run must not wait out the full sleep"
+    );
+}
+
+#[tokio::test]
+async fn test_sandbox_container_timeout_honest() {
+    // Container mode: the container's inner tree is NOT in the runtime
+    // process's group — v1 kills only the runtime child and lets the
+    // container runtime manage the rest. The error must not claim the tree
+    // was cleaned (contract 126 honest limitation).
+    let config = SandboxConfig {
+        mode: Mode::Container,
+        writable: vec![workspace()],
+        readonly: vec![],
+        image: Some("alpine:3".to_owned()),
+        no_approve: false,
+    };
+    match Sandbox::init(config).await {
+        Ok(sandbox) => {
+            let result = sandbox
+                .run_with_timeout(
+                    &["sleep".to_owned(), "5".to_owned()],
+                    std::time::Duration::from_millis(300),
+                )
+                .await;
+            let message = result
+                .expect_err("deadline fires in container mode")
+                .to_string();
+            assert!(
+                message.contains("deadline"),
+                "timeout error expected, got: {message}"
+            );
+            assert!(
+                !message.contains("cleaned") && !message.contains("tree"),
+                "must not claim the container tree was cleaned: {message}"
+            );
+        }
+        Err(Error::Init(_)) => {
+            // No runtime on this host: init fails explicitly (contract 032),
+            // so no container run was attempted.
+        }
+        Err(other) => {
+            assert!(matches!(other, Error::Init(_)), "unexpected init failure");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_daemonize_reap_deadline() {
+    // A daemonizing command closes its own stdio (EOF arrives immediately)
+    // while the process keeps running: the reap deadline fires inside the
+    // collector, the still-armed group guard kills sh AND its sleep
+    // grandchild together — the reap trigger gets the same guard coverage
+    // as the drain trigger (contracts 126 R8 / 127 R8).
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let started = std::time::Instant::now();
+    let result = sandbox
+        .run_with_timeout(
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "exec >&- 2>&-; sleep 1300".to_owned(),
+            ],
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Exec(msg)) if msg.contains("deadline")),
+        "reap-past-deadline must report a timeout error, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the run must not wait out the full sleep: {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let probe = std::process::Command::new("pgrep")
+        .arg("-f")
+        .arg("sleep 1300")
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+        "sleep must be gone after the reap-deadline group kill"
+    );
+}
+
+#[tokio::test]
+async fn test_gate_exec_timeout_injectable() {
+    // The gate routes the caller's deadline into the sandbox run (contract
+    // 127 R8 gate wiring): a 300 ms injected timeout ends a `sleep 5` run
+    // in well under a second — no fixed 30 s `SANDBOX_RUN_TIMEOUT` wait.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let gate = CoreSandboxGate::new(sandbox);
+    let started = std::time::Instant::now();
+    let result = gate
+        .exec(
+            "sleep 5",
+            &PathBuf::from("."),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "the injected deadline must end the run, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the gate must honour the injected deadline: {:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn test_child_output_collection_guard() {
-    // Family guard (contract 122): every production `Command::new` site in
-    // core + sandbox either collects through the capped collector, spawns
-    // via the shared capped spawn face, or is a status-only probe (no
-    // output collection, so no cap surface). A bare `.output()` direct
-    // call on a collecting face is the regression this guard rejects.
+    // Family guard (contracts 122/127 R8): every production `Command::new`
+    // site in core + sandbox + hooks + lua-process either collects through
+    // a capped collector, spawns via the shared capped spawn face, or is a
+    // status-only probe (no output collection, so no cap surface). Bare
+    // `.output()` / `.wait_with_output()` direct calls on a collecting
+    // face are the regression this guard rejects — the hooks face joined
+    // the family in contract 127, the lua process face in 127 R8.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(std::path::Path::parent)
@@ -387,10 +689,11 @@ fn test_child_output_collection_guard() {
     let faces = [
         root.join("crates/shadow-core/src/tooling/mod.rs"),
         root.join("crates/shadow-sandbox/src/lib.rs"),
+        root.join("crates/shadow-hooks/src/runner.rs"),
     ];
     for path in faces {
         let path = path.display().to_string();
-        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let source = std::fs::read_to_string(&path).expect("reads a family face source");
         // Strip the test module: only production code is guarded.
         let production = source
             .split("#[cfg(test)]")
@@ -401,9 +704,62 @@ fn test_child_output_collection_guard() {
             let trimmed = line.trim();
             assert!(
                 !trimmed.starts_with("let output = Command::new(")
-                    && !trimmed.contains(".output().await"),
+                    && !trimmed.contains(".output().await")
+                    && !trimmed.contains(".wait_with_output()"),
                 "{path}: bare uncapped collection face: {trimmed}"
             );
         }
     }
+    // The lua process face drains std pipes (not tokio Commands), so its
+    // guard shape is the bare uncapped `read_to_end` on a collected stream
+    // (contract 127 R8): the capped reader is a chunked loop.
+    let lua_source = std::fs::read_to_string(root.join("crates/shadow-lua/stdlib/process.rs"))
+        .expect("lua process source");
+    assert!(
+        !lua_source.contains(".read_to_end(&mut"),
+        "lua process collection must go through the capped chunked reader"
+    );
+    // Cap constant single source: the declarations in core, hooks and lua
+    // must stay textually identical (none can depend on core's, contract
+    // 127 R8), and the truncation marker lines must match too.
+    let core_source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        .expect("core source");
+    let hooks_source = std::fs::read_to_string(root.join("crates/shadow-hooks/src/runner.rs"))
+        .expect("hooks source");
+    let decl_line = |source: &str, needle: &str| {
+        source
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("declaration missing: {needle}"))
+            // Compare the declaration shape, not the visibility prefix:
+            // lua's twin is module-private (`const`), core/hooks are
+            // `pub const` — only the value expression must not drift.
+            .trim()
+            .trim_start_matches("pub ")
+            .to_owned()
+    };
+    let cap_needle = "CHILD_OUTPUT_CAP_BYTES: usize =";
+    let core_cap = decl_line(&core_source, cap_needle);
+    assert_eq!(
+        core_cap,
+        decl_line(&hooks_source, cap_needle),
+        "CHILD_OUTPUT_CAP_BYTES must not drift between core and hooks"
+    );
+    assert_eq!(
+        core_cap,
+        decl_line(&lua_source, cap_needle),
+        "CHILD_OUTPUT_CAP_BYTES must not drift between core and lua"
+    );
+    let marker_needle = "CHILD_OUTPUT_TRUNCATION_MARKER: &str =";
+    let core_marker = decl_line(&core_source, marker_needle);
+    assert_eq!(
+        core_marker,
+        decl_line(&hooks_source, marker_needle),
+        "the truncation marker must not drift between core and hooks"
+    );
+    assert_eq!(
+        core_marker,
+        decl_line(&lua_source, marker_needle),
+        "the truncation marker must not drift between core and lua"
+    );
 }

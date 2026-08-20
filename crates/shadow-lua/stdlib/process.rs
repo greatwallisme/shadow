@@ -83,21 +83,58 @@ fn run(command: &str, timeout: Duration) -> Result<String, mlua::Error> {
         return Err(mlua::Error::RuntimeError("process timed out".to_owned()));
     }
     if status.success() {
-        Ok(String::from_utf8_lossy(&stdout).into_owned())
+        let mut text = String::from_utf8_lossy(&stdout).into_owned();
+        if stdout.len() >= CHILD_OUTPUT_CAP_BYTES {
+            text.push('\n');
+            text.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
+        }
+        Ok(text)
     } else {
-        let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let mut detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        if stderr.len() >= CHILD_OUTPUT_CAP_BYTES {
+            detail.push('\n');
+            detail.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
+        }
         Err(exit_error(status.code(), &detail))
     }
 }
 
-/// Drains one pipe on a reader thread, reporting the buffer over a channel so
-/// the caller can bound how long it waits for EOF.
+/// Byte cap on one collected process stream (contract 127 R8): past it
+/// buffering stops and the truncation marker is stamped, while the drain
+/// keeps reading to EOF (discarding) so the process's real exit code
+/// survives — truncation is not a failure. Textually identical to the
+/// declarations in `shadow-core` and `shadow-hooks`; the family guard
+/// (`test_child_output_collection_guard`) asserts the three stay equal,
+/// because lua cannot depend on core.
+const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// The truncation marker stamped into a capped process stream (contract
+/// 127 R8). Textually identical to the core/hooks declarations; the family
+/// guard asserts the marker lines stay equal too.
+const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+
+/// Drains one pipe on a reader thread, reporting the capped buffer over a
+/// channel so the caller can bound how long it waits for EOF. The cap
+/// latches on the reader thread itself: past it the reader keeps draining
+/// (discarding) until EOF, so an immortal producer can neither exhaust
+/// memory nor wedge the deadline (contract 127 R8).
 fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> Option<Receiver<Vec<u8>>> {
     let mut pipe = pipe?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buffer.len() < CHILD_OUTPUT_CAP_BYTES {
+                        let room = CHILD_OUTPUT_CAP_BYTES - buffer.len();
+                        buffer.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
         let _ = tx.send(buffer);
     });
     Some(rx)

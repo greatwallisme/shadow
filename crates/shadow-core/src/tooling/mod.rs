@@ -117,30 +117,52 @@ fn sanitize_external(text: &str) -> String {
 
 /// Byte cap on collected child output across every subprocess collection
 /// face (contract 122): past it the output is truncated with an explicit
-/// marker and the child is killed, so a command that streams forever
-/// (`yes`, `cat /dev/zero`) can never exhaust memory during collection.
-/// Aligned with the single-result budget (`SINGLE_RESULT_LIMIT_CHARS`):
-/// collecting more than the result pipeline can inline anyway only burns
-/// memory. Single source — both `local_shell` and `Sandbox::run` collect
-/// through [`collect_child_output`].
+/// marker, so a command that streams forever (`yes`, `cat /dev/zero`) can
+/// never exhaust memory during collection. The cap latches buffering but
+/// does NOT kill — the streams keep draining to EOF so the command's real
+/// exit code survives (contract 127); only the caller's run deadline
+/// terminates an immortal producer. Aligned with the single-result budget
+/// (`SINGLE_RESULT_LIMIT_CHARS`): collecting more than the result pipeline
+/// can inline anyway only burns memory. This is the combined-face cap
+/// (stdout + stderr share one budget here); the per-stream faces (hooks,
+/// lua) declare textually identical twins that the family guard
+/// (`test_child_output_collection_guard`) keeps from drifting.
 pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 
 /// The truncation marker stamped into the combined output when
-/// [`CHILD_OUTPUT_CAP_BYTES`] latches (contract 122).
+/// [`CHILD_OUTPUT_CAP_BYTES`] latches (contract 122/127).
 pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+
+/// The reap reserve carved off a run deadline so the inner collection
+/// deadline fires before an outer wrapper with the same budget drops the
+/// future (contract 127 R8 deadline authority): the drain gets
+/// `run_timeout - reserve`, leaving the reserve for the caller's own
+/// teardown (group kill + reap). Capped at half the budget so a tiny
+/// injected test deadline still leaves the drain a positive window, and at
+/// 500 ms so a default 30 s budget keeps ≥ 29.5 s of drain.
+#[must_use]
+pub fn reap_reserve(run_timeout: std::time::Duration) -> std::time::Duration {
+    run_timeout.min(std::time::Duration::from_millis(500)) / 2
+}
 
 /// Result of one capped child collection ([`collect_child_output`]).
 #[derive(Debug, Clone)]
 pub struct ChildOutput {
     /// Combined stdout + stderr (stdout first, stderr after a newline).
     pub output: String,
-    /// Exit code when the child was reaped.
+    /// Exit code when the child was reaped at a natural end.
     pub exit_code: Option<i32>,
-    /// True when the cap latched: the marker is stamped, the child was
-    /// killed and reaped, and `success` is false.
+    /// True when the cap latched: the marker is stamped and buffering
+    /// stopped, while the streams kept draining (contract 127).
     pub truncated: bool,
-    /// Whether the child exited successfully (never true when truncated).
+    /// Whether the child exited successfully AND was not aborted by the run
+    /// deadline: a natural end keeps its real `success` even when truncated
+    /// (truncation is not a failure); a deadline abort is always false.
     pub success: bool,
+    /// True when the run deadline fired before both streams reached EOF:
+    /// the child is still running and the caller must kill it (group guard)
+    /// and reap it before reporting.
+    pub timed_out: bool,
 }
 
 /// Spawns `command` with captured pipes — the shared spawn face for capped
@@ -165,36 +187,61 @@ pub fn spawn_child_capped(
 /// Collects a spawned child's piped output under the shared byte cap —
 /// THE single collection path for subprocess output (contract 122).
 ///
-/// Both streams drain in ONE select-loop against the combined cap. The
-/// moment the cap latches, the direct child is killed synchronously
-/// (`start_kill`) and reading STOPS: under `sh -c yes`-style wrappers the
-/// shell may fork a grandchild that inherits the pipe write end, so
-/// "drain to EOF after kill" would read from an immortal producer forever
-/// (the pre-122 code deadlocked here in two ways — kill-after-join! never
-/// ran, and the masking tool timeout hid it; contract 122 fixes the
-/// mechanism). Residual bytes past the cap are discarded; the truncation
-/// marker documents the cut.
+/// Both streams drain in ONE select-loop against the combined cap, bounded
+/// by `run_timeout` (the caller's run deadline — there is no independent
+/// drain constant, contract 127). The moment the cap latches, buffering
+/// stops and the truncation marker is stamped, but the streams KEEP
+/// draining to EOF: truncation is not a failure, and a finite command that
+/// merely outgrew the cap ends naturally with its real exit code and
+/// `success`. Only the deadline aborts a run: when it fires mid-drain the
+/// collector stops and reports `timed_out` — it does NOT kill (kill
+/// authority stays with the caller's process-group guard), so the caller
+/// must kill the group and reap the child before reporting. The caller's
+/// future being dropped (tool timeout) is the backstop: the guard's Drop
+/// group-kills, `kill_on_drop` kills the direct child.
 ///
-/// Process-group cleanup beyond the direct kill (grandchildren) stays with
-/// the caller — `local_shell` arms its [`ProcessGroupGuard`] around this
-/// call.
-pub async fn collect_child_output(child: &mut tokio::process::Child) -> ChildOutput {
+/// Deadline authority and the reap reserve (contract 127 R8): the collector
+/// reserves `REAP_RESERVE` off the caller's deadline and spends the rest on
+/// the drain, so the inner deadline fires BEFORE an outer wrapper with the
+/// same budget (e.g. the orchestrator's `tokio::time::timeout(ctx.timeout,
+/// ...)`) drops this future — the graceful partial-output path stays
+/// reachable in production instead of being preempted. The same deadline
+/// also bounds the post-EOF reap: a daemonized command that closes its own
+/// stdio reaches EOF immediately while the process keeps running, so an
+/// unbounded `wait()` would silently stretch the collection past every
+/// advertised bound; a reap past the deadline reports `timed_out`.
+pub async fn collect_child_output(
+    child: &mut tokio::process::Child,
+    run_timeout: std::time::Duration,
+) -> ChildOutput {
     use tokio::io::AsyncReadExt;
 
+    let deadline =
+        tokio::time::Instant::now() + run_timeout.saturating_sub(reap_reserve(run_timeout));
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut used = 0usize;
     let mut truncated = false;
-    let mut killed = false;
+    let mut timed_out = false;
     let mut buf_out = [0u8; 8192];
     let mut buf_err = [0u8; 8192];
-    // One loop over both streams: whichever is ready reads a chunk. The
-    // `if` preconditions drop a closed stream from polling; when both are
-    // closed the `else` branch ends the drain.
+    // One loop over both streams plus the deadline: whichever is ready reads
+    // a chunk, and the deadline ends the drain when neither stream ever
+    // reaches EOF (an immortal producer). The `if` preconditions drop a
+    // closed stream from polling; when both are closed the `else` branch
+    // ends the drain.
     loop {
         tokio::select! {
+            // Only live while a stream is still open: when both streams
+            // reach EOF the `else` branch ends the drain immediately —
+            // an always-enabled deadline arm would swallow the else and
+            // stretch every natural end to the full deadline.
+            () = tokio::time::sleep_until(deadline), if stdout.is_some() || stderr.is_some() => {
+                timed_out = true;
+                break;
+            }
             read = async { stdout.as_mut().expect("stdout live").read(&mut buf_out).await }, if stdout.is_some() => {
                 match read {
                     Ok(0) | Err(_) => stdout = None,
@@ -227,25 +274,20 @@ pub async fn collect_child_output(child: &mut tokio::process::Child) -> ChildOut
             }
             else => break,
         }
-        if truncated && !killed {
-            // Cap latched: kill the direct child and STOP READING. Killing
-            // alone is not enough under `sh -c yes`-style wrappers — the
-            // shell may fork a grandchild that keeps the pipe write end
-            // open, and an immortal producer would turn "drain to EOF"
-            // into an infinite read. Residual bytes are irrelevant (the
-            // truncation marker is already stamped); the process GROUP
-            // cleanup (grandchildren) belongs to the caller's guard.
-            // `start_kill` is synchronous — no await while borrowed.
-            let _ = child.start_kill();
-            killed = true;
-            stdout = None;
-            stderr = None;
-        }
-        if killed {
-            break;
-        }
     }
-    let status = child.wait().await;
+    // On a deadline abort the child is still running: skip the reap (the
+    // caller kills the group and reaps). On a natural end the exit status
+    // carries the real exit code even when the cap latched (contract 127) —
+    // and the reap itself is bounded by the same deadline, because a
+    // daemonized command reaches EOF while still alive.
+    let status = if timed_out {
+        None
+    } else if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
+        status.ok()
+    } else {
+        timed_out = true;
+        None
+    };
     let mut output = String::from_utf8_lossy(&out).into_owned();
     if !err.is_empty() {
         if !output.is_empty() {
@@ -259,12 +301,10 @@ pub async fn collect_child_output(child: &mut tokio::process::Child) -> ChildOut
     }
     ChildOutput {
         output,
-        exit_code: status
-            .as_ref()
-            .ok()
-            .and_then(std::process::ExitStatus::code),
+        exit_code: status.as_ref().and_then(std::process::ExitStatus::code),
         truncated,
-        success: !truncated && status.is_ok_and(|s| s.success()),
+        success: !timed_out && status.is_some_and(|s| s.success()),
+        timed_out,
     }
 }
 
@@ -1190,18 +1230,19 @@ impl Tool for BashTool {
             // Sandbox-first execution (contract 032): when a sandbox gate is
             // attached the command runs inside the boundary; otherwise it
             // runs as a plain local subprocess (the local_direct default).
-            let (text, success) =
-                if let Some(sandbox) = &ctx.sandbox {
-                    let outcome = sandbox.exec(command, &ctx.cwd).await.map_err(|e| {
-                        ToolError::Execution {
-                            tool: "bash".to_owned(),
-                            message: e,
-                        }
+            let (text, success) = if let Some(sandbox) = &ctx.sandbox {
+                let outcome = sandbox
+                    .exec(command, &ctx.cwd, ctx.timeout)
+                    .await
+                    .map_err(|e| ToolError::Execution {
+                        tool: "bash".to_owned(),
+                        message: e,
                     })?;
-                    (outcome.output, outcome.success)
-                } else {
-                    Box::pin(local_shell(command, &ctx.cwd)).await?
-                };
+                (outcome.output, outcome.success)
+            } else {
+                let collected = Box::pin(local_shell(command, &ctx.cwd, ctx.timeout)).await?;
+                (collected.output, collected.success)
+            };
             // Command output is untrusted external input (contract 033): it
             // enters the model context sanitized and boundary-wrapped.
             let sanitized = sanitize_external(&text);
@@ -1219,11 +1260,19 @@ impl Tool for BashTool {
 /// The platform split is deliberate (contract 035): on platforms without a
 /// POSIX shell the command is never dispatched — the tool reports a clear
 /// unsupported error instead of failing on a missing `sh`. The child runs in
-/// its own process group and is killed as a group when the future is dropped
-/// on timeout, so a grandchild (`sh -c "sleep 3600"` → `sleep`) is not
-/// orphaned (contract 043).
+/// its own process group and is killed as a group on a deadline abort or
+/// when the future is dropped on timeout, so a grandchild
+/// (`sh -c "sleep 3600"` → `sleep`) is not orphaned (contracts 043/126).
+/// The collection itself goes through the shared capped collector with the
+/// tool's run deadline as its bound (contract 127): a natural end keeps its
+/// real exit code and `success` even when the cap latched; a deadline abort
+/// returns the bounded partial output with `success=false`.
 #[cfg(not(target_os = "windows"))]
-async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolError> {
+async fn local_shell(
+    command: &str,
+    cwd: &Path,
+    run_timeout: std::time::Duration,
+) -> Result<ChildOutput, ToolError> {
     let mut command_builder = tokio::process::Command::new("sh");
     command_builder
         .arg("-c")
@@ -1235,20 +1284,24 @@ async fn local_shell(command: &str, cwd: &Path) -> Result<(String, bool), ToolEr
         tool: "bash".to_owned(),
         message: e.to_string(),
     })?;
-    // The child leads its own process group (pgid == pid): on cap-latch, kill
-    // the whole group so descendants die with the shell. Disarmed on normal
-    // exit. Collection itself goes through the shared capped collector
-    // (contract 122): the cap bites DURING collection, not after.
+    // The child leads its own process group (pgid == pid); the guard stays
+    // armed across the whole collection and group-kills on drop — the ONLY
+    // trigger is a deadline abort (cap-latch alone no longer kills,
+    // contract 127). Disarmed on a natural end.
     let mut guard = child.id().map(ProcessGroupGuard::new);
-    let collected = Box::pin(collect_child_output(&mut child)).await;
-    if collected.truncated {
-        // Cap latched: kill the process group so grandchildren die too, then
-        // the collector's reap already ran — disarm to avoid a double kill.
+    let collected = Box::pin(collect_child_output(&mut child, run_timeout)).await;
+    if collected.timed_out {
+        // The run deadline fired mid-drain: the guard (still armed)
+        // group-kills the shell and every grandchild on drop, then the
+        // direct child is reaped. The bounded partial output is returned
+        // with success=false — the abort is reported, not hidden.
         drop(guard.take());
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     } else {
         guard.as_mut().map(ProcessGroupGuard::disarm);
     }
-    Ok((collected.output, collected.success))
+    Ok(collected)
 }
 
 /// Kills a child process group on drop (RAII). The group id equals the child
@@ -1291,7 +1344,11 @@ impl Drop for ProcessGroupGuard {
 /// The local-shell fallback on platforms without a POSIX shell: returns a
 /// clear unsupported error without spawning `sh`.
 #[cfg(target_os = "windows")]
-async fn local_shell(_command: &str, _cwd: &Path) -> Result<(String, bool), ToolError> {
+async fn local_shell(
+    _command: &str,
+    _cwd: &Path,
+    _run_timeout: std::time::Duration,
+) -> Result<ChildOutput, ToolError> {
     Err(ToolError::Execution {
         tool: "bash".to_owned(),
         message: "bash tool requires a POSIX shell and is not supported on this platform"
@@ -1529,31 +1586,240 @@ mod tests {
     #[tokio::test]
     async fn test_local_shell_output_capped() {
         // `yes` outruns the 64 KiB child-output cap: `local_shell` must
-        // return bounded output carrying the truncation marker (the shared
-        // collector kills the child the moment the cap latches — contract
-        // 122), and the streaming process must be gone afterwards.
+        // return bounded output carrying the truncation marker. The cap no
+        // longer kills (contract 127) — the streaming process is killed at
+        // the tool's run deadline instead, and must be gone afterwards.
         let (dir, _guard) = temp_dir();
-        let (text, success) = local_shell("yes", &dir).await.expect("local shell runs");
-        assert!(!success, "a truncated run never reports success");
+        let collected = local_shell(
+            "yes 122stream-tk",
+            &dir,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .expect("local shell runs");
         assert!(
-            text.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
-            "output must be capped: {} bytes",
-            text.len()
+            !collected.success,
+            "a deadline-aborted run never reports success"
         );
         assert!(
-            text.contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            collected.output.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
+            "output must be capped: {} bytes",
+            collected.output.len()
+        );
+        assert!(
+            collected
+                .output
+                .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
             "truncation marker must be stamped: {}",
-            &text[text.len().saturating_sub(80)..]
+            &collected.output[collected.output.len().saturating_sub(80)..]
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let probe = std::process::Command::new("pgrep")
-            .arg("-x")
-            .arg("yes")
+            .arg("-f")
+            .arg("122stream-tk")
             .output()
             .expect("pgrep runs");
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
-            "yes must be terminated at the cap"
+            "yes must be terminated at the run deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_shell_large_output_success() {
+        // A 200 KiB finite command collected through `local_shell` completes
+        // naturally: the cap latches (marker stamped) but the drain runs to
+        // EOF, and the real exit code 0 survives — success stays true
+        // (contract 127: truncation is not a failure).
+        let (dir, _guard) = temp_dir();
+        let collected = local_shell(
+            "awk 'BEGIN{for(i=0;i<100000;i++)print \"line \" i}'",
+            &dir,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("local shell runs");
+        assert!(
+            collected.success,
+            "natural end with exit 0 stays successful"
+        );
+        assert_eq!(collected.exit_code, Some(0));
+        assert!(
+            collected.output.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
+            "output must be capped: {} bytes",
+            collected.output.len()
+        );
+        assert!(
+            collected
+                .output
+                .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            "truncation marker must be stamped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_local_shell_streaming_run_timeout() {
+        // An infinite stream (`yes`) under a 500 ms tool timeout: the cap
+        // latches, the drain continues until the deadline fires, the process
+        // group is killed, and the bounded partial output with the
+        // truncation marker is returned as a failed run (contract 127).
+        let (dir, _guard) = temp_dir();
+        let collected = local_shell(
+            "yes 127stream-tk",
+            &dir,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .expect("local shell runs");
+        assert!(!collected.success, "a deadline abort reports failure");
+        assert!(
+            collected.output.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
+            "output must be capped: {} bytes",
+            collected.output.len()
+        );
+        assert!(
+            collected
+                .output
+                .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            "truncation marker must be stamped"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let probe = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("127stream-tk")
+            .output()
+            .expect("pgrep runs");
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+            "yes must be terminated via the group kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_collect_child_output_drain_discards() {
+        // A ~390 KiB finite command: the cap latches at 64 KiB, the rest of
+        // the output is discarded while the streams drain to EOF, and the
+        // natural exit (0) is preserved — the drain never re-feeds the
+        // buffer (contract 127).
+        let (dir, _guard) = temp_dir();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("awk 'BEGIN{for(i=0;i<200000;i++)print \"x\"}'")
+            .current_dir(&dir)
+            .kill_on_drop(true);
+        let mut child = super::spawn_child_capped(&mut command).expect("spawns");
+        let collected = Box::pin(super::collect_child_output(
+            &mut child,
+            std::time::Duration::from_secs(10),
+        ))
+        .await;
+        assert!(collected.success, "natural end stays successful");
+        assert_eq!(collected.exit_code, Some(0));
+        assert!(collected.truncated, "cap must have latched");
+        assert!(
+            collected.output.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
+            "drained bytes must not re-enter the buffer: {} bytes",
+            collected.output.len()
+        );
+        assert!(
+            collected
+                .output
+                .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            "truncation marker must be stamped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_collect_child_output_daemonize_reap_bounded() {
+        // A daemonizing command closes its own stdio (both streams reach
+        // EOF immediately) while the process keeps running: the post-EOF
+        // reap must be bounded by the same deadline — `timed_out` reports
+        // instead of hanging, and the total collection stays within the
+        // run timeout (contract 127 R8; probe-verified shape: the
+        // unbounded wait took 2.0 s under a 300 ms deadline).
+        let (dir, _guard) = temp_dir();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exec >&- 2>&-; sleep 2")
+            .current_dir(&dir)
+            .kill_on_drop(true);
+        let mut child = super::spawn_child_capped(&mut command).expect("spawns");
+        let started = std::time::Instant::now();
+        let collected = Box::pin(super::collect_child_output(
+            &mut child,
+            std::time::Duration::from_millis(300),
+        ))
+        .await;
+        assert!(collected.timed_out, "the reap deadline must fire");
+        assert!(!collected.success, "a deadline abort reports failure");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "collection must stay within the run timeout: {:?}",
+            started.elapsed()
+        );
+        // The caller owns the kill: reap the survivor so the test leaves
+        // nothing behind.
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bash_deadline_inner_returns_partial() {
+        // Production deadline authority (contract 127 R8): under the
+        // orchestrator's outer `timeout(ctx.timeout, ...)`, the inner
+        // collection deadline (minus the reap reserve) fires FIRST, so the
+        // streaming run ends through the graceful partial-output path —
+        // the outcome carries the truncation marker instead of the outer
+        // drop's bare "tool timed out", and the group kill still reaps
+        // the streamer.
+        let (dir, _guard) = temp_dir();
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_millis(500);
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        let call = crate::tools::ToolCallRequest {
+            call_id: "cstream".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "yes 127auth-tk" }),
+            original_order: 0,
+        };
+        let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        // The capped partial output exceeds the single-result inline
+        // budget, so it spills to disk — read either shape.
+        let text = match &outcomes[0].reference {
+            ToolResultRef::Inline(t) => t.clone(),
+            ToolResultRef::Spilled { path } => {
+                let raw = path.strip_prefix("file://").unwrap_or(path);
+                std::fs::read_to_string(raw).unwrap_or_default()
+            }
+        };
+        assert!(
+            text.contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            "the graceful partial-output path must win over the outer drop: {} bytes",
+            text.len()
+        );
+        assert!(
+            !text.contains("tool timed out"),
+            "the outer deadline must not preempt the inner one: {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let probe = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("127auth-tk")
+            .output()
+            .expect("pgrep runs");
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+            "the streamer must be terminated via the group kill"
         );
     }
 
@@ -1773,6 +2039,7 @@ mod tests {
             &self,
             _command: &str,
             _cwd: &std::path::Path,
+            _timeout: std::time::Duration,
         ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
             Box::pin(async move {
                 Ok(crate::tools::SandboxedOutput {
@@ -1926,7 +2193,10 @@ mod tests {
     #[tokio::test]
     async fn test_bash_timeout_kills_child() {
         // A timed-out bash call terminates the shell AND its `sleep` grandchild
-        // via the process group guard (contract 043).
+        // via the process group guard (contract 043). Since 127 R8 the
+        // graceful inner deadline wins over the outer drop: the outcome is
+        // the tool's error output (not the outer "tool timed out"), and the
+        // group kill still reaches the grandchild.
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         ctx.timeout = std::time::Duration::from_millis(200);
@@ -1941,13 +2211,16 @@ mod tests {
             original_order: 0,
         };
         let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
+        let text = outcomes[0]
+            .reference
+            .as_inline()
+            .map(str::to_owned)
+            .unwrap_or_default();
         assert!(
-            outcomes[0]
-                .reference
-                .as_inline()
-                .is_some_and(|t| t.contains("tool timed out")),
-            "bash times out"
+            !text.contains("tool timed out"),
+            "the inner graceful deadline must win over the outer drop: {text}"
         );
+        assert!(!outcomes[0].ok, "a timed-out bash call reports failure");
         // Give the group kill a moment to land, then probe for the sleeper.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let probe = std::process::Command::new("pgrep")
@@ -2244,9 +2517,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_shell_infinite_output_truncated() {
-        // `cat /dev/zero` streams forever: the shared 64 KiB child-output
-        // cap terminates the process and returns a bounded result instead
-        // of exhausting memory (contracts 052 / 122).
+        // `cat /dev/zero` streams forever: the run deadline terminates the
+        // process (the cap latches buffering first) and returns a bounded
+        // result instead of exhausting memory (contracts 052 / 122 / 127).
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         ctx.timeout = std::time::Duration::from_secs(5);
@@ -2273,7 +2546,8 @@ mod tests {
             size < 16 * 1024 * 1024,
             "captured output is bounded ({size} bytes)"
         );
-        // The subprocess was terminated at the cap.
+        // The subprocess was terminated at the run deadline (the cap only
+        // latches buffering; killing flows through the deadline path).
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
@@ -2282,7 +2556,7 @@ mod tests {
             .expect("pgrep runs");
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
-            "cat /dev/zero is terminated at the capture cap"
+            "cat /dev/zero is terminated via the run deadline"
         );
     }
 

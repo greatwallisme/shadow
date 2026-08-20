@@ -132,8 +132,17 @@ impl PermissionGate for PolicyGate {
 /// commands run as plain local subprocesses (the `local_direct` default).
 pub trait SandboxGate: Send + Sync + std::fmt::Debug {
     /// Runs `command` (a shell invocation) inside the sandbox boundary and
-    /// returns the combined output plus a success flag.
-    fn exec(&self, command: &str, cwd: &Path) -> BoxFuture<'_, Result<SandboxedOutput, String>>;
+    /// returns the combined output plus a success flag. `timeout` is the
+    /// caller's run deadline (the tool-context timeout): the sandboxed run
+    /// must end within it — not within a fixed sandbox constant — so the
+    /// bash tool's configured deadline is honoured on the sandbox path too
+    /// (contract 127 R8 gate wiring).
+    fn exec(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'_, Result<SandboxedOutput, String>>;
 
     /// Resolves a path a tool wants to touch against the sandbox boundary.
     /// `Err` carries the boundary-violation description.

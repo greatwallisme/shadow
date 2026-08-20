@@ -38,7 +38,13 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
   （覆盖：`test_sandbox_run_timeout_parameter`）
 - **与 127 的接口**：127 把输出截断改为「截断后排空 + 排空超时」，排空超时是新的杀灭触发点——
   126 的进程组守卫必须覆盖该触发点（守卫持有期 = 从 spawn 到 run 返回，排空超时在守卫持有期内
-  由 127 侧触发组杀或由守卫 Drop 兜底）。
+  由 127 侧触发组杀或由守卫 Drop 兜底）。R8 复评新增：**EOF 后收割超时**是第二触发点（127 收割
+  储备期限在 `child.wait()` 阶段触发，daemonize 形状命令），守卫覆盖范围不变——`timed_out`
+  返回路径无论排空还是收割阶段触发，均走同一 `drop(guard)` 组杀 + `kill` + `wait` 收割序列。
+- **Windows 零警告纪律（R8 新增）**：守卫的 Windows cfg（no-op `ProcessGroupGuard`）不得产生
+  dead_code 警告——非 unix 分支的 `group_guard` 构造恒为 `None`（构造即无调用），实现须以
+  `#[cfg_attr(...)]` 或直接不在 Windows 分支声明未用构造器等方式保证 `cargo check --target
+  x86_64-pc-windows-gnu` 零警告（多平台同源零警告是 workspace 硬约束）。
 - **零回归纪律**：032/122 既有场景原样通过——`test_sandbox_unbounded_output_capped`（流式
   命令有界返回 + 子进程死亡断言）、`test_sandbox_wrap_command`、`test_local_direct_stderr_combined`。
 
@@ -53,6 +59,7 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 - 不允许 Container 模式声称进程树已清理（残余由运行时管理，错误文本不宣称清理完成）
 - 不允许移除 `local_shell` 既有 ProcessGroupGuard 语义（043 纪律不回归）
 - 不允许测试依赖真实 30s 超时（必须可注入短超时）
+- 不允许 Windows 目标构建产生任何警告（dead_code 亦违规，交叉编译零警告为硬约束）
 
 ## 完成条件
 
@@ -70,6 +77,13 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
   当 运行 `sh -c "yes > /dev/null"`（静默孙进程，无 pipe 输出）
   那么 返回超时/截断错误（`test_sandbox_drain_timeout_kills_process_group` 断言）
   并且 pgrep 断言 yes 与 sh 均已终止
+
+场景: 收割阶段期限触发同样组杀（R8）
+  测试: test_sandbox_daemonize_reap_deadline
+  假设 沙箱为 LocalDirect 模式且超时参数为 300ms
+  当 运行 `sh -c "exec >&- 2>&-; sleep 1300"`（EOF 后进程仍存活，收割期限触发）
+  那么 返回 deadline 错误（timed_out 路径，见 127 收割储备决策）
+  并且 pgrep 断言 sleep 已被进程组守卫终止（收割触发点与排空触发点同守卫覆盖）
 
 ### Rule: bwrap-tree-cleanup — Bubblewrap 内层随死
 场景: bwrap 内层进程随 bwrap 死亡
@@ -103,3 +117,6 @@ Bubblewrap 组杀可行，Container 容器内进程树不归本进程组——�
 
 <!-- lint-ack: bdd-rule-grouping — 场景按机制规则（组杀/随死/超时参数/回归）分组 -->
 <!-- lint-ack: verification-metadata-suggestion — 进程树死亡由 pgrep 探针与超时错误计算验证 -->
+<!-- lint-ack: decision-coverage — Windows 零警告纪律无法以 linux 测试进程内的 cargo test 场景表达，由 CI 交叉编译检查（cargo check --target x86_64-pc-windows-gnu）验证 -->
+<!-- lint-ack: observable-decision-coverage — 同上：交叉编译零警告即该决策的可观测验证 -->
+<!-- lint-ack: output-mode-coverage — 本合约对象是进程树杀灭机制而非输出模式，输出断言已由 127 的 cap 场景承载 -->

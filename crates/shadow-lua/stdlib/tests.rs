@@ -303,6 +303,9 @@ fn test_shadow_process_timeout_not_false_positive() {
     let (sandbox, _guard) = sandbox(SandboxTier::Global);
     // Output beyond the ~64KB pipe buffer must not stall the child into a
     // false "timed out": the pipes are drained while the process runs.
+    // Since the 127 R8 cap the collected stream is bounded at 64 KiB with
+    // the truncation marker stamped — the run still completes (truncation
+    // is not a failure), which is the property under test here.
     let value = sandbox
         .eval(r#"shadow.process.run_with_timeout("yes | head -c 200000", 5)"#)
         .expect("large output completes");
@@ -311,7 +314,44 @@ fn test_shadow_process_timeout_not_false_positive() {
         _ => None,
     }
     .expect("string result");
-    assert_eq!(text.to_string_lossy().len(), 200_000);
+    let text = text.to_string_lossy();
+    assert!(
+        text.contains("[output truncated at 64 KiB]"),
+        "the capped stream carries the truncation marker"
+    );
+    assert!(
+        text.len() <= 64 * 1024 + 128,
+        "the collected stream is bounded: {} bytes",
+        text.len()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_shadow_process_output_capped() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    // A finite 200 KB output outruns the 64 KiB per-stream cap: buffering
+    // stops at the cap, the drain continues to EOF, and the run SUCCEEDS
+    // with the truncation marker stamped — truncation is not a failure
+    // (contract 127 R8 lua-in-family).
+    let value = sandbox
+        .eval(r#"shadow.process.run_with_timeout("yes | head -c 200000", 5)"#)
+        .expect("capped run succeeds");
+    let text = match value {
+        mlua::Value::String(text) => Some(text),
+        _ => None,
+    }
+    .expect("string result");
+    let text = text.to_string_lossy();
+    assert!(
+        text.len() <= 64 * 1024 + 128,
+        "output must be capped: {} bytes",
+        text.len()
+    );
+    assert!(
+        text.contains("[output truncated at 64 KiB]"),
+        "truncation marker must be stamped"
+    );
 }
 
 #[test]

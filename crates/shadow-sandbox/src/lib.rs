@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::time::timeout;
 
 /// Sandbox execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -72,10 +71,11 @@ pub struct Sandbox {
     runtime: Option<&'static str>,
 }
 
-/// Process-level deadline for one sandboxed run (contract 122): a jailed
-/// command that neither exits nor fills the output cap is killed here, so
-/// `Sandbox::run` can never hang forever. Aligned with the tool-context
-/// timeout semantics (`ToolContext::timeout`, 30s default).
+/// Process-level deadline for one sandboxed run (contracts 122/126): a
+/// jailed command that neither exits nor ends its output drain is killed
+/// here (process group for LocalDirect/Bubblewrap, direct child for
+/// Container), so `Sandbox::run` can never hang forever. Aligned with the
+/// tool-context timeout semantics (`ToolContext::timeout`, 30s default).
 pub const SANDBOX_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sandbox errors.
@@ -265,46 +265,166 @@ impl Sandbox {
         }
     }
 
-    /// Runs a command inside the sandbox.
-    ///
-    /// Output collection goes through the workspace-canonical capped
-    /// collector (`shadow_core::tooling::collect_child_output`, contract
-    /// 122): the byte cap bites DURING collection — a jailed command that
-    /// streams forever (`yes`) is killed at the cap instead of buffering
-    /// without bound. A process-level deadline bounds the whole run; past
-    /// it the child is killed and the run reports a timeout error.
+    /// Runs a command inside the sandbox with the default
+    /// [`SANDBOX_RUN_TIMEOUT`] deadline. See [`Self::run_with_timeout`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Exec`] when the launch fails, the command cannot
-    /// be spawned, or the run exceeds [`SANDBOX_RUN_TIMEOUT`]; boundary
-    /// violations surface via [`Self::check_path`] before the call.
+    /// be spawned, or the run exceeds the deadline; boundary violations
+    /// surface via [`Self::check_path`] before the call.
     pub async fn run(&self, argv: &[String]) -> Result<ExecOutcome, Error> {
+        self.run_with_timeout(argv, SANDBOX_RUN_TIMEOUT).await
+    }
+
+    /// Runs a command inside the sandbox with an explicit run deadline.
+    ///
+    /// Output collection goes through the workspace-canonical capped
+    /// collector (`shadow_core::tooling::collect_child_output`, contracts
+    /// 122/127): the byte cap bites DURING collection, and past it the
+    /// output is truncated with the marker while the streams keep draining
+    /// to EOF — a finite command that merely outgrew the cap completes
+    /// naturally with its real exit code. Only `run_timeout` aborts a run:
+    /// when it fires, the process-group guard (LocalDirect/Bubblewrap)
+    /// group-kills the whole tree — a `sh -c "sleep 1000"` grandchild is
+    /// never orphaned (contract 126) — and the direct child is reaped.
+    ///
+    /// Two deadline outcomes: when the cap latched during collection, the
+    /// bounded partial output (with the truncation marker) is returned as
+    /// the outcome — an abort, never a claimed success; otherwise a
+    /// [`Error::Exec`] timeout error is reported.
+    ///
+    /// Container mode is the honest exception (contract 126): the
+    /// container's inner tree is not in the runtime process's group, so v1
+    /// kills only the runtime child and lets the container runtime manage
+    /// the rest — the error never claims the tree was cleaned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Exec`] when the launch fails, the command cannot
+    /// be spawned, or the run exceeds `run_timeout` before any output cap
+    /// latched; boundary violations surface via [`Self::check_path`]
+    /// before the call.
+    pub async fn run_with_timeout(
+        &self,
+        argv: &[String],
+        run_timeout: Duration,
+    ) -> Result<ExecOutcome, Error> {
         let mut wrapped = self.wrap_command(&argv[0]);
         wrapped.extend(argv[1..].iter().cloned());
         let mut builder = Command::new(&wrapped[0]);
         builder.args(&wrapped[1..]);
+        // kill_on_drop is the backstop when the whole future is dropped
+        // (tool timeout); the process-group guard below covers the tree.
+        builder.kill_on_drop(true);
+        // LocalDirect/Bubblewrap: the direct child leads its own process
+        // group so the guard's group kill reaches every descendant.
+        // Container: the runtime child is the boundary — the inner tree is
+        // not ours to kill (honest limitation, contract 126).
+        #[cfg(unix)]
+        if matches!(self.config.mode, Mode::LocalDirect | Mode::Bubblewrap) {
+            builder.process_group(0);
+        }
         let mut child = shadow_core::tooling::spawn_child_capped(&mut builder)
             .map_err(|e| Error::Exec(e.to_string()))?;
-        let collect = Box::pin(timeout(
-            SANDBOX_RUN_TIMEOUT,
-            shadow_core::tooling::collect_child_output(&mut child),
-        ));
-        let Ok(collected) = collect.await else {
-            // Deadline hit: the collector future is dropped (its kill did
-            // not run), so kill here before reporting the timeout.
+        // RAII process-group guard held across the whole run: on any
+        // non-natural exit — the deadline firing or the future itself
+        // being dropped — the armed guard group-kills (`kill -9 -- -pgid`)
+        // so sh AND its grandchildren die together (contract 126).
+        #[cfg(unix)]
+        let mut group_guard = if matches!(self.config.mode, Mode::LocalDirect | Mode::Bubblewrap) {
+            child.id().map(ProcessGroupGuard::new)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let mut group_guard: Option<ProcessGroupGuard> = None;
+        let collected = Box::pin(shadow_core::tooling::collect_child_output(
+            &mut child,
+            run_timeout,
+        ))
+        .await;
+        if collected.timed_out {
+            // Deadline fired mid-collection: the guard (still armed)
+            // group-kills on drop; in Container mode the direct kill
+            // targets the runtime child. Then reap the direct child.
+            drop(group_guard.take());
             let _ = child.kill().await;
             let _ = child.wait().await;
+            if collected.truncated {
+                // Cap latched: the bounded partial output is a result to
+                // report (aborted, so exit_code is None — never a claimed
+                // success), not a silent error.
+                return Ok(ExecOutcome {
+                    exit_code: None,
+                    output: collected.output,
+                });
+            }
             return Err(Error::Exec(format!(
-                "sandbox run exceeded {SANDBOX_RUN_TIMEOUT:?} deadline"
+                "sandbox run exceeded {run_timeout:?} deadline"
             )));
-        };
+        }
+        group_guard.as_mut().map(ProcessGroupGuard::disarm);
         Ok(ExecOutcome {
             exit_code: collected.exit_code,
             output: collected.output,
         })
     }
 }
+
+/// Kills a child process group on drop (RAII, contract 126): the group id
+/// equals the child pid because the child was spawned with
+/// `process_group(0)`, so `kill(-pgid)` terminates the child and every
+/// descendant it spawned. The guard is armed across the whole run and only
+/// disarmed on a natural end — the same discipline as `local_shell`'s
+/// guard (contract 043) applied to the sandbox path.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: u32,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pgid: u32) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    /// Marks the group as fully reaped on the natural-exit path.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best-effort group kill. A leading `--` is required: util-linux
+            // `kill` otherwise parses the negative pid as an option and
+            // sends nothing (returns 0), silently orphaning the
+            // grandchildren (contract 043).
+            let _ = std::process::Command::new("kill")
+                .args(["-9", "--", &format!("-{}", self.pgid)])
+                .status();
+        }
+    }
+}
+
+/// Windows: no POSIX process groups; the direct child's `kill_on_drop` is
+/// the only kill mechanism, so the guard is a no-op that keeps the run
+/// path uniform. No constructor exists: the run path never builds one on
+/// Windows (the `Option` stays `None`), and a missing constructor keeps
+/// `dead_code` quiet on Windows targets (contract 126 R8). `disarm` stays
+/// because the natural-end path calls it unconditionally through the
+/// shared `Option`-shaped run code.
+#[cfg(not(unix))]
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {}
+}
+
+#[cfg(not(unix))]
+struct ProcessGroupGuard;
 
 fn render(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -418,13 +538,21 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
         &self,
         command: &str,
         _cwd: &Path,
+        timeout: Duration,
     ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
         // The gate receives a shell command string; the sandbox runs argv,
         // so route it through `sh -c` inside the boundary. The command is
-        // owned before the future so nothing outlives the borrow.
+        // owned before the future so nothing outlives the borrow. The run
+        // deadline is the caller's injected timeout, not a fixed sandbox
+        // constant, so the bash tool's configured deadline is honoured on
+        // the sandbox path too (contract 127 R8 gate wiring).
         let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
         Box::pin(async move {
-            let outcome = self.sandbox.run(&argv).await.map_err(|e| e.to_string())?;
+            let outcome = self
+                .sandbox
+                .run_with_timeout(&argv, timeout)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(shadow_core::tools::SandboxedOutput {
                 output: outcome.output,
                 success: outcome.exit_code == Some(0),

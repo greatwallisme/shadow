@@ -122,3 +122,45 @@ async fn test_four_command_kinds_trigger() {
         "http stdout is exactly the response body"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_hook_run_output_capped() {
+    // A hook that outgrows the 64 KiB cap still completes: the stream is
+    // truncated with the marker while the drain runs to EOF, and the real
+    // exit code 0 is preserved (contract 127 — truncation is not failure).
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::UserPromptSubmit,
+        HookCommand::Command(shell_argv(
+            "awk 'BEGIN{for(i=0;i<100000;i++)print \"line \" i}'",
+        )),
+    )));
+    let runner = HookRunner::new(Arc::new(registry));
+    let context = HookContext {
+        cwd: std::env::temp_dir(),
+        ..Default::default()
+    };
+    let summary = runner
+        .run(HookEvent::UserPromptSubmit, &context, None)
+        .await
+        .expect("capped hook runs");
+    let execution = &summary.executions[0];
+    let HookStatus::Ran { exit_code, stdout } = &execution.status else {
+        panic!("hook must complete, got {:?}", execution.status);
+    };
+    assert_eq!(
+        *exit_code,
+        Some(0),
+        "truncation does not change the exit-code semantics"
+    );
+    assert!(
+        stdout.len() <= 64 * 1024 + 128,
+        "hook stdout must be capped: {} bytes",
+        stdout.len()
+    );
+    assert!(
+        stdout.contains("[output truncated at 64 KiB]"),
+        "truncation marker must be stamped"
+    );
+}
