@@ -3039,6 +3039,7 @@ name = "shadow-sandbox"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "shadow-core",

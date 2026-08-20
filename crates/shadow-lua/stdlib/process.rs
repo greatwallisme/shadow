@@ -77,21 +77,21 @@ fn run(command: &str, timeout: Duration) -> Result<String, mlua::Error> {
         std::thread::sleep(POLL_INTERVAL);
     };
 
-    let (stdout, stdout_late) = collect_reader(stdout_rx, deadline, pgid);
-    let (stderr, stderr_late) = collect_reader(stderr_rx, deadline, pgid);
+    let (stdout, stdout_truncated, stdout_late) = collect_reader(stdout_rx, deadline, pgid);
+    let (stderr, stderr_truncated, stderr_late) = collect_reader(stderr_rx, deadline, pgid);
     if timed_out || stdout_late || stderr_late {
         return Err(mlua::Error::RuntimeError("process timed out".to_owned()));
     }
     if status.success() {
         let mut text = String::from_utf8_lossy(&stdout).into_owned();
-        if stdout.len() >= CHILD_OUTPUT_CAP_BYTES {
+        if stdout_truncated {
             text.push('\n');
             text.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
         }
         Ok(text)
     } else {
         let mut detail = String::from_utf8_lossy(&stderr).trim().to_owned();
-        if stderr.len() >= CHILD_OUTPUT_CAP_BYTES {
+        if stderr_truncated {
             detail.push('\n');
             detail.push_str(CHILD_OUTPUT_TRUNCATION_MARKER);
         }
@@ -117,17 +117,23 @@ const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
 /// channel so the caller can bound how long it waits for EOF. The cap
 /// latches on the reader thread itself: past it the reader keeps draining
 /// (discarding) until EOF, so an immortal producer can neither exhaust
-/// memory nor wedge the deadline (contract 127 R8).
-fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> Option<Receiver<Vec<u8>>> {
+/// memory nor wedge the deadline (contract 127 R8). The second channel
+/// value latches truncation ONLY when bytes were actually discarded
+/// (`total > CAP`) — an output ending exactly at the cap is complete, not
+/// truncated, matching core/hooks strict `>` semantics (contract 128 R9
+/// F4).
+fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> Option<Receiver<(Vec<u8>, bool)>> {
     let mut pipe = pipe?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
+        let mut total = 0usize;
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    total += n;
                     if buffer.len() < CHILD_OUTPUT_CAP_BYTES {
                         let room = CHILD_OUTPUT_CAP_BYTES - buffer.len();
                         buffer.extend_from_slice(&chunk[..n.min(room)]);
@@ -135,21 +141,23 @@ fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> Option<Receiver<Vec
                 }
             }
         }
-        let _ = tx.send(buffer);
+        let truncated = total > CHILD_OUTPUT_CAP_BYTES;
+        let _ = tx.send((buffer, truncated));
     });
     Some(rx)
 }
 
 /// Collects a reader's buffer, waiting at most until `deadline`. If the pipe
 /// is still open at the deadline (a surviving grandchild holds the write end),
-/// the tree is killed to force EOF; returns whether that late kill happened.
+/// the tree is killed to force EOF; returns the buffer, whether the stream
+/// was truncated at the cap, and whether that late kill happened.
 fn collect_reader(
-    rx: Option<Receiver<Vec<u8>>>,
+    rx: Option<Receiver<(Vec<u8>, bool)>>,
     deadline: Option<Instant>,
     pgid: u32,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, bool) {
     let Some(rx) = rx else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     };
     let budget = match deadline {
         Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
@@ -159,18 +167,18 @@ fn collect_reader(
         }),
     };
     match budget {
-        Ok(buffer) => (buffer, false),
+        Ok((buffer, truncated)) => (buffer, truncated, false),
         Err(RecvTimeoutError::Timeout) => {
             kill_tree(pgid);
             let drained = rx.recv_timeout(DRAIN_GRACE);
             match drained {
-                Ok(buffer) => (buffer, true),
-                Err(_) => (Vec::new(), true),
+                Ok((buffer, truncated)) => (buffer, truncated, true),
+                Err(_) => (Vec::new(), false, true),
             }
         }
         // The reader thread always sends before exiting, so a disconnect
         // without a message means the thread died; treat as empty output.
-        Err(RecvTimeoutError::Disconnected) => (Vec::new(), false),
+        Err(RecvTimeoutError::Disconnected) => (Vec::new(), false, false),
     }
 }
 

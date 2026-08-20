@@ -355,6 +355,31 @@ fn test_shadow_process_output_capped() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_shadow_process_output_exact_cap_no_marker() {
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    // An output of EXACTLY 64 KiB is complete — the reader discarded no
+    // bytes, so no truncation marker may be stamped (strict `>` semantics
+    // matching core/hooks, contract 128 R9 F4).
+    let value = sandbox
+        .eval(
+            r#"shadow.process.run_with_timeout("awk 'BEGIN{for(i=0;i<16384;i++)printf \"xxxx\"}'", 5)"#,
+        )
+        .expect("exact 64KiB output succeeds");
+    let text = match value {
+        mlua::Value::String(text) => Some(text),
+        _ => None,
+    }
+    .expect("string result");
+    let text = text.to_string_lossy();
+    assert_eq!(text.len(), 64 * 1024, "exact 64KiB output is complete");
+    assert!(
+        !text.contains("[output truncated at 64 KiB]"),
+        "no truncation marker on an exact-fit output"
+    );
+}
+
+#[test]
 fn test_shadow_compression_round_trip() {
     let (sandbox, _guard) = sandbox(SandboxTier::Project);
     // ASCII and non-ASCII content both round-trip through gzip; the compressed

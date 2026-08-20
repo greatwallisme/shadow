@@ -342,6 +342,7 @@ async fn test_sandbox_unbounded_output_capped() {
         .run_with_timeout(
             &["yes".to_owned(), "122-cap-tk".to_owned()],
             std::time::Duration::from_millis(500),
+            &std::env::temp_dir(),
         )
         .await
         .expect("run collects under cap");
@@ -389,6 +390,7 @@ async fn test_sandbox_large_output_success() {
                 "BEGIN{for(i=0;i<100000;i++)print \"line \" i}".to_owned(),
             ],
             std::time::Duration::from_secs(10),
+            &std::env::temp_dir(),
         )
         .await
         .expect("finite large output completes");
@@ -424,7 +426,7 @@ async fn test_child_collect_spawn_failure_errors() {
 
 #[tokio::test]
 async fn test_sandbox_timeout_kills_process_group() {
-    // `sh -c "sleep 1000"` produces no output, so only the run deadline
+    // `sh -c "sleep 1733"` produces no output, so only the run deadline
     // fires — and the process-group guard must kill sh AND its `sleep`
     // grandchild together. The old direct-child-only kill orphaned the
     // grandchild for the full 1000s (contract 126).
@@ -433,8 +435,9 @@ async fn test_sandbox_timeout_kills_process_group() {
         .expect("local direct init");
     let result = sandbox
         .run_with_timeout(
-            &["sh".to_owned(), "-c".to_owned(), "sleep 1000".to_owned()],
+            &["sh".to_owned(), "-c".to_owned(), "sleep 1733".to_owned()],
             std::time::Duration::from_millis(500),
+            &std::env::temp_dir(),
         )
         .await;
     assert!(
@@ -444,7 +447,7 @@ async fn test_sandbox_timeout_kills_process_group() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg("sleep 1000")
+        .arg("sleep 1733")
         .output()
         .expect("pgrep runs");
     assert!(
@@ -470,6 +473,7 @@ async fn test_sandbox_drain_timeout_kills_process_group() {
                 "yes 126tk2 > /dev/null".to_owned(),
             ],
             std::time::Duration::from_millis(500),
+            &std::env::temp_dir(),
         )
         .await;
     assert!(
@@ -506,8 +510,9 @@ async fn test_sandbox_bwrap_tree_cleanup() {
         Ok(sandbox) => {
             let result = sandbox
                 .run_with_timeout(
-                    &["sh".to_owned(), "-c".to_owned(), "sleep 2000".to_owned()],
+                    &["sh".to_owned(), "-c".to_owned(), "sleep 2207".to_owned()],
                     std::time::Duration::from_millis(500),
+                    &std::env::temp_dir(),
                 )
                 .await;
             assert!(
@@ -517,7 +522,7 @@ async fn test_sandbox_bwrap_tree_cleanup() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let probe = std::process::Command::new("pgrep")
                 .arg("-f")
-                .arg("sleep 2000")
+                .arg("sleep 2207")
                 .output()
                 .expect("pgrep runs");
             assert!(
@@ -548,6 +553,7 @@ async fn test_sandbox_run_timeout_parameter() {
         .run_with_timeout(
             &["sleep".to_owned(), "5".to_owned()],
             std::time::Duration::from_millis(300),
+            &std::env::temp_dir(),
         )
         .await;
     assert!(
@@ -579,6 +585,7 @@ async fn test_sandbox_container_timeout_honest() {
                 .run_with_timeout(
                     &["sleep".to_owned(), "5".to_owned()],
                     std::time::Duration::from_millis(300),
+                    &std::env::temp_dir(),
                 )
                 .await;
             let message = result
@@ -619,9 +626,10 @@ async fn test_sandbox_daemonize_reap_deadline() {
             &[
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "exec >&- 2>&-; sleep 1300".to_owned(),
+                "exec >&- 2>&-; sleep 1483".to_owned(),
             ],
             std::time::Duration::from_millis(300),
+            &std::env::temp_dir(),
         )
         .await;
     assert!(
@@ -636,7 +644,7 @@ async fn test_sandbox_daemonize_reap_deadline() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let probe = std::process::Command::new("pgrep")
         .arg("-f")
-        .arg("sleep 1300")
+        .arg("sleep 1483")
         .output()
         .expect("pgrep runs");
     assert!(
@@ -694,11 +702,17 @@ fn test_child_output_collection_guard() {
     for path in faces {
         let path = path.display().to_string();
         let source = std::fs::read_to_string(&path).expect("reads a family face source");
-        // Strip the test module: only production code is guarded.
+        // Strip the test module: only production code is guarded. The
+        // boundary is the LAST `#[cfg(test)]` (the trailing `mod tests`),
+        // NOT the first — a test seam embedded in a production region
+        // (core's SCRIPTED_SSH thread_local at tooling/mod.rs, a cfg(test)
+        // block before `mod tests`) would otherwise truncate the scan and
+        // hide `local_shell`/`BashTool::run`/the group guard behind it
+        // (contract 128 R9 F3), silently undoing the guard's purpose for
+        // the exact collection faces this commit reworked.
         let production = source
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or(&source)
+            .rfind("#[cfg(test)]")
+            .map_or(source.as_str(), |pos| &source[..pos])
             .to_owned();
         for line in production.lines() {
             let trimmed = line.trim();
@@ -761,5 +775,122 @@ fn test_child_output_collection_guard() {
         core_marker,
         decl_line(&lua_source, marker_needle),
         "the truncation marker must not drift between core and lua"
+    );
+}
+
+#[test]
+fn test_family_guard_scans_local_shell() {
+    // Contract 128 R9 (F3): the family guard's production boundary is the
+    // LAST `#[cfg(test)]` (the trailing `mod tests`), so the SCRIPTED_SSH
+    // test seam in the production region does NOT truncate the scan —
+    // `local_shell`, `BashTool::run` and the process-group guard, the exact
+    // collection faces this commit reworked, are all inside the guarded
+    // region.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+        .expect("core tooling source");
+    let last_test_seam = source.rfind("#[cfg(test)]").expect("a trailing cfg(test)");
+    let ssh_seam = source
+        .find("// Test seam for `SshTool`")
+        .expect("the ssh seam doc comment");
+    assert!(
+        ssh_seam < last_test_seam,
+        "the SSH test seam sits in the production region, before the test module"
+    );
+    let production = &source[..last_test_seam];
+    for needle in [
+        "async fn local_shell(",
+        "impl Tool for BashTool",
+        "struct ProcessGroupGuard",
+    ] {
+        assert!(
+            production.contains(needle),
+            "the family guard scan must cover {needle}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_sandbox_gate_honors_cwd() {
+    // Contract 128 R9 (F2): the gate threads the caller's working directory
+    // into the sandboxed run — a sandboxed `pwd` prints the tool context's
+    // cwd, NOT the process launch cwd (the divergence from the local path,
+    // which sets `.current_dir(cwd)`, that F2 closes).
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let gate = CoreSandboxGate::new(sandbox);
+    let cwd = std::env::temp_dir();
+    let outcome = gate
+        .exec("pwd", &cwd, std::time::Duration::from_secs(5))
+        .await
+        .expect("gate exec");
+    assert!(outcome.success, "pwd inside the sandbox succeeds");
+    // Compare canonicalized paths so a symlinked temp dir (e.g. macOS
+    // `/tmp` → `/private/tmp`) does not produce a spurious mismatch.
+    let expect = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+    let printed = std::path::Path::new(outcome.output.trim());
+    let printed = printed
+        .canonicalize()
+        .unwrap_or_else(|_| printed.to_path_buf());
+    assert_eq!(
+        printed, expect,
+        "the sandboxed command must run in the caller's cwd, got: {}",
+        outcome.output
+    );
+}
+
+#[tokio::test]
+async fn test_sandbox_timeout_message_matches_effective_deadline() {
+    // Contract 128 R9 (F6): the timeout error carries the ACTUAL cutoff the
+    // collector applied (`run_timeout - reap_reserve`), not the nominal
+    // `run_timeout` — the message must not claim a deadline the run never
+    // reached.
+    let sandbox = Sandbox::init(SandboxConfig::default())
+        .await
+        .expect("local direct init");
+    let run_timeout = std::time::Duration::from_millis(300);
+    let effective = run_timeout.saturating_sub(shadow_core::tooling::reap_reserve(run_timeout));
+    let result = sandbox
+        .run_with_timeout(
+            &["sleep".to_owned(), "5".to_owned()],
+            run_timeout,
+            &std::env::temp_dir(),
+        )
+        .await;
+    let Err(Error::Exec(message)) = result else {
+        panic!("deadline must fire, got {result:?}");
+    };
+    assert!(
+        message.contains(&format!("{effective:?}")),
+        "the message must report the effective cutoff {effective:?}, got: {message}"
+    );
+}
+
+#[test]
+fn test_sandbox_guard_kills_via_libc_no_subprocess() {
+    // Contract 128 R9 (F8): the sandbox guard's group kill is a direct
+    // libc syscall, not a spawned `kill` subprocess — drop can run on the
+    // async executor and must not block it.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let source = std::fs::read_to_string(root.join("crates/shadow-sandbox/src/lib.rs"))
+        .expect("sandbox source");
+    let guard = source
+        .find("impl Drop for ProcessGroupGuard")
+        .expect("guard drop impl exists");
+    let guard_drop = &source[guard..];
+    assert!(
+        !guard_drop.contains("Command::new(\"kill\")"),
+        "the guard must kill via libc, not a subprocess spawn"
+    );
+    assert!(
+        guard_drop.contains("libc::kill"),
+        "the guard must use a direct libc group kill"
     );
 }

@@ -274,7 +274,11 @@ impl Sandbox {
     /// be spawned, or the run exceeds the deadline; boundary violations
     /// surface via [`Self::check_path`] before the call.
     pub async fn run(&self, argv: &[String]) -> Result<ExecOutcome, Error> {
-        self.run_with_timeout(argv, SANDBOX_RUN_TIMEOUT).await
+        // `run` keeps the process-current working directory (the historical
+        // behavior); the cwd-aware path is `run_with_timeout`'s `cwd`
+        // parameter, which the gate threads from the tool context.
+        self.run_with_timeout(argv, SANDBOX_RUN_TIMEOUT, std::path::Path::new("."))
+            .await
     }
 
     /// Runs a command inside the sandbox with an explicit run deadline.
@@ -309,11 +313,19 @@ impl Sandbox {
         &self,
         argv: &[String],
         run_timeout: Duration,
+        cwd: &Path,
     ) -> Result<ExecOutcome, Error> {
         let mut wrapped = self.wrap_command(&argv[0]);
         wrapped.extend(argv[1..].iter().cloned());
         let mut builder = Command::new(&wrapped[0]);
         builder.args(&wrapped[1..]);
+        // The command runs at the caller's working directory (contract 128
+        // R9 F2): the sandboxed path must honour `cwd` the same way the
+        // local-direct `local_shell` does — a relative path in a command
+        // resolves against the tool context's cwd, not the process launch
+        // cwd. Container mode passes the host current dir to the runtime
+        // client; the container-internal workdir stays operator-controlled.
+        builder.current_dir(cwd);
         // kill_on_drop is the backstop when the whole future is dropped
         // (tool timeout); the process-group guard below covers the tree.
         builder.kill_on_drop(true);
@@ -360,8 +372,15 @@ impl Sandbox {
                     output: collected.output,
                 });
             }
+            // The collector aborts at `run_timeout - reap_reserve` (the
+            // internal deadline that leaves the group-kill+reap a reserve),
+            // so the message reports that ACTUAL cutoff, not the nominal
+            // `run_timeout` — the run never reached `run_timeout` when this
+            // fires (contract 128 R9 F6).
+            let effective =
+                run_timeout.saturating_sub(shadow_core::tooling::reap_reserve(run_timeout));
             return Err(Error::Exec(format!(
-                "sandbox run exceeded {run_timeout:?} deadline"
+                "sandbox run exceeded {effective:?} deadline"
             )));
         }
         group_guard.as_mut().map(ProcessGroupGuard::disarm);
@@ -400,13 +419,20 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if self.armed {
-            // Best-effort group kill. A leading `--` is required: util-linux
-            // `kill` otherwise parses the negative pid as an option and
-            // sends nothing (returns 0), silently orphaning the
-            // grandchildren (contract 043).
-            let _ = std::process::Command::new("kill")
-                .args(["-9", "--", &format!("-{}", self.pgid)])
-                .status();
+            // Best-effort group kill (contract 128 R9 F8): a direct
+            // `libc::kill` sends SIGKILL to `-pgid` without spawning a
+            // `kill` subprocess — drop can run on the async executor and
+            // must not block it. The libc syscall has no `kill -9 -- -pgid`
+            // option-parsing ambiguity.
+            //
+            // SAFETY: `pgid` is the child's own pid (positive < i32::MAX),
+            // so `-(pgid as i32)` is a valid process-group id; the child led
+            // its own group (`process_group(0)`), so the group exists for
+            // the run's lifetime. ESRCH/EPERM after a natural exit are
+            // ignored (best-effort).
+            unsafe {
+                libc::kill(-(self.pgid as i32), libc::SIGKILL);
+            }
         }
     }
 }
@@ -537,20 +563,24 @@ impl shadow_core::tools::SandboxGate for CoreSandboxGate {
     fn exec(
         &self,
         command: &str,
-        _cwd: &Path,
+        cwd: &Path,
         timeout: Duration,
     ) -> futures::future::BoxFuture<'_, Result<shadow_core::tools::SandboxedOutput, String>> {
         // The gate receives a shell command string; the sandbox runs argv,
-        // so route it through `sh -c` inside the boundary. The command is
-        // owned before the future so nothing outlives the borrow. The run
-        // deadline is the caller's injected timeout, not a fixed sandbox
-        // constant, so the bash tool's configured deadline is honoured on
-        // the sandbox path too (contract 127 R8 gate wiring).
+        // so route it through `sh -c` inside the boundary. The command AND
+        // the working directory are owned before the future so nothing
+        // outlives the borrow (contract 128 R9 F2: the sandboxed run must
+        // honour the caller's cwd — a relative path resolves against the
+        // tool context, not the process launch cwd). The run deadline is
+        // the caller's injected timeout, not a fixed sandbox constant, so
+        // the bash tool's configured deadline is honoured on the sandbox
+        // path too (contract 127 R8 gate wiring).
         let argv: Vec<String> = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
+        let owned_cwd = cwd.to_owned();
         Box::pin(async move {
             let outcome = self
                 .sandbox
-                .run_with_timeout(&argv, timeout)
+                .run_with_timeout(&argv, timeout, &owned_cwd)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(shadow_core::tools::SandboxedOutput {

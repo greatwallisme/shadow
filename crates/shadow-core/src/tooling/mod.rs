@@ -133,16 +133,27 @@ pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 /// [`CHILD_OUTPUT_CAP_BYTES`] latches (contract 122/127).
 pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
 
+/// The ceiling of the post-cap drain window (contract 128 R9): once the
+/// cap latches, the collector keeps draining until EOF OR until
+/// `now + min(POST_CAP_GRACE, run_timeout)` — an immortal producer
+/// (`yes`, `cat /dev/zero`) is aborted shortly after the cap instead of
+/// hanging the whole tool deadline, while a finite oversized command that
+/// reaches EOF within the window still completes with its real exit code.
+pub const POST_CAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The reap reserve carved off a run deadline so the inner collection
 /// deadline fires before an outer wrapper with the same budget drops the
 /// future (contract 127 R8 deadline authority): the drain gets
 /// `run_timeout - reserve`, leaving the reserve for the caller's own
 /// teardown (group kill + reap). Capped at half the budget so a tiny
 /// injected test deadline still leaves the drain a positive window, and at
-/// 500 ms so a default 30 s budget keeps ≥ 29.5 s of drain.
+/// 100 ms so a default 30 s budget keeps ≥ 29.95 s of drain while a small
+/// tool timeout (200 ms) keeps most of its window — a fixed ≤50 ms reserve
+/// covers typical spawn-to-collect latency (µs–ms) without cutting small
+/// deadlines in half (contract 128 R9 resize).
 #[must_use]
 pub fn reap_reserve(run_timeout: std::time::Duration) -> std::time::Duration {
-    run_timeout.min(std::time::Duration::from_millis(500)) / 2
+    run_timeout.min(std::time::Duration::from_millis(100)) / 2
 }
 
 /// Result of one capped child collection ([`collect_child_output`]).
@@ -225,6 +236,15 @@ pub async fn collect_child_output(
     let mut used = 0usize;
     let mut truncated = false;
     let mut timed_out = false;
+    // Post-cap drain window (contract 128 R9): the FIRST cap latch arms a
+    // grace deadline (`min(POST_CAP_GRACE, run_timeout)` from latch) — an
+    // immortal producer (`yes`) that never reaches EOF is aborted shortly
+    // after the cap instead of hanging the whole run deadline, while a
+    // finite oversized command that reaches EOF within the window still
+    // completes with its real exit code. Inert until latched: the select
+    // arm is gated on `truncated`, so the start value is never observed.
+    let grace = run_timeout.min(POST_CAP_GRACE);
+    let mut post_cap_deadline = tokio::time::Instant::now();
     let mut buf_out = [0u8; 8192];
     let mut buf_err = [0u8; 8192];
     // One loop over both streams plus the deadline: whichever is ready reads
@@ -242,6 +262,14 @@ pub async fn collect_child_output(
                 timed_out = true;
                 break;
             }
+            // Post-cap grace (contract 128 R9): once the cap latches, an
+            // immortal producer that never reaches EOF is aborted at
+            // cap_latch + min(POST_CAP_GRACE, run_timeout) — bounded well
+            // before the run deadline would fire on a 30s tool timeout.
+            () = tokio::time::sleep_until(post_cap_deadline), if truncated && (stdout.is_some() || stderr.is_some()) => {
+                timed_out = true;
+                break;
+            }
             read = async { stdout.as_mut().expect("stdout live").read(&mut buf_out).await }, if stdout.is_some() => {
                 match read {
                     Ok(0) | Err(_) => stdout = None,
@@ -250,7 +278,10 @@ pub async fn collect_child_output(
                         if used > CHILD_OUTPUT_CAP_BYTES {
                             let room = CHILD_OUTPUT_CAP_BYTES.saturating_sub(used - n);
                             out.extend_from_slice(&buf_out[..room]);
-                            truncated = true;
+                            if !truncated {
+                                truncated = true;
+                                post_cap_deadline = tokio::time::Instant::now() + grace;
+                            }
                         } else {
                             out.extend_from_slice(&buf_out[..n]);
                         }
@@ -265,7 +296,10 @@ pub async fn collect_child_output(
                         if used > CHILD_OUTPUT_CAP_BYTES {
                             let room = CHILD_OUTPUT_CAP_BYTES.saturating_sub(used - n);
                             err.extend_from_slice(&buf_err[..room]);
-                            truncated = true;
+                            if !truncated {
+                                truncated = true;
+                                post_cap_deadline = tokio::time::Instant::now() + grace;
+                            }
                         } else {
                             err.extend_from_slice(&buf_err[..n]);
                         }
@@ -1262,7 +1296,7 @@ impl Tool for BashTool {
 /// unsupported error instead of failing on a missing `sh`. The child runs in
 /// its own process group and is killed as a group on a deadline abort or
 /// when the future is dropped on timeout, so a grandchild
-/// (`sh -c "sleep 3600"` → `sleep`) is not orphaned (contracts 043/126).
+/// (`sh -c "sleep 3719"` → `sleep`) is not orphaned (contracts 043/126).
 /// The collection itself goes through the shared capped collector with the
 /// tool's run deadline as its bound (contract 127): a natural end keeps its
 /// real exit code and `success` even when the cap latched; a deadline abort
@@ -1330,13 +1364,20 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if self.armed {
-            // Best-effort group kill. A leading `--` is required: util-linux
-            // `kill` otherwise parses the negative pid as an option and sends
-            // nothing (returns 0), silently orphaning the grandchildren
-            // (contract 043).
-            let _ = std::process::Command::new("kill")
-                .args(["-9", "--", &format!("-{}", self.pgid)])
-                .status();
+            // Best-effort group kill (contract 128 R9): a direct `libc::kill`
+            // sends SIGKILL to `-pgid` without spawning a `kill` subprocess —
+            // drop can run on the async executor and must not block it; the
+            // negative pid targets the whole group (pgid == the child's own
+            // pid via `process_group(0)`), so grandchildren die with the shell.
+            //
+            // SAFETY: `pgid` is the child's own pid (positive < i32::MAX for
+            // real pids), so `-(pgid as i32)` is a valid negative process-group
+            // id for `kill`; the child led its own group at spawn, so the group
+            // exists for the run's lifetime. ESRCH and EPERM after a natural
+            // exit are ignored (best-effort).
+            unsafe {
+                libc::kill(-(self.pgid as i32), libc::SIGKILL);
+            }
         }
     }
 }
@@ -1748,7 +1789,12 @@ mod tests {
             .arg("-c")
             .arg("exec >&- 2>&-; sleep 2")
             .current_dir(&dir)
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            // Lead our own group so teardown can group-kill the `sleep`
+            // grandchild the daemonizing shell left behind (contract 128 R9
+            // teardown symmetry — the sibling sandbox tests group-kill the
+            // same shape; this direct-collector test must not leak it).
+            .process_group(0);
         let mut child = super::spawn_child_capped(&mut command).expect("spawns");
         let started = std::time::Instant::now();
         let collected = Box::pin(super::collect_child_output(
@@ -1763,10 +1809,94 @@ mod tests {
             "collection must stay within the run timeout: {:?}",
             started.elapsed()
         );
-        // The caller owns the kill: reap the survivor so the test leaves
-        // nothing behind.
-        let _ = child.start_kill();
+        // The caller owns the kill: group-kill sh AND its still-running
+        // `sleep` grandchild (same group via `process_group(0)`), then reap
+        // so the test leaves nothing behind.
+        let pgid = child.id().expect("spawned child carries a pid");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pgid}")])
+            .status();
         let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_collect_child_output_post_cap_grace_kills_immortal() {
+        // An immortal producer (`yes`) under a generous 10 s deadline: the
+        // cap latches buffering, the drain runs to EOF — but EOF never
+        // comes, so the POST_CAP_GRACE window (2 s here) aborts the run at
+        // cap + grace, well before the 10 s deadline (contract 128 R9: the
+        // grace keeps an immortal producer from hanging the whole tool
+        // deadline, while a finite oversized command still completes).
+        let (dir, _guard) = temp_dir();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("yes 128grace-tk")
+            .current_dir(&dir)
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = super::spawn_child_capped(&mut command).expect("spawns");
+        let started = std::time::Instant::now();
+        let collected = Box::pin(super::collect_child_output(
+            &mut child,
+            std::time::Duration::from_secs(10),
+        ))
+        .await;
+        assert!(
+            collected.timed_out,
+            "the post-cap grace must abort the drain"
+        );
+        assert!(!collected.success, "a grace abort reports failure");
+        assert!(
+            collected.truncated,
+            "the cap must have latched before the grace fired"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the grace must fire well before the 10 s deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            collected.output.len() <= super::CHILD_OUTPUT_CAP_BYTES + 128,
+            "output must be capped: {} bytes",
+            collected.output.len()
+        );
+        assert!(
+            collected
+                .output
+                .contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
+            "truncation marker must be stamped"
+        );
+        // The caller owns the kill: group-kill and reap before leaving.
+        let pgid = child.id().expect("spawned child carries a pid");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pgid}")])
+            .status();
+        let _ = child.wait().await;
+    }
+
+    #[test]
+    fn test_reap_reserve_bounded() {
+        // The reap reserve must stay bounded so a small tool deadline keeps
+        // most of its window (contract 128 R9): never more than 50 ms, and
+        // always strictly less than the deadline.
+        for timeout in [
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(100),
+        ] {
+            let reserve = super::reap_reserve(timeout);
+            assert!(
+                reserve <= std::time::Duration::from_millis(50),
+                "reserve must stay ≤ 50 ms for {timeout:?}: {reserve:?}"
+            );
+            assert!(
+                reserve < timeout,
+                "reserve must be strictly smaller than the deadline"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2207,7 +2337,9 @@ mod tests {
         let call = crate::tools::ToolCallRequest {
             call_id: "cbash".to_owned(),
             tool_name: "bash".to_owned(),
-            arguments: serde_json::json!({ "command": "sleep 3600" }),
+            // A unique non-round probe token so `pgrep -f` cannot match an
+            // ambient `sleep N` on the host (contract 128 R9 token hygiene).
+            arguments: serde_json::json!({ "command": "sleep 3719" }),
             original_order: 0,
         };
         let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
@@ -2225,7 +2357,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("sleep 3600")
+            .arg("sleep 3719")
             .output()
             .expect("pgrep runs");
         assert!(
