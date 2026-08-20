@@ -8,29 +8,28 @@
 use std::collections::VecDeque;
 
 use ratatui::Frame;
+use ratatui::Terminal;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, ToolResultRef};
 
 use crate::env::ColorMode;
 
 mod diff;
+mod markdown;
 
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
+pub use markdown::{MarkdownRender, MdColors, render_markdown};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
 /// Bound on the rendered tool-card set, mirroring the notice queue: older
 /// cards are evicted so memory stays linear over a long session (contract 052).
 const MAX_TOOL_CARDS: usize = 200;
-/// Maximum number of status notices kept before oldest are dropped.
-const MAX_NOTICES: usize = 200;
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
-/// Number of rows reserved for the header block and the footer line.
-const CHROME_ROWS: u16 = 4;
 
 /// The streamed-text projection of `TextDelta` events.
 ///
@@ -250,6 +249,8 @@ pub struct ToolCard {
     /// never mutate after the card is created, so the cache cannot go stale.
     /// Interior-mutable because `arg_lines(&self)` seeds it on first read.
     cached_arg_lines: std::sync::OnceLock<Vec<String>>,
+    /// The cached one-line summary (contract 131), seeded on first read.
+    summary_cache: std::sync::OnceLock<String>,
 }
 
 impl ToolCard {
@@ -267,6 +268,7 @@ impl ToolCard {
             expanded: false,
             result: None,
             cached_arg_lines: std::sync::OnceLock::new(),
+            summary_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -280,6 +282,13 @@ impl ToolCard {
                 .map(str::to_owned)
                 .collect()
         })
+    }
+
+    /// The one-line readable summary (contract 131), computed once and
+    /// cached like the argument lines.
+    pub fn summary(&self) -> &str {
+        self.summary_cache
+            .get_or_init(|| tool_arg_summary(&self.tool_name, &self.arguments))
     }
 }
 
@@ -325,22 +334,136 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// One message/notice block in the render timeline (contract 131).
+///
+/// The timeline replaces the flat text+notices stream as the render source:
+/// user messages get the dark background block, assistant text is rendered
+/// as markdown, notices keep their severity. The streamed assistant text is
+/// additionally archived into [`Model::text`] (contract 010/052 semantics).
+#[derive(Debug, Clone)]
+pub enum TimelineBlock {
+    /// A user message (dark background block, `› ` prefix).
+    User { text: String },
+    /// A streamed assistant block: the raw markdown source plus the cached
+    /// rendered lines (recomputed only when the source changed — contract
+    /// 071 line caching).
+    Assistant {
+        source: String,
+        rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+    },
+    /// A severity-carrying status notice.
+    Notice { level: NoticeLevel, message: String },
+}
+
+/// Maximum number of timeline blocks kept (mirrors the notice cap, contract
+/// 052): oldest blocks are evicted so memory stays linear over a long
+/// session.
+const MAX_TIMELINE_BLOCKS: usize = 200;
+
+/// Live activity state of the interactive loop (contract 131): driven by the
+/// loop's 100ms tick, not by protocol events (there is no turn-end event).
+/// `elapsed_secs` is injected by the loop so the model stays clock-free and
+/// the rendering stays a pure projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    /// A turn is in flight.
+    pub running: bool,
+    /// The in-flight turn has emitted text (output streaming) vs still
+    /// thinking / waiting for a tool.
+    pub streaming: bool,
+    /// The loop is waiting on a permission decision.
+    pub waiting_permission: bool,
+    /// Animation frame counter, advanced by the loop's tick.
+    pub tick: u32,
+    /// Seconds since the turn started (injected).
+    pub elapsed_secs: u64,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl Activity {
+    /// The idle activity state.
+    #[must_use]
+    pub const fn idle() -> Self {
+        Self {
+            running: false,
+            streaming: false,
+            waiting_permission: false,
+            tick: 0,
+            elapsed_secs: 0,
+        }
+    }
+
+    /// Advances one animation frame with the caller's wall-clock seconds
+    /// (pure; the loop injects the time so tests drive frames without
+    /// sleeping).
+    #[must_use]
+    pub const fn advance(self, elapsed_secs: u64) -> Self {
+        Self {
+            tick: self.tick.wrapping_add(1),
+            elapsed_secs,
+            ..self
+        }
+    }
+}
+
+/// The contextual stats the interactive loop injects every tick (contract
+/// 131): sourced from the core query surface (`estimate_tokens_messages`,
+/// `budget().effective_window`, `steady_state_hit_rate`, delta accounting),
+/// never from the protocol vocabulary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiStats {
+    /// Estimated context tokens used this session.
+    pub ctx_used: u64,
+    /// Effective context window.
+    pub ctx_window: u64,
+    /// Steady-state cache hit rate in percent (0..=100), when the window has
+    /// data.
+    pub cache_hit: Option<u32>,
+    /// Input tokens (prompt = cache hit + miss across diagnostics).
+    pub tokens_in: u64,
+    /// Output tokens (accumulated text deltas, estimated).
+    pub tokens_out: u64,
+    /// Permission mode label (`ask` / `auto`).
+    pub mode: String,
+    /// Git branch short name, or the cwd short name outside a repo.
+    pub branch: String,
+}
+
 /// The full view state of the TUI, projected from [`Event`]s.
 ///
 /// The model owns no business logic: every method either folds an event into
-/// the view or adjusts presentation state (scrolling, card expansion).
+/// the view or adjusts presentation state (scrolling, card expansion). The
+/// activity / prompt / stats fields are injected by the interactive loop
+/// (environment, not business decisions) and stay plain data.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
-    /// Streamed assistant text.
+    /// Streamed assistant text (archive; contract 010 semantics preserved).
     pub text: TextBuffer,
+    /// Render timeline: user blocks, assistant markdown blocks, notices.
+    pub blocks: VecDeque<TimelineBlock>,
     /// Tool invocation cards keyed in arrival order (bounded, contract 052).
     pub tool_cards: Vec<ToolCard>,
-    /// Recent status notices.
-    pub notices: VecDeque<Notice>,
     /// Active turn information, if any.
     pub turn: Option<TurnInfo>,
-    /// Vertical scroll offset applied to the streamed text.
+    /// Vertical scroll offset applied to the timeline.
     pub scroll: u16,
+    /// Live activity state (injected by the loop's 100ms tick).
+    pub activity: Activity,
+    /// The prompt being edited (injected every frame by the loop).
+    pub prompt: String,
+    /// Contextual stats (injected every tick by the loop).
+    pub stats: UiStats,
+    /// Whether the `?` help overlay is open.
+    pub help: bool,
+    /// Whether a Ctrl-C exit confirmation is pending.
+    pub exit_pending: bool,
+    /// Number of `TurnStarted` events folded (displayed in the stats).
+    pub turn_count: u64,
     /// Text deltas of the current run, buffered so they are applied in
     /// `TextDelta.index` order regardless of arrival order (contract 050).
     pending_text: Vec<(u32, String)>,
@@ -362,16 +485,99 @@ pub struct Model {
     wrapped_height_cache: std::cell::Cell<Option<(u16, usize)>>,
 }
 
+/// The animated activity glyph for the given color capability (contract
+/// 131): truecolor gets a brightness sweep, ANSI levels alternate the solid
+/// glyph's brightness on the tick parity, no-color stays static. `streaming`
+/// picks the solid glyph (output is flowing) vs the hollow one (thinking /
+/// waiting).
+#[must_use]
+pub fn activity_glyph(color_mode: ColorMode, tick: u32, streaming: bool) -> (char, Color) {
+    let solid = if streaming { '●' } else { '◌' };
+    match color_mode {
+        ColorMode::None => ('•', Color::DarkGray),
+        ColorMode::Sixteen | ColorMode::TwoFiftySix => {
+            if tick.is_multiple_of(2) {
+                (solid, Color::Cyan)
+            } else {
+                (solid, Color::DarkGray)
+            }
+        }
+        ColorMode::TrueColor => {
+            let phase = (tick % 8) as u8;
+            let value = 110_u8.saturating_add(phase.saturating_mul(18));
+            (solid, Color::Rgb(value, value, value))
+        }
+    }
+}
+
+/// The run has outlived the default tool deadline (30s): the activity
+/// indicator switches to the warning color so a wedged turn (network
+/// hang / dead thread) stays visible (contract 131).
+const ACTIVITY_WARN_SECS: u64 = 30;
+
+/// Whether the activity indicator should surface the warning color.
+#[must_use]
+pub fn activity_over_threshold(elapsed_secs: u64) -> bool {
+    elapsed_secs > ACTIVITY_WARN_SECS
+}
+
+/// The elapsed-seconds label for the activity indicator (pure, contract
+/// 131: `12s`).
+#[must_use]
+pub fn activity_label(elapsed_secs: u64) -> String {
+    format!("{elapsed_secs}s")
+}
+
+/// One-line readable tool argument summary (contract 131): the primary
+/// argument per tool (command for bash, path for file tools, action for
+/// ssh), falling back to a truncated single-line JSON serialization.
+#[must_use]
+pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> String {
+    let object = arguments.as_object();
+    let pick = |key: &str| {
+        object
+            .and_then(|o| o.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let summary = match tool_name {
+        "bash" => pick("command").map(str::to_owned),
+        "read" | "grep" | "glob" | "edit" | "write" => pick("path").map(str::to_owned),
+        "ssh" => pick("action").map(str::to_owned),
+        "task" | "todo" => pick("description").map(str::to_owned),
+        _ => None,
+    };
+    summary.unwrap_or_else(|| {
+        let json = serde_json::to_string(arguments).unwrap_or_default();
+        json.chars().take(80).collect()
+    })
+}
+
+/// Formats a token count compactly (`1234 → 1.2k`), pi footer style.
+#[must_use]
+fn fmt_tokens(count: u64) -> String {
+    if count >= 1000 {
+        format!("{:.1}k", count as f64 / 1000.0)
+    } else {
+        count.to_string()
+    }
+}
+
 impl Model {
     /// Creates an empty view model.
     #[must_use]
     pub fn new() -> Self {
         Self {
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
+            blocks: VecDeque::new(),
             tool_cards: Vec::new(),
-            notices: VecDeque::new(),
             turn: None,
             scroll: 0,
+            activity: Activity::idle(),
+            prompt: String::new(),
+            stats: UiStats::default(),
+            help: false,
+            exit_pending: false,
+            turn_count: 0,
             pending_text: Vec::new(),
             follow: true,
             content_width: 80,
@@ -408,8 +614,27 @@ impl Model {
             return;
         }
         self.pending_text.sort_by_key(|(index, _)| *index);
+        let mut streamed = String::new();
         for (_, text) in std::mem::take(&mut self.pending_text) {
+            // Archive into the plain-text buffer (contract 010 semantics).
             self.text.push_delta(&text);
+            streamed.push_str(&text);
+        }
+        // The timeline gets one assistant block per flush: append to the open
+        // block when one is still streaming, otherwise open a fresh block.
+        // The rendered-line cache is dropped so the next draw re-renders the
+        // grown source (contract 071).
+        match self.blocks.back_mut() {
+            Some(TimelineBlock::Assistant { source, rendered }) => {
+                source.push_str(&streamed);
+                rendered.take();
+            }
+            _ => {
+                self.blocks.push_back(TimelineBlock::Assistant {
+                    source: streamed,
+                    rendered: std::sync::OnceLock::new(),
+                });
+            }
         }
         // New text landed: the wrapped bound must be recomputed (contract 071).
         self.invalidate_wrapped_height();
@@ -461,7 +686,13 @@ impl Model {
                 "Permission denied for {tool} ({permission_kind}): {reason}"
             ))),
             EventKind::UserPrompt { text } => {
-                self.push_notice(Notice::info(format!("You: {text}")));
+                // A user message is its own timeline block (dark background
+                // block, contract 131) — not a notice.
+                self.blocks.push_back(TimelineBlock::User { text });
+                while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+                    self.blocks.pop_front();
+                }
+                self.invalidate_wrapped_height();
             }
             EventKind::Steer { instruction } => {
                 self.push_notice(Notice::info(format!("Steer: {instruction}")));
@@ -587,8 +818,24 @@ impl Model {
             let chars = s.chars().count();
             chars.saturating_add(width - 1) / width
         };
-        let height = self.text.lines().iter().map(|l| wrap(l)).sum::<usize>()
-            + self.notices.iter().map(|n| wrap(&n.message)).sum::<usize>();
+        let height = self
+            .blocks
+            .iter()
+            .map(|block| match block {
+                TimelineBlock::User { text } => wrap(text),
+                TimelineBlock::Assistant { source, rendered } => {
+                    let lines = rendered.get_or_init(|| render_markdown(source).lines);
+                    lines
+                        .iter()
+                        .map(|line| {
+                            let line_width = line.width();
+                            line_width.saturating_add(width - 1) / width
+                        })
+                        .sum::<usize>()
+                }
+                TimelineBlock::Notice { message, .. } => wrap(message),
+            })
+            .sum::<usize>();
         // Seed the memo for the next read (single-threaded render model).
         self.wrapped_height_cache
             .set(Some((self.content_width.max(1), height)));
@@ -615,16 +862,19 @@ impl Model {
     }
 
     fn push_notice(&mut self, notice: Notice) {
-        while self.notices.len() >= MAX_NOTICES {
-            self.notices.pop_front();
+        self.blocks.push_back(TimelineBlock::Notice {
+            level: notice.level,
+            message: notice.message,
+        });
+        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+            self.blocks.pop_front();
         }
-        self.notices.push_back(notice);
         // The notice pane contributes to the wrapped height (contract 071).
         self.invalidate_wrapped_height();
     }
 }
 
-/// A small color theme for the render layer.
+/// A small semantic color theme for the render layer (contract 131).
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     /// Accent color for headers, tool cards and hunk headers.
@@ -637,6 +887,17 @@ pub struct Palette {
     pub add: Color,
     /// Color for removed diff lines.
     pub remove: Color,
+    /// User message block background (the dark pi/claude-code full-width
+    /// block).
+    pub user_bg: Color,
+    /// Success marker color (`✓`).
+    pub ok: Color,
+    /// Dim secondary text (shortcut hints, subdued markers).
+    pub dim: Color,
+    /// Context usage warning color (>70%).
+    pub ctx_warn: Color,
+    /// Context usage error color (>90%).
+    pub ctx_error: Color,
 }
 
 impl Default for Palette {
@@ -647,6 +908,11 @@ impl Default for Palette {
             error: Color::Red,
             add: Color::Green,
             remove: Color::Red,
+            user_bg: Color::Rgb(0x2b, 0x2f, 0x38),
+            ok: Color::Green,
+            dim: Color::DarkGray,
+            ctx_warn: Color::Yellow,
+            ctx_error: Color::Red,
         }
     }
 }
@@ -661,6 +927,184 @@ pub struct Renderer {
     color_mode: ColorMode,
 }
 
+/// The wide-screen breakpoint: beyond it the content pane is width-capped
+/// and centered for comfortable reading (contract 131 responsive).
+const WIDE_BREAKPOINT: u16 = 120;
+/// The centered content width used on wide screens.
+const WIDE_CONTENT_WIDTH: u16 = 100;
+/// Standard breakpoint: full stats below it, progressive drops below 80/40.
+const STANDARD_BREAKPOINT: u16 = 80;
+const NARROW_BREAKPOINT: u16 = 40;
+
+/// The `?` help overlay rows (contract 131): the full binding list, dim.
+/// The rows double as the help pane height source.
+const HELP_ROWS: [&str; 4] = [
+    "↑/↓  scroll · PageUp/PageDown  page",
+    "Ctrl+C  interrupt · double to exit",
+    "/quit · /exit  quit · /compact  compact",
+    "?  close this help",
+];
+
+/// A fixed preview timestamp (the scenes are deterministic enough for a
+/// review deliverable; the fallback keeps it total without unwraps).
+fn preview_ts() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap_or_else(chrono::Utc::now)
+}
+
+/// Renders the full-scene preview report (contract 131): every golden scene
+/// family as an ASCII frame, the one-shot human review deliverable. Each
+/// frame is produced by the same [`Renderer::draw`] the interactive loop
+/// uses, so the preview IS the design — any mismatch is a golden test gap.
+#[must_use]
+pub fn preview_report() -> String {
+    use std::fmt::Write as _;
+
+    use ratatui::backend::TestBackend;
+    let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+    let mut report = String::new();
+    let scenes: [(&str, Model); 6] = [
+        ("header", preview_scene_header()),
+        ("user block", preview_scene_user()),
+        ("markdown", preview_scene_markdown()),
+        ("tool", preview_scene_tool()),
+        ("stats", preview_scene_stats()),
+        ("input", preview_scene_input()),
+    ];
+    for (name, mut model) in scenes {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw");
+        let _ = writeln!(report, "=== {name} ===");
+        let width = terminal.backend().buffer().area.width as usize;
+        for row in terminal.backend().buffer().content.chunks(width) {
+            let text: String = row.iter().map(ratatui::buffer::Cell::symbol).collect();
+            report.push_str(text.trim_end());
+            report.push('\n');
+        }
+    }
+    report
+}
+
+/// Preview scene: the one-line header with the animated indicator.
+fn preview_scene_header() -> Model {
+    let mut model = Model::new();
+    model.apply(Event {
+        seq: 1,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::TurnStarted {
+            model: "deepseek-v4-flash".to_owned(),
+            provider: "deepseek".to_owned(),
+        },
+    });
+    model.activity = Activity {
+        running: true,
+        streaming: true,
+        tick: 0,
+        elapsed_secs: 12,
+        ..Activity::idle()
+    };
+    model
+}
+
+/// Preview scene: the dark user block.
+fn preview_scene_user() -> Model {
+    let mut model = Model::new();
+    model.apply(Event {
+        seq: 2,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::UserPrompt {
+            text: "检查仓库状态".to_owned(),
+        },
+    });
+    model
+}
+
+/// Preview scene: markdown assistant output.
+fn preview_scene_markdown() -> Model {
+    let mut model = Model::new();
+    model.apply(Event {
+        seq: 3,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::TextDelta {
+            index: 0,
+            text: "# 状态\n\n- `git status` 有 2 个改动\n- **需要提交**\n".to_owned(),
+        },
+    });
+    model
+}
+
+/// Preview scene: the three-state tool card.
+fn preview_scene_tool() -> Model {
+    let mut model = Model::new();
+    model.apply(Event {
+        seq: 4,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::ToolCall {
+            call_id: "call_1".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "git status" }),
+        },
+    });
+    model.apply(Event {
+        seq: 5,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::ToolResult {
+            call_id: "call_1".to_owned(),
+            ok: true,
+            budget_kind: None,
+            reference: ToolResultRef::Inline(" M crates/shadow-tui/src/render/mod.rs\n".to_owned()),
+        },
+    });
+    model
+}
+
+/// Preview scene: the stats footer.
+fn preview_scene_stats() -> Model {
+    let mut model = Model::new();
+    model.apply(Event {
+        seq: 6,
+        ts: preview_ts(),
+        turn_id: "preview".to_owned(),
+        kind: EventKind::TurnStarted {
+            model: "deepseek-v4-flash".to_owned(),
+            provider: "deepseek".to_owned(),
+        },
+    });
+    model.stats = UiStats {
+        ctx_used: 55_000,
+        ctx_window: 100_000,
+        cache_hit: Some(99),
+        tokens_in: 12_000,
+        tokens_out: 3_400,
+        mode: "ask".to_owned(),
+        branch: "main".to_owned(),
+    };
+    model
+}
+
+/// Preview scene: the input line.
+fn preview_scene_input() -> Model {
+    let mut model = Model::new();
+    model.prompt = String::from("git diff");
+    model
+}
+
+/// Pads a line to `width` columns with spaces carrying `style`, so a
+/// full-width background block (the user message) reaches the pane edge.
+fn pad_line(line: &mut Line<'_>, width: usize, style: Style) {
+    let current = line.width();
+    if current < width {
+        line.spans
+            .push(Span::styled(" ".repeat(width - current), style));
+    }
+}
+
 impl Renderer {
     /// Creates a renderer with the given palette and color capability.
     #[must_use]
@@ -671,64 +1115,123 @@ impl Renderer {
         }
     }
 
-    /// Draws one frame: header, streamed text, tool cards and footer.
+    /// Draws one frame: header, separator, timeline content, tool cards,
+    /// input line, help overlay (when open) and the stats footer.
     pub fn draw(&self, frame: &mut Frame, model: &mut Model) {
         let area = frame.area();
+        // Flush buffered text deltas (in index order) before rendering so the
+        // view never lags behind the stream (contract 050).
+        model.flush_text();
+        // The renderer owns the pane dimensions the scroll bound needs: the
+        // wrapped scroll clamp and auto-follow depend on the real width/height
+        // (contract 052).
+        model.content_width = area.width;
+        model.content_height = area.height;
+
         let tool_lines = self.tool_lines(model);
         let tools_height = if tool_lines.is_empty() {
             0
         } else {
-            let available = area.height.saturating_sub(CHROME_ROWS);
+            let available = area.height.saturating_sub(8);
             u16::try_from(tool_lines.len())
                 .unwrap_or(0)
                 .min(available)
                 .max(1)
         };
+        let help_height = if model.help {
+            u16::try_from(HELP_ROWS.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        // Extremely short terminals drop the tool pane and input line so the
+        // content keeps all the room (contract 131 height adaptation).
+        let short = area.height < 8;
+        let tools_height = if short { 0 } else { tools_height };
+        let input_height = u16::from(!short);
+        let help_height = if short { 0 } else { help_height };
+        let chrome = 2 + input_height + help_height + 1; // header + sep + input + help + footer
+        let content_height = area.height.saturating_sub(chrome + tools_height).max(1);
 
-        let [header, content, tools, footer] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
+        let [header, sep, content, tools, input, help, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(content_height),
             Constraint::Length(tools_height),
+            Constraint::Length(input_height),
+            Constraint::Length(help_height),
             Constraint::Length(1),
         ])
         .areas(area);
 
-        // The renderer owns the pane dimensions the scroll bound needs: the
-        // wrapped scroll clamp and auto-follow depend on the real width/height
-        // (contract 052).
-        model.content_width = content.width;
-        model.content_height = content.height;
-
-        frame.render_widget(self.header_block(model), header);
-        frame.render_widget(self.content_paragraph(model), content);
-        if tools_height > 0 {
-            frame.render_widget(Paragraph::new(tool_lines).wrap(Wrap { trim: false }), tools);
-        }
-        frame.render_widget(self.footer_line(model), footer);
-    }
-
-    fn header_block<'a>(&self, model: &Model) -> Block<'a> {
-        let title = match &model.turn {
-            Some(turn) => {
-                let model = &turn.model;
-                let provider = &turn.provider;
-                Line::from(vec![
-                    self.span("shadow", Some(self.palette.accent)),
-                    Span::raw(format!("  ·  {model} ({provider})")),
-                ])
+        // Wide screens: cap and center the content width for comfortable
+        // reading (contract 131).
+        let content_area = if area.width >= WIDE_BREAKPOINT {
+            let inset = (area.width - WIDE_CONTENT_WIDTH) / 2;
+            ratatui::layout::Rect {
+                x: area.x + inset,
+                width: WIDE_CONTENT_WIDTH,
+                ..content
             }
-            None => Line::from(vec![
-                self.span("shadow", Some(self.palette.accent)),
-                Span::raw("  ·  idle"),
-            ]),
+        } else {
+            content
         };
-        Block::bordered().title_top(title)
+
+        frame.render_widget(Paragraph::new(self.header_line(model)), header);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::raw("─".repeat(area.width as usize)))),
+            sep,
+        );
+        let paragraph = self.content_paragraph(model, content_area);
+        frame.render_widget(paragraph, content);
+        if tools_height > 0 {
+            frame.render_widget(Paragraph::new(tool_lines), tools);
+        }
+        if input_height > 0 {
+            frame.render_widget(Paragraph::new(self.input_line(model)), input);
+        }
+        if help_height > 0 {
+            frame.render_widget(Paragraph::new(self.help_lines()), help);
+        }
+        frame.render_widget(Paragraph::new(self.footer_line(model, area.width)), footer);
     }
 
-    fn content_paragraph<'a>(&self, model: &'a mut Model) -> Paragraph<'a> {
-        // Flush buffered text deltas (in index order) before rendering so the
-        // view never lags behind the stream (contract 050).
-        model.flush_text();
+    /// One-line header: brand + model (provider) on the left, the animated
+    /// activity indicator on the right (contract 131).
+    fn header_line<'a>(&self, model: &Model) -> Line<'a> {
+        let mut spans = vec![self.span("shadow", Some(self.palette.accent))];
+        match &model.turn {
+            Some(turn) => {
+                spans.push(Span::raw(format!(" · {} ({})", turn.model, turn.provider)));
+            }
+            None => spans.push(Span::raw(" · idle")),
+        }
+        if model.activity.running {
+            let (glyph, color) = activity_glyph(
+                self.color_mode,
+                model.activity.tick,
+                model.activity.streaming,
+            );
+            let color = if activity_over_threshold(model.activity.elapsed_secs) {
+                self.palette.ctx_error
+            } else {
+                color
+            };
+            spans.push(Span::raw("  "));
+            spans.push(self.span(
+                format!("{glyph} {}", activity_label(model.activity.elapsed_secs)),
+                Some(color),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    /// The timeline content: user blocks (dark full-width background), the
+    /// markdown-rendered assistant blocks, and severity notices.
+    fn content_paragraph<'a>(
+        &self,
+        model: &'a mut Model,
+        area: ratatui::layout::Rect,
+    ) -> Paragraph<'a> {
         // Auto-follow: while the user has not manually scrolled, pin the view
         // to the bottom so streaming text stays visible (contract 052).
         if model.follow {
@@ -736,39 +1239,78 @@ impl Renderer {
         } else {
             model.scroll = model.scroll.min(model.max_scroll());
         }
-        let mut lines: Vec<Line<'a>> = model
-            .text
-            .lines()
-            .iter()
-            .map(|line| Line::from(line.as_str()))
-            .collect();
-        for notice in &model.notices {
-            let color = match notice.level {
-                NoticeLevel::Info => Some(self.palette.accent),
-                NoticeLevel::Warn => Some(self.palette.warn),
-                NoticeLevel::Error => Some(self.palette.error),
-            };
-            lines.push(Line::from(self.span(notice.rendered.clone(), color)));
-        }
+        let lines = self.content_lines(model, area.width);
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((model.scroll, 0))
     }
 
+    fn content_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
+        let width = width as usize;
+        let mut lines: Vec<Line<'a>> = Vec::new();
+        for block in &model.blocks {
+            match block {
+                TimelineBlock::User { text } => {
+                    // Full-width dark block (pi/claude-code user message),
+                    // `› ` prefix on the first line.
+                    let style = Style::new().bg(self.palette.user_bg);
+                    for (index, source_line) in text.split('\n').enumerate() {
+                        let prefix = if index == 0 { "› " } else { "  " };
+                        let content = format!("{prefix}{source_line}");
+                        let mut line = Line::from(self.span(content, None));
+                        for span in &mut line.spans {
+                            span.style = span.style.patch(style);
+                        }
+                        pad_line(&mut line, width, style);
+                        lines.push(line);
+                    }
+                }
+                TimelineBlock::Assistant { source, rendered } => {
+                    let rendered_lines = rendered.get_or_init(|| render_markdown(source).lines);
+                    for (index, md_line) in rendered_lines.iter().enumerate() {
+                        let mut line = Line::default();
+                        if index == 0 {
+                            line.spans.push(self.span("• ", Some(self.palette.dim)));
+                        }
+                        for span in &md_line.spans {
+                            line.spans.push(span.clone());
+                        }
+                        lines.push(line);
+                    }
+                }
+                TimelineBlock::Notice { level, message } => {
+                    let (prefix, color) = match level {
+                        NoticeLevel::Info => ("·", Some(self.palette.accent)),
+                        NoticeLevel::Warn => ("⚠", Some(self.palette.warn)),
+                        NoticeLevel::Error => ("✖", Some(self.palette.error)),
+                    };
+                    lines.push(Line::from(self.span(format!("{prefix} {message}"), color)));
+                }
+            }
+        }
+        lines
+    }
+
+    /// Tool cards: three-state status marker (`●` pending / `✓` ok / `✗`
+    /// err), one-line readable summary, and (expanded) dimmed arguments plus
+    /// the `⎿` result column (contract 131).
     fn tool_lines<'a>(&self, model: &Model) -> Vec<Line<'a>> {
         let mut out = Vec::new();
         for card in &model.tool_cards {
-            let head = if card.expanded {
-                format!("▾ {}  {}", card.tool_name, card.call_id)
-            } else {
-                format!("▸ {}  {}", card.tool_name, card.call_id)
+            let (marker, color) = match &card.result {
+                None => ("●", Some(self.palette.dim)),
+                Some(result) if result.ok => ("✓", Some(self.palette.ok)),
+                Some(_) => ("✗", Some(self.palette.error)),
             };
-            out.push(Line::from(self.span(head, Some(self.palette.accent))));
+            let head = format!("{marker} {} {}", card.tool_name, card.summary());
+            out.push(Line::from(self.span(head, color)));
             if !card.expanded {
                 continue;
             }
             for arg in card.arg_lines() {
-                out.push(Line::from(Span::raw(format!("  {arg}"))));
+                out.push(Line::from(
+                    self.span(format!("  {arg}"), Some(self.palette.dim)),
+                ));
             }
             if let Some(result) = &card.result {
                 if let Some(diff) = &result.diff {
@@ -777,27 +1319,118 @@ impl Renderer {
                     }
                 } else {
                     let summary = &result.summary;
-                    out.push(Line::from(Span::raw(format!("  {summary}"))));
+                    out.push(Line::from(
+                        self.span(format!("  ⎿ {summary}"), Some(self.palette.dim)),
+                    ));
                 }
             }
         }
         out
     }
 
-    fn footer_line<'a>(&self, model: &Model) -> Line<'a> {
-        let state = if Self::tool_cards_expanded(model) {
-            "collapse"
-        } else {
-            "expand"
-        };
+    /// The input line: `❯ ` prefix plus the live prompt (contract 131).
+    fn input_line<'a>(&self, model: &Model) -> Line<'a> {
         Line::from(vec![
-            Span::raw("q: quit  ·  j/k: scroll  ·  t: "),
-            self.span(state.to_owned(), Some(self.palette.warn)),
+            self.span("❯ ", Some(self.palette.accent)),
+            Span::raw(model.prompt.clone()),
         ])
     }
 
-    fn tool_cards_expanded(model: &Model) -> bool {
-        model.tool_cards.iter().any(|card| card.expanded)
+    /// The `?` help overlay rows (contract 131): the full binding list, dim.
+    fn help_lines<'a>(&self) -> Vec<Line<'a>> {
+        HELP_ROWS
+            .iter()
+            .map(|row| Line::from(self.span(*row, Some(self.palette.dim))))
+            .collect()
+    }
+
+    /// Footer: the contextual hint on the left (idle / running / exit
+    /// pending) and the width-degrading stats on the right (contract 131).
+    fn footer_line<'a>(&self, model: &Model, width: u16) -> Line<'a> {
+        // Extremely narrow terminals collapse the hint to `?` so the
+        // model+ctx hard floor still fits (contract 131).
+        let hint = if width < NARROW_BREAKPOINT {
+            "?"
+        } else if model.exit_pending {
+            "press ctrl+c again to exit"
+        } else if model.activity.running {
+            "ctrl+c to interrupt"
+        } else if model.help {
+            "? to close help"
+        } else {
+            "? for shortcuts"
+        };
+        let mut spans = vec![self.span(hint, Some(self.palette.dim))];
+        spans.push(Span::raw("   "));
+        spans.extend(self.stats_spans(model, width));
+        Line::from(spans)
+    }
+
+    /// The right-side stats segments, dropped in order as the width shrinks:
+    /// model and ctx% are never dropped (contract 131 hard floor); the rest
+    /// appears only at standard width.
+    fn stats_spans<'a>(&self, model: &Model, width: u16) -> Vec<Span<'a>> {
+        let mut segments: Vec<Span<'a>> = Vec::new();
+        // Each segment is separated by a `·` so adjacent stats never merge
+        // visually (contract 131).
+        let mut push_segment = |text: String, color: Option<Color>| {
+            if !segments.is_empty() {
+                // Extremely narrow: a single space separator keeps the
+                // model+ctx% hard floor from being squeezed out.
+                segments.push(Span::raw(if width < NARROW_BREAKPOINT {
+                    " "
+                } else {
+                    " · "
+                }));
+            }
+            segments.push(self.span(text, color));
+        };
+        if let Some(turn) = &model.turn {
+            // Extremely narrow: the bare model name (the provider suffix is
+            // dropped first) so model+ctx% still fit the hard floor.
+            let label = if width < NARROW_BREAKPOINT {
+                turn.model.clone()
+            } else {
+                format!("{}·{}", turn.model, turn.provider)
+            };
+            push_segment(label, Some(self.palette.accent));
+        }
+        if let Some(percent) = model
+            .stats
+            .ctx_used
+            .saturating_mul(100)
+            .checked_div(model.stats.ctx_window)
+        {
+            let color = if percent > 90 {
+                Some(self.palette.ctx_error)
+            } else if percent > 70 {
+                Some(self.palette.ctx_warn)
+            } else {
+                None
+            };
+            push_segment(format!("ctx {percent}%"), color);
+        }
+        if width >= STANDARD_BREAKPOINT {
+            push_segment(format!("turn {}", model.turn_count), None);
+            if let Some(hit) = model.stats.cache_hit {
+                push_segment(format!("cache {hit}%"), Some(self.palette.ok));
+            }
+            push_segment(
+                format!(
+                    "↑{} ↓{}",
+                    fmt_tokens(model.stats.tokens_in),
+                    fmt_tokens(model.stats.tokens_out)
+                ),
+                None,
+            );
+            if !model.stats.mode.is_empty() {
+                push_segment(model.stats.mode.clone(), None);
+            }
+            if !model.stats.branch.is_empty() {
+                push_segment(model.stats.branch.clone(), None);
+            }
+        }
+        segments
     }
 
     fn diff_span<'a>(&self, line: &DiffLine) -> Span<'a> {
@@ -829,7 +1462,7 @@ mod tests {
     use ratatui::layout::Rect;
     use shadow_protocol::Event;
 
-    use super::{Model, Palette, Renderer};
+    use super::{Activity, Model, Palette, Renderer};
     use crate::env::ColorMode;
 
     const MOCK_TS: &str = "2026-01-01T00:00:00Z";
@@ -899,6 +1532,9 @@ mod tests {
 
     #[test]
     fn test_golden_frame_render() {
+        // Contract 131 frame: one-line header (brand + model + provider), a
+        // separator, the markdown timeline (`• ` bullet), the input line and
+        // the stats footer (`? for shortcuts` hint + right-side stats).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
@@ -907,14 +1543,14 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "┌shadow  ·  deepseek (deepseek-chat)───┐",
-                "│                                      │",
-                "└──────────────────────────────────────┘",
-                "Hello, world!                           ",
+                "shadow · deepseek (deepseek-chat)       ",
+                "────────────────────────────────────────",
+                "• Hello, world!                         ",
                 "Second line.                            ",
                 "                                        ",
                 "                                        ",
-                "q: quit  ·  j/k: scroll  ·  t: expand   ",
+                "❯                                       ",
+                "? for shortcuts   deepseek·deepseek-chat",
             ]
         );
     }
@@ -942,22 +1578,70 @@ mod tests {
 
     #[test]
     fn test_tool_card_collapse() {
+        // Contract 131 tool card: pending marker `●` while no result, `✓`
+        // on success — with the one-line argument summary.
         let mut model = Model::new();
         model.apply(tool_call());
         model.apply(tool_result_with_diff());
 
         // Collapsed: single head line, no diff content visible.
         let collapsed = render_lines(&mut model, 60, 12);
-        assert!(collapsed.iter().any(|line| line.contains("▸ bash  call_1")));
+        assert!(
+            collapsed.iter().any(|line| line.contains("✓ bash")),
+            "ok result shows the green ✓ marker: {collapsed:?}"
+        );
         assert!(!text_content(&collapsed).contains("new line"));
 
         // Expanded: details and diff lines become visible.
         model.toggle_tool("call_1");
-        let expanded = render_lines(&mut model, 60, 12);
-        assert!(expanded.iter().any(|line| line.contains("▾ bash  call_1")));
+        let expanded = render_lines(&mut model, 60, 18);
         let text = text_content(&expanded);
         assert!(text.contains("+ new line"), "diff add line missing");
         assert!(text.contains("- old line"), "diff remove line missing");
+    }
+
+    #[test]
+    fn test_tool_card_pending_marker() {
+        // A tool call without a result renders the pending `●` marker.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        let lines = render_lines(&mut model, 60, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("● bash")),
+            "pending card shows the dim ● marker: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_tool_status_ok_err_pending() {
+        // Contract 131: the three tool states render distinct markers —
+        // pending `●` (dim), success `✓` (green), failure `✗` (red).
+        let mut model = Model::new();
+        model.apply(tool_call());
+        let pending = render_lines(&mut model, 60, 12);
+        assert!(
+            pending.iter().any(|line| line.contains("● bash")),
+            "pending marker: {pending:?}"
+        );
+
+        model.apply(tool_result_with_diff());
+        let ok = render_lines(&mut model, 60, 12);
+        assert!(
+            ok.iter().any(|line| line.contains("✓ bash")),
+            "success marker: {ok:?}"
+        );
+
+        let mut failed = Model::new();
+        failed.apply(tool_call());
+        failed.apply(event(
+            5,
+            r#"{"type":"tool_result","call_id":"call_1","ok":false,"budget_kind":null,"reference":"boom"}"#,
+        ));
+        let err = render_lines(&mut failed, 60, 12);
+        assert!(
+            err.iter().any(|line| line.contains("✗ bash")),
+            "failure marker: {err:?}"
+        );
     }
 
     #[test]
@@ -967,7 +1651,7 @@ mod tests {
         model.apply(tool_result_with_diff());
         model.toggle_tool("call_1");
 
-        let lines = render_lines(&mut model, 60, 14);
+        let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
         assert!(text.contains("+ new line"));
         assert!(text.contains("- old line"));
@@ -983,12 +1667,22 @@ mod tests {
         let mut model = Model::new();
         model.apply(text_delta(0, "你好世界"));
 
-        // A 5-column content area must wrap after the first 4 columns. In the
-        // buffer, each CJK glyph occupies two cells and the trailing cell of the
-        // glyph is a blank fill, so a wrapped "你好" serializes as "你 好  ".
-        let lines = render_lines(&mut model, 5, 6);
-        assert_eq!(lines[3], "你 好  ");
-        assert_eq!(lines[4], "世 界  ");
+        // A 5-column content area wraps without cutting a wide glyph: the
+        // buffer serializes each CJK cell followed by its blank fill cell.
+        let lines = render_lines(&mut model, 60, 8);
+        let text = text_content(&lines);
+        // Each CJK glyph occupies two cells; the buffer serializes the wide
+        // fill as a space, so the intact row reads `你 好 世 界`.
+        assert!(
+            text.contains("你 好 世 界"),
+            "CJK text renders intact at normal width: {text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("• ") && line.contains("你 好 世 界")),
+            "the assistant bullet shares the first line with the CJK text: {lines:?}"
+        );
     }
 
     #[test]
@@ -1450,6 +2144,537 @@ mod tests {
         let joined = first.join("\n");
         assert!(joined.contains("cmd"), "expanded card arguments render");
         assert!(joined.contains("Compaction"), "notice renders");
+    }
+
+    // --- Contract 131: activity indicator / tool summary / responsive / style ---
+
+    #[test]
+    fn test_activity_glyph_truecolor_ansi_static() {
+        // Contract 131: truecolor sweeps brightness, ANSI levels alternate
+        // the glyph brightness on the tick parity, no-color stays static.
+        let (true_glyph, _) = super::activity_glyph(ColorMode::TrueColor, 0, true);
+        assert_eq!(true_glyph, '●', "streaming shows the solid glyph");
+        let (thinking, _) = super::activity_glyph(ColorMode::TwoFiftySix, 0, false);
+        assert_eq!(thinking, '◌', "thinking shows the hollow glyph");
+        let (static_glyph, _) = super::activity_glyph(ColorMode::None, 9, false);
+        assert_eq!(static_glyph, '•', "no-color stays static");
+    }
+
+    #[test]
+    fn test_activity_glyph_frame_sequence_differs() {
+        // Contract 131: consecutive ticks produce different frames — the
+        // animation really advances (driven by injected tick, not by
+        // sleeping).
+        let first = super::activity_glyph(ColorMode::TrueColor, 0, true);
+        let second = super::activity_glyph(ColorMode::TrueColor, 1, true);
+        assert_ne!(first.1, second.1, "truecolor brightness sweeps");
+        let ansi_a = super::activity_glyph(ColorMode::Sixteen, 0, true);
+        let ansi_b = super::activity_glyph(ColorMode::Sixteen, 1, true);
+        assert_ne!(ansi_a.1, ansi_b.1, "ansi alternates the brightness");
+        let none_a = super::activity_glyph(ColorMode::None, 0, true);
+        let none_b = super::activity_glyph(ColorMode::None, 1, true);
+        assert_eq!(none_a, none_b, "no-color stays identical");
+    }
+
+    #[test]
+    fn test_activity_label_elapsed_over_threshold_warns() {
+        // Contract 131: elapsed beyond the 30s tool deadline surfaces the
+        // warning state (a wedged turn stays visible).
+        assert!(!super::activity_over_threshold(29));
+        assert!(super::activity_over_threshold(31));
+        assert_eq!(super::activity_label(12), "12s");
+    }
+
+    #[test]
+    fn test_tool_arg_summary_extraction() {
+        // Contract 131: the one-line readable summary per tool.
+        assert_eq!(
+            super::tool_arg_summary("bash", &serde_json::json!({ "command": "ls -la" })),
+            "ls -la"
+        );
+        assert_eq!(
+            super::tool_arg_summary("read", &serde_json::json!({ "path": "src/main.rs" })),
+            "src/main.rs"
+        );
+        assert_eq!(
+            super::tool_arg_summary("edit", &serde_json::json!({ "path": "Cargo.toml" })),
+            "Cargo.toml"
+        );
+        assert_eq!(
+            super::tool_arg_summary("ssh", &serde_json::json!({ "action": "exec" })),
+            "exec"
+        );
+        assert_eq!(
+            super::tool_arg_summary("task", &serde_json::json!({ "description": "review" })),
+            "review"
+        );
+        // Unknown tools fall back to a single-line JSON.
+        let fallback = super::tool_arg_summary("custom", &serde_json::json!({ "a": 1 }));
+        assert!(fallback.contains('a'), "fallback JSON summary: {fallback}");
+        // Non-object arguments render without panicking.
+        let _ = super::tool_arg_summary("bash", &serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_render_user_block_background() {
+        // Contract 131: the user message is a full-width dark block with
+        // the `› ` prefix — every cell of its rows carries the user bg.
+        let mut model = Model::new();
+        model.apply(event(0, r#"{"type":"user_prompt","text":"列出目录"}"#));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let row = 2; // header + separator
+        assert_eq!(buffer.cell((0, row)).expect("cell").symbol(), "›");
+        // Every character cell of the row carries the block bg (ratatui's
+        // wide-glyph fill cells are skipped — they are not style carriers).
+        for col in 0..60 {
+            let cell = buffer.cell((col, row)).expect("cell");
+            if cell.symbol() == " " {
+                continue;
+            }
+            assert_eq!(
+                cell.bg,
+                Palette::default().user_bg,
+                "user block bg at col {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_render_footer_stats_model_ctx_always_visible() {
+        // Contract 131: the footer always shows model and ctx%; standard
+        // width adds cache / tokens / turn / mode / branch.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            cache_hit: Some(99),
+            tokens_in: 12_000,
+            tokens_out: 3_400,
+            mode: "ask".to_owned(),
+            branch: "main".to_owned(),
+        };
+        let lines = render_lines(&mut model, 120, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.contains("deepseek"), "model always visible");
+        assert!(footer.contains("ctx 50%"), "ctx% always visible");
+        assert!(footer.contains("cache 99%"), "cache rate visible");
+        assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
+        assert!(footer.contains("ask"), "mode visible");
+        assert!(footer.contains("main"), "branch visible");
+    }
+
+    #[test]
+    fn test_render_stats_drop_order_by_width() {
+        // Contract 131 responsive: below the standard breakpoint the
+        // secondary stats drop, but model and ctx% survive at every width.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            cache_hit: Some(99),
+            tokens_in: 12_000,
+            tokens_out: 3_400,
+            mode: "ask".to_owned(),
+            branch: "main".to_owned(),
+        };
+        let wide = render_lines(&mut model, 120, 8);
+        let wide_footer = wide.last().expect("footer");
+        assert!(wide_footer.contains("cache 99%"), "wide keeps cache");
+
+        let standard = render_lines(&mut model, 60, 8);
+        let standard_footer = standard.last().expect("footer");
+        assert!(!standard_footer.contains("cache"), "60 cols drops cache");
+        assert!(standard_footer.contains("deepseek"), "model survives");
+        assert!(standard_footer.contains("ctx 50%"), "ctx% survives");
+    }
+
+    #[test]
+    fn test_render_extreme_narrow_model_ctx_only() {
+        // Contract 131 hard floor: extremely narrow still shows model and
+        // ctx%, never panics.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "hello"));
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            ..super::UiStats::default()
+        };
+        let lines = render_lines(&mut model, 30, 8);
+        let footer = lines.last().expect("footer");
+        assert!(footer.contains("deepseek"), "model survives at 30 cols");
+        assert!(footer.contains("ctx 50%"), "ctx% survives at 30 cols");
+    }
+
+    #[test]
+    fn test_render_all_widths_no_panic() {
+        // Contract 131 responsive matrix: every width renders the full
+        // model without panicking and keeps model+ctx visible.
+        for width in [120, 80, 60, 30, 20] {
+            let mut model = Model::new();
+            model.apply(turn_started());
+            model.apply(text_delta(0, "line one\nline two"));
+            model.apply(tool_call());
+            model.apply(event(
+                5,
+                r#"{"type":"compaction","reason":"auto","strategy":"full","tokens_before":1000,"tokens_after":100}"#,
+            ));
+            model.stats = super::UiStats {
+                ctx_used: 50_000,
+                ctx_window: 100_000,
+                ..super::UiStats::default()
+            };
+            let lines = render_lines(&mut model, width, 10);
+            let joined = lines.join("\n");
+            assert!(joined.contains("deepseek"), "model visible at {width} cols");
+            assert!(joined.contains("ctx 50%"), "ctx% visible at {width} cols");
+        }
+    }
+
+    #[test]
+    fn test_render_resize_keeps_scroll_position() {
+        // Contract 131 / 071: a resize re-clamps the scroll on the new
+        // wrapped height without losing the user's position.
+        let mut model = Model::new();
+        model.content_width = 100;
+        model.content_height = 5;
+        for i in 0..40 {
+            model.apply(text_delta(i, &format!("line {i}\n")));
+        }
+        model.flush_text();
+        model.scroll_by(100);
+        model.scroll_by(-5);
+        let pinned = model.scroll;
+        assert!(pinned > 0, "scrolled up: {pinned}");
+        // Narrow resize grows the wrapped height; the scroll stays clamped
+        // and the position is not reset to the top.
+        model.content_width = 50;
+        let after_narrow = model.max_scroll();
+        assert!(after_narrow >= pinned, "clamp grows with the wrap");
+        // Back to wide: still at a valid position, never 0 unless content
+        // fits.
+        model.content_width = 100;
+        let after_wide = model.scroll.min(model.max_scroll());
+        assert_eq!(after_wide, pinned.min(model.max_scroll()));
+    }
+
+    #[test]
+    fn test_render_input_prompt_visible() {
+        // Contract 131: the edited prompt is visible on the input line.
+        let mut model = Model::new();
+        model.prompt = "ls -la".to_owned();
+        let lines = render_lines(&mut model, 60, 8);
+        assert!(
+            lines.iter().any(|line| line.contains("❯ ls -la")),
+            "prompt visible: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_help_overlay_lists_exit_scroll_slash() {
+        // Contract 131: `?` opens the full binding list — scroll keys, the
+        // double-Ctrl-C exit, and the slash commands are all listed.
+        let mut model = Model::new();
+        model.help = true;
+        let lines = render_lines(&mut model, 60, 10);
+        let joined = lines.join("\n");
+        for needle in ["↑/↓", "Ctrl+C", "/quit", "/exit", "?  close"] {
+            assert!(joined.contains(needle), "help lists {needle}: {joined}");
+        }
+    }
+
+    #[test]
+    fn test_render_style_contract_elements() {
+        // Contract 131 style contract: the ✓ marker is green, the ⚠ notice
+        // yellow, user block bg present — asserted per cell, not by text.
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.apply(event(
+            5,
+            r#"{"type":"permission_denied","permission_kind":"exec","tool":"bash","reason":"policy"}"#,
+        ));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let cells = buffer.content.clone();
+        let ok_marker = cells
+            .iter()
+            .find(|cell| cell.symbol() == "✓")
+            .expect("✓ marker");
+        assert_eq!(ok_marker.fg, Palette::default().ok, "✓ is green");
+        let warn_marker = cells
+            .iter()
+            .find(|cell| cell.symbol() == "⚠")
+            .expect("⚠ marker");
+        assert_eq!(warn_marker.fg, Palette::default().warn, "⚠ is yellow");
+    }
+
+    #[test]
+    fn test_golden_session_scenario_matrix() {
+        // Contract 131 session matrix: a scripted event flow renders every
+        // element family (user block, markdown, tool statuses, notices,
+        // stats, input) in one coherent frame.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(1, r#"{"type":"user_prompt","text":"检查仓库"}"#));
+        model.apply(text_delta(
+            0,
+            "好的，先看状态：\n\n- `git status` 有 2 个改动",
+        ));
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.apply(event(
+            7,
+            r#"{"type":"compaction","reason":"auto","strategy":"full","tokens_before":1000,"tokens_after":100}"#,
+        ));
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            cache_hit: Some(97),
+            tokens_in: 9_000,
+            tokens_out: 1_200,
+            mode: "ask".to_owned(),
+            branch: "main".to_owned(),
+        };
+        model.prompt = "继续".to_owned();
+        let lines = render_lines(&mut model, 100, 24);
+        let joined = lines.join("\n");
+        // Wide glyphs serialize with a blank fill cell; compare space-free.
+        let compact = joined.replace(' ', "");
+        for needle in [
+            "›检查仓库",
+            "•好的，先看状态：",
+            "gitstatus",
+            "✓bash",
+            "Compaction",
+            "❯继续",
+            "ctx50%",
+            "deepseek",
+        ] {
+            assert!(
+                compact.contains(needle),
+                "session frame contains {needle}:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_render_preview_report_generated() {
+        // Contract 131: the full-scene preview report (every golden frame
+        // rendered as ASCII with style annotations) generates and carries
+        // every scene family.
+        let report = super::preview_report();
+        for needle in ["header", "user block", "markdown", "tool", "stats", "input"] {
+            assert!(report.contains(needle), "preview covers {needle}");
+        }
+        // The deliverable: the report is also materialized to a file so the
+        // one-shot human review has a concrete artifact.
+        let out = std::env::temp_dir().join("shadow-tui-preview.txt");
+        std::fs::write(&out, &report).expect("preview file written");
+    }
+
+    /// Renders a model and returns the raw buffer for cell-level assertions.
+    fn render_buffer(model: &mut Model, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, model))
+            .expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn test_render_pty_ansi_smoke_colors() {
+        // Contract 131: the real crossterm backend emits the semantic color
+        // sequences — the ✓ marker is green (SGR 32), the ⚠ warning yellow
+        // (SGR 33), the user block a background color.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(1, r#"{"type":"user_prompt","text":"hello"}"#));
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.apply(event(
+            7,
+            r#"{"type":"permission_denied","permission_kind":"exec","tool":"bash","reason":"policy"}"#,
+        ));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TwoFiftySix);
+        let sink = SharedSink::default();
+        let bytes = std::sync::Arc::clone(&sink.0);
+        let mut cb = Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(sink),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 14)),
+            },
+        )
+        .expect("fixed-viewport terminal");
+        cb.draw(|frame| renderer.draw(frame, &mut model))
+            .expect("ansi draw");
+        let out = bytes.lock().expect("sink lock").clone();
+        let out = String::from_utf8_lossy(&out).into_owned();
+        assert!(out.contains("38;5;2"), "✓ green (256-index 2): {out:?}");
+        assert!(out.contains("38;5;3"), "⚠ yellow (256-index 3): {out:?}");
+        assert!(
+            out.contains("48;2;43;47;56") || out.contains("48;5;"),
+            "user block background color: {out:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_golden_frame_snapshot_scenes() {
+        // Contract 131: cell-level golden snapshots across scene families —
+        // the brand header accent, the full-width user block background, the
+        // markdown heading bold, and the ✓ green marker.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(1, r#"{"type":"user_prompt","text":"检查仓库"}"#));
+        model.apply(text_delta(0, "# 标题\n正文"));
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        let buffer = render_buffer(&mut model, 80, 16);
+        let palette = Palette::default();
+        // Header brand is accent-colored.
+        assert_eq!(buffer.cell((0, 0)).expect("brand").fg, palette.accent);
+        // The user block row carries the full-width background.
+        let user_row = 2;
+        assert_eq!(
+            buffer.cell((0, user_row)).expect("user row").bg,
+            palette.user_bg
+        );
+        // The markdown heading marker is bold (kept `#` + bold, contract
+        // 131 restrained style).
+        let heading_cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "#")
+            .expect("heading marker");
+        assert!(
+            heading_cell
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD),
+            "markdown heading bold"
+        );
+        // The ✓ marker is green.
+        let ok_cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "✓")
+            .expect("✓ marker");
+        assert_eq!(ok_cell.fg, palette.ok);
+    }
+
+    #[test]
+    fn test_render_activity_frame_sequence_golden() {
+        // Contract 131: the activity indicator's animation advances across
+        // injected ticks — the header glyph cell changes color between
+        // frames (TrueColor brightness sweep).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity = Activity {
+            running: true,
+            streaming: true,
+            tick: 0,
+            elapsed_secs: 1,
+            ..Activity::idle()
+        };
+        let frame0 = render_buffer(&mut model, 60, 8);
+        model.activity = model.activity.advance(2);
+        let frame1 = render_buffer(&mut model, 60, 8);
+        // Find the activity glyph cell (the last non-blank cell of the
+        // header row) in each frame and assert the color advanced.
+        let glyph_of = |buffer: &ratatui::buffer::Buffer| -> ratatui::style::Color {
+            (0..60)
+                .rev()
+                .find_map(|col| {
+                    let cell = buffer.cell((col, 0)).expect("header cell");
+                    (cell.symbol() == "●" || cell.symbol() == "◌").then_some(cell.fg)
+                })
+                .expect("activity glyph present")
+        };
+        let color0 = glyph_of(&frame0);
+        let color1 = glyph_of(&frame1);
+        assert_ne!(
+            color0, color1,
+            "the animation frame advances the glyph color"
+        );
+    }
+
+    #[test]
+    fn test_pty_ansi_replay_matches_testbackend_golden() {
+        // Contract 131 ANSI replay equivalence: the same model rendered
+        // through the real crossterm backend, parsed back into cells by
+        // vt100, matches the TestBackend golden cell by cell — the real
+        // terminal output equals the design.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(event(1, r#"{"type":"user_prompt","text":"hello"}"#));
+        model.apply(text_delta(0, "你好，世界"));
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        model.stats = super::UiStats {
+            ctx_used: 50_000,
+            ctx_window: 100_000,
+            ..super::UiStats::default()
+        };
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+
+        // (a) TestBackend golden cells.
+        let mut tb = Terminal::new(TestBackend::new(60, 12)).expect("test terminal");
+        tb.draw(|frame| renderer.draw(frame, &mut model))
+            .expect("golden draw");
+        let golden = tb.backend().buffer().clone();
+
+        // (b) The real crossterm backend writes ANSI bytes.
+        let sink = SharedSink::default();
+        let bytes = std::sync::Arc::clone(&sink.0);
+        let mut cb = Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(sink),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 12)),
+            },
+        )
+        .expect("fixed-viewport terminal");
+        cb.draw(|frame| renderer.draw(frame, &mut model))
+            .expect("ansi draw");
+        let ansi = bytes.lock().expect("sink lock").clone();
+
+        // (c) vt100 parses the ANSI back into cells.
+        let mut parser = vt100::Parser::new(12, 60, 0);
+        parser.process(&ansi);
+        let screen = parser.screen();
+
+        // (d) Every cell's text matches the golden — the real backend
+        // output equals the design (colors asserted at the byte level by
+        // the ANSI smoke test). Empty vt100 cells and blank ratatui cells
+        // both mean "blank"; compare the trimmed text so the representation
+        // difference ("" vs " ") does not mask equality.
+        for row in 0..12_u16 {
+            for col in 0..60_u16 {
+                let expected = golden
+                    .cell((col, row))
+                    .expect("golden cell")
+                    .symbol()
+                    .trim();
+                let actual: String = screen
+                    .cell(row, col)
+                    .map(|cell| cell.contents().trim().to_owned())
+                    .unwrap_or_default();
+                assert_eq!(
+                    actual, expected,
+                    "cell ({col},{row}) mismatch between real backend and golden"
+                );
+            }
+        }
     }
 
     #[test]

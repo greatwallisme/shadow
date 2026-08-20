@@ -18,9 +18,14 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+chrono = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+pulldown-cmark = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+
+[dev-dependencies]
+vt100 = { workspace = true }
 
 [lints]
 workspace = true

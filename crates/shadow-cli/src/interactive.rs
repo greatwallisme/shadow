@@ -17,7 +17,7 @@ use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
     probe_keyboard_enhancement,
 };
-use shadow_tui::render::{Model, Palette, Renderer};
+use shadow_tui::render::{Activity, Model, Palette, Renderer};
 
 use crate::{err_out, out};
 
@@ -27,17 +27,17 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored) = match build_agent(resume.as_deref(), no_approve, &mut session_id).await
-    {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
+    let (agent, restored, mode) =
+        match build_agent(resume.as_deref(), no_approve, &mut session_id).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
     let context = TermContext::detect();
     match context.mode() {
-        Mode::Tui => run_tui(context, agent, restored, session_id).await,
+        Mode::Tui => run_tui(context, agent, restored, session_id, &mode).await,
         Mode::Plain | Mode::Headless => {
             if !restored.is_empty() {
                 for event in &restored {
@@ -68,7 +68,7 @@ async fn build_agent(
     resume: Option<&str>,
     no_approve: bool,
     session_id: &mut Option<String>,
-) -> Result<(AgentLoop, Vec<shadow_protocol::Event>), String> {
+) -> Result<(AgentLoop, Vec<shadow_protocol::Event>, String), String> {
     let config = crate::run::load_config().ok();
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let model = provider.model().to_owned();
@@ -98,7 +98,7 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&loaded.events),
             summary_path.exists().then_some(summary_path),
         );
-        Ok((agent, loaded.events))
+        Ok((agent, loaded.events, mode.to_owned()))
     } else {
         let store = crate::run::session_store();
         match store.create(&model) {
@@ -109,7 +109,7 @@ async fn build_agent(
                 ));
             }
         }
-        Ok((agent, Vec::new()))
+        Ok((agent, Vec::new(), mode.to_owned()))
     }
 }
 
@@ -119,7 +119,9 @@ async fn run_tui(
     mut agent: AgentLoop,
     restored: Vec<shadow_protocol::Event>,
     session_id: Option<String>,
+    mode: &str,
 ) -> ExitCode {
+    let branch = current_branch();
     let mut model = Model::new();
     for event in restored {
         model.apply(event);
@@ -165,6 +167,8 @@ async fn run_tui(
         shutdown_rx,
         store,
         session_id,
+        mode,
+        &branch,
     )
     .await;
     let _ = guard.restore();
@@ -298,6 +302,10 @@ pub(crate) fn persist_failed_turn(
     clippy::too_many_lines,
     reason = "terminal select loop: one screen of key handling plus the turn driver"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch) into one select loop; grouping them would hide the wiring"
+)]
 async fn event_loop(
     terminal: std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>>,
     agent: &mut AgentLoop,
@@ -306,44 +314,79 @@ async fn event_loop(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     store: Option<shadow_rollout::SessionStore>,
     mut session_id: Option<String>,
+    mode: &str,
+    branch: &str,
 ) -> std::io::Result<()> {
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
     // A blocking reader forwards terminal events to the channel so the async
     // loop can `select!` between keys and the in-flight turn (contract 050).
+    // It polls with a short timeout and exits as soon as the channel closes
+    // (the loop returned) — a plain blocking `read` would keep the tokio
+    // runtime's blocking pool from ever draining on exit (contract 131).
     let _reader = tokio::task::spawn_blocking(move || {
-        while let Ok(event) = crossterm::event::read() {
-            if tx.blocking_send(event).is_err() {
-                break;
+        loop {
+            if !crossterm::event::poll(std::time::Duration::from_millis(200)).unwrap_or(false) {
+                continue;
+            }
+            match crossterm::event::read() {
+                Ok(event) => {
+                    if tx.blocking_send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
     });
     let cancel = agent.cancel_signal();
     let mut prompt = String::new();
+    let mut router = RouterState::default();
+    let mut tokens_out: u64 = 0;
 
     loop {
+        refresh_stats(agent, model, mode, branch, tokens_out);
         terminal.draw(|frame| renderer.draw(frame, model))?;
-        let event = rx.recv().await;
-        let Some(event) = event else { break };
-        match event {
-            Event::Key(key)
-                if key.kind == KeyEventKind::Press
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('c') =>
-            {
-                break;
+        model.prompt.clone_from(&prompt);
+        // The exit confirmation auto-disarms after a few seconds without a
+        // second Ctrl-C (contract 131).
+        let recv = tokio::time::timeout(
+            if router.exit_pending {
+                std::time::Duration::from_secs(3)
+            } else {
+                std::time::Duration::from_hours(1)
+            },
+            rx.recv(),
+        )
+        .await;
+        let event = match recv {
+            Ok(Some(event)) => event,
+            // The reader thread ended: exit the loop.
+            Ok(None) => break,
+            // Timeout: disarm the exit confirmation and keep waiting.
+            Err(_) => {
+                router.exit_pending = false;
+                continue;
             }
-            Event::Key(key)
-                if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) && prompt.is_empty() =>
-            {
-                break;
-            }
-            Event::Key(key) if key.code == KeyCode::Enter => {
-                let text = prompt.trim().to_owned();
+        };
+        // All key routing goes through the pure reducer (contract 131): the
+        // loop is a thin shell that executes the returned action.
+        let action = key_router(&event, &mut router, false, &prompt);
+        match action {
+            UiAction::Scroll(delta) => model.scroll_by(delta),
+            UiAction::Exit => return Ok(()),
+            UiAction::Interrupt | UiAction::None => {}
+            UiAction::HelpToggle => model.help = !model.help,
+            UiAction::Submit(text) => {
+                let text = text.trim().to_owned();
                 prompt.clear();
                 if text.is_empty() {
                     continue;
+                }
+                match classify_submit(&text) {
+                    SubmitOutcome::Quit => return Ok(()),
+                    SubmitOutcome::Prompt => {}
                 }
                 // Slash commands route to the command layer (contract 066):
                 // `/compact` drives the compaction path instead of being
@@ -386,15 +429,28 @@ async fn event_loop(
                 }
                 // Drive the turn in a nested scope: the run future borrows the
                 // agent mutably, and a cancel line interrupts it via the cloned
-                // signal (contract 050).
+                // signal (contract 050). A 100ms tick drives the activity
+                // animation and refreshes the live stats (contract 131).
                 let mut run = Box::pin(agent.run_turn());
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let turn_started = std::time::Instant::now();
+                model.activity = Activity {
+                    running: true,
+                    ..model.activity
+                };
                 loop {
                     terminal.draw(|frame| renderer.draw(frame, model))?;
+                    model.prompt.clone_from(&prompt);
                     tokio::select! {
                         result = &mut run => {
                             // The future has completed: dropping it releases
                             // the mutable borrow so the agent can be reset.
                             drop(run);
+                            model.activity = Activity {
+                                running: false,
+                                ..model.activity
+                            };
                             let events = match result {
                                 Ok(events) => {
                                     if let (Some(store), Some(sid)) = (&store, &session_id)
@@ -421,9 +477,16 @@ async fn event_loop(
                                 }
                             };
                             for event in events {
+                                if let shadow_protocol::EventKind::TextDelta { text, .. } =
+                                    &event.kind
+                                {
+                                    model.activity.streaming = true;
+                                    tokens_out += shadow_core::compaction::estimate_tokens(text);
+                                }
                                 model.apply(event);
                             }
                             model.flush_text();
+                            refresh_stats(agent, model, mode, branch, tokens_out);
                             // A cancelled / failed turn must not poison the next
                             // prompt: reset clears the cancellation so the loop
                             // can keep running (contract 052).
@@ -431,32 +494,181 @@ async fn event_loop(
                             break;
                         }
                         _ = shutdown_rx.changed() => return Ok(()),
+                        _ = ticker.tick() => {
+                            model.activity = model
+                                .activity
+                                .advance(turn_started.elapsed().as_secs());
+                            terminal.draw(|frame| renderer.draw(frame, model))?;
+                        }
                         event = rx.recv() => {
-                            match event {
-                                Some(event) if is_ctrl_c(&event) => {
+                            let Some(event) = event else { return Ok(()) };
+                            let action = key_router(&event, &mut router, true, &prompt);
+                            match action {
+                                UiAction::Interrupt => {
                                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
-                                None => return Ok(()),
+                                UiAction::Exit => return Ok(()),
+                                UiAction::Scroll(delta) => model.scroll_by(delta),
+                                UiAction::HelpToggle => model.help = !model.help,
                                 _ => {}
                             }
                         }
                     }
                 }
             }
-            Event::Key(key) if key.code == KeyCode::Char('j') => model.scroll_by(1),
-            Event::Key(key) if key.code == KeyCode::Char('k') => model.scroll_by(-1),
-            Event::Key(key) if key.code == KeyCode::Backspace => {
+            UiAction::Char(c) => prompt.push(c),
+            UiAction::Backspace => {
                 prompt.pop();
             }
-            Event::Key(key) => {
-                if let KeyCode::Char(c) = key.code {
-                    prompt.push(c);
-                }
-            }
-            _ => {}
         }
     }
     Ok(())
+}
+
+/// The interactive loop's UI actions (contract 131): the single output of
+/// [`key_router`] — the loop only executes the returned action, so key
+/// routing stays a pure, directly testable function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    /// Scroll the timeline by `delta` rows (positive = down).
+    Scroll(i16),
+    /// Exit the interactive session (double Ctrl-C or a quit command).
+    Exit,
+    /// Interrupt the in-flight turn.
+    Interrupt,
+    /// Toggle the `?` help overlay.
+    HelpToggle,
+    /// Submit the composed prompt line.
+    Submit(String),
+    /// Append a character to the prompt.
+    Char(char),
+    /// Remove the last prompt character.
+    Backspace,
+    /// No action (e.g. the first Ctrl-C armed the exit confirmation).
+    None,
+}
+
+/// The Ctrl-C double-press exit state (contract 131): the first press while
+/// idle arms the confirmation, a second press exits, and the loop's timeout
+/// disarms it after a few seconds without a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterState {
+    /// Whether the exit confirmation is armed.
+    pub exit_pending: bool,
+}
+
+/// Routes one key event to an action (pure, contract 131). Ctrl-C
+/// interrupts a running turn and double-presses to exit when idle; ↑/↓ and
+/// PageUp/PageDown scroll; `?` toggles the help overlay; Enter submits the
+/// composed prompt; other printable keys edit it. No vim j/k or invented
+/// bindings — only the mainstream set.
+#[must_use]
+pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt: &str) -> UiAction {
+    match event {
+        Event::Key(_) if is_ctrl_c(event) => {
+            if running {
+                UiAction::Interrupt
+            } else if state.exit_pending {
+                UiAction::Exit
+            } else {
+                state.exit_pending = true;
+                UiAction::None
+            }
+        }
+        Event::Key(key) if key.code == KeyCode::Up => UiAction::Scroll(-1),
+        Event::Key(key) if key.code == KeyCode::Down => UiAction::Scroll(1),
+        Event::Key(key) if key.code == KeyCode::PageUp => UiAction::Scroll(-5),
+        Event::Key(key) if key.code == KeyCode::PageDown => UiAction::Scroll(5),
+        // `?` opens the help only while the prompt is empty; inside a
+        // prompt it is an ordinary character (so `/quit` types intact).
+        Event::Key(key) if key.code == KeyCode::Char('?') && prompt.is_empty() => {
+            state.exit_pending = false;
+            UiAction::HelpToggle
+        }
+        Event::Key(key) if key.code == KeyCode::Enter => {
+            state.exit_pending = false;
+            UiAction::Submit(prompt.to_owned())
+        }
+        Event::Key(key) if key.code == KeyCode::Backspace => {
+            state.exit_pending = false;
+            UiAction::Backspace
+        }
+        Event::Key(key) => {
+            state.exit_pending = false;
+            if let KeyCode::Char(c) = key.code {
+                UiAction::Char(c)
+            } else {
+                UiAction::None
+            }
+        }
+        _ => UiAction::None,
+    }
+}
+
+/// The outcome of a submitted prompt line (contract 131): `/quit` and
+/// `/exit` exit, everything else is a prompt (the `/compact` command keeps
+/// its existing path in the loop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// The submitted line was a quit command.
+    Quit,
+    /// The submitted line is an ordinary prompt.
+    Prompt,
+}
+
+/// Classifies a submitted line as a quit command or a prompt (pure).
+#[must_use]
+pub fn classify_submit(line: &str) -> SubmitOutcome {
+    match line.trim() {
+        "/quit" | "/exit" => SubmitOutcome::Quit,
+        _ => SubmitOutcome::Prompt,
+    }
+}
+
+/// The current git branch short name, or the cwd short name outside a
+/// repository (for the footer stats; never fails).
+fn current_branch() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default()
+        })
+}
+
+/// Pulls the live context stats from the core query surface into the model
+/// (contract 131): ctx usage from the message estimate vs the budget window,
+/// the steady cache hit rate, and the token flow.
+fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str, tokens_out: u64) {
+    let used = shadow_core::compaction::estimate_tokens_messages(agent.messages());
+    let window = agent.context_manager().budget().effective_window;
+    let cache_hit = agent
+        .cache_diagnostics()
+        .steady_state_hit_rate()
+        .map(|rate| (rate * 100.0).round() as u32);
+    let tokens_in: u64 = agent
+        .cache_diagnostics()
+        .records()
+        .iter()
+        .map(|record| record.hit_tokens + record.miss_tokens)
+        .sum();
+    model.stats = shadow_tui::render::UiStats {
+        ctx_used: used,
+        ctx_window: window,
+        cache_hit,
+        tokens_in,
+        tokens_out,
+        mode: mode.to_owned(),
+        branch: branch.to_owned(),
+    };
 }
 
 /// True when `event` is a Ctrl-C press (contract 130): only a genuine key
@@ -482,7 +694,7 @@ mod tests {
     use shadow_core::tools::ToolContext;
     use shadow_tui::render::Model;
 
-    use super::is_ctrl_c;
+    use super::{RouterState, SubmitOutcome, UiAction, classify_submit, is_ctrl_c, key_router};
 
     #[test]
     fn test_ctrl_c_quits_or_interrupts() {
@@ -498,6 +710,186 @@ mod tests {
             KeyModifiers::NONE,
         ));
         assert!(!is_ctrl_c(&plain), "plain c is not an interrupt");
+    }
+
+    // --- Contract 131: key router (pure reducer) ---
+
+    fn key(kind: crossterm::event::KeyEventKind, code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            code, modifiers, kind,
+        ))
+    }
+
+    fn press(code: KeyCode) -> Event {
+        key(
+            crossterm::event::KeyEventKind::Press,
+            code,
+            KeyModifiers::NONE,
+        )
+    }
+
+    fn ctrl_c(kind: crossterm::event::KeyEventKind) -> Event {
+        key(kind, KeyCode::Char('c'), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn test_key_router_arrow_up_down_scroll() {
+        // Contract 131: ↑/↓ and PageUp/PageDown scroll; no vim j/k.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, ""),
+            UiAction::Scroll(-1)
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, ""),
+            UiAction::Scroll(1)
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::PageUp), &mut state, false, ""),
+            UiAction::Scroll(-5)
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::PageDown), &mut state, false, ""),
+            UiAction::Scroll(5)
+        );
+        // j/k produce ordinary characters, not scroll actions.
+        assert_eq!(
+            key_router(&press(KeyCode::Char('j')), &mut state, false, ""),
+            UiAction::Char('j')
+        );
+    }
+
+    #[test]
+    fn test_key_router_ctrl_c_double_exit() {
+        // Contract 131: idle first Ctrl-C arms the exit confirmation, the
+        // second press exits.
+        let mut state = RouterState::default();
+        let first = key_router(
+            &ctrl_c(crossterm::event::KeyEventKind::Press),
+            &mut state,
+            false,
+            "",
+        );
+        assert_eq!(first, UiAction::None, "first press only arms");
+        assert!(state.exit_pending, "confirmation armed");
+        let second = key_router(
+            &ctrl_c(crossterm::event::KeyEventKind::Press),
+            &mut state,
+            false,
+            "",
+        );
+        assert_eq!(second, UiAction::Exit, "second press exits");
+    }
+
+    #[test]
+    fn test_key_router_ctrl_c_timeout_resets() {
+        // Contract 131: the loop's timeout disarms the confirmation — after
+        // it, a Ctrl-C arms again instead of exiting.
+        let mut state = RouterState::default();
+        let _ = key_router(
+            &ctrl_c(crossterm::event::KeyEventKind::Press),
+            &mut state,
+            false,
+            "",
+        );
+        assert!(state.exit_pending);
+        // The loop observed the 3s timeout and disarmed.
+        state.exit_pending = false;
+        let again = key_router(
+            &ctrl_c(crossterm::event::KeyEventKind::Press),
+            &mut state,
+            false,
+            "",
+        );
+        assert_eq!(again, UiAction::None, "a fresh press arms, not exits");
+        assert!(state.exit_pending);
+    }
+
+    #[test]
+    fn test_key_router_ctrl_c_interrupts_running() {
+        // Contract 131: while a turn runs, Ctrl-C interrupts instead of
+        // arming the exit.
+        let mut state = RouterState::default();
+        let action = key_router(
+            &ctrl_c(crossterm::event::KeyEventKind::Press),
+            &mut state,
+            true,
+            "",
+        );
+        assert_eq!(action, UiAction::Interrupt);
+        assert!(!state.exit_pending, "no exit arming while running");
+    }
+
+    #[test]
+    fn test_key_router_slash_quit_exit() {
+        // Contract 131: `/quit` and `/exit` classify as quit commands; any
+        // other line stays a prompt.
+        assert_eq!(classify_submit("/quit"), SubmitOutcome::Quit);
+        assert_eq!(classify_submit("/exit"), SubmitOutcome::Quit);
+        assert_eq!(classify_submit("/compact"), SubmitOutcome::Prompt);
+        assert_eq!(classify_submit("check the repo"), SubmitOutcome::Prompt);
+    }
+
+    #[test]
+    fn test_key_router_question_help_toggle() {
+        // Contract 131: `?` toggles the help overlay only while the prompt
+        // is empty — inside a prompt (e.g. `/quit`) it is an ordinary
+        // character.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Char('?')), &mut state, false, ""),
+            UiAction::HelpToggle
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Char('?')), &mut state, false, "/"),
+            UiAction::Char('?'),
+            "`?` inside a prompt is a plain character"
+        );
+    }
+
+    #[test]
+    fn test_key_router_enter_submits_prompt() {
+        // Contract 131: Enter submits the composed prompt.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, "git diff"),
+            UiAction::Submit("git diff".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_render_single_entry_guard() {
+        // Contract 131 single-entry guard: the interactive production code
+        // renders only through `Renderer::draw`, routes keys only through
+        // `key_router`, and contains no inline key branches (no vim j/k/q
+        // leftovers) and no `#[cfg(test)]` split in the loop region.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source readable");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        // Rendering has a single entry: every draw site (idle loop, turn
+        // loop, animation tick) calls the one `Renderer::draw`.
+        assert!(
+            production.matches("renderer.draw(frame, model)").count() >= 3,
+            "all draw sites go through the single Renderer::draw entry"
+        );
+        assert!(
+            !production.contains("render_widget"),
+            "no inline widget rendering outside Renderer::draw"
+        );
+        // Key routing is the pure reducer only.
+        assert!(
+            production.contains("key_router("),
+            "key routing goes through the reducer"
+        );
+        assert!(
+            !production.contains("KeyCode::Char('j')")
+                && !production.contains("KeyCode::Char('k')")
+                && !production.contains("KeyCode::Char('q')"),
+            "no invented vim bindings remain"
+        );
     }
 
     #[test]

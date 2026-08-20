@@ -1,0 +1,333 @@
+spec: task
+name: "shadow-131-m4-tui-visual-overhaul"
+inherits: project
+tags: [m4, feature, tui, render, visual, responsive, animation, markdown]
+depends:
+  - shadow-010-tui-framework
+  - shadow-011-tui-env-adaptation
+  - shadow-130-m4-tui-keyboard-protocol
+satisfies: [REQ-SHADOW-009]
+estimate: 5d
+---
+
+## 意图
+
+当前 TUI 是极简流式渲染（纯文本 + `* <notice>` + `▸ <tool> <call_id>` 单色行、仅 5 色且大半内容无色、
+输入区不可见、无运行状态反馈、无 markdown、无上下文/缓存/token 用量、无多尺寸适配），与主流 agent
+TUI（pi、claude-code、codex）观感差距大。
+
+本合约做视觉重构：皮/**暗色用户底块角色区分 + markdown 富文本渲染 + 实时 stats 状态栏 + 活动动画 +
+多尺寸响应式**。**用户已拍板的方向性决策（本合约执行，不再开放）**：
+- 退出=连续两次 Ctrl+C（首次中断/确认、二次退出，超时自动取消）+ `/quit` / `/exit`；运行中首次 Ctrl+C=interrupt。
+- 滚动=**↑/↓ 方向键 + PageUp/PageDown**（**移除 j/k**，不引入任何自创键位）。
+- footer 右侧**恒显 model·provider 与上下文已用%**（任意宽度降级也不允许丢这两项）。
+- **不引入 cost 单价/估算**（无 `$` 面）。
+- 测试形状分层：关键逻辑（markdown 渲染 / 动画字形 / 键位路由 / footer 降级）必须是**纯函数或 reducer 被
+  fixture 直接执行**，事件循环只做薄 I/O 壳——这是「测试形状≠生产形状」在本合约的死纪律。
+
+## 已定决策
+
+- **视觉基调（对齐 pi/claude-code 暗色底 + codex 语义色）**：用户消息通栏暗色底块（`› ` 前缀，行宽 pad
+  实现通栏 bg），助手消息 markdown 渲染无背景（首行 `• ` bullet + 续行缩进）。角色区分靠「是否有底」，
+  不靠标签/边框。
+- **markdown 渲染**：TextDelta 流即 markdown 源（source-driven，同 codex）。新增依赖
+  `pulldown-cmark 0.10`（workspace、default-features=false）。块级渲染标题（保留 `#`）/列表/引用/围栏
+  代码块/表格，行内 code→cyan、bold/italic→修饰、link→cyan+下划线；**克制裁式：仅 4 语义色 + dim/bold
+  修饰，防撞终端主题**（codex styles.md 法则）。流式**表格 holdback**：表格 block 未结束前不上屏，避免
+  折坏的半表（对齐 codex streaming/table_holdback）。
+- **流式渲染策略（防性能/结构回归）**：已提交的历史块渲染为行并**缓存**（对齐 071 行缓存纪律——只对
+  未提交的流式尾部做增量 markdown 解析，绝不每帧对全量文本重解析）；TextDelta 按块追加进 md 源缓冲，
+  尾部解析结果并入已缓存行序列。
+- **工具卡**：三态状态符 `●`(无结果/进行) / `✓`(成功·绿) / `✗`(失败·红) + 工具名 + **单行可读摘要**
+  （按工具名提取：bash→command 参数、read/grep/glob→path、edit/write→path、ssh→action，fallback 单行
+  JSON）+ 输出 `⎿` 缩进（dim）+ diff 双色保留。
+- **通知分级**：`·`(信息) / `⚠`(警告·黄) / `✖`(错误·红) / `ⓘ`(安全提示·青)。
+- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`◌ working / ● streaming` + 秒数）。
+- **footer**：左侧情境提示——空闲 `? for shortcuts`、运行 `⌃C to interrupt`、待退出 `press ^C again to exit`；
+  右侧 stats（按宽降级）：`model·provider`(恒显) + `ctx {n}%`(必显, >70 黄 >90 红) + `cache {n}%` +
+  `↑{in} ↓{out}` + `turn{N}` + `{mode}` + `{branch}`。
+- **输入区可见**：`❯ {prompt}`（prompt 由 interactive 每帧同步进 Model），边框/状态不引入自创色。
+- **既有渲染契约保留（不可推翻）**：`TextBuffer`（5000 行上限/行字符 cap/开行语义）、`MAX_TOOL_CARDS=200`
+  与 eviction、`wrapped_height` 按(宽,高)缓存与 `invalidate_wrapped_height` 总调用纪律、071/052 结构守卫
+  （`test_render_cache_invalidated_on_all_mutation_sites` 等）**全部原样保留**——本合约只在 Model 现有
+  结构上**增字段与改渲染投影**，不重写数据容器；CJK 宽字符/滚动 clamp/eviction/PTY 既有测试原样通过。
+- **Palette 扩展（精确字段）**：保留既有 5 字段（accent/warn/error/add/remove）不变，新增
+  `user_bg: Color`（用户消息底块）、`ok: Color`（工具成功 ✓）、`dim`（次要/快捷键提示，用 `Color::DarkGray`
+  或等价）、`ctx_warn: Color` / `ctx_error: Color`（ctx% >70/>90 阈值色）；`Default` 保持真色/256 兼容色值。
+- **活动动画**：idle 100ms 重绘循环（仅 turn 进行中启用）；`activity_glyph(color_mode, tick, streaming)`
+  **纯函数**——TrueColor=亮度扫波、256/16=`●`↔`◦`600ms、None=静态 `•`；`activity_label(elapsed)` 纯函数、
+  elapsed > 默认工具期限(30s) 变黄（网络中断/卡死可感知，配既有 run/tool 期限兜底）。
+- **权限等待高亮**：`PermissionRequest` → activity=waiting（footer/输入区高亮「正在等待批准」，非阻塞）。
+- **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, 内容限宽居中) / 标准(80-119,
+  全量) / 窄(40-79, 丢 cache→↓→branch, 保 ctx%+model+turn) / 极窄(<40, 仅 model·ctx%)；`CHROME_ROWS` 固定
+  4 改按高度动态（极矮<8 隐藏工具区/输入区）；SIGWINCH 重排**不丢内容**（scroll 在新宽度 wrapped-height
+  上重建 clamp、follow 姿态保持，071 缓存按(宽,高)失效已就绪）；0 宽/0 高不 panic。
+- **stats 数据面（全部经 core 查询，不改 protocol/034）**：ctx 已用=`estimate_tokens_messages(messages)`、
+  窗口=`budget().effective_window`；cache=`cache_diagnostics().steady_state_hit_rate()`；↑tokens=诊断累计
+  hit+miss（prompt=hit+miss 精确）；↓tokens=TextDelta 累计估算；turn=`next_turn_id()`；model/provider=
+  TurnInfo；mode=CLI 变量；branch=本地 git（非 git 回退 cwd 短名）。
+- **观感规格（样式契约，自动化验证的唯一真源）**：每个 UI 元素有精确的语义色/修饰规格，测试逐 cell
+  断言——用户底块 `bg=user_bg` 且通栏；`✓` 绿；`✗` 红；`●`(进行) dim；`⚠` 黄；`✖` 红；`ⓘ` 青；
+  ctx%>70 黄、>90 红；header brand 与 model 恒显色；次要/快捷键提示 dim；markdown code cyan、
+  bold/italic 修饰、link cyan+下划线、代码块 dim、引用绿。**观感=可断言的样式契约**，不依赖肉眼。
+- **Golden 帧快照（全 buffer 级，自动化）**：多场景（用户+助手 md+工具三态+通知+stats+输入区）× 多尺寸
+  （120/80/60/30/极窄）× 关键帧序列（activity tick 0..N）的**完整 cell 快照**（字符+fg/bg/modifier 矩阵）
+  作为 golden 断言集——不仅是"含某文本"子串，而是整帧字符与样式精确匹配（现有
+  test_golden_frame_render 升级为快照集）。
+- **会话级 golden 矩阵（穷举真实路径，逐帧锁死）**：golden 不是一两个静态场景，而是**脚本化真实会话
+  事件流**——prompt 提交 → 流式增量 → 工具调用 → 工具结果(成功/失败/落盘) → 通知五级 → 压缩 → 错误 →
+  子代理 → 权限请求 → 退出确认 → 帮助 → 动画 tick 帧 → resize → 极窄屏——**每个事件后的每一帧**都是
+  完整 cell golden。用户实际看到的任何画面必为该矩阵某场景的实例；矩阵外画面=测试缺口，立即补场景。
+- **全场景渲染预览（一次性人工核对交付物）**：实现交付时生成渲染预览报告——golden 矩阵全部场景帧经
+  TestBackend 输出为完整 ASCII 渲染（带样式标注），一次展示核对；任何不符即修复并把该帧加入 golden
+  场景（问题自动成为测试，用户无需描述——指出区域即可，实现方负责描述/修复/锁死）。预览文件生成
+  本身有自动化断言（文件存在且与 golden 帧一致）。
+- **PTY 端到端自动化会话（替代人工验收，不允许留给用户）**：以 openpty/伪终端 spawn 真实 `shadow` 子进程，
+  脚本喂键（提交 prompt、⌃C 双按、方向键滚动、`/quit`），抓取 ANSI 字节流断言：用户底块颜色序列、✓ 绿
+  工具卡、状态栏 stats、动画帧推进都在真实 crossterm 后端下出现；断言失败即测试失败。**观感验证全自动化，
+  无手工步骤**。
+- **同一条渲染/键路由入口（防测试-生产分叉）**：渲染只有 `Renderer::draw` 一个入口——interactive 每帧
+  与全部测试调用同一函数（TestBackend 与 CrosstermBackend 共享同一 cell 源，ratatui 保证两后端 cell
+  一致性）；键路由只有 `key_router(event, ui_state) -> Action` 纯 reducer——事件循环无内联键分支。
+  **结构守卫**（family guard 先例）断言：interactive 生产代码无第二渲染调用、无内联键分支、渲染/路由
+  区域无 `#[cfg(test)]` 分叉——守卫必红即回归。
+- **ANSI 回放等价（铁证，杜绝「测试过但实际不符」）**：对同一 Model 场景，三步证明——
+  (a) `TestBackend` 渲染得 golden cell 矩阵（字符+fg/bg/modifier）；
+  (b) `CrosstermBackend` 渲染同一 Model 得 ANSI 字节流；
+  (c) `vt100`（dev-dependency，仅测试）把 ANSI 字节**解析回 cell 矩阵**；
+  (d) 断言 (a)==(c) **逐 cell 相等**——真实终端后端所见与测试 golden 数学化一致。
+  新增 `vt100` 到 shadow-tui dev-dependencies（仅测试用，不进生产依赖树）。
+- **测试形状分层（死纪律）**：
+  1) 纯函数直测：markdown→styled lines、`activity_glyph` 三模式+帧序列（tick 0..N 输出第 k 帧字形，不等
+     真实时间）、**键位路由 reducer**（真实 crossterm `KeyEvent` 构造喂入；Ctrl+C 双按状态机含超时取消、
+     /quit、/exit、↑↓/PgUp/PgDn、?帮助、⌃C 中断）、工具摘要/三态推导、footer 降级决策
+     （`(width, stats) -> 段`）。
+  2) TestBackend 渲染层：样式契约逐 cell 断言 + 多尺寸矩阵 + golden 帧快照集（含动画帧序列）＋用户底块/
+     工具三态/输入区/stats 注入/markdown 上屏/表格 holdback/跨尺寸 resize 不丢 scroll。
+  3) PTY/ANSI 边界：CrosstermBackend→字节缓冲→ANSI 颜色序列断言（每种语义色 escape 正确）＋
+     **ANSI 回放等价**（vt100 解析回 cell 与 TestBackend golden 逐 cell 相等）。
+  4) **端到端 PTY 会话（上述独立条目）**：真实子进程+脚本键+ANSI 断言，替代任何人工验收。
+<!-- lint-ack: decision-coverage — 「测试形状分层（死纪律）」是工程治理决策而非用户可见行为：其落实由各层测试形状本身（纯函数 fixture / reducer 直测 / 单入口守卫 / ANSI 回放）互相验证，无独立行为场景 -->
+
+## 边界
+
+### 允许修改
+- crates/shadow-tui/src/render/mod.rs（Model/Palette/Renderer 重构）
+- crates/shadow-tui/src/render/markdown.rs（新增：pulldown-cmark 渲染 + 表格 holdback）
+- crates/shadow-tui/src/render/diff.rs（保留，视觉升级）
+- crates/shadow-tui/src/lib.rs（re-export 适配）
+- crates/shadow-cli/src/interactive.rs（键位路由 reducers/重绘循环/stats 拉取/prompt 同步/退出状态机；
+  `/quit` `/exit` 走现有 slash 命令分支——`/compact` 先例（事件循环内 `text == "/compact"` 分支），
+  同一层处理，不改协议词汇）
+- Cargo.toml + crates/shadow-tui/Cargo.toml（workspace 增 pulldown-cmark 0.10, default-features=false）
+- specs/shadow-131-*.spec.md（本合约自身）、相关测试
+
+### 禁止做
+- 不允许改 shadow-protocol EventKind / 会话 schema（contract 034 冻结；stats 只能经 core 查询）
+- 不允许引入 cost 单价/估算（无 `$` 面）
+- 不允许保留或新造自创键位（q 退出/j-k 滚动/t 展开等）；滚动只用 ↑/↓+PageUp/PageDown，退出只用
+  ⌃C 双按+/quit+/exit，帮助只用 `?`
+- 不允许事件循环里内联业务决策（键位路由必须是 reducer 纯函数被直测；循环只是「读事件→喂 reducer→
+  执行 Action→重绘」薄壳）
+- 不允许动画测试 sleep 真实时间（测 reducer/glyph 帧序列 + 注入时钟）
+- 不允许固定 CHROME_ROWS 导致极矮屏空窗（高度动态）
+- 不允许响应式降级丢 model 或 ctx%（任何宽度必显）
+- 不允许管线输出语义改变（`shadow run` headless/JSON 路径不受影响；本合约只动 interactive TUI）
+- 不允许把观感验证留给人工（样式契约 + golden 快照 + PTY 会话全自动化；无手工验收步骤）
+- 不允许样式断言用「含文本」糊弄（必须是样式契约逐 cell 或整帧 golden 精确断言）
+
+## 完成条件
+
+### Rule: markdown-rendered — 助手消息 markdown 富文本渲染
+场景: 块级语法渲染
+  测试: test_markdown_block_heading_bold_code_blockquote
+  当 解析含标题/粗体/围栏代码块/引用的 md（纯函数 `render_markdown`）
+  那么 产出结构正确的 styled lines：标题保留 `#` 且 bold、粗体 bold、行内码 cyan、代码块整体 dim、
+      引用绿色前缀（fixture 直接执行，不依赖真实终端）
+
+场景: 行内语法渲染
+  测试: test_markdown_inline_code_link_em
+  当 解析含行内码/链接/斜体的 md
+  那么 行内码 cyan、链接 cyan+下划线、斜体 italic（克制 4 语义色 + 修饰）
+
+场景: 流式表格 holdback
+  测试: test_markdown_table_holdback_unclosed_off_screen
+  假设 表格 block 尚未结束（流式中途截断）
+  当 渲染该帧
+  那么 表格行不上屏（避免半表）——表格换行后完整上屏（对齐 codex table_holdback）
+
+### Rule: activity-indicator — 思考/输出可见与动画可测
+场景: 三色级字形
+  测试: test_activity_glyph_truecolor_ansi_static
+  当 以 TrueColor/Ansi256/None 三种 color_mode 调 `activity_glyph`
+  那么 TrueColor 返回亮度扫波 span、256/16 交替 `●`/`◦`、None 返回静态 `•`（纯函数断言）
+
+场景: 动画帧序列（不等真实时间）
+  测试: test_activity_glyph_frame_sequence_differs
+  当 连续 tick 0..N
+  那么 相邻帧字形/样式至少一次不同（动画真实推进；以注入 tick 驱动，非 sleep）
+
+场景: 超时可感知
+  测试:
+    过滤: test_activity_label_elapsed_over_threshold_warns
+    层级: 单元
+  当 elapsed 越过默认工具期限阈值(30s)
+  那么 指示进入告警色（网络中断/卡死可感知的视觉信号）
+
+### Rule: key-router — 键位路由为纯 reducer
+场景: 方向键滚动
+  测试: test_key_router_arrow_up_down_scroll
+  当 ↑/↓ 键入（reducer 输入）
+  那么 产生 Scroll(±1) Action（PageUp/PageDown 产生 Scroll(±N)）
+
+场景: Ctrl+C 双按退出与中断
+  测试:
+    过滤: test_key_router_ctrl_c_double_exit
+    层级: 单元
+  假设 空闲态
+  当 首次 ⌃C
+  那么 进入 Exiting 状态（footer 显示 press ^C again），再按一次 → Exit
+  并且 超时后自动回 Idle（reducer 推进，不 sleep）
+
+场景: 运行中 ⌃C 中断
+  测试: test_key_router_ctrl_c_interrupts_running
+  假设 turn 进行中
+  当 ⌃C
+  那么 产生 Interrupt Action（取消信号，不退出）
+
+场景: 斜杠命令退出
+  测试: test_key_router_slash_quit_exit
+  当 输入 `/quit` 或 `/exit` 提交（slash 层）
+  那么 产生 Exit Action（`/compact` 等其它斜杠不受影响）
+
+场景: 帮助开关
+  测试: test_key_router_question_help_toggle
+  当 键入 `?`
+  那么 帮助总览开/关切换（reducer 状态翻转）
+
+场景: 帮助内容完整
+  测试: test_render_help_overlay_lists_exit_scroll_slash
+  当 打开帮助总览（ShortcutOverlay 形态：整行 dim、单列）
+  那么 包含完整键位清单：`↑/↓` 滚动、`PageUp/PageDown` 翻页、`Ctrl+C` 中断运行/双按退出、
+      `/quit` `/exit` 退出、`/compact`、`?` 关闭帮助（用户可据此完成全部操作，无隐藏键位）
+
+### Rule: tool-cards — 工具三态与单行摘要
+场景: 三态状态符
+  测试: test_render_tool_status_ok_err_pending
+  当 分别注入无 result / ok / !ok 的 ToolCard
+  那么 渲染为 `●`(dim) / `✓`(绿) / `✗`(红) 状态符（帧断言）
+
+场景: 单行可读摘要
+  测试:
+    过滤: test_tool_arg_summary_extraction
+    层级: 单元
+  当 对各工具参数构造卡
+  那么 bash→command 字段、read/grep/glob→path、edit/write→path、ssh→action；
+      未知/非法→单行 JSON fallback（纯函数断言）
+
+### Rule: user-block — 用户消息暗色底块
+场景: 通栏底部与前缀
+  测试: test_render_user_block_background
+  当 UserPrompt 事件入 Model 后渲染
+  那么 首行 `› ` 前缀 + 行宽 pad 的暗色 bg（TextBackend buffer 断言该行存在 bg 样式、其余内容不受影响）
+
+### Rule: footer-stats — 实时 stats 与最低保真
+场景: model 与 ctx% 恒显
+  测试: test_render_footer_stats_model_ctx_always_visible
+  假设 注入 (ctx, cache, tokens, turn, mode, branch) stats（ctx 经 `estimate_tokens_messages` /
+      `budget().effective_window`、cache 经 `steady_state_hit_rate`、↑tokens 为诊断 `hit+miss` 和 < W
+      、↓ 为 TextDelta 累计、turn 经 `next_turn_id`、mode 与 branch 由 CLI 注入）
+  当 标准宽度渲染
+  那么 footer 显示 model·provider 与 ctx%＋cache/↑↓/turn/mode/branch（右段 stats）
+
+场景: 窄屏降级顺序
+  测试: test_render_stats_drop_order_by_width
+  当 宽度 120→80→60→30 逐个渲染
+  那么 依次丢弃 cache→↓→branch（40 界后仅 turn/mode/ctx%/model），**model 与 ctx% 始终可见**；
+      每宽不 panic（响应式矩阵）
+
+场景: 极窄只剩必显
+  测试: test_render_extreme_narrow_model_ctx_only
+  当 极窄(<40)渲染
+  那么 footer 仅剩 model·ctx% 且输入区前缀压缩、不丢内容、不 panic
+
+场景: 全宽度矩阵不 panic
+  测试: test_render_all_widths_no_panic
+  当 120/80/60/30/极窄各渲染含消息+工具+通知的 Model
+  那么 全部不 panic 且每帧含 model 与 ctx%
+
+### Rule: resize-keep — SIGWINCH 重排不丢内容
+场景: 跨尺寸滚动保持
+  测试: test_render_resize_keeps_scroll_position
+  假设 长文本手工上滚到 p
+  当 宽度 100→50→100 变更
+  那么 scroll 在新宽度 wrapped-height 上重建 clamp、follow 姿态保持、可视文本不重置到顶（071 缓存按
+      (宽,高)失效复用）
+
+### Rule: input-visible — 输入区可见
+场景: prompt 渲染
+  测试: test_render_input_prompt_visible
+  假设 model.prompt = "ls -la"
+  当 渲染
+  那么 出现 `❯ ls -la` 输入行（挂在 footer 上方；空 prompt 仍显示 `❯ `）
+
+### Rule: ansi-smoke — 真实终端边界
+场景: PTY ANSI 输出含颜色
+  测试: test_render_pty_ansi_smoke_colors
+  当 经 CrosstermBackend 渲染含用户块/工具✓/警告通知的帧到字节缓冲
+  那么 字节含 ANSI 颜色序列（用户底块 bg、✓ 绿、⚠ 黄）与文本（`test_pty_end_to_end_render` 形态）
+
+### Rule: golden-visual — 观感全自动化（无人工验收）
+场景: 整帧 golden 快照
+  测试: test_render_golden_frame_snapshot_scenes
+  当 以多场景（用户+助手 md+工具三态+通知+stats+输入区）× 多尺寸（120/80/60/30/极窄）渲染
+  那么 每帧完整 cell 快照（字符+fg/bg/modifier 矩阵）与 golden 精确一致（非子串断言）
+
+场景: 样式契约逐元素
+  测试: test_render_style_contract_elements
+  当 渲染含全部 UI 元素的帧
+  那么 按观感规格逐 cell 断言：用户底块 bg=user_bg、✓ 绿、✗ 红、● 进行 dim、⚠ 黄、ⓘ 青、
+      ctx%>70 黄 >90 红、header brand、快捷键 dim、md code cyan/bold/italic/link 修饰
+      （样式契约=唯一真源，断言失败即测试失败）
+
+场景: 动画帧序列 golden
+  测试: test_render_activity_frame_sequence_golden
+  当 以注入 tick 0..N 渲染活动指示帧
+  那么 帧序列快照呈现推进（TrueColor 亮度波 / ANSI ●↔◦ 交替 / None 静态），与 golden 序列一致
+      （观感与节奏自动化断言，不 sleep 真实时间）
+
+场景: PTY 端到端会话（真实子进程）
+  测试:
+    过滤: test_pty_e2e_session_scripted_keys
+    层级: 集成
+  当 以伪终端 spawn 真实 `shadow` 子进程并脚本喂键（提交 prompt / ⌃C 双按 / ↑↓ 滚动 / `/quit`）
+  那么 抓取的 ANSI 输出断言：用户底块颜色序列、工具✓ 绿卡、状态栏 stats、动画帧推进、双按退出路径
+      ——全部在真实 crossterm 后端下出现；断言失败即测试失败（替代人工验收）
+
+场景: 单入口守卫（渲染/键路由无分叉）
+  测试: test_render_single_entry_guard
+  当 扫描 interactive 与 render 生产源码
+  那么 渲染仅经 `Renderer::draw` 单入口、键路由仅经 `key_router` reducer（无内联键分支）、
+      渲染/路由区域无 `#[cfg(test)]` 生产分叉——守卫必红即回归（family guard 先例）
+
+场景: 会话级 golden 矩阵（穷举真实路径）
+  测试:
+    过滤: test_golden_session_scenario_matrix
+    层级: 集成
+  当 按脚本事件流推进 Model（prompt→流式→工具调用→结果成功/失败/落盘→通知五级→压缩→错误→子代理→
+      权限请求→退出确认→帮助→动画 tick 帧→resize→极窄屏）
+  那么 每个事件后每一帧均与 golden 逐 cell 相等（字符+fg/bg/modifier）——用户可见画面全集被锁定，
+      矩阵外画面=测试缺口
+
+场景: 全场景渲染预览生成
+  测试: test_render_preview_report_generated
+  当 生成渲染预览报告（golden 矩阵全部场景帧经 TestBackend 输出 ASCII 渲染 + 样式标注）
+  那么 预览文件存在且与对应 golden 帧一致（一次性人工核对交付物有自动化存在性断言；
+      任何不符 → 修复 + 该帧入 golden 场景，无需用户描述问题）
+
+场景: ANSI 回放等价（真实后端 == 测试 golden）
+  测试: test_pty_ansi_replay_matches_testbackend_golden
+  当 同一 Model 场景分别经 TestBackend（golden cell 矩阵）与 CrosstermBackend（ANSI 字节流，
+      再由 `vt100` 解析回 cell 矩阵）
+  那么 两 cell 矩阵逐 cell 相等（字符+fg/bg/modifier）——真实终端后端所见与测试 golden 数学化一致，
+      杜绝「测试通过但实际运行与设计不符」
