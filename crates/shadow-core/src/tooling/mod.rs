@@ -211,24 +211,36 @@ pub fn spawn_child_capped(
 /// future being dropped (tool timeout) is the backstop: the guard's Drop
 /// group-kills, `kill_on_drop` kills the direct child.
 ///
-/// Deadline authority and the reap reserve (contract 127 R8): the collector
-/// reserves `REAP_RESERVE` off the caller's deadline and spends the rest on
-/// the drain, so the inner deadline fires BEFORE an outer wrapper with the
-/// same budget (e.g. the orchestrator's `tokio::time::timeout(ctx.timeout,
-/// ...)`) drops this future — the graceful partial-output path stays
-/// reachable in production instead of being preempted. The same deadline
-/// also bounds the post-EOF reap: a daemonized command that closes its own
-/// stdio reaches EOF immediately while the process keeps running, so an
-/// unbounded `wait()` would silently stretch the collection past every
-/// advertised bound; a reap past the deadline reports `timed_out`.
+/// The drain deadline a caller anchors BEFORE spawning the child (contract
+/// 133): the caller's run deadline minus the reap reserve. Anchoring before
+/// the spawn is what makes the reserve hold — spawn latency (measured
+/// ~78 ms on this host against a 50 ms reserve) must not eat it, or an
+/// outer wrapper with the same budget preempts the graceful path.
+#[must_use]
+pub fn drain_deadline(run_timeout: std::time::Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + run_timeout.saturating_sub(reap_reserve(run_timeout))
+}
+
+/// Deadline authority and the reap reserve (contract 127 R8 / 133): the
+/// CALLER computes the absolute drain deadline (`drain_deadline`) before
+/// spawning and passes it in, so the inner deadline fires BEFORE an outer
+/// wrapper with the same budget (e.g. the orchestrator's
+/// `tokio::time::timeout(ctx.timeout, ...)`) drops this future — the
+/// graceful partial-output path stays reachable in production instead of
+/// being preempted, on any machine and regardless of spawn latency. The
+/// same deadline also bounds the post-EOF reap: a daemonized command that
+/// closes its own stdio reaches EOF immediately while the process keeps
+/// running, so an unbounded `wait()` would silently stretch the collection
+/// past every advertised bound; a reap past the deadline reports
+/// `timed_out`. `run_timeout` still sizes the post-cap grace
+/// (`min(POST_CAP_GRACE, run_timeout)`).
 pub async fn collect_child_output(
     child: &mut tokio::process::Child,
+    deadline: tokio::time::Instant,
     run_timeout: std::time::Duration,
 ) -> ChildOutput {
     use tokio::io::AsyncReadExt;
 
-    let deadline =
-        tokio::time::Instant::now() + run_timeout.saturating_sub(reap_reserve(run_timeout));
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut out = Vec::new();
@@ -1319,6 +1331,11 @@ async fn local_shell(
     cwd: &Path,
     run_timeout: std::time::Duration,
 ) -> Result<ChildOutput, ToolError> {
+    // The drain deadline is anchored BEFORE the spawn (contract 133): the
+    // reap reserve must also cover spawn latency, or an outer wrapper with
+    // the same budget (`tokio::time::timeout(ctx.timeout, ...)`) preempts
+    // the graceful path — the spawn-latency race the 133 regression pins.
+    let deadline = drain_deadline(run_timeout);
     let mut command_builder = tokio::process::Command::new("sh");
     command_builder
         .arg("-c")
@@ -1335,7 +1352,7 @@ async fn local_shell(
     // trigger is a deadline abort (cap-latch alone no longer kills,
     // contract 127). Disarmed on a natural end.
     let mut guard = child.id().map(ProcessGroupGuard::new);
-    let collected = Box::pin(collect_child_output(&mut child, run_timeout)).await;
+    let collected = Box::pin(collect_child_output(&mut child, deadline, run_timeout)).await;
     if collected.timed_out {
         // The run deadline fired mid-drain: the guard (still armed)
         // group-kills the shell and every grandchild on drop, then the
@@ -1636,6 +1653,17 @@ mod tests {
         (guard.path().to_path_buf(), guard)
     }
 
+    /// Kills stale probe-token processes left by a previously crashed run
+    /// (contract 133 leak hygiene): a failed run can orphan its `sleep` /
+    /// `yes` probe before the group kill lands, and the next run's `pgrep`
+    /// assertion would match the stale process. Best effort — no match is
+    /// not an error (pkill exits 1).
+    fn kill_stale_probe(token: &str) {
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f", token])
+            .status();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_local_shell_output_capped() {
@@ -1768,6 +1796,7 @@ mod tests {
         let mut child = super::spawn_child_capped(&mut command).expect("spawns");
         let collected = Box::pin(super::collect_child_output(
             &mut child,
+            super::drain_deadline(std::time::Duration::from_secs(10)),
             std::time::Duration::from_secs(10),
         ))
         .await;
@@ -1812,6 +1841,7 @@ mod tests {
         let started = std::time::Instant::now();
         let collected = Box::pin(super::collect_child_output(
             &mut child,
+            super::drain_deadline(std::time::Duration::from_millis(300)),
             std::time::Duration::from_millis(300),
         ))
         .await;
@@ -1834,6 +1864,79 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn test_collect_child_output_deadline_anchored_before_spawn() {
+        // Contract 133 regression: the drain deadline is ABSOLUTE, anchored
+        // by the caller before the spawn — a slow spawn must not push it
+        // past an outer wrapper with the same budget (measured ~78 ms spawn
+        // on this host against a 50 ms reserve lost the race). A past
+        // deadline aborts immediately; a future one fires at its own
+        // moment, not at collect-start + timeout.
+        let (dir, _guard) = temp_dir();
+        // (1) A deadline already in the past: the collection aborts as soon
+        // as it starts — no drain wait — regardless of spawn latency.
+        let past = tokio::time::Instant::now() - std::time::Duration::from_millis(1);
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 3719")
+            .current_dir(&dir)
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = super::spawn_child_capped(&mut command).expect("spawns");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let started = std::time::Instant::now();
+        let collected = Box::pin(super::collect_child_output(
+            &mut child,
+            past,
+            std::time::Duration::from_millis(200),
+        ))
+        .await;
+        assert!(collected.timed_out, "a past deadline aborts immediately");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "the past deadline must not wait out a drain window: {:?}",
+            started.elapsed()
+        );
+        let pgid = child.id().expect("spawned child carries a pid");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pgid}")])
+            .status();
+        let _ = child.wait().await;
+
+        // (2) A future deadline anchored BEFORE the injected 80 ms delay:
+        // the collection returns at the anchored moment (~150 ms - 80 ms
+        // delay), not at collect-start + 150 ms (the old anchor — the race).
+        let deadline = super::drain_deadline(std::time::Duration::from_millis(200));
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 3719")
+            .current_dir(&dir)
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = super::spawn_child_capped(&mut command).expect("spawns");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let started = std::time::Instant::now();
+        let collected = Box::pin(super::collect_child_output(
+            &mut child,
+            deadline,
+            std::time::Duration::from_millis(200),
+        ))
+        .await;
+        assert!(collected.timed_out, "the anchored deadline must fire");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(140),
+            "the deadline must not move with the spawn delay: {:?}",
+            started.elapsed()
+        );
+        let pgid = child.id().expect("spawned child carries a pid");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pgid}")])
+            .status();
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
     async fn test_collect_child_output_post_cap_grace_kills_immortal() {
         // An immortal producer (`yes`) under a generous 10 s deadline: the
         // cap latches buffering, the drain runs to EOF — but EOF never
@@ -1853,6 +1956,7 @@ mod tests {
         let started = std::time::Instant::now();
         let collected = Box::pin(super::collect_child_output(
             &mut child,
+            super::drain_deadline(std::time::Duration::from_secs(10)),
             std::time::Duration::from_secs(10),
         ))
         .await;
@@ -1922,6 +2026,7 @@ mod tests {
         // the outcome carries the truncation marker instead of the outer
         // drop's bare "tool timed out", and the group kill still reaps
         // the streamer.
+        kill_stale_probe("127auth-tk");
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         ctx.timeout = std::time::Duration::from_millis(500);
@@ -2340,9 +2445,16 @@ mod tests {
         // graceful inner deadline wins over the outer drop: the outcome is
         // the tool's error output (not the outer "tool timed out"), and the
         // group kill still reaches the grandchild.
+        kill_stale_probe("sleep 3719");
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
-        ctx.timeout = std::time::Duration::from_millis(200);
+        // The budget must clear the host's spawn latency (measured 60-200 ms
+        // on this machine): the spawn blocks the async worker, so the inner
+        // deadline cannot fire until it completes — a budget the spawn alone
+        // can exhaust would let the outer drop preempt the graceful path
+        // regardless of the anchor (contract 133; the sibling partial-output
+        // test uses the same 500 ms budget).
+        ctx.timeout = std::time::Duration::from_millis(500);
         let orchestrator = crate::tools::ToolOrchestrator::new(
             Arc::new(builtin_registry()),
             crate::tools::orchestrator::ResultLimits::default(),

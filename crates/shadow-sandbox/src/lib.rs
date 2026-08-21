@@ -351,8 +351,13 @@ impl Sandbox {
         };
         #[cfg(not(unix))]
         let mut group_guard: Option<ProcessGroupGuard> = None;
+        // The drain deadline is anchored BEFORE the spawn (contract 133):
+        // spawn latency must not eat the reap reserve, or an outer wrapper
+        // with the same budget preempts the graceful path.
+        let drain_deadline = shadow_core::tooling::drain_deadline(run_timeout);
         let collected = Box::pin(shadow_core::tooling::collect_child_output(
             &mut child,
+            drain_deadline,
             run_timeout,
         ))
         .await;
