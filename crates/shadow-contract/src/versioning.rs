@@ -151,6 +151,17 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: v0 files migrate forward on load (header defaults model to empty)",
     )
     .expect("shipped session migration registers");
+    // The v1→v2 CLI surface extension really shipped (contract 134):
+    // `config` gains `--init`. Additive flag only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 2,
+            surface: Surface::Cli,
+            description: "`config` command gains `--init` (sample shadow.toml writer)".to_owned(),
+        },
+        "cli: additive flag only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli migration registers");
     log
 }
 

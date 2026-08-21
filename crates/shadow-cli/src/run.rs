@@ -12,7 +12,7 @@ use shadow_protocol::{Event, EventKind};
 use shadow_provider::anthropic::{AnthropicConfig, AnthropicProvider};
 use shadow_provider::credential::{CredentialError, CredentialResolver, Secret};
 use shadow_provider::deepseek::{DeepSeekConfig, DeepSeekProvider};
-use shadow_provider::openai::{OpenAIProvider, OpenAIProviderConfig};
+use shadow_provider::openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 use shadow_provider::{Provider, ProviderChunk};
 
 use crate::{err_out, out};
@@ -58,6 +58,34 @@ fn load_fixture(path: &str) -> Result<Vec<Vec<ProviderChunk>>, String> {
         .collect())
 }
 
+/// Resolves the configured default effort level (contract 135): `None` when
+/// unset (or equal to the built-in default tier), and `Err` on a value
+/// [`EffortLevel`] cannot parse — a mistyped tier must fail at startup,
+/// never silently degrade to the endpoint default.
+fn resolve_effort(config: Option<&shadow_config::Config>) -> Result<Option<EffortLevel>, String> {
+    let Some(raw) = config
+        .and_then(|c| c.get("effort.default"))
+        .and_then(toml::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let level = raw
+        .parse::<EffortLevel>()
+        .map_err(|e| format!("invalid `effort.default`: {e}"))?;
+    // The built-in default layer always carries `[effort] default = "medium"`,
+    // so the merged value cannot distinguish "unset" from "explicitly
+    // medium" — and it does not need to: every adapter treats Medium exactly
+    // like unset (OpenAI omits the default tier from the wire, Anthropic maps
+    // both to the same budget, DeepSeek's server default is high and medium
+    // maps to high). The default tier therefore resolves to `None` and
+    // pre-wiring request bytes stay stable.
+    if level == EffortLevel::default() {
+        Ok(None)
+    } else {
+        Ok(Some(level))
+    }
+}
+
 /// Builds the provider: a scripted fixture, or a config-driven adapter
 /// dispatched by `provider.default` (contract 037). All three adapters
 /// resolve their credential through the single [`CredentialResolver`] chain.
@@ -69,6 +97,7 @@ pub(crate) fn build_provider(
         let turns = load_fixture(path)?;
         return Ok(Arc::new(ScriptedProvider::new("fixture", turns)));
     }
+    let effort = resolve_effort(config)?;
     let provider_name = config
         .and_then(shadow_config::Config::default_provider)
         .unwrap_or("deepseek")
@@ -81,6 +110,7 @@ pub(crate) fn build_provider(
                     .unwrap_or("deepseek-v4-flash")
                     .to_owned(),
             );
+            cfg.effort = effort;
             if let Some(key) = resolve_provider_key(config, "deepseek")? {
                 cfg.api_key = Some(key);
             }
@@ -93,6 +123,10 @@ pub(crate) fn build_provider(
                     .unwrap_or("gpt-4o-mini")
                     .to_owned(),
             );
+            // An unset effort maps to the builder default (`Medium`), which
+            // the adapter omits from the wire — identical request bytes to
+            // the pre-wiring behavior (contract 135).
+            cfg.effort = effort.unwrap_or_default();
             if let Some(key) = resolve_provider_key(config, "openai")? {
                 cfg.api_key = Some(key);
             }
@@ -105,6 +139,7 @@ pub(crate) fn build_provider(
                     .unwrap_or("claude-sonnet-5")
                     .to_owned(),
             );
+            cfg.effort = effort;
             if let Some(key) = resolve_provider_key(config, "anthropic")? {
                 cfg.api_key = Some(key);
             }
@@ -953,6 +988,9 @@ mod tests {
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
     use shadow_protocol::{Event, EventKind, ToolResultRef};
+    use shadow_provider::openai::EffortLevel;
+
+    use super::{build_provider, resolve_effort};
 
     /// A guarded temp working directory removed on drop (contract 040).
     struct TempDirGuard {
@@ -988,6 +1026,55 @@ mod tests {
             .with_project_dir(dir)
             .load()
             .expect("config loads")
+    }
+
+    #[test]
+    fn test_resolve_effort_levels() {
+        for (raw, expected) in [
+            ("low", Some(EffortLevel::Low)),
+            ("high", Some(EffortLevel::High)),
+            ("max", Some(EffortLevel::Max)),
+        ] {
+            let (dir, _guard) = temp_dir();
+            std::fs::write(
+                dir.join("shadow.toml"),
+                format!("[effort]\ndefault = \"{raw}\"\n"),
+            )
+            .expect("writes shadow.toml");
+            let config = loader(&dir);
+            assert_eq!(
+                resolve_effort(Some(&config)),
+                Ok(expected),
+                "effort.default={raw} parses to its tier"
+            );
+        }
+        // An explicit `medium` is behaviorally identical to unset on every
+        // adapter (contract 135), so it resolves to `None` like the built-in
+        // default it mirrors.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"medium\"\n")
+            .expect("writes shadow.toml");
+        let config = loader(&dir);
+        assert_eq!(resolve_effort(Some(&config)), Ok(None));
+    }
+
+    #[test]
+    fn test_resolve_effort_unset_is_none() {
+        let (dir, _guard) = temp_dir();
+        let config = loader(&dir);
+        assert_eq!(resolve_effort(Some(&config)), Ok(None));
+        assert_eq!(resolve_effort(None), Ok(None));
+    }
+
+    #[test]
+    fn test_build_provider_rejects_invalid_effort() {
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
+            .expect("writes shadow.toml");
+        let config = loader(&dir);
+        let error =
+            build_provider(None, Some(&config)).expect_err("a mistyped tier fails at startup");
+        assert!(error.contains("effort"), "error names the key: {error}");
     }
 
     fn event(seq: u64, turn_id: &str, kind: EventKind) -> Event {

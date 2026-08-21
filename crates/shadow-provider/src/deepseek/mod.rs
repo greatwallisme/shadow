@@ -17,6 +17,7 @@ use crate::backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
 use crate::capability::ProviderCapability;
 use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
+use crate::openai::EffortLevel;
 use crate::provider::{ChatRequest, Provider, Streaming};
 use crate::with_idle_timeout;
 
@@ -35,6 +36,11 @@ pub struct DeepSeekConfig {
     pub max_retries: u32,
     pub request_timeout: Duration,
     pub stream_idle_timeout: Duration,
+    /// Reasoning effort for thinking mode; `None` leaves the endpoint
+    /// default in effect. DeepSeek accepts every tier verbatim — including
+    /// `max` (official thinking-mode guide) — so no OpenAI-compatibility
+    /// clamp applies (contract 135).
+    pub effort: Option<EffortLevel>,
 }
 
 impl DeepSeekConfig {
@@ -48,6 +54,7 @@ impl DeepSeekConfig {
             max_retries: 3,
             request_timeout: REQUEST_TIMEOUT,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            effort: None,
         }
     }
 
@@ -55,6 +62,13 @@ impl DeepSeekConfig {
     #[must_use]
     pub fn deepseek_flash() -> Self {
         Self::new("deepseek-v4-flash")
+    }
+
+    /// Sets the reasoning effort (`Some` reaches the wire verbatim).
+    #[must_use]
+    pub fn effort(mut self, effort: Option<EffortLevel>) -> Self {
+        self.effort = effort;
+        self
     }
 }
 
@@ -136,7 +150,7 @@ impl DeepSeekProvider {
 
     /// Builds the `/chat/completions` request body for one chat request.
     #[must_use]
-    pub(crate) fn build_body(request: &ChatRequest) -> serde_json::Value {
+    pub(crate) fn build_body(&self, request: &ChatRequest) -> serde_json::Value {
         let mut body = json!({
             "model": request.model,
             "messages": request.messages,
@@ -152,6 +166,15 @@ impl DeepSeekProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
+        // Reasoning effort reaches the wire verbatim when configured
+        // (contract 135): DeepSeek's thinking mode accepts low/medium/high/max
+        // and maps low/medium to `high` server-side, so `max` is sent as-is;
+        // an unset level is omitted so the endpoint default (high in thinking
+        // mode) applies unchanged. Flipping the level changes request bytes,
+        // which the cache-break diagnostics can attribute.
+        if let Some(effort) = self.config.effort {
+            body["reasoning_effort"] = json!(effort.reasoning_effort_verbatim());
+        }
         body
     }
 
@@ -160,7 +183,7 @@ impl DeepSeekProvider {
         &self,
         request: &ChatRequest,
     ) -> Result<reqwest::Response, ProviderError> {
-        let body = Self::build_body(request);
+        let body = self.build_body(request);
         let key = self
             .config
             .api_key
@@ -288,7 +311,10 @@ mod tests {
     use futures::StreamExt;
 
     use super::{DeepSeekConfig, DeepSeekProvider};
-    use crate::provider::{ChatMessage, ChatRequest, Provider, ProviderChunk};
+    use crate::openai::EffortLevel;
+    use crate::provider::{
+        ChatMessage, ChatRequest, Provider, ProviderChunk, ToolCall, ToolCallFunction,
+    };
 
     /// Reads a client request until the header terminator or EOF.
     fn read_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -371,6 +397,75 @@ mod tests {
             ..DeepSeekConfig::new("deepseek-v4-flash")
         };
         DeepSeekProvider::new(config)
+    }
+
+    #[test]
+    fn test_deepseek_effort_wire_levels() {
+        for (level, expected) in [
+            (EffortLevel::Low, "low"),
+            (EffortLevel::Medium, "medium"),
+            (EffortLevel::High, "high"),
+            (EffortLevel::Max, "max"),
+        ] {
+            let provider = DeepSeekProvider::with_credential(
+                DeepSeekConfig::new("deepseek-v4-flash").effort(Some(level)),
+                super::Secret::new("test-key".to_owned()),
+            );
+            let body = provider.build_body(&mock_request());
+            assert_eq!(
+                body["reasoning_effort"],
+                serde_json::json!(expected),
+                "{expected}: tier must reach the wire verbatim (no clamp)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deepseek_effort_absent_by_default() {
+        let provider = DeepSeekProvider::new(DeepSeekConfig::new("deepseek-v4-flash"));
+        let body = provider.build_body(&mock_request());
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "an unset effort must be omitted so the endpoint default applies: {body}"
+        );
+    }
+
+    #[test]
+    fn test_deepseek_replays_reasoning_on_assistant_message() {
+        // The official thinking-mode contract requires reasoning_content on
+        // the assistant message of every follow-up request after a tool
+        // round; the adapter forwards it verbatim (contract 136).
+        let provider = DeepSeekProvider::new(DeepSeekConfig::new("deepseek-v4-flash"));
+        let request = ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                ChatMessage {
+                    reasoning_content: Some("chain".to_owned()),
+                    ..ChatMessage::assistant_tool_calls(
+                        None,
+                        vec![ToolCall {
+                            id: "call_1".to_owned(),
+                            r#type: "function".to_owned(),
+                            function: ToolCallFunction {
+                                name: "echo".to_owned(),
+                                arguments: "{}".to_owned(),
+                            },
+                        }],
+                    )
+                },
+            ],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+        };
+        let body = provider.build_body(&request);
+        assert_eq!(
+            body["messages"][1]["reasoning_content"],
+            serde_json::json!("chain"),
+            "the replay field reaches the wire verbatim: {}",
+            body["messages"][1]
+        );
     }
 
     #[tokio::test]
@@ -477,7 +572,7 @@ mod tests {
                 } => {
                     usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens));
                 }
-                ProviderChunk::ToolCall { .. } => {}
+                ProviderChunk::ToolCall { .. } | ProviderChunk::Reasoning { .. } => {}
             }
         }
         assert_eq!(text, "Hello");

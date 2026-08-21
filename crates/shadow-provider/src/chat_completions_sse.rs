@@ -212,6 +212,11 @@ struct SseChoice {
 struct SseDelta {
     #[serde(default)]
     content: Option<String>,
+    /// DeepSeek thinking-mode chain of thought (contract 136): captured as
+    /// its own chunk, never merged into visible text — the core replays it
+    /// on the assistant tool-call message.
+    #[serde(default)]
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<SseToolCallDelta>,
 }
@@ -304,6 +309,16 @@ fn parse_data(
             if let Some(args) = tc.function.arguments {
                 acc.arguments.push_str(&args);
             }
+        }
+        // Reasoning precedes content within a frame (thinking comes before
+        // the answer), and all three delta kinds are processed — capturing
+        // the chain of thought never drops text or tool calls (contract 136).
+        if let Some(reasoning) = choice.delta.reasoning_content
+            && !reasoning.is_empty()
+        {
+            out.push(ParsedChunk::Emit(ProviderChunk::Reasoning {
+                text: reasoning,
+            }));
         }
         if let Some(text) = choice.delta.content
             && !text.is_empty()
@@ -607,6 +622,96 @@ mod tests {
                 .expect("openai sse source");
         assert!(deepseek.contains("shared_parse_sse(bytes, deepseek_usage, true)"));
         assert!(openai.contains("shared_parse_sse(bytes, openai_usage, true)"));
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_delta_emits_reasoning_chunk() {
+        // DeepSeek thinking mode streams the chain of thought as
+        // delta.reasoning_content frames (contract 136): each frame becomes
+        // its own Reasoning chunk, in arrival order.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#,
+                r#"{"choices":[{"delta":{"reasoning_content":" step 2"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"answer"}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let reasoning: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            vec!["step 1".to_owned(), " step 2".to_owned()],
+            "each reasoning frame becomes its own chunk in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reasoning_fragments_concatenate_in_order() {
+        // The consumer accumulates Reasoning fragments by concatenation in
+        // arrival order (contract 136): interleaved content frames never
+        // reorder or drop reasoning fragments.
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"reasoning_content":"a"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"x"}}]}"#,
+                r#"{"choices":[{"delta":{"reasoning_content":"b"}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let joined: String = chunks
+            .iter()
+            .filter_map(|c| c.as_ref().ok())
+            .filter_map(|c| match c {
+                ProviderChunk::Reasoning { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "ab", "fragments concatenate in arrival order");
+    }
+
+    #[tokio::test]
+    async fn test_delta_reasoning_mixed_with_content_and_tool_calls() {
+        // One delta carrying all three kinds emits all three — capturing the
+        // chain of thought never drops text or tool calls (contract 136).
+        let chunks = collect_sse(
+            &[
+                r#"{"choices":[{"delta":{"reasoning_content":"think","content":"visible","tool_calls":[{"index":0,"id":"call_1","function":{"name":"echo","arguments":"{}"}}]}}]}"#,
+                "[DONE]",
+            ],
+            openai_usage,
+            false,
+        )
+        .await;
+        let ok: Vec<&ProviderChunk> = chunks.iter().filter_map(|c| c.as_ref().ok()).collect();
+        assert!(
+            ok.iter()
+                .any(|c| matches!(c, ProviderChunk::Reasoning { text } if text == "think")),
+            "reasoning is emitted: {ok:?}"
+        );
+        assert!(
+            ok.iter()
+                .any(|c| matches!(c, ProviderChunk::Text { text } if text == "visible")),
+            "content is emitted: {ok:?}"
+        );
+        assert!(
+            ok.iter().any(
+                |c| matches!(c, ProviderChunk::ToolCall { tool_name, .. } if tool_name == "echo")
+            ),
+            "the tool call is emitted: {ok:?}"
+        );
     }
 
     #[tokio::test]

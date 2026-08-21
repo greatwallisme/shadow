@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFieldMapping};
 use crate::credential::{AuthFileStore, Secret, SecretStore};
 use crate::error::ProviderError;
+use crate::openai::EffortLevel;
 use crate::provider::{ChatRequest, Provider, Streaming};
 
 /// Minimum cacheable prefix (shared reliability constant).
@@ -36,6 +37,31 @@ pub const MAX_BREAKPOINTS: usize = 4;
 /// couple every future tuning decision (contract 093).
 pub const DEFAULT_MAX_TOKENS: u64 = 20_000;
 
+/// Thinking budget kept for an UNSET effort (and for `Medium`): identical to
+/// the pre-contract-135 hard-coded value, so an unconfigured upgrade emits
+/// byte-identical thinking blocks and existing warmed prefixes stay valid.
+const THINKING_BUDGET_DEFAULT_TOKENS: u64 = 10_000;
+/// `Low` effort thinking budget: the smallest power-of-two tier that stays
+/// comfortably above the Messages API extended-thinking minimum.
+const THINKING_BUDGET_LOW_TOKENS: u64 = 4_096;
+/// `High` effort thinking budget.
+const THINKING_BUDGET_HIGH_TOKENS: u64 = 16_384;
+/// `Max` effort thinking budget: the largest tier the ladder exposes; raising
+/// it further trades latency without a quality step the API documents.
+const THINKING_BUDGET_MAX_TOKENS: u64 = 32_768;
+
+/// The thinking budget for one effort configuration (contract 135): the
+/// tier-to-`budget_tokens` ladder is table-driven here and nowhere else.
+#[must_use]
+fn thinking_budget_tokens(effort: Option<EffortLevel>) -> u64 {
+    match effort {
+        None | Some(EffortLevel::Medium) => THINKING_BUDGET_DEFAULT_TOKENS,
+        Some(EffortLevel::Low) => THINKING_BUDGET_LOW_TOKENS,
+        Some(EffortLevel::High) => THINKING_BUDGET_HIGH_TOKENS,
+        Some(EffortLevel::Max) => THINKING_BUDGET_MAX_TOKENS,
+    }
+}
+
 /// Anthropic adapter configuration.
 #[derive(Debug, Clone)]
 pub struct AnthropicConfig {
@@ -51,7 +77,10 @@ pub struct AnthropicConfig {
     /// after the warm-up breaks the cache, so the adapter records the value
     /// the first request used and rejects an inconsistent follow-up.
     pub thinking: bool,
-    pub effort: Option<String>,
+    /// Reasoning effort tier (contract 135): expressed solely through the
+    /// thinking `budget_tokens` ladder — the Messages API has no independent
+    /// effort parameter (contract 094).
+    pub effort: Option<EffortLevel>,
 }
 
 impl AnthropicConfig {
@@ -173,7 +202,7 @@ pub struct AnthropicProvider {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestConfigSnapshot {
     thinking: bool,
-    effort: Option<String>,
+    effort: Option<EffortLevel>,
 }
 
 /// The combined latch + warm-up state (HLD §7.1 latch discipline).
@@ -472,7 +501,10 @@ impl AnthropicProvider {
         );
         body["messages"] = json!(messages);
         if self.config.thinking {
-            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 10_000 });
+            body["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": thinking_budget_tokens(self.config.effort),
+            });
         }
         // `effort` deliberately never reaches the wire: the official Messages
         // API Body Parameters set has no top-level key for it (any extra
@@ -533,7 +565,7 @@ impl AnthropicProvider {
     pub async fn warm_up(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         let snapshot = RequestConfigSnapshot {
             thinking: self.config.thinking,
-            effort: self.config.effort.clone(),
+            effort: self.config.effort,
         };
         self.latch_config(&snapshot)?;
         // Official wire constraint (Prompt Caching Limitations): `max_tokens: 0`
@@ -637,7 +669,7 @@ impl Provider for AnthropicProvider {
         Box::pin(async move {
             let snapshot = RequestConfigSnapshot {
                 thinking: self.config.thinking,
-                effort: self.config.effort.clone(),
+                effort: self.config.effort,
             };
             // Warm the static prefix on the first real request so the follow-up
             // turn hits the cache instead of an inevitable all-miss first round
@@ -758,6 +790,10 @@ pub fn anthropic_capability() -> ProviderCapability {
             "tool table changed".to_owned(),
             "marker moved".to_owned(),
         ],
+        // The Messages API has no reasoning_content replay obligation
+        // (thinking reaches the wire as thinking blocks, contract 093), so
+        // the core must never attach one (contract 136).
+        reasoning_replay: false,
     }
 }
 

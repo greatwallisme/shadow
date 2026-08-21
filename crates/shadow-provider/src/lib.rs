@@ -347,9 +347,12 @@ mod tests {
             stream: true,
         };
         assert!(
-            crate::deepseek::DeepSeekProvider::build_body(&request)
-                .to_string()
-                .contains("Core instructions here."),
+            crate::deepseek::DeepSeekProvider::new(crate::deepseek::DeepSeekConfig::new(
+                "deepseek-v4-flash"
+            ))
+            .build_body(&request)
+            .to_string()
+            .contains("Core instructions here."),
             "deepseek carries the system prompt in messages"
         );
         let openai =

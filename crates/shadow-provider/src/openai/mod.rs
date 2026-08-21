@@ -58,6 +58,19 @@ impl EffortLevel {
             Self::High | Self::Max => "high",
         }
     }
+
+    /// The verbatim wire value without the compatibility clamp (contract
+    /// 135): endpoints whose thinking mode accepts `max` natively (DeepSeek)
+    /// receive the configured tier as-is instead of the saturated `high`.
+    #[must_use]
+    pub fn reasoning_effort_verbatim(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
 }
 
 impl FromStr for EffortLevel {

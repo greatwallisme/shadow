@@ -57,7 +57,12 @@ pub enum Command {
         addr: std::net::SocketAddr,
     },
     /// Show the effective configuration (secrets redacted).
-    Config,
+    Config {
+        /// Write a commented sample `shadow.toml` to the current directory
+        /// (an existing file is never overwritten).
+        #[arg(long)]
+        init: bool,
+    },
     /// Run environment / configuration health checks.
     Doctor,
     /// Reload configuration from disk.
@@ -100,12 +105,12 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             serve::run(addr).await
         }
-        Some(Command::Config) => {
+        Some(Command::Config { init }) => {
             if cli.resume.is_some() || cli.no_approve {
                 err_out("shadow: --resume / --no-approve are not supported in config mode");
                 return ExitCode::from(2);
             }
-            config_cmd()
+            config_cmd(init)
         }
         Some(Command::Doctor) => {
             if cli.resume.is_some() || cli.no_approve {
@@ -234,8 +239,80 @@ pub(crate) async fn sandbox_gate(
     )))
 }
 
-/// Prints the effective redacted configuration.
-fn config_cmd() -> ExitCode {
+/// The commented sample written by `shadow config --init` (contract 134):
+/// the single source for the generated file. It carries only keys with a
+/// wired consumer and MUST stay loadable by `ConfigLoader` without a
+/// security violation — credential keys (`api_key_env` / `auth_file` /
+/// `keyring` / `api_key`) are security keys the project layer may never set,
+/// so they appear only as comments pointing at the global / `.shadow.local`
+/// layers. The round-trip test pins both properties.
+const SAMPLE_CONFIG: &str = r#"# shadow.toml — shadow 项目层配置样例（由 `shadow config --init` 生成）
+#
+# 合并优先级（低 -> 高）：内置 default -> managed($SHADOW_POLICY_FILE)
+#   -> 全局层 -> 项目层(本文件) -> 本地层(.shadow.local/shadow.toml) -> SHADOW_* 环境变量
+# 全局层位置：Linux/macOS ~/.config/shadow/shadow.toml（或 $XDG_CONFIG_HOME）；
+#             Windows %APPDATA%\shadow\shadow.toml
+# 安全键禁止在本文件（项目层）设置——只能放全局层或 .shadow.local/shadow.toml
+# （gitignored）。安全键清单：provider.* 凭证（api_key / api_key_env /
+# auth_file / keyring）、permissions.mode、permissions.autoMode、
+# tools.bash.command_prefix、telemetry.*、audit.*、sandbox.force。
+
+[project]
+name = "my-project"
+# 项目受信由环境变量决定：SHADOW_TRUST_PROJECT=1（默认不受信：instructions
+# 不注入、敏感内容不读取）
+
+[include]
+# files = ["team.toml"]        # 可选：按序合并，后覆盖前
+
+[provider]
+default = "deepseek"
+
+[provider.deepseek]
+model = "deepseek-v4-flash"
+# 凭证（api_key_env / auth_file / keyring / api_key）是安全键，项目层禁止：
+# 请写入全局层或 .shadow.local/shadow.toml，例如
+#   [provider.deepseek]
+#   api_key_env = "DEEPSEEK_API_KEY"
+
+# [provider.openai]
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-5"
+
+# [provider.anthropic]
+# model = "claude-sonnet-5"
+
+[effort]
+# 思考深度：low | medium | high | max（medium 为内置默认，等价于不配置）
+# DeepSeek / OpenAI 兼容 -> reasoning_effort（DeepSeek 的 max 原样生效，
+# OpenAI 兼容端点 max 钳为 high）；Anthropic -> thinking.budget_tokens 分档
+default = "medium"
+
+# [permissions]
+# mode = "ask"                 # allow | ask | never（安全键：放全局/本地层）
+# rules_files = ["shadow.rules"]
+
+[sandbox]
+enabled = false
+# mode = "local_direct"        # local_direct | bubblewrap | container（v1 仅 Linux）
+# writable = []
+# readonly = []
+# image = ""                   # container 模式必填
+
+[model]
+# catalog_url = "https://..."  # 模型目录（计入对外连接声明）
+
+# [telemetry]
+# enabled = false              # 默认零遥测（安全键：放全局/本地层）
+# crash_reports = false        # 默认不上报崩溃（安全键：放全局/本地层）
+"#;
+
+/// Prints the effective redacted configuration, or with `--init` writes the
+/// commented sample `shadow.toml` to the current directory (contract 134).
+fn config_cmd(init: bool) -> ExitCode {
+    if init {
+        return config_init_cmd();
+    }
     match crate::run::load_config() {
         Ok(config) => {
             let value = config.redacted_json();
@@ -245,6 +322,31 @@ fn config_cmd() -> ExitCode {
         }
         Err(e) => {
             err_out(format!("shadow: config error: {e}"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Writes [`SAMPLE_CONFIG`] to `<cwd>/shadow.toml` (contract 134). An
+/// existing file is never overwritten: the operator's configuration is not
+/// shadow's to replace.
+fn config_init_cmd() -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let path = cwd.join("shadow.toml");
+    if path.exists() {
+        err_out(format!(
+            "shadow: {} already exists; refusing to overwrite",
+            path.display()
+        ));
+        return ExitCode::from(2);
+    }
+    match std::fs::write(&path, SAMPLE_CONFIG) {
+        Ok(()) => {
+            out(path.display().to_string());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            err_out(format!("shadow: failed to write {}: {e}", path.display()));
             ExitCode::from(2)
         }
     }

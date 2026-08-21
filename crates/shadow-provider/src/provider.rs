@@ -28,6 +28,13 @@ pub struct ChatMessage {
     /// Present only on assistant messages that request tool invocations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// DeepSeek thinking-mode chain of thought replayed on assistant
+    /// tool-call messages (official thinking-mode contract: required on all
+    /// follow-up requests after a tool round, else the API returns 400).
+    /// Never set on plain rounds; omitted from the wire when absent so
+    /// existing request bytes stay identical (contract 136).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -39,6 +46,7 @@ impl ChatMessage {
             content: Some(content.into()),
             tool_call_id: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -50,6 +58,7 @@ impl ChatMessage {
             content: text,
             tool_call_id: None,
             tool_calls: Some(tool_calls),
+            reasoning_content: None,
         }
     }
 
@@ -61,6 +70,7 @@ impl ChatMessage {
             content: Some(content.into()),
             tool_call_id: Some(call_id.into()),
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 }
@@ -109,6 +119,11 @@ pub struct ChatRequest {
 pub enum ProviderChunk {
     /// A piece of assistant text.
     Text { text: String },
+    /// A piece of the model's chain of thought (DeepSeek thinking mode's
+    /// `reasoning_content`). The core accumulates it for replay on the
+    /// assistant tool-call message; it is never merged into visible text
+    /// (contract 136).
+    Reasoning { text: String },
     /// The model requested a tool invocation.
     ToolCall {
         call_id: String,
@@ -197,5 +212,29 @@ mod tests {
         assert_eq!(json["role"], "tool");
         assert_eq!(json["tool_call_id"], "call_1");
         assert_eq!(json["content"], "ok");
+    }
+
+    #[test]
+    fn test_chat_message_reasoning_content_wire_shape() {
+        // An assistant tool-call message carrying the thinking-mode chain of
+        // thought serializes it verbatim (contract 136: the replay field the
+        // DeepSeek API requires after a tool round).
+        let mut message = ChatMessage::assistant_tool_calls(None, Vec::new());
+        message.reasoning_content = Some("chain of thought".to_owned());
+        let json = serde_json::to_value(&message).expect("serializes");
+        assert_eq!(json["reasoning_content"], "chain of thought");
+    }
+
+    #[test]
+    fn test_chat_message_without_reasoning_omits_key() {
+        // Absent reasoning must not introduce the key at all: every
+        // non-thinking request keeps byte-identical serialization (contract
+        // 136, cache-prefix discipline).
+        let message = ChatMessage::assistant_tool_calls(None, Vec::new());
+        let json = serde_json::to_value(&message).expect("serializes");
+        assert!(
+            json.get("reasoning_content").is_none(),
+            "absent reasoning must be omitted: {json}"
+        );
     }
 }

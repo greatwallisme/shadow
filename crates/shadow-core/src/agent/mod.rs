@@ -141,6 +141,10 @@ pub struct AgentLoop {
 struct ProviderPhase {
     tool_calls: Vec<ToolCallRequest>,
     assistant_text: Option<String>,
+    /// Chain of thought accumulated from `ProviderChunk::Reasoning` frames
+    /// (contract 136): replayed on the assistant tool-call message when the
+    /// provider's capability declares the replay obligation.
+    reasoning: String,
 }
 
 /// A memoized request body for the current turn (contract 068/076). The
@@ -985,10 +989,16 @@ impl AgentLoop {
                     },
                 })
                 .collect();
-            self.messages.push(ChatMessage::assistant_tool_calls(
-                phase.assistant_text,
-                assistant_tool_calls,
-            ));
+            let mut assistant_message =
+                ChatMessage::assistant_tool_calls(phase.assistant_text, assistant_tool_calls);
+            // DeepSeek thinking mode requires the chain of thought on every
+            // follow-up request after a tool round (contract 136); the
+            // capability flag — never the vendor name — decides whether the
+            // field is attached at all.
+            if self.provider.capability().reasoning_replay && !phase.reasoning.is_empty() {
+                assistant_message.reasoning_content = Some(phase.reasoning);
+            }
+            self.messages.push(assistant_message);
             // Freeze AFTER the tool results are backfilled: freezing before
             // execution would leave a frozen `assistant_tool_calls` message
             // with zero tool messages if the whole-turn timeout drops the
@@ -1035,6 +1045,7 @@ impl AgentLoop {
         let stream = self.provider.stream_chat(request).await?;
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
+        let mut reasoning_text = String::new();
         let mut stream = Box::pin(stream);
         loop {
             if self.is_cancelled() {
@@ -1072,6 +1083,13 @@ impl AgentLoop {
                         original_order: tool_calls.len(),
                     });
                 }
+                Some(Ok(ProviderChunk::Reasoning { text })) => {
+                    // Chain-of-thought capture (contract 136): accumulated
+                    // for replay on the assistant tool-call message; never
+                    // merged into visible text and never surfaced as an
+                    // event (UI visibility is a later contract).
+                    reasoning_text.push_str(&text);
+                }
                 Some(Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
@@ -1106,6 +1124,7 @@ impl AgentLoop {
         Ok(ProviderPhase {
             tool_calls,
             assistant_text: (!assistant_text.is_empty()).then_some(assistant_text),
+            reasoning: reasoning_text,
         })
     }
 
@@ -1677,6 +1696,122 @@ mod tests {
             .expect("read call");
         let result_after_read = kinds[read_idx + 1];
         assert!(matches!(result_after_read, EventKind::ToolResult { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_core_tool_loop_attaches_reasoning_on_tool_rounds() {
+        // DeepSeek thinking mode requires the chain of thought on the
+        // assistant tool-call message of every follow-up request (contract
+        // 136); the capability flag — never the vendor name — gates the
+        // attachment, and fragments concatenate in arrival order.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(
+            super::ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![
+                    vec![
+                        ProviderChunk::Reasoning {
+                            text: "think ".to_owned(),
+                        },
+                        ProviderChunk::Reasoning {
+                            text: "more".to_owned(),
+                        },
+                        read_call(),
+                    ],
+                    vec![text_chunk("done")],
+                ],
+            )
+            .with_capability(shadow_provider::ProviderCapability::deepseek()),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("read it").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let assistant = loop_
+            .messages
+            .get()
+            .iter()
+            .find(|m| m.tool_calls.is_some())
+            .expect("assistant tool-call message exists");
+        assert_eq!(
+            assistant.reasoning_content.as_deref(),
+            Some("think more"),
+            "accumulated reasoning is attached verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_core_plain_round_omits_reasoning() {
+        // A plain-text reply round never carries the replay field: the
+        // official contract only obliges tool rounds, and the minimal-wire
+        // rule keeps non-tool bytes unchanged (contract 136).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                ProviderChunk::Reasoning {
+                    text: "quiet".to_owned(),
+                },
+                text_chunk("plain"),
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("just answer").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let assistant = loop_
+            .messages
+            .get()
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message exists");
+        assert!(assistant.tool_calls.is_none(), "plain round: no tool calls");
+        assert!(
+            assistant.reasoning_content.is_none(),
+            "plain rounds never attach reasoning: {:?}",
+            assistant.reasoning_content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_core_never_attaches_when_capability_denies() {
+        // With reasoning_replay denied (OpenAI-compatible family), captured
+        // reasoning is dropped at the attachment point: unknown message
+        // fields risk a strict-endpoint 400 (contract 136).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(
+            super::ScriptedProvider::new(
+                "gpt-5",
+                vec![
+                    vec![
+                        ProviderChunk::Reasoning {
+                            text: "dropped".to_owned(),
+                        },
+                        read_call(),
+                    ],
+                    vec![text_chunk("done")],
+                ],
+            )
+            .with_capability(shadow_provider::ProviderCapability::openai()),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("read it").expect("injects");
+        loop_.run_turn().await.expect("turn succeeds");
+        let assistant = loop_
+            .messages
+            .get()
+            .iter()
+            .find(|m| m.tool_calls.is_some())
+            .expect("assistant tool-call message exists");
+        assert!(
+            assistant.reasoning_content.is_none(),
+            "capability denial suppresses the replay field: {:?}",
+            assistant.reasoning_content
+        );
     }
 
     #[tokio::test]

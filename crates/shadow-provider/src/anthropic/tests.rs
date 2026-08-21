@@ -7,6 +7,7 @@ use super::{
     anthropic_capability, translate_tools,
 };
 use crate::capability::CacheControlMethod;
+use crate::openai::EffortLevel;
 use crate::provider::{ChatMessage, ChatRequest, Provider};
 use futures::StreamExt;
 
@@ -453,7 +454,7 @@ async fn test_failed_warmup_releases_latch_for_config_retry() {
     // real network error instead.
     let config = AnthropicConfig {
         base_url: "http://127.0.0.1:1".to_owned(),
-        effort: Some("high".to_owned()),
+        effort: Some(EffortLevel::High),
         ..AnthropicConfig::claude_sonnet()
     };
     let provider = AnthropicProvider::with_credential(
@@ -1956,7 +1957,7 @@ fn test_effort_never_serializes_reasoning_effort() {
     // key: an effort-configured request must serialize without it anywhere in
     // the body (contract 094).
     let provider = AnthropicProvider::new(AnthropicConfig {
-        effort: Some("high".to_owned()),
+        effort: Some(EffortLevel::High),
         ..AnthropicConfig::claude_sonnet()
     });
     let needle: String = ["reasoning", "_effort"].concat();
@@ -2001,7 +2002,7 @@ fn test_top_level_keys_match_official_reference() {
         (
             "effort",
             AnthropicConfig {
-                effort: Some("high".to_owned()),
+                effort: Some(EffortLevel::High),
                 ..AnthropicConfig::claude_sonnet()
             },
             CacheControlOptions::default(),
@@ -2064,16 +2065,65 @@ fn test_effort_latch_flip_rejected() {
     provider
         .latch_config(&super::RequestConfigSnapshot {
             thinking: false,
-            effort: Some("high".to_owned()),
+            effort: Some(EffortLevel::High),
         })
         .expect("first latch");
     let error = provider
         .latch_config(&super::RequestConfigSnapshot {
             thinking: false,
-            effort: Some("low".to_owned()),
+            effort: Some(EffortLevel::Low),
         })
         .expect_err("effort flip rejected");
     assert!(error.to_string().contains("flip"));
+}
+
+#[test]
+fn test_anthropic_thinking_budget_effort_ladder() {
+    // The tier-to-budget ladder is table-driven in the adapter (contract
+    // 135); None and Medium keep the pre-wiring value so an unconfigured
+    // upgrade emits byte-identical thinking blocks.
+    let cases = [
+        (None, 10_000),
+        (Some(EffortLevel::Low), 4_096),
+        (Some(EffortLevel::Medium), 10_000),
+        (Some(EffortLevel::High), 16_384),
+        (Some(EffortLevel::Max), 32_768),
+    ];
+    for (effort, expected) in cases {
+        let provider = AnthropicProvider::new(AnthropicConfig {
+            thinking: true,
+            effort,
+            ..AnthropicConfig::claude_sonnet()
+        });
+        let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+        assert_eq!(
+            body["thinking"]["type"],
+            json!("enabled"),
+            "effort {effort:?}: thinking stays enabled"
+        );
+        assert_eq!(
+            body["thinking"]["budget_tokens"],
+            json!(expected),
+            "effort {effort:?} must map to budget {expected}"
+        );
+    }
+}
+
+#[test]
+fn test_anthropic_effort_alone_does_not_enable_thinking() {
+    // Effort expresses itself ONLY through the thinking budget (contract
+    // 094/135): with the thinking switch off, a configured tier adds no
+    // thinking key to the wire.
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        thinking: false,
+        effort: Some(EffortLevel::High),
+        ..AnthropicConfig::claude_sonnet()
+    });
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert!(
+        body.get("thinking").is_none(),
+        "no thinking block without the switch: {body}"
+    );
 }
 
 #[test]

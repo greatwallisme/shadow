@@ -69,6 +69,12 @@ pub struct ProviderCapability {
     pub warm_up_supported: bool,
     pub usage_field_mapping: UsageFieldMapping,
     pub invalidation_causes: Vec<String>,
+    /// Whether the provider requires the thinking-mode chain of thought to be
+    /// replayed on assistant tool-call messages (DeepSeek thinking mode:
+    /// omitting it after a tool round is a 400). The core reads ONLY this
+    /// flag to decide whether to attach `ChatMessage::reasoning_content` —
+    /// never the vendor name (contract 136).
+    pub reasoning_replay: bool,
 }
 
 impl ProviderCapability {
@@ -89,6 +95,10 @@ impl ProviderCapability {
             warm_up_supported: false,
             usage_field_mapping: UsageFieldMapping::default(),
             invalidation_causes: vec!["prompt modified".to_owned()],
+            // Thinking mode is enabled by default on DeepSeek v4 models and
+            // tool-call rounds MUST replay reasoning_content (official
+            // thinking-mode guide, contract 136).
+            reasoning_replay: true,
         }
     }
 
@@ -113,6 +123,10 @@ impl ProviderCapability {
                 miss: "prompt_tokens".to_owned(),
             },
             invalidation_causes: vec!["prompt modified".to_owned()],
+            // OpenAI-compatible endpoints validate message fields strictly:
+            // an unknown `reasoning_content` key risks a 400, so the core
+            // never attaches one on this family (contract 136).
+            reasoning_replay: false,
         }
     }
 }
@@ -135,6 +149,15 @@ mod tests {
         assert!(!cap.warm_up_supported);
         assert_eq!(cap.usage_field_mapping.hit, "prompt_cache_hit_tokens");
         assert_eq!(cap.usage_field_mapping.miss, "prompt_cache_miss_tokens");
+    }
+
+    #[test]
+    fn test_capability_reasoning_replay_flags() {
+        // Only the DeepSeek family carries the thinking-mode replay
+        // obligation; the OpenAI-compatible family must never receive the
+        // extra message field (contract 136).
+        assert!(ProviderCapability::deepseek().reasoning_replay);
+        assert!(!ProviderCapability::openai().reasoning_replay);
     }
 
     #[test]
