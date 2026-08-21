@@ -23,6 +23,7 @@ ratatui = { workspace = true }
 crossterm = { workspace = true }
 libc = "0.2"
 pulldown-cmark = { workspace = true }
+unicode-width = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
 
 [dev-dependencies]

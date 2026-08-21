@@ -39,6 +39,38 @@ pub fn keyboard_probe_applicable(input_is_tty: bool, output_is_tty: bool) -> boo
     input_is_tty && output_is_tty
 }
 
+/// Reads the probe window until a CSI-u frame arrives or the deadline
+/// passes. Pure over the read and wait closures so the deadline and
+/// split-frame handling are directly testable (contract 132). The deadline
+/// is checked at the top of every iteration — including the data path — so
+/// sustained input (a paste or a held key during the window) cannot extend
+/// the probe past its window: the old loop only checked the deadline on the
+/// WouldBlock path and spun while data kept flowing.
+fn probe_read_loop(
+    mut read_chunk: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    deadline: std::time::Instant,
+    mut wait: impl FnMut(),
+) -> bool {
+    let mut bytes = Vec::with_capacity(64);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        let mut chunk = [0u8; 64];
+        match read_chunk(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if csi_u_response_supported(&bytes) {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => wait(),
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Startup enhanced-keyboard probe (contract 130): writes the `CSI ? u`
 /// query and reads stdin for one short, exclusive window before the
 /// crossterm event reader hands keys to the loop, returning whether the
@@ -55,6 +87,13 @@ pub fn keyboard_probe_applicable(input_is_tty: bool, output_is_tty: bool) -> boo
 /// thread parked on the fd, stealing every later key from the crossterm
 /// event reader for the whole session (the Chinese-IME / paste regression
 /// surfaced this — all input vanished after the probe timed out).
+///
+/// The caller must have raw mode on before probing (contract 132): a
+/// canonical-mode tty never delivers the DSR answer — the frame has no
+/// newline, so the line discipline holds it back and the probe would always
+/// time out (the contract 130 enhancement never activated on real
+/// terminals). The CLI enters the terminal guard first, then probes, then
+/// negotiates.
 pub async fn probe_keyboard_enhancement() -> bool {
     if !keyboard_probe_applicable(
         std::io::stdin().is_terminal(),
@@ -87,28 +126,21 @@ pub async fn probe_keyboard_enhancement() -> bool {
         if !nonblock_armed {
             return false;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        let mut bytes = Vec::with_capacity(64);
-        let supported = loop {
-            let mut chunk = [0u8; 64];
-            // SAFETY: `fd` is stdin, valid while the process lives; `chunk`
-            // is a local buffer large enough for the returned count, and
-            // the raw read touches no other state.
-            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-            if n > 0 {
-                bytes.extend_from_slice(&chunk[..n as usize]);
-                if csi_u_response_supported(&bytes) {
-                    break true;
+        let supported = probe_read_loop(
+            |chunk| {
+                // SAFETY: `fd` is stdin, valid while the process lives;
+                // `chunk` is a local buffer large enough for the returned
+                // count, and the raw read touches no other state.
+                let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
                 }
-            } else if n == 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
-                || std::time::Instant::now() >= deadline
-            {
-                break false;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        };
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(100),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        );
         // SAFETY: restoring the original blocking mode; the fd is still
         // open and owned by the process.
         unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags) };
@@ -126,7 +158,7 @@ pub async fn probe_keyboard_enhancement() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{csi_u_response_supported, keyboard_probe_applicable};
+    use super::{csi_u_response_supported, keyboard_probe_applicable, probe_read_loop};
 
     #[test]
     fn test_keyboard_probe_parses_supported() {
@@ -166,6 +198,91 @@ mod tests {
         assert!(
             !csi_u_response_supported(b"\x1b[?1;2;3"),
             "a `CSI ?` frame without the `$u` terminator is not support"
+        );
+    }
+
+    #[test]
+    fn test_probe_read_loop_response_found() {
+        // Contract 132: a CSI-u frame on the first read answers the query
+        // immediately — no waiting for the deadline.
+        let supported = probe_read_loop(
+            |buf| {
+                buf[..8].copy_from_slice(b"\x1b[?1;1$u");
+                Ok(8)
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            || panic!("no wait expected on the data path"),
+        );
+        assert!(supported, "a complete frame on the first read is support");
+    }
+
+    #[test]
+    fn test_probe_read_loop_split_frame() {
+        // Contract 132: the frame may arrive split across reads (terminal
+        // pacing) — the accumulated buffer is scanned after every read.
+        let frame = b"\x1b[?1;1;2$u";
+        let mut delivered = 0usize;
+        let supported = probe_read_loop(
+            |buf| {
+                let n = (frame.len() - delivered).min(buf.len());
+                buf[..n].copy_from_slice(&frame[delivered..delivered + n]);
+                delivered += n;
+                Ok(n)
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            || panic!("no wait expected on the data path"),
+        );
+        assert!(supported, "a frame split across reads is recognized");
+    }
+
+    #[test]
+    fn test_probe_read_loop_deadline_while_data_flows() {
+        // Contract 132 C1 regression: sustained data without a frame must
+        // still stop at the deadline — the old loop only checked it on the
+        // WouldBlock path and spun while data kept flowing.
+        let mut reads = 0usize;
+        let supported = probe_read_loop(
+            |buf| {
+                buf[..4].copy_from_slice(b"data");
+                reads += 1;
+                Ok(4)
+            },
+            // A generous window keeps the test deterministic under parallel
+            // load: the data path iterates far more than twice within it.
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+            || panic!("no wait expected on the data path"),
+        );
+        assert!(!supported, "sustained data without a frame is not support");
+        assert!(reads >= 2, "the data path must iterate: {reads}");
+    }
+
+    #[test]
+    fn test_probe_read_loop_would_block_until_deadline() {
+        // Contract 132: a terminal that never answers keeps the probe
+        // polling and stops at the deadline — the standard-key degradation.
+        let supported = probe_read_loop(
+            |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            std::time::Instant::now() + std::time::Duration::from_millis(10),
+            || {},
+        );
+        assert!(!supported, "no reply within the window is not support");
+    }
+
+    #[test]
+    fn test_probe_read_loop_eof_and_error() {
+        // Contract 132: EOF and hard read errors end the probe immediately.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(
+            !probe_read_loop(|_| Ok(0), far, || panic!("no wait expected")),
+            "EOF ends the probe"
+        );
+        assert!(
+            !probe_read_loop(
+                |_| Err(std::io::Error::other("io")),
+                far,
+                || { panic!("no wait expected") }
+            ),
+            "a read error ends the probe"
         );
     }
 

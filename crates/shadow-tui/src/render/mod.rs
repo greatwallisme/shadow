@@ -9,11 +9,12 @@ use std::collections::VecDeque;
 
 use ratatui::Frame;
 use ratatui::Terminal;
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, ToolResultRef};
+use unicode_width::UnicodeWidthChar;
 
 use crate::env::ColorMode;
 
@@ -30,6 +31,57 @@ const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
 const MAX_TOOL_CARDS: usize = 200;
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
+
+/// The input area's maximum rows: a longer wrapped prompt scrolls its tail
+/// into view so the caret stays visible (contract 132, codex-style input
+/// height).
+const MAX_INPUT_ROWS: u16 = 5;
+
+/// Wraps `text` into rows of at most `max_cells` display cells. CJK wide
+/// characters count two cells and are never split across rows; a glyph
+/// wider than the whole row is dropped from the view (the prompt string
+/// keeps it — only the display clips, matching ratatui's own wrap). The
+/// same widths drive the caret, so the caret can never drift from the
+/// rendered text (contract 132 single-source rule).
+fn wrap_cells(text: &str, max_cells: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    let mut cells = 0usize;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width > max_cells {
+            continue;
+        }
+        if cells + width > max_cells {
+            rows.push(std::mem::take(&mut row));
+            cells = 0;
+        }
+        row.push(ch);
+        cells += width;
+    }
+    rows.push(row);
+    rows
+}
+
+/// The caret position on the input area: the end of the last wrapped row.
+/// Pure so tests can assert the exact cell without a terminal. The fallback
+/// chain (contract 132): a zero-size input area yields no caret — no u16
+/// underflow (the C3 panic regression) — otherwise the caret sits after the
+/// last row's text, clamped to the area's last column.
+#[must_use]
+pub fn caret_position(input: Rect, rows: &[Line<'_>]) -> Option<Position> {
+    if input.height == 0 || input.width == 0 || rows.is_empty() {
+        return None;
+    }
+    let visible = input
+        .height
+        .min(u16::try_from(rows.len()).unwrap_or(u16::MAX))
+        .max(1);
+    let last_width = rows.last().map_or(0, Line::width) as u16;
+    let x = (input.x + last_width).min(input.x + input.width - 1);
+    let y = input.y + visible - 1;
+    Some(Position { x, y })
+}
 
 /// The streamed-text projection of `TextDelta` events.
 ///
@@ -1147,8 +1199,23 @@ impl Renderer {
         // content keeps all the room (contract 131 height adaptation).
         let short = area.height < 8;
         let tools_height = if short { 0 } else { tools_height };
-        let input_height = u16::from(!short);
         let help_height = if short { 0 } else { help_height };
+        // The input area grows with the wrapped prompt (contract 132): the
+        // rows are computed once and shared by the layout, the paragraph and
+        // the caret, so the caret can never drift from the rendered text
+        // (the old code measured the prompt twice and diverged on newlines).
+        let input_rows = if short {
+            Vec::new()
+        } else {
+            self.input_lines(&model.prompt, area.width)
+        };
+        let input_height = if short {
+            0
+        } else {
+            u16::try_from(input_rows.len())
+                .unwrap_or(0)
+                .clamp(1, MAX_INPUT_ROWS)
+        };
         let chrome = 2 + input_height + help_height + 1; // header + sep + input + help + footer
         let content_height = area.height.saturating_sub(chrome + tools_height).max(1);
 
@@ -1187,23 +1254,19 @@ impl Renderer {
             frame.render_widget(Paragraph::new(tool_lines), tools);
         }
         if input_height > 0 {
-            frame.render_widget(Paragraph::new(self.input_line(model)), input);
+            // The tail is kept in view when the prompt wraps past the cap:
+            // the caret stays on the last visible row.
+            let scroll = u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
+                .unwrap_or(0);
+            if let Some(position) = caret_position(input, &input_rows) {
+                frame.set_cursor_position(position);
+            }
+            frame.render_widget(Paragraph::new(input_rows).scroll((scroll, 0)), input);
         }
         if help_height > 0 {
             frame.render_widget(Paragraph::new(self.help_lines()), help);
         }
         frame.render_widget(Paragraph::new(self.footer_line(model, area.width)), footer);
-        // Park the cursor at the end of the edited prompt: ratatui 0.29
-        // shows the cursor automatically whenever a position is set, so the
-        // input line always carries a visible caret (contract 131).
-        if input_height > 0 {
-            let prompt_width = Line::from(Span::raw(model.prompt.clone())).width() as u16;
-            let cursor_x = (input.x + 2 + prompt_width).min(input.x + input.width - 1);
-            frame.set_cursor_position(Position {
-                x: cursor_x,
-                y: input.y,
-            });
-        }
     }
 
     /// One-line header: brand + model (provider) on the left, the animated
@@ -1339,15 +1402,31 @@ impl Renderer {
         out
     }
 
-    /// The input line: `❯ ` prefix plus the live prompt (contract 131).
-    /// Pasted text may carry newlines (bracketed paste of multi-line
-    /// content); they render as spaces so the single-line box never grows —
-    /// the submitted string keeps them (Enter submits the full text).
-    fn input_line<'a>(&self, model: &Model) -> Line<'a> {
-        Line::from(vec![
-            self.span("❯ ", Some(self.palette.accent)),
-            Span::raw(model.prompt.replace(['\r', '\n'], " ")),
-        ])
+    /// The input area rows (contract 131/132): the prompt wrapped to the
+    /// terminal width with the `❯ ` prefix on the first row. Pasted text may
+    /// carry newlines — `\r\n`/`\r` become row breaks and long lines wrap,
+    /// so the input box grows with the content instead of clipping it
+    /// (codex-style input height); the submitted string keeps everything
+    /// (Enter submits the full text).
+    fn input_lines<'a>(&self, prompt: &str, width: u16) -> Vec<Line<'a>> {
+        let max_cells = usize::from(width.max(1));
+        let mut rows: Vec<Line<'a>> = Vec::new();
+        let mut first = true;
+        for logical in prompt.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            for chunk in wrap_cells(logical, max_cells) {
+                let mut spans = Vec::with_capacity(2);
+                if first {
+                    spans.push(self.span("❯ ", Some(self.palette.accent)));
+                }
+                spans.push(Span::raw(chunk));
+                rows.push(Line::from(spans));
+                first = false;
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Line::from(vec![self.span("❯ ", Some(self.palette.accent))]));
+        }
+        rows
     }
 
     /// The `?` help overlay rows (contract 131): the full binding list, dim.
@@ -1473,10 +1552,11 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::layout::Rect;
+    use ratatui::layout::{Position, Rect};
+    use ratatui::text::{Line, Span};
     use shadow_protocol::Event;
 
-    use super::{Activity, Model, Palette, Renderer};
+    use super::{Activity, Model, Palette, Renderer, caret_position, wrap_cells};
     use crate::env::ColorMode;
 
     const MOCK_TS: &str = "2026-01-01T00:00:00Z";
@@ -2392,21 +2472,128 @@ mod tests {
     }
 
     #[test]
-    fn test_render_input_prompt_chinese_and_newline_safe() {
-        // Contract 131 + Chinese IME: a Chinese prompt (2-column cells)
-        // renders on the input line, and newlines pasted into the prompt
-        // render as spaces so the single-line box never grows.
+    fn test_render_input_multiline_rows() {
+        // Contract 131 + Chinese IME + 132: a Chinese prompt (2-column
+        // cells) renders on the input area, and newlines pasted into the
+        // prompt become row breaks — the box grows instead of clipping.
         let mut model = Model::new();
         model.prompt = "列出目录里的文件\n第二行".to_owned();
         let lines = render_lines(&mut model, 60, 8);
         // Wide glyphs occupy two cells in the TestBackend projection, so the
-        // line reads with a continuation space after each CJK character.
+        // rows read with a continuation space after each CJK character. The
+        // first row carries the `❯ ` prefix; the second row has none.
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("❯ 列 出 目 录 里 的 文 件  第 二 行")),
-            "chinese prompt with newline-as-space visible: {lines:?}"
+                .any(|line| line.contains("❯ 列 出 目 录 里 的 文 件")),
+            "first row with prefix visible: {lines:?}"
         );
+        assert!(
+            lines.iter().any(|line| line.contains("第 二 行")),
+            "second row without prefix visible: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("件  第")),
+            "newlines must break rows, not render as spaces: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_input_rows_capped_scrolled() {
+        // Contract 132: more wrapped rows than MAX_INPUT_ROWS cap the input
+        // area and scroll its tail into view — the first row (with the
+        // prefix) scrolls out, the last row stays visible, the content area
+        // survives.
+        let mut model = Model::new();
+        model.prompt = "AAAA\nBBBB\nCCCC\nDDDD\nEEEE\nFFFF".to_owned();
+        let lines = render_lines(&mut model, 60, 20);
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains('A'),
+            "the first row scrolls out: {joined:?}"
+        );
+        assert!(
+            !joined.contains("❯ "),
+            "the prefix row scrolls out: {joined:?}"
+        );
+        assert!(
+            joined.contains("BBBB"),
+            "the tail stays visible: {joined:?}"
+        );
+        assert!(
+            joined.contains("FFFF"),
+            "the last row stays visible: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_zero_width_input_no_panic() {
+        // Contract 132 C3 regression: a 0-column terminal must render the
+        // whole frame without a caret and without a subtraction underflow
+        // (shadow-tui CLAUDE.md rendering robustness: no panic).
+        let mut model = Model::new();
+        model.prompt = "列".to_owned();
+        let mut terminal = Terminal::new(TestBackend::new(0, 10)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                Renderer::new(Palette::default(), ColorMode::TrueColor).draw(frame, &mut model);
+            })
+            .expect("draw must not panic");
+    }
+
+    #[test]
+    fn test_wrap_cells_cjk_and_ascii() {
+        // Contract 132: rows never exceed max_cells; CJK counts 2 cells and
+        // is never split across rows; a glyph wider than the whole row is
+        // dropped from the view; the empty string yields a single empty row.
+        assert_eq!(wrap_cells("abcd", 2), ["ab", "cd"]);
+        assert_eq!(wrap_cells("列出目录", 4), ["列出", "目录"]);
+        assert_eq!(wrap_cells("a列b", 3), ["a列", "b"]);
+        assert_eq!(
+            wrap_cells("a列b", 1),
+            ["a", "b"],
+            "a 2-cell glyph drops at 1 cell"
+        );
+        assert_eq!(wrap_cells("", 5), [""]);
+    }
+
+    #[test]
+    fn test_caret_position_single_row_after_prompt() {
+        // Contract 132: on a single row the caret sits after the `❯ `
+        // prefix plus the prompt text (the row width already includes the
+        // prefix — the formula is always x = input.x + last-row width).
+        let row = Line::from(vec![Span::raw("❯ "), Span::raw("列")]);
+        let position = caret_position(Rect::new(0, 20, 80, 1), &[row]);
+        assert_eq!(position, Some(Position { x: 4, y: 20 }));
+    }
+
+    #[test]
+    fn test_caret_position_multiline_last_row() {
+        // Contract 132 C4 regression: with multiple rows the caret sits at
+        // the end of the LAST row (no prefix there) — the old code parked
+        // it N cells short of the visible end and never on the right row.
+        let rows = vec![
+            Line::from(vec![Span::raw("❯ "), Span::raw("a")]),
+            Line::from(Span::raw("列")),
+        ];
+        let position = caret_position(Rect::new(0, 10, 80, 2), &rows);
+        assert_eq!(position, Some(Position { x: 2, y: 11 }));
+    }
+
+    #[test]
+    fn test_caret_position_clamped_and_zero_width() {
+        // Contract 132 fallback chain (C3 regression): a row wider than the
+        // area clamps to the last column; a zero-width or zero-height input
+        // area yields no caret — no u16 underflow anywhere.
+        let rows = vec![Line::from(vec![Span::raw("❯ "), Span::raw("abc")])];
+        assert_eq!(
+            caret_position(Rect::new(0, 0, 3, 1), &rows),
+            Some(Position { x: 2, y: 0 }),
+            "a wide row clamps to the last column"
+        );
+        assert_eq!(caret_position(Rect::new(0, 0, 0, 1), &rows), None);
+        assert_eq!(caret_position(Rect::new(0, 0, 80, 0), &rows), None);
+        assert_eq!(caret_position(Rect::new(0, 0, 80, 1), &[]), None);
     }
 
     #[test]

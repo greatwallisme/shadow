@@ -231,6 +231,25 @@ impl<C: TerminalControl> TerminalGuard<C> {
         &self.control
     }
 
+    /// Enables the enhanced keyboard protocol on an already-entered guard
+    /// (contract 132): the startup probe now runs in raw mode, so the
+    /// negotiation result arrives after [`TerminalGuard::enter`] — the CLI
+    /// enters without enhancement, probes, then applies the result here.
+    /// A failure keeps the standard key events with the remaining modes
+    /// intact (degradation, not a crash).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the protocol cannot be enabled; the guard
+    /// stays otherwise intact.
+    pub fn enable_keyboard_enhancement(&mut self) -> Result<(), TuiError> {
+        self.control
+            .enable_keyboard_enhancement()
+            .map_err(TuiError::Io)?;
+        self.keyboard_enhancement = true;
+        Ok(())
+    }
+
     fn enable_all(
         &mut self,
         use_alt_screen: bool,
@@ -439,6 +458,104 @@ mod tests {
 
         let result = TerminalGuard::enter(FailingAltControl, true, true, true);
         assert!(result.is_err(), "enter must surface the failure");
+    }
+
+    #[test]
+    fn test_terminal_guard_post_enter_keyboard_enhancement() {
+        // Contract 132: the CLI enters without enhancement, probes in raw
+        // mode, then enables via the guard — restore pops symmetrically,
+        // exactly like the enter-time negotiation of contract 130.
+        let control = MockControl::default();
+        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+        assert!(!guard.keyboard_enhancement_active());
+        guard
+            .enable_keyboard_enhancement()
+            .expect("enable succeeds");
+        assert!(guard.keyboard_enhancement_active());
+        guard.restore().expect("restore succeeds");
+        assert!(!guard.keyboard_enhancement_active());
+        assert_eq!(
+            guard.control().events(),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "enable_kb",
+                "disable_kb",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_terminal_guard_post_enter_enable_failure_degrades() {
+        // Contract 132: a failed post-probe negotiation keeps the standard
+        // key events and leaves the other modes intact — restore never pops
+        // a disable_kb that was never pushed.
+        #[derive(Debug)]
+        struct FailingEnhancementControl {
+            log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+
+        impl TerminalControl for FailingEnhancementControl {
+            fn enable_raw_mode(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("enable_raw");
+                Ok(())
+            }
+            fn disable_raw_mode(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("disable_raw");
+                Ok(())
+            }
+            fn enter_alternate_screen(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("enter_alt");
+                Ok(())
+            }
+            fn leave_alternate_screen(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("leave_alt");
+                Ok(())
+            }
+            fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("enable_bp");
+                Ok(())
+            }
+            fn disable_bracketed_paste(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("disable_bp");
+                Ok(())
+            }
+            fn enable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("no enhancement"))
+            }
+            fn disable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("disable_kb");
+                Ok(())
+            }
+        }
+
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let control = FailingEnhancementControl {
+            log: std::sync::Arc::clone(&log),
+        };
+        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+        assert!(guard.enable_keyboard_enhancement().is_err());
+        assert!(!guard.keyboard_enhancement_active());
+        assert!(guard.raw_mode_active());
+        assert!(guard.alternate_screen_active());
+        assert!(guard.bracketed_paste_active());
+        guard.restore().expect("restore succeeds");
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_bp",
+                "disable_bp",
+                "leave_alt",
+                "disable_raw"
+            ],
+            "no disable_kb without a prior enable_kb"
+        );
     }
 
     #[test]

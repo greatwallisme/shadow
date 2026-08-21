@@ -130,16 +130,16 @@ async fn run_tui(
 
     // RAII terminal ownership: raw mode / alternate screen / bracketed paste
     // are restored on every exit path, including a panic unwind (contract 050).
-    // Enhanced keyboard protocol (contract 130): probe support before the
-    // modes are entered so a supporting terminal receives precise key events
-    // (modifier resolution, event types); a timeout / non-TTY reply degrades
-    // to standard keys with zero behavior difference.
-    let use_keyboard_enhancement = probe_keyboard_enhancement().await;
+    // Enhanced keyboard protocol (contract 130/132): enter the terminal modes
+    // first, then probe — a canonical-mode tty never delivers the DSR answer
+    // (the frame has no newline, so the line discipline holds it back) and a
+    // pre-enter probe could never succeed. A timeout / non-TTY reply / failed
+    // negotiation degrades to standard keys with zero behavior difference.
     let mut guard = match TerminalGuard::enter(
         CrosstermControl,
         context.use_alternate_screen(),
         context.use_bracketed_paste(),
-        use_keyboard_enhancement,
+        false,
     ) {
         Ok(guard) => guard,
         Err(e) => {
@@ -147,6 +147,11 @@ async fn run_tui(
             return ExitCode::from(1);
         }
     };
+    if probe_keyboard_enhancement().await
+        && let Err(e) = guard.enable_keyboard_enhancement()
+    {
+        err_out(format!("shadow: warning: keyboard enhancement failed: {e}"));
+    }
     // Signal handlers (SIGHUP / SIGINT / SIGTERM) flip a shutdown watch; the
     // loop breaks on it and the guard's Drop restores the terminal (contract
     // 050).
@@ -895,6 +900,43 @@ mod tests {
         assert_eq!(
             key_router(&multi, &mut state, false, ""),
             UiAction::Insert("第一行\n第二行".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_probe_negotiation_after_guard_structural() {
+        // Contract 132: the enhanced-keyboard probe must run after raw mode
+        // is up (a canonical-mode tty never delivers the DSR frame, so a
+        // pre-guard probe can never succeed — the ordering is the single
+        // switch for contract 130 on real terminals). The guard enters
+        // without enhancement, the negotiation applies after the probe, and
+        // a failed negotiation degrades with a stderr notice, not a crash.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source readable");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let enter = production
+            .find("TerminalGuard::enter")
+            .expect("the guard entry call is present");
+        let probe = production
+            .find("probe_keyboard_enhancement().await")
+            .expect("the probe call is present");
+        let enable = production
+            .find("guard.enable_keyboard_enhancement()")
+            .expect("the post-probe negotiation call is present");
+        assert!(
+            enter < probe,
+            "the probe must run after raw mode is entered"
+        );
+        assert!(
+            probe < enable,
+            "the negotiation must apply after the probe result"
+        );
+        assert!(
+            production.contains("shadow: warning: keyboard enhancement failed"),
+            "a failed negotiation degrades with a stderr notice, not a crash"
         );
     }
 
