@@ -2081,13 +2081,14 @@ fn test_effort_latch_flip_rejected() {
 fn test_anthropic_thinking_budget_effort_ladder() {
     // The tier-to-budget ladder is table-driven in the adapter (contract
     // 135); None and Medium keep the pre-wiring value so an unconfigured
-    // upgrade emits byte-identical thinking blocks.
+    // upgrade emits byte-identical thinking blocks. Max clamps to
+    // max_tokens - 1 under the default 20_000 cap (contract 138).
     let cases = [
         (None, 10_000),
         (Some(EffortLevel::Low), 4_096),
         (Some(EffortLevel::Medium), 10_000),
         (Some(EffortLevel::High), 16_384),
-        (Some(EffortLevel::Max), 32_768),
+        (Some(EffortLevel::Max), 19_999),
     ];
     for (effort, expected) in cases {
         let provider = AnthropicProvider::new(AnthropicConfig {
@@ -2107,6 +2108,66 @@ fn test_anthropic_thinking_budget_effort_ladder() {
             "effort {effort:?} must map to budget {expected}"
         );
     }
+}
+
+#[test]
+fn test_thinking_budget_clamped_below_max_tokens() {
+    // The ladder is clamped strictly below THIS request's max_tokens
+    // (contract 138): tight caps saturate the tier, never producing an
+    // illegal budget_tokens >= max_tokens body.
+    let cases = [
+        (None, 20_000u64, 10_000u64),
+        (Some(EffortLevel::Low), 20_000, 4_096),
+        (Some(EffortLevel::Medium), 20_000, 10_000),
+        (Some(EffortLevel::High), 20_000, 16_384),
+        (Some(EffortLevel::Max), 20_000, 19_999),
+        (Some(EffortLevel::Max), 4_096, 4_095),
+        (Some(EffortLevel::Max), 2_000, 1_999),
+    ];
+    for (effort, max_tokens, expected) in cases {
+        let provider = AnthropicProvider::new(AnthropicConfig {
+            thinking: true,
+            effort,
+            ..AnthropicConfig::claude_sonnet()
+        });
+        let request = ChatRequest {
+            model: "claude-sonnet-5".to_owned(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            tools: None,
+            max_tokens: Some(max_tokens),
+            stream: true,
+        };
+        let body = provider.build_body(&request, CacheControlOptions::default());
+        assert_eq!(body["max_tokens"], json!(max_tokens));
+        assert_eq!(
+            body["thinking"]["budget_tokens"],
+            json!(expected),
+            "effort {effort:?} at cap {max_tokens} must clamp to {expected}"
+        );
+    }
+}
+
+#[test]
+fn test_thinking_dropped_when_budget_cannot_fit() {
+    // A cap too tight for even the API-minimum budget omits the thinking
+    // block entirely instead of guaranteeing a 400 (contract 138).
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        thinking: true,
+        effort: Some(EffortLevel::Max),
+        ..AnthropicConfig::claude_sonnet()
+    });
+    let request = ChatRequest {
+        model: "claude-sonnet-5".to_owned(),
+        messages: vec![ChatMessage::text("user", "hi")],
+        tools: None,
+        max_tokens: Some(1_024),
+        stream: true,
+    };
+    let body = provider.build_body(&request, CacheControlOptions::default());
+    assert!(
+        body.get("thinking").is_none(),
+        "no illegal thinking block under a 1024-token cap: {body}"
+    );
 }
 
 #[test]

@@ -371,12 +371,6 @@ impl Config {
         self.get_str("permissions.mode").unwrap_or("ask")
     }
 
-    /// The default effort level (default: `medium`).
-    #[must_use]
-    pub fn effort_default(&self) -> &str {
-        self.get_str("effort.default").unwrap_or("medium")
-    }
-
     /// Network destinations the current configuration would contact.
     #[must_use]
     pub fn outbound(&self) -> Vec<Outbound> {
@@ -1141,7 +1135,7 @@ mod tests {
             .with_project_dir(&root2)
             .load()
             .expect("loads merged config");
-        assert_eq!(config.effort_default(), "high");
+        assert_eq!(config.get_str("effort.default"), Some("high"));
 
         // Global alone overrides defaults.
         let global = toml::from_str("[permissions]\nmode = \"allow\"\n").expect("parses global");

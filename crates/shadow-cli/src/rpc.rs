@@ -24,7 +24,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let rules = match crate::load_rules(&cwd) {
+    let rules = match crate::load_rules(&cwd, config.as_ref()) {
         Ok(rules) => rules,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));

@@ -33,6 +33,11 @@ pub enum EventKind {
     /// A streaming text block; `index` increments per turn and may be used to
     /// aggregate or replay deltas in order.
     TextDelta { index: u32, text: String },
+    /// A piece of the model's chain of thought (DeepSeek thinking mode,
+    /// contract 137): persisted so a resumed session can replay
+    /// `reasoning_content` on assistant tool-call messages. Never rendered
+    /// and never merged into visible text.
+    ReasoningDelta { text: String },
     /// The model requested a tool invocation.
     ToolCall {
         call_id: String,
@@ -101,6 +106,7 @@ impl EventKind {
         match self {
             Self::TurnStarted { .. } => "turn_started",
             Self::TextDelta { .. } => "text_delta",
+            Self::ReasoningDelta { .. } => "reasoning_delta",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::PermissionRequest { .. } => "permission_request",

@@ -71,7 +71,7 @@ fn test_config_init_sample_round_trips_through_loader() {
         "the sample must not self-violate: {:?}",
         config.violations()
     );
-    assert_eq!(config.effort_default(), "medium");
+    assert_eq!(config.get_str("effort.default"), Some("medium"));
     assert_eq!(config.permission_mode(), "ask");
     assert_eq!(config.default_provider(), Some("deepseek"));
     assert_eq!(config.provider_model("deepseek"), Some("deepseek-v4-flash"));
@@ -92,5 +92,25 @@ fn test_config_init_refuses_to_overwrite_existing() {
         std::fs::read_to_string(dir.join("shadow.toml")).expect("reads"),
         "anchor",
         "the existing file stays byte-identical"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_init_refuses_dangling_symlink() {
+    // A dangling symlink counts as "exists" (contract 139): the write must
+    // never follow the link and materialize the sample at the target path.
+    let (dir, _guard) = temp_root();
+    std::os::unix::fs::symlink(dir.join("no-such-target"), dir.join("shadow.toml"))
+        .expect("creates dangling symlink");
+    let output = run_init(&dir);
+    assert_eq!(output.status.code(), Some(2), "refusal exits 2");
+    assert!(
+        !dir.join("no-such-target").exists(),
+        "the link target must not be created"
+    );
+    assert!(
+        std::fs::symlink_metadata(dir.join("shadow.toml")).is_ok(),
+        "the link itself is untouched"
     );
 }

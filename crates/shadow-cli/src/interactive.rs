@@ -74,7 +74,7 @@ async fn build_agent(
     let model = provider.model().to_owned();
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let rules = crate::load_rules(&cwd)?;
+    let rules = crate::load_rules(&cwd, config.as_ref())?;
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
     let mode = config
         .as_ref()
@@ -1198,7 +1198,7 @@ mod tests {
         // `--no-approve` reaches the interactive assembly: a would-ask bash
         // command is denied instead of silently auto-approved (contract 052).
         let cwd = std::env::current_dir().unwrap_or_default();
-        let rules = crate::load_rules(&cwd).expect("rules load");
+        let rules = crate::load_rules(&cwd, None).expect("rules load");
         let context = Arc::new(crate::run::gated_context(
             std::env::temp_dir(),
             true,

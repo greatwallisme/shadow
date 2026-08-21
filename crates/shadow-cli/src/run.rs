@@ -63,11 +63,16 @@ fn load_fixture(path: &str) -> Result<Vec<Vec<ProviderChunk>>, String> {
 /// [`EffortLevel`] cannot parse — a mistyped tier must fail at startup,
 /// never silently degrade to the endpoint default.
 fn resolve_effort(config: Option<&shadow_config::Config>) -> Result<Option<EffortLevel>, String> {
-    let Some(raw) = config
-        .and_then(|c| c.get("effort.default"))
-        .and_then(toml::Value::as_str)
-    else {
+    let Some(value) = config.and_then(|c| c.get("effort.default")) else {
         return Ok(None);
+    };
+    // Type-strict (contract 139): a present-but-non-string value is the same
+    // class of configuration error as a mistyped tier — startup fails, it
+    // never silently degrades to the endpoint default.
+    let Some(raw) = value.as_str() else {
+        return Err(format!(
+            "invalid `effort.default`: expected a string, got `{value}`"
+        ));
     };
     let level = raw
         .parse::<EffortLevel>()
@@ -93,11 +98,14 @@ pub(crate) fn build_provider(
     fixture: Option<&str>,
     config: Option<&shadow_config::Config>,
 ) -> Result<Arc<dyn Provider>, String> {
+    // Effort validation precedes the fixture short-circuit (contract 139):
+    // a mistyped tier fails at startup regardless of how the provider is
+    // sourced.
+    let effort = resolve_effort(config)?;
     if let Some(path) = fixture {
         let turns = load_fixture(path)?;
         return Ok(Arc::new(ScriptedProvider::new("fixture", turns)));
     }
-    let effort = resolve_effort(config)?;
     let provider_name = config
         .and_then(shadow_config::Config::default_provider)
         .unwrap_or("deepseek")
@@ -290,24 +298,35 @@ pub(crate) fn seed_from_store(
 /// session actually resolved enter an assistant message, a dangling segment
 /// with text keeps its text with the calls cleared, and the persisted events
 /// themselves are never rewritten.
-pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
-    // The set of call ids the session actually resolved, collected up front so
-    // every flush filters against the final resolution state (a later result
-    // still counts for an earlier pending call).
-    let resolved: std::collections::HashSet<String> = events
+/// The set of call ids the session actually resolved, collected up front so
+/// every flush filters against the final resolution state (a later result
+/// still counts for an earlier pending call).
+fn resolved_call_ids(events: &[Event]) -> std::collections::HashSet<String> {
+    events
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::ToolResult { call_id, .. } => Some(call_id.clone()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
+    let resolved = resolved_call_ids(events);
     let mut messages = Vec::new();
     let mut assistant_text = String::new();
     let mut tool_calls: Vec<shadow_provider::ToolCall> = Vec::new();
     let mut has_assistant = false;
     let mut has_tools = false;
+    let mut reasoning = String::new();
     for event in events {
         match &event.kind {
+            EventKind::ReasoningDelta { text } => {
+                // Chain-of-thought deltas accumulate into the pending
+                // assistant segment (contract 137) so the rebuilt tool-call
+                // message carries the replay field the live loop attached.
+                reasoning.push_str(text);
+            }
             EventKind::UserPrompt { text } => {
                 flush_assistant(
                     &mut messages,
@@ -315,6 +334,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &mut reasoning,
                     &resolved,
                 );
                 messages.push(shadow_provider::ChatMessage::text("user", text));
@@ -329,6 +349,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &mut reasoning,
                     &resolved,
                 );
                 messages.push(shadow_provider::ChatMessage::text(
@@ -366,6 +387,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     &mut tool_calls,
                     &mut has_assistant,
                     &mut has_tools,
+                    &mut reasoning,
                     &resolved,
                 );
                 let text = match reference {
@@ -388,6 +410,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         &mut tool_calls,
         &mut has_assistant,
         &mut has_tools,
+        &mut reasoning,
         &resolved,
     );
     // Well-formedness invariant (contract 064): every assistant message that
@@ -445,6 +468,7 @@ fn flush_assistant(
     tool_calls: &mut Vec<shadow_provider::ToolCall>,
     has_assistant: &mut bool,
     has_tools: &mut bool,
+    reasoning: &mut String,
     resolved: &std::collections::HashSet<String>,
 ) {
     if !*has_assistant && !*has_tools {
@@ -455,10 +479,15 @@ fn flush_assistant(
         .into_iter()
         .filter(|call| resolved.contains(&call.id))
         .collect();
+    let reasoning = std::mem::take(reasoning);
     if !calls.is_empty() {
-        messages.push(shadow_provider::ChatMessage::assistant_tool_calls(
-            text, calls,
-        ));
+        let mut message = shadow_provider::ChatMessage::assistant_tool_calls(text, calls);
+        // Mirror the live-loop attachment rule (contract 136/137): only a
+        // tool-call segment carries the replay field.
+        if !reasoning.is_empty() {
+            message.reasoning_content = Some(reasoning);
+        }
+        messages.push(message);
     } else if let Some(text) = text {
         messages.push(shadow_provider::ChatMessage::text("assistant", text));
     }
@@ -883,7 +912,7 @@ pub async fn run(
     };
     let registry = Arc::new(builtin_registry());
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let rules = match crate::load_rules(&cwd) {
+    let rules = match crate::load_rules(&cwd, config.as_ref()) {
         Ok(rules) => rules,
         Err(e) => {
             return fail(json, &e, 2);
@@ -990,7 +1019,7 @@ mod tests {
     use shadow_protocol::{Event, EventKind, ToolResultRef};
     use shadow_provider::openai::EffortLevel;
 
-    use super::{build_provider, resolve_effort};
+    use super::{build_provider, reconstruct_messages, resolve_effort};
 
     /// A guarded temp working directory removed on drop (contract 040).
     struct TempDirGuard {
@@ -1145,7 +1174,7 @@ mod tests {
         // assembly (contract 042).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("shadow.rules"), "deny = [\"rm\"]\n").expect("writes rules");
-        let rules = crate::load_rules(&dir).expect("rules load");
+        let rules = crate::load_rules(&dir, None).expect("rules load");
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("rm -rf /").decision,
@@ -1162,7 +1191,7 @@ mod tests {
             "allow = [\"npm install lodash\"]\n",
         )
         .expect("writes rules");
-        let rules = crate::load_rules(&dir).expect("rules load");
+        let rules = crate::load_rules(&dir, None).expect("rules load");
         let model = crate::permission_model(false, "ask", rules);
         assert_eq!(
             model.evaluate("npm install lodash").decision,
@@ -1176,7 +1205,168 @@ mod tests {
         // ignored (deny rules must not be dropped, contract 042).
         let (dir, _guard) = temp_dir();
         std::fs::write(dir.join("shadow.rules"), "deny = [\n").expect("writes corrupt rules");
-        crate::load_rules(&dir).unwrap_err();
+        crate::load_rules(&dir, None).unwrap_err();
+    }
+
+    #[test]
+    fn test_rules_files_config_key_wired() {
+        // `permissions.rules_files` names the loaded rule files (contract
+        // 139): a configured file's deny entries reach the merged policy.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("custom.rules"), "deny = [\"rm\"]\n").expect("writes rules");
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[permissions]\nrules_files = [\"custom.rules\"]\n",
+        )
+        .expect("writes shadow.toml");
+        let config = loader(&dir);
+        let rules = crate::load_rules(&dir, Some(&config)).expect("rules load");
+        let model = crate::permission_model(false, "ask", rules);
+        assert_eq!(
+            model.evaluate("rm -rf /").decision,
+            shadow_execpolicy::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_rules_files_default_unchanged() {
+        // Without the key the single `shadow.rules` loads exactly as before
+        // (contract 139: the default behavior is unchanged).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.rules"), "deny = [\"git push\"]\n").expect("writes rules");
+        let rules = crate::load_rules(&dir, None).expect("rules load");
+        let model = crate::permission_model(false, "ask", rules);
+        assert_eq!(
+            model.evaluate("git push --force").decision,
+            shadow_execpolicy::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_resolve_effort_rejects_non_string() {
+        // A present-but-non-string `effort.default` is the same class of
+        // configuration error as a mistyped tier: startup fails loudly
+        // (contract 139), it never silently degrades.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = 3\n")
+            .expect("writes shadow.toml");
+        let config = loader(&dir);
+        let error = resolve_effort(Some(&config)).expect_err("non-string tier fails");
+        assert!(error.contains("effort"), "error names the key: {error}");
+    }
+
+    #[test]
+    fn test_fixture_still_validates_effort() {
+        // Effort validation precedes the fixture short-circuit (contract
+        // 139): the same invalid config fails identically with or without
+        // `--fixture`.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
+            .expect("writes shadow.toml");
+        let config = loader(&dir);
+        let error = build_provider(Some("unused-fixture.json"), Some(&config))
+            .expect_err("invalid effort fails even with a fixture");
+        assert!(error.contains("effort"), "error names the key: {error}");
+    }
+
+    #[test]
+    fn test_reasoning_delta_round_trips_to_reconstructed_message() {
+        // Persisted reasoning deltas rebuild the assistant tool-call
+        // message's replay field (contract 137): resume reproduces what the
+        // live loop attached.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "think ".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "more".to_owned(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "call-1".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "a" }),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "call-1".to_owned(),
+                    ok: true,
+                    budget_kind: None,
+                    reference: ToolResultRef::Inline("ok".to_owned()),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        let assistant = messages
+            .iter()
+            .find(|m| m.tool_calls.is_some())
+            .expect("assistant tool-call message exists");
+        assert_eq!(
+            assistant.reasoning_content.as_deref(),
+            Some("think more"),
+            "the replay field is rebuilt from persisted deltas"
+        );
+    }
+
+    #[test]
+    fn test_reconstructed_plain_round_omits_reasoning() {
+        // A plain-text segment never carries the replay field after
+        // reconstruction (contract 137 mirrors the live attachment rule).
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "quiet".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "plain".to_owned(),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        let assistant = messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message exists");
+        assert!(assistant.tool_calls.is_none(), "plain round: no tool calls");
+        assert!(
+            assistant.reasoning_content.is_none(),
+            "plain rounds never carry the replay field: {:?}",
+            assistant.reasoning_content
+        );
     }
 
     #[test]

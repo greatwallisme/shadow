@@ -69,8 +69,8 @@ high，max 直接生效（服务端不映射）；思考开关默认 enabled。
 场景: 四档加 None 全表断言
   测试: test_anthropic_thinking_budget_effort_ladder
   假设 AnthropicConfig.effort 分别为 None/Low/Medium/High/Max 且 thinking enabled
-  当 构建请求体
-  那么 budget_tokens 分别为 10000/4096/10000/16384/32768
+  当 构建请求体（默认 max_tokens=20000）
+  那么 budget_tokens 分别为 10000/4096/10000/16384/19999（Max 按 138 钳到 max_tokens-1）
 
 场景: effort 不单独触发 thinking
   测试: test_anthropic_effort_alone_does_not_enable_thinking

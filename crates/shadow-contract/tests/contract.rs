@@ -221,3 +221,28 @@ fn test_upstream_regression_fails() {
     assert!(!report.passed);
     assert!(report.dispositions.iter().any(|d| d.contains("unmapped")));
 }
+
+#[test]
+fn test_session_version_two_registered_and_v1_loads() {
+    // Contract 137: the session surface is at v2 (additive reasoning_delta
+    // event kind); a v1 header still loads and migrates with an identity
+    // step, and the changelog registers the shipped extension.
+    assert_eq!(CURRENT_SESSION_VERSION, 2);
+    assert_eq!(
+        shadow_contract::shipped_changelog().latest_version(Surface::Session),
+        2
+    );
+    let v1 = json!({
+        "format": "shadow-session",
+        "version": 1,
+        "session_id": "s",
+        "created_at": "2026-01-01T00:00:00Z",
+        "parent_id": null,
+        "model": "m"
+    })
+    .to_string();
+    let migrated = migrate_header(&v1).expect("v1 header migrates");
+    assert_eq!(migrated.applied, vec![2], "only the v1->v2 step applies");
+    assert_eq!(migrated.header["version"], 2);
+    assert_eq!(migrated.header["model"], "m", "header content is preserved");
+}

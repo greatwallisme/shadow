@@ -142,9 +142,11 @@ impl ChangeLog {
 pub fn shipped_changelog() -> ChangeLog {
     let mut log = ChangeLog::new();
     // The v0→v1 session header migration really shipped (migrate_header).
+    // Pinned to literal 1: it IS the v0→v1 step, so it must not track
+    // `CURRENT_SESSION_VERSION` (which moves on as new steps ship).
     log.register(
         BreakingChange {
-            version: shadow_protocol::CURRENT_SESSION_VERSION,
+            version: 1,
             surface: Surface::Session,
             description: "session header gains schema_version + model fields".to_owned(),
         },
@@ -162,6 +164,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli migration registers");
+    // The v1→v2 session extension really shipped (contract 137): the event
+    // vocabulary gains `reasoning_delta`. Additive events only — the header
+    // shape is untouched, so the migration is an identity on the header.
+    log.register(
+        BreakingChange {
+            version: 2,
+            surface: Surface::Session,
+            description: "event vocabulary gains reasoning_delta (thinking-mode replay)".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v2 migration registers");
     log
 }
 

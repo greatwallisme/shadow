@@ -152,23 +152,68 @@ pub fn permission_model(
     model
 }
 
-/// Loads the explicit `.rules` layer from `<cwd>/shadow.rules`, if present
-/// (contract 042). A present-but-unreadable / malformed rules file is an
-/// error: silently ignoring deny rules would weaken the policy.
+/// Resolves the configured rules-file list (contract 139): the
+/// `permissions.rules_files` string array when configured, else the
+/// historical single `shadow.rules`. A non-array value, an empty list, or a
+/// non-string entry is a configuration error — silently ignoring any of
+/// them would weaken the policy.
+fn rules_files_from_config(config: Option<&shadow_config::Config>) -> Result<Vec<String>, String> {
+    let Some(value) = config.and_then(|c| c.get("permissions.rules_files")) else {
+        return Ok(vec!["shadow.rules".to_owned()]);
+    };
+    let Some(items) = value.as_array() else {
+        return Err("invalid `permissions.rules_files`: expected an array of strings".to_owned());
+    };
+    if items.is_empty() {
+        return Err("invalid `permissions.rules_files`: must not be empty".to_owned());
+    }
+    items
+        .iter()
+        .map(|item| {
+            item.as_str().map(str::to_owned).ok_or_else(|| {
+                "invalid `permissions.rules_files`: entries must be strings".to_owned()
+            })
+        })
+        .collect()
+}
+
+/// Loads the explicit `.rules` layer (contract 042 / 139): the files named by
+/// `permissions.rules_files` (default `["shadow.rules"]`), each resolved
+/// against `cwd` and merged in order into one [`RuleFile`]. A present-but-
+/// unreadable / malformed rules file is an error: silently ignoring deny
+/// rules would weaken the policy. The unconfigured default file stays
+/// optional (historical behavior); an EXPLICITLY configured file that is
+/// missing is a configuration error.
 ///
 /// # Errors
 ///
-/// Returns an error when the file exists but cannot be read or parsed.
+/// Returns an error when a configured file is missing, cannot be read, or
+/// cannot be parsed, or when `permissions.rules_files` is malformed.
 pub(crate) fn load_rules(
     cwd: &std::path::Path,
+    config: Option<&shadow_config::Config>,
 ) -> Result<shadow_execpolicy::rules::RuleFile, String> {
-    let path = cwd.join("shadow.rules");
-    if !path.exists() {
-        return Ok(shadow_execpolicy::rules::RuleFile::default());
+    let configured = config
+        .and_then(|c| c.get("permissions.rules_files"))
+        .is_some();
+    let mut merged = shadow_execpolicy::rules::RuleFile::default();
+    for name in rules_files_from_config(config)? {
+        let path = cwd.join(&name);
+        if !path.exists() {
+            if configured {
+                return Err(format!("rules file {} does not exist", path.display()));
+            }
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: shadow_execpolicy::rules::RuleFile =
+            toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        merged.allow.extend(parsed.allow);
+        merged.deny.extend(parsed.deny);
+        merged.network.extend(parsed.network);
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+    Ok(merged)
 }
 
 /// Whether the current project is trusted (`projectTrust`, contract 042).
@@ -290,7 +335,7 @@ default = "medium"
 
 # [permissions]
 # mode = "ask"                 # allow | ask | never（安全键：放全局/本地层）
-# rules_files = ["shadow.rules"]
+# rules_files = ["shadow.rules"]   # 规则文件列表（相对 cwd，按序合并）
 
 [sandbox]
 enabled = false
@@ -329,11 +374,13 @@ fn config_cmd(init: bool) -> ExitCode {
 
 /// Writes [`SAMPLE_CONFIG`] to `<cwd>/shadow.toml` (contract 134). An
 /// existing file is never overwritten: the operator's configuration is not
-/// shadow's to replace.
+/// shadow's to replace. The guard uses `symlink_metadata` (contract 139) so
+/// a dangling symlink also counts as "exists" — the write must never follow
+/// a link to an arbitrary target.
 fn config_init_cmd() -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let path = cwd.join("shadow.toml");
-    if path.exists() {
+    if std::fs::symlink_metadata(&path).is_ok() {
         err_out(format!(
             "shadow: {} already exists; refusing to overwrite",
             path.display()

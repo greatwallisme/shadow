@@ -18,16 +18,30 @@ use crate::versioning::{BreakingChange, MigrationStep, Surface};
 /// session-format change. Each step transforms one version into the next.
 #[must_use]
 pub fn session_migrations() -> Vec<MigrationStep> {
-    vec![MigrationStep {
-        change: BreakingChange {
-            version: 1,
-            surface: Surface::Session,
-            description: "initial session JSONL schema".to_owned(),
+    vec![
+        MigrationStep {
+            change: BreakingChange {
+                version: 1,
+                surface: Surface::Session,
+                description: "initial session JSONL schema".to_owned(),
+            },
+            // v0 (pre-release dev format) headers lack `model`; migration
+            // defaults it so the v1 header shape is always present.
+            automatic: "header gains model field; missing values default to \"\"".to_owned(),
         },
-        // v0 (pre-release dev format) headers lack `model`; migration
-        // defaults it so the v1 header shape is always present.
-        automatic: "header gains model field; missing values default to \"\"".to_owned(),
-    }]
+        MigrationStep {
+            change: BreakingChange {
+                version: 2,
+                surface: Surface::Session,
+                description: "event vocabulary gains reasoning_delta (contract 137)".to_owned(),
+            },
+            // v1 -> v2 is purely additive: a new EventKind variant appears in
+            // EVENT lines, the HEADER shape is unchanged, so the step is an
+            // identity on the header (the version rewrite below does the rest).
+            automatic: "header unchanged; event lines gain an additive reasoning_delta kind"
+                .to_owned(),
+        },
+    ]
 }
 
 /// Outcome of migrating a header line.

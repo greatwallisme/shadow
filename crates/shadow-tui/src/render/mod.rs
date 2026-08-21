@@ -712,6 +712,10 @@ impl Model {
                 // Buffer and apply in index order (contract 050).
                 self.pending_text.push((index, text));
             }
+            EventKind::ReasoningDelta { .. } => {
+                // Chain-of-thought deltas are persisted for replay but never
+                // rendered (contract 137): nothing enters the view state.
+            }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -2238,6 +2242,24 @@ mod tests {
         let joined = first.join("\n");
         assert!(joined.contains("cmd"), "expanded card arguments render");
         assert!(joined.contains("Compaction"), "notice renders");
+    }
+
+    #[test]
+    fn test_tui_ignores_reasoning_delta() {
+        // Reasoning deltas persist for replay but never enter the view state
+        // (contract 137): rendering is byte-identical with or without them.
+        let mut with_reasoning = Model::new();
+        with_reasoning.apply(turn_started());
+        with_reasoning.apply(event(2, r#"{"type":"reasoning_delta","text":"quiet"}"#));
+        with_reasoning.apply(text_delta(0, "body"));
+        let mut baseline = Model::new();
+        baseline.apply(turn_started());
+        baseline.apply(text_delta(0, "body"));
+        assert_eq!(
+            render_lines(&mut with_reasoning, 60, 20),
+            render_lines(&mut baseline, 60, 20),
+            "reasoning never renders"
+        );
     }
 
     // --- Contract 131: activity indicator / tool summary / responsive / style ---

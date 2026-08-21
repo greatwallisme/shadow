@@ -1086,8 +1086,15 @@ impl AgentLoop {
                 Some(Ok(ProviderChunk::Reasoning { text })) => {
                     // Chain-of-thought capture (contract 136): accumulated
                     // for replay on the assistant tool-call message; never
-                    // merged into visible text and never surfaced as an
-                    // event (UI visibility is a later contract).
+                    // merged into visible text. The delta is ALSO persisted
+                    // as an event (contract 137) so a resumed session can
+                    // rebuild the replay field — it is never rendered.
+                    events.push(Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::ReasoningDelta { text: text.clone() },
+                    });
                     reasoning_text.push_str(&text);
                 }
                 Some(Ok(ProviderChunk::Usage {
@@ -1812,6 +1819,55 @@ mod tests {
             "capability denial suppresses the replay field: {:?}",
             assistant.reasoning_content
         );
+    }
+
+    #[tokio::test]
+    async fn test_core_emits_reasoning_delta_events() {
+        // Reasoning chunks are persisted as reasoning_delta events in
+        // arrival order, ahead of the phase's tool_call event (contract
+        // 137), so a resumed session can rebuild the replay field.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    ProviderChunk::Reasoning {
+                        text: "think ".to_owned(),
+                    },
+                    ProviderChunk::Reasoning {
+                        text: "more".to_owned(),
+                    },
+                    read_call(),
+                ],
+                vec![text_chunk("done")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("read it").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let reasoning: Vec<String> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ReasoningDelta { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            vec!["think ".to_owned(), "more".to_owned()],
+            "deltas persist verbatim in arrival order"
+        );
+        let reasoning_idx = events
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::ReasoningDelta { .. }))
+            .expect("reasoning event present");
+        let tool_idx = events
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::ToolCall { .. }))
+            .expect("tool call event present");
+        assert!(reasoning_idx < tool_idx, "reasoning precedes the tool call");
     }
 
     #[tokio::test]

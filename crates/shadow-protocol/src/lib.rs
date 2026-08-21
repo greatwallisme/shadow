@@ -26,7 +26,7 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 ///
 /// Bump whenever the on-disk schema changes and add a migration function in
 /// `shadow-rollout` (HLD §2.5).
-pub const CURRENT_SESSION_VERSION: u32 = 1;
+pub const CURRENT_SESSION_VERSION: u32 = 2;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

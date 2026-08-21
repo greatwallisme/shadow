@@ -50,16 +50,28 @@ const THINKING_BUDGET_HIGH_TOKENS: u64 = 16_384;
 /// it further trades latency without a quality step the API documents.
 const THINKING_BUDGET_MAX_TOKENS: u64 = 32_768;
 
-/// The thinking budget for one effort configuration (contract 135): the
-/// tier-to-`budget_tokens` ladder is table-driven here and nowhere else.
+/// The Messages API's extended-thinking minimum budget; clamping never goes
+/// below it.
+const THINKING_MIN_BUDGET_TOKENS: u64 = 1_024;
+
+/// The thinking budget for one effort configuration at the given output cap
+/// (contract 138): the tier ladder (135) is table-driven here and nowhere
+/// else, then clamped strictly below `max_tokens` — the API rejects a body
+/// whose `budget_tokens` is not less than `max_tokens`. Returns `None` when
+/// even the minimum legal budget cannot fit, so the caller omits the
+/// thinking block instead of sending an illegal request.
 #[must_use]
-fn thinking_budget_tokens(effort: Option<EffortLevel>) -> u64 {
-    match effort {
+fn thinking_budget_tokens(effort: Option<EffortLevel>, max_tokens: u64) -> Option<u64> {
+    let ladder = match effort {
         None | Some(EffortLevel::Medium) => THINKING_BUDGET_DEFAULT_TOKENS,
         Some(EffortLevel::Low) => THINKING_BUDGET_LOW_TOKENS,
         Some(EffortLevel::High) => THINKING_BUDGET_HIGH_TOKENS,
         Some(EffortLevel::Max) => THINKING_BUDGET_MAX_TOKENS,
-    }
+    };
+    let budget = ladder
+        .min(max_tokens.saturating_sub(1))
+        .max(THINKING_MIN_BUDGET_TOKENS);
+    (budget < max_tokens).then_some(budget)
 }
 
 /// Anthropic adapter configuration.
@@ -475,9 +487,10 @@ impl AnthropicProvider {
                 apply_cache_control(last, None);
             }
         }
+        let max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
         let mut body = json!({
             "model": request.model,
-            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "max_tokens": max_tokens,
             "stream": true,
         });
         if !system_blocks.is_empty() {
@@ -501,10 +514,12 @@ impl AnthropicProvider {
         );
         body["messages"] = json!(messages);
         if self.config.thinking {
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": thinking_budget_tokens(self.config.effort),
-            });
+            // The clamp keeps the block legal against THIS request's output
+            // cap (contract 138); a cap too tight for even the API-minimum
+            // budget omits the block entirely instead of guaranteeing a 400.
+            if let Some(budget) = thinking_budget_tokens(self.config.effort, max_tokens) {
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            }
         }
         // `effort` deliberately never reaches the wire: the official Messages
         // API Body Parameters set has no top-level key for it (any extra
