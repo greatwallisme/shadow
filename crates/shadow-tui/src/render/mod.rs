@@ -386,6 +386,24 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// The chain-of-thought row texts (contract 137): a `✻ ` prefix on the
+/// block's first row and two-space continuation indent. Single source for
+/// both the styled renderer and the height estimator so the two cannot
+/// drift.
+fn reasoning_row_texts(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                format!("✻ {line}")
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect()
+}
+
 /// One message/notice block in the render timeline (contract 131).
 ///
 /// The timeline replaces the flat text+notices stream as the render source:
@@ -402,6 +420,17 @@ pub enum TimelineBlock {
     Assistant {
         source: String,
         rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+    },
+    /// A streamed chain-of-thought block (contract 137): dim plain text,
+    /// never markdown-rendered and never merged into the visible assistant
+    /// text stream.
+    Reasoning {
+        source: String,
+        rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+        /// Whether a later non-reasoning event closed this phase: the next
+        /// delta must open a fresh block instead of appending here, so
+        /// reasoning never merges across a tool round (contract 137).
+        closed: bool,
     },
     /// A severity-carrying status notice.
     Notice { level: NoticeLevel, message: String },
@@ -692,6 +721,38 @@ impl Model {
         self.invalidate_wrapped_height();
     }
 
+    /// Folds one chain-of-thought delta into the open reasoning block,
+    /// opening a fresh block when none is open (contract 137: one block per
+    /// tool round, never merged across intervening events). An empty delta
+    /// opens no block and emits no row.
+    fn apply_reasoning_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let open = matches!(
+            self.blocks.back(),
+            Some(TimelineBlock::Reasoning { closed: false, .. })
+        );
+        if !open {
+            self.blocks.push_back(TimelineBlock::Reasoning {
+                source: String::new(),
+                rendered: std::sync::OnceLock::new(),
+                closed: false,
+            });
+            while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+                self.blocks.pop_front();
+            }
+        }
+        if let Some(TimelineBlock::Reasoning {
+            source, rendered, ..
+        }) = self.blocks.back_mut()
+        {
+            source.push_str(text);
+            rendered.take();
+        }
+        self.invalidate_wrapped_height();
+    }
+
     /// Folds one protocol event into the view state.
     ///
     /// This is intentionally total: malformed or out-of-order payloads degrade
@@ -703,6 +764,13 @@ impl Model {
         if !is_text {
             self.flush_text();
         }
+        if !matches!(event.kind, EventKind::ReasoningDelta { .. }) {
+            // Any non-reasoning event closes the open reasoning block so the
+            // next chain-of-thought phase starts a fresh one (contract 137).
+            if let Some(TimelineBlock::Reasoning { closed, .. }) = self.blocks.back_mut() {
+                *closed = true;
+            }
+        }
         match event.kind {
             EventKind::TurnStarted { model, provider } => {
                 // The turn is reflected in the header; no notice needed.
@@ -712,10 +780,7 @@ impl Model {
                 // Buffer and apply in index order (contract 050).
                 self.pending_text.push((index, text));
             }
-            EventKind::ReasoningDelta { .. } => {
-                // Chain-of-thought deltas are persisted for replay but never
-                // rendered (contract 137): nothing enters the view state.
-            }
+            EventKind::ReasoningDelta { text } => self.apply_reasoning_delta(&text),
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -889,6 +954,13 @@ impl Model {
                         })
                         .sum::<usize>()
                 }
+                TimelineBlock::Reasoning { source, .. } => reasoning_row_texts(source)
+                    .iter()
+                    .map(|text| {
+                        let line_width = Line::from(text.as_str()).width();
+                        line_width.saturating_add(width - 1) / width
+                    })
+                    .sum::<usize>(),
                 TimelineBlock::Notice { message, .. } => wrap(message),
             })
             .sum::<usize>();
@@ -1356,6 +1428,12 @@ impl Renderer {
                         lines.push(line);
                     }
                 }
+                TimelineBlock::Reasoning {
+                    source, rendered, ..
+                } => {
+                    let rendered_lines = rendered.get_or_init(|| self.reasoning_lines(source));
+                    lines.extend(rendered_lines.iter().cloned());
+                }
                 TimelineBlock::Notice { level, message } => {
                     let (prefix, color) = match level {
                         NoticeLevel::Info => ("·", Some(self.palette.accent)),
@@ -1367,6 +1445,15 @@ impl Renderer {
             }
         }
         lines
+    }
+
+    /// The dim chain-of-thought rows (contract 137): one styled line per
+    /// [`reasoning_row_texts`] row, `palette.dim` foreground.
+    fn reasoning_lines<'a>(&self, source: &str) -> Vec<Line<'a>> {
+        reasoning_row_texts(source)
+            .into_iter()
+            .map(|text| Line::from(self.span(text, Some(self.palette.dim))))
+            .collect()
     }
 
     /// Tool cards: three-state status marker (`●` pending / `✓` ok / `✗`
@@ -1557,10 +1644,11 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::{Position, Rect};
+    use ratatui::style::Color;
     use ratatui::text::{Line, Span};
     use shadow_protocol::Event;
 
-    use super::{Activity, Model, Palette, Renderer, caret_position, wrap_cells};
+    use super::{Activity, Model, Palette, Renderer, TimelineBlock, caret_position, wrap_cells};
     use crate::env::ColorMode;
 
     const MOCK_TS: &str = "2026-01-01T00:00:00Z";
@@ -2244,22 +2332,175 @@ mod tests {
         assert!(joined.contains("Compaction"), "notice renders");
     }
 
+    // --- Contract 137: reasoning timeline rendering (2026-08-21 decision
+    // --- change: the chain of thought is displayed as dim blocks) ---
+
+    fn reasoning_delta(text: &str) -> Event {
+        let escaped = serde_json::to_string(text).expect("text escapes to json");
+        event(
+            2,
+            &format!(r#"{{"type":"reasoning_delta","text":{escaped}}}"#),
+        )
+    }
+
     #[test]
-    fn test_tui_ignores_reasoning_delta() {
-        // Reasoning deltas persist for replay but never enter the view state
-        // (contract 137): rendering is byte-identical with or without them.
-        let mut with_reasoning = Model::new();
-        with_reasoning.apply(turn_started());
-        with_reasoning.apply(event(2, r#"{"type":"reasoning_delta","text":"quiet"}"#));
-        with_reasoning.apply(text_delta(0, "body"));
+    fn test_tui_renders_reasoning_dim_block() {
+        // The chain of thought streams into its own dim timeline block with
+        // the `✻ ` prefix (contract 137; the 2026-08-21 decision change
+        // supersedes the old never-render rule).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta("用户想重构，先看结构"));
+        let lines = render_lines(&mut model, 60, 20);
+        // The buffer serializes each CJK glyph as glyph-plus-spacer cell, so
+        // the containment check runs on the space-stripped text (the same
+        // idiom the CJK golden tests use).
+        let compact = text_content(&lines).replace(' ', "");
+        assert!(
+            compact.contains("✻用户想重构，先看结构"),
+            "reasoning renders with the ✻ prefix: {lines:?}"
+        );
+        // The dim style rides on the block rows; no-color degrades cleanly.
+        let styled =
+            Renderer::new(Palette::default(), ColorMode::TrueColor).reasoning_lines("草稿\n续行");
+        assert_eq!(styled[0].spans[0].content.as_ref(), "✻ 草稿");
+        assert_eq!(
+            styled[0].spans[0].style.fg,
+            Some(Color::DarkGray),
+            "palette.dim foreground"
+        );
+        assert_eq!(styled[1].spans[0].content.as_ref(), "  续行");
+        let plain = Renderer::new(Palette::default(), ColorMode::None).reasoning_lines("草稿");
+        assert_eq!(
+            plain[0].spans[0].style.fg, None,
+            "no-color mode drops the tint"
+        );
+    }
+
+    #[test]
+    fn test_tui_reasoning_precedes_assistant_text() {
+        // Timeline order equals event arrival order (contract 137 flush
+        // discipline): reasoning rows sit above the assistant text, in a
+        // separate block.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta("先想清楚"));
+        model.apply(text_delta(0, "正文回答"));
+        let compact = text_content(&render_lines(&mut model, 60, 20)).replace(' ', "");
+        let reasoning_pos = compact.find("✻先想清楚").expect("reasoning row present");
+        let text_pos = compact.find("正文回答").expect("assistant row present");
+        assert!(reasoning_pos < text_pos, "reasoning renders before text");
+        let shapes: Vec<bool> = model
+            .blocks
+            .iter()
+            .map(|block| matches!(block, TimelineBlock::Reasoning { .. }))
+            .collect();
+        assert_eq!(shapes, vec![true, false], "two separate timeline blocks");
+    }
+
+    #[test]
+    fn test_tui_reasoning_split_per_tool_round() {
+        // A ToolCall closes the open reasoning block: the next delta starts
+        // a fresh per-phase block instead of merging across the round.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta("第一轮"));
+        model.apply(tool_call());
+        model.apply(reasoning_delta("第二轮"));
+        let sources: Vec<String> = model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                TimelineBlock::Reasoning { source, .. } => Some(source.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["第一轮".to_owned(), "第二轮".to_owned()],
+            "one reasoning block per tool round"
+        );
+    }
+
+    #[test]
+    fn test_tui_empty_reasoning_delta_no_block() {
+        // An empty delta opens no block: the view stays byte-identical to
+        // the baseline (contract 137 edge guard).
+        let mut with_empty = Model::new();
+        with_empty.apply(turn_started());
+        with_empty.apply(reasoning_delta(""));
         let mut baseline = Model::new();
         baseline.apply(turn_started());
-        baseline.apply(text_delta(0, "body"));
+        assert!(with_empty.blocks.is_empty(), "no block for an empty delta");
         assert_eq!(
-            render_lines(&mut with_reasoning, 60, 20),
+            render_lines(&mut with_empty, 60, 20),
             render_lines(&mut baseline, 60, 20),
-            "reasoning never renders"
+            "empty delta never renders"
         );
+    }
+
+    #[test]
+    fn test_tui_reasoning_wire_roundtrip_renders() {
+        // A resumed session replays the persisted wire frame: the
+        // deserialized event renders byte-identically to direct
+        // construction (contract 137 session v2).
+        let direct = reasoning_delta("回放");
+        let wire = serde_json::to_string(&direct).expect("event serializes");
+        let from_wire: Event = serde_json::from_str(&wire).expect("wire frame parses");
+        let mut rebuilt = Model::new();
+        rebuilt.apply(turn_started());
+        rebuilt.apply(from_wire);
+        let mut live = Model::new();
+        live.apply(turn_started());
+        live.apply(direct);
+        assert_eq!(
+            render_lines(&mut rebuilt, 60, 20),
+            render_lines(&mut live, 60, 20),
+            "wire replay renders identically"
+        );
+    }
+
+    #[test]
+    fn test_tui_reasoning_counts_in_wrapped_height() {
+        // Long reasoning rows wrap and count toward the scroll bound like
+        // any other timeline content (contract 052/071).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.content_width = 60;
+        model.content_height = 2;
+        let baseline = model.wrapped_height();
+        model.apply(reasoning_delta(&"a".repeat(300)));
+        let after = model.wrapped_height();
+        assert!(
+            after > baseline,
+            "wrapped height grows: {baseline} → {after}"
+        );
+        assert!(after - baseline >= 5, "300 cells wrap at width 60");
+        assert!(model.max_scroll() > 0, "long reasoning is scrollable");
+    }
+
+    #[test]
+    fn test_tui_reasoning_never_enters_text_archive() {
+        // The surviving invariant: reasoning never merges into the visible
+        // text stream (contract 137), it only renders as its own block.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta("秘密思考"));
+        model.apply(text_delta(0, "正文"));
+        model.flush_text();
+        assert!(
+            !model.text.content().contains("秘密思考"),
+            "text archive stays clean: {:?}",
+            model.text.content()
+        );
+        for block in &model.blocks {
+            if let TimelineBlock::Assistant { source, .. } = block {
+                assert!(
+                    !source.contains("秘密思考"),
+                    "assistant source stays clean: {source}"
+                );
+            }
+        }
     }
 
     // --- Contract 131: activity indicator / tool summary / responsive / style ---

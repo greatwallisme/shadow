@@ -35,8 +35,9 @@ pub enum EventKind {
     TextDelta { index: u32, text: String },
     /// A piece of the model's chain of thought (DeepSeek thinking mode,
     /// contract 137): persisted so a resumed session can replay
-    /// `reasoning_content` on assistant tool-call messages. Never rendered
-    /// and never merged into visible text.
+    /// `reasoning_content` on assistant tool-call messages, and rendered by
+    /// the TUI as a dim timeline block (2026-08-21 decision change). Never
+    /// merged into the visible assistant text stream.
     ReasoningDelta { text: String },
     /// The model requested a tool invocation.
     ToolCall {

@@ -57,7 +57,7 @@
 | --- | --- | --- |
 | `turn_started` | `model`, `provider` | 回合开始 |
 | `text_delta` | `index`, `text` | 流式文本块 |
-| `reasoning_delta` | `text` | 思维链增量（思考模式；持久化用于回放，不渲染） |
+| `reasoning_delta` | `text` | 思维链增量（思考模式；持久化用于回放；TUI 以 dim 时间线块渲染，不并入正文） |
 | `tool_call` | `call_id`, `tool_name`, `arguments` | 模型请求工具调用 |
 | `tool_result` | `call_id`, `ok`, `budget_kind`, `reference` | 工具结果 |
 | `error` | `kind`, `message` | 中断 / 故障 |
