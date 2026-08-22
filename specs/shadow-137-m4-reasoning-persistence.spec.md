@@ -32,14 +32,18 @@ estimate: 1d
 - **重建还原**：`reconstruct_messages` 新增 `ReasoningDelta` 臂——按序累积进 pending assistant
   段；flush 时仅当该段有工具调用且累积非空才附加 `reasoning_content`（镜像 core 附加规则，
   纯文本轮不附加）；UserPrompt/flush 边界重置累积器——resume/fork 后 wire 前缀与原会话逐字节一致
-- **TUI 渲染**（2026-08-21 取代原「消费端忽略/不上屏」）：`TimelineBlock` 新增
-  `Reasoning { source, rendered }` 变体，`OnceLock` 渲染缓存纪律与 `Assistant` 同构（071）；
-  纯文本行、不经 markdown 渲染器（思维链是原始思考流，markdown 结构化会失真）；
-  `palette.dim` 前景色、块首行前缀 `✻ `、续行两空格缩进，`ColorMode::None` 经既有 `span()`
-  自动降级无色；`Model` 私有单标志控制流式折叠——`ReasoningDelta` 追加进打开块，任何其他事件
-  关闭之，后续 reasoning 另起新块（每工具轮一块，不跨 ToolCall 合并）；`ReasoningDelta` 与其他
-  非 TextDelta 事件一致先 `flush_text()`（050 排序纪律，时间线顺序恒等于事件到达顺序）；
-  空 delta 不开块不出行；长行计入 `wrapped_height`（052/071 缓存失效纪律不变）
+- **TUI 渲染**（2026-08-21 取代原「消费端忽略/不上屏」；变体形状与折叠机制表述按
+  140 评审校正为与实现一致）：`TimelineBlock` 新增
+  `Reasoning { source, rendered, closed }` 变体，`OnceLock` 缓存纪律与 `Assistant`
+  同构（071）；纯文本行、不经 markdown 渲染器（思维链是原始思考流，markdown 结构化
+  会失真）；`palette.dim` 前景色、块首行前缀 `✻ `、续行两空格缩进，`ColorMode::None`
+  经既有 `span()` 自动降级无色；流式折叠由**块级 `closed` 标志**控制（无 Model 级
+  标志；仅 `blocks.back()` 的打开块可追加）——`ReasoningDelta` 追加进打开块，任何
+  其他事件把 back 块置 `closed`，后续 reasoning 另起新块（每工具轮一块，不跨
+  ToolCall 合并）；`ReasoningDelta` 与其他非 TextDelta 事件一致先 `flush_text()`
+  （050 排序纪律，时间线顺序恒等于事件到达顺序）；空 delta 不开块不出行；长行计入
+  `wrapped_height`（052/071 缓存失效纪律不变；140 起缓存持有 `reasoning_row_texts`
+  行文本、由估算与绘制共享）
 - **存活不变量**：思维链永不并入 `model.text` 归档或 `Assistant.source`（可见文本流零污染）；
   audit 投影 / webui / server 对 `reasoning_delta` 的既有忽略或透传行为原样不动
 - **文档同步**：`shadow-protocol/src/event.rs` 该变体 doc 注释与 `docs/protocol/protocol.md`

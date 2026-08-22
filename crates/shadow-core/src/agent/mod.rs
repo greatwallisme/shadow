@@ -1088,7 +1088,9 @@ impl AgentLoop {
                     // for replay on the assistant tool-call message; never
                     // merged into visible text. The delta is ALSO persisted
                     // as an event (contract 137) so a resumed session can
-                    // rebuild the replay field — it is never rendered.
+                    // rebuild the replay field, and the TUI renders it as a
+                    // dim timeline block (137 decision change, contract 140
+                    // wrap parity) while the invariant above still holds.
                     events.push(Event {
                         seq: next_seq(events),
                         ts: self.clock.now(),

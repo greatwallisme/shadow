@@ -404,6 +404,111 @@ fn reasoning_row_texts(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// User block prefixes (contract 131): the `› ` marker on the first row and
+/// the two-space continuation indent. Shared by the renderer and the height
+/// estimator so the scroll bound counts the same cells the draw shows
+/// (contract 140 single-source).
+const USER_PREFIX_FIRST: &str = "› ";
+const USER_PREFIX_CONTINUATION: &str = "  ";
+
+/// The severity prefixes of a status notice row (`· `/`⚠ `/`✖ ` plus the
+/// separating space), shared by the renderer and the height estimator
+/// (contract 140 single-source).
+fn notice_prefix(level: NoticeLevel) -> &'static str {
+    match level {
+        NoticeLevel::Info => "· ",
+        NoticeLevel::Warn => "⚠ ",
+        NoticeLevel::Error => "✖ ",
+    }
+}
+
+/// Counts the terminal rows one logical line occupies when ratatui's
+/// `Wrap { trim: false }` word wrapper lays it out at `max_cells` display
+/// cells (contract 140). Char-level port of `ratatui::text::reflow::
+/// WordWrapper` — word-boundary breaks, pending whitespace dropped at a
+/// break, zero-width glyphs exempt from the overflow check, an all-whitespace
+/// or empty line still costing its row — so [`Model::wrapped_height`] is
+/// computed by the same algorithm the renderer runs instead of a ceil
+/// division that undercounts prose. The e2e parity test re-checks this port
+/// against a real render, so a ratatui wrap-semantics change turns red here
+/// first. `max_cells` must be >= 1.
+fn word_wrap_rows<'a>(segments: impl IntoIterator<Item = &'a str>, max_cells: usize) -> usize {
+    let mut rows = 0usize;
+    // `pending_line` emptiness and width in the source algorithm.
+    let mut pending_line_empty = true;
+    let mut line_width = 0usize;
+    // Pending whitespace (widths in order, for the drop-at-break walk) and
+    // the pending word (width plus element count: zero-width glyphs make the
+    // two differ).
+    let mut whitespace: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut whitespace_width = 0usize;
+    let mut word_width = 0usize;
+    let mut word_len = 0usize;
+    let mut previous_non_whitespace = false;
+
+    for ch in segments.into_iter().flat_map(str::chars) {
+        let symbol_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let is_whitespace = ch.is_whitespace();
+        let word_found = previous_non_whitespace && is_whitespace;
+        // trim is always false here, so of the source's three overflow
+        // conditions only the untrimmed one applies, and it fires while the
+        // finished line is still empty (one glyph wider than the whole row).
+        let untrimmed_overflow =
+            pending_line_empty && word_width + whitespace_width + symbol_width > max_cells;
+        if word_found || untrimmed_overflow {
+            if !whitespace.is_empty() || word_len > 0 {
+                pending_line_empty = false;
+            }
+            line_width += whitespace_width + word_width;
+            whitespace.clear();
+            whitespace_width = 0;
+            word_width = 0;
+            word_len = 0;
+        }
+        let line_full = line_width >= max_cells;
+        let pending_word_overflow =
+            symbol_width > 0 && line_width + whitespace_width + word_width >= max_cells;
+        if line_full || pending_word_overflow {
+            rows += 1;
+            pending_line_empty = true;
+            line_width = 0;
+            // The source drops leading whitespace up to one full row's worth
+            // before the next row starts accumulating.
+            let mut remaining = max_cells;
+            while let Some(front) = whitespace.front() {
+                if *front > remaining {
+                    break;
+                }
+                remaining -= *front;
+                whitespace_width -= *front;
+                whitespace.pop_front();
+            }
+            if is_whitespace && whitespace.is_empty() {
+                continue;
+            }
+        }
+        if is_whitespace {
+            whitespace_width += symbol_width;
+            whitespace.push_back(symbol_width);
+        } else {
+            word_width += symbol_width;
+            word_len += 1;
+        }
+        previous_non_whitespace = !is_whitespace;
+    }
+
+    // Source tail: trailing whitespace alone emits an empty row first, then
+    // joins the final row because trim is false.
+    if pending_line_empty && word_len == 0 && !whitespace.is_empty() {
+        rows += 1;
+    }
+    if !pending_line_empty || word_len > 0 || !whitespace.is_empty() {
+        rows += 1;
+    }
+    // An empty input still renders as one blank row.
+    rows.max(1)
+}
+
 /// One message/notice block in the render timeline (contract 131).
 ///
 /// The timeline replaces the flat text+notices stream as the render source:
@@ -426,7 +531,11 @@ pub enum TimelineBlock {
     /// text stream.
     Reasoning {
         source: String,
-        rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+        /// Cached [`reasoning_row_texts`] rows (contract 071 cache
+        /// discipline): seeded once per source revision and shared by the
+        /// height estimator and the styled renderer (contract 140); styling
+        /// is applied at draw time.
+        rendered: std::sync::OnceLock<Vec<String>>,
         /// Whether a later non-reasoning event closed this phase: the next
         /// delta must open a fresh block instead of appending here, so
         /// reasoning never merges across a tool round (contract 137).
@@ -935,33 +1044,47 @@ impl Model {
             return cached;
         }
         let width = width as usize;
-        let wrap = |s: &str| {
-            let chars = s.chars().count();
-            chars.saturating_add(width - 1) / width
-        };
         let height = self
             .blocks
             .iter()
             .map(|block| match block {
-                TimelineBlock::User { text } => wrap(text),
+                TimelineBlock::User { text } => text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let prefix = if index == 0 {
+                            USER_PREFIX_FIRST
+                        } else {
+                            USER_PREFIX_CONTINUATION
+                        };
+                        word_wrap_rows([prefix, line], width)
+                    })
+                    .sum::<usize>(),
                 TimelineBlock::Assistant { source, rendered } => {
                     let lines = rendered.get_or_init(|| render_markdown(source).lines);
                     lines
                         .iter()
                         .map(|line| {
-                            let line_width = line.width();
-                            line_width.saturating_add(width - 1) / width
+                            word_wrap_rows(
+                                line.spans.iter().map(|span| span.content.as_ref()),
+                                width,
+                            )
                         })
                         .sum::<usize>()
                 }
-                TimelineBlock::Reasoning { source, .. } => reasoning_row_texts(source)
+                // The row texts are the estimator's single source AND the
+                // renderer's cache (contract 140): seeding here costs one
+                // rebuild per source revision, not one per frame.
+                TimelineBlock::Reasoning {
+                    source, rendered, ..
+                } => rendered
+                    .get_or_init(|| reasoning_row_texts(source))
                     .iter()
-                    .map(|text| {
-                        let line_width = Line::from(text.as_str()).width();
-                        line_width.saturating_add(width - 1) / width
-                    })
+                    .map(|text| word_wrap_rows([text.as_str()], width))
                     .sum::<usize>(),
-                TimelineBlock::Notice { message, .. } => wrap(message),
+                TimelineBlock::Notice { level, message } => {
+                    word_wrap_rows([notice_prefix(*level), message], width)
+                }
             })
             .sum::<usize>();
         // Seed the memo for the next read (single-threaded render model).
@@ -1431,29 +1554,33 @@ impl Renderer {
                 TimelineBlock::Reasoning {
                     source, rendered, ..
                 } => {
-                    let rendered_lines = rendered.get_or_init(|| self.reasoning_lines(source));
-                    lines.extend(rendered_lines.iter().cloned());
+                    let rendered_lines = rendered.get_or_init(|| reasoning_row_texts(source));
+                    lines.extend(
+                        rendered_lines
+                            .iter()
+                            .map(|text| self.reasoning_row_line(text)),
+                    );
                 }
                 TimelineBlock::Notice { level, message } => {
-                    let (prefix, color) = match level {
-                        NoticeLevel::Info => ("·", Some(self.palette.accent)),
-                        NoticeLevel::Warn => ("⚠", Some(self.palette.warn)),
-                        NoticeLevel::Error => ("✖", Some(self.palette.error)),
+                    let color = match level {
+                        NoticeLevel::Info => Some(self.palette.accent),
+                        NoticeLevel::Warn => Some(self.palette.warn),
+                        NoticeLevel::Error => Some(self.palette.error),
                     };
-                    lines.push(Line::from(self.span(format!("{prefix} {message}"), color)));
+                    lines.push(Line::from(
+                        self.span(format!("{}{message}", notice_prefix(*level)), color),
+                    ));
                 }
             }
         }
         lines
     }
 
-    /// The dim chain-of-thought rows (contract 137): one styled line per
-    /// [`reasoning_row_texts`] row, `palette.dim` foreground.
-    fn reasoning_lines<'a>(&self, source: &str) -> Vec<Line<'a>> {
-        reasoning_row_texts(source)
-            .into_iter()
-            .map(|text| Line::from(self.span(text, Some(self.palette.dim))))
-            .collect()
+    /// One dim chain-of-thought row (contract 137): the [`reasoning_row_texts`]
+    /// text with `palette.dim` foreground, styled at draw time from the block's
+    /// cached row texts (contract 140).
+    fn reasoning_row_line<'a>(&self, text: &str) -> Line<'a> {
+        Line::from(self.span(text.to_owned(), Some(self.palette.dim)))
     }
 
     /// Tool cards: three-state status marker (`●` pending / `✓` ok / `✗`
@@ -1648,7 +1775,10 @@ mod tests {
     use ratatui::text::{Line, Span};
     use shadow_protocol::Event;
 
-    use super::{Activity, Model, Palette, Renderer, TimelineBlock, caret_position, wrap_cells};
+    use super::{
+        Activity, Model, Palette, Renderer, TimelineBlock, caret_position, reasoning_row_texts,
+        wrap_cells,
+    };
     use crate::env::ColorMode;
 
     const MOCK_TS: &str = "2026-01-01T00:00:00Z";
@@ -2197,6 +2327,7 @@ mod tests {
             "fn push_notice",
             "fn push_tool_card",
             "fn apply_tool_result",
+            "fn apply_reasoning_delta",
         ] {
             let body_start = non_test
                 .find(&format!("    pub {site}"))
@@ -2361,8 +2492,12 @@ mod tests {
             "reasoning renders with the ✻ prefix: {lines:?}"
         );
         // The dim style rides on the block rows; no-color degrades cleanly.
-        let styled =
-            Renderer::new(Palette::default(), ColorMode::TrueColor).reasoning_lines("草稿\n续行");
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let rows = reasoning_row_texts("草稿\n续行");
+        let styled: Vec<Line> = rows
+            .iter()
+            .map(|text| renderer.reasoning_row_line(text))
+            .collect();
         assert_eq!(styled[0].spans[0].content.as_ref(), "✻ 草稿");
         assert_eq!(
             styled[0].spans[0].style.fg,
@@ -2370,9 +2505,9 @@ mod tests {
             "palette.dim foreground"
         );
         assert_eq!(styled[1].spans[0].content.as_ref(), "  续行");
-        let plain = Renderer::new(Palette::default(), ColorMode::None).reasoning_lines("草稿");
+        let plain = Renderer::new(Palette::default(), ColorMode::None).reasoning_row_line("✻ 草稿");
         assert_eq!(
-            plain[0].spans[0].style.fg, None,
+            plain.spans[0].style.fg, None,
             "no-color mode drops the tint"
         );
     }
@@ -2501,6 +2636,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- Contract 140: wrap-parity estimator and reasoning cache ---
+
+    fn user_prompt(text: &str) -> Event {
+        let escaped = serde_json::to_string(text).expect("text escapes to json");
+        event(8, &format!(r#"{{"type":"user_prompt","text":{escaped}}}"#))
+    }
+
+    fn permission_request() -> Event {
+        event(
+            9,
+            r#"{"type":"permission_request","permission_kind":"bash","tool":"bash","decision":"ask"}"#,
+        )
+    }
+
+    #[test]
+    fn test_wrapped_height_matches_rendered_rows_all_blocks() {
+        // The estimator and the render must agree row-for-row across every
+        // block family and every wrap shape (contract 140): English prose
+        // breaks at word boundaries, CJK fills whole cells, a long token
+        // hard-splits, user input and notices carry their prefixes.
+        let prose = "the quick brown fox jumps over the lazy dog ".repeat(12);
+        let cjk = "思维链在终端里按词边界换行估算必须与渲染同源".repeat(4);
+        let token = format!("{} ", "a".repeat(35)).repeat(40);
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta(&token));
+        model.apply(tool_call());
+        model.apply(reasoning_delta(&cjk));
+        model.apply(text_delta(
+            0,
+            &format!("# 标题\n\n{prose}\n- 条目一\n- 条目二"),
+        ));
+        model.apply(user_prompt("第一行很普通的用户输入\nsecond plain line"));
+        model.apply(permission_request());
+        model.flush_text();
+        // Draw FIRST: the frame itself pins content_width to the pane, so the
+        // bound read afterwards is measured at the rendered width (contract
+        // 140 measures like-for-like).
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(60, 300)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw frame");
+        let estimated = model.wrapped_height();
+        let rows = buffer_lines(terminal.backend().buffer());
+        // Layout at 60x300: header row 0, separator row 1, content rows
+        // 2..297, then tools/input/footer. The estimated bound must name the
+        // last content row exactly: content on it, blank below it.
+        assert!(
+            !rows[2 + estimated - 1].trim().is_empty(),
+            "row at the estimated bound holds content: {:?}",
+            rows[2 + estimated - 1]
+        );
+        for (offset, row) in rows.iter().enumerate().take(297).skip(2 + estimated) {
+            assert!(
+                row.trim().is_empty(),
+                "blank expected below the bound at row {offset}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_multiline_wrapped_height_per_line() {
+        // Multi-line user input counts one row per source line (contract
+        // 140): the old ceil-over-characters estimate collapsed many short
+        // lines into a handful of phantom rows.
+        let mut model = Model::new();
+        model.content_width = 40;
+        model.content_height = 20;
+        let text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.apply(user_prompt(&text));
+        assert_eq!(model.wrapped_height(), 100, "one row per source line");
+    }
+
+    #[test]
+    fn test_reasoning_streaming_height_matches_single_shot() {
+        // Folding deltas incrementally (row cache taken and rebuilt per
+        // delta) must land on the same bound as folding one equivalent delta
+        // (contract 140 cache discipline): no stale and no double count.
+        let parts = [
+            "alpha beta gamma delta epsilon ".repeat(6),
+            "中文思考流没有空格也一样逐行累计".repeat(5),
+            format!("{} ", "-".repeat(70)).repeat(3),
+        ];
+        let mut streamed = Model::new();
+        streamed.content_width = 50;
+        streamed.content_height = 30;
+        let mut previous = 0;
+        for part in &parts {
+            streamed.apply(reasoning_delta(part));
+            let current = streamed.wrapped_height();
+            assert!(current >= previous, "streamed height never shrinks");
+            previous = current;
+        }
+        let mut single = Model::new();
+        single.content_width = 50;
+        single.content_height = 30;
+        single.apply(reasoning_delta(&parts.concat()));
+        assert_eq!(
+            streamed.wrapped_height(),
+            single.wrapped_height(),
+            "incremental equals one-shot"
+        );
     }
 
     // --- Contract 131: activity indicator / tool summary / responsive / style ---
