@@ -2832,6 +2832,7 @@ dependencies = [
  "clap",
  "crossterm",
  "glob",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",

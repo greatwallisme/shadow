@@ -56,34 +56,36 @@ fn test_run_json_structured_output() {
 }
 
 #[test]
-fn test_cli_reports_exhaustion_as_failure() {
-    // A fixture whose every turn requests a tool call exhausts the per-turn
-    // iteration budget: the CLI must report `ok:false` and exit non-zero, not
-    // a silent success (contract 044).
+fn test_cli_runs_beyond_legacy_iteration_cap() {
+    // A fixture with MORE tool rounds than the deleted legacy cap of 10 runs
+    // to completion: the CLI reports `ok:true` with the final text and every
+    // round executed — there is no per-turn iteration ceiling (shadow-143).
     let (dir, _guard) = temp_root();
-    let turns: Vec<String> = (0..shadow_core::agent::MAX_TOOL_ITERATIONS)
+    let rounds = 14;
+    let mut turns: Vec<String> = (0..rounds)
         .map(|i| {
             format!(
                 r#"[{{"type":"tool_call","call_id":"c{i}","tool_name":"read","arguments":{{"path":"missing.txt"}}}}]"#
             )
         })
         .collect();
-    let fixture = dir.join("exhaust.json");
+    turns.push(r#"[{"type":"text","text":"done after 14 tool rounds"}]"#.to_owned());
+    let fixture = dir.join("beyond-cap.json");
     std::fs::write(&fixture, format!("[{}]", turns.join(","))).expect("fixture writes");
     let output = Command::new(binary())
         .args(["run", "go", "--json", "--fixture"])
         .arg(&fixture)
         .output()
         .expect("shadow run spawns");
-    assert!(!output.status.success(), "exhaustion exits non-zero");
+    assert!(output.status.success(), "no ceiling may abort the run");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
-    assert_eq!(report["ok"], false, "exhaustion reports failure: {report}");
+    assert_eq!(report["ok"], true, "the turn completes: {report}");
     assert!(
-        report["error"]
+        report["text"]
             .as_str()
-            .is_some_and(|e| e.contains("tool-iteration") || e.contains("iteration")),
-        "error names iteration exhaustion: {report}"
+            .is_some_and(|t| t.contains("done after 14 tool rounds")),
+        "the final text surfaces: {report}"
     );
 }
 

@@ -9,6 +9,7 @@
 //! block the test itself.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,7 +48,10 @@ impl OutputReader {
 }
 
 /// Spawns the real `shadow` binary inside a pseudo terminal via `script`
-/// (util-linux), so crossterm sees a TTY and renders the full TUI.
+/// (util-linux), so crossterm sees a TTY and renders the full TUI. The child
+/// runs in its OWN process group: `script` forks `shadow` as a grandchild,
+/// and only a process-group kill reaps the whole subtree (shadow-145 — the
+/// old direct-child kill orphaned the TUI for as long as the machine lived).
 fn spawn_shadow() -> (Child, OutputReader) {
     // The pty needs an explicit window size: `script` creates the pty with
     // no winsize in headless environments, and a 0x0 terminal renders an
@@ -58,6 +62,7 @@ fn spawn_shadow() -> (Child, OutputReader) {
             &format!("stty rows 24 cols 80; {}", env!("CARGO_BIN_EXE_shadow")),
             "/dev/null",
         ])
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -82,12 +87,21 @@ fn wait_for(reader: &OutputReader, needle: &str, timeout: Duration) -> String {
     }
 }
 
-/// Guarantees the child is killed and reaped on any exit path.
+/// Guarantees the WHOLE spawned subtree is killed and reaped on any exit
+/// path (shadow-145): the group kill reaches the `shadow` grandchild that a
+/// direct-child-only kill left behind as a session-leader orphan.
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // The group id equals the child's pid (`process_group(0)`), so
+            // one killpg SIGKILLs `script` AND its `shadow` grandchild.
+            //
+            // SAFETY: the pgid names a process group this test created via
+            // `process_group(0)` and has not yet reaped; killing it cannot
+            // hit an unrelated group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -179,5 +193,72 @@ fn test_pty_e2e_bracketed_paste_chinese_input() {
     assert!(
         out.contains(";19H"),
         "caret parked after the last glyph (column 19): {out:?}"
+    );
+}
+
+/// True while any live process's cmdline names the shadow binary under test.
+fn shadow_binary_running() -> bool {
+    let entries = std::fs::read_dir("/proc").expect("/proc readable");
+    for entry in entries.flatten() {
+        let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline.contains(env!("CARGO_BIN_EXE_shadow")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn test_pty_hangup_exits_idle_tui() {
+    // shadow-145, the automated repro of the 94-orphan leak: killing ONLY
+    // the direct child (`script`) closes the pty master; the kernel SIGHUPs
+    // the session and the idle loop must observe the flipped shutdown watch
+    // and EXIT — not park on its input channel forever as a PPID-1 orphan.
+    let mut child = Command::new("script")
+        .args([
+            "-qec",
+            &format!("stty rows 24 cols 80; {}", env!("CARGO_BIN_EXE_shadow")),
+            "/dev/null",
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("script spawns shadow in a pty");
+    // Let the TUI boot into its idle loop first: boot time varies with
+    // machine load, so poll instead of a fixed sleep.
+    let booted = Instant::now() + Duration::from_secs(10);
+    while !shadow_binary_running() {
+        assert!(Instant::now() < booted, "the TUI never came up within 10s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !shadow_binary_running() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("shadow survived its terminal hangup (shadow-145 regression)");
+}
+
+#[test]
+fn test_pty_harness_kills_whole_group() {
+    // Structural guard (shadow-145): the harness must spawn in its own
+    // process group AND reap via killpg — a same-shape rewrite back to a
+    // direct-child-only kill must fail here.
+    let source = include_str!("pty_e2e.rs");
+    assert!(
+        source.contains(".process_group(0)"),
+        "spawn must isolate the subtree in its own process group"
+    );
+    assert!(
+        source.contains("killpg") && source.contains("libc::SIGKILL"),
+        "teardown must SIGKILL the whole process group"
     );
 }

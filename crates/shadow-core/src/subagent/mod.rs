@@ -316,27 +316,31 @@ impl SubagentRuntime {
                 Err(LoopError::Cancelled) => {
                     return Err(SubagentError::Failed("subagent cancelled".to_owned()));
                 }
+                Err(LoopError::EmptyResponse) if !saw_text_delta => {
+                    // A text-free (tool-only) child that stops requesting
+                    // tools ends its turn as EmptyResponse (no text, no tool
+                    // calls — contract 044): that is a SOFT completion, not
+                    // a failure. The child's product is its tool results,
+                    // which the aggregation below turns into the parent-
+                    // visible answer (contract 113; shadow-143 moved this
+                    // trigger here from the deleted iteration ceiling). The
+                    // failed turn's Error event is NOT replayed — the soft
+                    // completion reports ok=true — and the turn's real
+                    // events (tool calls/results) are recovered from the
+                    // error-path view.
+                    let mut tail: Vec<Event> = child
+                        .last_events()
+                        .iter()
+                        .filter(|e| !matches!(&e.kind, EventKind::Error { .. }))
+                        .cloned()
+                        .collect();
+                    budget.cap_events(&mut tail);
+                    events.extend(tail);
+                }
                 Err(error) => {
-                    // A tool-only child exhausts its iteration budget with NO
-                    // text deltas (every phase requests a tool): the
-                    // exhaustion is a soft completion — the child's product
-                    // is its tool results, which the fallback below
-                    // aggregates into the parent context (contract 113). The
-                    // exhausted turn's terminal Error event is NOT replayed:
-                    // the soft completion reports ok=true, and an Error
-                    // event in the parent stream would contradict it. Any
-                    // other failure aborts the child.
-                    if matches!(error, LoopError::ToolIterationsExhausted) && !saw_text_delta {
-                        let mut tail: Vec<Event> = child
-                            .last_events()
-                            .iter()
-                            .filter(|e| !matches!(&e.kind, EventKind::Error { .. }))
-                            .cloned()
-                            .collect();
-                        budget.cap_events(&mut tail);
-                        events.extend(tail);
-                        break;
-                    }
+                    // Any other child failure aborts the delegation — a
+                    // text-producing child going empty is a genuine failure
+                    // (contract 044), not a completion.
                     return Err(SubagentError::Failed(error.to_string()));
                 }
             }
@@ -622,7 +626,9 @@ pub fn wire_runtime_capabilities(
     shared.subagent = Some(Arc::new(runner));
     let wired = Arc::new(shared);
     let agent = AgentLoop::new(provider, registry, Arc::clone(&wired)).with_compactor(
-        Arc::new(crate::compaction::Compactor::default_truncating()),
+        Arc::new(crate::compaction::Compactor::truncating_with_window(
+            128_000,
+        )),
         crate::compaction::FileState::default(),
         None,
     );

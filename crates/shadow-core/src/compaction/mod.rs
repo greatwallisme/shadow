@@ -234,17 +234,25 @@ impl Compactor {
     }
 
     /// Builds a compactor with the production truncating generator
-    /// ([`TruncatingGenerator`]) over the default context budget — the
-    /// `/compact` production path (contract 066). The window is the shared
-    /// `DEFAULT_CONTEXT_WINDOW` constant — the same single source
-    /// [`crate::agent::AgentLoop::new`] builds its manager from (contract
-    /// 093), so the two can never drift apart.
+    /// ([`TruncatingGenerator`]) over the session's RESOLVED context window —
+    /// the `/compact` production path (contract 066). The caller (CLI/SDK
+    /// assembly point) passes the same resolved value the loop's manager was
+    /// built from: capability default, overridden by the
+    /// `[provider.<name>] context_window` config key (shadow-144). Core holds
+    /// no window constant of its own, so the two consumers cannot drift.
     #[must_use]
-    pub fn default_truncating() -> Self {
+    pub fn truncating_with_window(context_window: u64) -> Self {
         Self::new(
-            ContextBudget::new(crate::context::DEFAULT_CONTEXT_WINDOW),
+            ContextBudget::new(context_window),
             Arc::new(TruncatingGenerator),
         )
+    }
+
+    /// The resolved window this compactor's budget was built around
+    /// (shadow-144 share-window observability).
+    #[must_use]
+    pub fn context_window(&self) -> u64 {
+        self.budget.context_window
     }
 
     /// Test-only access to the round mutex, so a caller can drive the

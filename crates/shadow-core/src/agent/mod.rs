@@ -59,8 +59,6 @@ pub enum LoopError {
     Cancelled,
     #[error("turn timed out")]
     TimedOut,
-    #[error("exceeded the per-turn tool-iteration budget")]
-    ToolIterationsExhausted,
     #[error("provider returned an empty response (no text and no tool calls)")]
     EmptyResponse,
     #[error("latch key must not be empty")]
@@ -68,11 +66,6 @@ pub enum LoopError {
     #[error("compaction failed: {0}")]
     CompactionFailed(String),
 }
-
-/// Default per-turn timeout.
-pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_mins(2);
-/// Tool-call iterations permitted per turn before the loop stops.
-pub const MAX_TOOL_ITERATIONS: usize = 10;
 
 /// The agent main loop.
 #[derive(Debug)]
@@ -105,7 +98,16 @@ pub struct AgentLoop {
     /// Monotonic cancel generation; guards `reset` from undoing a newer
     /// `cancel` the in-flight turn has not yet observed.
     cancel_epoch: Arc<AtomicUsize>,
-    turn_timeout: Duration,
+    /// Opt-in whole-turn wall clock (`None` by default — the reference
+    /// harnesses bound a turn by provider idle timeouts and the context
+    /// window, never a whole-turn deadline; shadow-143). When set, the turn
+    /// ends as `TimedOut` with an `interrupted` error event.
+    turn_timeout: Option<Duration>,
+    /// Session output ceiling override (`[provider.<name>] max_output_tokens`
+    /// config key). `None` keeps `ChatRequest::max_tokens` off the wire so
+    /// DeepSeek/OpenAI endpoints apply their own default; Anthropic resolves
+    /// its REQUIRED field from the capability table instead (shadow-144).
+    max_output_tokens: Option<u64>,
     turn_counter: usize,
     /// Dedicated compaction id counter (contract 075): each compaction round
     /// allocates a `compact-<n>` turn id from this monotonic counter so the
@@ -179,6 +181,10 @@ impl AgentLoop {
         context: Arc<ToolContext>,
     ) -> Self {
         let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
+        // The window comes from the provider's capability table (the
+        // compiled-in published spec, config-overridable upstream —
+        // shadow-144); core holds no window constant of its own.
+        let capability_window = provider.capability().context_window;
         Self {
             provider,
             registry,
@@ -186,13 +192,14 @@ impl AgentLoop {
             context,
             clock: Arc::new(SystemClock),
             messages: MessageStore::new(),
-            context_manager: Arc::new(ContextManager::new(crate::context::DEFAULT_CONTEXT_WINDOW)),
+            context_manager: Arc::new(ContextManager::new(capability_window)),
             schema_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             pending_events: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicUsize::new(0)),
-            turn_timeout: DEFAULT_TURN_TIMEOUT,
+            turn_timeout: None,
+            max_output_tokens: None,
             turn_counter: 0,
             compact_counter: 0,
             request_cache: None,
@@ -211,11 +218,44 @@ impl AgentLoop {
         self
     }
 
-    /// Sets the per-turn timeout.
+    /// Sets an opt-in per-turn timeout (shadow-143): unset by default, the
+    /// whole turn is bounded only by the provider's idle wrapper and the
+    /// context window.
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
-        self.turn_timeout = timeout;
+        self.turn_timeout = Some(timeout);
         self
+    }
+
+    /// Overrides the session context window (the
+    /// `[provider.<name>] context_window` config key — shadow-144). Call
+    /// BEFORE seeding the system prompt or any latch state: the manager is
+    /// rebuilt around the resolved window.
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_manager = Arc::new(ContextManager::new(context_window));
+        self
+    }
+
+    /// Sets the session output ceiling override
+    /// (`[provider.<name>] max_output_tokens` — shadow-144). `None` (the
+    /// default) leaves `ChatRequest::max_tokens` unset.
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u64>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// The resolved context window backing this session's budget.
+    #[must_use]
+    pub fn context_window(&self) -> u64 {
+        self.context_manager.budget().context_window
+    }
+
+    /// The opt-in whole-turn timeout (`None` when unbounded — shadow-143).
+    #[must_use]
+    pub fn turn_timeout(&self) -> Option<Duration> {
+        self.turn_timeout
     }
 
     /// Installs the production compaction driver (contract 102). With a
@@ -764,8 +804,14 @@ impl AgentLoop {
         // post-compaction (excluded from the steady-state cache window).
         self.compact_for_turn(&mut events).await;
 
-        let outcome =
-            tokio::time::timeout(self.turn_timeout, self.drive_turn(&turn_id, &mut events)).await;
+        let outcome = match self.turn_timeout {
+            // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
+            // turn bounded by the provider layer's idle wrapper alone.
+            Some(limit) => {
+                tokio::time::timeout(limit, self.drive_turn(&turn_id, &mut events)).await
+            }
+            None => Ok(self.drive_turn(&turn_id, &mut events).await),
+        };
         let result = match outcome {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error),
@@ -918,20 +964,24 @@ impl AgentLoop {
         self.messages.mark_prefix_sent(new_sent);
     }
 
-    /// Drives the provider/tool iterations of one turn, bounded by
-    /// [`MAX_TOOL_ITERATIONS`]. The sole stream-idle authority is the
-    /// provider layer's `with_idle_timeout` wrapper (contract 091): a
-    /// hanging request surfaces as the provider's idle error through the
-    /// phase stream, and core is bounded only by the caller's whole-turn
-    /// timeout (which drops this future — the `TimedOut` error never flows
-    /// through the phase error handling below, contract 095).
+    /// Drives the provider/tool iterations of one turn. There is NO
+    /// tool-round ceiling: the loop runs until the model stops requesting
+    /// tools, exactly like the reference harnesses (pi/codex/claude-code
+    /// have no per-turn round cap — shadow-143). The physical runaway bound
+    /// is the context window + auto-compaction. The sole stream-idle
+    /// authority is the provider layer's `with_idle_timeout` wrapper
+    /// (contract 091): a hanging request surfaces as the provider's idle
+    /// error through the phase stream, and core is bounded only by the
+    /// caller's OPT-IN whole-turn timeout (which drops this future — the
+    /// `TimedOut` error never flows through the phase error handling below,
+    /// contract 095).
     async fn drive_turn(
         &mut self,
         turn_id: &str,
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
         let mut text_index = 0u32;
-        for _iteration in 0..MAX_TOOL_ITERATIONS {
+        loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
             }
@@ -1027,25 +1077,6 @@ impl AgentLoop {
             // idle check (contract 102).
             self.last_assistant_at = Some(self.clock.now());
         }
-        // The iteration budget is exhausted: the last phase still requested
-        // tool calls but no further iterations remain. Surface the exhaustion
-        // as a terminal error event AND a distinct error return, so the CLI
-        // reports a failed run instead of `ok:true` (contract 044).
-        events.push(Event {
-            seq: next_seq(events),
-            ts: self.clock.now(),
-            turn_id: turn_id.to_owned(),
-            kind: EventKind::Error {
-                kind: "tool_iterations_exhausted".to_owned(),
-                message: format!("exceeded {MAX_TOOL_ITERATIONS} tool iterations in one turn"),
-            },
-        });
-        // Keep role alternation on the exhaustion path too: the turn produced
-        // no final assistant text, so inject the placeholder before the next
-        // user injection (contract 099).
-        let exhausted = LoopError::ToolIterationsExhausted;
-        self.inject_assistant_failure_placeholder(&exhausted);
-        Err(exhausted)
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
@@ -1306,7 +1337,11 @@ impl AgentLoop {
             model: self.provider.model().to_owned(),
             messages,
             tools: Some(self.tools_from_schema(schema_bytes)),
-            max_tokens: None,
+            // The session output ceiling override (`[provider.<name>]
+            // max_output_tokens` — shadow-144). `None` keeps the field off
+            // the wire (endpoint default); Anthropic resolves its required
+            // field from the capability table instead.
+            max_tokens: self.max_output_tokens,
             stream: true,
         }
     }
@@ -2229,7 +2264,7 @@ mod tests {
         // turn's `turn-{N+1}` id (contract 075, critical).
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(3); // next real turn would be turn-4.
-        let compactor = crate::compaction::Compactor::default_truncating();
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         let events = loop_
             .compact_session(&compactor, &crate::compaction::FileState::default(), None)
             .await
@@ -2255,7 +2290,7 @@ mod tests {
         // turn still use `turn-{N+1}` (contract 075).
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(2);
-        let compactor = crate::compaction::Compactor::default_truncating();
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         loop_
             .compact_session(&compactor, &crate::compaction::FileState::default(), None)
             .await
@@ -2285,7 +2320,7 @@ mod tests {
         let mut loop_ = compactable_loop();
         loop_.set_turn_counter(0);
         let before: Vec<shadow_provider::ChatMessage> = loop_.messages().to_vec();
-        let compactor = crate::compaction::Compactor::default_truncating();
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         let _busy = compactor.lock_for_test();
         let err = loop_
             .compact_session(&compactor, &crate::compaction::FileState::default(), None)
@@ -3158,54 +3193,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exhaustion_returns_distinct_error() {
-        // Iteration exhaustion returns a distinguishable error and a terminal
-        // event (contract 044), so a caller can tell exhaustion from success.
+    async fn test_tool_iterations_unbounded_beyond_legacy_cap() {
+        // The main loop has NO tool-round ceiling (shadow-143): more rounds
+        // than the deleted legacy cap of 10 all execute and the turn ends
+        // with normal text — no exhaustion error, no ceiling event.
         let (cwd, _guard) = temp_cwd();
-        let calls = vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS];
+        let mut calls = vec![vec![read_call()]; 15];
+        calls.push(vec![text_chunk("done after 15 tool rounds")]);
         let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", calls));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("go").expect("injects");
-        let err = loop_.run_turn().await.expect_err("exhaustion errors");
-        assert!(matches!(err, super::LoopError::ToolIterationsExhausted));
+        let events = loop_.run_turn().await.expect("turn runs to completion");
+        let tool_results = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::ToolResult { .. }))
+            .count();
+        assert_eq!(
+            tool_results, 15,
+            "every tool round beyond the legacy cap executes"
+        );
         assert!(
-            loop_.last_events().iter().any(|e| matches!(
+            !events.iter().any(|e| matches!(
                 &e.kind,
                 EventKind::Error { kind, .. } if kind == "tool_iterations_exhausted"
             )),
-            "exhaustion emits a terminal event"
+            "no ceiling event may exist (shadow-143)"
+        );
+    }
+
+    #[test]
+    fn test_no_tool_iteration_ceiling_artifacts() {
+        // Structural guard (shadow-143): the deleted iteration-ceiling
+        // mechanism must not return in any same-shape rewrite — no ceiling
+        // constant, no exhaustion error variant, no exhaustion event kind in
+        // the production segment of the agent module.
+        let source = include_str!("mod.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !production.contains("MAX_TOOL_ITERATIONS")
+                && !production.contains("ToolIterationsExhausted")
+                && !production.contains("tool_iterations_exhausted"),
+            "the tool-iteration ceiling must stay deleted (shadow-143)"
+        );
+    }
+
+    #[test]
+    fn test_default_agent_loop_has_no_turn_timeout() {
+        // The whole-turn wall clock is opt-in (shadow-143): a default loop is
+        // unbounded, matching pi/codex/claude-code which bound turns by
+        // stream-idle timeouts and the context window only.
+        let (cwd, _guard) = temp_cwd();
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let loop_ = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
+        );
+        assert_eq!(
+            loop_.turn_timeout(),
+            None,
+            "default construction must be unbounded"
+        );
+    }
+
+    #[test]
+    fn test_capability_window_is_the_manager_default() {
+        // With no config override the session budget resolves from the
+        // capability table (DeepSeek official spec: 1M — shadow-144); there
+        // is no core-side fallback constant behind it.
+        let (cwd, _guard) = temp_cwd();
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let loop_ = AgentLoop::new(
+            provider,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
+        );
+        assert_eq!(
+            loop_.context_window(),
+            shadow_provider::ProviderCapability::deepseek().context_window,
+            "manager window comes from the capability table"
+        );
+        assert_eq!(loop_.context_window(), 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn test_config_max_output_tokens_reaches_deepseek_wire() {
+        // The `[provider.deepseek] max_output_tokens` override rides
+        // `build_request` into `ChatRequest.max_tokens`; the DeepSeek adapter
+        // serializes that field onto the wire (adapter side pinned by
+        // contract 045) — shadow-144.
+        let provider = CapturingProvider::new(vec![vec![text_chunk("done")]]);
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn Provider>,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
+        )
+        .with_max_output_tokens(Some(65536));
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn completes");
+        let requests = provider.requests();
+        assert_eq!(
+            requests[0].max_tokens,
+            Some(65536),
+            "the output-cap override must reach the outgoing request"
         );
     }
 
     #[tokio::test]
-    async fn test_tool_iteration_exhaustion_emits_terminal_event() {
-        // Every phase returns a fresh tool call: the iteration budget is
-        // exhausted and the turn must surface a DISTINCT error (not a silent
-        // ok) plus a terminal error event, so the CLI reports a failed run
-        // (contract 044).
+    async fn test_default_omits_max_tokens_wire() {
+        // Without an override `max_tokens` stays OFF the request: the
+        // endpoint applies its own default output cap (the claude-code
+        // precedent of not clamping the model's output budget — shadow-144).
+        let provider = CapturingProvider::new(vec![vec![text_chunk("done")]]);
         let (cwd, _guard) = temp_cwd();
-        let calls = vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS];
-        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", calls));
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
-        let mut loop_ = AgentLoop::new(provider, registry, context);
-        loop_.inject("go").expect("injects");
-        let err = loop_
-            .run_turn()
-            .await
-            .expect_err("iteration exhaustion is a distinct error");
-        assert!(
-            matches!(err, super::LoopError::ToolIterationsExhausted),
-            "exhaustion returned as a distinguishable error: {err}"
+        let mut loop_ = AgentLoop::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn Provider>,
+            Arc::new(builtin_registry()),
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir())),
         );
-        assert!(
-            loop_.last_events().iter().any(|e| matches!(
-                &e.kind,
-                EventKind::Error { kind, .. } if kind == "tool_iterations_exhausted"
-            )),
-            "iteration exhaustion surfaces a terminal error event"
+        loop_.inject("go").expect("injects");
+        loop_.run_turn().await.expect("turn completes");
+        let requests = provider.requests();
+        assert_eq!(
+            requests[0].max_tokens, None,
+            "no override means no max_tokens on the request"
         );
     }
 
@@ -3736,30 +3856,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exhausted_iterations_injects_assistant() {
-        // A provider that always requests a tool call drives the turn to
-        // ToolIterationsExhausted; the placeholder is injected so the next
-        // user message is not orphaned (contract 099).
+    async fn test_provider_failure_injects_assistant_placeholder() {
+        // A provider failure mid-turn still injects the assistant error
+        // placeholder so the next user message is not orphaned (contract
+        // 099). (The former exhaustion variant of this test died with the
+        // iteration ceiling itself — shadow-143.)
         let (cwd, _guard) = temp_cwd();
-        let provider = Arc::new(super::ScriptedProvider::new(
+        let provider = Arc::new(super::ScriptedProvider::failing(
             "deepseek-v4-flash",
-            // Every phase re-requests the read tool: the iteration budget is
-            // exhausted before any final text.
-            vec![vec![read_call()]; super::MAX_TOOL_ITERATIONS + 1],
+            "boom",
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, registry, context);
-        loop_.inject("loop forever").expect("injects");
-        let err = loop_.run_turn().await.expect_err("iterations exhausted");
-        assert!(matches!(err, super::LoopError::ToolIterationsExhausted));
+        loop_.inject("turn fails").expect("injects");
+        let _err = loop_.run_turn().await.expect_err("provider fails");
         let last = loop_.messages().last().expect("a message exists");
         assert_eq!(last.role, "assistant");
         assert!(
             last.content
                 .as_deref()
                 .is_some_and(|c| c.contains("[assistant error:")),
-            "exhaustion injects the placeholder: {last:?}"
+            "failure injects the placeholder: {last:?}"
         );
     }
 

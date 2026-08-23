@@ -44,9 +44,10 @@ estimate: 1d
   core，故**删除**该独立常量，核心摘要 cap 以 `compaction::SUMMARY_CAP_TOKENS`
   单源为准；anthropic 侧若确需 shared 常量，移到 `shadow-protocol`
   或 capability 由两侧共同引用，禁止两 crate 各持独立 20_000）。
-  - 恢复 093 的「摘要预算与 session 输出上限语义分离」：`DEFAULT_MAX_TOKENS`
-    （session 输出上限）保留并继续供 `build_body` 兜底；`SUMMARY_TOKEN_CAP`
-    的独立 20_000 不再存在于 anthropic。
+  - 恢复 093 的「摘要预算与 session 输出上限语义分离」（2026-08-23 由 shadow-144 重构
+    落地面）：摘要上限单源不变；session 输出上限改为「`max_output_tokens` config 覆盖 ??
+    capability 默认」解析链（原独立兜底常量 `DEFAULT_MAX_TOKENS = 20_000` 删除），
+    `SUMMARY_TOKEN_CAP` 的独立 20_000 不再存在于 anthropic。
 - **死 API 收敛**：
   - `is_warmed_up` → 替换为 `warmup_status()`（已有生产面），删除无消费者的
     `is_warmed_up`。若 `warmup_status` 也无消费者但为公共可观测 API，保留（审计/
@@ -86,7 +87,8 @@ matcher 识别 -->
 - 不允许删除仍有消费者的公共 API（逐项 grep 确认零消费后才删）
 - 不允许在删除 `is_warmed_up`/`latch_snapshot` 时破坏 `latch_config`/`warmup_status`
   的内部状态语义
-- 不改 `DEFAULT_MAX_TOKENS` 的《session 输出上限》语义（093 已分离，保留）
+- 不改《session 输出上限与摘要上限语义分离》纪律（093 已分离、shadow-144 重构其落地面：
+  解析链取代独立兜底常量，两语义仍不得共用同一来源）
 - 不新增依赖
 
 ## 完成条件
@@ -141,12 +143,13 @@ matcher 识别 -->
   并且 摘要 cap 以 shadow-core `compaction::SUMMARY_CAP_TOKENS`（或经
     shadow-protocol 共享常量）为单源
 
-场景: DEFAULT_MAX_TOKENS 语义保留
+场景: 输出上限与摘要上限分离保留
   测试:
-    过滤: test_default_max_tokens_semantic_split
+    过滤: test_max_tokens_default_semantic_split
     层级: 单元
-  当 028 既有 max_tokens 场景执行
-  那么 DEFAULT_MAX_TOKENS（session 输出上限）语义原样通过（不与摘要 cap 混为一谈）
+  当 028 既有 max_tokens 分离守卫场景执行（2026-08-23 由 shadow-144 重构落地面：
+  解析链取代独立兜底常量，分离纪律不变）
+  那么 session 输出上限不与摘要 cap 共享来源（无 unwrap_or(SUMMARY_*) 形态）
 
 ### Rule: dead-surface — 零消费者 API 删除且防回潮
 

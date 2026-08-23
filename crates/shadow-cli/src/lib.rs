@@ -336,6 +336,17 @@ default = "deepseek"
 model = "deepseek-v4-flash"
 # 服务地址，默认官方 API；自建网关或反向代理时改成你的地址：
 # base_url = "https://api.deepseek.com/v1"
+# ---- 模型的两个容量参数（不写就用 shadow 内置的官方默认值）----
+# 上下文窗口（token 数）。shadow 按它决定什么时候自动压缩会话。内置默认值
+# 取自各厂商公开规格：DeepSeek 为 1000000（即 1M），OpenAI 兼容端点为
+# 128000，Anthropic 为 1000000。你用的模型或网关和默认值不符时才需要改，
+# 例如给 DeepSeek 配一个更保守的窗口：
+# context_window = 500000
+# 单次回复最多生成多少 token（输出上限）。注意这条与上一条不同：不写时
+# DeepSeek/OpenAI 兼容端点根本不会发送这个参数、由服务端用自己的默认值；
+# Anthropic 的接口必填这个字段，不写时用其内置默认值 128000。想自己钳住
+# 输出长度时才写，例如：
+# max_output_tokens = 65536
 # ---- API 密钥怎么配 ----
 # 方式一（最省事）：什么都不写，直接设环境变量再启动：
 #   export DEEPSEEK_API_KEY=sk-xxx   # openai 用 OPENAI_API_KEY；anthropic 用 ANTHROPIC_API_KEY
@@ -368,6 +379,14 @@ default = "medium"
 # - DeepSeek 与 OpenAI 兼容端点转成 reasoning_effort 参数；DeepSeek 四档全支持，
 #   OpenAI 官方没有 max 这一档，选了会被降成 high
 # - Anthropic 没有 reasoning_effort，改为按档位设定 thinking.budget_tokens 预算
+
+# ---- 整轮回答的最长时限（可选，默认不限）----
+# shadow 默认不给一轮回答设总时限：一轮要跑多久由模型和工具自己决定，
+# 卡死的网络请求另有流空闲超时兜底。想强制「一轮最多 N 秒」时，取消下面
+# 两行注释（注意必须连 [agent] 段头一起放开，否则键会落进上面 [effort] 段、
+# 静默不生效）；写 0 等于不限。
+# [agent]
+# turn_timeout_secs = 1800
 
 # ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
 # 注意：取消注释时必须连下面的段头 [permissions] 一起放开，

@@ -10,18 +10,25 @@ estimate: 2d
 处置 M1 第四轮评审发现的核心循环语义缺陷（VER-1/2/A4/A5/A7/K9/30/4，全部 CONFIRMED）。核心问题：`mark_sent()`
 在工具结果产生前冻结 assistant_tool_calls 消息，整轮超时中途丢弃 `drive_turn` 后对话为 `[user, assistant(2 tool_calls 无 tool 消息)]`
 冻结态 → 下轮请求发 2 tool_calls 但 0 tool 消息 → provider 400，且 `try_mutate_message` 因冻结拒绝，会话永久不可恢复；
-`restore_messages` 不推进 `sent_count` 使恢复的已发送消息可变，破坏 005 不可变边界与字节稳定前缀；迭代耗尽返回 `Ok(())`
-内嵌 Error 事件使 CLI 误报成功（ok:true / exit 0）；流空闲超时事件误标 `kind="provider"`；`TurnStarted.provider` 硬编码
-占位符 `"provider"`；`try_mutate_message` 按位置非角色判定且零生产调用者；`steer` 注入消息不产生事件致 resume 丢消息。
-修复后超时/耗尽产生可区分的终端事件与错误返回，恢复会话保持不可变边界与字节稳定前缀。
+`restore_messages` 不推进 `sent_count` 使恢复的已发送消息可变，破坏 005 不可变边界与字节稳定前缀；流空闲超时事件误标
+`kind="provider"`；`TurnStarted.provider` 硬编码占位符 `"provider"`；`try_mutate_message` 按位置非角色判定且零生产调用者；
+`steer` 注入消息不产生事件致 resume 丢消息。修复后超时产生可区分的终端事件与错误返回，恢复会话保持不可变边界与字节稳定前缀。
+
+> 修订（2026-08-23，用户需求变更）：本合约原含「迭代耗尽为可区分失败」语义
+> （`LoopError::ToolIterationsExhausted` + `tool_iterations_exhausted` 事件），
+> 已随工具迭代硬帽机制整体删除（修复合约 shadow-143）——主循环不设工具轮次上限，
+> 防无限循环物理边界为上下文窗口 + auto-compaction（pi / codex / claude-code 三家
+> 参考实现实证均无轮次上限）。相关决策与场景由 no-iteration-ceiling 规则取代。
 
 ## 已定决策
 
 - 冻结时点后移：`mark_sent()` 在工具结果全部回填后再调用（或新增超时恢复路径重建消息），确保中途超时不留下
   无 tool 消息的冻结 tool_calls
 - `restore_messages` 推进冻结边界：恢复的已发送 assistant 消息立即冻结（`sent_count` 恢复为已发送条数）
-- 迭代耗尽语义：`run_turn` 对耗尽返回可区分错误（`LoopError::ToolIterationsExhausted`），CLI run 扫描事件 kind
-  （`tool_iterations_exhausted`）判定失败并 `ok:false` / 非零退出
+- 无迭代耗尽语义（2026-08-23 需求变更，由 shadow-143 落地）：主循环不设工具轮次上限；
+  `LoopError::ToolIterationsExhausted` 变体与 `tool_iterations_exhausted` 事件发射删除；
+  run 模式失败判定仅来自其余可区分错误（provider 错误 / 整轮超时 / 空响应）
+<!-- lint-ack: decision-coverage — 该决策由 no-iteration-ceiling 规则场景 test_tool_iterations_unbounded_beyond_legacy_cap 与 test_no_tool_iteration_ceiling_artifacts 覆盖，中文关键词未被 matcher 识别 -->
 - 流空闲超时事件 kind 用 `"timeout"`（与整轮 `"interrupted"` 对齐），不再误标 `"provider"`
 - `TurnStarted.provider` 取自真实 provider 标识：Provider trait 新增 `name()`，AgentLoop 记录实际适配器名
 - `MessageStore::try_mutate` 角色约束：仅允许变更未发送的 assistant 消息（user/tool 一律拒绝）；保留零调用者现状则移除死 API
@@ -72,24 +79,24 @@ estimate: 2d
   当 立即对恢复的 assistant 消息调用 try_mutate
   那么 返回 `SentMessageImmutable`
 
-### Rule: exhaustion-is-error — 迭代耗尽为可区分失败
+### Rule: no-iteration-ceiling — 主循环无工具轮次上限
 
-场景: 迭代耗尽触发失败信号（critical）
+场景: 持续工具调用不受轮次上限终止（critical）
   标签: critical
   测试:
-    过滤: test_exhaustion_returns_distinct_error
-    层级: 集成
-  假设 模型持续请求工具调用直至 MAX_TOOL_ITERATIONS
-  当 `run_turn` 返回
-  那么 返回错误可区分耗尽且事件流含 `tool_iterations_exhausted` 事件
+    过滤: test_tool_iterations_unbounded_beyond_legacy_cap
+    层级: 单元
+  假设 脚本化 provider 连续返回超过旧帽值（10）次数的工具调用后返回纯文本
+  当 `run_turn` 运行至终局
+  那么 全部工具调用被执行、无 `tool_iterations_exhausted` 错误事件且以正常文本结束
 
-场景: CLI 对耗尽报失败
+场景: 生产段无迭代耗尽残留
   测试:
-    过滤: test_cli_reports_exhaustion_as_failure
-    层级: 集成
-  假设 一次 run 触达迭代耗尽
-  当 run 完成
-  那么 `--json` 输出 `ok:false` 且退出码非零
+    过滤: test_no_tool_iteration_ceiling_artifacts
+    层级: 单元
+  当 检查 agent 模块生产代码段
+  那么 不存在 `MAX_TOOL_ITERATIONS` 常量、`ToolIterationsExhausted` 变体与
+    `tool_iterations_exhausted` 字面量
 
 ### Rule: timeout-kind-consistent — 超时事件标签一致
 

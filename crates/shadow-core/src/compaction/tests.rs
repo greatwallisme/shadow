@@ -630,41 +630,44 @@ fn test_estimate_tokens_mixed_script() {
 }
 
 #[test]
-fn test_default_context_window_single_source() {
-    // Structural guard (contract 093): the 128_000 literal exists only as
-    // DEFAULT_CONTEXT_WINDOW; both AgentLoop::new and
-    // Compactor::default_truncating build from the constant.
-    let agent = include_str!("../agent/mod.rs");
-    let agent_production = agent.split("\n#[cfg(test)]").next().unwrap_or(agent);
+fn test_resolved_window_single_source_guard() {
+    // Structural guard (contract 093 as landed by shadow-144): core holds NO
+    // default window constant and NO window literal — the session window
+    // resolves from the provider capability table (config-overridable), and
+    // `AgentLoop::new` plus the assembly-point `Compactor::truncating_with_window`
+    // share that one resolved value.
+    for (name, source) in [
+        ("agent", include_str!("../agent/mod.rs")),
+        ("compaction", include_str!("mod.rs")),
+        ("context", include_str!("../context/mod.rs")),
+    ] {
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !production.contains("DEFAULT_CONTEXT_WINDOW"),
+            "{name}: the deleted window constant must not return"
+        );
+        assert!(
+            !production.contains("128_000") && !production.contains("128000"),
+            "{name}: a window literal here would drift from the capability table"
+        );
+    }
+    // The defaults live in exactly one place: the provider capability table.
+    let capability = include_str!("../../../shadow-provider/src/capability.rs");
     assert!(
-        !agent_production.contains("128_000") && !agent_production.contains("128000"),
-        "AgentLoop::new must reference DEFAULT_CONTEXT_WINDOW, not a literal"
+        capability.contains("context_window: 1_000_000")
+            && capability.contains("max_output_tokens: 384_000")
+            && capability.contains("context_window: 128_000"),
+        "capability.rs is the single home of the compiled-in provider windows"
     );
-    let compaction = include_str!("mod.rs");
-    let compaction_production = compaction
-        .split("\n#[cfg(test)]")
-        .next()
-        .unwrap_or(compaction);
-    assert!(
-        !compaction_production.contains("128_000"),
-        "default_truncating must reference DEFAULT_CONTEXT_WINDOW, not a literal"
-    );
-    // The context module defines the constant exactly once.
-    let context = include_str!("../context/mod.rs");
-    let definitions = context
-        .lines()
-        .filter(|line| line.contains("pub const DEFAULT_CONTEXT_WINDOW"))
-        .count();
-    assert_eq!(definitions, 1);
-    assert_eq!(super::super::context::DEFAULT_CONTEXT_WINDOW, 128_000);
 }
 
 #[test]
 fn test_budget_default_unchanged() {
-    // The default budget's numeric shape is frozen: the 128K window minus
-    // the 20K summary reservation minus the 13K autocompact guard (contract
-    // 093 zero-regression on the 005/066 baseline).
-    let budget = ContextBudget::new(crate::context::DEFAULT_CONTEXT_WINDOW);
+    // The budget's numeric derivation is frozen: window minus the 20K summary
+    // reservation minus the 13K autocompact guard (contract 093 zero-
+    // regression on the 005/066 baseline), independent of which window the
+    // resolution chain supplies.
+    let budget = ContextBudget::new(128_000);
     assert_eq!(budget.context_window, 128_000);
     assert_eq!(budget.effective_window, 108_000);
     assert_eq!(budget.autocompact_threshold, 95_000);

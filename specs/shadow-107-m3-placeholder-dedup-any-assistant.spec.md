@@ -19,7 +19,7 @@ estimate: 0.5d
 - **dedup 判据改为「尾部任意 assistant 消息即跳过」**：`inject_assistant_failure_placeholder` 在推送前检查 `messages.get().last()` 是否 `role == "assistant"`（无论内容），是则直接返回——相邻角色合法时绝不追加。
 - **占位符内容与 mark_sent 语义不变**：占位符仍为纯文本 assistant 消息、仍 `mark_sent`（005 不可变、099 交替语义、102 的 `last_assistant_at` 不更新决策均不变）。
 - **反向实现捕获力**：新测试构造尾部为 assistant 文本/assistant_tool_calls 的失败轮，断言不追加占位符；撤掉修复（回退内容匹配 dedup）测试必须红。
-- **零回归纪律**：099 既有场景原样通过——`test_failed_turn_injects_assistant_error_message`、`test_empty_response_injects_assistant`、`test_exhausted_iterations_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`、`test_injected_assistant_marked_sent`、`test_failure_injection_deduplicated`（同文占位符去重保留——广义判据覆盖之）。
+- **零回归纪律**：099 既有场景原样通过——`test_failed_turn_injects_assistant_error_message`、`test_empty_response_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`、`test_injected_assistant_marked_sent`、`test_failure_injection_deduplicated`（同文占位符去重保留——广义判据覆盖之；原列 `test_exhausted_iterations_injects_assistant` 已随迭代硬帽删除，见 shadow-143）。
 
 ## 边界
 
@@ -66,8 +66,8 @@ estimate: 0.5d
 场景: 零回归——099 既有场景原样通过
   测试: test_failed_turn_injects_assistant_error_message
   假设 尾部为 user 的轮失败
-  当 运行既有 099 场景套件（`test_failed_turn_injects_assistant_error_message`、`test_empty_response_injects_assistant`、`test_exhausted_iterations_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`、`test_injected_assistant_marked_sent`、`test_failure_injection_deduplicated`）
-  那么 全部通过（含空响应、迭代耗尽、取消不注入、冻结、同文去重）
+  当 运行既有 099 场景套件（`test_failed_turn_injects_assistant_error_message`、`test_empty_response_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`、`test_injected_assistant_marked_sent`、`test_failure_injection_deduplicated`）
+  那么 全部通过（含空响应、取消不注入、冻结、同文去重）
 
 <!-- lint-ack: precedence-fallback-coverage — 「尾部任意 assistant 即跳过」的判据由前两场景（assistant 文本/assistant_tool_calls 尾部）直接断言，无额外次序链 -->
 <!-- lint-ack: implicit-dep — "[assistant error: ...]" 占位符文本由 099 合约定义，本合约继承其格式，重复定义即漂移 -->

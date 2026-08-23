@@ -17,6 +17,9 @@ name = "shadow"
 path = "src/main.rs"
 
 [dependencies]
+# PTY hangup detection (shadow-145, unix reader) and the e2e harness's
+# process-group kill.
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

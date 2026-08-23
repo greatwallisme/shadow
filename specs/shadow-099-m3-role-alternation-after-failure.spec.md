@@ -61,8 +61,8 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   （失败后注入 assistant 错误消息）。
 - 零回归纪律：038/044/052 既有失败场景原样通过——`test_provider_failure_surfaces_error_event`、
   `test_stream_idle_timeout_kind_is_timeout`、`test_phase_timeout_still_applies`
-  （phase 超时 → provider idle 错误 → 注入）、`test_empty_response_is_error`、
-  `test_tool_iterations_exhausted`。
+  （phase 超时 → provider idle 错误 → 注入）、`test_empty_response_is_error`
+  （原列 `test_tool_iterations_exhausted` 已随迭代硬帽删除，见 shadow-143）。
 
 ## 边界
 
@@ -114,13 +114,8 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   当 该轮 run_turn
   那么 注入 assistant 错误消息（EmptyResponse 亦为失败态）
 
-场景: ToolIterationsExhausted 注入
-  测试:
-    过滤: test_exhausted_iterations_injects_assistant
-    层级: 单元
-  假设 每轮都请求工具的 provider 直至 MAX_TOOL_ITERATIONS 耗尽
-  当 run_turn 返回 ToolIterationsExhausted
-  那么 messages 已含 assistant 占位（下轮 user 不孤立）
+（修订 2026-08-23：原「ToolIterationsExhausted 注入」场景随迭代硬帽机制整体删除——耗尽错误不复存在，
+注入路径由其余失败态覆盖；见修复合约 shadow-143。）
 
 ### Rule: no-inject-guard — 取消/超时路径不注入
 

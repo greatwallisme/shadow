@@ -764,6 +764,105 @@ pub(crate) fn gated_context(
     context
 }
 
+/// The session boundary parameters resolved at one assembly point
+/// (shadow-143/144): the effective context window, the optional output-cap
+/// override and the opt-in whole-turn timeout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionLimits {
+    /// Resolved session window: `[provider.<active>] context_window`
+    /// override ?? the provider capability default.
+    pub(crate) context_window: u64,
+    /// `[provider.<active>] max_output_tokens` override (`None` keeps
+    /// `ChatRequest::max_tokens` off the DeepSeek/OpenAI wire).
+    pub(crate) max_output_tokens: Option<u64>,
+    /// Opt-in whole-turn wall clock from `[agent] turn_timeout_secs`.
+    pub(crate) turn_timeout: Option<std::time::Duration>,
+}
+
+/// Reads one non-negative-integer config value; `None` when absent.
+///
+/// # Errors
+///
+/// Returns an error naming the key when the value is negative or not an
+/// integer — a mistyped limit must fail startup, never silently unset.
+fn read_non_negative_u64(config: &shadow_config::Config, key: &str) -> Result<Option<u64>, String> {
+    match config.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(v)) => {
+            if *v < 0 {
+                Err(format!("{key} must be a non-negative integer, got {v}"))
+            } else {
+                Ok(Some(*v as u64))
+            }
+        }
+        Some(other) => Err(format!("{key} must be a non-negative integer, got {other}")),
+    }
+}
+
+/// Resolves the session limits from the active provider section plus the
+/// `[agent]` section (shadow-143/144). The capability table supplies every
+/// default; the two model-limit overrides must be STRICTLY positive (0 would
+/// silently mean "unlimited" for a capacity — rejected instead), while
+/// `turn_timeout_secs = 0` is the explicit unbounded spelling.
+///
+/// # Errors
+///
+/// Returns the first invalid override's diagnostic (naming its key).
+pub(crate) fn session_limits(
+    capability: &shadow_provider::ProviderCapability,
+    config: Option<&shadow_config::Config>,
+) -> Result<SessionLimits, String> {
+    /// Reads one strictly positive integer; `None` when absent.
+    fn read_positive_u64(config: &shadow_config::Config, key: &str) -> Result<Option<u64>, String> {
+        match read_non_negative_u64(config, key)? {
+            None => Ok(None),
+            Some(0) => Err(format!("{key} must be a positive integer, got 0")),
+            Some(value) => Ok(Some(value)),
+        }
+    }
+    let active = config
+        .and_then(|c| c.get_str("provider.default"))
+        .unwrap_or("deepseek")
+        .to_owned();
+    let Some(config) = config else {
+        return Ok(SessionLimits {
+            context_window: capability.context_window,
+            max_output_tokens: None,
+            turn_timeout: None,
+        });
+    };
+    let context_window = read_positive_u64(config, &format!("provider.{active}.context_window"))?
+        .unwrap_or(capability.context_window);
+    let max_output_tokens =
+        read_positive_u64(config, &format!("provider.{active}.max_output_tokens"))?;
+    // `turn_timeout_secs = 0` means explicitly unbounded (the default).
+    let turn_timeout = read_non_negative_u64(config, "agent.turn_timeout_secs")?
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_secs);
+    Ok(SessionLimits {
+        context_window,
+        max_output_tokens,
+        turn_timeout,
+    })
+}
+
+/// Applies the resolved limits to a freshly wired loop (shadow-143/144).
+/// MUST run before `apply_project_instructions`: the window builder rebuilds
+/// the context manager around the resolved value, and prompt seeding must
+/// land on the rebuilt manager.
+pub(crate) fn apply_session_limits(
+    agent: shadow_core::agent::AgentLoop,
+    limits: &SessionLimits,
+) -> shadow_core::agent::AgentLoop {
+    let agent = agent
+        .with_context_window(limits.context_window)
+        .with_max_output_tokens(limits.max_output_tokens);
+    match limits.turn_timeout {
+        Some(timeout) => agent.with_turn_timeout(timeout),
+        None => agent,
+    }
+}
+
 /// Reads the optional `tools.bash.command_prefix` string (contract 129).
 /// Type-aware like [`ssh_string`] (contract 125 R7): a key present with a
 /// non-string value is reported to stderr instead of being silently
@@ -1159,6 +1258,11 @@ pub async fn run(
         registry,
         &Arc::new(context),
     );
+    let limits = match session_limits(provider.capability(), config.as_ref()) {
+        Ok(limits) => limits,
+        Err(e) => return fail(json, &e, 2),
+    };
+    agent = apply_session_limits(agent, &limits);
     apply_project_instructions(&mut agent, config.as_ref());
     let store = session_store();
     let mut persisted = true;
@@ -1238,6 +1342,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use chrono::Utc;
     use shadow_core::PermissionGate as _;
@@ -1247,7 +1352,7 @@ mod tests {
     use shadow_protocol::{Event, EventKind, ToolResultRef};
     use shadow_provider::openai::EffortLevel;
 
-    use super::{build_provider, reconstruct_messages, resolve_effort};
+    use super::{apply_session_limits, build_provider, reconstruct_messages, resolve_effort};
 
     /// A guarded temp working directory removed on drop (contract 040).
     struct TempDirGuard {
@@ -1794,6 +1899,149 @@ mod tests {
                 "{name} honors provider.<n>.base_url"
             );
         }
+    }
+
+    #[test]
+    fn test_agent_turn_timeout_secs_wiring() {
+        // `[agent] turn_timeout_secs` opts into the whole-turn wall clock
+        // (shadow-143): absent keeps the loop unbounded, a positive value
+        // enables it, and `0` is an explicit unbounded. With no config at
+        // all the window default is the capability table's.
+        let none = super::session_limits(&shadow_provider::ProviderCapability::deepseek(), None)
+            .expect("limits resolve");
+        assert_eq!(none.turn_timeout, None);
+        assert_eq!(none.context_window, 1_000_000);
+        assert_eq!(none.max_output_tokens, None);
+        for (raw, expected) in [
+            (
+                "[agent]\nturn_timeout_secs = 1\n",
+                Some(Duration::from_secs(1)),
+            ),
+            ("[agent]\nturn_timeout_secs = 0\n", None),
+        ] {
+            let global = toml::from_str::<toml::Table>(raw).expect("parses global");
+            let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_global(global)
+                .load()
+                .expect("config loads");
+            let limits = super::session_limits(
+                &shadow_provider::ProviderCapability::deepseek(),
+                Some(&config),
+            )
+            .expect("limits resolve");
+            assert_eq!(limits.turn_timeout, expected, "wiring for: {raw}");
+        }
+    }
+
+    #[test]
+    fn test_config_context_window_overrides_compaction_budget() {
+        // `[provider.deepseek] context_window = 500_000` overrides the
+        // capability default and drives the auto-compaction budget
+        // derivation (shadow-144).
+        let global =
+            toml::from_str::<toml::Table>("[provider.deepseek]\ncontext_window = 500_000\n")
+                .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("config loads");
+        let limits = super::session_limits(
+            &shadow_provider::ProviderCapability::deepseek(),
+            Some(&config),
+        )
+        .expect("limits resolve");
+        assert_eq!(limits.context_window, 500_000);
+        let budget = shadow_core::context::ContextBudget::new(limits.context_window);
+        assert_eq!(
+            budget.autocompact_threshold,
+            500_000
+                - shadow_core::context::RESERVED_FOR_SUMMARY
+                - shadow_core::context::AUTOCOMPACT_GUARD
+        );
+    }
+
+    #[test]
+    fn test_config_max_output_tokens_reaches_deepseek_wire() {
+        // CLI-side seam of the output-cap chain (shadow-144): the override
+        // resolves into `SessionLimits.max_output_tokens`, which
+        // `apply_session_limits` feeds into every outgoing request; the
+        // request-side flow is pinned in shadow-core and the DeepSeek wire
+        // serialization by contract 045.
+        let global =
+            toml::from_str::<toml::Table>("[provider.deepseek]\nmax_output_tokens = 65536\n")
+                .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("config loads");
+        let limits = super::session_limits(
+            &shadow_provider::ProviderCapability::deepseek(),
+            Some(&config),
+        )
+        .expect("limits resolve");
+        assert_eq!(limits.max_output_tokens, Some(65536));
+    }
+
+    #[test]
+    fn test_invalid_model_limit_values_rejected() {
+        // Zero / negative / non-integer limit values fail startup naming the
+        // key — a mistyped limit never silently unsets (shadow-144).
+        let cases = [
+            (
+                "[provider.deepseek]\ncontext_window = 0\n",
+                "provider.deepseek.context_window",
+            ),
+            (
+                "[provider.deepseek]\nmax_output_tokens = -5\n",
+                "provider.deepseek.max_output_tokens",
+            ),
+            (
+                "[provider.deepseek]\ncontext_window = \"abc\"\n",
+                "provider.deepseek.context_window",
+            ),
+            (
+                "[agent]\nturn_timeout_secs = \"abc\"\n",
+                "agent.turn_timeout_secs",
+            ),
+            (
+                "[agent]\nturn_timeout_secs = -1\n",
+                "agent.turn_timeout_secs",
+            ),
+        ];
+        for (raw, key) in cases {
+            let global = toml::from_str::<toml::Table>(raw).expect("parses global");
+            let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_global(global)
+                .load()
+                .expect("config loads");
+            let error = super::session_limits(
+                &shadow_provider::ProviderCapability::deepseek(),
+                Some(&config),
+            )
+            .expect_err("invalid value rejects");
+            assert!(error.contains(key), "{error} must name {key}");
+        }
+    }
+
+    #[test]
+    fn test_loop_and_compactor_share_resolved_window() {
+        // The `/compact` round builds from the LIVE loop's resolved window:
+        // one resolution, two consumers, no drift (shadow-144).
+        let limits = super::session_limits(&shadow_provider::ProviderCapability::deepseek(), None)
+            .expect("limits resolve");
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
+            shadow_core::agent::ScriptedProvider::new("deepseek-v4-flash", Vec::new()),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = apply_session_limits(AgentLoop::new(provider, registry, context), &limits);
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        assert_eq!(
+            compactor.context_window(),
+            agent.context_window(),
+            "both consumers share the single resolved window"
+        );
     }
 
     #[test]

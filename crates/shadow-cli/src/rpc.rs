@@ -46,8 +46,16 @@ pub async fn run(no_approve: bool) -> ExitCode {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    let limits = match crate::run::session_limits(provider.capability(), config.as_ref()) {
+        Ok(limits) => limits,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
+    agent = crate::run::apply_session_limits(agent, &limits);
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
 
     let stdin = tokio::io::stdin();
@@ -289,7 +297,10 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
         // fork or event persistence — the conversation compacts in memory
         // (contract 066).
         "agent.compact" => {
-            let compactor = shadow_core::compaction::Compactor::default_truncating();
+            // The compaction round shares the loop's RESOLVED window — the
+            // same single source the manager was built from (shadow-144).
+            let compactor =
+                shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
             match agent
                 .compact_session(
                     &compactor,

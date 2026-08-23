@@ -75,6 +75,18 @@ pub struct ProviderCapability {
     /// flag to decide whether to attach `ChatMessage::reasoning_content` —
     /// never the vendor name (contract 136).
     pub reasoning_replay: bool,
+    /// The provider family's published context window in tokens (the
+    /// compiled-in default of the capability table). The session's effective
+    /// window resolves as `[provider.<name>] context_window` config override
+    /// ?? this default — it feeds the auto-compaction budget single source
+    /// (shadow-144; core carries no fallback constant of its own).
+    pub context_window: u64,
+    /// The provider family's published maximum output in tokens. Anthropic
+    /// uses it as the required `max_tokens` wire field when no config
+    /// override exists; DeepSeek/OpenAI leave `max_tokens` off the wire
+    /// unless the config sets it (claude-code precedent: an unset output cap
+    /// avoids clamping the thinking budget) (shadow-144).
+    pub max_output_tokens: u64,
 }
 
 impl ProviderCapability {
@@ -99,6 +111,11 @@ impl ProviderCapability {
             // tool-call rounds MUST replay reasoning_content (official
             // thinking-mode guide, contract 136).
             reasoning_replay: true,
+            // Official published specs (api-docs.deepseek.com pricing):
+            // CONTEXT LENGTH 1M, MAX OUTPUT MAXIMUM 384K — identical for
+            // thinking and non-thinking modes (shadow-144).
+            context_window: 1_000_000,
+            max_output_tokens: 384_000,
         }
     }
 
@@ -127,6 +144,12 @@ impl ProviderCapability {
             // an unknown `reasoning_content` key risks a 400, so the core
             // never attaches one on this family (contract 136).
             reasoning_replay: false,
+            // Official GPT-5 Chat model page (developers.openai.com,
+            // Chat Completions): 128,000-token context, 16,384 max output.
+            // Third-party compatible endpoints vary widely — the config
+            // override is the intended correction path (shadow-144).
+            context_window: 128_000,
+            max_output_tokens: 16_384,
         }
     }
 }
@@ -169,5 +192,38 @@ mod tests {
         let back: ProviderCapability =
             serde_json::from_str(&json).expect("capability deserializes");
         assert_eq!(back, cap);
+    }
+}
+
+#[cfg(test)]
+mod shadow_144_default_table_tests {
+    use super::ProviderCapability;
+
+    #[test]
+    fn test_deepseek_capability_default_limits() {
+        // Official published specs (api-docs.deepseek.com pricing):
+        // CONTEXT LENGTH 1M / MAX OUTPUT MAXIMUM 384K (shadow-144).
+        let cap = ProviderCapability::deepseek();
+        assert_eq!(cap.context_window, 1_000_000);
+        assert_eq!(cap.max_output_tokens, 384_000);
+    }
+
+    #[test]
+    fn test_anthropic_capability_default_limits() {
+        // platform.claude.com migration guide: Claude Sonnet 5 serves a 1M
+        // context window by default, up to 128K output tokens (shadow-144).
+        // The Anthropic table lives beside its adapter.
+        let cap = crate::anthropic::anthropic_capability();
+        assert_eq!(cap.context_window, 1_000_000);
+        assert_eq!(cap.max_output_tokens, 128_000);
+    }
+
+    #[test]
+    fn test_openai_capability_default_limits() {
+        // developers.openai.com GPT-5 Chat model page (Chat Completions):
+        // 128,000-token context, 16,384 max output (shadow-144).
+        let cap = ProviderCapability::openai();
+        assert_eq!(cap.context_window, 128_000);
+        assert_eq!(cap.max_output_tokens, 16_384);
     }
 }

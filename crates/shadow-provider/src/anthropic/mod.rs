@@ -28,14 +28,12 @@ pub use crate::capability::REQUEST_TIMEOUT;
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// The Anthropic cache allows at most 4 breakpoints per request.
 pub const MAX_BREAKPOINTS: usize = 4;
-/// Output ceiling for requests that carry no explicit `max_tokens` (the core
-/// builds session requests without one). This is the session output budget,
-/// deliberately separate from the compaction summary cap — the summary cap is
-/// owned by core (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and this
-/// adapter never references it, since provider does not reverse-depend on
-/// core (contract 103). Sharing one 20_000 constant across both knobs would
-/// couple every future tuning decision (contract 093).
-pub const DEFAULT_MAX_TOKENS: u64 = 20_000;
+// Requests with no explicit `max_tokens` resolve their output ceiling from
+// the capability table (`max_output_tokens`, overridable via the
+// `[provider.anthropic] max_output_tokens` config key — shadow-144). There
+// is deliberately NO adapter-local fallback constant: the summary cap stays
+// owned by core (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and the two
+// knobs never share a source (contract 103 separation, shadow-144 landing).
 
 /// Thinking budget kept for an UNSET effort (and for `Medium`): identical to
 /// the pre-contract-135 hard-coded value, so an unconfigured upgrade emits
@@ -487,7 +485,13 @@ impl AnthropicProvider {
                 apply_cache_control(last, None);
             }
         }
-        let max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        // The Messages API requires `max_tokens`: an explicit caller value
+        // passes through; otherwise the resolved session ceiling applies
+        // (capability default, config-overridable — shadow-144). The
+        // compaction summary cap is never consulted here (contract 103).
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or(self.capability.max_output_tokens);
         let mut body = json!({
             "model": request.model,
             "max_tokens": max_tokens,
@@ -809,6 +813,13 @@ pub fn anthropic_capability() -> ProviderCapability {
         // (thinking reaches the wire as thinking blocks, contract 093), so
         // the core must never attach one (contract 136).
         reasoning_replay: false,
+        // Official published specs (platform.claude.com migration guide):
+        // Claude Sonnet 5 serves a 1M-token context window by default and
+        // supports up to 128K output tokens. Other Claude models differ —
+        // the `[provider.anthropic] context_window` config key is the
+        // override path (shadow-144).
+        context_window: 1_000_000,
+        max_output_tokens: 128_000,
     }
 }
 

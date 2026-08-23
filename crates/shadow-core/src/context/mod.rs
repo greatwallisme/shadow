@@ -17,11 +17,12 @@ pub const RESERVED_FOR_SUMMARY: u64 = 20_000;
 pub const AUTOCOMPACT_GUARD: u64 = 13_000;
 /// Output tokens reserved per request.
 pub const OUTPUT_RESERVE: u64 = 4_000;
-/// The default context window shared by `AgentLoop::new` and
-/// `Compactor::default_truncating` (contract 093). Both MUST reference this
-/// single constant — a duplicated literal would let the loop's manager and
-/// the compactor's budget drift apart silently.
-pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+// There is deliberately NO default context window constant here (shadow-144):
+// the session window resolves from the provider capability table, overridden
+// by the `[provider.<name>] context_window` config key. `AgentLoop::new`
+// reads `capability().context_window` and the assembly point feeds the SAME
+// resolved value to `Compactor::truncating_with_window` — one resolution, two
+// consumers, no core-side fallback literal to drift.
 
 /// Context window budgeting (contract 005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

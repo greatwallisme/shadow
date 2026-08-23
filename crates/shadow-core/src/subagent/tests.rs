@@ -1,7 +1,7 @@
 //! Tests for the nested subagent runtime (contract 026).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use shadow_protocol::EventKind;
 use shadow_provider::{
@@ -1131,14 +1131,24 @@ impl Tool for StaticTool {
 /// A provider that ONLY ever requests a tool call: a genuinely tool-only
 /// child whose phases never emit a text delta (contract 113).
 #[derive(Debug)]
+/// A provider whose every phase requests one tool call and never emits
+/// text. After [`ToolOnlyProvider::TOOL_ROUNDS`] tool rounds it stops
+/// requesting tools and streams a usage-only (text-free, tool-free) phase,
+/// which the core surfaces as `EmptyResponse` (contract 044) — the exact
+/// soft-completion shape the contract-113 fallback aggregates.
 struct ToolOnlyProvider {
     tool_args: String,
+    rounds_served: AtomicU32,
 }
 
 impl ToolOnlyProvider {
+    /// Tool rounds served before the terminating empty phase.
+    const TOOL_ROUNDS: u32 = 3;
+
     fn new(tool_args: &str) -> Self {
         Self {
             tool_args: tool_args.to_owned(),
+            rounds_served: AtomicU32::new(0),
         }
     }
 }
@@ -1162,10 +1172,22 @@ impl Provider for ToolOnlyProvider {
         _request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         let tool_args = self.tool_args.clone();
+        let round = self.rounds_served.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            // After TOOL_ROUNDS tool rounds the model stops requesting tools
+            // and returns an EMPTY phase (no text either): the turn ends
+            // normally with no assistant text, which is exactly the
+            // text-free shape the contract-113 fallback aggregates.
+            if round >= Self::TOOL_ROUNDS {
+                let chunks = vec![Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                })];
+                return Ok(Box::pin(futures::stream::iter(chunks)) as Streaming);
+            }
             let chunks = vec![
                 Ok(ProviderChunk::ToolCall {
-                    call_id: "c1".to_owned(),
+                    call_id: format!("c{round}"),
                     tool_name: "static".to_owned(),
                     arguments: serde_json::json!({ "payload": tool_args }),
                 }),

@@ -30,19 +30,26 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 累积不产出（签名非用户可见内容）。
 本合约把常量语义单一化、死面清除、近似模型覆盖范围固化为类级不变量。
 
+> 修订（2026-08-23，用户需求变更）：本合约原钉死的两个默认值常量已由修复合约 shadow-144
+> 重构——（a）`DEFAULT_CONTEXT_WINDOW = 128_000` 单源常量删除，窗口改为「capability 编译期
+> 默认表 + `[provider.<name>] context_window` config 覆盖」解析链单源（字面量仅存于
+> shadow-provider capability 表）；（b）anthropic `DEFAULT_MAX_TOKENS = 20_000` 兜底删除，
+> 改为 resolved 值 = `max_output_tokens` config 覆盖 ?? capability 默认。两者各自的
+> 「语义分离」纪律不变：摘要上限（SUMMARY_CAP）仍独立于会话输出上限，守卫场景随之改写。
+
 ## 已定决策
 
-- **max_tokens 语义分离**：anthropic 模块新增独立常量 `DEFAULT_MAX_TOKENS: u64`（值 20_000，
-  作为无显式 max_tokens 请求的输出上限），`build_body` 改用
-  `request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)`（由
-  `test_max_tokens_default_semantic_split` 钉死）；`SUMMARY_TOKEN_CAP` 保留原语义（027
-  压缩摘要上限，compaction 侧消费面不变）。两个常量各自带注释声明语义边界。
-- **128K 默认窗口单源**：`ContextBudget` 侧（crates/shadow-core/src/context/mod.rs）新增
-  `pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;`；`AgentLoop::new` 与
-  `Compactor::default_truncating` 均改为引用该常量（import 路径
-  `crate::context::DEFAULT_CONTEXT_WINDOW` / `crate::agent` 侧等价）。删除
-  `default_truncating` 注释中「The window matches AgentLoop::new's default manager (128K)」
-  的约定式表述（机制取代约定）。
+- **max_tokens 语义分离**（2026-08-23 由 shadow-144 重构落地面）：会话输出上限与压缩摘要上限
+  保持两个独立常量、互不挪用——`build_body` 禁止 `unwrap_or(SUMMARY_*)` 形态；无显式
+  max_tokens 的请求经「config ?? capability.max_output_tokens」解析（原独立兜底常量
+  `DEFAULT_MAX_TOKENS = 20_000` 删除），`SUMMARY_CAP_TOKENS` 保留原语义（027 压缩摘要上限，
+  compaction 侧消费面不变）。
+<!-- lint-ack: decision-coverage — 分离纪律由 max-tokens-semantic-split 规则两场景覆盖；
+  中文技术表述未被 matcher 识别 -->
+- **默认窗口单源**（2026-08-23 由 shadow-144 重构落地面）：`AgentLoop` 与 `Compactor` 的
+  窗口均来自同一解析链结果（capability 编译期默认 ?? `[provider.<name>] context_window`
+  config 覆盖），装配点单点传参；core 侧不再持有任何窗口默认常量或字面量（机制取代约定，
+  原 `DEFAULT_CONTEXT_WINDOW` 常量删除）。
 - **collect_final_text 删除**：`subagent::collect_final_text` 函数整体删除；其测试引用
   （subagent/tests.rs 内以该函数驱动的用例）改为直接驱动 `SubagentRuntime::run` 或删除
   （若用例只测函数本身）。不保留 `#[cfg(test)]` 化（死公共 API 不留测试后门；删除由
@@ -99,13 +106,13 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
 
 ### Rule: max-tokens-semantic-split — 输出上限与摘要上限解耦
 
-场景: 无 max_tokens 请求用独立默认值（critical）
+场景: 摘要上限不挪用为会话输出上限（critical）
   标签: critical
   测试: test_max_tokens_default_semantic_split
   层级: 单元
-  假设 一个 `max_tokens` 为 None 的 ChatRequest
-  当 `build_body` 构造请求体
-  那么 `body["max_tokens"]` 等于 `DEFAULT_MAX_TOKENS`（20_000）且 `SUMMARY_TOKEN_CAP` 与 `DEFAULT_MAX_TOKENS` 为两个独立常量（`test_max_tokens_default_semantic_split` 守卫不存在 unwrap_or(SUMMARY_TOKEN_CAP) 引用）
+  假设 一个 `max_tokens` 为 None 的 ChatRequest（anthropic 面按 shadow-144 resolved 值解析）
+  当 `build_body` 构造请求体并做结构检查
+  那么 anthropic 生产段不存在 `unwrap_or(SUMMARY_*)` 形态且摘要 cap 与会话输出上限为两个独立来源
 
 场景: 显式 max_tokens 透传不变
   测试: test_explicit_max_tokens_passthrough
@@ -113,21 +120,20 @@ silently lose the cache-diagnostics turn」），anthropic 侧 message_start 缺
   当 `build_body` 构造请求体
   那么 `body["max_tokens"]` 为 1000
 
-### Rule: context-window-single-source — 默认窗口单源
+### Rule: context-window-single-source — 窗口解析链单源
 
-场景: AgentLoop 与 Compactor 共享同一窗口常量
-  测试: test_default_context_window_single_source
-  当 守卫扫描 shadow-core 非测试源码
-  那么 `128_000` 字面量仅出现在 `DEFAULT_CONTEXT_WINDOW` 定义处且 `AgentLoop::new` 与 `Compactor::default_truncating` 均引用该常量
+场景: AgentLoop 与 Compactor 共享同一解析窗口
+  测试: test_resolved_window_single_source_guard
+  当 守卫扫描 context/compaction/agent 非测试源码与 capability 表
+  那么 core 侧不存在窗口默认常量与独立窗口字面量、字面量仅存于 shadow-provider capability 表且两装配点同源
 
-场景: 默认预算行为零回归
+场景: 预算推导路径零回归
   测试:
     过滤: test_budget_default_unchanged
     层级: 单元
-  层级: 单元
   假设 005/066 修复后的预算基线
-  当 `ContextBudget::new(DEFAULT_CONTEXT_WINDOW)` 构造
-  那么 effective_window 与 autocompact_threshold 数值与改造前完全一致（128_000 - 20_000 - 13_000 路径）
+  当 `ContextBudget::new(128_000)` 以显式值构造
+  那么 effective_window 与 autocompact_threshold 数值与既有推导完全一致（128_000 - 20_000 - 13_000 路径）
 
 ### Rule: dead-surface-removed — 死公共面清除
 

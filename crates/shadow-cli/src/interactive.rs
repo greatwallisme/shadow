@@ -81,8 +81,10 @@ async fn build_agent(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    let limits = crate::run::session_limits(provider.capability(), config.as_ref())?;
     let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
+    agent = crate::run::apply_session_limits(agent, &limits);
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
@@ -157,6 +159,9 @@ async fn run_tui(
     // loop breaks on it and the guard's Drop restores the terminal (contract
     // 050).
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // A sender clone reaches the input reader: a hung-up tty flips the SAME
+    // watch as the OS signals (shadow-145).
+    let hangup_tx = shutdown_tx.clone();
     tokio::spawn(install_signal_loop(
         move || {
             let _ = shutdown_tx.send(true);
@@ -172,6 +177,7 @@ async fn run_tui(
         &mut model,
         context.color_mode(),
         shutdown_rx,
+        hangup_tx,
         store,
         session_id,
         mode,
@@ -214,7 +220,10 @@ pub(crate) async fn run_compact_command(
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
 ) -> Result<CompactOutcome, String> {
-    let compactor = shadow_core::compaction::Compactor::default_truncating();
+    // The `/compact` round shares the live loop's RESOLVED window — the same
+    // single source the manager was built from (shadow-144).
+    let compactor =
+        shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
     let mut summary_path = None;
     let mut child_session = session_id.map(str::to_owned);
     if let (Some(store), Some(sid)) = (store, session_id) {
@@ -320,6 +329,7 @@ async fn event_loop(
     model: &mut Model,
     color: ColorMode,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    hangup_tx: tokio::sync::watch::Sender<bool>,
     store: Option<shadow_rollout::SessionStore>,
     mut session_id: Option<String>,
     mode: &str,
@@ -334,18 +344,58 @@ async fn event_loop(
     // It polls with a short timeout and exits as soon as the channel closes
     // (the loop returned) — a plain blocking `read` would keep the tokio
     // runtime's blocking pool from ever draining on exit (contract 131).
-    let _reader = tokio::task::spawn_blocking(move || {
-        loop {
-            if !crossterm::event::poll(std::time::Duration::from_millis(200)).unwrap_or(false) {
-                continue;
-            }
-            match crossterm::event::read() {
-                Ok(event) => {
+    let _reader = tokio::task::spawn_blocking({
+        let shutdown = shutdown_rx.clone();
+        let hangup_tx = hangup_tx.clone();
+        move || {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                // The tty is polled DIRECTLY (unix): crossterm's poll ignores
+                // POLLHUP, so a hung-up terminal spun this loop forever while
+                // the runtime shutdown waited on it — the orphan-factory
+                // second half (shadow-145). A hangup flips the SAME watch the
+                // OS signals use and leaves.
+                #[cfg(unix)]
+                {
+                    let mut fds = [libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }];
+                    // Safety: `fds` outlives the call and `1` matches its len.
+                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 200) };
+                    if ready < 0 {
+                        let _ = hangup_tx.send(true);
+                        break;
+                    }
+                    if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        let _ = hangup_tx.send(true);
+                        break;
+                    }
+                    if ready == 0 || fds[0].revents & libc::POLLIN == 0 {
+                        continue;
+                    }
+                }
+                #[cfg(not(unix))]
+                match crossterm::event::poll(std::time::Duration::from_millis(200)) {
+                    Ok(false) => continue,
+                    Err(_) => {
+                        let _ = hangup_tx.send(true);
+                        break;
+                    }
+                    Ok(true) => {}
+                }
+                if let Ok(event) = crossterm::event::read() {
                     if tx.blocking_send(event).is_err() {
                         break;
                     }
+                } else {
+                    // Terminal died between poll and read.
+                    let _ = hangup_tx.send(true);
+                    break;
                 }
-                Err(_) => break,
             }
         }
     });
@@ -381,15 +431,33 @@ async fn event_loop(
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
-        let recv = tokio::time::timeout(
-            if router.exit_pending {
-                std::time::Duration::from_secs(3)
-            } else {
-                std::time::Duration::from_hours(1)
-            },
-            rx.recv(),
-        )
-        .await;
+        // A signal (SIGHUP / SIGINT / SIGTERM) that fired BEFORE this wait
+        // must not be missed: the watch may already read true (contract 050,
+        // shadow-145 — the idle loop used to never observe it and the process
+        // survived a dead terminal forever).
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        // The exit confirmation auto-disarms after a few seconds without a
+        // second Ctrl-C (contract 131). The shutdown watch rides the SAME
+        // select: a hangup while idle must break this loop within moments —
+        // waiting on `rx.recv()` alone parked the process for up to an hour
+        // per iteration with nobody consuming the flipped watch (shadow-145).
+        let recv = tokio::select! {
+            () = async {
+                let _ = shutdown_rx.changed().await;
+            } => {
+                return Ok(());
+            }
+            recv = tokio::time::timeout(
+                if router.exit_pending {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_hours(1)
+                },
+                rx.recv(),
+            ) => recv,
+        };
         let event = match recv {
             Ok(Some(event)) => event,
             // The reader thread ended: exit the loop.
@@ -2268,7 +2336,7 @@ mod tests {
         // as the post-compact re-warm (contract 066).
         let mut agent = compactable_agent(50);
         let before = agent.messages().len();
-        let compactor = shadow_core::compaction::Compactor::default_truncating();
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
         let events = agent
             .compact_session(
                 &compactor,
@@ -2312,7 +2380,7 @@ mod tests {
                 .map(|i| shadow_provider::ChatMessage::text("user", format!("m {i}")))
                 .collect(),
         );
-        let compactor = shadow_core::compaction::Compactor::default_truncating();
+        let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
         usage_agent
             .compact_session(
                 &compactor,
@@ -3027,8 +3095,8 @@ mod tests {
             "SessionStore::fork has a production caller"
         );
         assert!(
-            interactive_non_test.contains("default_truncating"),
-            "the production generator is constructed"
+            interactive_non_test.contains("truncating_with_window"),
+            "the production generator is constructed from the live loop's window"
         );
         let agent_src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3055,7 +3123,7 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(async {
-            let compactor = shadow_core::compaction::Compactor::default_truncating();
+            let compactor = shadow_core::compaction::Compactor::truncating_with_window(128_000);
             // Long enough that the joined conversation exceeds the 20K-token
             // (80K-char) summary cap, so truncation genuinely shrinks the
             // result.

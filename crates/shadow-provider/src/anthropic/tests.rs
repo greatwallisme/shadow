@@ -549,20 +549,23 @@ fn test_all_leading_system_messages_reach_wire() {
 
 #[test]
 fn test_max_tokens_default_semantic_split() {
-    // `max_tokens = None` requests use DEFAULT_MAX_TOKENS (20_000) as the
-    // session output ceiling; the compaction summary cap is owned by core
-    // (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and the adapter no
-    // longer carries an independent copy (contract 093/103).
+    // `max_tokens = None` requests resolve their ceiling from the capability
+    // table (config-overridable, shadow-144); the compaction summary cap is
+    // owned by core (`shadow_core::compaction::SUMMARY_CAP_TOKENS`) and the
+    // adapter carries neither an independent summary cap NOR an adapter-local
+    // output-cap fallback constant (contract 103 separation, shadow-144
+    // landing of the 093 discipline).
     let provider = provider();
     let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
-    assert_eq!(body["max_tokens"], super::DEFAULT_MAX_TOKENS);
-    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
-    // Structural: the build path must not reference a summary cap at all.
+    assert_eq!(body["max_tokens"], 128_000);
+    // Structural: the build path must not reference a summary cap at all,
+    // and the deleted fallback constant must not return.
     let source = include_str!("mod.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
     assert!(
-        !production.contains("SUMMARY_TOKEN_CAP"),
-        "the adapter must not carry an independent summary cap constant (contract 103)"
+        !production.contains("SUMMARY_TOKEN_CAP") && !production.contains("DEFAULT_MAX_TOKENS"),
+        "the adapter must carry neither a summary cap nor an output-cap fallback constant \
+         (contract 103 / shadow-144)"
     );
 }
 
@@ -571,17 +574,19 @@ fn test_no_anthropic_independent_summary_cap() {
     // The adapter holds no independent `SUMMARY_TOKEN_CAP` (20_000) constant:
     // the compaction summary cap is a single source owned by core, and a
     // second 20_000 literal here would be the drift 093 eliminates (contract
-    // 103). A lone `DEFAULT_MAX_TOKENS = 20_000` (the session output ceiling)
-    // is expected and distinct.
+    // 103). The output ceiling lives on the capability table (shadow-144).
     let source = include_str!("mod.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
     assert!(
         !production.contains("SUMMARY_TOKEN_CAP"),
         "independent summary cap constant must not exist in anthropic"
     );
-    // A structural guard that the sole 20_000 belongs to DEFAULT_MAX_TOKENS
-    // only — the summary cap and output cap must not share a name.
-    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
+    // Structural guard: the output ceiling resolves from the capability
+    // field — the summary cap and output cap never share a source.
+    assert!(
+        production.contains("self.capability.max_output_tokens"),
+        "the unset-max_tokens fallback must read the capability table (shadow-144)"
+    );
 }
 
 #[test]
@@ -607,14 +612,18 @@ fn test_warmup_status_observable() {
 }
 
 #[test]
-fn test_default_max_tokens_semantic_split() {
-    // DEFAULT_MAX_TOKENS is the session output ceiling (`max_tokens = None`
-    // fallback), deliberately NOT the compaction summary cap — the adapter no
-    // longer carries a second 20_000 for the summary budget (contract 103).
+fn test_anthropic_default_max_tokens_uses_capability() {
+    // With no config override, the required Messages-API `max_tokens` field
+    // resolves from the capability default (Claude Sonnet 5: 128K output —
+    // shadow-144); an explicit request value still passes through untouched
+    // (test_explicit_max_tokens_passthrough).
     let provider = provider();
     let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
-    assert_eq!(body["max_tokens"], super::DEFAULT_MAX_TOKENS);
-    assert_eq!(super::DEFAULT_MAX_TOKENS, 20_000);
+    assert_eq!(
+        body["max_tokens"],
+        super::anthropic_capability().max_output_tokens
+    );
+    assert_eq!(body["max_tokens"], 128_000);
 }
 
 #[test]
@@ -2081,14 +2090,17 @@ fn test_effort_latch_flip_rejected() {
 fn test_anthropic_thinking_budget_effort_ladder() {
     // The tier-to-budget ladder is table-driven in the adapter (contract
     // 135); None and Medium keep the pre-wiring value so an unconfigured
-    // upgrade emits byte-identical thinking blocks. Max clamps to
-    // max_tokens - 1 under the default 20_000 cap (contract 138).
+    // upgrade emits byte-identical thinking blocks. Max saturates its tier:
+    // under the RESOLVED output ceiling (capability default 128_000 —
+    // shadow-144) the old 20_000-cap clamp no longer binds, and the
+    // small-cap clamp behaviour stays proven with explicit max_tokens in
+    // test_thinking_budget_clamped_below_max_tokens (contract 138).
     let cases = [
         (None, 10_000),
         (Some(EffortLevel::Low), 4_096),
         (Some(EffortLevel::Medium), 10_000),
         (Some(EffortLevel::High), 16_384),
-        (Some(EffortLevel::Max), 19_999),
+        (Some(EffortLevel::Max), 32_768),
     ];
     for (effort, expected) in cases {
         let provider = AnthropicProvider::new(AnthropicConfig {
