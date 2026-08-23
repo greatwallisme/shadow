@@ -1,0 +1,59 @@
+# shadow.toml — shadow 项目层配置样例（由 `shadow config --init` 生成）
+#
+# 合并优先级（低 -> 高）：内置 default -> managed($SHADOW_POLICY_FILE)
+#   -> 全局层 -> 项目层(本文件) -> 本地层(.shadow.local/shadow.toml) -> SHADOW_* 环境变量
+# 全局层位置：Linux/macOS ~/.config/shadow/shadow.toml（或 $XDG_CONFIG_HOME）；
+#             Windows %APPDATA%\shadow\shadow.toml
+# 安全键禁止在本文件（项目层）设置——只能放全局层或 .shadow.local/shadow.toml
+# （gitignored）。安全键清单：provider.* 凭证（api_key / api_key_env /
+# auth_file / keyring）、permissions.mode、permissions.autoMode、
+# tools.bash.command_prefix、telemetry.*、audit.*、sandbox.force。
+
+[project]
+name = "my-project"
+# 项目受信由环境变量决定：SHADOW_TRUST_PROJECT=1（默认不受信：instructions
+# 不注入、敏感内容不读取）
+
+[include]
+# files = ["team.toml"]        # 可选：按序合并，后覆盖前
+
+[provider]
+default = "deepseek"
+
+[provider.deepseek]
+model = "deepseek-v4-flash"
+# 凭证（api_key_env / auth_file / keyring / api_key）是安全键，项目层禁止：
+# 请写入全局层或 .shadow.local/shadow.toml，例如
+#   [provider.deepseek]
+#   api_key_env = "DEEPSEEK_API_KEY"
+
+# [provider.openai]
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-5"
+
+# [provider.anthropic]
+# model = "claude-sonnet-5"
+
+[effort]
+# 思考深度：low | medium | high | max（medium 为内置默认，等价于不配置）
+# DeepSeek / OpenAI 兼容 -> reasoning_effort（DeepSeek 的 max 原样生效，
+# OpenAI 兼容端点 max 钳为 high）；Anthropic -> thinking.budget_tokens 分档
+default = "medium"
+
+# [permissions]
+# mode = "ask"                 # allow | ask | never（安全键：放全局/本地层）
+# rules_files = ["shadow.rules"]   # 规则文件列表（相对 cwd，按序合并）
+
+[sandbox]
+enabled = false
+# mode = "local_direct"        # local_direct | bubblewrap | container（v1 仅 Linux）
+# writable = []
+# readonly = []
+# image = ""                   # container 模式必填
+
+[model]
+# catalog_url = "https://..."  # 模型目录（计入对外连接声明）
+
+# [telemetry]
+# enabled = false              # 默认零遥测（安全键：放全局/本地层）
+# crash_reports = false        # 默认不上报崩溃（安全键：放全局/本地层）
