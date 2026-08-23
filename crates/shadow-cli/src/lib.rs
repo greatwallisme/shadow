@@ -633,3 +633,17 @@ fn skills_global_dir() -> std::path::PathBuf {
         base.join("shadow").join("skills")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SAMPLE_CONFIG;
+
+    #[test]
+    fn test_shadow_toml_example_is_byte_mirror_of_sample() {
+        // The tracked example must stay a byte-level mirror of what
+        // `shadow config --init` writes: editing SAMPLE_CONFIG without
+        // regenerating shadow.toml.example fails here instead of drifting
+        // silently (the example already drifted once).
+        assert_eq!(include_str!("../../../shadow.toml.example"), SAMPLE_CONFIG);
+    }
+}
