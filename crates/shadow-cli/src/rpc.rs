@@ -46,7 +46,10 @@ pub async fn run(no_approve: bool) -> ExitCode {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
-    let limits = match crate::run::session_limits(provider.capability(), config.as_ref()) {
+    let limits = match shadow_config::resolve_session_limits(
+        provider.capability().context_window,
+        config.as_ref(),
+    ) {
         Ok(limits) => limits,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));
@@ -54,7 +57,12 @@ pub async fn run(no_approve: bool) -> ExitCode {
         }
     };
     let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+            provider,
+            registry,
+            &Arc::new(context),
+            crate::run::child_boundary_from(&limits),
+        );
     agent = crate::run::apply_session_limits(agent, &limits);
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
 

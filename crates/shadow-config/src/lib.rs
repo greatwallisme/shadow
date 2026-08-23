@@ -1050,6 +1050,94 @@ fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
     Some(base.join("shadow").join("shadow.toml"))
 }
 
+/// The session boundary parameters resolved at ONE assembly point and
+/// shared by the CLI and SDK surfaces (shadow-143/144/147): the effective
+/// context window, the optional output-cap override and the opt-in
+/// whole-turn timeout. Lives here so both assembly points consume a single
+/// resolver — a private copy in any entry crate would let the two surfaces
+/// drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// Resolved session window: `[provider.<active>] context_window`
+    /// override ?? the supplied capability default.
+    pub context_window: u64,
+    /// `[provider.<active>] max_output_tokens` override (`None` keeps
+    /// `ChatRequest::max_tokens` off the DeepSeek/OpenAI wire).
+    pub max_output_tokens: Option<u64>,
+    /// Opt-in whole-turn wall clock from `[agent] turn_timeout_secs`.
+    pub turn_timeout: Option<std::time::Duration>,
+}
+
+/// Reads one non-negative-integer config value; `None` when absent.
+///
+/// # Errors
+///
+/// Returns an error naming the key when the value is negative or not an
+/// integer — a mistyped limit must fail startup, never silently unset.
+fn read_non_negative_u64(config: &Config, key: &str) -> Result<Option<u64>, String> {
+    match config.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(v)) => {
+            if *v < 0 {
+                Err(format!("{key} must be a non-negative integer, got {v}"))
+            } else {
+                Ok(Some(*v as u64))
+            }
+        }
+        Some(other) => Err(format!("{key} must be a non-negative integer, got {other}")),
+    }
+}
+
+/// Resolves the session limits from the active provider section plus the
+/// `[agent]` section (shadow-143/144/147). The caller supplies the active
+/// provider's compiled-in capability window; the config override wins when
+/// present. The two model-limit overrides must be STRICTLY positive (0
+/// would silently mean "unlimited" for a capacity — rejected instead),
+/// while `turn_timeout_secs = 0` is the explicit unbounded spelling. The
+/// active provider name always goes through [`Config::default_provider`] —
+/// no dotted-key literal at the call sites.
+///
+/// # Errors
+///
+/// Returns the first invalid override's diagnostic (naming its key).
+pub fn resolve_session_limits(
+    capability_context_window: u64,
+    config: Option<&Config>,
+) -> Result<SessionLimits, String> {
+    /// Reads one strictly positive integer; `None` when absent.
+    fn read_positive_u64(config: &Config, key: &str) -> Result<Option<u64>, String> {
+        match read_non_negative_u64(config, key)? {
+            None => Ok(None),
+            Some(0) => Err(format!("{key} must be a positive integer, got 0")),
+            Some(value) => Ok(Some(value)),
+        }
+    }
+    let Some(config) = config else {
+        return Ok(SessionLimits {
+            context_window: capability_context_window,
+            max_output_tokens: None,
+            turn_timeout: None,
+        });
+    };
+    // The active provider resolves through the single default_provider
+    // method; a raw get_str("provider.default") here would be a second
+    // expression of the same fact (shadow-147).
+    let active = config.default_provider().unwrap_or("deepseek");
+    let context_window = read_positive_u64(config, &format!("provider.{active}.context_window"))?
+        .unwrap_or(capability_context_window);
+    let max_output_tokens =
+        read_positive_u64(config, &format!("provider.{active}.max_output_tokens"))?;
+    // `turn_timeout_secs = 0` means explicitly unbounded (the default).
+    let turn_timeout = read_non_negative_u64(config, "agent.turn_timeout_secs")?
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_secs);
+    Ok(SessionLimits {
+        context_window,
+        max_output_tokens,
+        turn_timeout,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

@@ -9,6 +9,9 @@
 # Rust build artifacts
 /target/
 
+# config file
+shadow.toml
+
 # Runtime session data
 .shadow/
 .shadow.local/

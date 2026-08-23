@@ -48,7 +48,8 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
 - **Guard：仅失败注入，不注入于正常收敛与 tool_calls 路径**：
   - provider 错误（`LoopError::Provider`）→ 注入。
   - `EmptyResponse`（provider 空流）→ 注入（同为失败）。
-  - `ToolIterationsExhausted` → 注入（本轮无有效回复，下轮需 user 上方有 assistant）。
+  <!-- shadow-148 修订：本列表原有的迭代耗尽注入条目随硬帽机制整体删除
+       （见 shadow-143）；该错误不复存在，注入家族仅余上述失败态。 -->
   - `Cancelled` / `TimedOut`（run_turn 外层 whole-turn 超时 drop 了 drive_turn future，
     drive_turn 不执行到注入点）→ **不注入**（future 被 drop；超时路径由 run_turn
     自推 `interrupted` 事件，不经过此处；Cancelled 由外部取消，不应改会话消息）。
@@ -59,6 +60,7 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   事件照旧推进（本合约只补 messages 层的 assistant 占位，不改事件流）。
 - **参考实现对照**：行为与 claude code 的 `createAssistantAPIErrorMessage` 同构
   （失败后注入 assistant 错误消息）。
+
 - 零回归纪律：038/044/052 既有失败场景原样通过——`test_provider_failure_surfaces_error_event`、
   `test_stream_idle_timeout_kind_is_timeout`、`test_phase_timeout_still_applies`
   （phase 超时 → provider idle 错误 → 注入）、`test_empty_response_is_error`

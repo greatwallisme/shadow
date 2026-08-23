@@ -1212,3 +1212,307 @@ fn test_collect_final_text_removed() {
         "collect_final_text must stay deleted (bypassed the ResultBudget cap)"
     );
 }
+
+#[test]
+fn test_wire_runtime_shares_resolved_window() {
+    // shadow-147: the production assembly installs the auto-compaction
+    // driver at the provider's capability window — NO literal — and an
+    // assembly override applied afterwards resizes manager AND driver
+    // together.
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+    let (agent, _wired) =
+        super::wire_runtime_capabilities(Arc::clone(&provider), registry, &context);
+    assert_eq!(
+        agent.compaction_window(),
+        Some(provider.capability().context_window),
+        "the birth window comes from the capability table"
+    );
+    let overridden = agent.with_context_window(250_000);
+    assert_eq!(overridden.context_window(), 250_000);
+    assert_eq!(
+        overridden.compaction_window(),
+        Some(250_000),
+        "the override resizes BOTH consumers together"
+    );
+}
+
+// --- shadow-148: child boundary inheritance + soft-completion discrimination
+
+/// A provider whose every phase sleeps past any sane whole-turn timeout and
+/// then streams a text chunk (behavioral timeout-inheritance shape).
+#[derive(Debug, Default)]
+struct TinySlowProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for TinySlowProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "tiny-slow"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let chunks = vec![Ok(ProviderChunk::Text {
+                text: "late".to_owned(),
+            })];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+/// A provider whose FIRST phase is already the empty terminator: zero tool
+/// calls, zero text — the zero-product soft-completion trap (shadow-148).
+#[derive(Debug, Default)]
+struct BareEmptyProvider;
+
+impl Provider for BareEmptyProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "test-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "bare-empty"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        Box::pin(async move {
+            let chunks = vec![Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 1,
+            })];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+/// A runtime with a `general-purpose` spec of the given turn bound whose
+/// child registry carries the answering `static` tool.
+fn bounded_tool_runtime(
+    provider: Arc<dyn Provider>,
+    max_turns: u32,
+    boundary: super::ChildBoundary,
+) -> Arc<SubagentRuntime> {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::with_output(
+        "static",
+        "the tool answer",
+    )));
+    let mut spec = tool_spec();
+    spec.max_turns = Some(max_turns);
+    Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context())
+            .with_specs(vec![spec])
+            .with_child_boundary(boundary),
+    )
+}
+
+#[test]
+fn test_child_loop_inherits_resolved_window_and_compactor() {
+    // shadow-148: build_child_loop is the SINGLE construction path; the
+    // inherited window lands on BOTH the manager and the matching
+    // auto-compactor it installs.
+    let runtime = bounded_tool_runtime(
+        Arc::new(EchoProvider::default()),
+        1,
+        super::ChildBoundary {
+            context_window: Some(500_000),
+            ..super::ChildBoundary::default()
+        },
+    );
+    let child = runtime.build_child_loop(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir())),
+    );
+    assert_eq!(child.context_window(), 500_000);
+    assert_eq!(child.compaction_window(), Some(500_000));
+}
+
+#[test]
+fn test_child_loop_inherits_max_output_tokens() {
+    let runtime = bounded_tool_runtime(
+        Arc::new(EchoProvider::default()),
+        1,
+        super::ChildBoundary {
+            max_output_tokens: Some(4_096),
+            ..super::ChildBoundary::default()
+        },
+    );
+    let child = runtime.build_child_loop(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir())),
+    );
+    assert_eq!(child.max_output_tokens(), Some(4_096));
+}
+
+#[tokio::test]
+async fn test_child_loop_inherits_turn_timeout() {
+    // The opt-in wall clock arms on the CHILD loop too: without it a slow
+    // or looping child would hang the parent's task call forever now that
+    // the iteration cap is gone (shadow-143 vacuum).
+    let runtime = bounded_tool_runtime(
+        Arc::new(TinySlowProvider::default()),
+        1,
+        super::ChildBoundary {
+            turn_timeout: Some(std::time::Duration::from_millis(50)),
+            ..super::ChildBoundary::default()
+        },
+    );
+    let (events, _text) = runtime
+        .run("general-purpose", "slow work")
+        .await
+        .expect("run reports the timeout through its event stream");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message.contains("turn timed out")
+        )),
+        "the child ends as TimedOut surfaced through the delegation"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the timed-out delegation reports not-ok"
+    );
+}
+
+#[tokio::test]
+async fn test_soft_completion_stops_turn_driving() {
+    // shadow-148: soft completion TERMINATES the delegation. With
+    // max_turns=3 the tool-only child must see exactly TOOL_ROUNDS+1
+    // requests (its rounds plus ONE empty terminator); driving the remaining
+    // turns would re-send the placeholder-tailed history for nothing.
+    let concrete = Arc::new(ToolOnlyProvider::new(""));
+    let provider: Arc<dyn Provider> = Arc::clone(&concrete) as Arc<dyn Provider>;
+    let runtime = bounded_tool_runtime(provider, 3, super::ChildBoundary::default());
+    let (_events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("soft completion succeeds");
+    assert!(
+        result.contains("the tool answer"),
+        "the aggregated tool result is the product: {result:?}"
+    );
+    assert_eq!(
+        concrete.rounds_served.load(Ordering::SeqCst),
+        ToolOnlyProvider::TOOL_ROUNDS + 1,
+        "no turns are driven past the soft completion"
+    );
+}
+
+#[tokio::test]
+async fn test_zero_product_empty_response_fails_delegation() {
+    // shadow-148: an EMPTY first phase produced NOTHING — no tool results,
+    // no text. That is a provider failure or silent refusal, not quiet
+    // completion; the delegation fails instead of reporting ok with an
+    // empty product.
+    let runtime = bounded_tool_runtime(
+        Arc::new(BareEmptyProvider),
+        2,
+        super::ChildBoundary::default(),
+    );
+    let (events, text) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("run reports the zero-product failure through its event stream");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message.contains("empty response")
+        )),
+        "the failure names the empty response"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the delegation reports not-ok instead of an empty success"
+    );
+    assert!(text.is_empty(), "no product text is fabricated");
+}
+
+#[tokio::test]
+async fn test_aggregation_excludes_failure_placeholder() {
+    // shadow-148: the soft-completion product comes from the filtered event
+    // tail only — the EmptyResponse turn's injected "[assistant error:"
+    // placeholder never reaches the parent-visible answer.
+    let provider: Arc<dyn Provider> = Arc::new(ToolOnlyProvider::new(""));
+    let runtime = answer_tool_runtime(provider, "the tool answer");
+    let (_events, result) = runtime
+        .run("general-purpose", "do the work")
+        .await
+        .expect("soft completion succeeds");
+    assert!(
+        !result.contains("[assistant error:"),
+        "no failure placeholder leaks into the product: {result:?}"
+    );
+}
+
+#[test]
+fn test_subagent_child_bare_construction_guard() {
+    // Structural guard (shadow-148): exactly TWO loop constructions exist —
+    // the parent in wire_runtime_capabilities and the child inside
+    // build_child_loop — and that builder applies the FULL boundary set.
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert_eq!(
+        production.matches("AgentLoop::new(").count(),
+        2,
+        "parent wire + single child builder only"
+    );
+    let start = production
+        .find("fn build_child_loop(")
+        .expect("the single inheritance path exists");
+    let body = &production[start..];
+    for marker in [
+        "with_compactor(",
+        "with_context_window(",
+        "with_max_output_tokens(",
+        "with_turn_timeout(",
+    ] {
+        assert!(body.contains(marker), "build_child_loop applies {marker}");
+    }
+}
+
+#[test]
+fn test_spec_099_exhaustion_residue_removed() {
+    // shadow-148 text consistency: the 已定决策 list of spec 099 no longer
+    // asserts the deleted exhaustion injection arm.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf();
+    let spec = std::fs::read_to_string(
+        root.join("specs/shadow-099-m3-role-alternation-after-failure.spec.md"),
+    )
+    .expect("spec 099 readable");
+    assert!(
+        !spec.contains("`ToolIterationsExhausted` → 注入"),
+        "the deleted exhaustion-injection assertion stays deleted"
+    );
+}

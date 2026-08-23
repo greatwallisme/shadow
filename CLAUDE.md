@@ -20,21 +20,25 @@ CLI / SDK / Remote Control 三支柱共享同一 core 与协议层，Rust 单静
 - sdk
 - remote control
 
-# 当前阶段：34 原生合约 + 补充合约（PRD 遗留）全部实现闭环，评审修复阶段
+# 当前阶段：34 原生合约 + 111 修复合约（035–145）+ PRD 遗留全部实现闭环，评审修复收敛尾期
 
 - M1（001-011）→ M2（012-024）→ M3（025-028）→ M4（029-034）**四里程碑全部实现完成**，
-  每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过；当前处于多轮代码评审 + 修复收敛阶段
-  （M1-M4 各轮评审 findings 已全部处置，见 git log 与 `doc/dev-plan.md` §合约评审记录）。
-- 26 crate workspace（`crates/shadow-*`），1115 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
-- 遗留 pending 已闭环：PRD §6.7 bash `shell_command_prefix`（合约 129）与 §6.8 keyboard-protocol
-  （合约 130，增强键盘协议）已实现，129/130 lifecycle 各 6/6 零 skip（2026-08-20）。
+  每合约均已绑定 `测试:` 选择器跑 `agent-spec lifecycle` 验证通过。
+- 多轮代码评审修复全部闭环（M1 R3–R8 → 035–076；M2 R1–R4 → 077–089；M3 R1–R13 → 090–118；
+  M4 R4–R9 + TUI/收尾 → 119–145），每份修复合约 lifecycle 零 skip，findings 全处置
+  （见 git log 与 `doc/dev-plan.md` §合约评审记录）。
+- 遗留 pending 已闭环：PRD §6.7 bash `shell_command_prefix`（129）、§6.8 keyboard-protocol（130）
+  已实现（2026-08-20）；TUI 视觉重构 131、输入修复 132/133、config/effort/reasoning 134–139、
+  wrap parity 140、bang-shell/补全 141/142、回合边界与模型参数去硬编码 143/144、终端挂断生命周期
+  145 全部闭环（HEAD debda5f，2026-08-23）。
+- 26 crate workspace（`crates/shadow-*`），1269 tests 零警告；每个 crate 有自己的 `crates/shadow-*/CLAUDE.md`。
 - 修改某合约对应代码后，重跑 `agent-spec lifecycle --code <crate-dir> specs/shadow-NNN-*.spec.md` 验证再提交。
 
 # 常用命令
 
 ```bash
 cargo build --workspace                          # 全量构建（Rust 1.96 / edition 2024）
-cargo test --workspace                           # 全量测试（当前 779 passed）
+cargo test --workspace                           # 全量测试（当前 1269 passed）
 cargo test -p shadow-core                        # 单 crate 全部测试
 cargo test -p shadow-core test_full_loop_read_edit_verify   # 单个测试（lib 内联 + 集成同名皆跑）
 cargo test -p shadow-cli --test cli_contract  # 单个集成测试文件
@@ -45,7 +49,7 @@ cargo build -p shadow-cli                        # 主二进制 `shadow`（crate
 
 agent-spec 质量门禁（specs/knowledge 侧，路径配置在 `.agent-spec/config.yaml`）：
 ```bash
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 34 任务合约；project.spec.md 无场景属正常，排除
+agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 145 任务合约；project.spec.md 无场景属正常，排除
 agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # 改动合约代码后必跑
 ```
 
@@ -105,7 +109,7 @@ agent-spec lifecycle --code crates/<crate-dir> specs/shadow-NNN-*.spec.md   # �
 
 质量门禁（**零警告零错误为硬性标准**，不因测试通过而放宽 lint）：
 ```bash
-agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 34 任务合约；project.spec.md 无场景属正常，排除
+agent-spec lint --min-score 0.7 specs/shadow-*.spec.md   # 145 任务合约；project.spec.md 无场景属正常，排除
 agent-spec lint-knowledge --gate                          # knowledge 语料
 agent-spec requirements graph --gate                      # KLL 依赖图
 agent-spec requirements plan --gate                       # KLL 计划 DAG

@@ -255,6 +255,18 @@ impl Compactor {
         self.budget.context_window
     }
 
+    /// Rebuilds this compactor around `context_window`, keeping its summary
+    /// generator — the assembly-point resize path (shadow-147): the resolved
+    /// window must reach the AUTO-compaction driver, not only the manager,
+    /// or every threshold judgement keeps running on the old budget.
+    #[must_use]
+    pub fn resized_for_window(&self, context_window: u64) -> Self {
+        Self::new(
+            ContextBudget::new(context_window),
+            Arc::clone(&self.generator),
+        )
+    }
+
     /// Test-only access to the round mutex, so a caller can drive the
     /// busy-reentry path (`CompactionError::Busy`) from `compact_session`
     /// (contract 075).

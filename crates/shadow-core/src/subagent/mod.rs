@@ -110,6 +110,22 @@ impl PermissionGate for RestrictedGate {
     }
 }
 
+/// The parent session's boundary parameters inherited by every child loop
+/// (shadow-148): resolved window, output ceiling and the opt-in whole-turn
+/// timeout travel as ONE set through ONE construction path. With the
+/// iteration cap deleted (shadow-143), a child missing any of them would be
+/// an unbounded loop with no compactor — exactly the vacuum the cap used to
+/// paper over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChildBoundary {
+    /// Resolved session window (`None` keeps the capability default).
+    pub context_window: Option<u64>,
+    /// Output ceiling override riding every child request.
+    pub max_output_tokens: Option<u64>,
+    /// Opt-in whole-turn wall clock.
+    pub turn_timeout: Option<std::time::Duration>,
+}
+
 /// Runs nested subagent turns for the `task` tool (contract 026).
 #[derive(Debug)]
 pub struct SubagentRuntime {
@@ -118,6 +134,7 @@ pub struct SubagentRuntime {
     context: Arc<ToolContext>,
     clock: Arc<dyn Clock>,
     specs: Vec<SubagentSpec>,
+    boundary: ChildBoundary,
 }
 
 impl SubagentRuntime {
@@ -135,6 +152,7 @@ impl SubagentRuntime {
             context,
             clock: Arc::new(SystemClock),
             specs: Vec::new(),
+            boundary: ChildBoundary::default(),
         }
     }
 
@@ -142,6 +160,13 @@ impl SubagentRuntime {
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Sets the boundary set every child loop inherits (shadow-148).
+    #[must_use]
+    pub fn with_child_boundary(mut self, boundary: ChildBoundary) -> Self {
+        self.boundary = boundary;
         self
     }
 
@@ -261,6 +286,41 @@ impl SubagentRuntime {
         Ok((events, final_text))
     }
 
+    /// The SINGLE child-loop construction path (shadow-148): every child
+    /// inherits the full boundary set — a matching auto-compactor at the
+    /// resolved window (installed FIRST so `with_context_window`'s resize
+    /// has both consumers in view), the output ceiling override and the
+    /// opt-in whole-turn timeout. A bare `AgentLoop::new` here would leave
+    /// the child without compaction or any wall-clock bound: an unbounded
+    /// loop with the iteration cap deleted (shadow-143).
+    fn build_child_loop(
+        &self,
+        child_registry: Arc<ToolRegistry>,
+        child_context: Arc<ToolContext>,
+    ) -> AgentLoop {
+        let window = self
+            .boundary
+            .context_window
+            .unwrap_or_else(|| self.provider.capability().context_window);
+        let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
+            .with_clock(Arc::clone(&self.clock))
+            .with_compactor(
+                Arc::new(crate::compaction::Compactor::truncating_with_window(window)),
+                crate::compaction::FileState::default(),
+                None,
+            );
+        if self.boundary.context_window.is_some() {
+            child = child.with_context_window(window);
+        }
+        if let Some(max_output_tokens) = self.boundary.max_output_tokens {
+            child = child.with_max_output_tokens(Some(max_output_tokens));
+        }
+        if let Some(turn_timeout) = self.boundary.turn_timeout {
+            child = child.with_turn_timeout(turn_timeout);
+        }
+        child
+    }
+
     /// Drives the child loop under the spec's restrictions.
     async fn run_child(
         &self,
@@ -270,8 +330,7 @@ impl SubagentRuntime {
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry(spec));
         let child_context = Arc::new(self.child_context_for(spec));
-        let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
-            .with_clock(Arc::clone(&self.clock));
+        let mut child = self.build_child_loop(child_registry, child_context);
         child
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
@@ -316,7 +375,7 @@ impl SubagentRuntime {
                 Err(LoopError::Cancelled) => {
                     return Err(SubagentError::Failed("subagent cancelled".to_owned()));
                 }
-                Err(LoopError::EmptyResponse) if !saw_text_delta => {
+                Err(error @ LoopError::EmptyResponse) if !saw_text_delta => {
                     // A text-free (tool-only) child that stops requesting
                     // tools ends its turn as EmptyResponse (no text, no tool
                     // calls — contract 044): that is a SOFT completion, not
@@ -335,7 +394,27 @@ impl SubagentRuntime {
                         .cloned()
                         .collect();
                     budget.cap_events(&mut tail);
+                    // Zero-product discrimination (shadow-148): an EMPTY
+                    // first phase is a provider failure or silent refusal,
+                    // not quiet completion — the old iteration cap used to
+                    // prove the child had worked; without it the product
+                    // check is that proof. Such a turn fails the delegation.
+                    let productive = tail.iter().any(|e| {
+                        matches!(
+                            &e.kind,
+                            EventKind::ToolResult { .. } | EventKind::ToolCall { .. }
+                        )
+                    });
+                    if !productive {
+                        return Err(SubagentError::Failed(error.to_string()));
+                    }
                     events.extend(tail);
+                    // Soft completion TERMINATES the delegation (the break
+                    // shadow-148 restored): driving the finished child
+                    // through the remaining max_turns re-sends a history
+                    // whose tail is this turn's injected failure placeholder
+                    // and lets a late text flip the parent-visible product.
+                    break;
                 }
                 Err(error) => {
                     // Any other child failure aborts the delegation — a
@@ -588,8 +667,23 @@ pub fn cli_runtime(
     registry: Arc<ToolRegistry>,
     base_context: Arc<ToolContext>,
 ) -> TaskRunner {
+    cli_runtime_with_boundary(provider, registry, base_context, ChildBoundary::default())
+}
+
+/// [`cli_runtime`] with the child-boundary set the session resolved
+/// (shadow-148): every child loop inherits the resolved window with a
+/// matching auto-compactor, the output ceiling and the opt-in whole-turn
+/// timeout through the single construction path.
+#[must_use]
+pub fn cli_runtime_with_boundary(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    base_context: Arc<ToolContext>,
+    boundary: ChildBoundary,
+) -> TaskRunner {
     let runtime = SubagentRuntime::new(provider, registry, base_context)
-        .with_specs(vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)]);
+        .with_specs(vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)])
+        .with_child_boundary(boundary);
     TaskRunner::new(Arc::new(runtime))
 }
 
@@ -617,17 +711,40 @@ pub fn wire_runtime_capabilities(
     registry: Arc<ToolRegistry>,
     context: &Arc<ToolContext>,
 ) -> (AgentLoop, Arc<ToolContext>) {
+    wire_runtime_capabilities_with_boundary(provider, registry, context, ChildBoundary::default())
+}
+
+/// [`wire_runtime_capabilities`] with the child-boundary set the session
+/// resolved (shadow-148): identical wiring plus the boundary every child
+/// loop inherits.
+#[must_use]
+pub fn wire_runtime_capabilities_with_boundary(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    context: &Arc<ToolContext>,
+    boundary: ChildBoundary,
+) -> (AgentLoop, Arc<ToolContext>) {
     let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
     base.permission.clone_from(&context.permission);
     base.sandbox.clone_from(&context.sandbox);
     base.timeout = context.timeout;
-    let runner = cli_runtime(Arc::clone(&provider), Arc::clone(&registry), Arc::new(base));
+    let runner = cli_runtime_with_boundary(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        Arc::new(base),
+        boundary,
+    );
     let mut shared = (**context).clone();
     shared.subagent = Some(Arc::new(runner));
     let wired = Arc::new(shared);
+    // The birth window is the provider's compiled-in capability default
+    // (shadow-147): NO literal here — an assembly override applied later
+    // through `with_context_window` resizes THIS driver along with the
+    // manager, so the two consumers cannot drift.
+    let capability_window = provider.capability().context_window;
     let agent = AgentLoop::new(provider, registry, Arc::clone(&wired)).with_compactor(
         Arc::new(crate::compaction::Compactor::truncating_with_window(
-            128_000,
+            capability_window,
         )),
         crate::compaction::FileState::default(),
         None,

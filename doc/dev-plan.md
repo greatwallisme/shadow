@@ -118,6 +118,28 @@ R8 修复合约全部为**类级约束**（沿 R6/R7 纪律）：073 `/compact` 
 | R5 | 2026-08-18 | M3 五轮（agent=0 内联，7 findings）+ 起草期发现 warm-up stream 互斥全灭级缺陷：8 findings 全处置（094–095：warm-up wire 合规 + idle 消息单源 + retry 循环双 return，21 场景 lifecycle PASS，904 tests 零警告） | 094–095（已提交 ae5ed2b） |
 | R6 | 2026-08-18 | M3 六轮 max 评审（agent≤1 + 1 sweep agent，不设上限）：14 findings 上报（9 CONFIRMED + 3 PLAUSIBLE + 2 潜在/清理）；最重=anthropic 工具 wire 格式不翻译 + subagent 结果预算双计费 + task 工具生产零接线 | 096–103（8 份类级修复合约，**已实现，8/8 lifecycle 零 skip**） |
 | R7 | 2026-08-19 | M3 七轮 max 评审（agent≤1 内联十角度 + 唯一 1 sweep agent，不设上限）：15 findings 上报（13 CONFIRMED + 2 PLAUSIBLE）；最重=auto-compaction 吞掉新注入 user prompt→Anthropic 空 messages 硬 400（102 驱动半完成，sweep 补漏）+ subagent 回落分支双计费 ~1800 token + compaction_events seq:1 与 TurnStarted 必撞；反思五层（合约射程=评审射程/测试钉轮不崩/时钟注入不贯穿组合体/起草前未 git show 实证/家族表缺修复触碰机制维） | 104–111（8 份类级修复合约，**已实现，8/8 lifecycle 零 skip**） |
+| R8 | 2026-08-19 | M3 八轮 max 评审（靶标 8432f7d 修复 diff 096~111）：11 findings → 修复合约 112–114 | 112–114（3 份，**已实现，3×4/4 lifecycle 零 skip**，996 tests） |
+| R9 | 2026-08-19 | M3 九轮复评（112~114 实现自身）：2 CONFIRMED + 1 PLAUSIBLE（R8 同族 to_vec 复发 / [assistant] 3+ 连续 run 不收敛 / F3·F5 记录不修改） | 内联修复（a42b6fe，998 tests） |
+| R10 | 2026-08-19 | M3 十轮 + 复评：修复合约 115–116 | 115–116（2 份，**已实现，2×3/3 lifecycle 零 skip**，1002 tests） |
+| R11 | 2026-08-19 | M3 十一轮复评（115~116 实现自身）：1 CONFIRMED + 1 PLAUSIBLE | 内联修复（72c7489，1002 tests） |
+| R12 | 2026-08-19 | M3 十二轮：7 findings 全处置 → 修复合约 117–118 | 117–118（2 份，**已实现，117 4/4 + 118 5/5 lifecycle 零 skip**，1011 tests） |
+| R13 | 2026-08-19 | M3 十三轮复评（117~118 实现自身）：2 CONFIRMED + 1 PLAUSIBLE（compact counter 种子化测试坑 / wire 元组 5 调用点连锁 / DreamPass 校验顺序） | 内联修复（ea3c8a3，1011 tests） |
+
+### M4 代码评审修复轮次（R4–R9 + TUI/收尾，合约 119–145）
+
+| 轮次 | 日期 | 处置 | 修复合约 |
+| --- | --- | --- | --- |
+| R4+R5 | 2026-08-20 | M4 四、五轮评审 11 findings 全处置 | 119–120（2 份，**已实现**，119 9/9 + 120 10/10 lifecycle 零 skip，1031 tests） |
+| R6 | 2026-08-20 | M4 六轮评审：SSH 生产接线 / 子进程输出 cap 类级 / WS seq 会话级 | 121–123（3 份，**已实现**，14 场景零 skip，1044 tests） |
+| R7 | 2026-08-20 | M4 七轮评审 14 findings（ssh 工具门禁类级 / 配置解析三分类 / SDK 注入点+dial 工厂单缝）；随后 124/125/128 原地修订吸收 14 findings（连接中断缓存失效/subagent 复制 ssh/注入点完整装配/exec 评估前缀/单行化/main_config_dir 存在性/键类型语义校验/裸 ~ 展开/缝守卫覆盖缓存逻辑） | 124、125、128（**已实现**，124 14/14 + 125 15/15 + 128 7/7 + 121 5/5 零 skip） |
+| R8 | 2026-08-20 | M4 八轮评审 8 findings：126/127 原地修订（期限权威收割储备/收割 timeout_at/gate exec 期限接线/lua 入家族/守卫三向四面/Windows 零警告/cap 两形状定形） | 126、127（**已实现**，127 13/13 + 126 7/7 + 122 5/5 + 032 6/6 + 016 5/5 零 skip，1093 tests） |
+| R9 | 2026-08-20 | M4 九轮评审 10 findings：128 原地修订（post-cap 排空宽限/沙箱 cwd 接线/守卫切分孔/lua marker 真值/储备有界缩放/期限消息精度/探针 token 唯一化/libc 组杀非阻塞/teardown 对称） | 128（**已实现**，18/18 零 skip，1100 tests） |
+| 遗留闭环 | 2026-08-20 | PRD §6.7 bash `shell_command_prefix` + §6.8 keyboard-protocol 全实现（ToolContext 注入点+SecurityKey::BashCommandPrefix+CLI gated_context 单点装配+subagent 继承；CSI-u 探测纯函数+TerminalControl/TerminalGuard 协商对称恢复+KeyEventKind::Press 精确键消费） | 129、130（**已实现**，各 6/6 零 skip，1115 tests） |
+| TUI 重构 | 2026-08-20/21 | TUI 视觉重构 + 输入修复（IME/粘贴/probe 残留线程/光标/多行自适应/probe 后置 raw mode）+ 排空 deadline 锚定提前到 spawn 之前 | 131–133（**已实现**，131 30/30 + 132 17/17 零 skip，1148 tests） |
+| config/effort/reasoning | 2026-08-21 | config --init 样例生成 + effort.default 思考深度三适配器接线 + DeepSeek reasoning_content 捕获回放 + 持久化（会话 v2）+ Anthropic budget 钳制 + CLI/config 批量小修 + TUI 思考内容上屏（137 原地修订，reasoning_row_texts 单源） | 134–139（**已实现**，137 11/11 + 010 7/7 + 131 30/30 + 132 17/17 零 skip，1204 tests） |
+| 渲染/输入收尾 | 2026-08-22/23 | wrapped_height 换行估算与渲染同源（word_wrap_rows 复刻 ratatui WordWrapper）+ bang-shell 执行 + 输入补全 + 样例注释使用者视角重写 + shadow.toml.example 字节镜像入库 | 140–142（**已实现**，140 4/4 零 skip，1207 tests） |
+| 回合边界/模型参数/终端挂断 | 2026-08-23 | 删除工具迭代硬帽机制整体（143）+ 模型上下文窗口/最大输出可设置（144，解析链单源）+ 终端挂断生命周期双根因修复（145，94 孤儿进程，select! 并联 shutdown watch + libc::poll 直查 tty + pty_e2e 进程组 killpg） | 143–145（**已实现**，九 lifecycle 零 skip，1269 tests，HEAD debda5f） |
+| 143–145 评审 | 2026-08-23 | debda5f max 评审（2 finder 分担 B+C/A+D 角度 + 主循环内联其余角度与全部验证，不设问题上限）：14 findings 上报；主题=治理半完成形态——正常退出臂漏翻转 watch（每次 q 退出遗留僵尸进程，tokio drop 死等读取器）/ 解析链单源在 wire_runtime_capabilities 缝隙破裂（auto-compactor 钉死 128K→阈值恒 95K，run/interactive/rpc/sdk 四入口全中招）/ 读取器旁路 crossterm 多 fd 源（resize 永不重绘 + 批量按键队列搁置 + STDIN_FILENO 与 tty_fd 分裂误判挂断）/ 子代理成边界真空（child 裸构造无 compactor 无超时不继承 limits + 软完成丢 break 继续驱动 + 零产物 EmptyResponse 改判成功）；点状项=SDK 三键零接线、share-window 守卫绕过生产装配、守卫扫描面漏 subagent、pty_e2e boot 门被 script 自身 argv 击穿且无平台门控（Windows 编译破坏）、spec 099 决策残留耗尽断言、session_limits 重复 default_provider、.gitignore 忽略已跟踪文件；4 项证伪剔除（SA_RESTART 实证 EINTR 无源等）→ 3 份类级修复合约起草并全部实现闭环（146 9/9 + 147 7/7 + 148 8/8 lifecycle 零 skip，1292+ tests / clippy --workspace 零警告）；用户定夺：anthropic 家族级 max_output_tokens=128K 采纳方案 B（样例注释提示小上限模型须显式设置，随字节镜像同步）；shadow.toml 已 git rm --cached 转本地私有（.gitignore 同步生效） | 146–148 |
 
 ### M3 R6 修复合约（096–103，沿 M3 R4/R5 类级纪律，已实现）
 
@@ -160,7 +182,7 @@ R6 八份合约全部为**类级约束**（完整缺陷族 + 表驱动 + 单源�
   守卫防回潮。
 
 所有 8 份合约已通过 `agent-spec lint --min-score 0.7`（7 份 100%、102 为 96%，
-零错误），**待实现**。实现顺序：096→097→098→099→100→101→102→103（依赖链）；
+零错误），**已实现**（8/8 lifecycle 零 skip，见 R6 行）。实现顺序：096→097→098→099→100→101→102→103（依赖链）；
 每份绑定 `测试:` 选择器后跑 `agent-spec lifecycle --code <crate> specs/shadow-NNN-*.spec.md`
 验证再提交，跨 crate 用 `--code .`。
 
@@ -199,3 +221,4 @@ cli（070：resume 单次加载）、tui（071：渲染缓存 + 失效完备）�
 | M2 扩展层（012-024） | 完成（三轮评审修复闭环） | 2026-08-14 | 13/13 lifecycle pass，291 tests |
 | M3 智能层（025-028） | 完成 | 2026-08-15 | 4/4 lifecycle pass（026: 6/6、028: 9/9、027: 9/9、025: 8/8），workspace 336 tests，clippy/fmt/doc 零警告 |
 | M4 远程与企业（029-034） | 完成 | 2026-08-15 | 6/6 lifecycle pass（029: 6/6、030: 5/5、031: 7/7、032: 6/6、033: 7/7、034: 6/6），workspace 405 tests，clippy/fmt/doc 零警告 |
+| 评审修复收敛（035–145 + PRD 遗留 129/130） | **完成（全部闭环）** | 2026-08-23 | 111 份修复合约全部 lifecycle 零 skip（M1 R3–R8 / M2 R1–R4 / M3 R1–R13 / M4 R4–R9 + TUI/收尾），HEAD debda5f：workspace 1269 tests / clippy / fmt 零警告 |

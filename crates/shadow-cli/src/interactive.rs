@@ -81,9 +81,17 @@ async fn build_agent(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
-    let limits = crate::run::session_limits(provider.capability(), config.as_ref())?;
+    let limits = shadow_config::resolve_session_limits(
+        provider.capability().context_window,
+        config.as_ref(),
+    )?;
     let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities(provider, registry, &Arc::new(context));
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+            provider,
+            registry,
+            &Arc::new(context),
+            crate::run::child_boundary_from(&limits),
+        );
     agent = crate::run::apply_session_limits(agent, &limits);
     crate::run::apply_project_instructions(&mut agent, config.as_ref());
     if let Some(id) = resume {
@@ -162,6 +170,11 @@ async fn run_tui(
     // A sender clone reaches the input reader: a hung-up tty flips the SAME
     // watch as the OS signals (shadow-145).
     let hangup_tx = shutdown_tx.clone();
+    // A second sender clone stays HERE (shadow-146): when `event_loop`
+    // returns through ANY arm — including the normal `/quit` exit that no
+    // signal and no hangup flips — the single shutdown call below stops the
+    // blocking input reader, so the runtime drop never waits on it.
+    let exit_flip_tx = shutdown_tx.clone();
     tokio::spawn(install_signal_loop(
         move || {
             let _ = shutdown_tx.send(true);
@@ -185,6 +198,12 @@ async fn run_tui(
         skills,
     )
     .await;
+    // The ONE normal-exit arm (shadow-146): every `UiAction::Exit` return
+    // inside `event_loop` funnels back here; flipping the SAME watch the
+    // signals and the hangup probe use releases the blocking input reader,
+    // whose otherwise-endless poll loop used to hang the runtime drop as a
+    // zombie after every clean quit.
+    request_reader_shutdown(&exit_flip_tx);
     let _ = guard.restore();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -315,6 +334,88 @@ pub(crate) fn persist_failed_turn(
 /// so the next prompt keeps working (contract 052). The user prompt is
 /// persisted before the turn and a failed turn's terminal events after it,
 /// matching the `run` mode's persistence symmetry (contract 065).
+/// The single normal-exit arm of the TUI lifecycle (shadow-146): flipping
+/// the SAME watch the signals and the hangup probe use releases the blocking
+/// input reader after a clean `/quit`, whose otherwise-endless poll loop
+/// used to hang the tokio runtime drop as a zombie. Called exactly once,
+/// from [`run_tui`] right after `event_loop` returns.
+fn request_reader_shutdown(tx: &tokio::sync::watch::Sender<bool>) {
+    let _ = tx.send(true);
+}
+
+/// Which descriptor kind the tty rule selects — the pure core of
+/// [`ProbeFd::open`], mirroring crossterm's own source resolution: a tty
+/// stdin IS the event descriptor; anything else falls back to `/dev/tty`
+/// so redirected stdin never splits hangup detection from key consumption
+/// (shadow-146).
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeFdKind {
+    Stdin,
+    DevTty,
+}
+
+/// The shared resolution rule (pure, unit-tested): a tty stdin selects the
+/// stdin descriptor itself; any other stdin kind falls back to `/dev/tty`.
+#[cfg(unix)]
+fn probe_fd_kind(stdin_is_tty: bool) -> ProbeFdKind {
+    if stdin_is_tty {
+        ProbeFdKind::Stdin
+    } else {
+        ProbeFdKind::DevTty
+    }
+}
+
+/// The hangup-probe descriptor (shadow-146): resolved by the same rule
+/// crossterm uses for its event source. Holding the opened `/dev/tty` file
+/// keeps the fd alive for the lifetime of the reader task.
+#[cfg(unix)]
+enum ProbeFd {
+    Stdin,
+    DevTty(std::fs::File),
+}
+
+#[cfg(unix)]
+impl ProbeFd {
+    /// Opens the probe per the shared resolution rule; `None` when there is
+    /// no controlling terminal at all (nothing readable can ever arrive).
+    fn open() -> Option<Self> {
+        // SAFETY: `isatty` on the valid, process-owned stdin fd only
+        // queries its type; no memory is retained or freed.
+        let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+        Some(match probe_fd_kind(stdin_is_tty) {
+            ProbeFdKind::Stdin => Self::Stdin,
+            ProbeFdKind::DevTty => Self::DevTty(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .ok()?,
+            ),
+        })
+    }
+
+    fn raw(&self) -> libc::c_int {
+        match self {
+            Self::Stdin => libc::STDIN_FILENO,
+            Self::DevTty(file) => std::os::unix::io::AsRawFd::as_raw_fd(file),
+        }
+    }
+}
+
+/// Classifies one NON-BLOCKING tty poll for hangup (shadow-146): HUP-family
+/// bits mean the terminal died; `EINTR` is transient and retried on the next
+/// cycle; any other poll error means the descriptor itself is unusable and
+/// the session must leave. Readiness bits (`POLLIN`) are deliberately NOT
+/// classified here — keyboard readiness belongs to crossterm's event source.
+#[cfg(unix)]
+fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
+    if ready < 0 {
+        return errno != Some(libc::EINTR);
+    }
+    revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "terminal select loop: one screen of key handling plus the turn driver"
@@ -348,40 +449,54 @@ async fn event_loop(
         let shutdown = shutdown_rx.clone();
         let hangup_tx = hangup_tx.clone();
         move || {
+            // The tty-lifecycle probe resolves its descriptor by crossterm's
+            // own rule (stdin when a tty, else /dev/tty): a redirected stdin
+            // can no longer split hangup detection from key consumption
+            // (shadow-146).
+            #[cfg(unix)]
+            let Some(probe) = ProbeFd::open() else {
+                // No controlling terminal: nothing readable can ever arrive;
+                // tear down exactly like a hangup would.
+                let _ = hangup_tx.send(true);
+                return;
+            };
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                // The tty is polled DIRECTLY (unix): crossterm's poll ignores
-                // POLLHUP, so a hung-up terminal spun this loop forever while
-                // the runtime shutdown waited on it — the orphan-factory
-                // second half (shadow-145). A hangup flips the SAME watch the
-                // OS signals use and leaves.
                 #[cfg(unix)]
                 {
+                    // HUP-only, NON-blocking tty check (shadow-145's second
+                    // half): crossterm's source never wakes on POLLHUP, so
+                    // the probe stays — decoupled from key readiness, with
+                    // transient errors retried by `hangup_decision`.
                     let mut fds = [libc::pollfd {
-                        fd: libc::STDIN_FILENO,
+                        fd: probe.raw(),
                         events: libc::POLLIN,
                         revents: 0,
                     }];
                     // Safety: `fds` outlives the call and `1` matches its len.
-                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 200) };
-                    if ready < 0 {
+                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
+                    if hangup_decision(
+                        ready,
+                        std::io::Error::last_os_error().raw_os_error(),
+                        fds[0].revents,
+                    ) {
                         let _ = hangup_tx.send(true);
                         break;
-                    }
-                    if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                        let _ = hangup_tx.send(true);
-                        break;
-                    }
-                    if ready == 0 || fds[0].revents & libc::POLLIN == 0 {
-                        continue;
                     }
                 }
-                #[cfg(not(unix))]
+                // Key/resize readiness comes ONLY from crossterm's event
+                // source (shadow-146): its poll drains the internal
+                // parsed-event queue first (burst input must not starve
+                // after the first keystroke) and watches crossterm's
+                // SIGWINCH pipe (idle resize redraws). A raw fd result
+                // never gates `read()`.
                 match crossterm::event::poll(std::time::Duration::from_millis(200)) {
                     Ok(false) => continue,
                     Err(_) => {
+                        // The event source itself failed: neither keys nor
+                        // resize can ever arrive again.
                         let _ = hangup_tx.send(true);
                         break;
                     }
@@ -1596,6 +1711,99 @@ mod tests {
         assert!(
             !non_test.contains("enable_raw_mode"),
             "does not hardcode raw mode entry"
+        );
+    }
+
+    #[test]
+    fn test_exit_arm_flip_single_site_guard() {
+        // shadow-146: every exit arm converges on ONE normal-exit flip — a
+        // helper called exactly once from run_tui after `event_loop`
+        // returns. A same-shape rewrite that scatters send(true) back into
+        // each return point (or drops the flip entirely, re-creating the
+        // quit zombie) must fail here.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        let sites = non_test.matches("request_reader_shutdown").count();
+        assert_eq!(
+            sites, 2,
+            "one definition plus exactly ONE call site (shadow-146)"
+        );
+        let launch = non_test
+            .find("let result = event_loop(")
+            .expect("event_loop launched in run_tui");
+        let flip = non_test
+            .find("request_reader_shutdown(&exit_flip_tx)")
+            .expect("the single normal-exit flip exists");
+        assert!(launch < flip, "the flip runs after the loop returns");
+    }
+
+    #[test]
+    fn test_reader_no_raw_fd_readiness_gate() {
+        // shadow-146: key readiness goes through crossterm's own event
+        // source (queue-first drain + SIGWINCH pipe + /dev/tty fallback);
+        // the tty probe stays decoupled and HUP-only. Reintroducing a raw
+        // fd poll as the read gate — or hardcoding stdin as its target —
+        // must fail here.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains("crossterm::event::poll(std::time::Duration::from_millis(200))"),
+            "readiness gate is crossterm's own event source"
+        );
+        assert!(
+            !non_test.contains("libc::poll(fds.as_mut_ptr(), 1, 200)"),
+            "no blocking raw-poll gate in front of read()"
+        );
+        assert!(
+            !non_test.contains("fd: libc::STDIN_FILENO"),
+            "no hardcoded stdin poll descriptor"
+        );
+        assert!(
+            non_test.contains("ProbeFd::open()") && non_test.contains("hangup_decision("),
+            "the hangup probe stays decoupled from key readiness"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tty_fd_resolution_matches_crossterm_rule() {
+        // Resolution mirrors crossterm's tty_fd(): a tty stdin IS the
+        // descriptor; anything else falls back to /dev/tty (shadow-146).
+        assert_eq!(super::probe_fd_kind(true), super::ProbeFdKind::Stdin);
+        assert_eq!(super::probe_fd_kind(false), super::ProbeFdKind::DevTty);
+        // HUP classification table: EINTR retries, any other poll error or
+        // HUP-family bit leaves, clean/POLLIN-only states stay.
+        for (ready, errno, revents, hangup) in [
+            (-1, Some(libc::EINTR), 0, false),
+            (-1, Some(libc::ENOMEM), 0, true),
+            (0, None, 0, false),
+            (1, None, libc::POLLIN, false),
+            (1, None, libc::POLLIN | libc::POLLHUP, true),
+            (-1, None, libc::POLLNVAL, true),
+        ] {
+            assert_eq!(
+                super::hangup_decision(ready, errno, revents),
+                hangup,
+                "ready={ready} errno={errno:?} revents={revents}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pty_e2e_platform_gated() {
+        // shadow-146: pty_e2e carries unix-only APIs under an explicit file
+        // gate so the Windows compile surface stays intact (three-platform
+        // same-source constraint).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pty_e2e.rs"))
+                .expect("pty_e2e source readable");
+        assert!(
+            source.starts_with("#![cfg(unix)]"),
+            "pty_e2e must be gated to unix at the top of the file"
         );
     }
 

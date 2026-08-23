@@ -1020,3 +1020,42 @@ fn test_fixed_clock_determinism() {
     assert!(none.is_none());
     let _ = SystemClock;
 }
+
+#[test]
+fn test_no_window_literal_in_core_production() {
+    // shadow-147 whole-crate sweep: NO production source in shadow-core may
+    // carry a window constant or literal — the session window resolves from
+    // the provider capability table (config-overridable). The sweep covers
+    // EVERY module including subagent, whose wire_runtime_capabilities seam
+    // carried the drift the 144-era guard's three-module list missed. Test
+    // modules are exempt: they may pin numeric baselines deliberately.
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).expect("core src tree readable");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            if path.to_string_lossy().contains("tests") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("source readable");
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+            scanned += 1;
+            for banned in ["DEFAULT_CONTEXT_WINDOW", "128_000", "128000"] {
+                assert!(
+                    !production.contains(banned),
+                    "{path:?}: window literal `{banned}` in core production (shadow-147)"
+                );
+            }
+        }
+    }
+    assert!(scanned >= 8, "the sweep walked the crate: {scanned} files");
+}

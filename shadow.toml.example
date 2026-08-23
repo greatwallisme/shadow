@@ -53,13 +53,16 @@ model = "deepseek-v4-flash"
 # Anthropic 的接口必填这个字段，不写时用其内置默认值 128000。想自己钳住
 # 输出长度时才写，例如：
 # max_output_tokens = 65536
+# 注意：Anthropic 按各模型自身的输出上限校验这个字段，内置默认值 128000
+# 只对 Claude Sonnet 5 一类大输出上限的模型安全；你的模型上限更小（例如
+# Haiku 档只有 8192）时必须显式设置，否则每个请求都会被整批拒绝。
 # ---- API 密钥怎么配 ----
 # 方式一（最省事）：什么都不写，直接设环境变量再启动：
 #   export DEEPSEEK_API_KEY=sk-xxx   # openai 用 OPENAI_API_KEY；anthropic 用 ANTHROPIC_API_KEY
 # 方式二：写进 .shadow.local/shadow.toml。注意它是完整配置文件，段头不能省：
 #   [provider.deepseek]
 #   api_key = "sk-xxx"
-#   base_url = "https://ark.cn-beijing.volces.com/api/v3"   # 自建网关/代理时才改
+#   base_url = "https://xxx.xxxx.com/api/v3"   # 自建网关/代理时才改
 #   model = "deepseek-v4-flash"
 #   且启动前需 export SHADOW_TRUST_PROJECT=1：密钥是安全键，项目不受信时
 #   本地层里的它会被忽略（启动时会看到对应的 warning 提示）。

@@ -84,6 +84,14 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "shadow-143 observability getter: embedders and tests inspect whether a session is wall-clock bounded (opt-in default is unbounded)",
     ),
     (
+        "max_output_tokens",
+        "shadow-147 observability getter: embedders and tests inspect the applied session output ceiling",
+    ),
+    (
+        "compaction_window",
+        "shadow-147 observability getter: tests verify the installed auto-compaction driver shares the resolved window",
+    ),
+    (
         "with_context_manager",
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
@@ -735,7 +743,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        29,
+        31,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }
@@ -823,8 +831,11 @@ fn guard_runtime_capabilities_single_shared_point() {
         core.contains("pub fn wire_runtime_capabilities"),
         "core defines the shared assembly function"
     );
+    // shadow-148: the real body lives in the _with_boundary variant (the
+    // bare-name form is a delegating wrapper) — slice THAT for the wiring
+    // assertions.
     let helper = core
-        .split("pub fn wire_runtime_capabilities")
+        .split("pub fn wire_runtime_capabilities_with_boundary")
         .nth(1)
         .unwrap_or("")
         .split("\n}\n")
@@ -943,5 +954,84 @@ fn test_resume_agent_derives_session_summary_path() {
         !interactive_compact.contains("\".shadow\"")
             || interactive_compact.contains("session_summary_path_for"),
         "the /compact command reuses the shared derivation, no second layout"
+    );
+}
+
+// --- shadow-147: session-limits resolution chain assembly -------------------
+
+fn run_rs_source() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
+        .expect("run.rs source readable")
+}
+
+#[test]
+fn test_session_limits_resolver_lives_in_shared_layer() {
+    // The limits resolver (key names, validation, 0-semantics, defaults)
+    // lives in shadow-config and is consumed by BOTH assembly points — a
+    // private parsing copy in the CLI would let CLI and SDK drift
+    // (shadow-147).
+    let run = run_rs_source();
+    let production = run.split("#[cfg(test)]").next().unwrap_or(&run);
+    assert!(
+        !production.contains("fn session_limits(")
+            && !production.contains("read_non_negative_u64")
+            && !production.contains("read_positive_u64"),
+        "the cli crate keeps no private resolver copy"
+    );
+    assert!(
+        run.contains("shadow_config::resolve_session_limits"),
+        "the run assembly resolves through the shared layer"
+    );
+    for module in ["src/interactive.rs", "src/rpc.rs"] {
+        let source = std::fs::read_to_string(format!("{}/{}", env!("CARGO_MANIFEST_DIR"), module))
+            .unwrap_or_else(|_| panic!("{module} readable"));
+        assert!(
+            source.contains("shadow_config::resolve_session_limits"),
+            "{module} resolves through the shared layer"
+        );
+    }
+    let config_lib =
+        std::fs::read_to_string(workspace_root().join("crates/shadow-config/src/lib.rs"))
+            .expect("shadow-config lib readable");
+    assert!(
+        config_lib.contains("pub fn resolve_session_limits("),
+        "the shared resolver exists in shadow-config"
+    );
+}
+
+#[test]
+fn test_provider_default_resolution_single_method() {
+    // The active provider name always resolves through
+    // Config::default_provider — no raw get_str("provider.default") second
+    // expression of the same fact (shadow-147).
+    let run = run_rs_source();
+    let production = run.split("#[cfg(test)]").next().unwrap_or(&run);
+    assert!(
+        !production.contains(r#"get_str("provider.default")"#),
+        "no dotted-key literal bypasses default_provider()"
+    );
+}
+
+#[test]
+fn test_share_window_guard_uses_production_assembly() {
+    // Guard取证必经生产装配 (shadow-147): the share-window guard must build
+    // its loop through wire_runtime_capabilities + apply_session_limits —
+    // a bare AgentLoop::new there would bypass the very seam it claims to
+    // pin.
+    let run = run_rs_source();
+    let start = run
+        .find("fn test_loop_and_compactor_share_resolved_window")
+        .expect("share-window guard exists");
+    let end = run[start..]
+        .find("\n    #[test]")
+        .map_or(run.len(), |offset| start + offset);
+    let body = &run[start..end];
+    assert!(
+        body.contains("wire_runtime_capabilities"),
+        "the guard exercises the production assembly function"
+    );
+    assert!(
+        !body.contains("AgentLoop::new("),
+        "the guard never constructs a bare loop"
     );
 }

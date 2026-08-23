@@ -1,5 +1,117 @@
 # Progress（会话日志）
 
+## Session 2026-08-23（143/144/145 三合约闭环，HEAD debda5f）
+
+- 用户指令推进「回合边界与模型参数去硬编码 + 终端挂断即退」三合约：
+  - shadow-143（回合边界去硬编码）：删除工具迭代硬帽机制整体（MAX_TOOL_ITERATIONS /
+    ToolIterationsExhausted / tool_iterations_exhausted），drive_turn 改无上限 loop，
+    退出仅纯文本终局/cancel/provider 错误/显式超时四臂；整轮超时改 Option<Duration> 默认
+    不限 + `[agent] turn_timeout_secs` 配置键（0=显式不限，负数/非整数启动报错）；
+    结构守卫禁同形改写复活。
+  - shadow-144（模型参数可设置）：ProviderCapability 编译期默认表
+    （deepseek 1M/384K、anthropic 1M/128K、openai 128K/16,384，官方文档实证，
+    修正旧 128_000 对 deepseek-v4 差 8 倍）；`[provider.<name>] context_window /
+    max_output_tokens` 覆盖键严格正整数；解析链单源 core 零窗口常量，AgentLoop::new 读
+    capability，Compactor::truncating_with_window 由装配点同源传参；anthropic 必填
+    max_tokens 用 resolved 值替代 DEFAULT_MAX_TOKENS=20_000 兜底且 thinking budget
+    阶梯自动联动；shadow.toml.example 两新键再生成 + 134 字节镜像守卫绿。
+  - shadow-145（终端挂断生命周期，94 孤儿进程双根因）：event_loop 空闲 select! 并联
+    shutdown_rx.changed() + 循环前 borrow 先行检查；输入读取器 unix 路径 libc::poll 直查
+    tty（crossterm 对 POLLHUP 装聋作哑致 runtime shutdown 死等）；pty_e2e harness
+    process_group(0)+killpg 组杀 script 孙进程；test_pty_hangup_exits_idle_tui 真实复现
+    形态 + 结构守卫 test_pty_harness_kills_whole_group。
+- 六份原地修订：038/044 无轮次上限规则取代迭代耗尽规则、093/103 解析链取代常量钉点、
+  099/107 回归清单随删除测试机械更新；subagent 113 软完成触发点平移至
+  EmptyResponse&&!saw_text_delta。
+- 验证：九 lifecycle --code . 全 pass 零 skip（038/044/093/099/103/107/143/144/145，
+  八规格 lint 100%）；workspace 1269 tests / 0 failed；clippy 零警告；fmt 干净。
+- 提交：debda5f。
+
+### 错误与处置（本 session）
+
+| 错误 | 处置 |
+|------|------|
+| 94 个 /target/debug/shadow 孤儿进程自 8-21 累积（PPID=1，stdin 挂已删 pts futex 永眠） | 双根因拆分：event_loop 只等 rx.recv() 不消费 shutdown watch → select! 并联 + 循环前 borrow；读取器对 POLLHUP 装聋作哑永久自旋 → libc::poll 直查 revents 统一翻转 watch |
+| PTY e2e harness 只 kill 直接子进程 script，孙进程 shadow 存活被 init 收养 | spawn 加 .process_group(0)，Drop 先 killpg(SIGKILL) 再 child.kill()/wait()，组 id=直接子进程 pid |
+| 内核 master 关闭不向 shadow 递送 SIGHUP | 确认读取器是唯一可靠挂断观察者，行为测试走真实复现路径 |
+
+## Session 2026-08-23（141/142 实现 + shadow.toml 样例入库）
+
+- shadow-141/142（bang-shell 执行 + 输入补全）实现与评审修复全闭环。
+- shadow-134 样例注释使用者视角重写；base_url 三家接线 + 样例密钥注释重写 + 剥离安全键
+  启动警告；shadow.toml.example 入库（模板字节镜像 + 漂移守卫）。
+
+## Session 2026-08-22（140 wrap parity 全闭环）
+
+- shadow-140：wrapped_height 换行估算与渲染同源（137 评审五 findings 类级落地）——
+  word_wrap_rows 段迭代器逐字符忠实复刻 ratatui WordWrapper{trim:false}（词边界断行/
+  断行丢空白 pop_front 语义/零宽豁免溢出/全空白行计一行），四臂全改用（User 按\n切行+
+  前缀常量单源、Assistant span 拼接流、Notice 前缀 notice_prefix 单源化、Reasoning 缓存
+  行文本），e2e parity 守卫四族块混合语料钉死漂移（探针实证旧 ceil 公式宽60估61 vs 实
+  100 行、尾部 43 行不可达）；Reasoning 变体缓存改持 reasoning_row_texts 由估算+绘制
+  共享一次种子消流式 O(n²)；结构守卫站点清单补 apply_reasoning_delta。
+- 验证：140 4/4 + 137 11/11 + 010 7/7 + 131 30/30 + 132 17/17 零 skip；
+  workspace 1207 tests 零警告。
+
+## Session 2026-08-21（137 原地修订：TUI 思考内容显示）
+
+- 用户决策变更：reasoning_content 上屏取代「不上屏」条款。TimelineBlock::Reasoning
+  dim 块（✻ 前缀+续行缩进，reasoning_row_texts 单源防漂移，closed 变体字段避 Model 第 4
+  bool 触发 excessive_bools，每工具轮分块不跨 ToolCall 合并，空 delta 不开块，
+  wrapped_height 计入滚动界，resume 回放重建）+ 协议 doc 注释/protocol.md 事件表同步。
+- 验证：137 11/11 + 010 7/7 + 131 30/30 + 132 17/17 零 skip；1204 tests 零警告。
+
+## Session 2026-08-21（137~139 三合约闭环）
+
+- shadow-137 reasoning_content 持久化（会话 v2）；138 Anthropic budget 钳制；
+  139 CLI/config 批量小修。
+
+## Session 2026-08-20（134~136 三合约闭环）
+
+- shadow-134 config --init 样例生成；135 effort.default 思考深度三适配器接线；
+  136 DeepSeek 思考模式 reasoning_content 捕获回放。
+
+## Session 2026-08-20（131~133 TUI 视觉重构 + 输入修复闭环）
+
+- 131 TUI 视觉重构全实现（30/30）：暗色用户底块 + 助手 markdown（pulldown-cmark+表格
+  holdback）+ 工具三态 ✓✗● + 活动动画 + footer stats（model+ctx%恒显）+ ↑↓滚动 +
+  ⌃C双按 + /quit·/exit 退出 + key_router 纯 reducer + 响应式四档位 + ANSI 回放等价 +
+  PTY e2e + 预览报告。
+- 132 输入修复闭环：中文 IME/粘贴整串（Paste→Insert）+ probe 残留线程吞输入（fcntl
+  非阻塞替代 tokio stdin）+ 最后输入不渲染（clone_from 先于 draw）+ 输入栏光标
+  （set_cursor_position）+ 输入栏多行自适应（wrap+动态高度+光标单源）+ probe 后置
+  raw mode + deadline 数据路径；131/132 相关 commit a2d390f/2c105a4。
+- 133 修复合约全闭环：排空 deadline 锚定提前到 spawn 之前 + 测试预算对齐 + 泄漏治理。
+
+## Session 2026-08-20（129/130 遗留闭环）
+
+- PRD 遗留 pending 闭环：129 shell_command_prefix + 130 keyboard-protocol 全实现
+  （129=ToolContext 注入点+SecurityKey::BashCommandPrefix+CLI gated_context 单点装配+
+  subagent 继承；130=TUI CSI-u 探测纯函数+TerminalControl/TerminalGuard 键盘增强协商
+  对称恢复+CLI KeyEventKind::Press 精确键消费）。
+- 验证：129/130 lifecycle 各 6/6 零 skip；workspace 1115 tests 零警告。
+
+## Session 2026-08-20（M4 R8/R9 修订闭环）
+
+- R8 修订：126~127 原地修订吸收 8 findings（期限权威收割储备/收割 timeout_at/gate exec
+  期限接线/lua 入家族/守卫三向四面/Windows 零警告/cap 两形状定形），127 13/13 + 126 7/7
+  + 122 5/5 + 032 6/6 + 016 5/5 零 skip + 1093 tests。
+- R9 修订：128 原地修订吸收 10 findings（post-cap 排空宽限/沙箱 cwd 接线/守卫切分孔/
+  lua marker 真值/储备有界缩放/期限消息精度/探针 token 唯一化/libc 组杀非阻塞/teardown
+  对称），128 18/18 零 skip + 1100 tests。
+
+## Session 2026-08-20（M4 R4~R7 修复闭环）
+
+- R4+R5：119~120 两合约全实现（R5 复评 11 findings 全处置），119 9/9 + 120 10/10
+  零 skip + 1031 tests。
+- R6：121~123 三合约全实现（SSH 生产接线/子进程输出 cap 类级/WS seq 会话级），14 场景
+  零 skip + 1044 tests。
+- R7：124~125~128 三合约全实现（ssh 工具门禁类级/配置解析三分类/SDK 注入点+dial 工厂
+  单缝），124 9/9 + 125 9/9 + 128 6/6 零 skip + 71 套件全绿；随后修订吸收 R7 14 findings
+  （连接中断缓存失效/subagent 复制 ssh/注入点完整装配/exec 评估前缀/单行化/main_config_dir
+  存在性/键类型语义校验/裸 ~ 展开/缝守卫覆盖缓存逻辑），124 14/14 + 125 15/15 + 128 7/7
+  + 121 5/5 零 skip。
+
 ## Session 2026-08-19（M3 R11 复评修复 + 117~118 实现闭环）
 
 - 用户指令「按照 specs/ 中的修复合约 117-118 将相关问题全部修复」：

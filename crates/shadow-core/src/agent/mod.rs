@@ -230,10 +230,15 @@ impl AgentLoop {
     /// Overrides the session context window (the
     /// `[provider.<name>] context_window` config key — shadow-144). Call
     /// BEFORE seeding the system prompt or any latch state: the manager is
-    /// rebuilt around the resolved window.
+    /// rebuilt around the resolved window — and so is the installed
+    /// auto-compaction driver (shadow-147), whose threshold judgements
+    /// would otherwise keep running on the birth-window budget.
     #[must_use]
     pub fn with_context_window(mut self, context_window: u64) -> Self {
         self.context_manager = Arc::new(ContextManager::new(context_window));
+        if let Some(compactor) = self.compactor.take() {
+            self.compactor = Some(Arc::new(compactor.resized_for_window(context_window)));
+        }
         self
     }
 
@@ -256,6 +261,24 @@ impl AgentLoop {
     #[must_use]
     pub fn turn_timeout(&self) -> Option<Duration> {
         self.turn_timeout
+    }
+
+    /// The session output ceiling override feeding every outgoing request
+    /// (`None` keeps `max_tokens` off the DeepSeek/OpenAI wire —
+    /// shadow-144); embedders and tests inspect the applied limits.
+    #[must_use]
+    pub fn max_output_tokens(&self) -> Option<u64> {
+        self.max_output_tokens
+    }
+
+    /// The installed auto-compaction driver's window (`None` without a
+    /// compactor): embedders and tests verify it shares the resolved
+    /// session window (shadow-147 single-source observability).
+    #[must_use]
+    pub fn compaction_window(&self) -> Option<u64> {
+        self.compactor
+            .as_ref()
+            .map(|compactor| compactor.context_window())
     }
 
     /// Installs the production compaction driver (contract 102). With a

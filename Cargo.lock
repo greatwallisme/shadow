@@ -3085,6 +3085,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "shadow-config",
  "shadow-core",
  "shadow-execpolicy",
  "shadow-protocol",

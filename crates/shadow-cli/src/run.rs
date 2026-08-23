@@ -764,95 +764,16 @@ pub(crate) fn gated_context(
     context
 }
 
-/// The session boundary parameters resolved at one assembly point
-/// (shadow-143/144): the effective context window, the optional output-cap
-/// override and the opt-in whole-turn timeout.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SessionLimits {
-    /// Resolved session window: `[provider.<active>] context_window`
-    /// override ?? the provider capability default.
-    pub(crate) context_window: u64,
-    /// `[provider.<active>] max_output_tokens` override (`None` keeps
-    /// `ChatRequest::max_tokens` off the DeepSeek/OpenAI wire).
-    pub(crate) max_output_tokens: Option<u64>,
-    /// Opt-in whole-turn wall clock from `[agent] turn_timeout_secs`.
-    pub(crate) turn_timeout: Option<std::time::Duration>,
-}
-
-/// Reads one non-negative-integer config value; `None` when absent.
-///
-/// # Errors
-///
-/// Returns an error naming the key when the value is negative or not an
-/// integer — a mistyped limit must fail startup, never silently unset.
-fn read_non_negative_u64(config: &shadow_config::Config, key: &str) -> Result<Option<u64>, String> {
-    match config.get(key) {
-        None => Ok(None),
-        Some(toml::Value::Integer(v)) => {
-            if *v < 0 {
-                Err(format!("{key} must be a non-negative integer, got {v}"))
-            } else {
-                Ok(Some(*v as u64))
-            }
-        }
-        Some(other) => Err(format!("{key} must be a non-negative integer, got {other}")),
-    }
-}
-
-/// Resolves the session limits from the active provider section plus the
-/// `[agent]` section (shadow-143/144). The capability table supplies every
-/// default; the two model-limit overrides must be STRICTLY positive (0 would
-/// silently mean "unlimited" for a capacity — rejected instead), while
-/// `turn_timeout_secs = 0` is the explicit unbounded spelling.
-///
-/// # Errors
-///
-/// Returns the first invalid override's diagnostic (naming its key).
-pub(crate) fn session_limits(
-    capability: &shadow_provider::ProviderCapability,
-    config: Option<&shadow_config::Config>,
-) -> Result<SessionLimits, String> {
-    /// Reads one strictly positive integer; `None` when absent.
-    fn read_positive_u64(config: &shadow_config::Config, key: &str) -> Result<Option<u64>, String> {
-        match read_non_negative_u64(config, key)? {
-            None => Ok(None),
-            Some(0) => Err(format!("{key} must be a positive integer, got 0")),
-            Some(value) => Ok(Some(value)),
-        }
-    }
-    let active = config
-        .and_then(|c| c.get_str("provider.default"))
-        .unwrap_or("deepseek")
-        .to_owned();
-    let Some(config) = config else {
-        return Ok(SessionLimits {
-            context_window: capability.context_window,
-            max_output_tokens: None,
-            turn_timeout: None,
-        });
-    };
-    let context_window = read_positive_u64(config, &format!("provider.{active}.context_window"))?
-        .unwrap_or(capability.context_window);
-    let max_output_tokens =
-        read_positive_u64(config, &format!("provider.{active}.max_output_tokens"))?;
-    // `turn_timeout_secs = 0` means explicitly unbounded (the default).
-    let turn_timeout = read_non_negative_u64(config, "agent.turn_timeout_secs")?
-        .filter(|value| *value > 0)
-        .map(std::time::Duration::from_secs);
-    Ok(SessionLimits {
-        context_window,
-        max_output_tokens,
-        turn_timeout,
-    })
-}
-
 /// Applies the resolved limits to a freshly wired loop (shadow-143/144).
 /// MUST run before `apply_project_instructions`: the window builder rebuilds
-/// the context manager around the resolved value, and prompt seeding must
-/// land on the rebuilt manager.
+/// the context manager — AND the installed auto-compaction driver — around
+/// the resolved value (shadow-147), so prompt seeding lands on both rebuilt
+/// consumers. Resolution itself lives in `shadow-config`
+/// ([`shadow_config::resolve_session_limits`]): the CLI keeps only this
+/// application glue, never a private parsing copy.
 pub(crate) fn apply_session_limits(
     agent: shadow_core::agent::AgentLoop,
-    limits: &SessionLimits,
+    limits: &shadow_config::SessionLimits,
 ) -> shadow_core::agent::AgentLoop {
     let agent = agent
         .with_context_window(limits.context_window)
@@ -860,6 +781,19 @@ pub(crate) fn apply_session_limits(
     match limits.turn_timeout {
         Some(timeout) => agent.with_turn_timeout(timeout),
         None => agent,
+    }
+}
+
+/// Converts the shared resolved limits into the boundary set every child
+/// loop inherits (shadow-148): one mapping, defined once next to the
+/// assembly glue so no entry point re-derives it field by field.
+pub(crate) fn child_boundary_from(
+    limits: &shadow_config::SessionLimits,
+) -> shadow_core::subagent::ChildBoundary {
+    shadow_core::subagent::ChildBoundary {
+        context_window: Some(limits.context_window),
+        max_output_tokens: limits.max_output_tokens,
+        turn_timeout: limits.turn_timeout,
     }
 }
 
@@ -1223,6 +1157,10 @@ fn fail_turn(
     ExitCode::from(1)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one-shot assembly: provider, session limits, persistence and the report loop read as one linear script; splitting it would hide the ordering constraints (shadow-147 limits land before prompt seeding)"
+)]
 pub async fn run(
     prompt: String,
     json: bool,
@@ -1253,15 +1191,23 @@ pub async fn run(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
-    let (mut agent, _wired_context) = shadow_core::subagent::wire_runtime_capabilities(
-        Arc::clone(&provider),
-        registry,
-        &Arc::new(context),
-    );
-    let limits = match session_limits(provider.capability(), config.as_ref()) {
+    // Limits resolve BEFORE wiring: the boundary set travels into the
+    // subagent runtime at construction, so children inherit what the parent
+    // runs with (shadow-148).
+    let limits = match shadow_config::resolve_session_limits(
+        provider.capability().context_window,
+        config.as_ref(),
+    ) {
         Ok(limits) => limits,
         Err(e) => return fail(json, &e, 2),
     };
+    let (mut agent, _wired_context) =
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+            Arc::clone(&provider),
+            registry,
+            &Arc::new(context),
+            child_boundary_from(&limits),
+        );
     agent = apply_session_limits(agent, &limits);
     apply_project_instructions(&mut agent, config.as_ref());
     let store = session_store();
@@ -1907,8 +1853,11 @@ mod tests {
         // (shadow-143): absent keeps the loop unbounded, a positive value
         // enables it, and `0` is an explicit unbounded. With no config at
         // all the window default is the capability table's.
-        let none = super::session_limits(&shadow_provider::ProviderCapability::deepseek(), None)
-            .expect("limits resolve");
+        let none = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
+            None,
+        )
+        .expect("limits resolve");
         assert_eq!(none.turn_timeout, None);
         assert_eq!(none.context_window, 1_000_000);
         assert_eq!(none.max_output_tokens, None);
@@ -1924,8 +1873,8 @@ mod tests {
                 .with_global(global)
                 .load()
                 .expect("config loads");
-            let limits = super::session_limits(
-                &shadow_provider::ProviderCapability::deepseek(),
+            let limits = shadow_config::resolve_session_limits(
+                shadow_provider::ProviderCapability::deepseek().context_window,
                 Some(&config),
             )
             .expect("limits resolve");
@@ -1945,8 +1894,8 @@ mod tests {
             .with_global(global)
             .load()
             .expect("config loads");
-        let limits = super::session_limits(
-            &shadow_provider::ProviderCapability::deepseek(),
+        let limits = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
             Some(&config),
         )
         .expect("limits resolve");
@@ -1974,8 +1923,8 @@ mod tests {
             .with_global(global)
             .load()
             .expect("config loads");
-        let limits = super::session_limits(
-            &shadow_provider::ProviderCapability::deepseek(),
+        let limits = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
             Some(&config),
         )
         .expect("limits resolve");
@@ -2014,8 +1963,8 @@ mod tests {
                 .with_global(global)
                 .load()
                 .expect("config loads");
-            let error = super::session_limits(
-                &shadow_provider::ProviderCapability::deepseek(),
+            let error = shadow_config::resolve_session_limits(
+                shadow_provider::ProviderCapability::deepseek().context_window,
                 Some(&config),
             )
             .expect_err("invalid value rejects");
@@ -2026,21 +1975,71 @@ mod tests {
     #[test]
     fn test_loop_and_compactor_share_resolved_window() {
         // The `/compact` round builds from the LIVE loop's resolved window:
-        // one resolution, two consumers, no drift (shadow-144).
-        let limits = super::session_limits(&shadow_provider::ProviderCapability::deepseek(), None)
-            .expect("limits resolve");
+        // one resolution, two consumers, no drift (shadow-144). The guard
+        // MUST exercise the PRODUCTION assembly (wire_runtime_capabilities +
+        // apply_session_limits) — a bare AgentLoop::new here would prove
+        // nothing about the auto-compaction driver the loop actually runs
+        // with (shadow-147).
+        let limits = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
+            None,
+        )
+        .expect("limits resolve");
         let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
             shadow_core::agent::ScriptedProvider::new("deepseek-v4-flash", Vec::new()),
         );
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let agent = apply_session_limits(AgentLoop::new(provider, registry, context), &limits);
+        let (wired, _ctx) =
+            shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
+        let agent = apply_session_limits(wired, &limits);
         let compactor =
             shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
         assert_eq!(
             compactor.context_window(),
             agent.context_window(),
-            "both consumers share the single resolved window"
+            "manual-path consumer shares the resolved window"
+        );
+        assert_eq!(
+            agent.compaction_window(),
+            Some(agent.context_window()),
+            "the INSTALLED auto-compaction driver shares the resolved window"
+        );
+    }
+
+    #[test]
+    fn test_config_override_reaches_auto_compact_threshold() {
+        // shadow-147 end-to-end seam: `[provider.deepseek] context_window`
+        // flows through the production assembly into the AUTO-compaction
+        // driver's threshold — not just the manager budget.
+        let global =
+            toml::from_str::<toml::Table>("[provider.deepseek]\ncontext_window = 500_000\n")
+                .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .load()
+            .expect("config loads");
+        let limits = shadow_config::resolve_session_limits(
+            shadow_provider::ProviderCapability::deepseek().context_window,
+            Some(&config),
+        )
+        .expect("limits resolve");
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(
+            shadow_core::agent::ScriptedProvider::new("deepseek-v4-flash", Vec::new()),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let (wired, _ctx) =
+            shadow_core::subagent::wire_runtime_capabilities(provider, registry, &context);
+        let agent = apply_session_limits(wired, &limits);
+        assert_eq!(agent.context_window(), 500_000);
+        assert_eq!(agent.compaction_window(), Some(500_000));
+        let budget = shadow_core::context::ContextBudget::new(agent.context_window());
+        assert_eq!(
+            budget.autocompact_threshold,
+            500_000
+                - shadow_core::context::RESERVED_FOR_SUMMARY
+                - shadow_core::context::AUTOCOMPACT_GUARD
         );
     }
 

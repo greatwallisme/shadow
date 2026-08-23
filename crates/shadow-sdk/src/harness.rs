@@ -72,6 +72,48 @@ impl AgentHarness {
         &self.context
     }
 
+    /// [`Self::new`] with CLI-equivalent session limits (shadow-147/148):
+    /// resolution lives in `shadow-config`
+    /// ([`shadow_config::resolve_session_limits`]); the resolved window
+    /// resizes BOTH the context manager and the installed auto-compaction
+    /// driver, the output ceiling rides every outgoing request, the opt-in
+    /// whole-turn timeout arms when present, AND the boundary set travels
+    /// into the subagent runtime so every child loop inherits it. Without
+    /// this constructor a session runs on the capability defaults — exactly
+    /// like the CLI without config.
+    #[must_use]
+    pub fn new_with_limits(
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        context: &Arc<ToolContext>,
+        limits: shadow_config::SessionLimits,
+    ) -> Self {
+        let (agent, context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+            provider,
+            registry,
+            context,
+            shadow_core::subagent::ChildBoundary {
+                context_window: Some(limits.context_window),
+                max_output_tokens: limits.max_output_tokens,
+                turn_timeout: limits.turn_timeout,
+            },
+        );
+        // Parent-side parity with the CLI assembly (shadow-147): the same
+        // application glue runs AFTER wiring so the resolved window reaches
+        // BOTH the manager and the installed auto-compaction driver.
+        let mut agent = agent
+            .with_context_window(limits.context_window)
+            .with_max_output_tokens(limits.max_output_tokens);
+        if let Some(timeout) = limits.turn_timeout {
+            agent = agent.with_turn_timeout(timeout);
+        }
+        Self {
+            agent,
+            context,
+            cancelled: false,
+        }
+    }
+
     /// True when a cancel has been issued and not cleared.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -245,6 +287,39 @@ mod tests {
         assert!(
             context.ssh.is_none(),
             "the SDK context does not read config; ssh stays unset"
+        );
+    }
+
+    #[test]
+    fn test_sdk_harness_applies_session_limits() {
+        // shadow-147/148 parity seam: all three limits reach the inner loop —
+        // the window lands on BOTH the manager and the installed
+        // auto-compaction driver — and the boundary set travels into the
+        // subagent runtime for child inheritance.
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let harness = AgentHarness::new_with_limits(
+            provider,
+            registry,
+            &context,
+            shadow_config::SessionLimits {
+                context_window: 500_000,
+                max_output_tokens: Some(4_096),
+                turn_timeout: Some(std::time::Duration::from_secs(1)),
+            },
+        );
+        assert_eq!(harness.agent.context_window(), 500_000);
+        assert_eq!(harness.agent.compaction_window(), Some(500_000));
+        assert_eq!(harness.agent.max_output_tokens(), Some(4_096));
+        assert_eq!(
+            harness.agent.turn_timeout(),
+            Some(std::time::Duration::from_secs(1))
         );
     }
 }
