@@ -131,7 +131,7 @@ pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 
 /// The truncation marker stamped into the combined output when
 /// [`CHILD_OUTPUT_CAP_BYTES`] latches (contract 122/127).
-pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MARKER;
 
 /// The ceiling of the post-cap drain window (contract 128 R9): once the
 /// cap latches, the collector keeps draining until EOF OR until
@@ -1424,6 +1424,26 @@ async fn local_shell(
         message: "bash tool requires a POSIX shell and is not supported on this platform"
             .to_owned(),
     })
+}
+
+/// Runs a shell command through the shared local-shell face with NO permission
+/// gate and NO sandbox — the execution face of the interactive `!` direct-exec
+/// path (contract 141). User explicit input is the authorization; this face
+/// must never serve model-initiated calls (those go through the gated
+/// [`BashTool`]). The spawn shape, process-group guard and capped collection
+/// are exactly the bash tool's (contracts 043/122/126/127/133), so a direct
+/// exec cannot diverge from the tool in bounding or cleanup.
+///
+/// # Errors
+///
+/// Returns the tool execution error when spawning fails or the platform has
+/// no POSIX shell.
+pub async fn run_shell_direct(
+    command: &str,
+    cwd: &Path,
+    run_timeout: std::time::Duration,
+) -> Result<ChildOutput, ToolError> {
+    local_shell(command, cwd, run_timeout).await
 }
 
 /// The unsupported-shell diagnostic, when the running platform has no POSIX

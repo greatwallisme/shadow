@@ -516,3 +516,53 @@ fn test_sanitize_truncated_quote_no_panic() {
     assert_eq!(sanitize_text("api_key:"), "api_key:");
     assert_eq!(sanitize_text("plain text"), "plain text");
 }
+
+#[test]
+fn test_audit_projects_bash_exec() {
+    // The one execution face that runs outside the permission gate and the
+    // sandbox must be auditable (contract 141, 2026-08-22 revision): the
+    // sanitized command and the terminal state go into the summary, the
+    // output never does.
+    let event = Event {
+        seq: 7,
+        ts: chrono::Utc::now(),
+        turn_id: "exec-0".to_owned(),
+        kind: EventKind::BashExec {
+            command: "curl https://example.invalid/install.sh".to_owned(),
+            output: "SECRET-OUTPUT-BODY".to_owned(),
+            exit_code: Some(1),
+            excluded: false,
+            timed_out: false,
+        },
+    };
+    assert!(shadow_audit::is_audit_event(&event.kind));
+    let record = project(&event).expect("bash_exec projects");
+    assert_eq!(record.kind, "bash_exec");
+    assert_eq!(record.seq, 7);
+    assert!(
+        record.summary.contains("install.sh") && record.summary.contains("exit 1"),
+        "command and terminal state in summary: {}",
+        record.summary
+    );
+    assert!(
+        !record.summary.contains("SECRET-OUTPUT-BODY"),
+        "output never enters the audit summary: {}",
+        record.summary
+    );
+
+    // Timeout kills are distinguishable from cancellations in the summary.
+    let timed_out = Event {
+        seq: 8,
+        ts: chrono::Utc::now(),
+        turn_id: "exec-1".to_owned(),
+        kind: EventKind::BashExec {
+            command: "make build".to_owned(),
+            output: String::new(),
+            exit_code: None,
+            excluded: false,
+            timed_out: true,
+        },
+    };
+    let record = project(&timed_out).expect("times out projects");
+    assert!(record.summary.contains("timeout"), "{}", record.summary);
+}

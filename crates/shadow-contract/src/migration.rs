@@ -41,6 +41,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             automatic: "header unchanged; event lines gain an additive reasoning_delta kind"
                 .to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 3,
+                surface: Surface::Session,
+                description: "event vocabulary gains bash_exec (contract 141)".to_owned(),
+            },
+            // v2 -> v3 is purely additive like v1 -> v2: the new `bash_exec`
+            // kind appears only in EVENT lines and the HEADER is untouched,
+            // so the step is an identity on the header.
+            automatic: "header unchanged; event lines gain an additive bash_exec kind".to_owned(),
+        },
     ]
 }
 

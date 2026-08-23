@@ -176,6 +176,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v2 migration registers");
+    // The v2→v3 session extension really shipped (contract 141): the event
+    // vocabulary gains `bash_exec` (`!` direct shell execution). Additive
+    // events only — header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 3,
+            surface: Surface::Session,
+            description: "event vocabulary gains bash_exec (! direct shell execution)".to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v3 migration registers");
     log
 }
 

@@ -1,32 +1,57 @@
-# shadow.toml — shadow 项目层配置样例（由 `shadow config --init` 生成）
+# shadow.toml —— 本项目的 shadow 配置，由 `shadow config --init` 生成，可随意修改。
 #
-# 合并优先级（低 -> 高）：内置 default -> managed($SHADOW_POLICY_FILE)
-#   -> 全局层 -> 项目层(本文件) -> 本地层(.shadow.local/shadow.toml) -> SHADOW_* 环境变量
-# 全局层位置：Linux/macOS ~/.config/shadow/shadow.toml（或 $XDG_CONFIG_HOME）；
-#             Windows %APPDATA%\shadow\shadow.toml
-# 安全键禁止在本文件（项目层）设置——只能放全局层或 .shadow.local/shadow.toml
-# （gitignored）。安全键清单：provider.* 凭证（api_key / api_key_env /
-# auth_file / keyring）、permissions.mode、permissions.autoMode、
-# tools.bash.command_prefix、telemetry.*、audit.*、sandbox.force。
+# == 配置从哪里来 ==
+# shadow 启动时按固定顺序读取六层配置并合并，排在前面的会被后面的覆盖：
+#   1. 出厂默认值（编译在程序里）
+#   2. 管理策略文件：路径由环境变量 SHADOW_POLICY_FILE 指定（企业统一管控才用得到）
+#   3. 全局配置：Linux/macOS 在 ~/.config/shadow/shadow.toml（设了 $XDG_CONFIG_HOME
+#      则以它为准）；Windows 在 %APPDATA%\shadow\shadow.toml。对你机器上所有项目生效
+#   4. 项目配置：就是本文件，随 git 提交，对团队所有人生效
+#   5. 个人私有配置：在本文件旁边建一个隐藏目录 .shadow.local（名字以点开头，
+#      平时不显示），里面放一个同样格式的 shadow.toml。密钥等私密配置放这里；
+#      shadow 不会自动忽略它，请自行把 .shadow.local/ 加进项目的 .gitignore
+#   6. 环境变量：SHADOW_* 开头的变量，优先级最高
+#
+# == 哪些键不许写进本文件 ==
+# 凡是能改变安全行为的键，下文都标注了「安全键」。因为本文件要进 git、全团队可见，
+# 安全键写在这里不会生效，加载时会直接剥掉。它们只能写在第 3 层全局配置或第 5 层
+# .shadow.local/shadow.toml 里；注意 .shadow.local 里的安全键还要求本项目受信
+# （见下面 [project] 段的说明）。
 
 [project]
+# 项目名，展示用。
 name = "my-project"
-# 项目受信由环境变量决定：SHADOW_TRUST_PROJECT=1（默认不受信：instructions
-# 不注入、敏感内容不读取）
+# shadow 默认不信任任何项目：设置环境变量 SHADOW_TRUST_PROJECT=1 才算受信。
+# 不受信时有三样东西不生效：本项目的 AGENTS.md / CLAUDE.md 不注入给模型、
+# 项目里的敏感内容不读取、.shadow.local 里的安全键不生效。受信后三样才打开。
 
 [include]
-# files = ["team.toml"]        # 可选：按序合并，后覆盖前
+# 想把配置拆成多个文件时，在这里列出要引入的 toml 文件。路径相对本文件所在目录，
+# 不允许绝对路径、也不允许 .. 跳出项目目录，最多嵌套四层；数组里排后的覆盖排前的。
+# 被引入文件的格式和本文件完全一样，例如 team.toml 的内容可以是：
+#   [sandbox]
+#   enabled = true
+# files = ["team.toml"]
 
 [provider]
+# 默认使用哪家模型厂商：deepseek / openai / anthropic 三选一，写别的会启动报错。
 default = "deepseek"
 
 [provider.deepseek]
+# 这个厂商用的模型名。
 model = "deepseek-v4-flash"
-# 凭证（api_key_env / auth_file / keyring / api_key）是安全键，项目层禁止：
-# 请写入全局层或 .shadow.local/shadow.toml，例如
+# ---- API 密钥怎么配（安全键，只能写进全局配置或 .shadow.local/shadow.toml）----
+# 最省事的做法：这里什么都不写，直接设置环境变量，如 export DEEPSEEK_API_KEY=sk-xxx
+# （openai 对应 OPENAI_API_KEY，anthropic 对应 ANTHROPIC_API_KEY）。
+# 想自定义环境变量名，在上述位置写：
 #   [provider.deepseek]
-#   api_key_env = "DEEPSEEK_API_KEY"
+#   api_key_env = "MY_DEEPSEEK_KEY"
+# 注意：一旦写了 api_key_env，该变量就必须已设置，否则启动直接报错（防止拿错钥匙）。
+# 另外两种写法：auth_file = "xxx.toml"（指向含一行 api_key = "sk-xxx" 的 toml 文件）、
+#              api_key = "sk-xxx"（明文写死在配置里，最不推荐）。
+# 还有 keyring（系统钥匙串），但默认构建不带此功能，需要专门编译，一般不用。
 
+# 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补 base_url。
 # [provider.openai]
 # base_url = "https://api.openai.com/v1"
 # model = "gpt-5"
@@ -35,25 +60,45 @@ model = "deepseek-v4-flash"
 # model = "claude-sonnet-5"
 
 [effort]
-# 思考深度：low | medium | high | max（medium 为内置默认，等价于不配置）
-# DeepSeek / OpenAI 兼容 -> reasoning_effort（DeepSeek 的 max 原样生效，
-# OpenAI 兼容端点 max 钳为 high）；Anthropic -> thinking.budget_tokens 分档
+# 思考深度四档：low / medium / high / max。medium 即默认值，不写效果相同。
 default = "medium"
+# 同一个档位在各家的传法不同：
+# - DeepSeek 与 OpenAI 兼容端点转成 reasoning_effort 参数；DeepSeek 四档全支持，
+#   OpenAI 官方没有 max 这一档，选了会被降成 high
+# - Anthropic 没有 reasoning_effort，改为按档位设定 thinking.budget_tokens 预算
 
-# [permissions]
-# mode = "ask"                 # allow | ask | never（安全键：放全局/本地层）
-# rules_files = ["shadow.rules"]   # 规则文件列表（相对 cwd，按序合并）
+# ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
+# mode 三档：allow 放行一切不再询问；ask 危险命令先征求同意（默认）；never 全部拒绝。
+# mode = "ask"
+# 还可以用规则文件把某些命令直接放行或封杀。路径相对启动 shadow 时所在的目录；
+# 当前目录下的 shadow.rules 存在时即使不配这里也会自动读它。规则文件是 toml，例如：
+#   allow = ["git status", "cargo test"]
+#   deny = ["rm -rf"]
+# rules_files = ["my.rules"]
+# 其余安全键还有：permissions.autoMode、tools.bash.command_prefix、audit.*、sandbox.force
 
 [sandbox]
+# 是否把命令执行关进沙箱。注意：只把 enabled 改成 true 还不够隔离——
+# 不写 mode 时等价于 local_direct（命令照样直接跑）。要真隔离需同时指定：
+#   mode = "bubblewrap"   用系统的 bwrap 工具做进程与文件系统隔离
+#   mode = "container"    跑进容器镜像（必须配 image）
+# v1 仅支持 Linux。
 enabled = false
-# mode = "local_direct"        # local_direct | bubblewrap | container（v1 仅 Linux）
-# writable = []
-# readonly = []
-# image = ""                   # container 模式必填
+# writable / readonly 列出沙箱内允许访问的目录，必须写绝对路径
+# （bwrap 模式遇到相对路径会启动报错）。沙箱里只有列出的这些路径能碰，
+# 访问之外的路径会被拦截。例子：
+# mode = "bubblewrap"
+# writable = ["/home/me/code/my-project"]
+# readonly = ["/opt/datasets"]
+# image = ""                       # 仅 container 模式需要，例如 "docker.io/library/alpine:3"
 
 [model]
-# catalog_url = "https://..."  # 模型目录（计入对外连接声明）
+# 模型目录的地址。shadow 承诺默认零对外网络请求；配了这个键等于登记一个出网点，
+# 会出现在对外连接声明里（`shadow config` 命令可查看）。
+# catalog_url = "https://..."
 
+# ---- 遥测与崩溃上报（安全键，只能放全局配置或 .shadow.local）----
+# 两项默认全关（零遥测是默认行为，不需要你做任何事）。
 # [telemetry]
-# enabled = false              # 默认零遥测（安全键：放全局/本地层）
-# crash_reports = false        # 默认不上报崩溃（安全键：放全局/本地层）
+# enabled = false                  # 用量遥测
+# crash_reports = false            # 崩溃报告

@@ -707,7 +707,7 @@ async fn run_process(
 pub const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 
 /// The truncation marker stamped into a capped hook stream (contract 127).
-pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+pub const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MARKER;
 
 /// Collects a hook child's stdout and stderr under the per-stream byte cap
 /// (contract 127): once a stream latches the cap, buffering stops and the

@@ -111,7 +111,7 @@ const CHILD_OUTPUT_CAP_BYTES: usize = 64 * 1024;
 /// The truncation marker stamped into a capped process stream (contract
 /// 127 R8). Textually identical to the core/hooks declarations; the family
 /// guard asserts the marker lines stay equal too.
-const CHILD_OUTPUT_TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+const CHILD_OUTPUT_TRUNCATION_MARKER: &str = shadow_protocol::TRUNCATION_MARKER;
 
 /// Drains one pipe on a reader thread, reporting the capped buffer over a
 /// channel so the caller can bound how long it waits for EOF. The cap

@@ -13,10 +13,12 @@
 //! The TUI only subscribes to typed `Event` values and renders them; it never
 //! decides. Business logic lives in `shadow-core`.
 
+pub mod complete;
 pub mod env;
 pub mod error;
 pub mod render;
 
+pub use complete::{CompletionItem, CompletionState};
 pub use env::{ColorMode, CrosstermControl, Mode, OutputRouter, TermContext, TerminalGuard};
 pub use error::TuiError;
 pub use render::{

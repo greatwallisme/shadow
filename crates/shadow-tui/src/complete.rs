@@ -1,0 +1,325 @@
+//! Pure completion matching and menu state (contract 142).
+//!
+//! No I/O and no business decisions: the interactive host assembles the
+//! candidate universe (commands, skills, project files) and feeds the typed
+//! prompt through these functions to get a filtered, ranked menu. Two
+//! matching algorithms coexist deliberately, mirroring the reference
+//! implementations: file candidates use a score table over structured path
+//! fields, command/skill names use subsequence fuzzy matching.
+
+/// One menu row: the identity the item applies as (`label`) plus a
+/// display-only description that never participates in matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// The applied text (`/name` for commands and skills, a project path for
+    /// files).
+    pub label: String,
+    /// Display-only description column.
+    pub description: String,
+}
+
+/// The open menu state: filtered candidates plus the selection cursor.
+/// The host owns when the menu opens/closes; this type only moves the
+/// cursor and reports the selected label.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletionState {
+    /// Filtered candidates, ranked best-first.
+    pub items: Vec<CompletionItem>,
+    /// Selection index into [`Self::items`].
+    pub selected: usize,
+}
+
+impl CompletionState {
+    /// Builds a menu over ranked items (selection starts at the top).
+    #[must_use]
+    pub fn new(items: Vec<CompletionItem>) -> Self {
+        Self { items, selected: 0 }
+    }
+
+    /// True when nothing is offered (the host closes the menu).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Moves the selection up one row, wrapping to the bottom.
+    pub fn move_up(&mut self) {
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        self.selected = if self.selected == 0 {
+            len - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    /// Moves the selection down one row, wrapping to the top.
+    pub fn move_down(&mut self) {
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        self.selected = (self.selected + 1) % len;
+    }
+
+    /// The selected item's label, when anything is offered.
+    #[must_use]
+    pub fn selected_label(&self) -> Option<&str> {
+        self.items
+            .get(self.selected)
+            .map(|item| item.label.as_str())
+    }
+}
+
+/// The query after an `@` trigger (contract 142): the token must start at
+/// the line head or follow whitespace, so `email@x` never triggers while
+/// `see @rea` does. Returns the raw partial after `@` (may be empty).
+/// Whitespace scanning walks CHAR boundaries — a byte-offset +1 inside a
+/// multi-byte space (full-width U+3000, NBSP) would panic the slice.
+#[must_use]
+pub fn at_query(text: &str) -> Option<String> {
+    let start = match text.char_indices().rev().find(|(_, ch)| ch.is_whitespace()) {
+        Some((byte_index, ch)) => byte_index + ch.len_utf8(),
+        None => 0,
+    };
+    let token = &text[start..];
+    let rest = token.strip_prefix('@')?;
+    Some(rest.to_owned())
+}
+
+/// The query after a `/` trigger (contract 142): the whole buffer is one
+/// slash token (`/`, `/cmp`); once a space is typed the operator left the
+/// name field, so the menu hides.
+#[must_use]
+pub fn slash_query(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+/// Case-insensitive subsequence fuzzy score (contract 142): every query
+/// character must appear in order inside the name; lower is better.
+/// Word-boundary hits weigh -10, consecutive runs -5 per carried character,
+/// each skipped gap character +2 — so for `dep`, `deploy` (-20: three
+/// consecutive hits) outranks `deep` (-25: the p lands one gap later).
+#[must_use]
+pub fn fuzzy_score(name: &str, query: &str) -> Option<i64> {
+    if query.is_empty() {
+        // An empty query offers everything, neutrally ranked.
+        return Some(0);
+    }
+    let name_chars: Vec<char> = name.to_lowercase().chars().collect();
+    let mut score = 0i64;
+    let mut search_from = 0usize;
+    let mut prev_hit: Option<usize> = None;
+    for qc in query.to_lowercase().chars() {
+        let hit = search_from + name_chars[search_from..].iter().position(|&nc| nc == qc)?;
+        let boundary = hit == 0 || !name_chars[hit - 1].is_alphanumeric();
+        match prev_hit {
+            Some(prev) if prev + 1 == hit => score -= 5,
+            Some(prev) => score += 2 * (hit - prev - 1) as i64,
+            None => {}
+        }
+        if boundary {
+            score -= 10;
+        }
+        prev_hit = Some(hit);
+        search_from = hit + 1;
+    }
+    Some(score)
+}
+
+/// File-candidate score for one query (contract 142): exact file name 100 >
+/// file-name prefix 80 > file-name substring 50 > full-path substring 30,
+/// with a +10 directory bonus so drill-down targets surface first. Zero
+/// means no match.
+#[must_use]
+pub fn score_path(path: &str, query: &str) -> i64 {
+    if query.is_empty() {
+        return 1;
+    }
+    let lowered = path.to_lowercase();
+    let query_lowered = query.to_lowercase();
+    let file_name = lowered.rsplit('/').next().unwrap_or(&lowered);
+    let is_dir = path.ends_with('/');
+    let base = if file_name == query_lowered {
+        100
+    } else if file_name.starts_with(&query_lowered) {
+        80
+    } else if file_name.contains(&query_lowered) {
+        50
+    } else if lowered.contains(&query_lowered) {
+        30
+    } else {
+        return 0;
+    };
+    base + if is_dir { 10 } else { 0 }
+}
+
+/// How many file candidates survive ranking (contract 142 decision).
+pub const MAX_FILE_CANDIDATES: usize = 20;
+
+/// Ranks project paths against one `@` query: matched paths only, best
+/// score first (stable for equal scores), capped at
+/// [`MAX_FILE_CANDIDATES`].
+#[must_use]
+pub fn rank_files(paths: &[String], query: &str) -> Vec<String> {
+    let mut scored: Vec<(i64, &String)> = paths
+        .iter()
+        .filter_map(|path| {
+            let score = score_path(path, query);
+            (score > 0).then_some((score, path))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    scored.truncate(MAX_FILE_CANDIDATES);
+    scored.into_iter().map(|(_, path)| path.clone()).collect()
+}
+
+/// Filters command / skill names through the subsequence matcher: matched
+/// names only, best score first (ties break alphabetically).
+#[must_use]
+pub fn filter_commands(names: &[String], query: &str) -> Vec<String> {
+    let mut scored: Vec<(i64, &String)> = names
+        .iter()
+        .filter_map(|name| {
+            let score = fuzzy_score(name, query);
+            score.map(|score| (score, name))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+    scored.into_iter().map(|(_, name)| name.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_at_query_trigger_boundaries() {
+        // The trigger fires only for an @ token at line head or after
+        // whitespace (contract 142): mid-word @ stays literal text.
+        assert_eq!(at_query("@Re").as_deref(), Some("Re"));
+        assert_eq!(at_query("see @rea").as_deref(), Some("rea"));
+        assert_eq!(at_query("src/@na").as_deref(), None);
+        assert_eq!(at_query("plain"), None);
+        assert_eq!(at_query("@").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_at_query_multibyte_boundary_safe() {
+        // A multi-byte whitespace character (CJK full-width space) before the
+        // @ token must slice on a CHAR boundary — byte+1 would panic
+        // (contract 142 review fix; this is the IME path).
+        assert_eq!(
+            at_query("\u{4f60}\u{597d}\u{3000}@rea").as_deref(),
+            Some("rea"),
+            "full-width space then @token"
+        );
+        assert_eq!(at_query("a\u{00a0}@x").as_deref(), Some("x"), "NBSP");
+        assert_eq!(at_query("\u{3000}").as_deref(), None);
+    }
+
+    #[test]
+    fn test_slash_query_hides_after_space() {
+        // The name field ends at the first space (contract 142): the menu
+        // hides once the operator starts typing arguments.
+        assert_eq!(slash_query("/").as_deref(), Some(""));
+        assert_eq!(slash_query("/cmp").as_deref(), Some("cmp"));
+        assert_eq!(slash_query("/model x"), None);
+        assert_eq!(slash_query("say /hi"), None);
+    }
+
+    #[test]
+    fn test_fuzzy_subsequence_scores() {
+        // Subsequence matching with word-boundary weighting (contract 142):
+        // `dep` hits deploy via three consecutive characters, outranking
+        // deep where the p lands one gap later.
+        assert_eq!(fuzzy_score("deploy", "deploy"), Some(-35));
+        assert!(fuzzy_score("deploy", "dep").is_some());
+        assert_eq!(fuzzy_score("deploy", "xyz"), None);
+        let ranked = filter_commands(&["deep".to_owned(), "deploy".to_owned()], "dep");
+        assert_eq!(ranked.first().map(String::as_str), Some("deploy"));
+        assert_eq!(filter_commands(&["help".to_owned()], "").len(), 1);
+    }
+
+    #[test]
+    fn test_score_path_table() {
+        // The reference score table (contract 142): exact name > prefix >
+        // substring > full-path, directory bonus additive.
+        assert_eq!(score_path("main.rs", "main.rs"), 100);
+        assert_eq!(score_path("main.rs", "main"), 80);
+        assert_eq!(score_path("my_main_helper.rs", "main"), 50);
+        assert_eq!(score_path("src/lib/main.rs", "lib/main"), 30);
+        assert_eq!(score_path("src/", ""), 1, "empty query matches neutrally");
+        // A scanned directory entry carries the trailing slash, so its
+        // full-path branch matches its own prefix query plus the dir bonus.
+        // A scanned directory entry carries the trailing slash, so its
+        // file-name slot is empty and the match lands on the full-path
+        // branch plus the dir bonus.
+        assert_eq!(score_path("src/", "src"), 40);
+        assert_eq!(score_path("src", "src/"), 0, "no path ends before a /");
+        assert_eq!(score_path("README.md", "zzz"), 0);
+    }
+
+    #[test]
+    fn test_rank_files_order_and_cap() {
+        // Ranking is best-first and capped (contract 142): exact name beats
+        // prefix beats substring, and the list never exceeds 20 entries.
+        let paths: Vec<String> = [
+            "my_main_helper.rs",
+            "main.rs.bak",
+            "main.rs",
+            "docs/main.md",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let ranked = rank_files(&paths, "main");
+        // Scores: "main" is the FILE-NAME PREFIX of main.rs / main.rs.bak /
+        // docs/main.md alike (80 — exact equality would need a bare
+        // `main`), so those three tie and break alphabetically;
+        // my_main_helper.rs only contains (50).
+        assert_eq!(
+            ranked,
+            vec![
+                "docs/main.md".to_owned(),
+                "main.rs".to_owned(),
+                "main.rs.bak".to_owned(),
+                "my_main_helper.rs".to_owned(),
+            ]
+        );
+        let many: Vec<String> = (0..50).map(|i| format!("file{i}.rs")).collect();
+        assert_eq!(rank_files(&many, "file").len(), MAX_FILE_CANDIDATES);
+    }
+
+    #[test]
+    fn test_completion_state_wraps() {
+        // The selection cursor wraps in both directions (contract 142 key
+        // semantics: Up/Down loop with wraparound).
+        let mut state = CompletionState::new(vec![
+            CompletionItem {
+                label: "/status".to_owned(),
+                description: String::new(),
+            },
+            CompletionItem {
+                label: "/help".to_owned(),
+                description: String::new(),
+            },
+        ]);
+        state.move_down();
+        assert_eq!(state.selected_label(), Some("/help"));
+        state.move_down();
+        assert_eq!(state.selected_label(), Some("/status"), "wraps to top");
+        state.move_up();
+        assert_eq!(state.selected_label(), Some("/help"), "wraps to bottom");
+        let mut empty = CompletionState::default();
+        empty.move_down();
+        assert!(empty.is_empty());
+    }
+}

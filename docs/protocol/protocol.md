@@ -60,6 +60,7 @@
 | `reasoning_delta` | `text` | 思维链增量（思考模式；持久化用于回放；TUI 以 dim 时间线块渲染，不并入正文） |
 | `tool_call` | `call_id`, `tool_name`, `arguments` | 模型请求工具调用 |
 | `tool_result` | `call_id`, `ok`, `budget_kind`, `reference` | 工具结果 |
+| `bash_exec` | `command`, `output`, `exit_code`, `excluded`, `timed_out` | 用户 `!` 直执行终态（不经审批/沙箱；`exit_code: null` 且 `timed_out` 区分超时与取消；`excluded` 的输出不进入模型上下文重建；命令与终态入审计投影） |
 | `error` | `kind`, `message` | 中断 / 故障 |
 
 `agent.cancel` 之后：

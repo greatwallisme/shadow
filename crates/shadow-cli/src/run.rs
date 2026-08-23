@@ -340,10 +340,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 messages.push(shadow_provider::ChatMessage::text("user", text));
             }
             EventKind::Steer { instruction } => {
-                // A steering instruction was injected as a `[system
-                // instruction]` user message; the event reconstructs it so a
-                // resumed session's wire prefix matches (contract 044).
-                flush_assistant(
+                reconstruct_steer(
                     &mut messages,
                     &mut assistant_text,
                     &mut tool_calls,
@@ -351,56 +348,54 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     &mut has_tools,
                     &mut reasoning,
                     &resolved,
+                    instruction,
                 );
-                messages.push(shadow_provider::ChatMessage::text(
-                    "user",
-                    format!("[system instruction] {instruction}"),
-                ));
             }
-            EventKind::TextDelta { text, .. } => {
-                if !text.is_empty() {
-                    assistant_text.push_str(text);
-                    has_assistant = true;
-                }
+            EventKind::BashExec {
+                command,
+                output,
+                exit_code,
+                excluded,
+                timed_out,
+            } => reconstruct_bash_exec(
+                &mut messages,
+                &mut assistant_text,
+                &mut tool_calls,
+                &mut has_assistant,
+                &mut has_tools,
+                &mut reasoning,
+                &resolved,
+                command,
+                output,
+                *exit_code,
+                *excluded,
+                *timed_out,
+            ),
+            EventKind::TextDelta { text, .. } if !text.is_empty() => {
+                assistant_text.push_str(text);
+                has_assistant = true;
             }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
                 arguments,
             } => {
-                tool_calls.push(shadow_provider::ToolCall {
-                    id: call_id.clone(),
-                    r#type: "function".to_owned(),
-                    function: shadow_provider::ToolCallFunction {
-                        name: tool_name.clone(),
-                        arguments: arguments.to_string(),
-                    },
-                });
+                push_tool_call(&mut tool_calls, call_id, tool_name, arguments);
                 has_tools = true;
             }
             EventKind::ToolResult {
                 call_id, reference, ..
-            } => {
-                flush_assistant(
-                    &mut messages,
-                    &mut assistant_text,
-                    &mut tool_calls,
-                    &mut has_assistant,
-                    &mut has_tools,
-                    &mut reasoning,
-                    &resolved,
-                );
-                let text = match reference {
-                    shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
-                    shadow_protocol::ToolResultRef::Spilled { path } => {
-                        format!("[result spilled to {path}]")
-                    }
-                };
-                messages.push(shadow_provider::ChatMessage::tool_result(
-                    call_id.clone(),
-                    text,
-                ));
-            }
+            } => reconstruct_tool_result(
+                &mut messages,
+                &mut assistant_text,
+                &mut tool_calls,
+                &mut has_assistant,
+                &mut has_tools,
+                &mut reasoning,
+                &resolved,
+                call_id,
+                reference,
+            ),
             _ => {}
         }
     }
@@ -423,6 +418,163 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         "reconstructed messages must pair every assistant tool call with its results"
     );
     messages
+}
+
+/// The user-role replay text of one `!` direct exec (contract 141): a Ran
+/// header, the fenced captured output and the terminal-status footnote — the
+/// shape the reference implementations inject, so the model can tell a user
+/// run apart from its own tool rounds and cite the output it sees. The fence
+/// widens to four backticks when the output itself contains a fence, so the
+/// captured text cannot break out of the quoted block. Shared by the live
+/// injection path (interactive) and the reconstruction path (resume) so the
+/// two wire shapes stay byte-identical.
+pub(crate) fn bash_exec_replay_text(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    timed_out: bool,
+) -> String {
+    let status = match (exit_code, timed_out) {
+        (Some(code), _) => format!("(exit code {code})"),
+        (None, true) => "(timed out)".to_owned(),
+        (None, false) => "(cancelled)".to_owned(),
+    };
+    let fence = if output.contains("```") {
+        "````"
+    } else {
+        "```"
+    };
+    format!("Ran `{command}`\n{fence}\n{output}\n{fence}\n{status}")
+}
+
+/// Appends one model-requested invocation to the pending assistant segment
+/// (contract 002 tool loop): the OpenAI-compatible wire shape is pinned here
+/// so the announcement cannot drift from what the adapters translate.
+fn push_tool_call(
+    tool_calls: &mut Vec<shadow_provider::ToolCall>,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) {
+    tool_calls.push(shadow_provider::ToolCall {
+        id: call_id.to_owned(),
+        r#type: "function".to_owned(),
+        function: shadow_provider::ToolCallFunction {
+            name: tool_name.to_owned(),
+            arguments: arguments.to_string(),
+        },
+    });
+}
+
+/// Folds one `Steer` event into the reconstruction (contract 044): the
+/// steering instruction was injected live as a `[system instruction]` user
+/// message; rebuilding it keeps the resumed session's wire prefix identical.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
+)]
+fn reconstruct_steer(
+    messages: &mut Vec<shadow_provider::ChatMessage>,
+    assistant_text: &mut String,
+    tool_calls: &mut Vec<shadow_provider::ToolCall>,
+    has_assistant: &mut bool,
+    has_tools: &mut bool,
+    reasoning: &mut String,
+    resolved: &std::collections::HashSet<String>,
+    instruction: &str,
+) {
+    flush_assistant(
+        messages,
+        assistant_text,
+        tool_calls,
+        has_assistant,
+        has_tools,
+        reasoning,
+        resolved,
+    );
+    messages.push(shadow_provider::ChatMessage::text(
+        "user",
+        format!("[system instruction] {instruction}"),
+    ));
+}
+
+/// Folds one `ToolResult` event into the reconstruction (contract 002 tool
+/// loop): the pending assistant segment flushes first, then the tool message
+/// answers the call — a spilled result keeps its `file://` pointer instead of
+/// re-reading the file.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
+)]
+fn reconstruct_tool_result(
+    messages: &mut Vec<shadow_provider::ChatMessage>,
+    assistant_text: &mut String,
+    tool_calls: &mut Vec<shadow_provider::ToolCall>,
+    has_assistant: &mut bool,
+    has_tools: &mut bool,
+    reasoning: &mut String,
+    resolved: &std::collections::HashSet<String>,
+    call_id: &str,
+    reference: &shadow_protocol::ToolResultRef,
+) {
+    flush_assistant(
+        messages,
+        assistant_text,
+        tool_calls,
+        has_assistant,
+        has_tools,
+        reasoning,
+        resolved,
+    );
+    let text = match reference {
+        shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
+        shadow_protocol::ToolResultRef::Spilled { path } => {
+            format!("[result spilled to {path}]")
+        }
+    };
+    messages.push(shadow_provider::ChatMessage::tool_result(
+        call_id.to_owned(),
+        text,
+    ));
+}
+
+/// Folds one `BashExec` event into the reconstruction buffers (contract
+/// 141): the pending assistant segment flushes first (a user-role insertion
+/// point), then the replay message — unless the run was `!!`, whose output
+/// never enters the model context on any reconstruction path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
+)]
+fn reconstruct_bash_exec(
+    messages: &mut Vec<shadow_provider::ChatMessage>,
+    assistant_text: &mut String,
+    tool_calls: &mut Vec<shadow_provider::ToolCall>,
+    has_assistant: &mut bool,
+    has_tools: &mut bool,
+    reasoning: &mut String,
+    resolved: &std::collections::HashSet<String>,
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    excluded: bool,
+    timed_out: bool,
+) {
+    flush_assistant(
+        messages,
+        assistant_text,
+        tool_calls,
+        has_assistant,
+        has_tools,
+        reasoning,
+        resolved,
+    );
+    if !excluded {
+        messages.push(shadow_provider::ChatMessage::text(
+            "user",
+            bash_exec_replay_text(command, output, exit_code, timed_out),
+        ));
+    }
 }
 
 /// The workspace guard suite's re-entry into the production reconstruction
@@ -1325,6 +1477,79 @@ mod tests {
             assistant.reasoning_content.as_deref(),
             Some("think more"),
             "the replay field is rebuilt from persisted deltas"
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_maps_bash_exec_to_user_text() {
+        // A `!` direct exec replays as a user-role text message (contract
+        // 141): Ran header, fenced output, exit footnote — so the resumed
+        // session's next turn sees what the operator ran.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::BashExec {
+                    command: "echo hello".to_owned(),
+                    output: "hello\n".to_owned(),
+                    exit_code: Some(0),
+                    excluded: false,
+                    timed_out: false,
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        let replay = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_deref().unwrap_or_default())
+            .find(|text| text.contains("Ran `echo hello`"))
+            .expect("the bash exec replays as a user message");
+        assert!(
+            replay.contains("```\nhello"),
+            "the output is fenced inside the replay: {replay}"
+        );
+        assert!(replay.ends_with("(exit code 0)"), "exit footnote: {replay}");
+    }
+
+    #[test]
+    fn test_reconstruct_skips_excluded_bash_exec() {
+        // The `!!` variant never enters the reconstruction product (contract
+        // 141 excluded-output invariant): it stays an operator-only record.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::BashExec {
+                    command: "echo quiet".to_owned(),
+                    output: "quiet\n".to_owned(),
+                    exit_code: Some(0),
+                    excluded: true,
+                    timed_out: false,
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert!(
+            !messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("echo quiet") || text.contains("quiet"))),
+            "the excluded run's text is absent from every message"
         );
     }
 

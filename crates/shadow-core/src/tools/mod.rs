@@ -264,6 +264,12 @@ pub struct ToolContext {
     pub bash_command_prefix: Option<String>,
 }
 
+/// The default per-call execution timeout (30 s): shared by
+/// [`ToolContext::new`] and the interactive `!` direct-exec path (contract
+/// 141) so both faces bound a command alike instead of growing a second
+/// literal that drifts from the tool budget.
+pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One cached SSH session slot (contract 124): the `Arc` keeps the slot
 /// shareable across `ToolContext` clones (subagent contexts reuse the
 /// session); the `Mutex` guards the lazy one-time dial; the inner
@@ -280,7 +286,7 @@ impl ToolContext {
             permission: None,
             sandbox: None,
             subagent: None,
-            timeout: std::time::Duration::from_secs(30),
+            timeout: DEFAULT_EXEC_TIMEOUT,
             ssh: None,
             ssh_session: None,
             bash_command_prefix: None,

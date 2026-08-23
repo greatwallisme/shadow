@@ -104,6 +104,29 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
         EventKind::SubagentStop { subagent_id, ok } => {
             format!("subagent_stop {subagent_id} ok={ok}")
         }
+        EventKind::BashExec {
+            command,
+            exit_code,
+            excluded,
+            timed_out,
+            ..
+        } => {
+            // The one ungated execution face must be auditable: the command
+            // (sanitized) and the terminal state go in; the output never
+            // does (contract 141, 2026-08-22 revision).
+            let status = match (exit_code, timed_out) {
+                (Some(code), _) => format!("exit {code}"),
+                (None, true) => "timeout".to_owned(),
+                (None, false) => "cancelled".to_owned(),
+            };
+            let excluded_mark = if *excluded { " excluded" } else { "" };
+            format!(
+                "bash_exec{}: {} -> {}",
+                excluded_mark,
+                sanitize_text(command),
+                status
+            )
+        }
         _ => String::new(),
     };
     Some(AuditRecord {

@@ -33,12 +33,16 @@ flag）按合约 034 走版本化迁移：冻结快照 v1→v2 + changelog 登�
 ## 边界
 
 ### 允许修改
-- crates/shadow-cli/src/lib.rs（Command::Config 加 init flag、config_cmd 分派、样例常量与写入逻辑）
-- crates/shadow-cli/tests/cli_contract.rs（live_surface v2 同步）
-- crates/shadow-cli/tests/config_init.rs（新集成测试文件）
-- crates/shadow-contract/src/cli.rs（冻结快照 v2）
-- crates/shadow-contract/src/versioning.rs（changelog 登记）
-- specs/shadow-134-*.spec.md（本合约自身）
+<!-- 路径必须为纯 glob（边界校验器逐行匹配）。范围说明：lib.rs 限 Command::Config 的
+init flag、config_cmd 分派、样例常量与写入逻辑；cli_contract.rs 限 live_surface v2 同步；
+config_init.rs 为新集成测试文件；shadow-contract 两文件限冻结快照 v2 与 changelog 登记；
+末项为本合约自身 -->
+- crates/shadow-cli/src/lib.rs
+- crates/shadow-cli/tests/cli_contract.rs
+- crates/shadow-cli/tests/config_init.rs
+- crates/shadow-contract/src/cli.rs
+- crates/shadow-contract/src/versioning.rs
+- specs/shadow-134-*.spec.md
 
 ### 禁止做
 - 不允许改其余命令的 flags/语义（run/rpc/serve/doctor/reload 冻结不动）

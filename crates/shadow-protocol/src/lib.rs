@@ -17,7 +17,7 @@ pub mod http;
 pub mod redact;
 pub mod session;
 
-pub use event::{Event, EventKind, ToolResultRef};
+pub use event::{Event, EventKind, TRUNCATION_MARKER, ToolResultRef};
 pub use hashing::fnv1a;
 pub use redact::{REDACTED, redact_tree};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};
@@ -26,7 +26,7 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 ///
 /// Bump whenever the on-disk schema changes and add a migration function in
 /// `shadow-rollout` (HLD §2.5).
-pub const CURRENT_SESSION_VERSION: u32 = 2;
+pub const CURRENT_SESSION_VERSION: u32 = 3;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

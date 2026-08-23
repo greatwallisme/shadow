@@ -520,6 +520,21 @@ impl AgentLoop {
         Ok(())
     }
 
+    /// Injects a `!` direct-exec replay (contract 141) into the live message
+    /// store — the live-path mirror of `reconstruct_messages`' `BashExec`
+    /// arm, so a resumed session replays byte-identically. NOT prompt
+    /// submission: the text backfills context for an event that is already
+    /// persisted, so the single-prompt-entry invariant (contract 076) is
+    /// untouched — no `UserPrompt` event is produced and no store append
+    /// happens here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
+    pub fn inject_replay(&mut self, replay: &str) -> Result<(), LoopError> {
+        self.inject(replay)
+    }
+
     /// Requests cancellation; the current turn aborts at the next checkpoint.
     /// Each cancel advances the epoch so a later `reset` can never undo a
     /// cancel the in-flight turn has not observed yet.

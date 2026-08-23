@@ -224,13 +224,16 @@ fn test_upstream_regression_fails() {
 
 #[test]
 fn test_session_version_two_registered_and_v1_loads() {
-    // Contract 137: the session surface is at v2 (additive reasoning_delta
-    // event kind); a v1 header still loads and migrates with an identity
-    // step, and the changelog registers the shipped extension.
-    assert_eq!(CURRENT_SESSION_VERSION, 2);
-    assert_eq!(
-        shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        2
+    // Contract 137: the v2 session extension (additive reasoning_delta event
+    // kind) is registered in the shipped changelog; a v1 header still loads
+    // and migrates forward through the additive identity steps with its
+    // header content preserved.
+    let log = shadow_contract::shipped_changelog();
+    assert!(
+        log.steps()
+            .iter()
+            .any(|step| { step.change.surface == Surface::Session && step.change.version == 2 }),
+        "the session v2 extension is registered"
     );
     let v1 = json!({
         "format": "shadow-session",
@@ -242,7 +245,36 @@ fn test_session_version_two_registered_and_v1_loads() {
     })
     .to_string();
     let migrated = migrate_header(&v1).expect("v1 header migrates");
-    assert_eq!(migrated.applied, vec![2], "only the v1->v2 step applies");
-    assert_eq!(migrated.header["version"], 2);
+    assert_eq!(
+        migrated.applied.first(),
+        Some(&2),
+        "the v1->v2 additive step applies first"
+    );
+    assert_eq!(migrated.header["model"], "m", "header content is preserved");
+}
+
+#[test]
+fn test_session_version_three_registered_and_v2_loads() {
+    // Contract 141: the session surface is at v3 (additive bash_exec event
+    // kind); a v2 header still loads and migrates with an identity step, and
+    // the changelog registers the shipped extension. Versions are pinned to
+    // literals: this IS the v2->v3 step.
+    assert_eq!(CURRENT_SESSION_VERSION, 3);
+    assert_eq!(
+        shadow_contract::shipped_changelog().latest_version(Surface::Session),
+        3
+    );
+    let v2 = json!({
+        "format": "shadow-session",
+        "version": 2,
+        "session_id": "s",
+        "created_at": "2026-01-01T00:00:00Z",
+        "parent_id": null,
+        "model": "m"
+    })
+    .to_string();
+    let migrated = migrate_header(&v2).expect("v2 header migrates");
+    assert_eq!(migrated.applied, vec![3], "only the v2->v3 step applies");
+    assert_eq!(migrated.header["version"], 3);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }

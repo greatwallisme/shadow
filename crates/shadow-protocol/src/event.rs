@@ -8,6 +8,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// The truncation marker appended to subprocess output when the shared byte
+/// cap latched (contract 122 collection): one literal for every surface —
+/// the collector that stamps it, the reconstruct layer that replays it and
+/// the TUI status row that annotates it (contract 141) — so they cannot drift.
+pub const TRUNCATION_MARKER: &str = "[output truncated at 64 KiB]";
+
 /// A single event in the session stream.
 ///
 /// One JSON object per line in a `.jsonl` session file; also the unit streamed
@@ -73,6 +79,31 @@ pub enum EventKind {
     /// (contract 044): recorded so a resumed session can reconstruct the
     /// `[system instruction]` message it produced.
     Steer { instruction: String },
+    /// A user-typed `!` direct shell execution reached its terminal state
+    /// (contract 141). The command ran outside the permission gate and the
+    /// sandbox — user explicit input is the authorization — and is recorded
+    /// once at completion. `exit_code` is `None` when the run never reached a
+    /// natural end: `timed_out: true` marks an execution-timeout kill,
+    /// `timed_out: false` a user cancellation (Esc / Ctrl-C killed the
+    /// process group) — the two non-zero terminal states must stay
+    /// distinguishable. `excluded` marks the `!!` variant whose output never
+    /// enters the model context on reconstruction; the run is still rendered
+    /// and persisted for the operator.
+    BashExec {
+        /// The executed command, without the leading `!` / `!!`.
+        command: String,
+        /// Captured combined output, bounded by the shared byte cap
+        /// (head preserved; [`TRUNCATION_MARKER`] stamped when the cap
+        /// latched — the tool collection semantics, reused verbatim).
+        output: String,
+        /// The shell's exit code; `None` when cancelled or timed out.
+        exit_code: Option<i32>,
+        /// True for the `!!` exclude-from-context variant.
+        excluded: bool,
+        /// True when the run was killed at the execution-timeout deadline
+        /// (as opposed to a user cancellation, also `exit_code: None`).
+        timed_out: bool,
+    },
     /// A compaction round (reason ∈ threshold/session_memory/manual/time).
     Compaction {
         reason: String,
@@ -114,6 +145,7 @@ impl EventKind {
             Self::PermissionDenied { .. } => "permission_denied",
             Self::UserPrompt { .. } => "user_prompt",
             Self::Steer { .. } => "steer",
+            Self::BashExec { .. } => "bash_exec",
             Self::Compaction { .. } => "compaction",
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::SubagentStart { .. } => "subagent_start",
@@ -157,6 +189,10 @@ impl EventKind {
                 | Self::Error { .. }
                 | Self::SubagentStart { .. }
                 | Self::SubagentStop { .. }
+                // The one execution face that runs outside the permission
+                // gate and the sandbox must not be an audit blind spot
+                // (contract 141, 2026-08-22 revision).
+                | Self::BashExec { .. }
         )
     }
 }

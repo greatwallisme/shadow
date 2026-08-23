@@ -509,6 +509,33 @@ fn word_wrap_rows<'a>(segments: impl IntoIterator<Item = &'a str>, max_cells: us
     rows.max(1)
 }
 
+/// The row texts of one `!` direct-exec block (contract 141): the
+/// `$ command` head, the captured output body, and the terminal status row
+/// (`exit N` / `cancelled`, suffixed when the shared truncation marker is
+/// present). Shared by the height estimator and the styled renderer so the
+/// two cannot drift (contract 140 single-source discipline).
+pub(crate) fn bash_exec_row_texts(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    timed_out: bool,
+) -> Vec<String> {
+    let mut rows = vec![format!("$ {command}")];
+    if !output.is_empty() {
+        rows.extend(output.split('\n').map(str::to_owned));
+    }
+    let mut status = match (exit_code, timed_out) {
+        (Some(code), _) => format!("exit {code}"),
+        (None, true) => "timeout".to_owned(),
+        (None, false) => "cancelled".to_owned(),
+    };
+    if output.contains(shadow_protocol::TRUNCATION_MARKER) {
+        status.push_str(" (truncated)");
+    }
+    rows.push(status);
+    rows
+}
+
 /// One message/notice block in the render timeline (contract 131).
 ///
 /// The timeline replaces the flat text+notices stream as the render source:
@@ -543,12 +570,58 @@ pub enum TimelineBlock {
     },
     /// A severity-carrying status notice.
     Notice { level: NoticeLevel, message: String },
+    /// One `!` direct-exec block (contract 141): the `$ command` head line,
+    /// the captured output body, and a terminal status row (`exit N` /
+    /// `cancelled`). An excluded (`!!`) run renders with the dim palette so
+    /// it stays visually distinct from context-injected runs. The event is
+    /// terminal-state only — the block is never streamed into, so its cached
+    /// rows seed once and stay valid for the block's lifetime (contract 071
+    /// cache discipline).
+    BashExec {
+        /// The executed command without its prefix.
+        command: String,
+        /// Captured combined output (bounded by the shared cap, head
+        /// preserved).
+        output: String,
+        /// The shell exit code; `None` when cancelled or timed out.
+        exit_code: Option<i32>,
+        /// True when the run was `!!` (excluded from the model context).
+        excluded: bool,
+        /// True when the run was killed at the execution-timeout deadline
+        /// (renders `timeout` instead of `cancelled`).
+        timed_out: bool,
+        /// Cached [`bash_exec_row_texts`] rows: seeded once per block and
+        /// shared by the height estimator and the styled renderer (contract
+        /// 140 single-source discipline).
+        rows: std::sync::OnceLock<Vec<String>>,
+    },
 }
 
 /// Maximum number of timeline blocks kept (mirrors the notice cap, contract
 /// 052): oldest blocks are evicted so memory stays linear over a long
 /// session.
 const MAX_TIMELINE_BLOCKS: usize = 200;
+
+/// Candidate rows shown at once in the completion menu (contract 142
+/// decision: maxVisible = 5).
+pub const COMPLETION_MAX_VISIBLE: usize = 5;
+
+/// The completion menu's overlay width cap in columns (contract 142): wide
+/// enough for `name  description` pairs, narrow enough to stay readable.
+pub const COMPLETION_POPUP_WIDTH: u16 = 48;
+
+/// The first visible candidate index that keeps `selected` on screen: the
+/// window only scrolls once the selection passes the last visible slot.
+fn selected_window_start(selected: usize, visible: usize, total: usize) -> usize {
+    if visible >= total {
+        return 0;
+    }
+    if selected + 1 >= visible {
+        (selected + 1 - visible).min(total - visible)
+    } else {
+        0
+    }
+}
 
 /// Live activity state of the interactive loop (contract 131): driven by the
 /// loop's 100ms tick, not by protocol events (there is no turn-end event).
@@ -652,6 +725,10 @@ pub struct Model {
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
     pub exit_pending: bool,
+    /// The open completion menu (contract 142): candidates and selection are
+    /// injected by the interactive loop — the model carries display state
+    /// only, matching stays pure in [`crate::complete`].
+    pub completion: Option<crate::complete::CompletionState>,
     /// Number of `TurnStarted` events folded (displayed in the stats).
     pub turn_count: u64,
     /// Text deltas of the current run, buffered so they are applied in
@@ -767,6 +844,7 @@ impl Model {
             stats: UiStats::default(),
             help: false,
             exit_pending: false,
+            completion: None,
             turn_count: 0,
             pending_text: Vec::new(),
             follow: true,
@@ -827,6 +905,32 @@ impl Model {
             }
         }
         // New text landed: the wrapped bound must be recomputed (contract 071).
+        self.invalidate_wrapped_height();
+    }
+
+    /// Folds one `BashExec` event into the timeline (contract 141): one
+    /// terminal block per run — `$ command` head, output body, status row.
+    /// The event is the terminal state, so nothing streams into the block
+    /// afterwards and its cached rows stay valid for its lifetime.
+    fn apply_bash_exec(
+        &mut self,
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        excluded: bool,
+        timed_out: bool,
+    ) {
+        self.blocks.push_back(TimelineBlock::BashExec {
+            command,
+            output,
+            exit_code,
+            excluded,
+            timed_out,
+            rows: std::sync::OnceLock::new(),
+        });
+        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+            self.blocks.pop_front();
+        }
         self.invalidate_wrapped_height();
     }
 
@@ -924,6 +1028,13 @@ impl Model {
                 }
                 self.invalidate_wrapped_height();
             }
+            EventKind::BashExec {
+                command,
+                output,
+                exit_code,
+                excluded,
+                timed_out,
+            } => self.apply_bash_exec(command, output, exit_code, excluded, timed_out),
             EventKind::Steer { instruction } => {
                 self.push_notice(Notice::info(format!("Steer: {instruction}")));
             }
@@ -1085,6 +1196,18 @@ impl Model {
                 TimelineBlock::Notice { level, message } => {
                     word_wrap_rows([notice_prefix(*level), message], width)
                 }
+                TimelineBlock::BashExec {
+                    command,
+                    output,
+                    exit_code,
+                    timed_out,
+                    rows,
+                    ..
+                } => rows
+                    .get_or_init(|| bash_exec_row_texts(command, output, *exit_code, *timed_out))
+                    .iter()
+                    .map(|text| word_wrap_rows([text.as_str()], width))
+                    .sum::<usize>(),
             })
             .sum::<usize>();
         // Seed the memo for the next read (single-threaded render model).
@@ -1110,6 +1233,13 @@ impl Model {
         for card in &mut self.tool_cards {
             card.expanded = target;
         }
+    }
+
+    /// Pushes an operator-facing info notice (contract 142): slash-command
+    /// output renders through the notice surface — transient display state,
+    /// never persisted and never sent to the provider.
+    pub fn info_notice(&mut self, message: impl Into<String>) {
+        self.push_notice(Notice::info(message.into()));
     }
 
     fn push_notice(&mut self, notice: Notice) {
@@ -1466,6 +1596,75 @@ impl Renderer {
             frame.render_widget(Paragraph::new(self.help_lines()), help);
         }
         frame.render_widget(Paragraph::new(self.footer_line(model, area.width)), footer);
+        if !short
+            && input_height > 0
+            && let Some(state) = &model.completion
+            && !state.is_empty()
+        {
+            self.draw_completion_overlay(frame, state, input, area);
+        }
+    }
+
+    /// The completion menu overlay (contract 142): anchored just above the
+    /// input line, at most [`COMPLETION_MAX_VISIBLE`] candidate rows plus a
+    /// `(n/total)` footer. The selected row is highlighted and prefixed with
+    /// `→`; the description column renders dim. Drawn last so it floats over
+    /// the content pane without reflowing it.
+    fn draw_completion_overlay(
+        &self,
+        frame: &mut Frame,
+        state: &crate::complete::CompletionState,
+        input: ratatui::layout::Rect,
+        area: ratatui::layout::Rect,
+    ) {
+        use ratatui::widgets::Clear;
+
+        let total = state.items.len();
+        let visible = total.min(COMPLETION_MAX_VISIBLE);
+        let height = u16::try_from(visible + 1).unwrap_or(u16::MAX);
+        let width = area.width.min(COMPLETION_POPUP_WIDTH);
+        let x = input
+            .x
+            .saturating_add(2)
+            .min(area.right().saturating_sub(width));
+        let y = input.y.saturating_sub(height).max(area.y);
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, rect);
+        // Keep the selection inside the window: scroll only once it passes
+        // the last visible slot.
+        let start = selected_window_start(state.selected, visible, total);
+        let mut lines: Vec<Line> = Vec::with_capacity(visible + 1);
+        for index in (start..total).take(visible) {
+            let item = &state.items[index];
+            let is_selected = index == state.selected;
+            let marker = if is_selected { "→ " } else { "  " };
+            let mut spans = vec![self.span(
+                format!("{marker}{}", item.label),
+                is_selected.then_some(self.palette.accent),
+            )];
+            if !item.description.is_empty() {
+                spans.push(self.span("  ", None));
+                spans.push(self.span(item.description.as_str(), Some(self.palette.dim)));
+            }
+            let mut line = Line::from(spans);
+            if is_selected {
+                let style = Style::new().bg(self.palette.user_bg);
+                for span in &mut line.spans {
+                    span.style = span.style.patch(style);
+                }
+            }
+            lines.push(line);
+        }
+        lines.push(Line::from(self.span(
+            format!("({}/{total})", state.selected + 1),
+            Some(self.palette.dim),
+        )));
+        frame.render_widget(Paragraph::new(lines), rect);
     }
 
     /// One-line header: brand + model (provider) on the left, the animated
@@ -1571,6 +1770,23 @@ impl Renderer {
                         self.span(format!("{}{message}", notice_prefix(*level)), color),
                     ));
                 }
+                TimelineBlock::BashExec {
+                    command,
+                    output,
+                    exit_code,
+                    excluded,
+                    timed_out,
+                    rows,
+                } => {
+                    let row_texts = rows.get_or_init(|| {
+                        bash_exec_row_texts(command, output, *exit_code, *timed_out)
+                    });
+                    lines.extend(
+                        row_texts
+                            .iter()
+                            .map(|text| self.bash_exec_row_line(text, *excluded)),
+                    );
+                }
             }
         }
         lines
@@ -1581,6 +1797,15 @@ impl Renderer {
     /// cached row texts (contract 140).
     fn reasoning_row_line<'a>(&self, text: &str) -> Line<'a> {
         Line::from(self.span(text.to_owned(), Some(self.palette.dim)))
+    }
+
+    /// One `!` direct-exec row (contract 141): the block's cached row text
+    /// styled at draw time — `palette.dim` when the run is `!!` so an
+    /// excluded block reads differently from a context-injected one, default
+    /// otherwise.
+    fn bash_exec_row_line<'a>(&self, text: &str, excluded: bool) -> Line<'a> {
+        let color = excluded.then_some(self.palette.dim);
+        Line::from(self.span(text.to_owned(), color))
     }
 
     /// Tool cards: three-state status marker (`●` pending / `✓` ok / `✗`
@@ -1776,10 +2001,11 @@ mod tests {
     use shadow_protocol::Event;
 
     use super::{
-        Activity, Model, Palette, Renderer, TimelineBlock, caret_position, reasoning_row_texts,
-        wrap_cells,
+        Activity, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts, caret_position,
+        preview_ts, reasoning_row_texts, wrap_cells,
     };
     use crate::env::ColorMode;
+    use shadow_protocol::EventKind;
 
     const MOCK_TS: &str = "2026-01-01T00:00:00Z";
 
@@ -2510,6 +2736,147 @@ mod tests {
             plain.spans[0].style.fg, None,
             "no-color mode drops the tint"
         );
+    }
+
+    // --- Contract 141: `!` direct-exec block rendering ---
+
+    fn bash_exec(seq: u64, json_tail: &str) -> Event {
+        event(seq, &format!(r#"{{"type":"bash_exec"{json_tail}}}"#))
+    }
+
+    #[test]
+    fn test_tui_renders_bash_exec_block() {
+        // A `!` direct exec lands as its own terminal block (contract 141):
+        // `$ command` head, captured output body, `exit N` status row — and
+        // the rows count into the wrapped scroll bound.
+        let mut model = Model::new();
+        model.apply(event(1, r#"{"type":"user_prompt","text":"run something"}"#));
+        model.apply(bash_exec(
+            2,
+            r#","command":"echo hello","output":"hello","exit_code":0,"excluded":false,"timed_out":false"#,
+        ));
+        let lines = render_lines(&mut model, 60, 20);
+        let content = text_content(&lines);
+        assert!(content.contains("$ echo hello"), "head row: {content}");
+        assert!(content.contains("hello"), "output body: {content}");
+        assert!(content.contains("exit 0"), "status row: {content}");
+        assert!(
+            model.wrapped_height() >= 4,
+            "head + body + status count into the scroll bound ({} rows)",
+            model.wrapped_height()
+        );
+    }
+
+    #[test]
+    fn test_tui_bash_exec_wire_roundtrip_byte_equal() {
+        // Applying the deserialized wire event renders byte-equal to
+        // constructing the same event directly (contract 141 wire shape).
+        let wire = bash_exec(
+            1,
+            r#","command":"git status","output":"clean","exit_code":0,"excluded":false,"timed_out":false"#,
+        );
+        let mut from_wire = Model::new();
+        from_wire.apply(wire.clone());
+        let mut direct = Model::new();
+        let direct_event = Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::BashExec {
+                command: "git status".to_owned(),
+                output: "clean".to_owned(),
+                exit_code: Some(0),
+                excluded: false,
+                timed_out: false,
+            },
+        };
+        let expected_kind = direct_event.kind.clone();
+        direct.apply(direct_event);
+        // Data-level roundtrip first: the wire JSON deserializes into exactly
+        // the constructed variant.
+        assert_eq!(wire.kind, expected_kind);
+        assert_eq!(
+            render_lines(&mut from_wire, 60, 12),
+            render_lines(&mut direct, 60, 12),
+            "wire replay and direct construction render identically"
+        );
+    }
+
+    #[test]
+    fn test_tui_excluded_bash_exec_dim_styled() {
+        // The `!!` variant styles its rows with palette.dim so an excluded
+        // block reads differently from a context-injected one; no-color mode
+        // degrades cleanly (contract 141).
+        let excluded_row = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .bash_exec_row_line("$ echo quiet", true);
+        assert_eq!(
+            excluded_row.spans[0].style.fg,
+            Some(Color::DarkGray),
+            "palette.dim foreground for the excluded variant"
+        );
+        let injected_row = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .bash_exec_row_line("$ echo hello", false);
+        assert_eq!(injected_row.spans[0].style.fg, None, "default styling");
+        let plain = Renderer::new(Palette::default(), ColorMode::None)
+            .bash_exec_row_line("$ echo quiet", true);
+        assert_eq!(plain.spans[0].style.fg, None, "no-color drops the tint");
+    }
+
+    #[test]
+    fn test_bash_exec_row_texts_status_shapes() {
+        // The shared row texts (contract 141): head, body, and a status row
+        // that annotates truncation and cancellation.
+        let truncated = bash_exec_row_texts(
+            "seq 30000",
+            &format!("1\n2\n{}", shadow_protocol::TRUNCATION_MARKER),
+            Some(0),
+            false,
+        );
+        assert_eq!(truncated.first().map(String::as_str), Some("$ seq 30000"));
+        let status = truncated.last().map(String::as_str).expect("status row");
+        assert!(
+            status.contains("exit 0") && status.contains("truncated"),
+            "{status}"
+        );
+        let cancelled = bash_exec_row_texts("sleep 30", "", None, false);
+        let killed = bash_exec_row_texts("make build", "", None, true);
+        assert_eq!(
+            killed.last().map(String::as_str),
+            Some("timeout"),
+            "timeout kill renders timeout, not cancelled"
+        );
+        assert_eq!(cancelled.last().map(String::as_str), Some("cancelled"));
+        assert_eq!(cancelled.len(), 2, "empty output adds no body rows");
+    }
+
+    #[test]
+    fn test_tui_draws_completion_overlay() {
+        // The menu overlays above the input: the selected row carries the `→`
+        // marker and the footer shows the (n/total) counter (contract 142).
+        let mut model = Model::new();
+        model.completion = Some(crate::complete::CompletionState::new(vec![
+            crate::complete::CompletionItem {
+                label: "/status".to_owned(),
+                description: "session status".to_owned(),
+            },
+            crate::complete::CompletionItem {
+                label: "/help".to_owned(),
+                description: String::new(),
+            },
+        ]));
+        let lines = render_lines(&mut model, 60, 20);
+        let content = text_content(&lines);
+        assert!(
+            content.contains("→ /status"),
+            "selected row marked: {content}"
+        );
+        assert!(content.contains("/help"), "other rows listed: {content}");
+        assert!(content.contains("(1/2)"), "counter footer: {content}");
+        // A closed menu renders nothing extra.
+        let mut closed = Model::new();
+        closed.completion = None;
+        let baseline = text_content(&render_lines(&mut closed, 60, 20));
+        assert!(!baseline.contains("(1/2)"), "closed menu hides the overlay");
     }
 
     #[test]

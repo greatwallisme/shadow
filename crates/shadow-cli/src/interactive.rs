@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use shadow_core::agent::AgentLoop;
+use shadow_core::agent::{AgentLoop, Clock, SystemClock};
 use shadow_core::tooling::builtin_registry;
+use shadow_core::tooling::run_shell_direct;
 use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
     probe_keyboard_enhancement,
@@ -163,6 +164,7 @@ async fn run_tui(
         || {},
     ));
     let store = session_id.as_ref().map(|_| crate::run::session_store());
+    let skills = discover_skills();
     let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()));
     let result = event_loop(
         terminal,
@@ -174,6 +176,7 @@ async fn run_tui(
         session_id,
         mode,
         &branch,
+        skills,
     )
     .await;
     let _ = guard.restore();
@@ -309,7 +312,7 @@ pub(crate) fn persist_failed_turn(
 )]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch) into one select loop; grouping them would hide the wiring"
+    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch, skills) into one select loop; grouping them would hide the wiring"
 )]
 async fn event_loop(
     terminal: std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>>,
@@ -321,6 +324,7 @@ async fn event_loop(
     mut session_id: Option<String>,
     mode: &str,
     branch: &str,
+    skills: Vec<shadow_skills::Skill>,
 ) -> std::io::Result<()> {
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
@@ -349,6 +353,20 @@ async fn event_loop(
     let mut prompt = String::new();
     let mut router = RouterState::default();
     let mut tokens_out: u64 = 0;
+    // Contract 142 completion wiring: the dispatcher registry plus invocable
+    // skills form the slash candidates; project files are scanned per
+    // keystroke under the entry cap.
+    let dispatcher = shadow_commands::CommandDispatcher::new();
+    let sources = crate::completion::build_sources(
+        &dispatcher.names().map(str::to_owned).collect::<Vec<_>>(),
+        &skills,
+    );
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut menu: Option<(
+        shadow_tui::complete::CompletionState,
+        Vec<crate::completion::ItemKind>,
+    )> = None;
+    let mut exec_counter: u64 = 0;
 
     loop {
         refresh_stats(agent, model, mode, branch, tokens_out);
@@ -357,6 +375,9 @@ async fn event_loop(
         // last typed character would stay invisible until the next event
         // (the "last input hidden until Enter" regression).
         model.prompt.clone_from(&prompt);
+        // The completion menu rides the same sync: the model carries display
+        // state only (contract 142).
+        model.completion = menu.as_ref().map(|(state, _)| state.clone());
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
@@ -379,6 +400,56 @@ async fn event_loop(
                 continue;
             }
         };
+        // Contract 142: with an open menu the navigation keys belong to
+        // completion first — Up/Down move the selection, Tab applies without
+        // submitting, Enter applies and a command selection falls through to
+        // submission on this same key, Esc closes without touching the text.
+        if !router.exit_pending
+            && menu.as_ref().is_some_and(|(state, _)| !state.is_empty())
+            && let Some(nav) = crate::completion::nav_key(&event)
+        {
+            match nav {
+                crate::completion::KeyNav::Up => {
+                    if let Some((state, _)) = menu.as_mut() {
+                        state.move_up();
+                    }
+                    continue;
+                }
+                crate::completion::KeyNav::Down => {
+                    if let Some((state, _)) = menu.as_mut() {
+                        state.move_down();
+                    }
+                    continue;
+                }
+                crate::completion::KeyNav::ApplyTab => {
+                    if let Some((state, kinds)) = &menu {
+                        let _ = crate::completion::apply_selection(&mut prompt, state, kinds);
+                    }
+                    menu = crate::completion::refresh(&prompt, &sources, &cwd);
+                    continue;
+                }
+                crate::completion::KeyNav::ApplyEnter => {
+                    let submits = menu.as_ref().is_some_and(|(state, kinds)| {
+                        matches!(
+                            crate::completion::apply_selection(&mut prompt, state, kinds),
+                            Some(crate::completion::ApplyOutcome::Submit(_))
+                        )
+                    });
+                    if submits {
+                        // Fall through: this same Enter now submits the
+                        // command line through the ordinary path.
+                        menu = None;
+                    } else {
+                        menu = crate::completion::refresh(&prompt, &sources, &cwd);
+                        continue;
+                    }
+                }
+                crate::completion::KeyNav::Close => {
+                    menu = None;
+                    continue;
+                }
+            }
+        }
         // All key routing goes through the pure reducer (contract 131): the
         // loop is a thin shell that executes the returned action.
         let action = key_router(&event, &mut router, false, &prompt);
@@ -390,37 +461,185 @@ async fn event_loop(
             UiAction::Submit(text) => {
                 let text = text.trim().to_owned();
                 prompt.clear();
+                menu = None;
                 if text.is_empty() {
                     continue;
                 }
-                match classify_submit(&text) {
-                    SubmitOutcome::Quit => return Ok(()),
-                    SubmitOutcome::Prompt => {}
-                }
-                // Slash commands route to the command layer (contract 066):
-                // `/compact` drives the compaction path instead of being
-                // injected as a prompt.
-                if text == "/compact" {
-                    match run_compact_command(agent, store.as_ref(), session_id.as_deref()).await {
-                        Ok(outcome) => {
-                            // The compacted continuation writes into the forked
-                            // child: switch the active session pointer so every
-                            // later persistence (prompt, turn batches, failed
-                            // turns, the next fork's parent) lands there
-                            // (contract 073). The switch only happens after the
-                            // events were persisted, so a failure keeps the
-                            // parent active with no half-switched state.
-                            if let Some(child) = outcome.session_id {
-                                session_id = Some(child);
+                match route_submit(&text) {
+                    SubmitRoute::Quit => return Ok(()),
+                    SubmitRoute::Prompt => {}
+                    // Slash commands route to the command layer (contract
+                    // 066): `/compact` drives the compaction path instead of
+                    // being injected as a prompt.
+                    SubmitRoute::Compact => {
+                        match run_compact_command(agent, store.as_ref(), session_id.as_deref())
+                            .await
+                        {
+                            Ok(outcome) => {
+                                // The compacted continuation writes into the forked
+                                // child: switch the active session pointer so every
+                                // later persistence (prompt, turn batches, failed
+                                // turns, the next fork's parent) lands there
+                                // (contract 073). The switch only happens after the
+                                // events were persisted, so a failure keeps the
+                                // parent active with no half-switched state.
+                                if let Some(child) = outcome.session_id {
+                                    session_id = Some(child);
+                                }
+                                for event in outcome.events {
+                                    model.apply(event);
+                                }
+                                model.flush_text();
                             }
-                            for event in outcome.events {
-                                model.apply(event);
-                            }
-                            model.flush_text();
+                            Err(e) => err_out(format!("shadow: {e}")),
                         }
-                        Err(e) => err_out(format!("shadow: {e}")),
+                        continue;
                     }
-                    continue;
+                    // Contract 142: every other slash line dispatches through
+                    // the command registry — built-ins, markdown and Lua
+                    // commands finally serve the interactive loop. Output
+                    // renders as a notice; failures as a visible error. An
+                    // unknown command never leaks to the provider as a prompt.
+                    SubmitRoute::Command(line) => {
+                        match dispatcher.dispatch_line(&line) {
+                            shadow_commands::CommandResult::Output(text) => {
+                                model.info_notice(text);
+                            }
+                            shadow_commands::CommandResult::Error(e) => {
+                                model.apply(transient_error_event("command", &e.to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                    SubmitRoute::Bang { excluded, command } => {
+                        // Contract 141: a `!` line runs locally with user
+                        // explicit input as the authorization — no permission
+                        // gate, no sandbox, and by construction no provider
+                        // round (the run holds no agent handle). One command
+                        // at a time; Esc cancels the process group.
+                        if let Err(message) = start_bang_guard(&command) {
+                            model.apply(bang_rejection_event(&message));
+                            continue;
+                        }
+                        // Direct execs are their own id family (`exec-N`,
+                        // mirroring the `compact-*` precedent): they are not
+                        // model turns, so they neither consume nor fabricate
+                        // turn numbers (contract 141).
+                        let turn_id = format!("exec-{exec_counter}");
+                        exec_counter += 1;
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                        let mut job = tokio::spawn(run_bang_command(
+                            command.clone(),
+                            shadow_core::tools::DEFAULT_EXEC_TIMEOUT,
+                            cancel_rx,
+                        ));
+                        let mut cancel_tx = Some(cancel_tx);
+                        let started = std::time::Instant::now();
+                        let mut ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(100));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        model.activity.running = true;
+                        loop {
+                            model.prompt.clone_from(&prompt);
+                            terminal.draw(|frame| renderer.draw(frame, model))?;
+                            tokio::select! {
+                                result = &mut job => {
+                                    model.activity.running = false;
+                                    // A spawn failure (no POSIX shell on the
+                                    // platform) surfaces as a diagnostic; a
+                                    // join failure means the runtime is going
+                                    // away and the loop ends anyway.
+                                    let event = match result {
+                                        Ok(Ok(bang)) => {
+                                            bash_exec_event(&turn_id, &command, excluded, &bang)
+                                        }
+                                        Ok(Err(spawn_error)) => {
+                                            err_out(format!("shadow: ! failed: {spawn_error}"));
+                                            break;
+                                        }
+                                        // A join failure means the task died
+                                        // mid-run: surface it like a spawn
+                                        // failure instead of fabricating a
+                                        // terminal event that never happened
+                                        // (contract 141 review fix).
+                                        Err(join_error) => {
+                                            err_out(format!(
+                                                "shadow: ! failed: task aborted: {join_error}"
+                                            ));
+                                            break;
+                                        }
+                                    };
+                                    // Live-path injection (contract 141): the
+                                    // NEXT real prompt must see what the
+                                    // operator ran — same replay text the
+                                    // resume reconstruction builds, injected
+                                    // into the active message store now.
+                                    if !excluded {
+                                        let replay = crate::run::bash_exec_replay_text(
+                                            &command,
+                                            event_output(&event),
+                                            event_exit_code(&event),
+                                            event_timed_out(&event),
+                                        );
+                                        if let Err(e) = agent.inject_replay(&replay) {
+                                            err_out(format!("shadow: warning: inject failed: {e}"));
+                                        }
+                                    }
+                                    if let (Some(store), Some(sid)) = (&store, &session_id)
+                                        && let Err(e) =
+                                            store.append_batch(sid, std::slice::from_ref(&event))
+                                    {
+                                        err_out(format!(
+                                            "shadow: warning: failed to persist command output: {e}"
+                                        ));
+                                    }
+                                    model.apply(event);
+                                    model.flush_text();
+                                    break;
+                                }
+                                _ = shutdown_rx.changed() => return Ok(()),
+                                _ = ticker.tick() => {
+                                    model.activity = model
+                                        .activity
+                                        .advance(started.elapsed().as_secs());
+                                    terminal.draw(|frame| renderer.draw(frame, model))?;
+                                }
+                                raw = rx.recv() => {
+                                    let Some(raw) = raw else { return Ok(()) };
+                                    if is_bang_cancel_key(&raw)
+                                        && let Some(tx) = cancel_tx.take()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    let action =
+                                        key_router(&raw, &mut router, true, &prompt);
+                                    match action {
+                                        UiAction::Interrupt => {
+                                            if let Some(tx) = cancel_tx.take() {
+                                                let _ = tx.send(());
+                                            }
+                                        }
+                                        UiAction::Exit => return Ok(()),
+                                        UiAction::Scroll(delta) => model.scroll_by(delta),
+                                        UiAction::HelpToggle => model.help = !model.help,
+                                        // Keystrokes during a long command
+                                        // buffer into the prompt instead of
+                                        // vanishing (contract 141 review fix).
+                                        UiAction::Char(c) => prompt.push(c),
+                                        UiAction::Insert(text) => prompt.push_str(&text),
+                                        UiAction::Backspace => {
+                                            prompt.pop();
+                                        }
+                                        UiAction::Submit(_) => {
+                                            model.apply(bang_busy_rejection());
+                                        }
+                                        UiAction::None => {}
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
                 // Submit the prompt through the single entry: inject plus the
                 // matching UserPrompt event in one call (contract 076).
@@ -525,13 +744,20 @@ async fn event_loop(
                     }
                 }
             }
-            UiAction::Char(c) => prompt.push(c),
+            UiAction::Char(c) => {
+                prompt.push(c);
+                menu = crate::completion::refresh(&prompt, &sources, &cwd);
+            }
             // Pasted text joins the prompt wholesale — newlines stay in the
             // string (Enter submits them; the input line renders them as
             // spaces so the box never grows).
-            UiAction::Insert(text) => prompt.push_str(&text),
+            UiAction::Insert(text) => {
+                prompt.push_str(&text);
+                menu = crate::completion::refresh(&prompt, &sources, &cwd);
+            }
             UiAction::Backspace => {
                 prompt.pop();
+                menu = crate::completion::refresh(&prompt, &sources, &cwd);
             }
         }
     }
@@ -649,6 +875,246 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
     }
 }
 
+// --- Contract 141: `!` direct shell execution ---
+
+/// Where a submitted line routes (contracts 141/142): the quit commands keep
+/// their existing priority, `/compact` keeps its host-driven compaction path,
+/// a `!` / `!!` line becomes a direct shell exec, any other slash line goes
+/// to the command dispatcher, and everything else stays an ordinary prompt.
+/// Pure, so the routing table is directly testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRoute {
+    /// The submitted line was a quit command.
+    Quit,
+    /// The compaction command (host-driven path, contract 066).
+    Compact,
+    /// A direct shell exec; `excluded` is the `!!` variant whose output never
+    /// enters the model context.
+    Bang {
+        /// Exclude the output from model-context replay (`!!`).
+        excluded: bool,
+        /// The command body without its prefix.
+        command: String,
+    },
+    /// A slash command for the dispatcher (`/name args`).
+    Command(
+        /// The full command line as submitted.
+        String,
+    ),
+    /// An ordinary prompt (the only route that can reach the provider).
+    Prompt,
+}
+
+/// Routes one submitted line (contracts 141/142). The quit classification
+/// wins first so `/quit` is never reinterpreted; `/compact` comes before the
+/// generic slash arm so it keeps its host path; the `!!` prefix must be
+/// tested before `!` or every excluded run would lose its marker.
+#[must_use]
+pub fn route_submit(line: &str) -> SubmitRoute {
+    if matches!(classify_submit(line), SubmitOutcome::Quit) {
+        return SubmitRoute::Quit;
+    }
+    let trimmed = line.trim();
+    if trimmed == "/compact" {
+        return SubmitRoute::Compact;
+    }
+    if let Some(rest) = trimmed.strip_prefix("!!") {
+        return SubmitRoute::Bang {
+            excluded: true,
+            command: rest.trim().to_owned(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('!') {
+        return SubmitRoute::Bang {
+            excluded: false,
+            command: rest.trim().to_owned(),
+        };
+    }
+    if trimmed.starts_with('/') {
+        return SubmitRoute::Command(trimmed.to_owned());
+    }
+    SubmitRoute::Prompt
+}
+
+/// The rejection notice for a refused `!` submission (contract 141): rendered
+/// through the existing error projection so it is visible in the timeline —
+/// never persisted and never spawned.
+fn bang_rejection_event(message: &str) -> shadow_protocol::Event {
+    transient_error_event("bash_exec", message)
+}
+
+/// A transient operator-facing error event (contracts 141/142): rendered
+/// through the error projection so it is visible in the timeline — never
+/// persisted and never sent to the provider. Timestamps come from the core
+/// clock face, the same authority every persisted event uses.
+fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 0,
+        ts: SystemClock.now(),
+        turn_id: String::new(),
+        kind: shadow_protocol::EventKind::Error {
+            kind: kind.to_owned(),
+            message: message.to_owned(),
+        },
+    }
+}
+
+/// Discovers invocable skills for the slash menu (contract 142): the project
+/// tree plus the global directory, gated by project trust like every other
+/// project-content surface. Parse errors are diagnostics, not fatal.
+fn discover_skills() -> Vec<shadow_skills::Skill> {
+    let config = crate::run::load_config().ok();
+    let trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (skills, errors) =
+        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted)
+            .discover();
+    for error in errors {
+        err_out(format!("shadow: warning: skill skipped: {error}"));
+    }
+    skills
+}
+
+/// The busy rejection for a second `!` while one is in flight (contract 141):
+/// one command at a time; the operator cancels with Esc first.
+#[must_use]
+pub fn bang_busy_rejection() -> shadow_protocol::Event {
+    bang_rejection_event("a `!` command is already running; press Esc to cancel it first")
+}
+
+/// Guards a direct-exec start (contract 141): an empty command body is
+/// rejected before any spawn attempt.
+///
+/// # Errors
+///
+/// Returns the rejection message for the caller to surface as a visible
+/// error event instead of spawning.
+pub fn start_bang_guard(command: &str) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("`!` needs a command body".to_owned());
+    }
+    Ok(())
+}
+
+/// One finished `!` direct exec's terminal state (contract 141).
+#[derive(Debug, Clone)]
+pub struct BangResult {
+    /// Captured combined output; the shared truncation marker is stamped when
+    /// the byte cap latched (head preserved, tool collection semantics).
+    pub output: String,
+    /// The shell exit code; `None` when cancelled or timed out.
+    pub exit_code: Option<i32>,
+    /// True when the run was killed at the execution-timeout deadline —
+    /// distinguishable from a user cancellation only through this flag
+    /// (contract 141 review fix).
+    pub timed_out: bool,
+}
+
+/// Runs one direct-exec command to its terminal state (contract 141): the
+/// shared local-shell face with NO permission gate and NO sandbox — user
+/// explicit input IS the authorization — bounded by the shared default tool
+/// timeout. Cancelling drops the run future, whose armed process-group guard
+/// kills the whole group; the cancelled result keeps no partial output and no
+/// exit code.
+///
+/// This function holds no agent/provider handle, so a direct exec cannot
+/// reach the provider by construction (the submission never queries). The
+/// timeout is caller-chosen so tests can exercise the deadline path fast.
+///
+/// # Errors
+///
+/// Returns the diagnostic when the platform cannot spawn a POSIX shell.
+pub async fn run_bang_command(
+    command: String,
+    run_timeout: std::time::Duration,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<BangResult, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let run = run_shell_direct(&command, &cwd, run_timeout);
+    tokio::pin!(run);
+    tokio::select! {
+        out = &mut run => match out {
+            Ok(child) => Ok(BangResult {
+                output: child.output,
+                exit_code: child.exit_code,
+                timed_out: child.timed_out,
+            }),
+            Err(e) => Err(e.to_string()),
+        },
+        () = async { let _ = cancel_rx.await; } => {
+            Ok(BangResult {
+                output: String::new(),
+                exit_code: None,
+                timed_out: false,
+            })
+        }
+    }
+}
+
+/// Builds the terminal-state event of one direct exec (contract 141): one
+/// event per run carrying command, output, status and the exclude flag. `seq`
+/// is a placeholder — the session store assigns the real append order on
+/// persist.
+#[must_use]
+pub fn bash_exec_event(
+    turn_id: &str,
+    command: &str,
+    excluded: bool,
+    result: &BangResult,
+) -> shadow_protocol::Event {
+    shadow_protocol::Event {
+        seq: 0,
+        ts: SystemClock.now(),
+        turn_id: turn_id.to_owned(),
+        kind: shadow_protocol::EventKind::BashExec {
+            command: command.to_owned(),
+            output: result.output.clone(),
+            exit_code: result.exit_code,
+            excluded,
+            timed_out: result.timed_out,
+        },
+    }
+}
+
+/// The captured output of one terminal-state BashExec event (the driver's
+/// live-injection step reads the terminal state back off the built event).
+#[must_use]
+fn event_output(event: &shadow_protocol::Event) -> &str {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { output, .. } => output,
+        _ => "",
+    }
+}
+
+/// The exit code of one terminal-state BashExec event.
+#[must_use]
+fn event_exit_code(event: &shadow_protocol::Event) -> Option<i32> {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { exit_code, .. } => *exit_code,
+        _ => None,
+    }
+}
+
+/// Whether one terminal-state BashExec event was a timeout kill.
+#[must_use]
+fn event_timed_out(event: &shadow_protocol::Event) -> bool {
+    match &event.kind {
+        shadow_protocol::EventKind::BashExec { timed_out, .. } => *timed_out,
+        _ => false,
+    }
+}
+
+/// True when the key event is the Esc cancel for a running direct exec
+/// (contract 141). Kept OUT of [`key_router`] deliberately: the frozen key
+/// surface (contract 130) gains no idle binding — Esc means cancel ONLY while
+/// a direct exec is in flight, so the loop checks this before the reducer.
+#[must_use]
+fn is_bang_cancel_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press)
+}
+
 /// The current git branch short name, or the cwd short name outside a
 /// repository (for the footer stats; never fails).
 fn current_branch() -> String {
@@ -718,7 +1184,11 @@ mod tests {
     use shadow_core::tools::ToolContext;
     use shadow_tui::render::Model;
 
-    use super::{RouterState, SubmitOutcome, UiAction, classify_submit, is_ctrl_c, key_router};
+    use super::{
+        BangResult, RouterState, SubmitOutcome, SubmitRoute, UiAction, bang_busy_rejection,
+        bash_exec_event, classify_submit, is_bang_cancel_key, is_ctrl_c, key_router, route_submit,
+        run_bang_command, start_bang_guard,
+    };
 
     #[test]
     fn test_ctrl_c_quits_or_interrupts() {
@@ -2617,5 +3087,354 @@ mod tests {
             );
             assert_eq!(outcome.messages.first().expect("rebuilt").role, "system");
         });
+    }
+
+    // --- Contract 141: `!` direct shell execution ---
+
+    #[test]
+    fn test_route_and_reject_helpers() {
+        // Routing table (contract 141): `!!` before `!`, quit wins first,
+        // ordinary lines and trailing-`!` lines never route to the exec path.
+        assert_eq!(
+            route_submit("!echo hello"),
+            SubmitRoute::Bang {
+                excluded: false,
+                command: "echo hello".to_owned(),
+            }
+        );
+        assert_eq!(
+            route_submit("!!echo quiet"),
+            SubmitRoute::Bang {
+                excluded: true,
+                command: "echo quiet".to_owned(),
+            }
+        );
+        assert_eq!(route_submit("hello world"), SubmitRoute::Prompt);
+        assert_eq!(route_submit("what a day!"), SubmitRoute::Prompt);
+        assert_eq!(route_submit("/quit"), SubmitRoute::Quit);
+        // The only UserPrompt producer on the submit path sits behind the
+        // Prompt arm, so a Bang route structurally cannot reach the provider.
+        assert_ne!(route_submit("!echo hello"), SubmitRoute::Prompt);
+    }
+
+    #[tokio::test]
+    async fn test_bang_submit_executes_and_emits_bash_exec() {
+        // A submitted `!echo hello` runs locally and produces one terminal
+        // BashExec event (contract 141): command stripped of its prefix,
+        // captured output, real exit code. The run holds no agent handle, so
+        // no provider round happens by construction.
+        let SubmitRoute::Bang { excluded, command } = route_submit("!echo hello") else {
+            panic!("a ! line routes to the exec path");
+        };
+        assert!(!excluded);
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command(
+            command.clone(),
+            std::time::Duration::from_secs(30),
+            cancel_rx,
+        )
+        .await
+        .expect("the command runs");
+        assert_eq!(bang.exit_code, Some(0));
+        assert!(bang.output.contains("hello"), "output captured: {bang:?}");
+        let event = bash_exec_event("turn-1", &command, excluded, &bang);
+        match event.kind {
+            shadow_protocol::EventKind::BashExec {
+                command,
+                output,
+                exit_code,
+                excluded,
+                timed_out,
+            } => {
+                assert_eq!(command, "echo hello");
+                assert!(output.contains("hello"));
+                assert_eq!(exit_code, Some(0));
+                assert!(!excluded);
+                assert!(!timed_out);
+            }
+            other => panic!("expected BashExec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bang_bang_marks_excluded() {
+        // The `!!` variant keeps the exclusion marker through routing
+        // (contract 141): persisted and rendered for the operator only.
+        match route_submit("!!echo quiet") {
+            SubmitRoute::Bang { excluded, command } => {
+                assert!(excluded);
+                assert_eq!(command, "echo quiet");
+            }
+            other => panic!("expected Bang, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_non_bang_lines_unaffected() {
+        // Ordinary prompts — including lines that merely end in `!` — stay on
+        // the prompt route and produce no exec (contract 141).
+        assert_eq!(route_submit("hello world"), SubmitRoute::Prompt);
+        assert_eq!(route_submit("what a day!"), SubmitRoute::Prompt);
+        assert_eq!(classify_submit("what a day!"), SubmitOutcome::Prompt);
+    }
+
+    #[tokio::test]
+    async fn test_bash_exec_exit_code_preserved() {
+        // A failing command's exit status reaches the event verbatim
+        // (contract 141): failure is reported, not hidden.
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command(
+            "exit 3".to_owned(),
+            std::time::Duration::from_secs(30),
+            cancel_rx,
+        )
+        .await
+        .expect("runs");
+        assert_eq!(bang.exit_code, Some(3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_esc_kills_running_bang_process() {
+        // Esc during a run cancels via the cancel channel: the dropped run
+        // future's armed process-group guard kills the shell AND every
+        // grandchild, and the terminal state carries no exit code
+        // (contract 141).
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let job = tokio::spawn(run_bang_command(
+            "sleep 30".to_owned(),
+            std::time::Duration::from_secs(30),
+            cancel_rx,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        cancel_tx.send(()).expect("cancel delivers");
+        let bang = job.await.expect("joins").expect("returns");
+        assert_eq!(bang.exit_code, None, "cancelled runs have no exit code");
+        // The group kill is synchronous inside the guard's drop; give the
+        // scheduler a beat, then prove no `sleep 30` from this run survives.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let probe = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg("sleep 30")
+            .output()
+            .expect("pgrep runs");
+        let alive = String::from_utf8_lossy(&probe.stdout).into_owned();
+        assert!(
+            !alive.lines().any(|line| !line.trim().is_empty()),
+            "no surviving grandchild: {alive}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bang_output_truncation_marks_and_bounds() {
+        // Output past the shared byte cap latches the marker and keeps the
+        // head — the tool collection semantics reused verbatim (contract 122
+        // through contract 141): bounded capture, marker stamped.
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command(
+            "seq 30000".to_owned(),
+            std::time::Duration::from_secs(30),
+            cancel_rx,
+        )
+        .await
+        .expect("runs");
+        assert!(
+            bang.output.contains(shadow_protocol::TRUNCATION_MARKER),
+            "the cap marker is stamped"
+        );
+        assert!(
+            bang.output.starts_with("1\n"),
+            "the head is preserved: {:?}",
+            bang.output.get(..16)
+        );
+        assert!(
+            bang.output.len() < 200_000,
+            "captured output is bounded ({} bytes)",
+            bang.output.len()
+        );
+    }
+
+    #[test]
+    fn test_bare_bang_rejected_without_spawn() {
+        // A bare `!` has no command body: refused with a visible rejection
+        // event instead of spawning anything (contract 141).
+        let SubmitRoute::Bang { command, .. } = route_submit("!") else {
+            panic!("a bare ! still routes to the exec path");
+        };
+        assert!(command.is_empty());
+        let message = start_bang_guard(&command).expect_err("empty body rejected");
+        assert!(message.contains("needs a command"), "{message}");
+    }
+
+    #[test]
+    fn test_second_concurrent_bang_rejected() {
+        // One direct exec at a time (contract 141): the busy rejection names
+        // the Esc escape hatch instead of queueing silently.
+        let rejection = bang_busy_rejection();
+        match rejection.kind {
+            shadow_protocol::EventKind::Error { kind, message } => {
+                assert_eq!(kind, "bash_exec");
+                assert!(message.contains("Esc"), "{message}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bang_replay_enters_live_context() {
+        // Live-path injection (contract 141): after a non-excluded terminal
+        // state the replay text is injectable into the active message store,
+        // so the NEXT real prompt carries it on the wire — the same shape
+        // resume reconstruction builds.
+        let provider = Arc::new(ScriptedProvider::new("m", vec![]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command(
+            "echo hello".to_owned(),
+            std::time::Duration::from_secs(30),
+            cancel_rx,
+        )
+        .await
+        .expect("runs");
+        assert!(!bang.timed_out && bang.exit_code == Some(0));
+        let replay = crate::run::bash_exec_replay_text(
+            "echo hello",
+            &bang.output,
+            bang.exit_code,
+            bang.timed_out,
+        );
+        agent.inject(&replay).expect("injects");
+        assert!(
+            agent
+                .messages()
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|text| text.starts_with("Ran `echo hello`")),
+            "the replay sits at the tail of the live message store"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bang_timeout_reports_timed_out() {
+        // A deadline kill is NOT a cancellation (contract 141 review fix):
+        // timed_out distinguishes the two non-zero terminal states.
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command(
+            "sleep 30".to_owned(),
+            std::time::Duration::from_millis(300),
+            cancel_rx,
+        )
+        .await
+        .expect("runs to its deadline");
+        assert!(bang.timed_out, "deadline kill marks timed_out");
+        assert_eq!(bang.exit_code, None);
+    }
+
+    #[test]
+    fn test_esc_key_recognized_only_as_press() {
+        // The cancel-key check matches Esc presses (not releases from the
+        // enhanced keyboard protocol) (contract 141).
+        let press = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+        ));
+        assert!(is_bang_cancel_key(&press));
+        let release = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert!(!is_bang_cancel_key(&release));
+    }
+
+    // --- Contract 142: slash routing through the dispatcher ---
+
+    #[test]
+    fn test_enter_applies_slash_and_dispatches() {
+        // Enter on a command selection applies the label and the same key
+        // submits it through the dispatcher (contract 142): /status routes
+        // to Command, applies to an empty prompt, and dispatch produces
+        // visible output.
+        assert!(matches!(
+            route_submit("/status"),
+            SubmitRoute::Command(line) if line == "/status"
+        ));
+        let mut prompt = String::from("/sta");
+        let state = shadow_tui::complete::CompletionState::new(vec![
+            shadow_tui::complete::CompletionItem {
+                label: "/status".to_owned(),
+                description: String::new(),
+            },
+        ]);
+        let kinds = vec![crate::completion::ItemKind::Command];
+        let outcome = crate::completion::apply_selection(&mut prompt, &state, &kinds);
+        assert_eq!(
+            outcome,
+            Some(crate::completion::ApplyOutcome::Submit(
+                "/status".to_owned()
+            ))
+        );
+        assert_eq!(prompt, "/status");
+        let dispatcher = shadow_commands::CommandDispatcher::new();
+        let result = dispatcher.dispatch_line("/status");
+        let output = result.output().expect("status dispatches with output");
+        assert!(output.contains("command"), "status output: {output}");
+    }
+
+    #[test]
+    fn test_unknown_slash_command_reports_error() {
+        // An unknown slash line routes to the dispatcher and its
+        // UnknownCommand error surfaces instead of leaking to the provider
+        // as a prompt (contract 142).
+        assert!(matches!(
+            route_submit("/no_such_cmd"),
+            SubmitRoute::Command { .. }
+        ));
+        let dispatcher = shadow_commands::CommandDispatcher::new();
+        let result = dispatcher.dispatch_line("/no_such_cmd");
+        match result {
+            shadow_commands::CommandResult::Error(
+                shadow_commands::CommandError::UnknownCommand { name },
+            ) => assert_eq!(name, "no_such_cmd"),
+            other => panic!("expected UnknownCommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_quit_exit_compact_semantics_unchanged() {
+        // The three pre-existing slash semantics survive the routing
+        // extension (contract 142): /quit and /exit exit, /compact keeps its
+        // host-driven compaction path instead of dispatching.
+        assert_eq!(route_submit("/quit"), SubmitRoute::Quit);
+        assert_eq!(route_submit("/exit"), SubmitRoute::Quit);
+        assert_eq!(route_submit("/compact"), SubmitRoute::Compact);
+        assert_ne!(
+            route_submit("/compact"),
+            SubmitRoute::Command("/compact".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_bang_result_shapes() {
+        // The cancelled result shape: empty output, no exit code — the exact
+        // payload the driver turns into a `cancelled` block (contract 141).
+        let cancelled = BangResult {
+            output: String::new(),
+            exit_code: None,
+            timed_out: false,
+        };
+        let event = bash_exec_event("turn-2", "sleep 30", false, &cancelled);
+        match event.kind {
+            shadow_protocol::EventKind::BashExec {
+                output, exit_code, ..
+            } => {
+                assert!(output.is_empty());
+                assert_eq!(exit_code, None);
+            }
+            other => panic!("expected BashExec, got {other:?}"),
+        }
     }
 }
