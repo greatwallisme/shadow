@@ -334,23 +334,31 @@ default = "deepseek"
 [provider.deepseek]
 # 这个厂商用的模型名。
 model = "deepseek-v4-flash"
-# ---- API 密钥怎么配（安全键，只能写进全局配置或 .shadow.local/shadow.toml）----
-# 最省事的做法：这里什么都不写，直接设置环境变量，如 export DEEPSEEK_API_KEY=sk-xxx
-# （openai 对应 OPENAI_API_KEY，anthropic 对应 ANTHROPIC_API_KEY）。
-# 想自定义环境变量名，在上述位置写：
+# 服务地址，默认官方 API；自建网关或反向代理时改成你的地址：
+# base_url = "https://api.deepseek.com/v1"
+# ---- API 密钥怎么配 ----
+# 方式一（最省事）：什么都不写，直接设环境变量再启动：
+#   export DEEPSEEK_API_KEY=sk-xxx   # openai 用 OPENAI_API_KEY；anthropic 用 ANTHROPIC_API_KEY
+# 方式二：写进 .shadow.local/shadow.toml。注意它是完整配置文件，段头不能省：
 #   [provider.deepseek]
-#   api_key_env = "MY_DEEPSEEK_KEY"
-# 注意：一旦写了 api_key_env，该变量就必须已设置，否则启动直接报错（防止拿错钥匙）。
-# 另外两种写法：auth_file = "xxx.toml"（指向含一行 api_key = "sk-xxx" 的 toml 文件）、
-#              api_key = "sk-xxx"（明文写死在配置里，最不推荐）。
-# 还有 keyring（系统钥匙串），但默认构建不带此功能，需要专门编译，一般不用。
+#   api_key = "sk-xxx"
+#   base_url = "https://ark.cn-beijing.volces.com/api/v3"   # 自建网关/代理时才改
+#   model = "deepseek-v4-flash"
+#   且启动前需 export SHADOW_TRUST_PROJECT=1：密钥是安全键，项目不受信时
+#   本地层里的它会被忽略（启动时会看到对应的 warning 提示）。
+# 方式三：想用别的环境变量名，就在上面位置改成 api_key_env = "MY_DEEPSEEK_KEY"；
+#   一旦写了，该变量就必须已设置，否则启动报错。
+# 方式四：api_key_env 不方便时用 auth_file = "creds.toml"。只有这种凭证文件
+#   才是「一行式」裸键格式——文件内容就一行：api_key = "sk-xxx"
+# 另有 keyring（系统钥匙串），默认构建不带此功能，一般不用。
 
 # 想换厂商：改上面的 default，并取消对应段的注释。OpenAI 兼容端点要补 base_url。
 # [provider.openai]
-# base_url = "https://api.openai.com/v1"
+# base_url = "https://api.openai.com/v1"   # 默认即此地址，接第三方兼容服务时改
 # model = "gpt-5"
 
 # [provider.anthropic]
+# base_url = "https://api.anthropic.com"   # 默认即此地址
 # model = "claude-sonnet-5"
 
 [effort]
@@ -362,10 +370,12 @@ default = "medium"
 # - Anthropic 没有 reasoning_effort，改为按档位设定 thinking.budget_tokens 预算
 
 # ---- 工具执行的审批（安全键，只能放全局配置或 .shadow.local）----
-# mode 三档：allow 放行一切不再询问；ask 危险命令先征求同意（默认）；never 全部拒绝。
-# mode = "ask"
-# 还可以用规则文件把某些命令直接放行或封杀。路径相对启动 shadow 时所在的目录；
-# 当前目录下的 shadow.rules 存在时即使不配这里也会自动读它。规则文件是 toml，例如：
+# 注意：取消注释时必须连下面的段头 [permissions] 一起放开，
+# 否则这些键会落进上面的 [effort] 段、静默不生效：
+# [permissions]
+# mode = "ask"                     # allow 放行一切不再询问；ask 危险命令先征求同意（默认）；never 全部拒绝
+# 追加的权限规则文件，相对启动 shadow 时所在的目录；当前目录下的 shadow.rules
+# 存在时即使不配这里也会自动读它。规则文件是 toml，内容例如：
 #   allow = ["git status", "cargo test"]
 #   deny = ["rm -rf"]
 # rules_files = ["my.rules"]

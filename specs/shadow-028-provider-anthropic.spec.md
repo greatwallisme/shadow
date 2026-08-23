@@ -17,6 +17,7 @@ satisfies: [REQ-SHADOW-007]
 - 能力模型：`controlMethod`=explicit、`warmUpSupported`=true、usage 映射 `cache_read_input_tokens`
 - 每轮恰一个消息级 marker 落最后一条消息末块；`skipCacheWrite` 时移倒数第二条；永不落 thinking 块
 - 最小可缓存 `1024` tok（claude-opus-4-8 / claude-sonnet-5）
+- 端点可配置：`provider.anthropic.base_url` 覆盖内置官方默认 `https://api.anthropic.com`（自建网关/代理），CLI 单点接线（用户需求 2026-08-23）
 - 预热：`max_tokens:0` 预热静态前缀（断点打共享前缀末）；预热请求与后续 thinking / effort 配置必须一致
 - 门闩纪律（§7.1，`latch`）是缓存命中的必要条件
 - 度量：`cache_read_input_tokens` / `cache_creation_input_tokens`
@@ -25,9 +26,12 @@ satisfies: [REQ-SHADOW-007]
 ## 边界
 
 ### 允许修改
+<!-- run.rs 限 provider.anthropic.base_url 接线 -->
 - crates/shadow-provider/src/anthropic/**
 - crates/shadow-provider/src/capability.rs
 - crates/shadow-provider/src/credential.rs
+- crates/shadow-cli/src/run.rs
+- specs/shadow-028-provider-anthropic.spec.md
 
 ### 禁止做
 - 不把 marker 落在 thinking 块
@@ -114,6 +118,16 @@ satisfies: [REQ-SHADOW-007]
   假设 断点数量超过 4
   当 构建请求
   那么 降级到受限断点布局且不破坏前缀
+
+### Rule: base-url-override — 端点地址可配置覆盖默认
+<!-- lint-ack: verification-metadata-suggestion — 场景绑定的测试是纯配置字段断言（单元），无真实外部 I/O；「端点」字样触发启发式误报 -->
+场景: 配置的 base_url 覆盖 Anthropic 默认端点
+  标签: critical
+  测试: test_provider_base_url_config_overrides_default
+  层级: 单元
+  假设 shadow.toml 写有 provider.anthropic.base_url
+  当 CLI 构建 Anthropic 适配器配置
+  那么 该值进入端点字段且未配置时保持 https://api.anthropic.com
 
 ## 排除范围
 

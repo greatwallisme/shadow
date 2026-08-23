@@ -18,14 +18,18 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
 - 默认模型：`deepseek-v4-flash`（可配 `deepseek-v4-pro`）
 - 传输：Chat Completions 兼容流式；不支持 Responses API
 - 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（按解析顺序）
+- 端点可配置：`provider.deepseek.base_url` 覆盖内置官方默认 `https://api.deepseek.com/v1`（自建网关/兼容代理），CLI 单点接线（用户需求 2026-08-23）
 - 错误处理：`429`/503 指数退避 + 抖动重试；网络错误对幂等请求自动重试
 
 ## 边界
 
 ### 允许修改
+<!-- run.rs 限 provider.deepseek.base_url 接线 -->
 - crates/shadow-provider/src/deepseek/**
 - crates/shadow-provider/src/capability.rs
 - crates/shadow-provider/src/credential.rs
+- crates/shadow-cli/src/run.rs
+- specs/shadow-004-provider-deepseek.spec.md
 
 ### 禁止做
 - 不把 DeepSeek 特定逻辑写入 core
@@ -102,6 +106,16 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   假设 模型目录已刷新一次
   当 离线检查模型目录
   那么 目录可离线读取且无需网络
+
+### Rule: base-url-override — 端点地址可配置覆盖默认
+<!-- lint-ack: verification-metadata-suggestion — 场景绑定的测试是纯配置字段断言（单元），无真实外部 I/O；「端点」字样触发启发式误报 -->
+场景: 配置的 base_url 覆盖 DeepSeek 默认端点
+  标签: critical
+  测试: test_provider_base_url_config_overrides_default
+  层级: 单元
+  假设 shadow.toml 写有 provider.deepseek.base_url
+  当 CLI 构建 DeepSeek 适配器配置
+  那么 该值进入端点字段且未配置时保持 https://api.deepseek.com/v1
 
 ## 排除范围
 

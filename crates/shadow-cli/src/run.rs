@@ -111,50 +111,95 @@ pub(crate) fn build_provider(
         .unwrap_or("deepseek")
         .to_owned();
     match provider_name.as_str() {
-        "deepseek" => {
-            let mut cfg = DeepSeekConfig::new(
-                config
-                    .and_then(|c| c.provider_model("deepseek"))
-                    .unwrap_or("deepseek-v4-flash")
-                    .to_owned(),
-            );
-            cfg.effort = effort;
-            if let Some(key) = resolve_provider_key(config, "deepseek")? {
-                cfg.api_key = Some(key);
-            }
-            Ok(Arc::new(DeepSeekProvider::new(cfg)))
-        }
-        "openai" => {
-            let mut cfg = OpenAIProviderConfig::new(
-                config
-                    .and_then(|c| c.provider_model("openai"))
-                    .unwrap_or("gpt-4o-mini")
-                    .to_owned(),
-            );
-            // An unset effort maps to the builder default (`Medium`), which
-            // the adapter omits from the wire — identical request bytes to
-            // the pre-wiring behavior (contract 135).
-            cfg.effort = effort.unwrap_or_default();
-            if let Some(key) = resolve_provider_key(config, "openai")? {
-                cfg.api_key = Some(key);
-            }
-            Ok(Arc::new(OpenAIProvider::new(cfg)))
-        }
-        "anthropic" => {
-            let mut cfg = AnthropicConfig::new(
-                config
-                    .and_then(|c| c.provider_model("anthropic"))
-                    .unwrap_or("claude-sonnet-5")
-                    .to_owned(),
-            );
-            cfg.effort = effort;
-            if let Some(key) = resolve_provider_key(config, "anthropic")? {
-                cfg.api_key = Some(key);
-            }
-            Ok(Arc::new(AnthropicProvider::new(cfg)))
-        }
+        "deepseek" => Ok(Arc::new(DeepSeekProvider::new(deepseek_config(
+            config, effort,
+        )?))),
+        "openai" => Ok(Arc::new(OpenAIProvider::new(openai_config(
+            config, effort,
+        )?))),
+        "anthropic" => Ok(Arc::new(AnthropicProvider::new(anthropic_config(
+            config, effort,
+        )?))),
         other => Err(format!("unknown provider `{other}`")),
     }
+}
+
+/// The configured `provider.<name>.base_url` override. Every adapter keeps
+/// its official endpoint as the built-in default; this key exists for
+/// self-hosted gateways and compatible proxies (contracts 004/021/028).
+fn provider_base_url(config: Option<&shadow_config::Config>, name: &str) -> Option<String> {
+    config
+        .and_then(|c| c.get_str(&format!("provider.{name}.base_url")))
+        .map(str::to_owned)
+}
+
+/// Builds the DeepSeek adapter config: model, effort, credential, and the
+/// optional `provider.deepseek.base_url` endpoint override.
+fn deepseek_config(
+    config: Option<&shadow_config::Config>,
+    effort: Option<EffortLevel>,
+) -> Result<DeepSeekConfig, String> {
+    let mut cfg = DeepSeekConfig::new(
+        config
+            .and_then(|c| c.provider_model("deepseek"))
+            .unwrap_or("deepseek-v4-flash")
+            .to_owned(),
+    );
+    cfg.effort = effort;
+    if let Some(url) = provider_base_url(config, "deepseek") {
+        cfg.base_url = url;
+    }
+    if let Some(key) = resolve_provider_key(config, "deepseek")? {
+        cfg.api_key = Some(key);
+    }
+    Ok(cfg)
+}
+
+/// Builds the OpenAI-compatible adapter config: model, effort, credential,
+/// and the optional `provider.openai.base_url` endpoint override.
+fn openai_config(
+    config: Option<&shadow_config::Config>,
+    effort: Option<EffortLevel>,
+) -> Result<OpenAIProviderConfig, String> {
+    let mut cfg = OpenAIProviderConfig::new(
+        config
+            .and_then(|c| c.provider_model("openai"))
+            .unwrap_or("gpt-4o-mini")
+            .to_owned(),
+    );
+    // An unset effort maps to the builder default (`Medium`), which
+    // the adapter omits from the wire — identical request bytes to
+    // the pre-wiring behavior (contract 135).
+    cfg.effort = effort.unwrap_or_default();
+    if let Some(url) = provider_base_url(config, "openai") {
+        cfg.base_url = url;
+    }
+    if let Some(key) = resolve_provider_key(config, "openai")? {
+        cfg.api_key = Some(key);
+    }
+    Ok(cfg)
+}
+
+/// Builds the Anthropic adapter config: model, effort, credential, and the
+/// optional `provider.anthropic.base_url` endpoint override.
+fn anthropic_config(
+    config: Option<&shadow_config::Config>,
+    effort: Option<EffortLevel>,
+) -> Result<AnthropicConfig, String> {
+    let mut cfg = AnthropicConfig::new(
+        config
+            .and_then(|c| c.provider_model("anthropic"))
+            .unwrap_or("claude-sonnet-5")
+            .to_owned(),
+    );
+    cfg.effort = effort;
+    if let Some(url) = provider_base_url(config, "anthropic") {
+        cfg.base_url = url;
+    }
+    if let Some(key) = resolve_provider_key(config, "anthropic")? {
+        cfg.api_key = Some(key);
+    }
+    Ok(cfg)
 }
 
 /// Resolves a provider key: config inline/env first, then the documented
@@ -905,10 +950,41 @@ pub(crate) fn attach_compaction_inputs(agent: &mut AgentLoop, session_id: &str, 
 pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::ConfigError> {
     let loader = shadow_config::ConfigLoader::system();
     let trusted = crate::project_trusted_from_env(loader.env().as_ref());
-    loader
+    let config = loader
         .with_project_dir(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
         .with_project_trust(trusted)
-        .load()
+        .load()?;
+    warn_stripped_security_keys(&config);
+    Ok(config)
+}
+
+/// The startup warning for one stripped security key. A silently dropped
+/// credential only surfaces downstream as "no API key configured", which
+/// gives the operator nothing to act on — name the key, its source file,
+/// and both remedies instead.
+fn stripped_key_warning(violation: &shadow_config::SecurityViolation) -> String {
+    let from = violation
+        .path
+        .as_ref()
+        .map(|p| format!(" (from {})", p.display()))
+        .unwrap_or_default();
+    format!(
+        "shadow: warning: security key `{}`{} ignored — this project is untrusted; \
+         move it to the global layer or set SHADOW_TRUST_PROJECT=1",
+        violation.key, from
+    )
+}
+
+/// Prints the stripped-key warnings once per process (the interactive path
+/// loads configuration more than once).
+fn warn_stripped_security_keys(config: &shadow_config::Config) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for violation in config.violations() {
+        crate::err_out(stripped_key_warning(violation));
+    }
 }
 
 /// Emits a structured failure for a `run` invocation: with `--json` a
@@ -1663,6 +1739,81 @@ mod tests {
             "0".to_owned(),
         )])));
         assert!(!crate::project_trusted_from_env(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn test_provider_base_url_config_overrides_default() {
+        // Absent the key, every adapter keeps its official endpoint; present,
+        // `provider.<name>.base_url` overrides it in all three adapters
+        // (contracts 004/021/028, 2026-08-23 user requirement).
+        assert_eq!(
+            super::deepseek_config(None, None)
+                .expect("config builds")
+                .base_url,
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            super::openai_config(None, None)
+                .expect("config builds")
+                .base_url,
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            super::anthropic_config(None, None)
+                .expect("config builds")
+                .base_url,
+            "https://api.anthropic.com"
+        );
+        for name in ["deepseek", "openai", "anthropic"] {
+            let (dir, _guard) = temp_dir();
+            std::fs::write(
+                dir.join("shadow.toml"),
+                format!("[provider.{name}]\nbase_url = \"http://127.0.0.1:9/v1\"\n"),
+            )
+            .expect("writes toml");
+            let config = loader(&dir);
+            let wired = match name {
+                "deepseek" => {
+                    super::deepseek_config(Some(&config), None)
+                        .expect("config builds")
+                        .base_url
+                }
+                "openai" => {
+                    super::openai_config(Some(&config), None)
+                        .expect("config builds")
+                        .base_url
+                }
+                _ => {
+                    super::anthropic_config(Some(&config), None)
+                        .expect("config builds")
+                        .base_url
+                }
+            };
+            assert_eq!(
+                wired, "http://127.0.0.1:9/v1",
+                "{name} honors provider.<n>.base_url"
+            );
+        }
+    }
+
+    #[test]
+    fn test_stripped_key_warning_names_key_and_remedy() {
+        let violation = shadow_config::SecurityViolation {
+            layer: shadow_config::Layer::Local,
+            key: "provider.deepseek.api_key".to_owned(),
+            path: Some(std::path::PathBuf::from(".shadow.local/shadow.toml")),
+        };
+        let message = super::stripped_key_warning(&violation);
+        assert!(
+            message.contains("provider.deepseek.api_key"),
+            "names the key: {message}"
+        );
+        assert!(message.contains("shadow.toml"), "names the file: {message}");
+        assert!(message.contains("untrusted"), "states the cause: {message}");
+        assert!(
+            message.contains("SHADOW_TRUST_PROJECT=1"),
+            "names the remedy: {message}"
+        );
     }
 
     #[test]

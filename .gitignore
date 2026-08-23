@@ -11,3 +11,4 @@
 
 # Runtime session data
 .shadow/
+.shadow.local/

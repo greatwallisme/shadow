@@ -16,6 +16,7 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
 - 传输：OpenAI Chat Completions（`/chat/completions`），不支持 Responses API（`/v1/responses`）
 - 能力模型：`controlMethod`=automatic、`warmUpSupported`=false、usage 映射 `cached_tokens`
 - 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（与合约 004 同一解析链）
+- 端点可配置：`provider.openai.base_url` 覆盖内置官方默认 `https://api.openai.com/v1`（自建/第三方兼容服务），CLI 单点接线（用户需求 2026-08-23）
 - 缓存参数 `prompt_cache_key` / `prompt_cache_retention` 经 `chat.completions.create` 传入
 - 全自动缓存精确前缀；最小可缓存 `1024` tok；静态内容在前、可变内容在后
 - TTL：对支持 24h retention 的模型显式 `prompt_cache_retention: "24h"`；idle 续命（>5min 前置 warm 请求）
@@ -26,9 +27,12 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
 ## 边界
 
 ### 允许修改
+<!-- run.rs 限 provider.openai.base_url 接线 -->
 - crates/shadow-provider/src/openai/**
 - crates/shadow-provider/src/capability.rs
 - crates/shadow-provider/src/credential.rs
+- crates/shadow-cli/src/run.rs
+- specs/shadow-021-provider-openai.spec.md
 
 ### 禁止做
 - 不实现 Responses API `/v1/responses` 传输
@@ -123,6 +127,16 @@ satisfies: [REQ-SHADOW-007, REQ-SHADOW-021, REQ-SHADOW-025]
   假设 配置一个未定义的 Effort 档位
   当 解析
   那么 返回无效配置错误
+
+### Rule: base-url-override — 端点地址可配置覆盖默认
+<!-- lint-ack: verification-metadata-suggestion — 场景绑定的测试是纯配置字段断言（单元），无真实外部 I/O；「端点」字样触发启发式误报 -->
+场景: 配置的 base_url 覆盖 OpenAI 兼容默认端点
+  标签: critical
+  测试: test_provider_base_url_config_overrides_default
+  层级: 单元
+  假设 shadow.toml 写有 provider.openai.base_url
+  当 CLI 构建 OpenAI 兼容适配器配置
+  那么 该值进入端点字段且未配置时保持 https://api.openai.com/v1
 
 ## 排除范围
 
