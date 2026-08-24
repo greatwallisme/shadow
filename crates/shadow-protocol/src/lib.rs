@@ -26,7 +26,12 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 ///
 /// Bump whenever the on-disk schema changes and add a migration function in
 /// `shadow-rollout` (HLD §2.5).
-pub const CURRENT_SESSION_VERSION: u32 = 3;
+///
+/// v4 (contract 150): adds the `turn_usage` event kind (provider truth for
+/// prompt cache hit/miss and completion tokens). No rewrite of existing
+/// lines — older v3 files read as-is; older binaries reject v4 headers with
+/// `VersionTooNew` by design.
+pub const CURRENT_SESSION_VERSION: u32 = 4;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

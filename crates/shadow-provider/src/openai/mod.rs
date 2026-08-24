@@ -627,6 +627,7 @@ mod tests {
                 if let ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
+                    completion_tokens: _completion_tokens,
                 } = item.expect("chunk ok")
                 {
                     usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens));

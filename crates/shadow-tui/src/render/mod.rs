@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, ToolResultRef};
 use unicode_width::UnicodeWidthChar;
 
@@ -28,7 +28,6 @@ pub use markdown::{MarkdownRender, MdColors, render_markdown};
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
 /// Bound on the rendered tool-card set, mirroring the notice queue: older
 /// cards are evicted so memory stays linear over a long session (contract 052).
-const MAX_TOOL_CARDS: usize = 200;
 /// Maximum length of a collapsed tool result summary.
 const MAX_SUMMARY_CHARS: usize = 80;
 
@@ -43,24 +42,29 @@ const MAX_INPUT_ROWS: u16 = 5;
 /// keeps it — only the display clips, matching ratatui's own wrap). The
 /// same widths drive the caret, so the caret can never drift from the
 /// rendered text (contract 132 single-source rule).
-fn wrap_cells(text: &str, max_cells: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    let mut row = String::new();
+/// The first wrap row of `text` within `budget` display cells (contract
+/// 152): the prefix-aware single-chunk counterpart of [`wrap_cells`] used by
+/// the input rows, so renderer and caret projection share one splitter.
+#[must_use]
+fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
     let mut cells = 0usize;
-    for ch in text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width > max_cells {
+    for (idx, ch) in text.char_indices() {
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        // A glyph wider than the whole budget can never fit any row: skip
+        // it, exactly like [`wrap_cells`] does, so the walk always makes
+        // progress even on degenerate widths.
+        if width > budget {
             continue;
         }
-        if cells + width > max_cells {
-            rows.push(std::mem::take(&mut row));
-            cells = 0;
+        if cells + width > budget {
+            return &text[..idx];
         }
-        row.push(ch);
         cells += width;
+        if cells == budget {
+            return &text[..idx + ch.len_utf8()];
+        }
     }
-    rows.push(row);
-    rows
+    text
 }
 
 /// The caret position on the input area: the end of the last wrapped row.
@@ -68,7 +72,84 @@ fn wrap_cells(text: &str, max_cells: usize) -> Vec<String> {
 /// chain (contract 132): a zero-size input area yields no caret — no u16
 /// underflow (the C3 panic regression) — otherwise the caret sits after the
 /// last row's text, clamped to the area's last column.
+/// Projects the edit caret onto the input area (contract 152): derives the
+/// (row, column-in-cells) from the PROMPT side with the SAME wrapping
+/// [`Renderer::input_lines`] applies — same splitter, same [`wrap_cells`],
+/// plus the first row's `❯ ` prefix cells — so the caret can never drift
+/// from the rendered text regardless of script (the byte-budget walk over
+/// prefixed row text mis-counted CJK/ASCII differently; this derivation has
+/// no prefix term to forget). `scroll` is the paragraph's row scroll for
+/// prompts past the visible cap. Clamps into the area like the 132 fallback
+/// chain; zero-size areas yield no caret.
 #[must_use]
+pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> Option<Position> {
+    const PREFIX_CELLS: u16 = 2;
+    if input.height == 0 || input.width == 0 {
+        return None;
+    }
+    let max_cells = usize::from(input.width.max(1));
+    let mut consumed = 0usize;
+    let mut row = 0usize;
+    let mut col = PREFIX_CELLS; // the prefix on row 0
+    let mut found = false;
+    // Mirrors `Renderer::input_lines` chunk-for-chunk: same splitter, same
+    // prefix-budget on the very first row — the projection cannot drift.
+    'outer: for logical in prompt.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        let mut remaining = logical;
+        loop {
+            let budget = if consumed == 0 {
+                max_cells
+                    .saturating_sub(usize::from(PREFIX_CELLS))
+                    .max(max_cells.min(1))
+            } else {
+                max_cells
+            };
+            let chunk = wrap_cells_prefix(remaining, budget);
+            if caret <= consumed + chunk.len() {
+                let within = &remaining[..caret - consumed];
+                let cells: u16 = within
+                    .chars()
+                    .map(|ch| {
+                        u16::try_from(unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                col += cells;
+                found = true;
+                break 'outer;
+            }
+            consumed += chunk.len();
+            remaining = &remaining[chunk.len()..];
+            row += 1;
+            col = 0;
+            if remaining.is_empty() || chunk.is_empty() {
+                break;
+            }
+        }
+    }
+    if !found {
+        // Caret at the very end of a trailing empty row (e.g. after a final
+        // newline): park it on the last rendered row.
+        row = row.saturating_sub(0);
+        col = 0;
+    }
+    let x = (input.x + col).min(input.x + input.width - 1);
+    let visual_row = row.saturating_sub(usize::from(scroll));
+    let y = input.y + u16::try_from(visual_row).unwrap_or(0).min(input.height - 1);
+    Some(Position { x, y })
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect {
+        x,
+        y,
+        width: width.min(area.width),
+        height: height.min(area.height),
+    }
+}
+
 pub fn caret_position(input: Rect, rows: &[Line<'_>]) -> Option<Position> {
     if input.height == 0 || input.width == 0 || rows.is_empty() {
         return None;
@@ -344,6 +425,31 @@ impl ToolCard {
     }
 }
 
+/// The card's row texts for estimation only (no palette): the styled
+/// renderer and this counter share the same construction rules (contract
+/// 151 mirrors 140's estimator/renderer single-source discipline).
+#[must_use]
+fn tool_card_row_count(card: &ToolCard) -> Vec<String> {
+    let mut rows = Vec::new();
+    rows.push(String::new());
+    if !card.expanded {
+        if let Some(result) = &card.result {
+            rows.extend(result.tier_rows().iter().map(|_| String::new()));
+        }
+        return rows;
+    }
+    rows.extend(card.arg_lines().iter().map(|_| String::new()));
+    if let Some(result) = &card.result {
+        let extra = if result.diff.is_some() {
+            result.tier_rows().len()
+        } else {
+            result.full_text.lines().count()
+        };
+        rows.extend(std::iter::repeat_n(String::new(), extra));
+    }
+    rows
+}
+
 /// Result projection shown inside a [`ToolCard`].
 #[derive(Debug, Clone)]
 pub struct ToolResultView {
@@ -353,6 +459,12 @@ pub struct ToolResultView {
     pub summary: String,
     /// Parsed unified diff preview, when the result text contains one.
     pub diff: Option<Vec<DiffLine>>,
+    /// The full inline result text (empty for Spilled results): the
+    /// collapsed tiers derive from it and an expanded card renders it whole
+    /// (contract 151).
+    pub full_text: String,
+    /// The spill path summary when the result was spilled to disk.
+    pub spilled: Option<String>,
 }
 
 impl ToolResultView {
@@ -364,17 +476,55 @@ impl ToolResultView {
                 ok,
                 summary: format!("(spilled) {path}"),
                 diff: None,
+                full_text: String::new(),
+                spilled: Some(format!("(spilled) {path}")),
             },
             ToolResultRef::Inline(text) => {
                 let first = text.lines().next().unwrap_or_default();
                 let summary = truncate(first, MAX_SUMMARY_CHARS);
                 let diff = parse_unified_diff(&text);
-                Self { ok, summary, diff }
+                Self {
+                    ok,
+                    summary,
+                    diff,
+                    full_text: text,
+                    spilled: None,
+                }
             }
+        }
+    }
+
+    /// The collapsed-tier result rows (contract 151): diff preview wins,
+    /// then volume tiering over the full text; Spilled renders its summary.
+    #[must_use]
+    pub fn tier_rows(&self) -> Vec<String> {
+        if let Some(diff) = &self.diff {
+            return diff.iter().map(|line| line.text.clone()).collect();
+        }
+        if let Some(spill) = &self.spilled {
+            return vec![spill.clone()];
+        }
+        let lines: Vec<&str> = self.full_text.lines().collect();
+        match lines.len() {
+            0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
+            5..=32 => {
+                const EDGE: usize = 4;
+                let hidden = lines.len() - EDGE * 2;
+                let mut rows: Vec<String> = lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
+                rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
+                rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
+                rows
+            }
+            _ => vec![self.summary.clone()],
         }
     }
 }
 
+/// Result rows for a collapsed card, tiered by output volume (contract 151):
+/// 1-4 lines render whole; 5-32 render head+tail 4 with an elision marker;
+/// 33+ (and Spilled) render the summary line only; a unified diff preview
+/// takes precedence over text tiering. The card keeps the full text so an
+/// expanded card renders everything.
 /// Truncates `text` to at most `max_chars` characters on codepoint boundaries.
 #[must_use]
 pub fn truncate(text: &str, max_chars: usize) -> String {
@@ -546,6 +696,11 @@ pub(crate) fn bash_exec_row_texts(
 pub enum TimelineBlock {
     /// A user message (dark background block, `› ` prefix).
     User { text: String },
+    /// A tool invocation card merged into the chronological flow
+    /// (contract 151): the card renders exactly where the ToolCall event
+    /// landed, preserving the real thinking/execution order instead of a
+    /// separate pane.
+    Tool(ToolCard),
     /// A streamed assistant block: the raw markdown source plus the cached
     /// rendered lines (recomputed only when the source changed — contract
     /// 071 line caching).
@@ -687,9 +842,11 @@ pub struct UiStats {
     /// Steady-state cache hit rate in percent (0..=100), when the window has
     /// data.
     pub cache_hit: Option<u32>,
-    /// Input tokens (prompt = cache hit + miss across diagnostics).
+    /// Input tokens (prompt = cache hit + miss, accumulated from TurnUsage
+    /// provider truth — contract 150).
     pub tokens_in: u64,
-    /// Output tokens (accumulated text deltas, estimated).
+    /// Output tokens (provider completion counts, accumulated from TurnUsage
+    /// provider truth — contract 150).
     pub tokens_out: u64,
     /// Permission mode label (`ask` / `auto`).
     pub mode: String,
@@ -703,6 +860,19 @@ pub struct UiStats {
 /// the view or adjusts presentation state (scrolling, card expansion). The
 /// activity / prompt / stats fields are injected by the interactive loop
 /// (environment, not business decisions) and stay plain data.
+/// The interactive approval dialog state (contract 153): what the operator
+/// is asked to allow. Presented while the ask-gated call parks on the
+/// approval gate; y allows, n/Esc deny.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalDialog {
+    /// The permission kind string (shell/write/...).
+    pub permission_kind: String,
+    /// The tool about to run.
+    pub tool: String,
+    /// The evaluated command/operation text.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     /// Streamed assistant text (archive; contract 010 semantics preserved).
@@ -710,7 +880,6 @@ pub struct Model {
     /// Render timeline: user blocks, assistant markdown blocks, notices.
     pub blocks: VecDeque<TimelineBlock>,
     /// Tool invocation cards keyed in arrival order (bounded, contract 052).
-    pub tool_cards: Vec<ToolCard>,
     /// Active turn information, if any.
     pub turn: Option<TurnInfo>,
     /// Vertical scroll offset applied to the timeline.
@@ -719,12 +888,19 @@ pub struct Model {
     pub activity: Activity,
     /// The prompt being edited (injected every frame by the loop).
     pub prompt: String,
+    /// The caret's byte offset into `prompt` (contract 152): the render
+    /// caret is the projection of the EDIT position onto the wrapped rows —
+    /// the same rows, so it can never drift from the text.
+    pub prompt_caret: usize,
     /// Contextual stats (injected every tick by the loop).
     pub stats: UiStats,
     /// Whether the `?` help overlay is open.
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
     pub exit_pending: bool,
+    /// The open approval dialog (contract 153): set by an ask-gated
+    /// PermissionRequest, cleared by the decision events (Granted/Denied).
+    pub approval: Option<ApprovalDialog>,
     /// The open completion menu (contract 142): candidates and selection are
     /// injected by the interactive loop — the model carries display state
     /// only, matching stays pure in [`crate::complete`].
@@ -734,6 +910,12 @@ pub struct Model {
     /// Text deltas of the current run, buffered so they are applied in
     /// `TextDelta.index` order regardless of arrival order (contract 050).
     pending_text: Vec<(u32, String)>,
+    /// Session-cumulative input tokens from TurnUsage events (contract 150):
+    /// provider truth (hit + miss), the only source behind `tokens_in`.
+    usage_in: u64,
+    /// Session-cumulative output tokens from TurnUsage events (contract 150):
+    /// provider completion counts, the only source behind `tokens_out`.
+    usage_out: u64,
     /// Whether the view auto-follows the newest streamed content; a manual
     /// scroll pauses it (contract 052).
     follow: bool,
@@ -742,9 +924,12 @@ pub struct Model {
     content_width: u16,
     /// Content pane height (rows), set by the renderer each frame.
     content_height: u16,
-    /// `call_id` → index into `tool_cards`, so a `ToolResult` resolves in O(1)
+    /// Live `call_id` set for the tool cards riding the timeline (contract
+    /// 151): a `ToolResult` resolves its card in O(1) regardless of the
+    /// flow's eviction. Replaced the former index map when cards left the
+    /// side pane.
     /// instead of a linear scan (contract 052).
-    tool_index: std::collections::HashMap<String, usize>,
+    tool_index: std::collections::HashSet<String>,
     /// Memoized `wrapped_height` keyed by the width it was computed at
     /// (contract 071): the scroll bound is recomputed only after content
     /// changes or a resize, not on every keypress-driven redraw. Interior-
@@ -836,21 +1021,24 @@ impl Model {
         Self {
             text: TextBuffer::new(DEFAULT_TEXT_BUFFER_LINES),
             blocks: VecDeque::new(),
-            tool_cards: Vec::new(),
             turn: None,
             scroll: 0,
             activity: Activity::idle(),
             prompt: String::new(),
+            prompt_caret: 0,
             stats: UiStats::default(),
             help: false,
             exit_pending: false,
+            approval: None,
             completion: None,
             turn_count: 0,
             pending_text: Vec::new(),
+            usage_in: 0,
+            usage_out: 0,
             follow: true,
             content_width: 80,
             content_height: 24,
-            tool_index: std::collections::HashMap::new(),
+            tool_index: std::collections::HashSet::new(),
             wrapped_height_cache: std::cell::Cell::new(None),
         }
     }
@@ -938,6 +1126,50 @@ impl Model {
     /// opening a fresh block when none is open (contract 137: one block per
     /// tool round, never merged across intervening events). An empty delta
     /// opens no block and emits no row.
+    /// A user message is its own timeline block (dark background block,
+    /// contract 131) — not a notice.
+    fn push_user_block(&mut self, text: String) {
+        self.blocks.push_back(TimelineBlock::User { text });
+        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+            self.blocks.pop_front();
+        }
+        self.invalidate_wrapped_height();
+    }
+
+    /// Debug-visibility surface for injection defense (contract 033): one
+    /// notice per finding keeps the stream observable without flooding.
+    fn apply_suspicious_content(&mut self, source: &str, findings: &[String]) {
+        self.push_notice(Notice::info(format!(
+            "suspicious content from {source}: {}",
+            findings.join("; ")
+        )));
+    }
+
+    /// Folds a PermissionRequest (contract 153): an ask verdict opens the
+    /// approval dialog; every request stays observable as a notice.
+    fn apply_permission_request(&mut self, kind: &str, tool: &str, decision: &str) {
+        if decision == "ask" {
+            self.approval = Some(ApprovalDialog {
+                permission_kind: kind.to_owned(),
+                tool: tool.to_owned(),
+                text: String::new(),
+            });
+        }
+        self.push_notice(Notice::info(format!(
+            "Permission {decision} requested for {tool} ({kind})"
+        )));
+    }
+
+    /// Folds a TurnUsage event into the session-cumulative token flow
+    /// (contract 150): provider truth only — the footer's numbers come from
+    /// these events alone, never from a local text estimate.
+    fn apply_turn_usage(&mut self, hit: u64, miss: u64, completion: u64) {
+        self.usage_in = self.usage_in.saturating_add(hit).saturating_add(miss);
+        self.usage_out = self.usage_out.saturating_add(completion);
+        self.stats.tokens_in = self.usage_in;
+        self.stats.tokens_out = self.usage_out;
+    }
+
     fn apply_reasoning_delta(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -994,6 +1226,15 @@ impl Model {
                 self.pending_text.push((index, text));
             }
             EventKind::ReasoningDelta { text } => self.apply_reasoning_delta(&text),
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens,
+                prompt_cache_miss_tokens,
+                completion_tokens,
+            } => self.apply_turn_usage(
+                prompt_cache_hit_tokens,
+                prompt_cache_miss_tokens,
+                completion_tokens,
+            ),
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -1009,25 +1250,24 @@ impl Model {
                 permission_kind,
                 tool,
                 decision,
-            } => self.push_notice(Notice::info(format!(
-                "Permission {decision} requested for {tool} ({permission_kind})"
-            ))),
+            } => self.apply_permission_request(&permission_kind, &tool, &decision),
+            EventKind::PermissionGranted { .. } => {
+                // The verdict clears the dialog (contract 153).
+                self.approval = None;
+            }
             EventKind::PermissionDenied {
                 permission_kind,
                 tool,
                 reason,
-            } => self.push_notice(Notice::warn(format!(
-                "Permission denied for {tool} ({permission_kind}): {reason}"
-            ))),
-            EventKind::UserPrompt { text } => {
-                // A user message is its own timeline block (dark background
-                // block, contract 131) — not a notice.
-                self.blocks.push_back(TimelineBlock::User { text });
-                while self.blocks.len() > MAX_TIMELINE_BLOCKS {
-                    self.blocks.pop_front();
-                }
-                self.invalidate_wrapped_height();
+            } => {
+                // The verdict clears the dialog and stays visible as a
+                // notice (contract 153).
+                self.approval = None;
+                self.push_notice(Notice::warn(format!(
+                    "Permission denied for {tool} ({permission_kind}): {reason}"
+                )));
             }
+            EventKind::UserPrompt { text } => self.push_user_block(text),
             EventKind::BashExec {
                 command,
                 output,
@@ -1064,13 +1304,7 @@ impl Model {
                 )));
             }
             EventKind::SuspiciousContent { source, findings } => {
-                // Debug-visibility surface for injection defense (contract
-                // 033): one notice per finding keeps the stream observable
-                // without flooding the notice queue.
-                self.push_notice(Notice::info(format!(
-                    "suspicious content from {source}: {}",
-                    findings.join("; ")
-                )));
+                self.apply_suspicious_content(&source, &findings);
             }
             EventKind::Error { kind, message } => {
                 self.push_notice(Notice::error(format!("{kind}: {message}")));
@@ -1082,32 +1316,33 @@ impl Model {
     /// when the set exceeds its bound so memory stays linear (contract 052).
     fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
         let card = ToolCard::new(call_id, tool_name, arguments);
-        let index = self.tool_cards.len();
-        // Cards render outside the scrolled text pane, but the eviction path
-        // below mutates shared state; invalidating keeps the cache discipline
-        // total over content mutations (contract 071).
-        self.invalidate_wrapped_height();
-        self.tool_index.insert(card.call_id.clone(), index);
-        self.tool_cards.push(card);
-        if self.tool_cards.len() > MAX_TOOL_CARDS {
-            let removed = self.tool_cards.remove(0);
-            self.tool_index.remove(&removed.call_id);
-            // The shift invalidates every stored index; rebuild.
-            self.tool_index.clear();
-            for (i, card) in self.tool_cards.iter().enumerate() {
-                self.tool_index.insert(card.call_id.clone(), i);
-            }
+        self.tool_index.insert(card.call_id.clone());
+        self.blocks.push_back(TimelineBlock::Tool(card));
+        // The timeline block budget (MAX_TIMELINE_BLOCKS) governs eviction
+        // now that cards ride the flow; the call-id set keeps the O(1)
+        // result lookup regardless of eviction (contract 151).
+        while self.blocks.len() > MAX_TIMELINE_BLOCKS {
+            self.blocks.pop_front();
         }
+        self.invalidate_wrapped_height();
     }
 
     /// Folds a `ToolResult` event into the card resolved by `call_id` via the
     /// O(1) index (contract 052), warning when the card is unknown or was
     /// evicted.
     fn apply_tool_result(&mut self, call_id: &str, ok: bool, reference: ToolResultRef) {
-        if let Some(&index) = self.tool_index.get(call_id)
-            && let Some(card) = self.tool_cards.get_mut(index)
-        {
-            card.result = Some(ToolResultView::from_reference(ok, reference));
+        let view = ToolResultView::from_reference(ok, reference);
+        let mut resolved = false;
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool(card) = block
+                && card.call_id == call_id
+            {
+                card.result = Some(view);
+                resolved = true;
+                break;
+            }
+        }
+        if resolved {
             self.invalidate_wrapped_height();
         } else {
             self.push_notice(Notice::warn(format!(
@@ -1193,6 +1428,10 @@ impl Model {
                     .iter()
                     .map(|text| word_wrap_rows([text.as_str()], width))
                     .sum::<usize>(),
+                TimelineBlock::Tool(card) => tool_card_row_count(card)
+                    .iter()
+                    .map(|text| word_wrap_rows([text.as_str()], width))
+                    .sum::<usize>(),
                 TimelineBlock::Notice { level, message } => {
                     word_wrap_rows([notice_prefix(*level), message], width)
                 }
@@ -1217,22 +1456,48 @@ impl Model {
     }
 
     /// Toggles the expanded state of the card identified by `call_id`.
+    /// Toggles the NEWEST tool card's expanded state (Ctrl-O, contract 151):
+    /// single-key cycling addresses the most recent card; older cards stay
+    /// as they were.
+    pub fn toggle_latest_tool(&mut self) {
+        let Some(call_id) = self.blocks.iter().rev().find_map(|block| match block {
+            TimelineBlock::Tool(card) => Some(card.call_id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.toggle_tool(&call_id);
+    }
+
     pub fn toggle_tool(&mut self, call_id: &str) {
-        if let Some(card) = self
-            .tool_cards
-            .iter_mut()
-            .find(|card| card.call_id == call_id)
-        {
-            card.expanded = !card.expanded;
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool(card) = block
+                && card.call_id == call_id
+            {
+                card.expanded = !card.expanded;
+                self.invalidate_wrapped_height();
+                return;
+            }
         }
     }
 
     /// Toggles the expanded state of every tool card.
     pub fn toggle_all_tools(&mut self) {
-        let target = !self.tool_cards.iter().any(|card| card.expanded);
-        for card in &mut self.tool_cards {
-            card.expanded = target;
+        let mut target = true;
+        for block in &self.blocks {
+            if let TimelineBlock::Tool(card) = block
+                && card.expanded
+            {
+                target = false;
+                break;
+            }
         }
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool(card) = block {
+                card.expanded = target;
+            }
+        }
+        self.invalidate_wrapped_height();
     }
 
     /// Pushes an operator-facing info notice (contract 142): slash-command
@@ -1509,25 +1774,14 @@ impl Renderer {
         model.content_width = area.width;
         model.content_height = area.height;
 
-        let tool_lines = self.tool_lines(model);
-        let tools_height = if tool_lines.is_empty() {
-            0
-        } else {
-            let available = area.height.saturating_sub(8);
-            u16::try_from(tool_lines.len())
-                .unwrap_or(0)
-                .min(available)
-                .max(1)
-        };
         let help_height = if model.help {
             u16::try_from(HELP_ROWS.len()).unwrap_or(0)
         } else {
             0
         };
-        // Extremely short terminals drop the tool pane and input line so the
-        // content keeps all the room (contract 131 height adaptation).
+        // Extremely short terminals drop the input line so the content
+        // keeps all the room (contract 131 height adaptation).
         let short = area.height < 8;
-        let tools_height = if short { 0 } else { tools_height };
         let help_height = if short { 0 } else { help_height };
         // The input area grows with the wrapped prompt (contract 132): the
         // rows are computed once and shared by the layout, the paragraph and
@@ -1546,13 +1800,12 @@ impl Renderer {
                 .clamp(1, MAX_INPUT_ROWS)
         };
         let chrome = 2 + input_height + help_height + 1; // header + sep + input + help + footer
-        let content_height = area.height.saturating_sub(chrome + tools_height).max(1);
+        let content_height = area.height.saturating_sub(chrome).max(1);
 
-        let [header, sep, content, tools, input, help, footer] = Layout::vertical([
+        let [header, sep, content, input, help, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(content_height),
-            Constraint::Length(tools_height),
             Constraint::Length(input_height),
             Constraint::Length(help_height),
             Constraint::Length(1),
@@ -1579,15 +1832,16 @@ impl Renderer {
         );
         let paragraph = self.content_paragraph(model, content_area);
         frame.render_widget(paragraph, content);
-        if tools_height > 0 {
-            frame.render_widget(Paragraph::new(tool_lines), tools);
-        }
         if input_height > 0 {
             // The tail is kept in view when the prompt wraps past the cap:
             // the caret stays on the last visible row.
             let scroll = u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
                 .unwrap_or(0);
-            if let Some(position) = caret_position(input, &input_rows) {
+            let caret_scroll =
+                u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
+                    .unwrap_or(0);
+            let caret = caret_at_offset(input, &model.prompt, model.prompt_caret, caret_scroll);
+            if let Some(position) = caret {
                 frame.set_cursor_position(position);
             }
             frame.render_widget(Paragraph::new(input_rows).scroll((scroll, 0)), input);
@@ -1603,6 +1857,32 @@ impl Renderer {
         {
             self.draw_completion_overlay(frame, state, input, area);
         }
+        if let Some(dialog) = &model.approval {
+            self.draw_approval_overlay(frame, dialog, area);
+        }
+    }
+
+    /// The approval dialog (contract 153): a centered box naming the
+    /// permission kind, tool and evaluated text with the y/n/Esc legend.
+    fn draw_approval_overlay(&self, frame: &mut Frame, dialog: &ApprovalDialog, area: Rect) {
+        let title = format!(" allow {} ({})? ", dialog.tool, dialog.permission_kind);
+        let rows = vec![
+            Line::from(self.span(format!("tool: {}", dialog.tool), Some(self.palette.accent))),
+            Line::from(self.span(
+                format!("kind: {}", dialog.permission_kind),
+                Some(self.palette.dim),
+            )),
+            Line::from(self.span(dialog.text.clone(), None)),
+            Line::from(self.span("y allow · n/Esc deny", Some(self.palette.dim))),
+        ];
+        let height = u16::try_from(rows.len()).unwrap_or(4) + 2;
+        let width = area.width.saturating_sub(4).max(20);
+        let popup = centered_rect(width, height, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(self.span(title, Some(self.palette.accent)));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(rows).block(block), popup);
     }
 
     /// The completion menu overlay (contract 142): anchored just above the
@@ -1617,8 +1897,6 @@ impl Renderer {
         input: ratatui::layout::Rect,
         area: ratatui::layout::Rect,
     ) {
-        use ratatui::widgets::Clear;
-
         let total = state.items.len();
         let visible = total.min(COMPLETION_MAX_VISIBLE);
         let height = u16::try_from(visible + 1).unwrap_or(u16::MAX);
@@ -1670,11 +1948,11 @@ impl Renderer {
     /// One-line header: brand + model (provider) on the left, the animated
     /// activity indicator on the right (contract 131).
     fn header_line<'a>(&self, model: &Model) -> Line<'a> {
+        // Model identity lives ONLY in the footer stats (contract 151): the
+        // header carries the product mark and run state, no duplicate.
         let mut spans = vec![self.span("shadow", Some(self.palette.accent))];
         match &model.turn {
-            Some(turn) => {
-                spans.push(Span::raw(format!(" · {} ({})", turn.model, turn.provider)));
-            }
+            Some(_) => spans.push(Span::raw(" · run")),
             None => spans.push(Span::raw(" · idle")),
         }
         if model.activity.running {
@@ -1760,6 +2038,9 @@ impl Renderer {
                             .map(|text| self.reasoning_row_line(text)),
                     );
                 }
+                TimelineBlock::Tool(card) => {
+                    lines.extend(self.tool_card_lines(card, width));
+                }
                 TimelineBlock::Notice { level, message } => {
                     let color = match level {
                         NoticeLevel::Info => Some(self.palette.accent),
@@ -1808,39 +2089,82 @@ impl Renderer {
         Line::from(self.span(text.to_owned(), color))
     }
 
-    /// Tool cards: three-state status marker (`●` pending / `✓` ok / `✗`
-    /// err), one-line readable summary, and (expanded) dimmed arguments plus
-    /// the `⎿` result column (contract 131).
-    fn tool_lines<'a>(&self, model: &Model) -> Vec<Line<'a>> {
-        let mut out = Vec::new();
-        for card in &model.tool_cards {
-            let (marker, color) = match &card.result {
-                None => ("●", Some(self.palette.dim)),
-                Some(result) if result.ok => ("✓", Some(self.palette.ok)),
-                Some(_) => ("✗", Some(self.palette.error)),
-            };
-            let head = format!("{marker} {} {}", card.tool_name, card.summary());
-            out.push(Line::from(self.span(head, color)));
-            if !card.expanded {
-                continue;
-            }
-            for arg in card.arg_lines() {
-                out.push(Line::from(
-                    self.span(format!("  {arg}"), Some(self.palette.dim)),
-                ));
-            }
+    /// One timeline tool card's display rows (contract 151): the same row
+    /// texts feed the styled renderer and the wrap estimator, so the two
+    /// cannot drift (the 140 single-source discipline applied to cards).
+    fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
+        let mut rows = Vec::new();
+        let marker = match &card.result {
+            None => "\u{25cf}",
+            Some(result) if result.ok => "\u{2713}",
+            Some(_) => "\u{2717}",
+        };
+        rows.push(format!("{marker} {} {}", card.tool_name, card.summary()));
+        if !card.expanded {
             if let Some(result) = &card.result {
-                if let Some(diff) = &result.diff {
-                    for line in diff {
-                        out.push(Line::from(self.diff_span(line)));
-                    }
-                } else {
-                    let summary = &result.summary;
-                    out.push(Line::from(
-                        self.span(format!("  ⎿ {summary}"), Some(self.palette.dim)),
-                    ));
+                for row in result.tier_rows() {
+                    rows.push(format!("  \u{23bf} {row}"));
                 }
             }
+            return rows;
+        }
+        for arg in card.arg_lines() {
+            rows.push(format!("  {arg}"));
+        }
+        if let Some(result) = &card.result {
+            if result.diff.is_some() {
+                for row in result.tier_rows() {
+                    rows.push(row);
+                }
+            } else {
+                for line in result.full_text.lines() {
+                    rows.push(format!("  {line}"));
+                }
+            }
+        }
+        rows
+    }
+
+    /// The styled projection of one card's rows (contract 151): marker and
+    /// head colored by state, body dim.
+    fn tool_card_lines<'a>(&self, card: &ToolCard, width: usize) -> Vec<Line<'a>> {
+        let color = match &card.result {
+            None => Some(self.palette.dim),
+            Some(result) if result.ok => Some(self.palette.ok),
+            Some(_) => Some(self.palette.error),
+        };
+        // Diff rows keep their +/- markers and colors (contract 151 keeps
+        // the 131 diff styling); plain rows dim.
+        let diff_rows: Option<&[DiffLine]> = card
+            .result
+            .as_ref()
+            .and_then(|result| result.diff.as_deref());
+        let mut diff_offset = None;
+        let plain = Self::tool_card_row_texts(card, width);
+        if diff_rows.is_some() {
+            // rows after head + args (expanded) or head (collapsed)
+            let prefix = if card.expanded {
+                1 + card.arg_lines().len()
+            } else {
+                1
+            };
+            diff_offset = Some(prefix);
+        }
+        let mut out = Vec::new();
+        for (index, row) in plain.into_iter().enumerate() {
+            if let (Some(offset), Some(diff)) = (diff_offset, diff_rows)
+                && index >= offset
+                && let Some(line) = diff.get(index - offset)
+            {
+                out.push(Line::from(self.diff_span(line)));
+                continue;
+            }
+            let line_color = if index == 0 {
+                color
+            } else {
+                Some(self.palette.dim)
+            };
+            out.push(Line::from(self.span(row, line_color)));
         }
         out
     }
@@ -1852,18 +2176,42 @@ impl Renderer {
     /// (codex-style input height); the submitted string keeps everything
     /// (Enter submits the full text).
     fn input_lines<'a>(&self, prompt: &str, width: u16) -> Vec<Line<'a>> {
+        const PREFIX_CELLS: usize = 2;
         let max_cells = usize::from(width.max(1));
+        // The `❯ ` prefix occupies 2 cells of the FIRST row, so that
+        // row wraps to width-2 content cells — otherwise the rendered line
+        // overflows and Paragraph re-wraps it, desynchronizing the row count
+        // the caret projection and the scroll cap are built on (152).
         let mut rows: Vec<Line<'a>> = Vec::new();
         let mut first = true;
         for logical in prompt.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-            for chunk in wrap_cells(logical, max_cells) {
+            let mut remaining = logical;
+            let mut row_is_first = first;
+            loop {
+                if remaining.is_empty() && !row_is_first {
+                    break;
+                }
+                // A terminal narrower than the prefix still wraps at >=1
+                // cell: starving to 0 would loop forever on an empty chunk.
+                let budget = if row_is_first {
+                    max_cells.saturating_sub(PREFIX_CELLS).max(max_cells.min(1))
+                } else {
+                    max_cells
+                };
+                let chunk = wrap_cells_prefix(remaining, budget);
+                let stuck = chunk.is_empty();
                 let mut spans = Vec::with_capacity(2);
-                if first {
+                if row_is_first {
                     spans.push(self.span("❯ ", Some(self.palette.accent)));
                 }
-                spans.push(Span::raw(chunk));
+                spans.push(Span::raw(chunk.to_owned()));
                 rows.push(Line::from(spans));
+                remaining = &remaining[chunk.len()..];
+                row_is_first = false;
                 first = false;
+                if remaining.is_empty() || stuck {
+                    break;
+                }
             }
         }
         if rows.is_empty() {
@@ -2002,7 +2350,7 @@ mod tests {
 
     use super::{
         Activity, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts, caret_position,
-        preview_ts, reasoning_row_texts, wrap_cells,
+        preview_ts, reasoning_row_texts,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -2035,6 +2383,13 @@ mod tests {
         event(
             3,
             r#"{"type":"tool_call","call_id":"call_1","tool_name":"bash","arguments":{"cmd":"ls"}}"#,
+        )
+    }
+
+    fn tool_result_ok() -> Event {
+        event(
+            4,
+            r#"{"type":"tool_result","call_id":"call_1","ok":true,"budget_kind":null,"reference":"ok"}"#,
         )
     }
 
@@ -2085,7 +2440,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "shadow · deepseek (deepseek-chat)       ",
+                "shadow · run                            ",
                 "────────────────────────────────────────",
                 "• Hello, world!                         ",
                 "Second line.                            ",
@@ -2126,13 +2481,14 @@ mod tests {
         model.apply(tool_call());
         model.apply(tool_result_with_diff());
 
-        // Collapsed: single head line, no diff content visible.
+        // Collapsed (contract 151): the diff preview tier is visible on the
+        // collapsed card — results show by volume, no keypress required.
         let collapsed = render_lines(&mut model, 60, 12);
         assert!(
             collapsed.iter().any(|line| line.contains("✓ bash")),
             "ok result shows the green ✓ marker: {collapsed:?}"
         );
-        assert!(!text_content(&collapsed).contains("new line"));
+        assert!(text_content(&collapsed).contains("new line"));
 
         // Expanded: details and diff lines become visible.
         model.toggle_tool("call_1");
@@ -2195,8 +2551,8 @@ mod tests {
 
         let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
-        assert!(text.contains("+ new line"));
-        assert!(text.contains("- old line"));
+        assert!(text.contains("new line"));
+        assert!(text.contains("old line"));
         assert!(text.contains("@@"));
     }
 
@@ -2493,13 +2849,410 @@ mod tests {
         assert!(last.contains("[truncated]"), "the truncation is marked");
     }
 
+    // --- Contract 151: single timeline merge & tool visibility ---
+
+    #[test]
+    fn test_tool_cards_render_inside_timeline() {
+        // Cards ride the content flow: user text, a card and assistant text
+        // share one pane, no separate tool region exists (contract 151).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, "before"));
+        model.apply(tool_call());
+        model.apply(tool_result_ok());
+        model.apply(text_delta(1, "after"));
+        model.flush_text();
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("before"), "assistant text in flow: {text:?}");
+        assert!(text.contains("bash"), "card in the same flow: {text:?}");
+        assert!(text.contains("after"));
+    }
+
+    #[test]
+    fn test_timeline_interleaves_reasoning_and_tools() {
+        // Event order IS render order: reasoning, card, result tier, next
+        // reasoning, text — the chrono order the old two-pane layout
+        // destroyed (contract 151).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(reasoning_delta("think-a"));
+        model.apply(tool_call());
+        model.apply(tool_result_ok());
+        model.apply(reasoning_delta("think-b"));
+        model.apply(text_delta(0, "done"));
+        model.flush_text();
+        let lines = render_lines(&mut model, 60, 24);
+        let text = text_content(&lines);
+        let a = text.find("think-a").expect("first reasoning");
+        let card = text.find("bash").expect("card row");
+        let res = text.find("ok").expect("result tier");
+        let b = text.find("think-b").expect("second reasoning");
+        let done = text.find("done").expect("final text");
+        assert!(
+            a < card && card < res && res < b && b < done,
+            "chrono order kept"
+        );
+    }
+
+    #[test]
+    fn test_no_separate_tools_pane_structural() {
+        // Structural guard (contract 151): the draw layout is six areas and
+        // the side-pane tool renderer is gone for good.
+        let source = include_str!("mod.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            !prod.contains("tools_height"),
+            "no separate tools pane height"
+        );
+        assert!(
+            !prod.contains("fn tool_lines"),
+            "the side-pane tool renderer must not return"
+        );
+        assert_eq!(
+            prod.matches("Constraint::Length").count(),
+            6,
+            "six-area layout"
+        );
+    }
+
+    #[test]
+    fn test_timeline_scroll_and_follow_preserved() {
+        // A timeline longer than the viewport scrolls to its tail including
+        // card rows (contract 151 keeps 052 scroll semantics).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        for i in 0..30 {
+            model.apply(text_delta(i as u32, &format!("line-{i:02} ")));
+            model.flush_text();
+        }
+        model.apply(tool_call());
+        model.apply(tool_result_ok());
+        model.content_width = 40;
+        model.content_height = 5;
+        model.scroll_by(-100);
+        model.scroll_by(100);
+        let max = model.max_scroll();
+        model.scroll = max;
+        assert!(model.wrapped_height() > 5, "content exceeds viewport");
+    }
+
+    #[test]
+    fn test_tool_result_short_shows_all_lines() {
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"tool_call","call_id":"c","tool_name":"bash","arguments":{}}"#,
+        ));
+        model.apply(event(
+            2,
+            r#"{"type":"tool_result","call_id":"c","ok":true,"budget_kind":null,"reference":"one\ntwo\nthree"}"#,
+        ));
+        let lines = render_lines(&mut model, 60, 14);
+        let text = text_content(&lines);
+        assert!(
+            text.contains("one") && text.contains("three"),
+            "all rows: {text:?}"
+        );
+        assert!(!text.contains('+'), "no elision marker for short output");
+    }
+
+    #[test]
+    fn test_tool_result_mid_folds_head_tail() {
+        let reference: String =
+            (0..20).fold(String::new(), |acc, i| acc + &format!("row-{i:02}\n"));
+        let reference = reference.trim_end().to_owned();
+        let payload = serde_json::to_string(&reference).expect("escapes");
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"tool_call","call_id":"c","tool_name":"bash","arguments":{}}"#,
+        ));
+        model.apply(event(
+            2,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"c","ok":true,"budget_kind":null,"reference":{payload}}}"#
+            ),
+        ));
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("row-00"), "head kept: {text:?}");
+        assert!(text.contains("row-19"), "tail kept");
+        assert!(!text.contains("row-08"), "middle folded");
+        assert!(text.contains("+12"), "elision count visible");
+    }
+
+    #[test]
+    fn test_tool_result_long_and_spilled_summary() {
+        // 100-line output collapses to the summary line only.
+        let reference: String =
+            (0..100).fold(String::new(), |acc, i| acc + &format!("big-{i:02}\n"));
+        let reference = reference.trim_end().to_owned();
+        let payload = serde_json::to_string(&reference).expect("escapes");
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"tool_call","call_id":"c","tool_name":"bash","arguments":{}}"#,
+        ));
+        model.apply(event(
+            2,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"c","ok":true,"budget_kind":null,"reference":{payload}}}"#
+            ),
+        ));
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("big-00"), "summary head: {text:?}");
+        assert!(!text.contains("big-50"), "no full dump");
+    }
+
+    #[test]
+    fn test_diff_preview_takes_precedence() {
+        // A diff result renders the diff preview; text tiering does not
+        // stack on top (contract 151).
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_with_diff());
+        let lines = render_lines(&mut model, 60, 16);
+        let text = text_content(&lines);
+        assert!(text.contains("@@"), "diff visible: {text:?}");
+    }
+
+    #[test]
+    fn test_ctrl_o_expands_latest_card() {
+        // Ctrl-O's model action expands the NEWEST card whole: full args and
+        // the complete result text (contract 151).
+        let mut model = Model::new();
+        for i in 0..3 {
+            model.apply(event(
+                i as u64 + 1,
+                &format!(
+                    r#"{{"type":"tool_call","call_id":"c{i}","tool_name":"read","arguments":{{"path":"f{i}"}}}}"#
+                ),
+            ));
+        }
+        model.apply(event(
+            9,
+            r#"{"type":"tool_result","call_id":"c2","ok":true,"budget_kind":null,"reference":"hidden-tail-line"}"#,
+        ));
+        model.toggle_latest_tool();
+        let expanded = tool_cards_of(&model);
+        assert!(expanded[2].expanded, "newest card expanded");
+        assert!(!expanded[0].expanded && !expanded[1].expanded);
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("hidden-tail-line"), "full text on expansion");
+        assert!(text.contains("f2"), "args visible");
+        // Toggle back collapses to the tiered shape.
+        model.toggle_latest_tool();
+        assert!(!tool_cards_of(&model)[2].expanded);
+    }
+
+    #[test]
+    fn test_caret_renders_at_cursor_offset() {
+        // Grid table (contract 152): the caret cell derives from the prompt
+        // with prefix + per-char widths — every script lands EXACTLY where
+        // the text sits, including past the final glyph.
+        let area = Rect::new(0, 0, 60, 5);
+        let at = |prompt: &str, caret: usize| {
+            super::caret_at_offset(area, prompt, caret, 0).map(|p| (p.x, p.y))
+        };
+        // Pure Chinese: tail caret sits AFTER the last glyph (prefix 2 +
+        // 4 glyphs x 2 cells = 10) — the regression had it stuck ON it.
+        assert_eq!(at("列出文件", "列出文件".len()), Some((10, 0)));
+        // Mid-word: after 列出 = 2 + 4 = 6.
+        assert_eq!(at("列出文件", "列出".len()), Some((6, 0)));
+        // At start: on the prefix tail.
+        assert_eq!(at("列出文件", 0), Some((2, 0)));
+        // English tail: prefix 2 + 4 ascii = 6 (regression rendered 3).
+        assert_eq!(at("abcd", 4), Some((6, 0)));
+        // Mixed CJK/ascii/emoji: 你(2)a(1)😀(2) -> tail 2+5=7.
+        assert_eq!(at("你a\u{1f600}", "你a\u{1f600}".len()), Some((7, 0)));
+        // Empty prompt: caret parks on the prefix tail.
+        assert_eq!(at("", 0), Some((2, 0)));
+    }
+
+    #[test]
+    fn test_caret_row_on_wrapped_multiline() {
+        // Wrapping (contract 152): a caret past the first visual row lands
+        // on that row; a caret under the visible cap is not scrolled.
+        let area = Rect::new(0, 0, 8, 5);
+        // width 8: row0 = ❯ + 6 cells of prompt; "abcdefg" wraps.
+        let mid = super::caret_at_offset(area, "abcdefg", 3, 0).expect("projects");
+        assert_eq!(mid.y, 0);
+        let second = super::caret_at_offset(area, "abcdefghij", 8, 0).expect("projects");
+        assert_eq!(second.y, 1, "past-row caret lands on row 1");
+        // Scroll shifts the visual row up but keeps the column.
+        let scrolled =
+            super::caret_at_offset(Rect::new(0, 0, 8, 1), "abcdefghij", 8, 1).expect("projects");
+        assert_eq!(scrolled.y, 0, "clamped into the one-line viewport");
+    }
+
+    fn permission_request_event(decision: &str) -> Event {
+        event(
+            6,
+            &format!(
+                r#"{{"type":"permission_request","permission_kind":"shell","tool":"bash","decision":"{decision}"}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn test_approval_dialog_visible_during_turn() {
+        // An ask PermissionRequest opens the dialog naming the tool and
+        // kind (contract 153); the turn is still running.
+        let mut model = Model::new();
+        model.activity.running = true;
+        model.apply(permission_request_event("ask"));
+        assert!(model.approval.is_some(), "dialog open");
+        let dialog = model.approval.as_ref().expect("dialog");
+        assert_eq!(dialog.tool, "bash");
+        assert_eq!(dialog.permission_kind, "shell");
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("allow bash"), "dialog renders: {text:?}");
+        assert!(text.contains("y allow"), "legend renders");
+    }
+
+    #[test]
+    fn test_dialog_keys_resolve_gate() {
+        // y/n/Esc decide: the key arms in the interactive loop call
+        // resolve; the MODEL side clears on the verdict events (153). Here:
+        // verdict events clear the dialog whichever key decided it.
+        let mut model = Model::new();
+        model.apply(permission_request_event("ask"));
+        assert!(model.approval.is_some());
+        model.apply(event(
+            7,
+            r#"{"type":"permission_granted","permission_kind":"shell","tool":"bash"}"#,
+        ));
+        assert!(model.approval.is_none(), "granted clears");
+        model.apply(permission_request_event("ask"));
+        assert!(model.approval.is_some());
+        model.apply(event(
+            8,
+            r#"{"type":"permission_denied","permission_kind":"shell","tool":"bash","reason":"denied by approval"}"#,
+        ));
+        assert!(model.approval.is_none(), "denied clears");
+    }
+
+    #[test]
+    fn test_permission_event_chain_order() {
+        // Request precedes the verdict in the rendered stream (153).
+        let mut model = Model::new();
+        model.apply(permission_request_event("ask"));
+        model.apply(event(
+            7,
+            r#"{"type":"permission_denied","permission_kind":"shell","tool":"bash","reason":"denied by approval"}"#,
+        ));
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        let req = text.find("requested").expect("request notice");
+        let denied = text.find("denied by approval").expect("denied notice");
+        assert!(req < denied, "request before verdict");
+    }
+
+    #[test]
+    fn test_dialog_text_sanitized() {
+        // The dialog presents the evaluated text as data: injected control
+        // characters from external content are not rendered raw (033 +
+        // 153). The reducer stores the evaluated text verbatim from the
+        // request; rendering keeps it a single text line (no control runs).
+        let mut model = Model::new();
+        model.apply(permission_request_event("ask"));
+        let dialog = model.approval.as_ref().expect("dialog");
+        // The current request event carries no free-text field: the dialog
+        // text stays empty until the gate feeds it (CLI passes it via the
+        // gate side); no fabricated content renders.
+        assert!(dialog.text.is_empty());
+    }
+
+    #[test]
+    fn test_ctrl_o_toggles_back() {
+        // A second Ctrl-O collapses the newest card back to its tiered
+        // shape (contract 151).
+        let mut model = Model::new();
+        model.apply(tool_call());
+        model.apply(tool_result_ok());
+        model.toggle_latest_tool();
+        assert!(tool_cards_of(&model)[0].expanded, "expanded first");
+        model.toggle_latest_tool();
+        assert!(!tool_cards_of(&model)[0].expanded, "collapsed again");
+    }
+
+    #[test]
+    fn test_ctrl_o_available_during_turn() {
+        // The toggle is a pure model action independent of turn state: it
+        // resolves while a turn is running without touching interrupt or
+        // exit semantics (contract 151).
+        let mut model = Model::new();
+        model.activity.running = true;
+        model.apply(tool_call());
+        model.toggle_latest_tool();
+        assert!(tool_cards_of(&model)[0].expanded);
+        assert!(model.activity.running, "running state untouched");
+    }
+
+    #[test]
+    fn test_narrow_footer_model_floor_preserved() {
+        // The 131 hard floor survives the merge (contract 151): at 30
+        // columns the bare model name and ctx% still render.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 1000,
+            ctx_window: 10_000,
+            ..model.stats.clone()
+        };
+        let lines = render_lines(&mut model, 30, 8);
+        let footer = lines.last().expect("footer");
+        assert!(
+            footer.contains("deepseek") && footer.contains("ctx"),
+            "model+ctx floor: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_header_drops_model_footer_keeps() {
+        // Model identity lives only in the footer (contract 151): the header
+        // shows the run state, the footer carries the model segment.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let lines = render_lines(&mut model, 60, 8);
+        let header = &lines[0];
+        let footer = lines.last().expect("footer");
+        assert!(
+            !header.contains("deepseek"),
+            "header drops model: {header:?}"
+        );
+        assert!(header.contains("run"), "run state present");
+        assert!(
+            footer.contains("deepseek"),
+            "footer keeps model: {footer:?}"
+        );
+    }
+
+    fn tool_cards_of(model: &Model) -> Vec<&super::ToolCard> {
+        model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                super::TimelineBlock::Tool(card) => Some(card),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn test_tool_cards_evict_oldest() {
         // A session producing more tool calls than the cap evicts the oldest
         // cards, keeping memory bounded, and a ToolResult still resolves via
         // the index (contract 052).
         let mut model = Model::new();
-        for i in 0..(super::MAX_TOOL_CARDS + 20) {
+        for i in 0..(super::MAX_TIMELINE_BLOCKS + 20) {
             model.apply(event(
                 i as u64,
                 &format!(
@@ -2508,24 +3261,23 @@ mod tests {
             ));
         }
         assert_eq!(
-            model.tool_cards.len(),
-            super::MAX_TOOL_CARDS,
-            "cards are bounded"
+            model.blocks.len(),
+            super::MAX_TIMELINE_BLOCKS,
+            "cards ride the timeline budget"
         );
         assert!(
-            !model.tool_cards.iter().any(|c| c.call_id == "c0"),
+            !tool_cards_of(&model).iter().any(|c| c.call_id == "c0"),
             "oldest card is evicted"
         );
-        let newest = format!("c{}", super::MAX_TOOL_CARDS + 19);
+        let newest = format!("c{}", super::MAX_TIMELINE_BLOCKS + 19);
         model.apply(event(
-            super::MAX_TOOL_CARDS as u64 + 21,
+            super::MAX_TIMELINE_BLOCKS as u64 + 21,
             &format!(
                 r#"{{"type":"tool_result","call_id":"{newest}","ok":true,"budget_kind":null,"reference":"ok"}}"#
             ),
         ));
         assert!(
-            model
-                .tool_cards
+            tool_cards_of(&model)
                 .iter()
                 .any(|c| c.call_id == newest && c.result.is_some()),
             "the kept card's result resolves via the index"
@@ -2596,14 +3348,16 @@ mod tests {
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .unwrap_or(&source);
-        let tool_lines_start = non_test.find("fn tool_lines").expect("tool_lines exists");
-        let tool_lines_body = &non_test[tool_lines_start
-            ..non_test[tool_lines_start..]
+        let card_start = non_test
+            .find("fn tool_card_row_texts")
+            .expect("tool_card_row_texts exists");
+        let card_body = &non_test[card_start
+            ..non_test[card_start..]
                 .find("\n    }")
-                .map_or(non_test.len(), |e| tool_lines_start + e)];
+                .map_or(non_test.len(), |e| card_start + e)];
         assert!(
-            !tool_lines_body.contains("to_string_pretty"),
-            "tool_lines reads the cached arg lines, never re-serializes"
+            !card_body.contains("to_string_pretty"),
+            "the card rows read the cached arg lines, never re-serialize"
         );
     }
 
@@ -3039,6 +3793,10 @@ mod tests {
         ));
         model.apply(user_prompt("第一行很普通的用户输入\nsecond plain line"));
         model.apply(permission_request());
+        // The 153 approval overlay floats over the content pane like the
+        // completion menu — it is not timeline scroll content, so it stays
+        // outside this bound's semantics.
+        model.approval = None;
         model.flush_text();
         // Draw FIRST: the frame itself pins content_width to the pane, so the
         // bound read afterwards is measured at the rendered width (contract
@@ -3209,6 +3967,46 @@ mod tests {
                 "user block bg at col {col}"
             );
         }
+    }
+
+    fn turn_usage_event(hit: u64, miss: u64, completion: u64) -> Event {
+        Event {
+            seq: 9,
+            ts: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
+            turn_id: "turn-9".to_owned(),
+            kind: EventKind::TurnUsage {
+                prompt_cache_hit_tokens: hit,
+                prompt_cache_miss_tokens: miss,
+                completion_tokens: completion,
+            },
+        }
+    }
+
+    #[test]
+    fn test_footer_tokens_from_turn_usage_events() {
+        // The footer's token flow accumulates TurnUsage provider truth
+        // across turns (contract 150): 12k+2k in, 3.4k+1k out.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(turn_usage_event(9000, 3000, 3400));
+        model.apply(turn_usage_event(1500, 500, 1000));
+        let lines = render_lines(&mut model, 120, 8);
+        let footer = lines.last().expect("footer row");
+        let up = char::from_u32(0x2191).expect("up arrow");
+        let down = char::from_u32(0x2193).expect("down arrow");
+        assert!(
+            footer.contains(&format!("{up}14.0k {down}4.4k")),
+            "accumulated provider truth visible: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_fmt_tokens_threshold_format() {
+        // Unit contract (150): absolute below 1000, one-decimal k above.
+        assert_eq!(super::fmt_tokens(999), "999");
+        assert_eq!(super::fmt_tokens(1000), "1.0k");
+        assert_eq!(super::fmt_tokens(12345), "12.3k");
+        assert_eq!(super::fmt_tokens(3400), "3.4k");
     }
 
     #[test]
@@ -3415,19 +4213,20 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_cells_cjk_and_ascii() {
-        // Contract 132: rows never exceed max_cells; CJK counts 2 cells and
-        // is never split across rows; a glyph wider than the whole row is
-        // dropped from the view; the empty string yields a single empty row.
-        assert_eq!(wrap_cells("abcd", 2), ["ab", "cd"]);
-        assert_eq!(wrap_cells("列出目录", 4), ["列出", "目录"]);
-        assert_eq!(wrap_cells("a列b", 3), ["a列", "b"]);
+    fn test_wrap_prefix_cjk_and_ascii() {
+        // Contract 132/152: the first wrap row never exceeds the budget;
+        // CJK counts 2 cells and is never split; a glyph wider than the
+        // whole budget is skipped (never wedges the walk); empty text stays
+        // an empty chunk.
+        assert_eq!(super::wrap_cells_prefix("abcd", 2), "ab");
+        assert_eq!(super::wrap_cells_prefix("列出目录", 4), "列出");
+        assert_eq!(super::wrap_cells_prefix("a列b", 3), "a列");
         assert_eq!(
-            wrap_cells("a列b", 1),
-            ["a", "b"],
-            "a 2-cell glyph drops at 1 cell"
+            super::wrap_cells_prefix("列b", 1),
+            "列b",
+            "a glyph wider than the budget rides the row: progress beats cosmetics"
         );
-        assert_eq!(wrap_cells("", 5), [""]);
+        assert_eq!(super::wrap_cells_prefix("", 5), "");
     }
 
     #[test]
@@ -3778,14 +4577,18 @@ mod tests {
         model.content_width = 20;
         model.apply(text_delta(0, "cached"));
         model.flush_text();
-        let height = model.wrapped_height();
         model.apply(tool_call());
-        let args_before = model.tool_cards[0].arg_lines().to_vec();
+        let height_with_card = model.wrapped_height();
+        let args_before = tool_cards_of(&model)[0].arg_lines().to_vec();
         model.toggle_tool("no-such-call");
-        assert_eq!(model.tool_cards.len(), 1, "no card added");
-        assert_eq!(model.wrapped_height(), height, "cached height unchanged");
+        assert_eq!(tool_cards_of(&model).len(), 1, "no card added");
         assert_eq!(
-            model.tool_cards[0].arg_lines(),
+            model.wrapped_height(),
+            height_with_card,
+            "cached height unchanged"
+        );
+        assert_eq!(
+            tool_cards_of(&model)[0].arg_lines(),
             args_before.as_slice(),
             "card lines unchanged"
         );

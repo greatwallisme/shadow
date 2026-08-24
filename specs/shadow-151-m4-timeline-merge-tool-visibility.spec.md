@@ -1,0 +1,189 @@
+spec: task
+name: "shadow-151-m4-timeline-merge-tool-visibility"
+inherits: project
+tags: [m4, review-fix, tui, rendering]
+depends:
+  - shadow-149-m4-tui-live-event-bus
+estimate: 1d
+---
+
+## 意图
+
+处置用户实测 findings（2026-08-24 验证属实，对照 pi/codex/claude-code）：
+TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上下两个区域，思考与
+工具执行的先后顺序被布局结构销毁；工具卡默认折叠只显示一行摘要、结果视图仅
+保留首行 80 字符、展开键 `toggle_tool` 在 shadow-cli 全库零调用者——工具输出
+实际上永远看不到；header 与 footer 重复显示模型名。本合约把界面重构为单一
+时间线（思考/文本/工具/结果按事件顺序交织），工具结果按输出量自适应显示，
+绑定展开键位，消除模型名冗余。
+
+## 已定决策
+
+- 单时间线：`ToolCard` 作为时间线块并入 content 流（与文本/思考块同序渲染），
+  独立 tools 固定条与其高度预算删除；`draw()` 布局由七区收缩为六区（header /
+  sep / content / input / help / footer），`MAX_TOOL_CARDS` 驱逐语义随块迁移
+  （时间线块预算继承文本块驱逐口径，卡片不再有独立上限通道）
+<!-- lint-ack: decision-coverage — 由 single-timeline 规则场景覆盖 -->
+- 时序即顺序：时间线块顺序唯一由事件到达顺序决定，表驱动断言「思考→工具调用→
+  工具结果→文本→思考」交织序列的渲染行序
+<!-- lint-ack: observable-decision-coverage — 由时序交织场景覆盖 -->
+- 结果按量显示（collapsed 形态即含结果，分级阈值表驱动）：
+  输出 1-4 行 → 全部行渲染；5-32 行 → 首尾各 N 行（N=4）加 `… (+k 行)`
+  折叠指示；33 行以上或 Spilled → 首行摘要 + 溢出标记与 spill 路径；
+  unified diff 存在时 diff 预览优先于文本分级
+<!-- lint-ack: decision-coverage — 由 result-tier 规则三场景覆盖 -->
+- 展开键位：Ctrl-O 循环展开/折叠「最近一张工具卡」（135 键位协议层透传，
+  不发明新键位语义；多卡时仅最近一张展开，其余维持折叠——单键位无寻址
+  语义，显式定死）
+<!-- lint-ack: observable-decision-coverage — 由 expand-keybinding 规则场景覆盖 -->
+- 展开形态：展开卡渲染完整参数与完整结果文本（含尾部），行数上不设渲染截断
+  （滚动机制兜底，140 换行估算同源）
+<!-- lint-ack: decision-coverage — 由展开全量场景覆盖 -->
+- 模型名去冗余：header 的 `· {model} ({provider})` 段删除（idle 状态保留运行
+  指示），模型信息唯一呈现位是 footer stats（131 的「model+ctx% 永不丢弃」
+  硬底随 footer 保留不动）
+<!-- lint-ack: decision-coverage — 由 header-dedup 规则场景覆盖 -->
+
+## 边界
+
+### 允许修改
+- crates/shadow-tui/src/render/mod.rs
+- crates/shadow-tui/src/lib.rs
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/tests/**
+- specs/shadow-131-m4-tui-visual-overhaul.spec.md
+- specs/shadow-137-m4-tui-reasoning-display.spec.md
+
+### 禁止做
+- 不改 `Event`/`EventKind` schema 与事件语义（151 纯渲染层合约）
+- 不改 Reasoning 块的 dim 样式与 `✻` 前缀形态（137 决策面不动，仅位置随
+  单时间线迁移）
+- 不改输入区多行自适应与 caret 单源语义（132 面不动）
+- 不改 footer stats 的宽度降级次序与 model+ctx% 硬底（131 面不动）
+- 不引入新的键位语义（Ctrl-O 已在 135 键位协议定义，仅接线；不发明
+  vim 风格或前缀寻址）
+- 不加新依赖
+- 不改 PTY e2e harness 的进程组探测形态（146 面不动）
+
+## 完成条件
+
+### Rule: single-timeline — 单时间线交织
+
+场景: 工具卡并入时间线（critical）
+  标签: critical
+  测试:
+    过滤: test_tool_cards_render_inside_timeline
+    层级: 单元
+  假设 Model 应用「文本 delta → 工具调用 → 工具结果 → 文本 delta」事件序列
+  当 渲染全屏
+  那么 四类内容按事件顺序出现在同一 content 流且不存在独立工具面板区
+
+场景: 时序交织保序
+  测试:
+    过滤: test_timeline_interleaves_reasoning_and_tools
+    层级: 单元
+  假设 Model 应用「思考 delta → 工具调用 → 工具结果 → 思考 delta → 文本」
+  当 渲染并按行序提取内容标记
+  那么 行序为 思考行 → 工具卡行 → 结果行 → 思考行 → 文本行（与事件序一致）
+
+场景: 独立工具面板删除结构守卫
+  测试:
+    过滤: test_no_separate_tools_pane_structural
+    层级: 守卫
+  假设 render/mod.rs 生产段源码
+  当 扫描 draw() 布局装配
+  那么 不存在 tools 独立高度预算与 tool_lines 固定条渲染形态且布局为六区
+
+场景: 既有滚动与自动跟随不回归
+  测试:
+    过滤: test_timeline_scroll_and_follow_preserved
+    层级: 单元
+  假设 时间线含超过一屏的混合块（思考/工具/文本）
+  当 滚动到底部再上滚
+  那么 包含工具卡行的整条时间线可达（140 换行估算含工具卡行，尾部可达）
+
+### Rule: result-tier — 结果按量分级显示
+
+场景: 短输出全显
+  测试:
+    过滤: test_tool_result_short_shows_all_lines
+    层级: 单元
+  假设 工具结果为 3 行文本
+  当 折叠卡渲染
+  那么 3 行全部呈现且无折叠指示
+
+场景: 中等输出首尾折叠
+  测试:
+    过滤: test_tool_result_mid_folds_head_tail
+    层级: 单元
+  假设 工具结果为 20 行文本
+  当 折叠卡渲染
+  那么 呈现首 4 行与尾 4 行且含 `… (+12 行)` 折叠指示
+
+场景: 长输出与 Spilled 摘要
+  测试:
+    过滤: test_tool_result_long_and_spilled_summary
+    层级: 单元
+  假设 工具结果分别为 100 行文本与 Spilled 引用
+  当 折叠卡渲染
+  那么 两者均呈现摘要行 + 溢出/spill 标记，不渲染全量
+
+场景: diff 优先于文本分级
+  测试:
+    过滤: test_diff_preview_takes_precedence
+    层级: 单元
+  假设 结果文本含 unified diff
+  当 折叠卡渲染
+  那么 渲染 diff 预览且不叠加文本分级形态
+
+### Rule: expand-keybinding — Ctrl-O 展开
+
+场景: Ctrl-O 展开最近卡全量
+  测试:
+    过滤: test_ctrl_o_expands_latest_card
+    层级: 集成
+  假设 时间线含三张折叠卡
+  当 用户以 Ctrl-O 请求展开
+  那么 最近一张卡展开为完整参数与完整结果文本
+
+场景: Ctrl-O 再按折叠
+  测试:
+    过滤: test_ctrl_o_toggles_back
+    层级: 集成
+  当 已展开状态下用户再次以 Ctrl-O 请求
+  那么 该卡折叠回复分级形态
+
+场景: 运行中键位可用
+  测试:
+    过滤: test_ctrl_o_available_during_turn
+    层级: 集成
+  假设 回合进行中（149 实时流已接入）
+  当 用户以 Ctrl-O 请求展开
+  那么 键位生效（中断/退出语义不被抢占，135 键位事件形态）
+
+### Rule: header-dedup — 模型名单点呈现
+
+场景: header 不再显示模型名（critical）
+  标签: critical
+  测试:
+    过滤: test_header_drops_model_footer_keeps
+    层级: 单元
+  假设 Model 处于一回合后状态（turn 含 deepseek/deepseek-chat）
+  当 渲染 header 行与 footer 行
+  那么 header 不含模型名与 provider 名且 footer 含 deepseek 模型段
+
+场景: 窄宽降级不回归
+  测试:
+    过滤: test_narrow_footer_model_floor_preserved
+    层级: 单元
+  当 以 30 列宽渲染 footer
+  那么 模型裸名与 ctx% 仍呈现（131 硬底保持）
+
+## 排除范围
+
+- 工具执行的实时流式接入（149 范围；本合约钉形态，实时性由 149 事件流携带）
+- token 统计呈现（150 范围）
+- ask 审批交互框（153 范围）
+- markdown 渲染器与用户块样式（131 其余面不动）
+- WebUI/ANSI 回放投影的同步改造（回放投影沿用既有 timeline 投影，块种类
+  增加后如需调整另行合约）

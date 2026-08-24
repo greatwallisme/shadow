@@ -67,6 +67,12 @@ pub enum EventKind {
         tool: String,
         decision: String,
     },
+    /// A permission request was granted by the operator (contract 153):
+    /// emitted when an ask-gated call is approved and proceeds.
+    PermissionGranted {
+        permission_kind: String,
+        tool: String,
+    },
     /// A permission request was denied.
     PermissionDenied {
         permission_kind: String,
@@ -127,6 +133,16 @@ pub enum EventKind {
         source: String,
         findings: Vec<String>,
     },
+    /// The provider's terminal usage report for one request round
+    /// (contract 150): prompt-side cache hit/miss plus the completion
+    /// (output) count. Emitted at the same point the cache-diagnostics
+    /// record is written, so the footer's token flow is provider truth —
+    /// never a local estimate.
+    TurnUsage {
+        prompt_cache_hit_tokens: u64,
+        prompt_cache_miss_tokens: u64,
+        completion_tokens: u64,
+    },
     /// A provider / tool / hook error surfaced into the stream.
     Error { kind: String, message: String },
 }
@@ -143,6 +159,8 @@ impl EventKind {
             Self::ToolResult { .. } => "tool_result",
             Self::PermissionRequest { .. } => "permission_request",
             Self::PermissionDenied { .. } => "permission_denied",
+            Self::PermissionGranted { .. } => "permission_granted",
+            Self::TurnUsage { .. } => "turn_usage",
             Self::UserPrompt { .. } => "user_prompt",
             Self::Steer { .. } => "steer",
             Self::BashExec { .. } => "bash_exec",

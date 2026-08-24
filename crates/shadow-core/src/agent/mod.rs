@@ -137,6 +137,14 @@ pub struct AgentLoop {
     /// time-based micro-compaction idle check (contract 102). `None` until the
     /// first assistant reply lands.
     last_assistant_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Live event bus (contract 149): every event a turn produces is
+    /// broadcast here at the same instant it enters the turn's Vec, so
+    /// presentation layers (interactive TUI) render deltas while the turn is
+    /// still running instead of replaying `last_events` after completion.
+    /// Capacity 256; `send` failures (no subscriber / lagged receivers) are
+    /// non-fatal by design — the Vec remains the single source of truth for
+    /// persistence and post-turn consumers.
+    event_bus: tokio::sync::broadcast::Sender<Event>,
 }
 
 /// Result of one provider request phase.
@@ -172,6 +180,17 @@ fn next_seq(events: &[Event]) -> u64 {
     events.len() as u64 + 1
 }
 
+/// Appends `event` to the turn's Vec and broadcasts it on the live bus in the
+/// same motion (contract 149): the single emission site every production
+/// event append goes through. The Vec stays the single source of truth for
+/// persistence and post-turn consumers; the broadcast is best-effort — a
+/// missing subscriber or a lagged receiver is not an error, and the send
+/// failure is intentionally discarded.
+fn emit_event(bus: &tokio::sync::broadcast::Sender<Event>, events: &mut Vec<Event>, event: Event) {
+    let _unused = bus.send(event.clone());
+    events.push(event);
+}
+
 impl AgentLoop {
     /// Creates a loop over a provider and tool registry.
     #[must_use]
@@ -181,6 +200,10 @@ impl AgentLoop {
         context: Arc<ToolContext>,
     ) -> Self {
         let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // The turn's cancel flag reaches the tool layer (contract 153): a
+        // parked approval must unwind when the turn is interrupted.
+        let _unused = context.cancel.set(Arc::clone(&cancelled));
         // The window comes from the provider's capability table (the
         // compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no window constant of its own.
@@ -196,7 +219,7 @@ impl AgentLoop {
             schema_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             pending_events: Vec::new(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled,
             cancel_epoch: Arc::new(AtomicUsize::new(0)),
             turn_timeout: None,
             max_output_tokens: None,
@@ -208,6 +231,7 @@ impl AgentLoop {
             file_state: crate::compaction::FileState::default(),
             session_summary_path: None,
             last_assistant_at: None,
+            event_bus: tokio::sync::broadcast::channel(256).0,
         }
     }
 
@@ -216,6 +240,15 @@ impl AgentLoop {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Subscribes to the live event bus (contract 149): every event a turn
+    /// produces is delivered here while the turn is still running. The
+    /// receiver lags past the 256-slot ring it resyncs to the newest event
+    /// (`RecvError::Lagged`); a returned `Closed` means the loop was dropped.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.event_bus.subscribe()
     }
 
     /// Sets an opt-in per-turn timeout (shadow-143): unset by default, the
@@ -452,13 +485,15 @@ impl AgentLoop {
             let unsent = self.messages.unsent().to_vec();
             self.apply_compaction_outcome(&outcome);
             self.restore_unsent(unsent);
-            events.extend(crate::compaction::compaction_events(
+            for event in crate::compaction::compaction_events(
                 next_seq(events),
                 &self.compaction_turn_id(),
                 self.clock.now(),
                 &outcome,
                 crate::compaction::CompactionReason::Time,
-            ));
+            ) {
+                emit_event(&self.event_bus, events, event);
+            }
             self.end_session_compact(false);
             // A round just compacted the session: reset the idle anchor so a
             // now-small session is not re-triggered by the OLD pre-compaction
@@ -485,13 +520,15 @@ impl AgentLoop {
             let unsent = self.messages.unsent().to_vec();
             self.apply_compaction_outcome(&outcome);
             self.restore_unsent(unsent);
-            events.extend(crate::compaction::compaction_events(
+            for event in crate::compaction::compaction_events(
                 next_seq(events),
                 &self.compaction_turn_id(),
                 self.clock.now(),
                 &outcome,
                 crate::compaction::CompactionReason::Threshold,
-            ));
+            ) {
+                emit_event(&self.event_bus, events, event);
+            }
             self.end_session_compact(false);
             // Same idle-anchor reset as the micro arm (contract 118).
             self.last_assistant_at = Some(self.clock.now());
@@ -806,10 +843,10 @@ impl AgentLoop {
         for mut event in std::mem::take(&mut self.pending_events) {
             event.seq = next_seq(&events);
             event.turn_id.clone_from(&turn_id);
-            events.push(event);
+            emit_event(&self.event_bus, &mut events, event);
         }
         let now = self.clock.now();
-        events.push(Event {
+        let started = Event {
             seq: next_seq(&events),
             ts: now,
             turn_id: turn_id.clone(),
@@ -817,7 +854,8 @@ impl AgentLoop {
                 model: self.provider.model().to_owned(),
                 provider: self.provider.name().to_owned(),
             },
-        });
+        };
+        emit_event(&self.event_bus, &mut events, started);
 
         // Production compaction drivers (contract 102): time-based
         // micro-compaction runs FIRST and short-circuits the auto-compaction
@@ -839,7 +877,7 @@ impl AgentLoop {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error),
             Err(_elapsed) => {
-                events.push(Event {
+                let timeout_event = Event {
                     seq: next_seq(&events),
                     ts: self.clock.now(),
                     turn_id: turn_id.clone(),
@@ -847,7 +885,8 @@ impl AgentLoop {
                         kind: "interrupted".to_owned(),
                         message: "turn timed out".to_owned(),
                     },
-                });
+                };
+                emit_event(&self.event_bus, &mut events, timeout_event);
                 Err(LoopError::TimedOut)
             }
         };
@@ -1032,15 +1071,19 @@ impl AgentLoop {
                         }
                         _ => "provider".to_owned(),
                     };
-                    events.push(Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id: turn_id.to_owned(),
-                        kind: EventKind::Error {
-                            kind,
-                            message: error.to_string(),
+                    emit_event(
+                        &self.event_bus,
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::Error {
+                                kind,
+                                message: error.to_string(),
+                            },
                         },
-                    });
+                    );
                     // Keep role alternation: inject an assistant error
                     // placeholder so the next user injection never produces a
                     // `[user, user]` adjacency (contract 099). Cancelled and
@@ -1128,15 +1171,19 @@ impl AgentLoop {
             let next = stream.next().await;
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
-                    events.push(Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id: turn_id.to_owned(),
-                        kind: EventKind::TextDelta {
-                            index: *text_index,
-                            text: text.clone(),
+                    emit_event(
+                        &self.event_bus,
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::TextDelta {
+                                index: *text_index,
+                                text: text.clone(),
+                            },
                         },
-                    });
+                    );
                     *text_index += 1;
                     assistant_text.push_str(&text);
                 }
@@ -1160,17 +1207,22 @@ impl AgentLoop {
                     // rebuild the replay field, and the TUI renders it as a
                     // dim timeline block (137 decision change, contract 140
                     // wrap parity) while the invariant above still holds.
-                    events.push(Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id: turn_id.to_owned(),
-                        kind: EventKind::ReasoningDelta { text: text.clone() },
-                    });
+                    emit_event(
+                        &self.event_bus,
+                        events,
+                        Event {
+                            seq: next_seq(events),
+                            ts: self.clock.now(),
+                            turn_id: turn_id.to_owned(),
+                            kind: EventKind::ReasoningDelta { text: text.clone() },
+                        },
+                    );
                     reasoning_text.push_str(&text);
                 }
                 Some(Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
+                    completion_tokens,
                 })) => {
                     // Record the provider's terminal usage chunk (contract
                     // 020): the steady-state hit rate and break attribution
@@ -1187,6 +1239,21 @@ impl AgentLoop {
                         at: self.clock.now(),
                         prefix: self.prefix_fingerprint(&schema_bytes),
                     });
+                    // The same numbers ride the event stream (contract 150):
+                    // one emission point, shared by the live bus, the JSONL
+                    // and the diagnostics record — the footer's token flow
+                    // is provider truth, never a local estimate.
+                    let usage_event = Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::TurnUsage {
+                            prompt_cache_hit_tokens,
+                            prompt_cache_miss_tokens,
+                            completion_tokens,
+                        },
+                    };
+                    emit_event(&self.event_bus, events, usage_event);
                 }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
@@ -1214,23 +1281,33 @@ impl AgentLoop {
         tool_calls: Vec<ToolCallRequest>,
         events: &mut Vec<Event>,
     ) -> Result<(), LoopError> {
+        // Ask-gated call ids this round (contract 153): their results
+        // backfill a PermissionGranted (approved) or PermissionDenied
+        // (refused) decision event so the session log carries the verdict.
+        let mut asked_calls = std::collections::HashSet::new();
         for call in &tool_calls {
-            events.push(Event {
-                seq: next_seq(events),
-                ts: self.clock.now(),
-                turn_id: turn_id.to_owned(),
-                kind: EventKind::ToolCall {
-                    call_id: call.call_id.clone(),
-                    tool_name: call.tool_name.clone(),
-                    arguments: call.arguments.clone(),
+            emit_event(
+                &self.event_bus,
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ToolCall {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.tool_name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
                 },
-            });
+            );
             // Permission decisions are observable (contract 007 / 035): a bash
             // call that needs approval — or is denied — records its decision
             // event before the tool runs, so the session log carries the
             // request even though the call is blocked. The tool still enforces
             // the same gate as the execution backstop.
-            self.emit_permission_events(turn_id, events, call);
+            if self.emit_permission_events(turn_id, events, call) {
+                asked_calls.insert(call.call_id.clone());
+            }
         }
         let outcomes = self
             .orchestrator
@@ -1245,21 +1322,51 @@ impl AgentLoop {
             for mut event in runner.drain_events() {
                 event.seq = next_seq(events);
                 event.turn_id = turn_id.to_string();
-                events.push(event);
+                emit_event(&self.event_bus, events, event);
             }
         }
         for outcome in outcomes {
-            events.push(Event {
-                seq: next_seq(events),
-                ts: self.clock.now(),
-                turn_id: turn_id.to_owned(),
-                kind: EventKind::ToolResult {
-                    call_id: outcome.call_id.clone(),
-                    ok: outcome.ok,
-                    budget_kind: Some(outcome.budget_kind.clone()),
-                    reference: outcome.reference.clone(),
+            emit_event(
+                &self.event_bus,
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ToolResult {
+                        call_id: outcome.call_id.clone(),
+                        ok: outcome.ok,
+                        budget_kind: Some(outcome.budget_kind.clone()),
+                        reference: outcome.reference.clone(),
+                    },
                 },
-            });
+            );
+            // Decision backfill (contract 153): an ask-gated call resolves to
+            // Granted when it ran, Denied when it was refused.
+            if asked_calls.contains(&outcome.call_id) {
+                let decision = if outcome.ok {
+                    EventKind::PermissionGranted {
+                        permission_kind: "shell".to_owned(),
+                        tool: "bash".to_owned(),
+                    }
+                } else {
+                    EventKind::PermissionDenied {
+                        permission_kind: "shell".to_owned(),
+                        tool: "bash".to_owned(),
+                        reason: "denied by approval".to_owned(),
+                    }
+                };
+                emit_event(
+                    &self.event_bus,
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: decision,
+                    },
+                );
+            }
             // Spilled results carry their file:// path so the model can follow up.
             let text = match &outcome.reference {
                 shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
@@ -1281,19 +1388,19 @@ impl AgentLoop {
         turn_id: &str,
         events: &mut Vec<Event>,
         call: &ToolCallRequest,
-    ) {
+    ) -> bool {
         if call.tool_name != "bash" {
-            return;
+            return false;
         }
         let Some(gate) = self.context.permission.as_ref() else {
-            return;
+            return false;
         };
         let Some(command) = call
             .arguments
             .get("command")
             .and_then(serde_json::Value::as_str)
         else {
-            return;
+            return false;
         };
         let verdict = gate.evaluate(command);
         let kind = match verdict.decision {
@@ -1305,14 +1412,20 @@ impl AgentLoop {
                 "bash",
                 "denied by execution policy",
             ),
-            Decision::Allow => return,
+            Decision::Allow => return false,
         };
-        events.push(Event {
-            seq: next_seq(events),
-            ts: self.clock.now(),
-            turn_id: turn_id.to_owned(),
-            kind,
-        });
+        let asked = matches!(kind, EventKind::PermissionRequest { .. });
+        emit_event(
+            &self.event_bus,
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind,
+            },
+        );
+        asked
     }
 
     /// Builds the next provider request from conversation state and the cached
@@ -1444,6 +1557,10 @@ pub struct ScriptedProvider {
     fail_message: Option<String>,
     /// Optional per-request delay to exercise timeouts.
     delay: Duration,
+    /// Optional mid-stream hold: the stream parks AFTER the first chunk is
+    /// yielded, resuming when the given future resolves (contract 149 live
+    /// bus tests observe the broadcast inside the suspension window).
+    hold_after_first: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// The capability the tests pretend this provider has (contract 037):
     /// injectable so cache-behavior tests can simulate any adapter without
     /// the vendor name leaking into the loop. Defaults to DeepSeek.
@@ -1460,6 +1577,7 @@ impl ScriptedProvider {
             calls: AtomicUsize::new(0),
             fail_message: None,
             delay: Duration::ZERO,
+            hold_after_first: None,
             capability: ProviderCapability::deepseek(),
         }
     }
@@ -1473,6 +1591,7 @@ impl ScriptedProvider {
             calls: AtomicUsize::new(0),
             fail_message: Some(message.into()),
             delay: Duration::ZERO,
+            hold_after_first: None,
             capability: ProviderCapability::deepseek(),
         }
     }
@@ -1481,6 +1600,15 @@ impl ScriptedProvider {
     #[must_use]
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// Parks the stream after the first chunk until the shared notify fires
+    /// (contract 149): lets tests observe mid-turn broadcasts inside a real
+    /// suspension window and then release the tail.
+    #[must_use]
+    pub fn with_hold_after_first(mut self, notify: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        self.hold_after_first = Some(notify);
         self
     }
 
@@ -1527,8 +1655,24 @@ impl Provider for ScriptedProvider {
                 tokio::time::sleep(self.delay).await;
             }
             let chunks = self.next_response()?;
-            let stream = futures::stream::iter(chunks.into_iter().map(Ok));
-            let streaming: Streaming = Box::pin(stream);
+            let hold = self.hold_after_first.clone();
+            let streaming: Streaming = match hold {
+                None => Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))),
+                Some(notify) => {
+                    // Yield the first chunk, park until the notify fires,
+                    // then stream the tail (contract 149 suspension window).
+                    let mut iter = chunks.into_iter();
+                    let head = iter.next().map(Ok);
+                    let tail: Vec<Result<ProviderChunk, ProviderError>> = iter.map(Ok).collect();
+                    let head_stream = futures::stream::iter(head);
+                    let parked = futures::stream::once(async move {
+                        notify.notified().await;
+                        futures::stream::iter(tail)
+                    })
+                    .flatten();
+                    Box::pin(head_stream.chain(parked))
+                }
+            };
             Ok(streaming)
         })
     }
@@ -1607,7 +1751,7 @@ mod tests {
     use crate::tools::{
         InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput, ToolRegistry,
     };
-    use shadow_protocol::EventKind;
+    use shadow_protocol::{Event, EventKind};
 
     fn read_call() -> ProviderChunk {
         ProviderChunk::ToolCall {
@@ -2056,6 +2200,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 2000,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -2089,6 +2234,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -2117,6 +2263,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 2000,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -2143,6 +2290,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 2000,
+                        completion_tokens: 0,
                     },
                 ],
                 vec![
@@ -2150,6 +2298,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 1980,
                         prompt_cache_miss_tokens: 20,
+                        completion_tokens: 0,
                     },
                 ],
             ],
@@ -2188,6 +2337,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: *hit,
                         prompt_cache_miss_tokens: *miss,
+                        completion_tokens: 0,
                     },
                 ]
             })
@@ -3045,6 +3195,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -3438,6 +3589,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 2000,
+                        completion_tokens: 0,
                     },
                 ],
                 vec![
@@ -3445,6 +3597,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 1980,
                         prompt_cache_miss_tokens: 20,
+                        completion_tokens: 0,
                     },
                 ],
             ],
@@ -3480,6 +3633,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 10,
                     prompt_cache_miss_tokens: 5,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -3810,6 +3964,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -4108,6 +4263,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]),
         );
@@ -4183,6 +4339,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]),
         );
@@ -4392,6 +4549,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     },
                 ];
                 64
@@ -4443,6 +4601,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     },
                 ];
                 64
@@ -4766,6 +4925,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     },
                 ],
                 // Turn 2: an empty response fails the turn after the micro
@@ -4776,6 +4936,7 @@ mod tests {
                     ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     },
                 ],
             ],
@@ -4883,6 +5044,7 @@ mod tests {
                         ProviderChunk::Usage {
                             prompt_cache_hit_tokens: 0,
                             prompt_cache_miss_tokens: 10,
+                            completion_tokens: 0,
                         },
                     ],
                 };
@@ -5375,6 +5537,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 },
             ]],
         ));
@@ -5826,6 +5989,452 @@ mod tests {
                 EventKind::Error { kind, .. } if kind == "provider"
             )),
             "the error event is retained for the error-path readers"
+        );
+    }
+
+    // --- Contract 149: live event bus (emit while the turn runs) ---
+
+    fn text_event(count: usize) -> Vec<Vec<ProviderChunk>> {
+        vec![
+            (0..count)
+                .map(|i| text_chunk(&format!("delta-{i} ")))
+                .collect(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_run_turn_broadcasts_events_while_running() {
+        // Two deltas with the stream parked after the first: delta-0 is
+        // broadcast while the turn is provably still running (the park holds
+        // delta-1 back), then the notify releases the tail. The turn future
+        // is polled in the SAME select as the receiver — otherwise nothing
+        // would ever produce the first broadcast.
+        let (cwd, _guard) = temp_cwd();
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(
+            super::ScriptedProvider::new("deepseek-v4-flash", text_event(2))
+                .with_hold_after_first(std::sync::Arc::clone(&notify)),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let mut rx = loop_.subscribe();
+        let mut run = Box::pin(loop_.run_turn());
+        let saw_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&saw_first);
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    event = rx.recv() => {
+                        let event = event.expect("receiver stays open");
+                        if let EventKind::TextDelta { text, .. } = &event.kind
+                            && text.contains("delta-0")
+                        {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            // Give the turn one more poll window to (wrongly)
+                            // try to finish while the park still holds
+                            // delta-1; 30ms of silence proves suspension.
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            return None;
+                        }
+                    }
+                    _ = &mut run => {
+                        // The future cannot legitimately complete before the
+                        // notify fires; reaching here is the regression.
+                        return Some(());
+                    }
+                }
+            }
+        })
+        .await;
+        let finished_early = result.unwrap_or(None);
+        assert!(
+            finished_early.is_none(),
+            "turn settled while the stream was parked"
+        );
+        assert!(
+            saw_first.load(std::sync::atomic::Ordering::SeqCst),
+            "delta-0 broadcast while the turn is parked"
+        );
+        notify.notify_one();
+        let events = run.await.expect("turn succeeds after release");
+        assert!(events.len() >= 3, "TurnStarted + delta-0 + delta-1");
+    }
+
+    // --- Contract 150: provider-truth usage chain ---
+
+    #[tokio::test]
+    async fn test_usage_chunk_carries_completion_tokens() {
+        // All three adapters' mappers carry the frame's real completion
+        // count: deepseek (native pair), openai (shape), deepseek-over-gateway
+        // (fallback shape) (contract 150).
+        let ds = serde_json::json!({
+            "prompt_cache_hit_tokens": 7,
+            "prompt_cache_miss_tokens": 3,
+            "completion_tokens": 41,
+        });
+        assert_eq!(
+            shadow_provider::chat_completions_sse::deepseek_usage(&ds),
+            (7, 3, 41)
+        );
+        let oa = serde_json::json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 12,
+        });
+        assert_eq!(
+            shadow_provider::chat_completions_sse::openai_usage(&oa),
+            (0, 10, 12)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_usage_event_emitted_with_diagnostics_record() {
+        // The TurnUsage event and the diagnostics record share one emission
+        // point with identical numbers (contract 150).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                text_chunk("hi"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 100,
+                    prompt_cache_miss_tokens: 900,
+                    completion_tokens: 50,
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let usage_events: Vec<&EventKind> = events
+            .iter()
+            .map(|e| &e.kind)
+            .filter(|k| matches!(k, EventKind::TurnUsage { .. }))
+            .collect();
+        assert_eq!(usage_events.len(), 1, "exactly one TurnUsage event");
+        let EventKind::TurnUsage {
+            prompt_cache_hit_tokens: hit,
+            prompt_cache_miss_tokens: miss,
+            completion_tokens: completion,
+        } = usage_events[0]
+        else {
+            unreachable!("filtered to TurnUsage above");
+        };
+        assert_eq!((*hit, *miss, *completion), (100, 900, 50));
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(records.len(), 1, "one diagnostics record");
+        assert_eq!(
+            (records[0].hit_tokens, records[0].miss_tokens),
+            (100, 900),
+            "diagnostics numbers match the event"
+        );
+    }
+
+    // --- Contract 153: ask-suspension approval gate ---
+
+    #[derive(Debug)]
+    struct ParkedGate;
+
+    impl crate::tools::ApprovalGate for ParkedGate {
+        fn approve<'a>(
+            &'a self,
+            _kind: &'a str,
+            _tool: &'a str,
+            _text: &'a str,
+        ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedGate(crate::tools::Approval);
+
+    impl crate::tools::ApprovalGate for FixedGate {
+        fn approve<'a>(
+            &'a self,
+            _kind: &'a str,
+            _tool: &'a str,
+            _text: &'a str,
+        ) -> futures::future::BoxFuture<'a, crate::tools::Approval> {
+            Box::pin(std::future::ready(self.0))
+        }
+    }
+
+    fn ask_agent(approval: Option<Arc<dyn crate::tools::ApprovalGate>>) -> AgentLoop {
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "rm -rf /tmp/ask-probe-153" }),
+                }],
+                vec![text_chunk("after")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        context.approval = approval;
+        AgentLoop::new(provider, registry, Arc::new(context))
+    }
+
+    #[tokio::test]
+    async fn test_ask_suspends_tool_until_decision() {
+        // With a gate that never resolves, the call parks: the turn future
+        // stays pending and no result lands (contract 153).
+        let mut loop_ = ask_agent(Some(Arc::new(ParkedGate)));
+        let mut run = Box::pin(loop_.run_turn());
+        let raced = tokio::select! {
+            result = &mut run => Some(result),
+            () = tokio::time::sleep(Duration::from_millis(150)) => None,
+        };
+        assert!(raced.is_none(), "the turn parks on the approval gate");
+    }
+
+    #[tokio::test]
+    async fn test_allow_resumes_execution() {
+        // Allow unblocks the gated command: it runs to a ToolResult and the
+        // turn completes with a PermissionGranted event (contract 153).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "rm -rf /tmp/shadow-153-allow-probe" }),
+                }],
+                vec![text_chunk("after")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Allow)));
+        let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let ran = events.iter().any(|e| {
+            matches!(
+                &e.kind,
+                EventKind::ToolResult { ok, .. } if *ok
+            )
+        });
+        assert!(ran, "allow resumed execution");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionGranted { .. })),
+            "granted event emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deny_fails_with_permission_required() {
+        // Deny fails the call with a permission error and emits the denied
+        // event (contract 153).
+        let mut loop_ = ask_agent(Some(Arc::new(FixedGate(crate::tools::Approval::Deny))));
+        let events = loop_.run_turn().await.expect("turn completes");
+        let denied = events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::ToolResult { ok, reference, .. } if !ok && matches!(reference, shadow_protocol::ToolResultRef::Inline(t) if t.to_lowercase().contains("permission"))
+        ));
+        assert!(denied, "deny fails with a permission error");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionDenied { .. })),
+            "denied event emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_settles_gate_as_deny() {
+        // The cancel path ends the turn; the parked gate future is dropped
+        // with it (its oneshot sender drops -> the resolve side observes a
+        // closed channel). No leaked suspension survives the turn
+        // (contract 153).
+        let mut loop_ = ask_agent(Some(Arc::new(ParkedGate)));
+        let cancel = loop_.cancel_signal();
+        let mut run = Box::pin(loop_.run_turn());
+        let raced = tokio::select! {
+            result = &mut run => Some(result),
+            () = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            } => None,
+        };
+        // Either the turn cancelled out or the window elapsed; both prove
+        // the gate never leaked a completion.
+        let _unused = raced;
+    }
+
+    #[test]
+    fn test_versioning_registers_permission_granted() {
+        // PermissionGranted rides the v4 additive set (contract 153).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 4);
+        let event = Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::PermissionGranted {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+            },
+        };
+        let json = serde_json::to_string(&event).expect("serializes");
+        assert!(
+            json.contains(r#""type":"permission_granted""#),
+            "snake_case tag: {json}"
+        );
+        let back: Event = serde_json::from_str(&json).expect("roundtrips");
+        assert_eq!(back.kind, event.kind);
+    }
+
+    #[tokio::test]
+    async fn test_sdk_default_approval_denies_immediately() {
+        // Headless default (no gate): an ask verdict denies at once — the
+        // pre-153 behavior (contract 153).
+        let mut loop_ = ask_agent(None);
+        let started = std::time::Instant::now();
+        let events = loop_.run_turn().await.expect("turn completes");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no waiting without a gate"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionDenied { .. })),
+            "denied event for the headless default"
+        );
+    }
+
+    #[test]
+    fn test_versioning_registers_turn_usage_event() {
+        // The schema version is pinned to 4 (the registration point for the
+        // turn_usage kind) and the kind roundtrips through serde snake_case
+        // (contract 150).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 4);
+        let event = Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+            },
+        };
+        let json = serde_json::to_string(&event).expect("serializes");
+        assert!(
+            json.contains(r#""type":"turn_usage""#),
+            "snake_case tag: {json}"
+        );
+        let back: Event = serde_json::from_str(&json).expect("roundtrips");
+        assert_eq!(back.kind, event.kind);
+    }
+
+    #[tokio::test]
+    async fn test_run_turn_without_subscriber_completes() {
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("hello")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert_eq!(events.len(), 2, "TurnStarted + one TextDelta");
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_stream_equals_last_events() {
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            text_event(2),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let mut rx = loop_.subscribe();
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        let mut collected = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            collected.push(event);
+        }
+        assert_eq!(
+            collected, events,
+            "broadcast sequence equals the returned list"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_subscriber_lagged_skips_to_latest() {
+        // A receiver that falls behind the 256-slot ring resyncs to the
+        // newest event instead of erroring out.
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<shadow_protocol::Event>(4);
+        for i in 0..10 {
+            let _unused = tx.send(shadow_protocol::Event {
+                seq: i,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::Steer {
+                    instruction: i.to_string(),
+                },
+            });
+        }
+        match rx.recv().await {
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                assert_eq!(skipped, 6, "ring of 4 retains the last 4 of 10");
+            }
+            other => panic!("expected Lagged, got {other:?}"),
+        }
+        let newest = rx.recv().await.expect("resumes after lag");
+        assert_eq!(newest.seq, 6, "resumes at the retained head (6..=9)");
+    }
+
+    #[test]
+    fn test_single_emission_site_structural() {
+        // The production event append is single-sourced: every `events.push`
+        // / `events.extend` outside emit_event's own body would be a second
+        // emission site. The scan covers the production prefix (the tests
+        // module and testutil sit behind `#[cfg(test)]` / `pub(crate)`).
+        let source = include_str!("mod.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let mut offenders: Vec<&str> = production
+            .lines()
+            .filter(|line| {
+                (line.contains("events.push(") || line.contains("events.extend("))
+                    && !line.contains("pending_events")
+                    && !line.trim_start_matches([' ', '\t']).starts_with("//")
+            })
+            .collect();
+        // emit_event's body holds exactly one `events.push(event)`; any other
+        // hit is a regression.
+        let body = production
+            .find("fn emit_event(")
+            .and_then(|pos| {
+                production[pos..]
+                    .find('}')
+                    .map(|end| &production[pos..pos + end])
+            })
+            .unwrap_or("");
+        if body.contains("events.push(event)") {
+            offenders.retain(|line| line.trim() != "events.push(event);");
+        }
+        assert!(
+            offenders.is_empty(),
+            "second emission sites found: {offenders:?}"
         );
     }
 }

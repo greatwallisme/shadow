@@ -47,6 +47,7 @@ impl Provider for EchoProvider {
                 Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 }),
             ];
             let stream = futures::stream::iter(chunks);
@@ -358,6 +359,7 @@ impl Provider for LongTextProvider {
                 Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 }),
             ];
             Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
@@ -642,6 +644,7 @@ impl Provider for ToolThenTextProvider {
                     Ok(ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     }),
                 ]
             } else {
@@ -650,6 +653,7 @@ impl Provider for ToolThenTextProvider {
                     Ok(ProviderChunk::Usage {
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 10,
+                        completion_tokens: 0,
                     }),
                 ]
             };
@@ -998,6 +1002,7 @@ impl Provider for PromptEchoProvider {
                 Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 }),
             ];
             Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
@@ -1182,6 +1187,7 @@ impl Provider for ToolOnlyProvider {
                 let chunks = vec![Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 })];
                 return Ok(Box::pin(futures::stream::iter(chunks)) as Streaming);
             }
@@ -1194,6 +1200,7 @@ impl Provider for ToolOnlyProvider {
                 Ok(ProviderChunk::Usage {
                     prompt_cache_hit_tokens: 0,
                     prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
                 }),
             ];
             Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
@@ -1303,6 +1310,7 @@ impl Provider for BareEmptyProvider {
             let chunks = vec![Ok(ProviderChunk::Usage {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 1,
+                completion_tokens: 0,
             })];
             Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
         })

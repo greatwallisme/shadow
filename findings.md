@@ -22,7 +22,7 @@
 
 ## 记忆和system_prompt
 用户级，项目级，模块级的AGENTS.md是否能自动加载
-通过autodream自动保存的项目的记忆文件如何消费
+通过autodream自动保存的项目的记忆文件如何加载消费
 shadow根本没有有内置默认的各种prompt，没有精细的prompt，agent根本无法可靠工作, 你有没有仔细参考学习pi/codex/claude code的prompt
 
 # 相关工具

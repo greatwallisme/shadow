@@ -9,6 +9,7 @@
 //! stdout keeps data; progress and interactive output go to stderr.
 
 mod completion;
+pub mod editing;
 pub mod interactive;
 pub mod rpc;
 pub mod run;

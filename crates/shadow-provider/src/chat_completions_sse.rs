@@ -20,7 +20,7 @@ use crate::provider::ProviderChunk;
 use crate::sse_frame;
 
 /// Maps a vendor `usage` object's JSON value to `(cache_hit, cache_miss)`.
-pub type UsageMapper = fn(&Value) -> (u64, u64);
+pub type UsageMapper = fn(&Value) -> (u64, u64, u64);
 
 /// A stream of SSE data payloads converted into provider chunks.
 ///
@@ -55,10 +55,11 @@ where
             if let Some(chunk) = state.pending.pop_front() {
                 return match chunk {
                     ParsedChunk::Emit(provider_chunk) => Some((Ok(provider_chunk), state)),
-                    ParsedChunk::Usage(hit, miss) => Some((
+                    ParsedChunk::Usage(hit, miss, completion) => Some((
                         Ok(ProviderChunk::Usage {
                             prompt_cache_hit_tokens: hit,
                             prompt_cache_miss_tokens: miss,
+                            completion_tokens: completion,
                         }),
                         state,
                     )),
@@ -176,7 +177,7 @@ struct SseState<S> {
 #[derive(Debug)]
 enum ParsedChunk {
     Emit(ProviderChunk),
-    Usage(u64, u64),
+    Usage(u64, u64, u64),
     Done,
 }
 
@@ -289,8 +290,8 @@ fn parse_data(
         // At most one Usage chunk per stream: a mid-stream cached-token frame
         // plus a final `include_usage` restatement must not double-count the
         // turn (contract 052).
-        let (hit, miss) = usage(&usage_value);
-        out.push(ParsedChunk::Usage(hit, miss));
+        let (hit, miss, completion) = usage(&usage_value);
+        out.push(ParsedChunk::Usage(hit, miss, completion));
         *usage_emitted = true;
     }
 
@@ -363,26 +364,41 @@ fn flush_tool_fragments(
         .collect()
 }
 
+/// Reads the completion (output) token count off a usage object.
+fn completion_of(usage: &Value) -> u64 {
+    usage
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// The DeepSeek usage mapper: the vendor reports cache hit/miss tokens
-/// directly on the usage object.
+/// directly on the usage object. Gateways that only speak the OpenAI shape
+/// (no DeepSeek-specific pair) fall back to hit=0, miss=`prompt_tokens`
+/// total, so the input side never reads as a permanent zero (contract 150).
 #[must_use]
-pub fn deepseek_usage(usage: &Value) -> (u64, u64) {
-    (
-        usage
-            .get("prompt_cache_hit_tokens")
+pub fn deepseek_usage(usage: &Value) -> (u64, u64, u64) {
+    let hit = usage
+        .get("prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let miss = usage
+        .get("prompt_cache_miss_tokens")
+        .and_then(Value::as_u64);
+    let miss = match miss {
+        Some(value) => value,
+        None => usage
+            .get("prompt_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        usage
-            .get("prompt_cache_miss_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    )
+    };
+    (hit, miss, completion_of(usage))
 }
 
 /// The OpenAI usage mapper: hit = `prompt_tokens_details.cached_tokens`,
 /// miss = `prompt_tokens` minus cached.
 #[must_use]
-pub fn openai_usage(usage: &Value) -> (u64, u64) {
+pub fn openai_usage(usage: &Value) -> (u64, u64, u64) {
     let hit = usage
         .get("prompt_tokens_details")
         .and_then(|details| details.get("cached_tokens"))
@@ -392,7 +408,7 @@ pub fn openai_usage(usage: &Value) -> (u64, u64) {
         .get("prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    (hit, total.saturating_sub(hit))
+    (hit, total.saturating_sub(hit), completion_of(usage))
 }
 
 #[cfg(test)]
@@ -471,10 +487,33 @@ mod tests {
     #[tokio::test]
     async fn test_usage_mapping_parameterized() {
         // DeepSeek reads its two direct fields; OpenAI maps cached/derived.
-        let ds = serde_json::json!({ "prompt_cache_hit_tokens": 7, "prompt_cache_miss_tokens": 3 });
-        assert_eq!(deepseek_usage(&ds), (7, 3));
-        let oa = serde_json::json!({ "prompt_tokens": 10, "prompt_tokens_details": { "cached_tokens": 6 } });
-        assert_eq!(openai_usage(&oa), (6, 4));
+        let ds = serde_json::json!({ "prompt_cache_hit_tokens": 7, "prompt_cache_miss_tokens": 3, "completion_tokens": 9 });
+        assert_eq!(deepseek_usage(&ds), (7, 3, 9));
+        let oa = serde_json::json!({ "prompt_tokens": 10, "prompt_tokens_details": { "cached_tokens": 6 }, "completion_tokens": 2 });
+        assert_eq!(openai_usage(&oa), (6, 4, 2));
+    }
+
+    #[test]
+    fn test_deepseek_usage_falls_back_to_prompt_tokens() {
+        // Contract 150: an OpenAI-shaped gateway response (no DeepSeek
+        // cache pair) maps miss to the prompt_tokens total so the input
+        // side never reads as a permanent zero.
+        let gateway = serde_json::json!({ "prompt_tokens": 2000, "completion_tokens": 500 });
+        assert_eq!(deepseek_usage(&gateway), (0, 2000, 500));
+    }
+
+    #[test]
+    fn test_deepseek_native_fields_take_precedence() {
+        // Native DeepSeek fields win when both shapes are present.
+        let native = serde_json::json!({ "prompt_cache_hit_tokens": 7, "prompt_cache_miss_tokens": 3, "prompt_tokens": 999 });
+        assert_eq!(deepseek_usage(&native), (7, 3, 0));
+    }
+
+    #[test]
+    fn test_usage_all_absent_stays_zero() {
+        // Neither shape present: all three counts read zero, no panic.
+        let empty = serde_json::json!({ "foo": 1 });
+        assert_eq!(deepseek_usage(&empty), (0, 0, 0));
     }
 
     #[tokio::test]
@@ -497,6 +536,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
+                    ..
                 } => usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens)),
                 _ => {}
             }
@@ -522,6 +562,7 @@ mod tests {
             if let ProviderChunk::Usage {
                 prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens,
+                ..
             } = chunk.expect("parse succeeds")
             {
                 usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens));

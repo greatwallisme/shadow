@@ -996,7 +996,8 @@ impl Tool for SshTool {
             // approval, and the evaluated text is the real operation text
             // (the `ssh <action> <path>` shape, never a fabricated string).
             if let Some(gate) = &ctx.permission {
-                match gate.evaluate(&evaluation).decision {
+                let verdict = gate.evaluate(&evaluation);
+                match verdict.decision {
                     Decision::Deny => {
                         return Err(ToolError::PermissionRequired {
                             tool: "ssh".to_owned(),
@@ -1004,10 +1005,22 @@ impl Tool for SshTool {
                         });
                     }
                     Decision::Ask => {
-                        return Err(ToolError::PermissionRequired {
-                            tool: "ssh".to_owned(),
-                            reason: "permission required (ask)".to_owned(),
-                        });
+                        // Contract 153: an ask verdict PARKS on the approval
+                        // gate instead of failing; without a gate (headless)
+                        // the call denies immediately.
+                        let allowed = approve_or_cancelled(
+                            ctx,
+                            verdict.permission_kind(),
+                            "ssh",
+                            &evaluation,
+                        )
+                        .await;
+                        if allowed != crate::tools::Approval::Allow {
+                            return Err(ToolError::PermissionRequired {
+                                tool: "ssh".to_owned(),
+                                reason: "denied by approval".to_owned(),
+                            });
+                        }
                     }
                     Decision::Allow => {}
                 }
@@ -1265,10 +1278,16 @@ impl Tool for BashTool {
                         });
                     }
                     Decision::Ask => {
-                        return Err(ToolError::PermissionRequired {
-                            tool: "bash".to_owned(),
-                            reason: "permission required (ask)".to_owned(),
-                        });
+                        // Contract 153: same suspension as the ssh path.
+                        let allowed =
+                            approve_or_cancelled(ctx, verdict.permission_kind(), "bash", command)
+                                .await;
+                        if allowed != crate::tools::Approval::Allow {
+                            return Err(ToolError::PermissionRequired {
+                                tool: "bash".to_owned(),
+                                reason: "denied by approval".to_owned(),
+                            });
+                        }
                     }
                     Decision::Allow => {}
                 }
@@ -1640,6 +1659,40 @@ pub fn permission_denied_event(permission_kind: &str, tool: &str, reason: &str) 
     }
 }
 
+/// Parks on the approval gate until a decision OR the turn's cancel flag
+/// flips (contract 153): an interrupted turn settles its parked asks as
+/// `Deny` instead of hanging forever. The flag is polled on a coarse tick —
+/// cancellation latency of one tick is invisible at TUI timescales.
+async fn approve_or_cancelled(
+    ctx: &ToolContext,
+    kind: &str,
+    tool: &str,
+    text: &str,
+) -> crate::tools::Approval {
+    let Some(gate) = ctx.approval.as_ref() else {
+        return crate::tools::Approval::Deny;
+    };
+    let cancel = ctx.cancel.get();
+    let fut = gate.approve(kind, tool, text);
+    match cancel {
+        None => fut.await,
+        Some(flag) => {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::select! {
+                decision = fut => decision,
+                () = async {
+                    loop {
+                        tick.tick().await;
+                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                } => crate::tools::Approval::Deny,
+            }
+        }
+    }
+}
 /// Routes a tool call to its registry entry (router layer).
 #[must_use]
 pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn Tool>> {

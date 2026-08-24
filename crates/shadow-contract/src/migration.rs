@@ -52,6 +52,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             // so the step is an identity on the header.
             automatic: "header unchanged; event lines gain an additive bash_exec kind".to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 4,
+                surface: Surface::Session,
+                description: "event vocabulary gains turn_usage (contract 150)".to_owned(),
+            },
+            // v3 -> v4 is purely additive like its predecessors: the new
+            // `turn_usage` kind appears only in EVENT lines, the HEADER is
+            // untouched, and older readers reject v4 with VersionTooNew.
+            automatic: "header unchanged; event lines gain an additive turn_usage kind".to_owned(),
+        },
     ]
 }
 

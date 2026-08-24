@@ -80,6 +80,14 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
     (
+        "with_hold_after_first",
+        "ScriptedProvider test builder: mid-stream suspension for live-bus tests (149)",
+    ),
+    (
+        "from_text",
+        "LineEdit public constructor for embedders; tests complete the surface (152)",
+    ),
+    (
         "turn_timeout",
         "shadow-143 observability getter: embedders and tests inspect whether a session is wall-clock bounded (opt-in default is unbounded)",
     ),
@@ -743,7 +751,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        31,
+        33,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

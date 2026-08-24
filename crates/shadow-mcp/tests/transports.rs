@@ -262,6 +262,8 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         cwd: std::env::temp_dir(),
         spill_dir: std::env::temp_dir(),
         permission: Some(Arc::new(AskGate)),
+        approval: None,
+        cancel: std::sync::OnceLock::new(),
         sandbox: None,
         subagent: None,
         timeout: std::time::Duration::from_secs(5),

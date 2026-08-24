@@ -17,6 +17,8 @@ name = "shadow"
 path = "src/main.rs"
 
 [dependencies]
+futures = { workspace = true }
+
 # PTY hangup detection (shadow-145, unix reader) and the e2e harness's
 # process-group kill.
 libc = "0.2"
@@ -48,6 +50,8 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 glob = "0.3"
+axum = { workspace = true, features = ["macros"] }
+reqwest = { workspace = true }
 
 [lints]
 workspace = true

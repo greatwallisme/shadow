@@ -207,6 +207,8 @@ struct AnthropicUsage {
     cache_read: u64,
     #[serde(default, rename = "cache_creation_input_tokens")]
     cache_creation: u64,
+    #[serde(default, rename = "output_tokens")]
+    output: u64,
 }
 
 impl AnthropicUsage {
@@ -385,6 +387,7 @@ fn usage_chunk(usage: &AnthropicUsage) -> ProviderChunk {
     ProviderChunk::Usage {
         prompt_cache_hit_tokens: usage.cache_read,
         prompt_cache_miss_tokens: usage.cache_creation.saturating_add(usage.input),
+        completion_tokens: usage.output,
     }
 }
 
@@ -429,6 +432,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
+                    ..
                 } => Some((*prompt_cache_hit_tokens, *prompt_cache_miss_tokens)),
                 _ => None,
             })

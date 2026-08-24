@@ -204,6 +204,7 @@ impl SubagentRuntime {
         let mut child_context =
             ToolContext::new(self.context.cwd.clone(), self.context.spill_dir.clone());
         child_context.permission = Some(gate);
+        child_context.approval.clone_from(&self.context.approval);
         child_context.sandbox.clone_from(&self.context.sandbox);
         child_context.ssh.clone_from(&self.context.ssh);
         child_context

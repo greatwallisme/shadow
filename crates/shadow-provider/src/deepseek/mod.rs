@@ -569,6 +569,7 @@ mod tests {
                 ProviderChunk::Usage {
                     prompt_cache_hit_tokens,
                     prompt_cache_miss_tokens,
+                    completion_tokens: _completion_tokens,
                 } => {
                     usage = Some((prompt_cache_hit_tokens, prompt_cache_miss_tokens));
                 }

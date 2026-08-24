@@ -83,6 +83,31 @@ impl ToolOutput {
     }
 }
 
+/// The operator's approval decision for an ask-gated call (contract 153).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    /// Proceed with the call.
+    Allow,
+    /// Block it; the tool fails with `PermissionRequired`.
+    Deny,
+}
+
+/// Interactive approval surface for ask-gated calls (contract 153): when a
+/// permission verdict is `Ask`, the tool's future PARKS on
+/// [`ApprovalGate::approve`] until the operator decides. Core defines only
+/// the contract — the TUI installs a dialog-backed gate; headless
+/// assemblies install nothing and the call denies immediately (the
+/// pre-153 behavior).
+pub trait ApprovalGate: Send + Sync + std::fmt::Debug {
+    /// Presents the request and resolves with the operator's decision.
+    fn approve<'a>(
+        &'a self,
+        permission_kind: &'a str,
+        tool: &'a str,
+        text: &'a str,
+    ) -> futures::future::BoxFuture<'a, Approval>;
+}
+
 /// Permission gate consulted by state-changing tools (bash / write).
 pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     /// Evaluates a command through the execution policy.
@@ -239,6 +264,14 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     pub spill_dir: PathBuf,
     pub permission: Option<Arc<dyn PermissionGate>>,
+    /// Interactive approval gate for ask verdicts (contract 153): `None`
+    /// (the headless default) denies ask-gated calls immediately.
+    pub approval: Option<Arc<dyn ApprovalGate>>,
+    /// The owning turn's cancel flag (contract 153): an ask parked on the
+    /// approval gate must unwind when the turn is interrupted, so the gate
+    /// await races this flag. Set by `AgentLoop::new`; `None` in tests that
+    /// build a context standalone (no cancellation then).
+    pub cancel: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     pub sandbox: Option<Arc<dyn SandboxGate>>,
     pub subagent: Option<Arc<dyn SubagentRunner>>,
     /// Per-call execution timeout.
@@ -284,6 +317,8 @@ impl ToolContext {
             cwd,
             spill_dir,
             permission: None,
+            approval: None,
+            cancel: std::sync::OnceLock::new(),
             sandbox: None,
             subagent: None,
             timeout: DEFAULT_EXEC_TIMEOUT,
@@ -297,6 +332,13 @@ impl ToolContext {
     #[must_use]
     pub fn with_permission(mut self, gate: Arc<dyn PermissionGate>) -> Self {
         self.permission = Some(gate);
+        self
+    }
+
+    /// Attaches the interactive approval gate (contract 153).
+    #[must_use]
+    pub fn with_approval(mut self, gate: Arc<dyn ApprovalGate>) -> Self {
+        self.approval = Some(gate);
         self
     }
 

@@ -188,6 +188,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v3 migration registers");
+    // The v3→v4 session extension really shipped (contract 150): the event
+    // vocabulary gains `turn_usage` (provider-truth token counts). Additive
+    // events only — header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 4,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains turn_usage + permission_granted (contract 150/153)"
+                    .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v4 migration registers");
     log
 }
 

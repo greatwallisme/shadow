@@ -72,7 +72,9 @@ fn spawn_shadow() -> (Child, OutputReader) {
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr({
+            std::fs::File::create("/tmp/shadow-pty-stderr.log").expect("stderr log file creates")
+        })
         .spawn()
         .expect("script spawns shadow in a pty");
     let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
@@ -490,5 +492,478 @@ fn test_pty_harness_kills_whole_group() {
     assert!(
         source.contains("killpg") && source.contains("libc::SIGKILL"),
         "teardown must SIGKILL the whole process group"
+    );
+}
+
+// --- Contract 149: live streaming through a mock SSE gateway ---
+
+/// A mock OpenAI-compatible gateway with a two-phase response: the delta
+/// frame flushes immediately, the finish frame is held back until `/release`
+/// is posted. This creates a provable suspension window — the delta is on
+/// the wire while the turn cannot complete.
+mod live_stream_gateway {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::Router;
+    use axum::extract::{Request, State};
+    use axum::http::StatusCode;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+    use futures::stream::Stream;
+
+    /// The plain-text continuation frame for non-first requests.
+    const TEXT_DONE: &str = r#"{"choices":[{"delta":{"content":"done-text"}}]}"#;
+    /// The terminal usage frame (the deepseek adapter requires usage).
+    const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
+    /// The finish frame.
+    const FINISH_FRAME: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+
+    pub struct Gateway {
+        pub port: u16,
+        pub hits: Arc<std::sync::atomic::AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
+    pub struct ScriptedState {
+        pub flag: Arc<AtomicBool>,
+        pub hits: Arc<std::sync::atomic::AtomicUsize>,
+        pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    } // no misses: 404 paths are asserted nowhere
+
+    async fn release_scripted(State(state): State<ScriptedState>) -> StatusCode {
+        state.flag.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    /// The FIRST chat request answers with a bash tool_call delta and parks
+    /// before the finish; every later request answers with plain text.
+    #[axum::debug_handler]
+    async fn scripted_chat(
+        State(state): State<ScriptedState>,
+        body: axum::body::Bytes,
+    ) -> axum::response::sse::Sse<
+        std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>,
+    > {
+        let n = state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let flag = Arc::clone(&state.flag);
+        let tool_stream = futures::stream::unfold((flag, 0usize), |(flag, phase)| async move {
+            match phase {
+                0 => {
+                    let frame = serde_json::json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments":
+                                            "{\"command\":\"rm -rf /tmp/shadow-153-pty-probe\"}",
+                                    },
+                                }],
+                            },
+                        }],
+                    })
+                    .to_string();
+                    Some((Ok(Event::default().data(frame)), (flag, 1usize)))
+                }
+                1 => {
+                    loop {
+                        if flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Some((Ok(Event::default().data(USAGE_FRAME)), (flag, 2usize)))
+                }
+                _ => None,
+            }
+        });
+        let text_stream = futures::stream::iter(vec![
+            Ok(Event::default().data(TEXT_DONE)),
+            Ok(Event::default().data(USAGE_FRAME)),
+            Ok(Event::default().data(FINISH_FRAME)),
+        ]);
+        let stream: std::pin::Pin<
+            Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>,
+        > = if n == 0 {
+            Box::pin(tool_stream)
+        } else {
+            Box::pin(text_stream)
+        };
+        Sse::new(stream)
+    }
+
+    pub async fn start_scripted() -> Gateway {
+        let flag = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(scripted_chat))
+            .route("/release", post(release_scripted))
+            .with_state(ScriptedState {
+                flag: Arc::clone(&flag),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits, bodies }
+    }
+
+    #[derive(Clone)]
+    struct PlainState {
+        flag: Arc<AtomicBool>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// The contract-149 stream: content delta immediately, finish parked
+    /// until `/release`.
+    fn live_delta_stream(
+        flag: Arc<AtomicBool>,
+    ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+        #[derive(Debug)]
+        enum Phase {
+            Delta,
+            Finish,
+            Done,
+        }
+        futures::stream::unfold((flag, Phase::Delta), |(flag, phase)| async move {
+            match phase {
+                Phase::Delta => Some((
+                    Ok(Event::default()
+                        .data(r#"{"choices":[{"delta":{"content":"LIVE-DELTA-0"}}]}"#)),
+                    (flag, Phase::Finish),
+                )),
+                Phase::Finish => {
+                    loop {
+                        if flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Some((Ok(Event::default().data(FINISH_FRAME)), (flag, Phase::Done)))
+                }
+                Phase::Done => None,
+            }
+        })
+    }
+
+    async fn plain_chat(
+        State(state): State<PlainState>,
+        body: axum::body::Bytes,
+    ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+        state.hits.fetch_add(1, Ordering::SeqCst);
+        state
+            .bodies
+            .lock()
+            .expect("bodies")
+            .push(String::from_utf8_lossy(&body).into_owned());
+        Sse::new(live_delta_stream(Arc::clone(&state.flag)))
+    }
+
+    async fn release_plain(State(state): State<PlainState>) -> StatusCode {
+        state.flag.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    }
+
+    async fn fallback_404(req: Request) -> (StatusCode, String) {
+        let path = req.uri().path().to_owned();
+        (StatusCode::NOT_FOUND, path)
+    }
+
+    pub async fn start() -> Gateway {
+        let flag = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(plain_chat))
+            .route("/release", post(release_plain))
+            .fallback(fallback_404)
+            .with_state(PlainState {
+                flag: Arc::clone(&flag),
+                hits: Arc::clone(&hits),
+                bodies: Arc::clone(&bodies),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits, bodies }
+    }
+}
+
+/// Spawns shadow against the mock gateway: the deepseek adapter is pointed
+/// at 127.0.0.1 via the env-layer config override (`base_url` is not a
+/// security key, so the environment layer may set it).
+fn spawn_shadow_with_gateway_env(port: u16, extra_envs: &[(&str, &str)]) -> (Child, OutputReader) {
+    let mut child = Command::new("script")
+        .args([
+            "-qec",
+            &format!("stty rows 24 cols 80; {}", env!("CARGO_BIN_EXE_shadow")),
+            "/dev/null",
+        ])
+        .env("DEEPSEEK_API_KEY", "test-key")
+        .env(
+            "SHADOW_PROVIDER__DEEPSEEK__BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .envs(extra_envs.iter().copied())
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr({
+            std::fs::File::create("/tmp/shadow-pty-stderr.log").expect("stderr log file creates")
+        })
+        .spawn()
+        .expect("script spawns shadow in a pty");
+    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    (child, reader)
+}
+
+// multi_thread: the gateway's server task must keep serving while the
+// test body blocks synchronously in `wait_for` reading the PTY buffer.
+fn spawn_shadow_with_gateway(port: u16) -> (Child, OutputReader) {
+    spawn_shadow_with_gateway_env(port, &[])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_screen_shows_delta_during_suspended_turn() {
+    // The integration-level proof of live streaming (contract 149): with
+    // the gateway holding the finish frame back, the PTY screen must
+    // already contain the streamed delta — the old post-turn replay could
+    // never show it inside this window.
+    let gateway = live_stream_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('❯'), "input line rendered: {boot:?}");
+
+    // Submit a prompt; the turn starts against the gateway.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"hello\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // Inside the suspension window the delta is already on screen.
+    let screen = wait_for(&reader, "LIVE-DELTA-0", Duration::from_secs(10));
+    assert!(
+        screen.contains("LIVE-DELTA-0"),
+        "delta renders while the turn is suspended (gateway hits={}): {screen:?}",
+        gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
+    );
+
+    // Release the finish frame and let the turn settle before teardown.
+    let released = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await
+        .expect("release posted");
+    assert!(released.status().is_success());
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = reader.snapshot();
+}
+
+#[test]
+fn test_pty_ime_commit_full_word_visible() {
+    // Contract 152 e2e: an IME whole-word commit renders every glyph and
+    // the submit path still works with the LineEdit caret.
+    let (child, reader) = spawn_shadow();
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all("\x1b[200~你好世界\x1b[201~".as_bytes())
+        .expect("bracketed paste written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let out = wait_for(&reader, "\u{754c}", Duration::from_secs(5));
+    for glyph in ["\u{4f60}", "\u{597d}", "\u{4e16}", "\u{754c}"] {
+        assert!(out.contains(glyph), "commit glyph {glyph} visible: {out:?}");
+    }
+    // Left arrow moves the caret (no crash, prompt intact), then submit.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b[D\r")
+        .expect("left+enter written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = reader.snapshot();
+}
+
+// --- Contract 153 regression: the ask dialog must be DECIDABLE ---
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_ask_dialog_y_allows_and_completes() {
+    // Full cycle (contract 153): ask mode + a bash tool_call from the mock
+    // provider opens the dialog mid-turn; pressing y resolves the parked
+    // gate, the command runs, and the turn completes back to idle. This is
+    // the integration proof the first implementation lacked — its dialog
+    // keys were wired into the idle loop and never reached mid-turn.
+    let gateway = live_stream_gateway::start_scripted().await;
+    let (child, reader) =
+        spawn_shadow_with_gateway_env(gateway.port, &[("SHADOW_PERMISSIONS__MODE", "ask")]);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('❯'), "input line rendered: {boot:?}");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"run it\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // The gateway parks BEFORE the finish frame: the provider stream has
+    // not ended yet, so the tool call is not processed. Release it first;
+    // then the ToolCall is evaluated (ask) and the dialog renders.
+    let released = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await
+        .expect("release posted");
+    assert!(released.status().is_success());
+
+    // The dialog renders naming the tool.
+    let dialog = wait_for(&reader, "allow bash", Duration::from_secs(15));
+    assert!(dialog.contains("allow bash"), "dialog visible: {dialog:?}");
+
+    // y decides: the gate unblocks, the command runs, the turn finishes,
+    // and the TUI returns to idle (the hint flips back).
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"y")
+        .expect("y written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let idle_again = wait_for(&reader, "? for shortcuts", Duration::from_secs(15));
+    assert!(
+        idle_again.contains("? for shortcuts"),
+        "back to idle after allow: {idle_again:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gateway.hits.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the post-tool continuation request never happened"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_ask_dialog_n_denies() {
+    // n denies: the tool fails with a permission error and the turn still
+    // completes — deny is not a hang either (contract 153).
+    let gateway = live_stream_gateway::start_scripted().await;
+    let (child, reader) =
+        spawn_shadow_with_gateway_env(gateway.port, &[("SHADOW_PERMISSIONS__MODE", "ask")]);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let _boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"run it\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let _unused = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await;
+    let dialog = wait_for(&reader, "allow bash", Duration::from_secs(15));
+    assert!(dialog.contains("allow bash"));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"n")
+        .expect("n written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let idle_again = wait_for(&reader, "? for shortcuts", Duration::from_secs(15));
+    assert!(
+        idle_again.contains("? for shortcuts"),
+        "back to idle after deny: {idle_again:?}"
+    );
+}
+
+// --- Contract 152 regression: caret edits must land at the caret ---
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_caret_edit_lands_mid_word() {
+    // Functional caret proof (contract 152): paste 你好世界, move Left
+    // twice (caret between 好 and 世), insert X — the SUBMITTED prompt must
+    // be 你好X世界. The assertion reads what the model actually received
+    // from the recorded request body, so render quirks cannot fake it.
+    let gateway = live_stream_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let _boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+
+    let paste = "\u{1b}[200~你好世界\u{1b}[201~";
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(paste.as_bytes())
+        .expect("paste written");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all("\u{1b}[D\u{1b}[DX\r".as_bytes())
+        .expect("left,left,X,enter written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let submitted = loop {
+        assert!(
+            Instant::now() <= deadline,
+            "the edited prompt never reached the model"
+        );
+        let bodies = gateway.bodies.lock().expect("bodies").clone();
+        if let Some(found) = bodies.iter().find(|b| b.contains("你好")) {
+            break found.clone();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        submitted.contains("你好X世界"),
+        "caret edit landed mid-word in the submitted prompt: {submitted:?}"
     );
 }

@@ -130,10 +130,14 @@ pub enum ProviderChunk {
         tool_name: String,
         arguments: serde_json::Value,
     },
-    /// Terminal chunk carrying cache hit/miss usage counts.
+    /// Terminal chunk carrying the provider's real usage counts: cache
+    /// hit/miss on the prompt side plus the completion (output) token count
+    /// (contract 150 — the output count used to be dropped at the adapter
+    /// boundary, leaving consumers to estimate from text deltas).
     Usage {
         prompt_cache_hit_tokens: u64,
         prompt_cache_miss_tokens: u64,
+        completion_tokens: u64,
     },
 }
 

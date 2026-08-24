@@ -22,6 +22,7 @@ fn main() {
         ProviderChunk::Usage {
             prompt_cache_hit_tokens: 10,
             prompt_cache_miss_tokens: 5,
+            completion_tokens: 0,
         },
     ]];
     let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("sdk-demo", turns));
