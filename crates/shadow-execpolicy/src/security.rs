@@ -26,6 +26,13 @@ pub enum SecurityKey {
     /// redaction), so config display never shows a value the audit pipeline
     /// would redact (contract 052).
     SensitiveLeaf,
+    /// A web-search provider credential under `web.search.*` (contract 156):
+    /// `api_key` / `api_key_env`. `api_key` already matches
+    /// [`SecurityKey::SensitiveLeaf`]; `api_key_env` does not appear in the
+    /// shared leaf-name source, so this explicit branch classifies the pair
+    /// the same way `provider.*` credentials are — a project layer must not
+    /// turn the web_search tool on or steer it at an attacker's endpoint.
+    WebSearchCredential,
 }
 
 /// Policy over security-sensitive keys.
@@ -74,6 +81,16 @@ impl SecurityKeyPolicy {
             .is_some_and(|leaf| shadow_protocol::SENSITIVE_KEYS.contains(&leaf))
         {
             return Some(SecurityKey::SensitiveLeaf);
+        }
+        // Web-search provider credentials (contract 156): the same
+        // class-level treatment as `provider.*` — only the `api_key_env`
+        // leaf reaches here (`api_key` matched SENSITIVE_KEYS above).
+        if k.starts_with("web.search.")
+            && ["api_key", "api_key_env"]
+                .iter()
+                .any(|suffix| k.ends_with(&format!(".{suffix}")))
+        {
+            return Some(SecurityKey::WebSearchCredential);
         }
         None
     }

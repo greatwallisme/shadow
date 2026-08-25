@@ -25,16 +25,20 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   字节稳定纪律）；`is_concurrency_safe=true`、`external_output=true`（走既有
   spill/预算管线）、InterruptBehavior::Cancel、默认免审批（PRD 表列）
 - 门控语义：shadow-config 新增单源解析器 `web_search_from_config ->
-  Option<ResolvedSearchProvider>`；gated_context（run/interactive/rpc 唯一
-  装配工厂）解析出 Some 才把目标挂上 ToolContext 且注册表含 web_search，
-  None 则该工具不进注册表；web_fetch 恒注册。子代理经 child_context_for 克隆
-  自然继承
+  Option<ResolvedSearchProvider>`；装配分两层——注册表插行（run.rs / 
+  interactive.rs / rpc.rs 三处 `builtin_registry()` 之后同型追加：Some 则
+  register(WebSearchTool)、None 则不进表，web_fetch 恒注册）与 context 挂
+  target（gated_context 单点 `with_web_search`）；子代理经 child_context_for
+  逐字段克隆新增 web target 字段自然继承
 <!-- lint-ack: observable-decision-coverage — 由门控规则四场景覆盖 -->
 - 配置键形状：`[web.search.tavily]` 与 `[web.search.bocha]` 两段，各含
   `api_key`（明文，不推荐）/ `api_key_env`（环境变量名，优先）/ `base_url`
-  （可覆盖端点）；叶名 api_key/api_key_env 命中协议 SENSITIVE_KEYS 单源 →
-  自动安全键分类，项目层不可设置（零策略改动）；`[web.search] provider` 键：
-  仅一家配置时可省，两家同配时必填且取值仅 tavily|bocha，缺失启动报错
+  （可覆盖端点）；安全分类经 shadow-execpolicy SecurityKeyPolicy 类级扩展：
+  `web.search.*` 前缀的 api_key/api_key_env 叶名新增入分类器（api_key 叶名
+  本就命中 SENSITIVE_KEYS 单源、api_key_env 叶名不在单源内——与既有
+  provider.* 凭证叶名集合同型分支），项目层不可设置；`[web.search] 
+  provider` 键：仅一家配置时可省，两家同配时必填且取值仅 tavily|bocha，
+  缺失启动报错
 - Tavily wire（官方文档实证）：POST https://api.tavily.com/search（base_url 可
   覆盖），Authorization: Bearer <key>，body query + max_results + search_depth=
   basic + topic=general + include_answer=false；解析 results[].title/url/content/
@@ -45,7 +49,9 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   data.webPages.value[].name/url/snippet/summary；count 钳制上限 50；
   code!=200 或 HTTP 401/403/429 按错误码表分类
 - 错误分类：认证失败（Tavily 401 / 博查 Invalid API KEY）、限频（两家 429）、
-  余额不足（博查 403）三类 ToolError::Execution 消息前缀可辨，供应商名随行；
+  余额不足（博查 403 / Tavily 432 计划用量超限——2026-08-26 真网实证：
+  dev plan 配额耗尽返回 432 与 JSON detail，非文档标注码）三类
+  ToolError::Execution 消息前缀可辨，供应商名随行；
   网络错误与超时不伪装成空结果
 <!-- lint-ack: decision-coverage — 由认证失败与限频余额两场景覆盖 -->
 - 反污染边界（PRD §7.6/033）：搜索结果与抓取正文一律先经
@@ -67,8 +73,10 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   源并返回标题/链接/摘要；web_fetch=读取已知 URL 的网页正文；描述明确二者
   分工避免误用
 - 完整配置样例定稿资产：specs/assets/shadow-156-web-config-example.toml
-  （shadow.toml.example 相应段落与其键位一一对应，134 字节镜像守卫家族随迁；
-  两家段各三键：api_key_env / api_key / base_url）
+  （内容并入 SAMPLE_CONFIG（crates/shadow-cli/src/lib.rs 单源）注释段，
+  shadow.toml.example 字节镜像与 tests/config_init.rs round-trip 随迁绿；
+  两家段各三键注释形态：api_key_env / api_key / base_url——凭证键是安全
+  键，样例只以注释指向 .shadow.local/全局层，与 provider 密钥注释同型）
 - 边界语义补钉：api_key/api_key_env 解析为空白串视为未配置；两家同配且
   provider 指定时另一家忽略并启动警告一次；base_url 非 http/https 方案时
   返回分类错误；代理沿用 reqwest 环境代理探测（HTTP_PROXY/HTTPS_PROXY/
@@ -81,10 +89,16 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
 ### 允许修改
 - crates/shadow-core/src/tooling/mod.rs
 - crates/shadow-core/src/tools/mod.rs
+- crates/shadow-core/src/subagent/mod.rs
 - crates/shadow-core/src/lib.rs
 - crates/shadow-core/Cargo.toml
 - crates/shadow-config/src/lib.rs
+- crates/shadow-execpolicy/src/security.rs
 - crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/lib.rs
+- crates/shadow-cli/tests/config_init.rs
 - Cargo.toml
 - shadow.toml.example
 - specs/shadow-006-tool-system.spec.md
@@ -94,7 +108,10 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
 - 不改变既有 11 工具的注册顺序与 schema（追加式扩展）
 - 未配置密钥时不得让 web_search 出现在模型可见工具表中（用户门控指令为绝对
   规则，禁止「注册但报配置错」的 ssh 式形态）
-- 不自建第二份敏感键清单（安全分类只经协议 SENSITIVE_KEYS 叶名单源命中）
+- 不自建第二份敏感键清单（安全分类只经 SecurityKeyPolicy 单源：api_key 叶
+  名沿用 SENSITIVE_KEYS 命中，api_key_env 经与 provider.* 凭证叶名集合同型
+  的分类器分支——两处都在 shadow-execpolicy security.rs 单文件内，各消费面
+  不各自维护清单）
 - 不绕过 sanitize 直接把外部网页内容送入模型上下文（033 红线）
 - 不引入真实网络依赖的测试（mock 之外禁外呼）
 - 不做 OAuth/代理/自定义搜索引擎等 roadmap 面
@@ -155,7 +172,9 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
     过滤: test_web_search_keys_security_classified
     层级: 单元
   当 对 web.search.tavily.api_key 与 web.search.bocha.api_key_env 判定
-  那么 二者均为安全敏感键且项目层配置被合并剥离（零新增清单条目）
+  那么 二者均为安全敏感键且项目层配置被合并剥离（api_key 命中
+  SENSITIVE_KEYS 叶名、api_key_env 经分类器 web.search.* 分支，均零新增
+  独立清单）
 
 ### Rule: provider-wire — 两家适配器请求/响应形状
 
@@ -264,7 +283,7 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   测试:
     过滤: test_example_template_documents_web_section
     层级: 守卫
-  假设 shadow.toml.example 全文
-  当 扫描 [web.search.*] 段
-  那么 两家段样例与键注释在场且与解析器键位一一对应（134 字节镜像守卫
-  家族随迁绿）
+  假设 shadow.toml.example 全文与 SAMPLE_CONFIG 单源
+  当 扫描 [web.search.*] 注释段
+  那么 两家段键注释在场且与解析器键位一一对应，样例经 ConfigLoader
+  round-trip 零安全违规（134 字节镜像守卫家族随迁绿）

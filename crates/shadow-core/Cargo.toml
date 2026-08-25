@@ -26,6 +26,8 @@ grep-searcher = { workspace = true }
 futures = { workspace = true }
 indexmap = { workspace = true }
 chrono = { workspace = true }
+reqwest = { workspace = true }
+html2text = { workspace = true }
 glob = "0.3"
 libc = "0.2"
 shadow-protocol = { path = "../shadow-protocol" }

@@ -258,6 +258,24 @@ pub enum SshTarget {
     Misconfigured(SshConfigError),
 }
 
+/// The resolved web-search backend the `web_search` tool talks to
+/// (contract 156). Assembled ONLY from `shadow-config`'s single-source
+/// resolver (`web_search_from_config`) by the host assembly points; the
+/// credential travels here but never enters session output — the tool
+/// error paths format classification prefixes, never the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSearchTarget {
+    /// `tavily` or `bocha` — selects the wire dialect.
+    pub provider: String,
+    /// The resolved API key (env-named value first, then inline literal;
+    /// blank counts as unconfigured at resolution time).
+    pub api_key: String,
+    /// Full endpoint URL: the `base_url` override or the provider default
+    /// (`https://api.tavily.com/search` /
+    /// `https://api.bochaai.com/v1/web-search`).
+    pub base_url: String,
+}
+
 /// Shared context handed to every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -295,6 +313,12 @@ pub struct ToolContext {
     /// project-layer `shadow.toml` (security-classified key, contract
     /// 129/033 — a project repo must not inject shell into the bash tool).
     pub bash_command_prefix: Option<String>,
+    /// The resolved web-search backend (contract 156): present only when a
+    /// trusted configuration layer supplied a provider credential — the
+    /// assembly face then registers `web_search`, so the tool never appears
+    /// in the model's tool table unconfigured. `web_fetch` needs no target
+    /// and is always registered.
+    pub web_search: Option<WebSearchTarget>,
 }
 
 /// The default per-call execution timeout (30 s): shared by
@@ -325,6 +349,7 @@ impl ToolContext {
             ssh: None,
             ssh_session: None,
             bash_command_prefix: None,
+            web_search: None,
         }
     }
 
@@ -373,6 +398,17 @@ impl ToolContext {
     #[must_use]
     pub fn with_bash_command_prefix(mut self, prefix: String) -> Self {
         self.bash_command_prefix = Some(prefix);
+        self
+    }
+
+    /// Attaches the resolved web-search backend (contract 156): the single
+    /// injection point mirroring [`Self::with_ssh`]. Hosts resolve
+    /// `[web.search.*]` through `shadow-config`'s single-source resolver and
+    /// attach the result here; the registration face checks the field to
+    /// decide whether `web_search` enters the tool table at all.
+    #[must_use]
+    pub fn with_web_search(mut self, target: WebSearchTarget) -> Self {
+        self.web_search = Some(target);
         self
     }
 }

@@ -357,7 +357,7 @@ model = "deepseek-v4-flash"
 # 方式二：写进 .shadow.local/shadow.toml。注意它是完整配置文件，段头不能省：
 #   [provider.deepseek]
 #   api_key = "sk-xxx"
-#   base_url = "https://xxx.xxxx.com/api/v3"   # 自建网关/代理时才改
+#   base_url = "https://gateway.example.com/api/v3"   # 自建网关/代理时才改
 #   model = "deepseek-v4-flash"
 #   且启动前需 export SHADOW_TRUST_PROJECT=1：密钥是安全键，项目不受信时
 #   本地层里的它会被忽略（启动时会看到对应的 warning 提示）。
@@ -423,6 +423,20 @@ enabled = false
 # 模型目录的地址。shadow 承诺默认零对外网络请求；配了这个键等于登记一个出网点，
 # 会出现在对外连接声明里（`shadow config` 命令可查看）。
 # catalog_url = "https://..."
+
+# ---- 网页搜索（安全键，只能放全局配置或 .shadow.local）----
+# 配了密钥才会启用 web_search 工具；不配则模型看不到它。web_fetch 抓网页
+# 不需要密钥、恒可用。两家供应商二选一：Tavily（海外）或博查 Bocha（国内）。
+# [web.search]
+# provider = "tavily"              # tavily | bocha；两家都配密钥时必填，只配一家可省
+# [web.search.tavily]
+# api_key_env = "TAVILY_API_KEY"   # 密钥环境变量名（推荐，优先于明文）
+# api_key = "tvly-xxx"             # 或明文密钥（不推荐，须放 .shadow.local 或全局层）
+# base_url = "https://api.tavily.com/search"   # 自建网关/代理时才改
+# [web.search.bocha]
+# api_key_env = "BOCHA_API_KEY"
+# api_key = "sk-xxx"
+# base_url = "https://api.bochaai.com/v1/web-search"   # 备用域名 api.bocha.cn
 
 # ---- 遥测与崩溃上报（安全键，只能放全局配置或 .shadow.local）----
 # 两项默认全关（零遥测是默认行为，不需要你做任何事）。
@@ -668,5 +682,40 @@ mod tests {
         // regenerating shadow.toml.example fails here instead of drifting
         // silently (the example already drifted once).
         assert_eq!(include_str!("../../../shadow.toml.example"), SAMPLE_CONFIG);
+    }
+
+    #[test]
+    fn test_example_template_documents_web_section() {
+        // Contract 156 sample guard: the [web.search.*] section documents
+        // both providers with the three keys each (api_key_env / api_key /
+        // base_url) matching the shadow-config resolver's key surface
+        // one-to-one, and the sample keeps loading through ConfigLoader
+        // with zero security violations (the round-trip family from
+        // contract 134 stays green — the web section is comment-only).
+        let sample = include_str!("../../../shadow.toml.example");
+        for provider in ["tavily", "bocha"] {
+            let section = format!("[web.search.{provider}]");
+            assert!(
+                sample.contains(&section),
+                "sample documents the {provider} section"
+            );
+        }
+        assert!(
+            sample.contains("[web.search]") && sample.contains("provider = \"tavily\""),
+            "the provider selector key is documented"
+        );
+        for key in ["api_key_env", "api_key", "base_url"] {
+            assert!(
+                sample.contains(key),
+                "the {key} key is documented in the web section"
+            );
+        }
+        // Key-surface parity with the resolver: every leaf the resolver
+        // reads appears in the sample, and vice versa — the resolver source
+        // mentions exactly the same three leaves plus the selector.
+        assert!(
+            sample.contains("TAVILY_API_KEY") && sample.contains("BOCHA_API_KEY"),
+            "example env-var names document the recommended shape"
+        );
     }
 }

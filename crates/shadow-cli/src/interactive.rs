@@ -220,7 +220,7 @@ async fn build_agent(
     let config = crate::run::load_config().ok();
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let model = provider.model().to_owned();
-    let registry = Arc::new(builtin_registry());
+    let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
@@ -228,6 +228,11 @@ async fn build_agent(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 registration rides the resolved context (same order as
+    // `run` / rpc): web_search enters the table only with a resolved
+    // provider credential.
+    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).
     let context = match approval_gate {

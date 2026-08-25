@@ -1138,6 +1138,161 @@ pub fn resolve_session_limits(
     })
 }
 
+/// The configured web-search provider (contract 156): which backend the
+/// `web_search` tool talks to, its resolved credential and optional endpoint
+/// override. Constructed only by [`web_search_from_config`] — the single
+/// resolution point every assembly face (run / interactive / rpc) consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSearchProvider {
+    /// `tavily` or `bocha`.
+    pub provider: String,
+    /// The resolved API key (from `api_key_env` first, then inline
+    /// `api_key`). Blank values count as unconfigured at resolution time.
+    pub api_key: String,
+    /// The full endpoint URL (`base_url` override or the provider default).
+    pub base_url: String,
+    /// The non-selected provider when both are configured — surfaced by the
+    /// caller as a one-time startup note, never a second resolution path.
+    pub ignored_provider: Option<String>,
+}
+
+/// Default endpoint for one provider (contract 156 wire, verified against each
+/// vendor's official docs 2026-08-24).
+#[must_use]
+pub fn web_search_default_base_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "tavily" => Some("https://api.tavily.com/search"),
+        "bocha" => Some("https://api.bochaai.com/v1/web-search"),
+        _ => None,
+    }
+}
+
+/// Resolves the `[web.search]` section into the enabled search provider
+/// (contract 156). `Ok(None)` — the tool stays unregistered — when neither
+/// provider carries a credential; a blank key or variable value counts as
+/// unconfigured. `api_key_env` wins over an inline `api_key`; a declared but
+/// unset variable is a startup error (the same contract-048 discipline as
+/// provider credentials), never a silent fallback. When both providers are
+/// configured the `[web.search] provider` key is REQUIRED and must name one
+/// of them; the other is reported as ignored. A `base_url` that is not
+/// http(s) is a classified error.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key on: both configured without
+/// a valid `provider` selector, an unknown `provider` value, a declared but
+/// unset `api_key_env`, a non-string key/base_url shape, or a non-http(s)
+/// `base_url`.
+pub fn web_search_from_config(
+    config: Option<&Config>,
+) -> Result<Option<ResolvedSearchProvider>, String> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let tavily = resolve_web_credential(config, "tavily")?;
+    let bocha = resolve_web_credential(config, "bocha")?;
+    let Some(provider) = select_web_provider(config, tavily.is_some(), bocha.is_some())? else {
+        return Ok(None);
+    };
+    let credential = if provider == "tavily" {
+        tavily.as_deref()
+    } else {
+        bocha.as_deref()
+    };
+    let api_key = credential.unwrap_or_default().to_owned();
+    let base_url = resolve_web_base_url(config, provider)?.unwrap_or_else(|| {
+        web_search_default_base_url(provider)
+            .unwrap_or("https://api.tavily.com/search")
+            .to_owned()
+    });
+    let ignored_provider = match provider {
+        "tavily" => bocha.is_some().then_some("bocha".to_owned()),
+        _ => tavily.is_some().then_some("tavily".to_owned()),
+    };
+    Ok(Some(ResolvedSearchProvider {
+        provider: provider.to_owned(),
+        api_key,
+        base_url,
+        ignored_provider,
+    }))
+}
+
+/// Resolves one provider section's credential: `api_key_env` (the variable
+/// must be set) first, then inline `api_key`; blank values count as
+/// unconfigured. `Err` names the section on a misdeclared variable.
+fn resolve_web_credential(config: &Config, section: &str) -> Result<Option<String>, String> {
+    let env_key = format!("web.search.{section}.api_key_env");
+    match config.get(&env_key) {
+        Some(toml::Value::String(name)) if !name.trim().is_empty() => {
+            match config.env.get(name) {
+                Some(value) if !value.trim().is_empty() => Ok(Some(value)),
+                // A named-but-unset (or blank) variable is a startup
+                // error, not a silent fallback to the inline key.
+                _ => Err(format!(
+                    "`{env_key}` names environment variable `{name}` but it is unset"
+                )),
+            }
+        }
+        // A blank api_key_env is unconfigured — fall through to the inline
+        // key below.
+        Some(toml::Value::String(_)) | None => resolve_inline_web_key(config, section),
+        Some(other) => Err(format!("{env_key} must be a string, got `{other}`")),
+    }
+}
+
+/// Reads the inline `api_key` of one provider section; blank or absent is
+/// unconfigured (the same "blank means unset" rule as api_key_env).
+fn resolve_inline_web_key(config: &Config, section: &str) -> Result<Option<String>, String> {
+    let key = format!("web.search.{section}.api_key");
+    match config.get(&key) {
+        Some(toml::Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
+        Some(toml::Value::String(_)) | None => Ok(None),
+        Some(other) => Err(format!("{key} must be a string, got `{other}`")),
+    }
+}
+
+/// Picks the active provider from which sections carry credentials; when
+/// both do, the `[web.search] provider` selector is REQUIRED.
+fn select_web_provider(config: &Config, tavily: bool, bocha: bool) -> Result<Option<&str>, String> {
+    match (tavily, bocha) {
+        (false, false) => Ok(None),
+        (true, false) => Ok(Some("tavily")),
+        (false, true) => Ok(Some("bocha")),
+        (true, true) => match config.get("web.search.provider") {
+            Some(toml::Value::String(choice)) if choice == "tavily" || choice == "bocha" => {
+                Ok(Some(choice.as_str()))
+            }
+            Some(other) => Err(format!(
+                "web.search.provider must be `tavily` or `bocha` when both providers carry \
+                 credentials, got `{other}`"
+            )),
+            None => Err(
+                "web.search.provider is required when both [web.search.tavily] and \
+                 [web.search.bocha] carry credentials (set it to `tavily` or `bocha`)"
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
+/// Reads one provider's `base_url`, validating the scheme is http(s).
+fn resolve_web_base_url(config: &Config, section: &str) -> Result<Option<String>, String> {
+    let key = format!("web.search.{section}.base_url");
+    match config.get(&key) {
+        None => Ok(None),
+        Some(toml::Value::String(url)) => {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                Ok(Some(url.clone()))
+            } else {
+                Err(format!(
+                    "{key} must be an http:// or https:// URL, got `{url}`"
+                ))
+            }
+        }
+        Some(other) => Err(format!("{key} must be a string, got `{other}`")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1939,5 +2094,193 @@ mod tests {
             !source.contains("\"api_key_env\"") && !source.contains("\"keyring\""),
             "layers.rs carries no self-built provider leaf list"
         );
+    }
+
+    // --- contract 156: web search key gating ---
+
+    /// Loads a config from a global-layer toml fragment plus env entries.
+    fn web_config(global: &str, env: BTreeMap<String, String>) -> super::Config {
+        let table = toml::from_str(global).expect("global fragment parses");
+        loader_with(env)
+            .with_global(table)
+            .load()
+            .expect("config loads")
+    }
+
+    #[test]
+    fn test_web_search_enabled_with_configured_key() {
+        let env = BTreeMap::from([("TAVILY_API_KEY".to_owned(), "tvly-test".to_owned())]);
+        let config = web_config(
+            "[web.search.tavily]\napi_key_env = \"TAVILY_API_KEY\"\n",
+            env,
+        );
+        let resolved = super::web_search_from_config(Some(&config)).expect("resolution succeeds");
+        let resolved = resolved.expect("tavily configured");
+        assert_eq!(resolved.provider, "tavily");
+        assert_eq!(resolved.api_key, "tvly-test");
+        assert_eq!(resolved.base_url, "https://api.tavily.com/search");
+        assert_eq!(resolved.ignored_provider, None);
+    }
+
+    #[test]
+    fn test_web_search_absent_without_key() {
+        let config = web_config("[effort]\ndefault = \"medium\"\n", BTreeMap::new());
+        let resolved = super::web_search_from_config(Some(&config)).expect("resolves");
+        assert!(resolved.is_none(), "no credential means no provider");
+        // Blank keys count as unconfigured, not enabled-with-empty-key.
+        let config = web_config("[web.search.tavily]\napi_key = \"   \"\n", BTreeMap::new());
+        let resolved = super::web_search_from_config(Some(&config)).expect("resolves");
+        assert!(resolved.is_none(), "blank api_key is unconfigured");
+        // None-config (the load_config().ok() failure face) resolves None.
+        assert!(
+            super::web_search_from_config(None)
+                .expect("resolves")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_web_search_provider_key_required_when_both() {
+        let env = BTreeMap::from([
+            ("TAVILY_API_KEY".to_owned(), "tvly-test".to_owned()),
+            ("BOCHA_API_KEY".to_owned(), "sk-test".to_owned()),
+        ]);
+        let both = "[web.search.tavily]\napi_key_env = \"TAVILY_API_KEY\"\n\
+                    [web.search.bocha]\napi_key_env = \"BOCHA_API_KEY\"\n";
+        let config = web_config(both, env.clone());
+        let error = super::web_search_from_config(Some(&config))
+            .expect_err("missing provider selector is a startup error");
+        assert!(
+            error.contains("web.search.provider"),
+            "error names the selector key: {error}"
+        );
+        // provider=tavily selects tavily and reports bocha ignored.
+        let config = web_config(&format!("{both}[web.search]\nprovider = \"tavily\"\n"), env);
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("selector resolves")
+            .expect("both configured");
+        assert_eq!(resolved.provider, "tavily");
+        assert_eq!(resolved.ignored_provider.as_deref(), Some("bocha"));
+        // An unknown selector value is a classified error.
+        let config = web_config(
+            &format!("{both}[web.search]\nprovider = \"google\"\n"),
+            BTreeMap::new(),
+        );
+        super::web_search_from_config(Some(&config))
+            .unwrap_err()
+            .contains("tavily` or `bocha");
+    }
+
+    #[test]
+    fn test_web_search_single_provider_auto_selected() {
+        let config = web_config(
+            "[web.search.bocha]\napi_key = \"sk-test\"\n",
+            BTreeMap::new(),
+        );
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("resolves")
+            .expect("bocha configured");
+        assert_eq!(resolved.provider, "bocha");
+        assert_eq!(resolved.base_url, "https://api.bochaai.com/v1/web-search");
+        assert_eq!(resolved.ignored_provider, None);
+    }
+
+    #[test]
+    fn test_web_search_env_precedes_plain_key() {
+        let env = BTreeMap::from([("TAVILY_API_KEY".to_owned(), "from-env".to_owned())]);
+        let config = web_config(
+            "[web.search.tavily]\napi_key_env = \"TAVILY_API_KEY\"\napi_key = \"from-inline\"\n",
+            env,
+        );
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(resolved.api_key, "from-env");
+        // A declared-but-unset variable is an error, never a silent
+        // fallback to the inline key (the contract-048 discipline).
+        let config = web_config(
+            "[web.search.tavily]\napi_key_env = \"UNSET_VAR_XYZ\"\napi_key = \"from-inline\"\n",
+            BTreeMap::new(),
+        );
+        let error = super::web_search_from_config(Some(&config))
+            .expect_err("unset api_key_env is a startup error");
+        assert!(
+            error.contains("UNSET_VAR_XYZ"),
+            "error names the variable: {error}"
+        );
+    }
+
+    #[test]
+    fn test_web_search_keys_security_classified() {
+        // Both credential leaves classify through SecurityKeyPolicy — api_key
+        // via the SENSITIVE_KEYS leaf hit, api_key_env via the web.search.*
+        // branch — and a project layer is stripped for both.
+        assert!(shadow_execpolicy::SecurityKeyPolicy::is_security_sensitive(
+            "web.search.tavily.api_key"
+        ));
+        assert!(shadow_execpolicy::SecurityKeyPolicy::is_security_sensitive(
+            "web.search.bocha.api_key_env"
+        ));
+        // The project layer cannot set either leaf.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[web.search.tavily]\napi_key = \"project-key\"\n\
+             [web.search.bocha]\napi_key_env = \"BOCHA_API_KEY\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert!(
+            super::web_search_from_config(Some(&config))
+                .expect("resolves")
+                .is_none(),
+            "project-layer web credentials are stripped at merge"
+        );
+        assert!(
+            !config.violations().is_empty(),
+            "the strip is recorded as a security violation"
+        );
+    }
+
+    #[test]
+    fn test_web_config_edge_semantics() {
+        // base_url with a non-http scheme is a classified error.
+        let config = web_config(
+            "[web.search.tavily]\napi_key = \"k\"\nbase_url = \"ftp://x/search\"\n",
+            BTreeMap::new(),
+        );
+        let error =
+            super::web_search_from_config(Some(&config)).expect_err("non-http base_url fails");
+        assert!(
+            error.contains("base_url") && error.contains("http"),
+            "error classifies the scheme problem: {error}"
+        );
+        // A valid base_url override wins over the provider default.
+        let config = web_config(
+            "[web.search.tavily]\napi_key = \"k\"\nbase_url = \"https://gw.example.com/search\"\n",
+            BTreeMap::new(),
+        );
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(resolved.base_url, "https://gw.example.com/search");
+        // Both configured with provider: the selected side's base_url
+        // applies, the ignored side never resolves a second time.
+        let env = BTreeMap::from([("BOCHA_API_KEY".to_owned(), "sk-b".to_owned())]);
+        let config = web_config(
+            "[web.search]\nprovider = \"bocha\"\n\
+             [web.search.tavily]\napi_key = \"k\"\nbase_url = \"ftp://bad/search\"\n\
+             [web.search.bocha]\napi_key_env = \"BOCHA_API_KEY\"\n",
+            env,
+        );
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("resolves")
+            .expect("configured");
+        assert_eq!(resolved.provider, "bocha");
+        assert_eq!(resolved.base_url, "https://api.bochaai.com/v1/web-search");
     }
 }

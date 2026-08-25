@@ -761,6 +761,32 @@ pub(crate) fn gated_context(
     if let Some(prefix) = config.and_then(bash_command_prefix_from_config) {
         context = context.with_bash_command_prefix(prefix);
     }
+    // [web.search] resolution (contract 156): the single-source resolver in
+    // shadow-config decides whether the web_search tool is enabled at all —
+    // `Some` attaches the resolved provider (and the registration face adds
+    // the tool); `None` leaves it off the model's tool table. A resolution
+    // error is a startup failure naming the offending key, never a silent
+    // no-web session.
+    match shadow_config::web_search_from_config(config) {
+        Ok(Some(resolved)) => {
+            if let Some(ignored) = &resolved.ignored_provider {
+                err_out(format!(
+                    "shadow: warning: both web search providers carry credentials; using `{}`, \
+                     ignoring `{}` (set web.search.provider to change)",
+                    resolved.provider, ignored
+                ));
+            }
+            context = context.with_web_search(shadow_core::tools::WebSearchTarget {
+                provider: resolved.provider,
+                api_key: resolved.api_key,
+                base_url: resolved.base_url,
+            });
+        }
+        Ok(None) => {}
+        Err(error) => {
+            err_out(format!("shadow: web search disabled — {error}"));
+        }
+    }
     context
 }
 
@@ -1175,7 +1201,7 @@ pub async fn run(
             return fail(json, &e, 2);
         }
     };
-    let registry = Arc::new(builtin_registry());
+    let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let rules = match crate::load_rules(&cwd, config.as_ref()) {
         Ok(rules) => rules,
@@ -1191,6 +1217,10 @@ pub async fn run(
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 registration rides the resolved context: web_search is
+    // only in the table when gated_context resolved a provider credential.
+    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent
     // runs with (shadow-148).
@@ -2875,6 +2905,85 @@ mod tests {
             .with_project_trust(true)
             .load()
             .expect("config loads")
+    }
+
+    #[test]
+    fn test_web_search_enabled_with_configured_key() {
+        // Contract 156 CLI assembly: a trusted-layer tavily credential
+        // resolves through the single-source resolver and the target rides
+        // the SAME gated_context factory run / rpc / interactive share. The
+        // registry insertion (register_web_tools with the context flag) is
+        // exercised end-to-end here: the context flag is what the three
+        // entry points pass.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".shadow.local")).expect("creates the local layer dir");
+        std::fs::write(
+            dir.join(".shadow.local").join("shadow.toml"),
+            "[web.search.tavily]\napi_key_env = \"TAVILY_TEST_KEY_156\"\n",
+        )
+        .expect("writes the local shadow.toml");
+        let env = BTreeMap::from([(
+            "TAVILY_TEST_KEY_156".to_owned(),
+            "tvly-integration".to_owned(),
+        )]);
+        let config = shadow_config::ConfigLoader::new(Arc::new(env))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("config loads");
+        let ctx = super::gated_context(
+            dir.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&config),
+        );
+        let target = ctx
+            .web_search
+            .as_ref()
+            .expect("resolved provider attaches the web_search target");
+        assert_eq!(target.provider, "tavily");
+        assert_eq!(target.api_key, "tvly-integration");
+        assert_eq!(target.base_url, "https://api.tavily.com/search");
+        // The registry side of the gate: with the context flag the tool
+        // enters the table in the appended position.
+        let mut registry = shadow_core::tooling::builtin_registry();
+        shadow_core::tooling::register_web_tools(&mut registry, ctx.web_search.is_some());
+        assert!(registry.get("web_search").is_some());
+        assert!(registry.get("web_fetch").is_some());
+    }
+
+    #[test]
+    fn test_web_search_absent_without_key() {
+        // No [web.search.*] credential anywhere: the target stays off the
+        // context and web_search stays OUT of the model-visible table —
+        // the "registered but errors on use" shape is forbidden (contract
+        // 156). web_fetch remains registered.
+        let (dir, _guard) = temp_dir();
+        let config = local_config(&dir, "[effort]\ndefault = \"medium\"\n");
+        let ctx = super::gated_context(
+            dir.clone(),
+            false,
+            "ask",
+            shadow_execpolicy::rules::RuleFile::default(),
+            None,
+            Some(&config),
+        );
+        assert!(
+            ctx.web_search.is_none(),
+            "no credential means no target on the context"
+        );
+        let mut registry = shadow_core::tooling::builtin_registry();
+        shadow_core::tooling::register_web_tools(&mut registry, ctx.web_search.is_some());
+        assert!(
+            registry.get("web_search").is_none(),
+            "web_search must be invisible to the model without a credential"
+        );
+        assert!(
+            registry.get("web_fetch").is_some(),
+            "web_fetch is credential-free and always available"
+        );
     }
 
     #[test]

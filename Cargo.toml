@@ -81,6 +81,7 @@ crossterm = "0.28.1"
 pulldown-cmark = { version = "0.10", default-features = false }
 unicode-width = "=0.2.0"
 vt100 = "0.15"
+html2text = "0.17"
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

@@ -213,6 +213,9 @@ impl SubagentRuntime {
         child_context
             .bash_command_prefix
             .clone_from(&self.context.bash_command_prefix);
+        child_context
+            .web_search
+            .clone_from(&self.context.web_search);
         child_context.timeout = self.context.timeout;
         child_context
     }

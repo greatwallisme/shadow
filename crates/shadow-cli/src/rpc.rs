@@ -22,7 +22,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let registry = Arc::new(builtin_registry());
+    let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let rules = match crate::load_rules(&cwd, config.as_ref()) {
         Ok(rules) => rules,
@@ -46,6 +46,11 @@ pub async fn run(no_approve: bool) -> ExitCode {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 registration rides the resolved context (same order as
+    // `run` / interactive): web_search enters the table only with a
+    // resolved provider credential.
+    shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    let registry = Arc::new(registry);
     let limits = match shadow_config::resolve_session_limits(
         provider.capability().context_window,
         config.as_ref(),
