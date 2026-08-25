@@ -458,6 +458,35 @@ pub(crate) fn persist_failed_turn(
 /// input reader after a clean `/quit`, whose otherwise-endless poll loop
 /// used to hang the tokio runtime drop as a zombie. Called exactly once,
 /// from [`run_tui`] right after `event_loop` returns.
+/// shadow-166 watchdog body: polls the TTY device truth every 300ms; a
+/// torn-down pty (`st_nlink == 0`) flips the shared shutdown watch for the
+/// graceful window, then hard-exits — a wedged reader stuck inside
+/// crossterm's readiness loop cannot observe the watch, and an orphaned
+/// burning process is worse than losing raw-mode restore on a deleted pts.
+#[cfg(unix)]
+#[allow(
+    clippy::exit,
+    reason = "torn-terminal last resort: the pts is unlinked so raw-mode restore has no target; termination beats an immortal burning process"
+)]
+fn spawn_torn_tty_watchdog(hangup: tokio::sync::watch::Sender<bool>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let done = unsafe {
+                // SAFETY: fstat on this process's own fd 0; `st` is a valid local
+                // and the pointer is passed explicitly.
+                let mut st: libc::stat = std::mem::zeroed();
+                libc::fstat(0, &raw mut st) == 0 && st.st_nlink == 0
+            };
+            if done {
+                let _ = hangup.send(true);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
 fn request_reader_shutdown(tx: &tokio::sync::watch::Sender<bool>) {
     let _ = tx.send(true);
 }
@@ -590,6 +619,24 @@ async fn event_loop(
                     // half): crossterm's source never wakes on POLLHUP, so
                     // the probe stays — decoupled from key readiness, with
                     // transient errors retried by `hangup_decision`.
+                    //
+                    // shadow-166 FAST PATH: a pty whose master died is torn
+                    // out of devtmpfs (`st_nlink == 0`) while its already-
+                    // open slave reads report EOF forever — crossterm's
+                    // readiness source then spins INSIDE its own poll and
+                    // this loop body would never run again. Kernel ground
+                    // truth beats readability lies; live tty nodes always
+                    // carry one link.
+                    let torn = unsafe {
+                        // SAFETY: plain fstat on the owned probe fd; `st` is
+                        // a valid local and the pointer is passed explicitly.
+                        let mut st: libc::stat = std::mem::zeroed();
+                        libc::fstat(probe.raw(), &raw mut st) == 0 && st.st_nlink == 0
+                    };
+                    if torn {
+                        let _ = hangup_tx.send(true);
+                        break;
+                    }
                     let mut fds = [libc::pollfd {
                         fd: probe.raw(),
                         events: libc::POLLIN,
@@ -634,6 +681,14 @@ async fn event_loop(
             }
         }
     });
+    // shadow-166 WATCHDOG: independent of the reader task on purpose — the
+    // orphaned-pty shape wedges the reader INSIDE crossterm's own readiness
+    // loop where no further probe code ever runs. Polling the device truth
+    // from a separate thread guarantees detection; after flipping the watch
+    // (graceful window) a wedged reader that still pins the runtime forces
+    // termination — a torn terminal has no state worth saving.
+    #[cfg(unix)]
+    spawn_torn_tty_watchdog(hangup_tx.clone());
     let cancel = agent.cancel_signal();
     let mut prompt = crate::editing::LineEdit::new();
     let mut router = RouterState::default();
@@ -1657,6 +1712,41 @@ mod tests {
         bash_exec_event, classify_submit, is_bang_cancel_key, is_ctrl_c, key_router, route_submit,
         run_bang_command, start_bang_guard,
     };
+
+    #[test]
+    fn test_orphan_owner_kill_no_cpu_burn_structural() {
+        // P-15 closure mechanics: both defense layers must exist in the
+        // production reader/watchdog source.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("source readable");
+        assert!(
+            source.contains("st.st_nlink == 0"),
+            "reader fast path on torn device missing"
+        );
+        assert!(
+            source.contains("std::process::exit(0)"),
+            "watchdog hard-exit fallback missing"
+        );
+        assert!(
+            source.contains("Duration::from_millis(300)"),
+            "watchdog cadence missing"
+        );
+    }
+
+    #[test]
+    fn test_no_watchdog_outside_tui_structural() {
+        let rpc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rpc.rs"))
+            .unwrap_or_default();
+        let run = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
+            .unwrap_or_default();
+        for (name, source) in [("rpc.rs", rpc), ("run.rs", run)] {
+            assert!(
+                !source.contains("st_nlink == 0") && !source.contains("std::process::exit(0)"),
+                "watchdog leaked into non-TUI assembly: {name}"
+            );
+        }
+    }
 
     #[test]
     fn test_ctrl_c_quits_or_interrupts() {

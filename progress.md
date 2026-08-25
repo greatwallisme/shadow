@@ -228,3 +228,163 @@
 
 见 memory shadow-m2-review-round6 / shadow-m2-review-round3-fixes，
 HEAD f3c5464（已由本 session 的 b5d7fd9 接续）。
+
+## Session 2026-08-24（findings 两节排查 + 合约 154/155 起草）
+
+- 用户选中 findings.md 两节：ctx 恒 0% + session 记录（delta 行爆炸/颗粒度）。
+- 排查（证据入 findings.md「实现中的发现」）：
+  - ctx 0% = render/mod.rs stats_spans 整数除法截断 × deepseek 967K 有效窗；
+    实测会话 9,536 token → 9536*100//967000=0。数据面正常，纯显示公式问题。
+  - session 行数 = append_batch 原样落盘 delta 流；01a02e4e 实测 15,074 行
+    （reasoning_delta 12,920 + text_delta 2,026 = 99.1%）；reconstruct_messages
+    重放本就内存合并→持久化投影同构可行；token 明细已由 150 turn_usage 承载。
+- 起草两合约并过 lint（均 Quality 100%、零 finding、exit 0）：
+  - specs/shadow-154-m4-footer-ctx-percent-precision.spec.md
+    （format_ctx_percent 单源；<10% 一位小数 round-half-up、下限 0.1%、
+    window=0 None、越窗封顶 100%；色阶千分比与显示解耦；结构守卫禁第二处除法）
+  - specs/shadow-155-m4-session-log-delta-consolidation.spec.md
+    （ReasoningText/AssistantText 新种类 additive；consolidate_deltas 纯函数
+    于 protocol；append_batch 落盘单点；v4→5 迁移+versioning 钉字面量；
+    消费家族七装配点双形态成对；137/150 spec 原地修订随迁）
+- lint 打磨记录：引号字面量触发 implicit-dep → 字面量移入假设步骤或去引号；
+  「输入」措辞触发 bdd-implementation-detail → 改「批次」。
+- 待办：实现 154/155 → lifecycle --code . 零 skip → workspace 全绿。
+
+## Session 2026-08-24 续（相关工具节：合约 156/157 起草）
+
+- 用户选中「相关工具」节并定夺 web 技术路线：Tavily 或博查、密钥经 shadow.toml
+  配置门控（配置即启用/未配不启用）。
+- 事实核查：grep「依赖系统 grep」证伪（纯 Rust regex 单文件）；两搜索 API 对
+  官方文档核实（web-reader 抓 Tavily docs / 博查社区正式文档镜像）。
+- 关键锚点：SENSITIVE_KEYS 叶名 api_key/api_key_env → [web.search.*] 密钥自动
+  安全分类零策略改动；gated_context 为 run/interactive/rpc 唯一装配工厂；
+  生产注册表构造点 interactive.rs:187 与 run.rs:1178。
+- 起草并过 lint（均 Quality 100%、零 finding、exit 0）：
+  - specs/shadow-156-m4-web-search-fetch-tools.spec.md（17 场景：密钥门控四臂/
+    两家 wire 形状/错误分类/count 钳制/反污染边界/fetch 行为/注册序追加/
+    样例模板守卫）
+  - specs/shadow-157-m4-grep-ripgrep-kernel.spec.md（10 场景：递归内核七臂+
+    三守卫；lint-ack 先例豁免决策覆盖）
+- 待办：154/155/156/157 四合约实现排期（用户指令驱动）。
+
+## Session 2026-08-24 续二（记忆和system_prompt 节：合约 158/159/160 起草）
+
+- 三问三答（均源码实证）：AGENTS.md 不能自动加载（库完整零接线）；autodream
+  记忆完全未消费；内置默认 prompt 不存在；prompt 参考研究此前缺失=欠账。
+- 补课三家 prompt：codex default.md 静态章节基线 / pi 动态组装器 /
+  claude-code 前缀分形态（路径与结构入 findings.md）。
+- 架构定案：shadow-core::compose_system_prompt 单源五层序（baseline ⊕ config
+  instructions ⊕ AGENTS.md ⊕ memory index ⊕ cwd 尾注），158 建组合与基线
+  （include_str 静态 md），159 接 InstructionLoader（含同目录 AGENTS>CLAUDE
+  互斥新规则+fingerprint 缓存联动），160 接 MemoryStore 索引快照+/dream 命令
+  （DreamPass 四阶段+lock 防并发）；自动 dream 触发排除另立。
+- lint 全清（三份 Quality 100%、零 finding）：error-path 探测器认「拒绝」类
+  关键词——负路径断言须用显式失败措辞；「持有时」子串误触 determinism 有时
+  启发（已改写）。
+- 待办：154~160 七合约实现排期。
+
+## Session 2026-08-24 续三（记忆和system_prompt 节 + 用户两轮批评整改）
+
+- 用户批评「154-160 按合约根本实现不出我要的功能，细节没放进去」——成立，
+  两轮整改：
+- 一轮自审补齐（每份）：158 层间分隔标记/{{TOOLS}} 占位/时序约束/SDK 面/
+  基线全文；160 记忆目录绝对路径行（read 相对路径不可达缺口）/spawn_blocking
+  /报告回显面；156 输出格式/TOML 样例/空白密钥/他方忽略警告/代理/超时；
+  157 globset 语义/symlink/路径基准；155 幂等守卫。
+- 二轮深挖：154 回合内 ticker 同帧刷新（用户及时性批评史）；155 万级收敛
+  规模场景+崩溃窗口语义钉死；156 默认条数 8/schema description 定稿分工/
+  二进制 Content-Type 拒绝/2MiB 抓取帽；158 ScriptedProvider wire 内基线
+  端到端断言+子代理提示词独立性+与 156 门控联动；159 同层多文档根→cwd 序
+  （loader 收集序需翻转，钉测试）；160 写入端缺口在意图中明示（后续合约）。
+- **工具链发现**：agent-spec 解析器不吃 ``` 围栏——围栏内 # 行被误判节头直接
+  parse error；基线全文与 TOML 样例改为真实资产文件 specs/assets/shadow-158
+  -baseline.md、shadow-156-web-config-example.toml（合约引用+一致性守卫）。
+- 终态：七合约全部 Quality 100% 零 finding；已知后续项=记忆写入端合约、
+  fetch-with-prompt 形态、分模型 prompt 变体。
+
+## Session 2026-08-24 续四（第三轮批评：从目标形态重做，非打补丁）
+
+- 承认根因：前两轮在既有方案上补细节，未从目标形态出发。本轮真做参考研究：
+  codex rollout=RolloutItem::ResponseItem 记录、pi session=MessageEntry 条目，
+  两家均 item 级零 delta——155 方向获实证。
+- 落地三件实事：①specs/assets/shadow-155-session-record-sample.jsonl 目标形态
+  逐字段样例（用户可直接打开看目标文件长相）+落盘一致性场景；②158 基线资产
+  重写为 codex 级密度八节（语气/先读后改/todo 规划/验证纪律含零警告/抱负与
+  克制/答复三段式）；③160 增 /remember 最小写入端（写主题文件+索引行），
+  手动闭环闭合，自动沉淀仍明示另立。
+- 七合约维持 lint 全清。待办不变：实现 154~160。
+
+## Session 2026-08-25（autodream 批评整改：160 全文重写为全自动闭环）
+
+- 用户批评成立：autodream 主体是自动，初稿砍成手动违背 PRD §8.5。逐文件读完
+  claude-code packages/memory 源码取证：Stop 点 fire-and-forget 抽取/完美分叉
+  maxTurns5/受限 canUseTool（bash 只读+写限记忆目录）/游标推进+主写跳过/
+  in-flight 合并+退出 drain 软超时//dream 手动+nightly cron 双形态。
+- 160 重写为全自动闭环：回合末自动沉淀（TaskTool 子代理执行体）+索引注入+
+  read 消费+/dream 收敛+/remember 补位；新增硬性约束落实=[memory] 六配置键
+  （extract_every_n_turns 默认1/auto_extract/extract_max_turns/drain_timeout/
+  auto_dream_on_exit），结构守卫禁生产周期字面量。
+- 新资产 specs/assets/shadow-160-extract-prompt.md（抽取提示词全文定稿，
+  CC opener 两回合策略+四类型+不保存清单+manifest 注入位改写适配）。
+- 160 lint Quality 100% 零 finding；七合约维持全清。
+
+## Session 2026-08-25 续（暗坑合约 161~165 起草完成）
+
+- 用户标准：合约必须以能修复问题为准。五份均内置「孤儿复扫归零」结构守卫
+  （P-x 排除标准第二条机械化进场景）+ 真机端到端集成场景：
+  - 161 MCP：[mcp.servers.<name>] 双形态/单 server 失败降级/不可信输出边界/
+    mock 二进制真机全链/register_mcp_tools 生产调用守卫
+  - 162 server：AgentHarness 接为驱动删 echo（transport-echo 字面量禁绝守卫）/
+    ask 一律拒绝帧/断线 resume/忙帧/AgentHarness 消费点守卫
+  - 163 hooks：emit_event 单锚派发（149 形状保持守卫）/PreToolUse deny 阻断/
+    16 事件映射全表/hooks.command 入安全键白名单/HookRunner 消费守卫
+  - 164 lua+agents+flags：[flags] 让 FlagState 成为实验开关载体（三坑一体）/lua
+    双条件注册/agents 进 TaskTool 内建优先/两处归零守卫
+  - 165 audit：serve 自动落盘+shadow audit 导出双入口同源投影/AuditLog 消费守卫
+- 全部 lint Quality 100% 零 finding；台账状态翻至已立项。
+- 下一步=实现序列：154→157→156→158→159→160→161→162→163→164→165。
+
+## 实现顺序锁定（用户指令）
+- 154 → 157 → 156 → 158 → 159 → 160 → 161 → 162 → 163 → 164 → 165（已入 task_plan 与记忆）
+
+## Session 2026-08-25（合约 154 实现闭环——实现序列首项）
+
+- 前置：修复合约自矛盾（回合内 ticker 刷新 vs 边界禁令）——先改边界再动码。
+- 实现：shadow-tui 新增 Renderer::ctx_permille/format_ctx_percent 纯整数双函数
+  （u128 千分位精度、round-half-up、正使用率下限 0.1%、越窗封顶、window=0 缺席）；
+  stats_spans 改经单源 formatter，色阶千分比 700/900 判定与显示解耦；
+  10 个新单测含结构守卫（生产段禁 checked_div(ctx_window)，mod-tests 边界切分）。
+- 架构拦截一次：ticker 臂刷新撞上 run future &mut 固定借用（149 架构不变量）
+  ——按纪律回授权修合约：撤该决策/场景，排除范围记录借用重构另立原因，
+  interactive.rs 还原零改动。
+- 验证四标准：lifecycle 11/11 零 skip；孤儿面不适用（显示层新代码即消费点）；
+  workspace 1368/0（首跑 1 失败=本机计时 flake，两次复跑全绿）clippy 0 fmt 过；
+  真机形态由 test_footer_renders_decimal_ctx_real_shape 钉死（ctx 1.0%）。
+- 台账 P-08 → 已排除。下一份按锁定顺序：157 grep ripgrep 内核。
+
+## Session 2026-08-25 续（186 个 shadow 孤儿清剿）
+
+- 现象：pgrep shadow=186，全部 PPID=1、target/debug 二进制、存活 1~4 天
+  （Aug23=44/145 实现日、Aug24=111/149~153 PTY 马拉松、Aug25=26/今日三次全量套件）。
+- 取证：stdin→/dev/pts(deleted)，syscall 全部 futex_wait 而非 poll/read——
+  读取器不在轮询、watch 链未达循环 ⇒ 145 组杀依赖 harness Drop，runner 被
+  SIGKILL 时 Drop 不跑 ⇒ 孤儿化后挂断探测该形态失效。另有 2 对 script 孤儿
+  （master 活着故 shadow 合法待机）一并清除。
+- 清理：pkill -x shadow + script -qec 形态 → 0 残留。
+- 新台账 P-15（待立项）：最小化复现 runner 强杀形态→修挂断链覆盖；
+  防复发：全量套件禁止裸 timeout 强杀（今日起执行）。
+
+## Session 2026-08-25 终（P-15 插队闭环——合约 166）
+
+- 根因链（全程取证）：runner SIGKILL→Drop 组杀不跑→孤儿化；pts 从属端读返回
+  EOF(0) 非 EIO（strace read(0,"",1024)=0 每秒 2 万）；crossterm 就绪源把
+  「永远就绪+零字节」内吞，读取任务卡死其内部循环，我方探测永不再执行；
+  既有挂断 e2e 虚绿竞态（首扫早于 fork 判通过，实测 0.01s）掩盖至今。
+- 修复三层：①读取器每轮顶部 fstat nlink==0 快路径（crossterm poll 之前）；
+  ②独立看门狗线程 300ms 兜底，优雅窗口后 process::exit（撕裂终端无可保全）；
+  ③e2e 防虚化——boot 必须 observed 才准杀、存活上限收紧 5s、新增活会话
+  三周期无误伤冒烟。
+- 验证：手工复现 0.8s 自愈（修复前永久停车）；lifecycle 166=5/5 零 skip、
+  154 回归 11/11；workspace --no-fail-fast 1371/0；clippy 0；fmt 过。
+  ask_dialog 单独 5/5 过——workspace fail-fast 下那次失败=153 家族负载 flake。
+- 台账 P-15 → 已排除。实现顺序恢复：下一份 157 grep ripgrep 内核。

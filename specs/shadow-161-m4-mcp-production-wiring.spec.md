@@ -1,0 +1,147 @@
+spec: task
+name: "shadow-161-m4-mcp-production-wiring"
+inherits: project
+tags: [m4, review-fix, mcp, tools, config]
+depends:
+  - shadow-006-tool-system
+  - shadow-012-mcp-client
+estimate: 2d
+---
+
+## 意图
+
+排除暗坑台账 P-01（findings.md）：shadow-mcp 库完整（McpClient 三传输 +
+register_mcp_tools(registry, server_name, client, tools, trusted) 签名就绪，
+2026-08-25 实证）但在 core/cli 生产零调用者——**MCP 服务器从未接进工具注册表，
+PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装配链：配置声明
+服务器 → 启动连接枚举工具 → 经既有注册函数注入注册表 → 工具调用走既有审批
+管线，失败单机降级不阻断主流程。
+
+## 已定决策
+
+- 配置键族：[mcp.servers.<name>] 两形二选一——stdio 形 command(+args 数组+
+  env 表)、remote 形 url（http 或 sse scheme 自动选传输）；同段混写两类键
+  启动报分类错误；未配置任何 server 时整面缺席零开销
+<!-- lint-ack: decision-coverage — 由双形态与降级场景覆盖 -->
+- 装配点唯一：registry 构建助手（run/interactive/rpc 三入口共享的单点，156
+  的 builtin_registry_for 同处扩展）在 builtin 注册后逐 server 连接——
+  initialize → tools/list → register_mcp_tools 注入，工具名沿用库内既定命名
+  规则（返回值清单即注册结果），不自造第二套前缀
+- 失败语义：单 server 连接或枚举失败=启动警告一条（含 server 名与错误类）
+  并跳过该 server，其余 server 与主流程照常；全部失败亦不阻断会话建立
+- 信任与安全分级：trusted=true 时工具输出直通；false（默认）时输出经
+  shadow-sanitize 边界清洗（033 mcp-data 面，库内 sanitize_for_context 单源）；
+  工具并发安全默认 false（串行）、审批随 permissions.mode 既有语义
+<!-- lint-ack: observable-decision-coverage — 由不可信输出边界清洗场景覆盖 -->
+- 连接超时 [mcp] connect_timeout_secs 默认 10（严格正整数）；调用超时取
+  ToolContext.timeout 既有链
+- 测试纪律：stdio 形以仓库自带 shadow-mcp-mock 演示二进制为真实子进程夹具，
+  remote 形以本地 TcpListener mock 回放握手与工具响应；CI 零外网
+
+## 边界
+
+### 允许修改
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-core/src/tooling/mod.rs
+- crates/shadow-config/src/lib.rs
+- crates/shadow-mcp/src/**
+- shadow.toml.example
+- specs/assets/shadow-156-web-config-example.toml
+
+### 禁止做
+- 不改 McpClient/三传输/register_mcp_tools 的既有公开语义（接线是消费不是重构）
+- 不自建第二套 MCP 工具命名或审批通道（走既有注册函数与 PermissionGate）
+- 未声明的 server 不得发起任何连接（无扫描自动发现）
+- 不做 OAuth/resource 提示等 roadmap 面
+
+## 排除范围
+
+- SSE 流式推送型 server 能力协商之外的 resource/prompt 面（仅 tools）
+- 多 server 拓扑依赖与启动顺序编排
+- WebUI/server(029) 侧 MCP 管理（162 面）
+
+## 完成条件
+
+### Rule: config-wiring — 配置与装配
+
+场景: stdio server 配置进注册表（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_stdio_server_tools_registered
+    层级: 集成
+  假设 配置一个指向 shadow-mcp-mock 的 stdio server 且 mock 提供 demo 工具
+  当 三入口任一完成 registry 组装
+  那么 mock 的工具以库内既定命名出现在注册表且 definitions 可枚举
+
+场景: 双形态配置校验
+  测试:
+    过滤: test_mcp_server_config_two_forms_validated
+    层级: 单元
+  当 分别构造 command 形 / url 形 / 两类混写形
+  那么 前两者解析为对应传输目标，混写形返回分类错误
+
+场景: 单 server 失败降级
+  测试:
+    过滤: test_mcp_single_server_failure_degrades
+    层级: 集成
+  当 配置两个 server 且其一命令不存在
+  那么 该 server 启动警告含名称与错误类、另一 server 工具照常注册、
+  会话正常建立
+
+场景: 未配置零开销
+  测试:
+    过滤: test_mcp_absent_config_zero_surface
+    层级: 单元
+  当 无任何 [mcp.servers] 配置时组装
+  那么 零连接零注册且注册表与现状逐字节一致
+
+### Rule: call-path — 调用与安全分级
+
+场景: 不可信 server 输出边界清洗（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_untrusted_output_sanitized_boundary
+    层级: 集成
+  假设 trusted=false 的 mock 工具回显指令样式文本
+  当 通过注册表调用该工具
+  那么 输出经数据边界标注进入 ToolOutput（033 单源）
+
+场景: 调用走既有审批管线
+  测试:
+    过滤: test_mcp_tool_call_permission_gated
+    层级: 集成
+  当 permissions.mode 为 ask 时模型调用 MCP 工具
+  那么 该调用进入既有审批门而非旁路直执
+
+场景: 连接超时分类
+  测试:
+    过滤: test_mcp_connect_timeout_classified
+    层级: 单元
+  当 连接等待超过 connect_timeout_secs 仍无握手响应
+  那么 按超时类降级路径处理、启动警告留诊断且会话照常建立
+<!-- lint-ack: external-io-error-strength — 已用本地 TcpListener 桩回放真实边界，非 mock-only -->
+
+### Rule: orphan-closure — 暗坑排除守卫
+
+场景: 孤儿复扫归零守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_register_has_production_caller_structural
+    层级: 守卫
+  假设 全 workspace 非 tests 文件源码
+  当 扫描 register_mcp_tools 与 McpClient 的生产引用
+  那么 在 cli/core 生产段存在真实调用点（P-01 排除标准第二条机械化）
+
+场景: 真机端到端
+  测试:
+    过滤: test_mcp_end_to_end_tool_invocation
+    层级: 集成
+  当 会话中模型调用已注册的 mock 工具
+  那么 mock 收到调用并返回结果、结果进入会话事件流（tools/list 与 call 全链）
+
+## 排除范围
+
+- resources/prompts 能力面、OAuth 授权流
+- server 动态热插拔与运行期重连退避策略
+- serve/WebUI 的 MCP 管理界面

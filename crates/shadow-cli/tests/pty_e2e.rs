@@ -416,14 +416,22 @@ fn test_pty_hangup_exits_idle_tui() {
     let pgid = child.id() as libc::pid_t;
     // Let the TUI boot into its idle loop first: boot time varies with
     // machine load, so poll instead of a fixed sleep.
+    // shadow-166 anti-vacuity: the FIRST scan races script's fork of the
+    // grandchild — an empty group here must FAIL the test, not pass it.
+    // Boot counts only when the binary is actually observed in the group.
     let booted = Instant::now() + Duration::from_secs(10);
-    while !group_has_shadow_binary(pgid) {
-        assert!(Instant::now() < booted, "the TUI never came up within 10s");
+    let mut seen = false;
+    while Instant::now() < booted {
+        if group_has_shadow_binary(pgid) {
+            seen = true;
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(seen, "the TUI never came up within 10s");
     let _ = child.kill();
     let _ = child.wait();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let exited = loop {
         if !group_has_shadow_binary(pgid) {
             break true;
@@ -432,6 +440,41 @@ fn test_pty_hangup_exits_idle_tui() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(exited, "shadow survived its terminal hangup (shadow-145)");
+}
+
+#[test]
+fn test_pty_live_session_survives_watchdog_window() {
+    // shadow-166 false-positive smoke: a LIVE tty keeps its devtmpfs link,
+    // so three watchdog sweeps must not terminate the idle session.
+    let child = Command::new("script")
+        .args([
+            "-qec",
+            &format!("stty rows 24 cols 80; {}", env!("CARGO_BIN_EXE_shadow")),
+            "/dev/null",
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("script spawns shadow in a pty");
+    let guard = ChildGuard(Some(child));
+    let pgid = guard.0.as_ref().expect("child").id() as libc::pid_t;
+    let booted = Instant::now() + Duration::from_secs(10);
+    let mut seen = false;
+    while Instant::now() < booted {
+        if group_has_shadow_binary(pgid) {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(seen, "the TUI never came up within 10s");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        group_has_shadow_binary(pgid),
+        "watchdog killed a live session (false positive)"
+    );
 }
 
 #[test]

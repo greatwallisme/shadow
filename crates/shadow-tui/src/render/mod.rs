@@ -2228,6 +2228,47 @@ impl Renderer {
             .collect()
     }
 
+    /// Per-mille (0..=1000) of the context window currently in use; `None`
+    /// without a window. Pure integer math — threshold decisions never inherit
+    /// display rounding error (contract 154).
+    #[must_use]
+    pub fn ctx_permille(used: u64, window: u64) -> Option<u64> {
+        if window == 0 {
+            return None;
+        }
+        let used = u128::from(used);
+        let window = u128::from(window);
+        let per_mille = used.saturating_mul(1000) / window;
+        Some(u64::try_from(per_mille.min(1000)).unwrap_or(1000))
+    }
+
+    /// Single-source footer context text (contract 154): one decimal below 10%
+    /// with round-half-up, whole percents from 10% up; positive usage is floored
+    /// at "0.1%" so integer truncation can never render work as zero;
+    /// over-window caps at "100%"; zero usage renders "0%". `None` without a
+    /// window.
+    #[must_use]
+    pub fn format_ctx_percent(used: u64, window: u64) -> Option<String> {
+        if window == 0 {
+            return None;
+        }
+        if used == 0 {
+            return Some("0%".to_owned());
+        }
+        // Thousandths of a percent, capped at exactly 100%.
+        let t = (u128::from(used).saturating_mul(100_000) / u128::from(window)).min(100_000);
+        if t >= 10_000 {
+            let pct = (t + 500) / 1000;
+            Some(format!("{pct}%"))
+        } else {
+            // Tenths of a percent, round-half-up; positive usage floors at 0.1%.
+            let tenth = ((t + 50) / 100).max(1);
+            let whole = tenth / 10;
+            let frac = tenth % 10;
+            Some(format!("{whole}.{frac}%"))
+        }
+    }
+
     /// Footer: the contextual hint on the left (idle / running / exit
     /// pending) and the width-degrading stats on the right (contract 131).
     fn footer_line<'a>(&self, model: &Model, width: u16) -> Line<'a> {
@@ -2279,20 +2320,15 @@ impl Renderer {
             };
             push_segment(label, Some(self.palette.accent));
         }
-        if let Some(percent) = model
-            .stats
-            .ctx_used
-            .saturating_mul(100)
-            .checked_div(model.stats.ctx_window)
+        if let Some(percent) =
+            Self::format_ctx_percent(model.stats.ctx_used, model.stats.ctx_window)
         {
-            let color = if percent > 90 {
-                Some(self.palette.ctx_error)
-            } else if percent > 70 {
-                Some(self.palette.ctx_warn)
-            } else {
-                None
+            let color = match Self::ctx_permille(model.stats.ctx_used, model.stats.ctx_window) {
+                Some(per_mille) if per_mille > 900 => Some(self.palette.ctx_error),
+                Some(per_mille) if per_mille > 700 => Some(self.palette.ctx_warn),
+                _ => None,
             };
-            push_segment(format!("ctx {percent}%"), color);
+            push_segment(format!("ctx {percent}"), color);
         }
         if width >= STANDARD_BREAKPOINT {
             push_segment(format!("turn {}", model.turn_count), None);
@@ -4032,6 +4068,145 @@ mod tests {
         assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
         assert!(footer.contains("ask"), "mode visible");
         assert!(footer.contains("main"), "branch visible");
+    }
+
+    // --- Contract 154: context percent precision ---
+
+    #[test]
+    fn test_ctx_percent_sub_one_percent_visible() {
+        // The user-reported real session shape: 9,536 tokens in a ~967K
+        // effective window must not truncate to "0%".
+        assert_eq!(
+            Renderer::format_ctx_percent(9_536, 967_000).as_deref(),
+            Some("1.0%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_decimal_band() {
+        assert_eq!(
+            Renderer::format_ctx_percent(50_000, 967_000).as_deref(),
+            Some("5.2%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_integer_band() {
+        assert_eq!(
+            Renderer::format_ctx_percent(500_000, 967_000).as_deref(),
+            Some("52%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_exact_one_percent_boundary() {
+        assert_eq!(
+            Renderer::format_ctx_percent(9_670, 967_000).as_deref(),
+            Some("1.0%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_zero_usage_is_zero() {
+        assert_eq!(
+            Renderer::format_ctx_percent(0, 967_000).as_deref(),
+            Some("0%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_tiny_usage_floor() {
+        assert_eq!(
+            Renderer::format_ctx_percent(500, 967_000).as_deref(),
+            Some("0.1%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_over_window_caps_at_100() {
+        assert_eq!(
+            Renderer::format_ctx_percent(1_100_000, 967_000).as_deref(),
+            Some("100%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_percent_zero_window_no_panic() {
+        assert!(Renderer::format_ctx_percent(9_536, 0).is_none());
+        assert!(Renderer::ctx_permille(9_536, 0).is_none());
+        for width in [120u16, 60, 30] {
+            let mut model = Model::new();
+            model.apply(turn_started());
+            model.stats = super::UiStats {
+                ctx_used: 9_536,
+                ctx_window: 0,
+                ..super::UiStats::default()
+            };
+            let lines = render_lines(&mut model, width, 8);
+            assert!(
+                !text_content(&lines).contains("ctx "),
+                "segment absent at {width} cols"
+            );
+        }
+    }
+
+    #[test]
+    fn test_footer_renders_decimal_ctx_real_shape() {
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.stats = super::UiStats {
+            ctx_used: 9_536,
+            ctx_window: 967_000,
+            ..super::UiStats::default()
+        };
+        let lines = render_lines(&mut model, 120, 8);
+        assert!(lines.last().expect("footer").contains("ctx 1.0%"));
+    }
+
+    #[test]
+    fn test_ctx_color_thresholds_permille() {
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let palette = Palette::default();
+        let cases: [(u64, Option<Color>); 4] = [
+            (69_900, None),
+            (70_100, Some(palette.ctx_warn)),
+            (89_900, Some(palette.ctx_warn)),
+            (90_100, Some(palette.ctx_error)),
+        ];
+        for (used, want) in cases {
+            let mut model = Model::new();
+            model.apply(turn_started());
+            model.stats = super::UiStats {
+                ctx_used: used,
+                ctx_window: 100_000,
+                ..super::UiStats::default()
+            };
+            let spans = renderer.stats_spans(&model, 120);
+            let seg = spans
+                .iter()
+                .find(|span| span.content.starts_with("ctx "))
+                .expect("ctx segment present");
+            assert_eq!(seg.style.fg, want, "permille boundary at used={used}");
+        }
+    }
+
+    #[test]
+    fn test_no_second_ctx_division_structural() {
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("source readable");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("non-empty");
+        assert!(
+            production.contains("format_ctx_percent(model.stats"),
+            "footer consumes the single formatter"
+        );
+        assert!(
+            !production.contains(".checked_div(model.stats.ctx_window)"),
+            "the truncated integer division must not reappear"
+        );
     }
 
     #[test]

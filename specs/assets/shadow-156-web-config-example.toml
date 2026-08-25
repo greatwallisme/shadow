@@ -1,0 +1,13 @@
+# shadow.toml web 搜索配置样例（shadow-156 定稿块）
+# 两家均需 API key；任一家配好即启用 web_search 工具，都未配则该工具不启用。
+[web.search]
+# provider = "tavily"   # 两家都配密钥时必填: tavily | bocha；仅配一家时可省
+
+[web.search.tavily]
+api_key_env = "TAVILY_API_KEY"          # 环境变量名，优先于明文
+# api_key = "tvly-..."                  # 明文密钥（不推荐入库）
+base_url = "https://api.tavily.com/search"
+
+[web.search.bocha]
+api_key_env = "BOCHA_API_KEY"
+base_url = "https://api.bochaai.com/v1/web-search"   # 备选域 api.bocha.cn

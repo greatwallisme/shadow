@@ -1,0 +1,257 @@
+spec: task
+name: "shadow-160-m4-memory-recall-wiring"
+inherits: project
+tags: [m4, feature, memory, commands, cli]
+depends:
+  - shadow-158-m4-default-system-prompt-baseline
+  - shadow-025-auto-memory
+estimate: 2.5d
+---
+
+## 意图
+
+处置用户 finding（findings.md「记忆和system_prompt」节）：autodream 自动保存的
+项目记忆文件如何加载消费。PRD §8.5 明文设计=自动写入（会话查询循环结束时
+fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code 源码已逐文件
+实证同构机制（packages/memory：每回合 Stop 点 fire-and-forget 抽取、完美分叉
+共享缓存、受限工具面、游标推进、进行中合并与退出 drain、/dream 手动+夜间
+双形态）。shadow 现状：MemoryStore/DreamPass 库完整但生产零消费者、零触发点。
+本合约兑现**全自动记忆闭环**：回合结束自动沉淀（周期可配置）→ 索引常驻注入
+→ 模型 read 消费 → /dream 收敛 + /remember 手动补充。自动是主体，手动是补位。
+
+## 已定决策
+
+- 目录解析单源：base 与 shadow-instructions 的 platform_global_dir 同源，
+  经 MemoryStore::open(base, project_root) 得到 projects/sanitized/memory/；
+  记忆层首行恒为 Memory directory 绝对路径行——read 工具相对路径解析基于
+  项目 cwd，缺此行索引相对路径不可达；索引原文逐字注入零改写
+<!-- lint-ack: observable-decision-coverage — 由索引注入与空目录两场景覆盖 -->
+<!-- lint-ack: decision-coverage — 由索引注入与文件可达两场景覆盖 -->
+- 自动抽取触发点：run_turn 纯文本终局臂之后 fire-and-forget（tokio::spawn），
+  run / interactive / rpc 三入口同点；仅主会话挂触发点，子代理 child loop
+  不派生抽取（对齐 CC agentId 判空）；回合返回路径绝不被抽取阻塞
+- 周期可配置不硬编码（用户硬性要求）：[memory] extract_every_n_turns 默认 1
+  （严格正整数，0 或负数启动报错）——第 N 个合格回合才派生一次；总开关
+  [memory] auto_extract 默认 true；抽取子代理回合帽 [memory] extract_max_turns
+  默认 5；退出 drain 上限 [memory] extract_drain_timeout_secs 默认 60；
+  退出自动收敛开关 [memory] auto_dream_on_exit 默认 false。六键全部经
+  shadow-config 单源解析进 shadow.toml.example 样例（134 镜像守卫随迁）
+<!-- lint-ack: observable-decision-coverage — 由周期生效与配置键守卫场景覆盖 -->
+- 执行体=既有 TaskTool 子代理机制（148 边界继承）：同 provider 同窗口派生
+  完美分叉式抽取代理，提示词为定稿资产 specs/assets/shadow-160-extract-prompt.md
+  的编译副本（占位 {{N}}/{{MEMORY_DIR}}/{{MANIFEST}} 由装配期填充；manifest
+  来自 store.topic_files 加 frontmatter 头扫描，免 ls 回合）
+<!-- lint-ack: observable-decision-coverage — 由提示词资产一致守卫覆盖 -->
+- 受限工具面：抽取代理经专用 PermissionGate 包装——read/grep/glob 放行；
+  write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；bash 整体拒绝。
+  越界请求一律拒绝并留诊断记录
+<!-- lint-ack: decision-coverage — 由越界写拒绝场景覆盖 -->
+- 游标语义：会话内 last_extracted_seq 成功后才推进；本段事件存在 write/edit
+  目标命中 store.dir 时跳过派生并推进游标（主对话已写则免重复，CC
+  hasMemoryWritesSince 同构）；155 合并流的事件 seq 即天然有序游标
+<!-- lint-ack: observable-decision-coverage — 由主对话已写跳过场景覆盖 -->
+- 进行中合并与退出 drain：抽取已在跑时新到终局暂存为尾随运行（不丢段）；
+  interactive 退出路径在 shutdown watch 时序内 drain 全部在飞抽取（复用 146
+  出口臂），超时上限取 extract_drain_timeout_secs，超时放弃不留孤儿任务
+<!-- lint-ack: observable-decision-coverage — 由尾随合并与退出 drain 场景覆盖 -->
+- /dream 斜杠命令：执行确定性 DreamPass::run 四阶段并把 DreamReport 以系统
+  消息回显时间线；命令臂 spawn_blocking 包裹不阻塞事件循环；consolidate-lock
+  防并发入，锁被占用时返回忙提示且存储不受损；auto_dream_on_exit=true 时
+  会话退出走同一 DreamPass 入口（机械收敛无需 LLM，满足 PRD 自动臂）
+- /remember 手动写入：参数必填缺失返回用法错误；落地单主题文件（type=project）
+  并同步 MEMORY.md 追加一行（超帽走既有 write_index_capped）；写入当次会话
+  提示词不变（快照纪律），下次装配生效
+- 索引消费 v1：索引行相对路径以记忆层首行绝对目录为基准由模型 read；
+  per-query 相关性选择（CC findRelevantMemories 形态）明示后续合约
+- 安全面定性：记忆目录是用户可信本地面，注入不经 sanitize 数据边界标注
+  （033 面向外部数据）；抽取代理写权受目录硬边界约束即安全边界本体
+
+## 边界
+
+### 允许修改
+- crates/shadow-memory/src/**
+- crates/shadow-core/src/**
+- crates/shadow-commands/src/**
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-config/src/lib.rs
+- shadow.toml.example
+- specs/assets/shadow-160-extract-prompt.md
+
+### 禁止做
+- 自动记忆周期/回合帽/drain 超时不得出现生产字面量——唯一来源是 [memory]
+  配置键解析（结构守卫钉死，用户硬性要求）
+- 抽取代理不得获得 store.dir 之外任何写权或 bash 执行权
+- 不引入向量/embedding/语义检索（红线）
+- 不绕过 compose 记忆层参数旁路拼串进系统提示词
+- 会话运行中不得因记忆写入而重排当次系统提示词（快照纪律）
+- 回合返回路径不得同步等待抽取完成（fire-and-forget 纪律）
+
+## 排除范围
+
+- per-query 相关性记忆选择与新鲜度注入（CC findRelevantMemories 形态）
+- cron 式夜间调度基建（CC /dream nightly 对应物，待调度面立项）
+- team memory 多机同步
+- 记忆编辑/删除命令族（仅 remember 写入与 dream 收敛）
+- WebUI/server 侧记忆管理面
+
+## 完成条件
+
+### Rule: auto-extract — 回合末自动沉淀
+
+场景: 安静回合结束自动产出记忆（critical）
+  标签: critical
+  测试:
+    过滤: test_quiet_turn_end_auto_extracts_memory
+    层级: 集成
+  当 脚本化驱动一回合含用户纠错内容并以纯文本收场
+  那么 抽取代理被派生并在记忆目录产出主题文件且 MEMORY.md 追加索引行
+
+场景: 周期键生效（critical）
+  标签: critical
+  测试:
+    过滤: test_extract_every_n_turns_respected
+    层级: 集成
+  当 extract_every_n_turns 设为 3 并连续驱动三个合格回合
+  那么 第 1、2 回合后零派生、第 3 回合后恰一次派生
+
+场景: 总开关关闭零派生
+  测试:
+    过滤: test_auto_extract_disabled_zero_writes
+    层级: 集成
+  当 auto_extract=false 时驱动多个合格回合
+  那么 记忆目录零新增文件零派生记录
+
+场景: 子代理不派生抽取
+  测试:
+    过滤: test_subagent_turns_do_not_spawn_extraction
+    层级: 集成
+  当 task 子代理完成其回合
+  那么 主会话之外无任何抽取派生发生
+
+场景: 主对话已写记忆则跳过
+  测试:
+    过滤: test_main_agent_memory_write_skips_extraction
+    层级: 单元
+  当 本段事件中存在写目标命中 store.dir 的记录
+  那么 该段跳过派生且游标照常推进（下段恢复抽取）
+
+场景: 抽取代理越界写被拒绝
+  测试:
+    过滤: test_extractor_out_of_dir_write_denied
+    层级: 单元
+  当 抽取代理请求写项目源码文件
+  那么 请求被直接拒绝且诊断留痕、bash 请求同样全拒
+
+场景: 进行中合并与退出 drain
+  测试:
+    过滤: test_inflight_coalesce_and_exit_drain
+    层级: 集成
+  当 抽取未完成时连续两个回合收场随后进程退出
+  那么 尾随段被暂存并在退出前 drain 内执行、超时上限生效、零孤儿任务
+
+### Rule: config-keys — 配置族与守卫
+
+场景: 非法周期值启动报错
+  测试:
+    过滤: test_invalid_every_n_turns_rejected_at_startup
+    层级: 单元
+  当 extract_every_n_turns 配置为 0 或负数
+  那么 启动以分类错误拒绝而非回落默认
+
+场景: 周期字面量结构守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_no_hardcoded_cadence_constants_structural
+    层级: 守卫
+  假设 shadow-core 与 shadow-cli 生产段源码
+  当 扫描抽取周期/回合帽/超时的数值来源
+  那么 全部经 [memory] 键解析单点取得，无生产字面量（用户硬性要求钉死）
+
+场景: 提示词资产与编译副本一致守卫
+  测试:
+    过滤: test_extract_prompt_asset_matches_compiled_structural
+    层级: 守卫
+  当 对比 specs/assets 与 crate 内两份抽取提示词字节
+  那么 完全一致且含三类占位符标记（防资产漂移）
+
+场景: 样例模板镜像守卫
+  测试:
+    过滤: test_example_template_documents_memory_section
+    层级: 守卫
+  假设 shadow.toml.example 全文
+  当 扫描 [memory] 段
+  那么 六键样例与注释在场且与解析器键位一一对应
+
+### Rule: index-recall — 索引常驻与消费
+
+场景: 记忆索引进入系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_memory_index_injected_into_system_prompt
+    层级: 集成
+  假设 预置记忆目录含 MEMORY.md 两行索引与对应两个主题文件
+  当 装配会话
+  那么 系统提示词记忆层含该两行索引与首行绝对目录路径
+
+场景: 空目录缺省零段落与会话内快照稳定
+  测试:
+    过滤: test_memory_layer_absent_and_snapshot_stable
+    层级: 单元
+  当 无记忆目录时装配后修改磁盘索引
+  那么 空目录时记忆段整体缺席且已注入会话的组合输出保持逐字节不变
+
+场景: 索引行文件真实可达
+  测试:
+    过滤: test_index_lines_point_to_readable_files
+    层级: 单元
+  当 解析预置索引每一行相对路径（以记忆层首行目录为基准）
+  那么 全部行命中真实文件（read 消费闭环无死链）
+
+### Rule: dream-and-manual — 收敛与手动补位
+
+场景: /dream 触发四阶段收敛并回显（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_command_runs_consolidation_and_reports
+    层级: 集成
+  假设 记忆目录含超帽索引与重复条目夹具
+  当 执行 dream 命令
+  那么 DreamPass 四阶段执行、报告回显时间线、索引被压缩重写
+
+场景: 退出自动收敛按开关生效
+  测试:
+    过滤: test_auto_dream_on_exit_runs_passive_consolidation
+    层级: 集成
+  当 auto_dream_on_exit=true 时会话退出
+  那么 DreamPass 经同一入口执行且不阻塞退出路径；false 时零执行
+
+场景: 持锁二次执行返回忙
+  测试:
+    过滤: test_dream_busy_under_lock
+    层级: 单元
+  当 在锁已被占用的情况下执行 dream 命令
+  那么 返回忙提示且存储状态不受损、锁释放后可正常执行
+
+场景: /remember 写入并在下会话可见
+  测试:
+    过滤: test_remember_command_writes_and_next_session_injects
+    层级: 集成
+  当 执行带正文的 remember 命令后重新装配新会话
+  那么 新增主题文件、索引多一行、新会话系统提示词含该索引行
+
+场景: remember 缺参数返回用法错误
+  测试:
+    过滤: test_remember_without_text_fails_usage
+    层级: 单元
+  当 执行无正文的 remember 命令
+  那么 返回用法类错误且存储零写入
+
+场景: 注入旁路结构守卫
+  测试:
+    过滤: test_memory_only_via_compose_layer_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码文本
+  当 扫描记忆内容进入系统提示词的通道
+  那么 仅存在 compose 记忆层参数一条通道

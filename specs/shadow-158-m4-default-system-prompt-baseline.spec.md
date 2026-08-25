@@ -1,0 +1,234 @@
+spec: task
+name: "shadow-158-m4-default-system-prompt-baseline"
+inherits: project
+tags: [m4, feature, core, prompt, cli]
+depends:
+  - shadow-005-m1-context-and-cache
+estimate: 1.5d
+---
+
+## 意图
+
+处置用户 finding（findings.md「记忆和system_prompt」节）：shadow 没有内置默认
+prompt，agent 无法可靠工作。源码实证（2026-08-24）：全仓库生产代码不存在一条
+内置系统提示词——未配置 `[project] instructions` 时 system prompt 为空，模型
+拿不到身份、工具纪律与验证纪律。参考项目已补课实证：codex 以编译期静态 md 承载
+章节化基线（identity/personality/AGENTS.md spec/task execution/validating），
+pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instructions>` 分段包
+裹项目文件，claude-code 按 CLI/SDK 形态切换提示词前缀。本合约建立 shadow 的
+基线提示词（综合三家、适配自身工具集）并把系统提示词装配收敛为单源组合函数，
+为 AGENTS.md 层（159）与记忆层（160）预留参数位。
+
+## 已定决策
+
+- 单源组合函数：shadow-core 新增 prompt 模块
+  `compose_system_prompt(layers) -> String`，层序固定且逐字节稳定——基线 ⊕
+  全局/配置指令（既有 apply_project_instructions 内容并入此层）⊕ AGENTS.md 集
+  （159 接入的预留参数）⊕ 记忆索引（160 接入的预留参数）⊕ 环境尾注（当前工作
+  目录）；同输入重复组合输出完全相等（缓存前缀第一法则 §7.1）
+<!-- lint-ack: observable-decision-coverage — 由层序与字节稳定两场景覆盖 -->
+- 基线承载形态：markdown 文件经 include_str! 随二进制编译（codex default.md
+  形态），内容五段——身份与能力 / 语气与简洁纪律 / 工具使用纪律（先读后改、
+  并行只读写串行、路径清晰显示）/ 验证纪律（改动后构建测试验证再报完成）/
+  答复结构（结论先行、变更清单），另含指令优先级声明（系统 > 用户 > 项目指令
+  文件 > 记忆，codex AGENTS.md spec 移植）
+<!-- lint-ack: decision-coverage — 由基线静态编译守卫与优先级声明两场景覆盖 -->
+- 动态工具表：注册表工具名渲染进基线的 {{TOOLS}} 占位段（pi 形态），清单随
+  会话实际注册结果生成、会话内固定；与 156 门控联动——web 密钥未配置时清单
+  不含 web_search（工具表与提示词清单同源零漂移）
+- 子代理独立性：task 子代理系统提示词由其 agent spec 承载，不经主会话基线
+  组合叠加（避免双身份冲突；148 边界装配面不动）
+- 三入口接线：apply_project_instructions 升级为经 compose_system_prompt 装配，
+  run / interactive / rpc 同点生效；无任何配置时也携带基线——空系统提示词
+  启动形态被结构守卫禁绝；装配时序维持 143/147 既有约束——组合发生在
+  with_context_window/with_max_output_tokens 重建之后、prompt 播种之前，
+  升级不得移动该时序
+- 层间分隔标记（字节稳定的唯一来源）：配置指令层包裹
+  `<user-instructions>\n…\n</user-instructions>`；AGENTS.md 层以
+  `<project-context>\n…\n</project-context>` 包裹库 prefix_inject 原始字节
+  （159 接入）；记忆层以 `<memory>\n…\n</memory>` 包裹（160 接入）；尾注恒为
+  单行 `Current working directory: {cwd}`；任一层为空则连标记一起整体缺席；
+  层间以单个空行分隔，除此之外组合器零添零改
+- 工具占位符：基线 md 内tools 段使用独占一行的 `{{TOOLS}}` 标记，组合器以
+  注册表工具名的逗号清单原位替换（pi 动态形态）；标记未被替换即组合错误
+- SDK 面：SDK AgentHarness 装配同源走 compose；embedder 以显式系统提示词
+  整体覆盖时覆盖优先于基线（128 先例：CLI 是首个嵌入者，SDK 不私接第二套）
+- 基线全文（include_str 编译资产定稿内容，英文承载、三家结构综合适配
+  shadow 工具集）：
+
+- 基线全文定稿资产：specs/assets/shadow-158-baseline.md（与本合约同评审、
+  同变更提交；实现经 include_str! 引入 crate 内副本，两处内容逐字节一致，
+  守卫场景钉一致性）。密度对标 codex default.md 的章节化纪律体系，适配
+  shadow 工具集展开为八节——身份与能力 / 动态工具占位 / 工作原则四小节
+  （语气·改前先读·进行中规划与并行·验证纪律含零警告标准）/ 抱负与克制 /
+  最终答复三段式 / 指令优先级声明；原五段概要如下——身份与能力 / 工具占位（{{TOOLS}} 独占行）/
+  工作原则四条（简洁直接结论先行、先读后改、写形命令仅在有意时执行、
+  改后验证并如实报告失败）/ 指令优先级声明（系统 > 用户 > 项目指令文件
+  > 记忆，深层文件在自身作用域内优先，codex AGENTS.md spec 移植）/
+  最终答复结构（改动清单 + 验证方式 + 后续事项）
+- 排除面：分模型提示词变体（codex gpt-5 专档形态）、压缩/评审等子任务提示词、
+  提示词多语言化
+<!-- lint-ack: decision-coverage — 排除性声明，行为面由排除范围节承载 -->
+
+## 边界
+
+### 允许修改
+- crates/shadow-core/src/**
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/rpc.rs
+
+### 禁止做
+- 不改变缓存前缀稳定性语义（组合函数必须纯且确定性，禁时钟/随机/env 读取）
+- 不在基线内写入任何平台专有绝对路径或环境变量名
+- 三入口中任何一处不得绕过 compose 直接以裸字符串 set_system_prompt 启动装配
+- 不动 effort/reasoning 等请求参数面（134~139 面）
+
+## 排除范围
+
+- 分模型/分版本提示词变体选择器
+- 压缩摘要与评审子任务的专用提示词
+- 基线多语言化与用户自定义基线模板
+
+## 完成条件
+
+### Rule: baseline-composition — 组合单源与层序
+
+场景: 无任何配置时基线在场（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_baseline_present_without_config
+    层级: 单元
+  当 以空配置层调用 compose_system_prompt
+  那么 输出含身份段与工具纪律段且非空（agent 不再以空系统提示词运行）
+
+场景: 组合层序钉死（critical）
+  标签: critical
+  测试:
+    过滤: test_compose_layer_order_fixed
+    层级: 单元
+  当 四层样料齐备时组合
+  那么 输出顺序为 基线 → 配置指令 → AGENTS.md 层 → 记忆层 → 工作目录尾注
+
+场景: 字节稳定
+  测试:
+    过滤: test_compose_deterministic_bytes
+    层级: 单元
+  当 以同批次样料重复组合两次
+  那么 两次输出逐字节相等
+
+场景: 动态工具表注入
+  测试:
+    过滤: test_compose_embeds_registry_tool_names
+    层级: 单元
+  当 以内建注册表构建 layers 组合
+  那么 全部内建工具名出现在 tools 段
+
+场景: 基线静态编译守卫
+  测试:
+    过滤: test_baseline_markdown_compiled_in_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码与其 markdown 资产
+  当 扫描基线加载方式
+  那么 存在 include_str 形式的 markdown 引用且该文件含五段章节标题（运行时
+  拼串形态不存在）
+
+场景: 空层缺省不产生空段
+  测试:
+    过滤: test_compose_empty_layers_omit_sections
+    层级: 单元
+  当 任一层样料为空字符串时组合
+  那么 对应段落整体缺席且无空标题空行残留
+
+场景: 层文本字节保真
+  测试:
+    过滤: test_compose_layer_text_byte_fidelity
+    层级: 单元
+  当 层样料含 CRLF 换行与超长行时组合
+  那么 该层文本逐字节保真且组合层序不受影响
+
+场景: 优先级声明在基线内
+  测试:
+    过滤: test_baseline_contains_instruction_precedence
+    层级: 单元
+  当 解析基线 markdown 内容
+  那么 含 系统 > 用户 > 项目指令文件 > 记忆 的优先级声明句
+
+### Rule: entry-wiring — 三入口同点装配
+
+场景: run 入口携带基线（critical）
+  标签: critical
+  测试:
+    过滤: test_run_entry_seeds_default_prompt
+    层级: 集成
+  当 以空配置驱动一次 run 会话装配
+  那么 agent 系统提示词含基线身份段
+
+场景: interactive 入口携带基线
+  测试:
+    过滤: test_interactive_entry_seeds_default_prompt
+    层级: 集成
+  当 interactive 装配路径以空配置建 loop
+  那么 agent 系统提示词含基线身份段
+
+场景: rpc 入口携带基线
+  测试:
+    过滤: test_rpc_entry_seeds_default_prompt
+    层级: 集成
+  当 rpc 装配路径以空配置建 loop
+  那么 agent 系统提示词含基线身份段
+
+场景: 配置指令叠加于基线之后
+  测试:
+    过滤: test_config_instructions_appended_after_baseline
+    层级: 集成
+  当 配置含 project instructions 时装配
+  那么 该指令文本出现在基线之后而非替换基线
+
+场景: 不可信项目的配置指令被剥离
+  测试:
+    过滤: test_untrusted_config_instructions_stripped_in_compose
+    层级: 集成
+  假设 项目不受信且其层携带指令文本
+  当 走装配路径组合系统提示词
+  那么 该文本被拒绝进入输出且基线仍在（既有信任门控在新装配路径保持，
+  组合结果与不可信层缺席时逐字节相等）
+
+场景: 分隔标记与占位符形状
+  测试:
+    过滤: test_compose_markers_and_tools_placeholder_shape
+    层级: 单元
+  当 四层齐备时组合并检查输出结构
+  那么  各层标记对成对出现且空层整体缺席、tools 段占位符已被
+  工具清单替换、尾注恰为一行工作目录
+
+场景: 首个请求 wire 内基线在场（critical）
+  标签: critical
+  测试:
+    过滤: test_first_request_system_field_starts_with_baseline
+    层级: 集成
+  当 ScriptedProvider 捕获空配置会话的首个请求体
+  那么 system 字段以基线资产全文开头且含替换后的工具清单（端到端证据，
+  不止内存断言）
+
+场景: 基线资产与编译副本一致守卫
+  测试:
+    过滤: test_baseline_asset_matches_compiled_copy_structural
+    层级: 守卫
+  当 对比 specs/assets 与 crate 内两份基线文件字节
+  那么 完全一致（防资产漂移）
+
+场景: 装配时序在播种之前
+  测试:
+    过滤: test_compose_assembly_before_prompt_seeding
+    层级: 集成
+  当 三入口装配完成后驱动首个回合
+  那么 首个请求的系统提示词即含基线（组合先于播种，143/147 时序不变）
+
+场景: 绕过组合的结构守卫
+  测试:
+    过滤: test_no_bare_set_system_prompt_assembly_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码
+  当 扫描系统提示词启动装配形态
+  那么 set_system_prompt 的生产调用仅来自组合装配路径（裸字符串直设的启动
+  形态不存在）

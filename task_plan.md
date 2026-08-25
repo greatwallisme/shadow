@@ -1,9 +1,38 @@
-# shadow 评审-修复收敛计划（当前周期：M4 R4~R9 + 131~145 全部闭环，HEAD debda5f）— 全部完成
+# shadow 评审-修复收敛计划（当前周期：154/155 用户实测 findings 修复合约）
 
-M4 四轮至九轮评审 + TUI/收尾合约 119~145 全部实现并验证通过（2026-08-20 ~ 08-23）。
-全 workspace：1269 tests / clippy 零警告 / fmt 通过，每份修复合约 lifecycle 零 skip。
+## 实现顺序（用户指定，2026-08-25 锁定）
 
-## 本周期状态（M4 R4~R9 + TUI/收尾）
+**154 → 157 → 156 → 158 → 159 → 160 → 161 → 162 → 163 → 164 → 165**
+
+每份完成标准=四条排除标准（findings.md 台账）：lint 清+实现 lifecycle 零 skip、
+孤儿扫描复扫归零、workspace 全绿、真机验证留痕。
+
+## 当前周期：findings.md 两节问题排查 + 合约起草（2026-08-24，HEAD f3011ff）
+
+用户选中 findings.md 两节：状态栏 ctx 恒 0%、session 记录（delta 行数爆炸 +
+颗粒度/可读性）。排查结论与证据已写入 findings.md「实现中的发现」节。
+
+| # | 事项 | 状态 |
+|---|------|------|
+| 1 | ctx 0% 根因：footer 整数除法截断 × deepseek 967K 有效窗（<9,670 token 恒 0%）；实测会话 9,536 token 复现 | 完成 |
+| 2 | session 行数根因：持久化边界逐 delta 落盘；15,074 行中 delta 占 99.1%；token 明细已被 150 turn_usage 覆盖（样例为 v3 旧文件故未见） | 完成 |
+| 3 | 起草 specs/shadow-154-m4-footer-ctx-percent-precision.spec.md（11 场景：精度带/除零/封顶/色阶千分比/结构守卫） | 完成：lint 100% 零 finding |
+| 4 | 起草 specs/shadow-155-m4-session-log-delta-consolidation.spec.md（18 场景：合并投影/落盘单点/双形态兼容/v5 版本登记） | 完成：lint 100% 零 finding |
+| 5 | 相关工具节排查：grep「依赖系统 grep」证伪（纯 Rust 单文件）；web 两家 API 对官方文档核实；密钥键位经 SENSITIVE_KEYS 叶名自动安全分类 | 完成 |
+| 6 | 起草 specs/shadow-156-m4-web-search-fetch-tools.spec.md（Tavily/博查适配器+shadow.toml 密钥门控+反污染边界，17 场景） | 完成：lint 100% 零 finding |
+| 7 | 起草 specs/shadow-157-m4-grep-ripgrep-kernel.spec.md（ignore/grep-searcher 内核递归重写，10 场景三守卫） | 完成：lint 100% 零 finding |
+| 8 | 实现 154（shadow-tui format_ctx_percent） | 未开始 |
+| 9 | 实现 155（protocol 合并事件+rollout 单点+消费家族七装配点双形态+v5 迁移） | 未开始 |
+| 10 | 实现 156（web 工具+config 解析器+装配接线） | 未开始 |
+| 11 | 实现 157（GrepTool ripgrep 内核重写） | 未开始 |
+
+## 上一周期归档：M4 R4~R9 + 131~153 全部闭环（HEAD f3011ff）
+
+M4 四轮至九轮评审 + TUI/收尾合约 119~153 全部实现并验证通过（2026-08-20 ~ 08-24）。
+全 workspace：1357 tests / clippy 零警告 / fmt 通过，每份修复合约 lifecycle 零 skip。
+149~153 五合约见 commit f3011ff（TUI 实时总线/token 真值/时间线重构/编辑位/审批门）。
+
+## 上周期状态（M4 R4~R9 + TUI/收尾）
 
 | # | 事项 | 状态 |
 |---|------|------|
