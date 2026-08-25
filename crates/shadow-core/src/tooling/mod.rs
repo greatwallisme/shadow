@@ -510,9 +510,193 @@ impl Tool for LsTool {
     }
 }
 
-/// `grep` — regex search over a file's lines.
+/// `grep` — regex search over a file or a directory tree (contract 157).
+///
+/// Single-file targets keep the legacy `行号:行文本` output shape byte-for-byte
+/// byte compatible; directory targets run the embedded ripgrep kernel
+/// (`ignore` walk + `grep-regex` matcher + `grep-searcher` searcher, pure
+/// Rust, zero system binaries) and report `相对路径:行号:行文本` per hit,
+/// with relative paths rooted at the `path` argument, not the process cwd.
 #[derive(Debug)]
 struct GrepTool;
+
+/// One matched line collected by the sink, in search order.
+struct GrepHit {
+    line_number: u64,
+    /// The matched line without its terminator (trailing `\r` kept in sync
+    /// with `str::lines` semantics so single-file output stays byte-equal).
+    line: String,
+}
+
+/// Sink for one file's search: collects `行号:行文本` hits (contract 157).
+struct GrepSink {
+    hits: Vec<GrepHit>,
+}
+
+impl GrepSink {
+    fn new() -> Self {
+        Self { hits: Vec::new() }
+    }
+}
+
+impl grep_searcher::Sink for GrepSink {
+    type Error = std::io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        mat: &grep_searcher::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        // Multi-line search is disabled, so every match spans exactly one
+        // line; `lines()` yields it with the terminator included.
+        let Some(line_bytes) = mat.lines().next() else {
+            return Ok(true);
+        };
+        let line = strip_line_terminator(line_bytes);
+        self.hits.push(GrepHit {
+            line_number: mat.line_number().unwrap_or(0),
+            line,
+        });
+        Ok(true)
+    }
+}
+
+/// Strips a `\n` or `\r\n` terminator from a searcher line, mirroring
+/// `str::lines` (which drops one trailing `\r` before the `\n`) so the
+/// single-file shape stays byte-identical to the legacy implementation.
+fn strip_line_terminator(bytes: &[u8]) -> String {
+    let mut end = bytes.len();
+    if end > 0 && bytes[end - 1] == b'\n' {
+        end -= 1;
+        if end > 0 && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Builds the ripgrep kernel matcher. Case sensitivity follows the pattern
+/// verbatim — no implicit smart-case (contract 157).
+fn grep_matcher(pattern: &str) -> Result<grep_regex::RegexMatcher, ToolError> {
+    grep_regex::RegexMatcherBuilder::new()
+        .line_terminator(Some(b'\n'))
+        .build(pattern)
+        .map_err(|e| ToolError::InvalidArguments {
+            tool: "grep".to_owned(),
+            detail: e.to_string(),
+        })
+}
+
+/// Runs the blocking walk+search on the tokio blocking pool and returns the
+/// joined output plus a cancelled marker (contract 157).
+async fn run_grep_kernel(
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    root: PathBuf,
+    pattern: String,
+    include: Vec<String>,
+    single_file: bool,
+) -> Result<(String, bool), ToolError> {
+    let owned_cancel = cancel.cloned();
+    tokio::task::spawn_blocking(move || {
+        grep_walk_sync(
+            owned_cancel.as_ref(),
+            &root,
+            &pattern,
+            &include,
+            single_file,
+        )
+    })
+    .await
+    .map_err(|e| ToolError::Execution {
+        tool: "grep".to_owned(),
+        message: e.to_string(),
+    })?
+}
+
+/// Synchronous recursive search over the ripgrep kernel (contract 157).
+///
+/// The walker's defaults ARE the product semantics: respect `.gitignore` /
+/// `.ignore` / `.git/info/exclude`, skip hidden entries, never follow symlinks.
+/// `include` globs (when present) become an `ignore` override whitelist —
+/// only matching files enter the search; multiple globs are OR-ed.
+fn grep_walk_sync(
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    root: &Path,
+    pattern: &str,
+    include: &[String],
+    single_file: bool,
+) -> Result<(String, bool), ToolError> {
+    let matcher = grep_matcher(pattern)?;
+    let mut builder = ignore::WalkBuilder::new(root);
+    if !include.is_empty() {
+        let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+        for glob in include {
+            overrides
+                .add(glob)
+                .map_err(|e| ToolError::InvalidArguments {
+                    tool: "grep".to_owned(),
+                    detail: format!("invalid include glob `{glob}`: {e}"),
+                })?;
+        }
+        let overrides = overrides.build().map_err(|e| ToolError::Execution {
+            tool: "grep".to_owned(),
+            message: format!("include globs: {e}"),
+        })?;
+        builder.overrides(overrides);
+    }
+    let mut searcher = grep_searcher::SearcherBuilder::new()
+        .binary_detection(grep_searcher::BinaryDetection::quit(0))
+        .build();
+    let mut out = String::new();
+    let mut cancelled = false;
+    for entry in builder.build() {
+        if let Some(flag) = cancel
+            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            cancelled = true;
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(ToolError::Execution {
+                    tool: "grep".to_owned(),
+                    message: format!("{}: {err}", root.display()),
+                });
+            }
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let mut sink = GrepSink::new();
+        let search_result = searcher.search_path(&matcher, entry.path(), &mut sink);
+        if let Err(err) = search_result {
+            return Err(ToolError::Execution {
+                tool: "grep".to_owned(),
+                message: format!("{}: {err}", entry.path().display()),
+            });
+        }
+        let display = if single_file {
+            String::new()
+        } else {
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or_else(|_| entry.path().as_os_str().as_ref());
+            format!("{}:", rel.to_string_lossy())
+        };
+        for hit in sink.hits {
+            if single_file {
+                writeln!(out, "{}:{}", hit.line_number, hit.line)
+                    .expect("string writes never fail");
+            } else {
+                writeln!(out, "{display}{}:{}", hit.line_number, hit.line)
+                    .expect("string writes never fail");
+            }
+        }
+    }
+    Ok((out, cancelled))
+}
 
 impl Tool for GrepTool {
     fn definition(&self) -> &ToolDefinition {
@@ -520,8 +704,8 @@ impl Tool for GrepTool {
         DEF.get_or_init(|| {
             def(
                 "grep",
-                "Search a file for lines matching a regex pattern.",
-                serde_json::json!({ "type": "object", "properties": { "pattern": { "type": "string" }, "path": { "type": "string" } }, "required": ["pattern", "path"] }),
+                "Search a file, or a directory tree recursively, for lines matching a regex pattern.",
+                serde_json::json!({ "type": "object", "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "include": { "type": "array", "items": { "type": "string" } } }, "required": ["pattern", "path"] }),
                 true,
                 true,
             )
@@ -534,24 +718,31 @@ impl Tool for GrepTool {
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let pattern = arg(&args, "pattern")?;
+            let pattern = arg(&args, "pattern")?.to_owned();
             let path = checked_path(ctx, arg(&args, "path")?, "grep")?;
-            let re = regex::Regex::new(pattern).map_err(|e| ToolError::InvalidArguments {
+            let include: Vec<String> = args
+                .get("include")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let meta = std::fs::metadata(&path).map_err(|e| ToolError::Execution {
                 tool: "grep".to_owned(),
-                detail: e.to_string(),
+                message: format!("{}: {e}", path.display()),
             })?;
-            let label = path.display().to_string();
-            let content = read_file_cancellable(&path)
-                .await
-                .map_err(|e| ToolError::Execution {
+            let single_file = meta.file_type().is_file();
+            let cancel = ctx.cancel.get().cloned();
+            let (out, cancelled) =
+                run_grep_kernel(cancel.as_ref(), path, pattern, include, single_file).await?;
+            if cancelled {
+                return Err(ToolError::Execution {
                     tool: "grep".to_owned(),
-                    message: format!("{label}: {e}"),
-                })?;
-            let mut out = String::new();
-            for (idx, line) in content.lines().enumerate() {
-                if re.is_match(line) {
-                    writeln!(out, "{}:{}", idx + 1, line).expect("string writes");
-                }
+                    message: "cancelled".to_owned(),
+                });
             }
             // Matched lines carry untrusted file content (contract 033).
             Ok(ToolOutput::ok(sanitize_external(&out)))
@@ -2428,6 +2619,348 @@ mod tests {
                 .run(ctx.as_ref(), args)
                 .await;
             assert!(out.is_err(), "{tool} must reject the out-of-sandbox path");
+        }
+    }
+
+    /// Strips the contract-033 external-data boundary wrapper from a tool
+    /// output so grep-shape assertions see the raw result text. The wrapper
+    /// appends its own `\n` before the closing boundary, so a wrapped text
+    /// ending in `\n` carries a blank line that is dropped here too.
+    fn unwrap_external(text: &str) -> String {
+        const BOUNDARY: &str = "<external-data>";
+        let trimmed = text.trim();
+        let mut lines: Vec<&str> = trimmed.lines().collect();
+        if lines.first() == Some(&BOUNDARY) && lines.last() == Some(&BOUNDARY) {
+            lines.pop();
+            lines.remove(0);
+            // Drop the wrapper-introduced trailing blank line (an artifact of
+            // `{cleaned}\n{BOUNDARY}` meeting a `\n`-terminated clean text).
+            if lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+        }
+        lines.join("\n")
+    }
+
+    #[tokio::test]
+    async fn test_grep_recursive_multifile_matches() {
+        // Directory target runs the ripgrep kernel: every hit across every
+        // file is reported as 相对路径:行号:行文本 (contract 157).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("alpha.txt"), "noise\nneedle here\n").expect("writes");
+        std::fs::write(dir.join("beta.txt"), "first\nsecond needle\nneedle again\n")
+            .expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        let lines: Vec<&str> = body.lines().collect();
+        // Walker order within one directory is filesystem-dependent: assert
+        // the full hit set, not the ordering.
+        let mut hits: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            vec![
+                "alpha.txt:2:needle here".to_owned(),
+                "beta.txt:2:second needle".to_owned(),
+                "beta.txt:3:needle again".to_owned(),
+            ],
+            "all hits reported as 相对路径:行号:行文本"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_include_glob_filters_files() {
+        // include is an OR-ed whitelist of globs matched against paths
+        // relative to the search root (contract 157).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("code.rs"), "fn main() { needle }\n").expect("writes");
+        std::fs::write(dir.join("doc.md"), "needle in prose\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy(), "include": ["*.rs"] }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "code.rs:1:fn main() { needle }");
+        assert!(
+            !body.contains("doc.md"),
+            "non-matching include target excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_respects_gitignore_and_hidden() {
+        // Walker defaults ARE the product semantics: gitignored directories
+        // and dot-prefixed hidden directories never enter the search
+        // (contract 157). require_git defaults to true, so the tree carries
+        // a `.git` directory to activate gitignore handling.
+        let (dir, _guard) = temp_dir();
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").expect("gitignore");
+        std::fs::create_dir_all(dir.join("ignored")).expect("ignored dir");
+        std::fs::write(dir.join("ignored/deep.txt"), "needle\n").expect("ignored hit");
+        std::fs::create_dir_all(dir.join(".hidden")).expect("hidden dir");
+        std::fs::write(dir.join(".hidden/secret.txt"), "needle\n").expect("hidden hit");
+        std::fs::write(dir.join("visible.txt"), "needle\n").expect("visible hit");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "visible.txt:1:needle", "only the visible hit remains");
+    }
+
+    #[tokio::test]
+    async fn test_grep_skips_binary_files() {
+        // NUL detection quits the file: a binary containing the pattern never
+        // emits garbage lines and the search finishes cleanly (contract 157).
+        let (dir, _guard) = temp_dir();
+        let mut binary = b"needle\x00binary payload".to_vec();
+        binary.extend_from_slice(b"\x00\x00more\x00nul bytes");
+        std::fs::write(dir.join("blob.bin"), binary).expect("writes");
+        std::fs::write(dir.join("text.txt"), "needle\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "text.txt:1:needle");
+        assert!(!body.contains("blob.bin"), "binary file skipped");
+        assert!(!out.is_error, "skipping binary is not an error");
+    }
+
+    #[tokio::test]
+    async fn test_grep_single_file_legacy_shape_unchanged() {
+        // Single-file target keeps the legacy `行号:行文本` shape
+        // byte-for-byte (contract 157 backward compatibility).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("file.txt"), "plain\nmatch me\nother\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "match", "path": dir.join("file.txt").to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "2:match me", "legacy 行号:行文本 shape preserved");
+    }
+
+    #[tokio::test]
+    async fn test_grep_no_match_empty_success() {
+        // No hits anywhere: success with empty output, not an error and not
+        // a panic (contract 157).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "zzz_absent", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("no-match is success");
+        assert!(!out.is_error, "no match is not an error");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.lines().all(|l| l.trim().is_empty()),
+            "no hit lines for an absent pattern, got: {body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_cancel_flag_aborts_walk() {
+        // A pre-flipped cancel flag aborts the walk immediately with a
+        // cancellation error instead of scanning the tree (contract 157).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "needle\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _ = ctx.cancel.set(flag);
+        let registry = builtin_registry();
+        let err = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect_err("cancelled walk errors");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "error names cancellation: {err}"
+        );
+    }
+
+    #[test]
+    fn test_grep_uses_ripgrep_library_kernel_structural() {
+        // Kernel wiring guard (contract 157): the GrepTool execution path —
+        // doc comment, kernel helpers and the impl block — runs on the
+        // ignore walker and the grep-searcher/grep-regex kernel; the legacy
+        // whole-file regex read no longer exists in the grep path.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+            .expect("tooling source");
+        let start = source
+            .find("/// `grep` — regex search over a file or a directory tree")
+            .expect("grep tool doc anchor");
+        let end = source
+            .find("/// `glob` — expands a glob pattern")
+            .expect("glob tool doc anchor");
+        let region = &source[start..end];
+        for needle in [
+            "ignore::WalkBuilder",
+            "grep_searcher::SearcherBuilder",
+            "grep_regex::RegexMatcherBuilder",
+            "impl grep_searcher::Sink",
+        ] {
+            assert!(
+                region.contains(needle),
+                "grep kernel must use {needle} (contract 157)"
+            );
+        }
+        // The legacy single-file whole-read shape must not survive anywhere
+        // in the grep region.
+        assert!(
+            !region.contains("read_file_cancellable"),
+            "legacy whole-file read must not survive in the grep path"
+        );
+        // The tool impl delegates to the kernel through a single entry.
+        assert!(
+            region.contains("run_grep_kernel("),
+            "the tool run path delegates to the ripgrep kernel"
+        );
+    }
+
+    #[test]
+    fn test_no_system_grep_spawn_structural() {
+        // System-binary ban guard (contract 157): the grep implementation
+        // region never spawns a process at all — no Command call in any
+        // form, which by construction excludes system grep/rg, sh -c
+        // wrapping and absolute-path invocations.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let source = std::fs::read_to_string(root.join("crates/shadow-core/src/tooling/mod.rs"))
+            .expect("tooling source");
+        let start = source
+            .find("/// `grep` — regex search over a file or a directory tree")
+            .expect("grep tool doc anchor");
+        let end = source
+            .find("/// `glob` — expands a glob pattern")
+            .expect("glob tool doc anchor");
+        let region = &source[start..end];
+        assert!(
+            !region.contains("process::Command"),
+            "grep must never spawn a process (contract 157: no system grep/rg binary)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_output_budget_via_existing_pipeline() {
+        // A hit tree beyond the single-result budget flows through the
+        // existing orchestrator spill pipeline — spilled with a budget_kind
+        // marker, no second cap inside the tool (contract 157). Total hits
+        // stay under the 200K aggregate budget so only the single-result
+        // limit (50K) trips.
+        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+        let (dir, _guard) = temp_dir();
+        // 30 files × 100 lines × ~20 chars ≈ 60K+ chars of hits: over the
+        // 50K single limit, under the 200K aggregate.
+        for i in 0..30 {
+            let mut content = String::new();
+            for n in 0..100 {
+                use std::fmt::Write as _;
+                writeln!(content, "hit {i:02}-{n:03} pad").expect("string writes");
+            }
+            std::fs::write(dir.join(format!("f{i:03}.txt")), content).expect("writes");
+        }
+        let spill_dir = dir.join("spill");
+        std::fs::create_dir_all(&spill_dir).expect("spill dir");
+        let ctx = Arc::new(crate::tools::ToolContext::new(
+            dir.clone(),
+            spill_dir.clone(),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let orchestrator = ToolOrchestrator::new(
+            Arc::clone(&registry),
+            ResultLimits {
+                single_result_chars: crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+                aggregate_chars: crate::tools::AGGREGATE_LIMIT_CHARS,
+            },
+        );
+        let outcomes = orchestrator
+            .execute(
+                ctx,
+                vec![crate::tools::ToolCallRequest {
+                    call_id: "grep-1".to_owned(),
+                    tool_name: "grep".to_owned(),
+                    arguments: serde_json::json!({
+                        "pattern": "hit",
+                        "path": dir.to_string_lossy(),
+                    }),
+                    original_order: 0,
+                }],
+            )
+            .await;
+        let outcome = outcomes.first().expect("one outcome");
+        assert!(outcome.ok, "search succeeded, got: {:?}", outcome.reference);
+        assert_eq!(outcome.budget_kind, "spilled", "oversize result spills");
+        match &outcome.reference {
+            shadow_protocol::ToolResultRef::Spilled { path } => {
+                assert!(path.starts_with("file://"), "spill path is a file URL");
+                let spilled = std::fs::read_to_string(path.strip_prefix("file://").unwrap_or(path))
+                    .unwrap_or_default();
+                assert!(
+                    spilled.contains("hit 00-000"),
+                    "spilled text keeps full hit content"
+                );
+            }
+            shadow_protocol::ToolResultRef::Inline(inline) => {
+                panic!("expected spilled reference, got inline: {inline:?}")
+            }
         }
     }
 

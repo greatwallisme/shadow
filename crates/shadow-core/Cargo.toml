@@ -20,6 +20,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
+ignore = { workspace = true }
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
 futures = { workspace = true }
 indexmap = { workspace = true }
 chrono = { workspace = true }
