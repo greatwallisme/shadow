@@ -63,6 +63,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             // untouched, and older readers reject v4 with VersionTooNew.
             automatic: "header unchanged; event lines gain an additive turn_usage kind".to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 5,
+                surface: Surface::Session,
+                description: "permission_request event gains text field (contract 169)".to_owned(),
+            },
+            // v4 -> v5 is additive on EVENT lines only: `permission_request`
+            // gains a `text` payload deserialized with an empty default on
+            // older lines, and the HEADER is untouched.
+            automatic: "header unchanged; permission_request events gain an additive text field"
+                .to_owned(),
+        },
     ]
 }
 

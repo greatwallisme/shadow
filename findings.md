@@ -33,6 +33,7 @@
 ## TUI界面新问题
 - tui界面无法渲染Markdown表格
 - ask模式下有些时候还是无法弹出Permission ask requested窗口，有的时候可以弹出，还是不稳定
+- ask模式下弹出Permission ask requested窗口后按下y无反应，如果连续按多次，后续Permission ask requested可能会接收之前重复多次按的y，你要确认有没有这个问题
 - 为什么ask模式下Permission ask requested有超时设定，这个设计很不合理，如果开发者没有注意到，就会超时导致执行失败，你认真看过claude code/codex/pi的相关机制吗，还是你闭门造车编的
 - 状态栏 cache的单位是什么，有没有像input, output, ctx那样有较高的可读性
 
@@ -41,6 +42,75 @@
 
 
 ## 实现中的发现（实时记录）
+
+### 2026-08-25 排查结论（TUI界面新问题节：表格 + ask 三连 + cache 单位）
+
+1. **TUI 无法渲染 Markdown 表格 —— 根因实锤（LineBuilder 把单元格逐行堆叠）**
+   - `crates/shadow-tui/src/render/markdown.rs` LineBuilder 的
+     `Tag::TableHead | Tag::TableRow | Tag::TableCell` start 分支一律 `close_line()`，
+     每个 Text 事件进通用行流 → 每个单元格独占一行，`|` 分隔与列结构全丢
+     （`| a | b | / | 1 | 2 |` 渲染成 `a\nb\n1\n2`）。
+   - 修复：表格态下 Text/Code/SoftBreak 累积进 `table_cell_text`，
+     `End(TableCell)` 收格子、`End(TableRow)`/`End(TableHead)`（pulldown-cmark
+     表头不包 TableRow）整行渲染 `| c1 | c2 |`，表头后补 `| --- | --- |` 分隔行。
+
+2. **ask 弹窗不稳定 —— 双根因实锤**
+   - ssh ask 完全无对话框：`emit_permission_events`（agent/mod.rs）硬编码
+     `if call.tool_name != "bash" { return false }` → ssh 的 Ask 挂起在门上但
+     PermissionRequest 事件从不发出，TUI 永远看不到（用户看到的「有些时候
+     弹不出」= 全部 ssh 操作 + 部分 bash 时序）。
+   - 事件不含命令文本：PermissionRequest 只有 kind/tool/decision 三字段，
+     TUI `apply_permission_request` 的 `text: String::new()` 恒空 → 对话框
+     即使弹出也不显示待批命令（违反 153 已定决策「呈现待审批命令文本」）。
+   - 修复：emit_permission_events 泛化 bash+ssh（ssh 评估文本单源
+     `ssh_evaluation_text`，与工具内部 gate 评估同串）；PermissionRequest
+     增 `text` 字段（serde default 兼容旧行，session schema v4→v5 迁移登记）。
+
+3. **y 无反应 + 重复 y 泄漏 —— 双根因实锤**
+   - y 丢失竞态：键路由 `approval_decision(&event, model.approval.is_some())`
+     只看渲染态；ask 已挂起（gate.pending 非空）但模型还没吃进事件时按 y，
+     y 落进 key_router 被当普通字符打进输入框。
+   - 重复 y 泄漏（用户报告属实，代码可证）：首 y 弹出 pending 后对话框仍开
+     （直到 PermissionGranted 到达才关），第二/第三个 y 在 `resolve_any` 里
+     见 pending 空 → 全部入 `pre_decided` FIFO → **下一个 ask 直接吃到陈旧
+     Allow 自动放行**。
+   - 修复：路由条件改 `model.approval.is_some() || gate.has_inflight()`；
+     `pre_decided` 改单槽 Option（ask 串行，第二个 pre-park 决策必为重复→丢）；
+     新增 `just_resolved` 闩锁（resolve 发送后置位、下次 approve 挂起新请求
+     复位），窗口期重复决策丢弃。三新单测钉死（resolve 后重复丢弃、
+     pre-park 重复丢弃、时序测试保持全绿）。
+
+4. **ask 30 秒超时 —— 根因实锤（实现违反 153 自己的决策）**
+   - spec 153 已定「审批门无自动超时（等待用户不限时）」，但
+     `orchestrator.rs run_one` 用 `tokio::time::timeout(ctx.timeout=30s,
+     tool.run(...))` 包住整个工具 future——审批挂起在 tool.run 内部，
+     30 秒一到整个 future 被 drop，ask 以 `tool timed out` 失败。
+   - 参考核实（非闭门造车）：**codex** TUI approval keymap `y`=approve/
+     `a`=approve_for_session/`p`=approve_for_prefix/`d`=deny/`Esc`/`n`=decline，
+     无超时等用户；**claude-code** dedicated `permission` package，
+     PermissionPrompt Select + `Esc to cancel`，无超时；**pi** 内置工具
+     无审批门（直跑），唯一 `ui.confirm` 超时是调用方可选参数。三家均无
+     「审批等待 30 秒自动失败」设计。
+   - 修复：agent 把 `asked_calls`（ask 标记的 call_id 集）传入
+     `orchestrator.execute_asked`，run_one 对 ask 挂起调用**跳过** per-call
+     超时（bash/ssh 的命令执行仍由工具内部 deadline 真实约束——local_shell
+     的 drain_deadline 与 ssh EXEC_TIMEOUT 不变）；非 ask 的慢 Cancel 工具
+     照旧 30s 超时。新单测：ask 挂起撑过 exec 预算不超时 + 未标记慢工具
+     照旧超时。
+
+5. **状态栏 cache 单位 —— 确认为稳态命中率百分比**
+   - `cache N%` 的 N 是 CacheDiagnostics 稳态 prompt-cache 命中率（0-100），
+     但标签 "cache" 读起来像「缓存用量」，与 ctx N%（窗口占用）混淆。
+   - 修复：标签改 `hit N%`（命中率语义显式），三处 footer 断言同步。
+
+（修复合约：specs/shadow-167-m4-tui-markdown-table-rendering.spec.md、
+shadow-168-m4-approval-ask-no-timeout.spec.md、
+shadow-169-m4-approval-dialog-reliability.spec.md、
+shadow-170-m4-footer-cache-stat-label.spec.md 已随实现入库，四 lifecycle
+--code . 全 pass 零 skip。附带根治 PTY ask e2e 间歇失败：既有缺陷
+tier_rows 在恰 8 行输出时 `len - EDGE*2` debug 下溢 panic〔render/mod.rs:512〕，
+saturating_sub 修复 + 回归测试，pty_e2e 连续 10/10 全绿——此前 ~1/3 失败。）
+
 
 ### 2026-08-24 排查结论（选中两节：ctx 0% + session 记录）
 

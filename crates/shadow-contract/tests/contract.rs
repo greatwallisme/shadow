@@ -255,15 +255,15 @@ fn test_session_version_two_registered_and_v1_loads() {
 
 #[test]
 fn test_session_version_three_registered_and_v2_loads() {
-    // Contracts 141/150: the session surface is at v4 (additive bash_exec
-    // then turn_usage event kinds); a v2 header still loads and migrates
-    // through the identity steps, and the changelog registers the shipped
-    // extensions. Versions are pinned to literals: these ARE the v2->v3->v4
-    // steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 4);
+    // Contracts 141/150/169: the session surface is at v5 (additive bash_exec,
+    // then turn_usage event kinds, then the permission_request `text` field);
+    // a v2 header still loads and migrates through the identity steps, and the
+    // changelog registers the shipped extensions. Versions are pinned to
+    // literals: these ARE the v2->v3->v4->v5 steps.
+    assert_eq!(CURRENT_SESSION_VERSION, 5);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        4
+        5
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -277,9 +277,9 @@ fn test_session_version_three_registered_and_v2_loads() {
     let migrated = migrate_header(&v2).expect("v2 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![3, 4],
-        "the v2->v3 and v3->v4 steps apply"
+        vec![3, 4, 5],
+        "the v2->v3, v3->v4 and v4->v5 steps apply"
     );
-    assert_eq!(migrated.header["version"], 4);
+    assert_eq!(migrated.header["version"], 5);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }

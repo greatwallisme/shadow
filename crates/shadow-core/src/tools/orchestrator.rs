@@ -70,6 +70,22 @@ impl ToolOrchestrator {
         ctx: Arc<ToolContext>,
         calls: Vec<ToolCallRequest>,
     ) -> Vec<ToolCallOutcome> {
+        self.execute_asked(ctx, calls, &std::collections::HashSet::new())
+            .await
+    }
+
+    /// Executes a batch of tool calls with the ask-eligible call-ids marked.
+    /// A call in `asked` already emitted its `PermissionRequest` event (the
+    /// agent's `emit_permission_events`); its approval park must NOT be killed
+    /// by the per-call exec budget (contract 153 / 169: the approval gate has
+    /// no auto-timeout), so the per-call timeout is skipped for it — the
+    /// tool's own execution deadline still bounds the actual run.
+    pub async fn execute_asked(
+        &self,
+        ctx: Arc<ToolContext>,
+        calls: Vec<ToolCallRequest>,
+        asked: &std::collections::HashSet<String>,
+    ) -> Vec<ToolCallOutcome> {
         let limits = self.limits;
         let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
         let mut resolved = Vec::new();
@@ -114,6 +130,7 @@ impl ToolOrchestrator {
                     &semaphore,
                     Arc::clone(&ctx),
                     limits.single_result_chars,
+                    asked,
                 )
                 .await;
                 index = segment_end;
@@ -124,12 +141,16 @@ impl ToolOrchestrator {
                 let (call, tool) = resolved[index].clone();
                 let order = call.original_order;
                 let call_id = call.call_id.clone();
+                // The spawned future must own its ask-set (a `JoinSet` task is
+                // `'static`); one clone per serial call, not per batch item.
+                let asked = asked.clone();
                 let mut join = JoinSet::new();
                 join.spawn(run_one(
                     tool,
                     Arc::clone(&ctx),
                     call,
                     limits.single_result_chars,
+                    asked,
                 ));
                 let outcome = match join.join_next().await {
                     Some(Ok(ordered)) => ordered.outcome,
@@ -156,6 +177,7 @@ async fn run_parallel_segment(
     semaphore: &Arc<Semaphore>,
     ctx: Arc<ToolContext>,
     single_limit: usize,
+    asked: &std::collections::HashSet<String>,
 ) {
     let ids: Vec<(usize, String)> = segment
         .iter()
@@ -170,9 +192,10 @@ async fn run_parallel_segment(
         let ctx = Arc::clone(&ctx);
         let call = call.clone();
         let tool = Arc::clone(tool);
+        let asked = asked.clone();
         join.spawn(async move {
             let _permit = permit;
-            let ordered = run_one(tool, ctx, call, single_limit).await;
+            let ordered = run_one(tool, ctx, call, single_limit, asked).await;
             (ordered.original_order, ordered.outcome)
         });
     }
@@ -207,30 +230,37 @@ struct OrderedOutcome {
 }
 
 /// Runs one tool call with result budgeting. The per-call timeout applies only
-/// to `Cancel` tools: on expiry the future is dropped and a `tool timed out`
-/// error is backfilled. A `Block` tool runs to completion — no per-call
-/// timeout is applied, because tearing its future mid-flight would leave its
-/// side effect half-done and lose the real result; the full-turn timeout in
-/// `drive_turn` still bounds the overall budget, and the serial path already
-/// makes later calls wait (contract 067).
+/// to `Cancel` tools that are NOT ask-gated: on expiry the future is dropped
+/// and a `tool timed out` error is backfilled. A `Block` tool runs to
+/// completion — no per-call timeout is applied, because tearing its future
+/// mid-flight would leave its side effect half-done and lose the real result
+/// (contract 067). An ask-gated call also runs without the per-call timeout:
+/// its approval park must wait for the operator unboundedly (contract 153 /
+/// 169 — no auto-timeout on the approval gate), while the tool's own
+/// execution deadline still bounds the actual command. The full-turn timeout
+/// in `drive_turn` still bounds the overall budget.
 async fn run_one(
     tool: Arc<dyn Tool>,
     ctx: Arc<ToolContext>,
     call: ToolCallRequest,
     single_limit: usize,
+    asked: std::collections::HashSet<String>,
 ) -> OrderedOutcome {
     let original_order = call.original_order;
     let call_id = call.call_id;
-    let outcome = if tool.definition().interrupt_behavior == InterruptBehavior::Block {
+    let args = call.arguments;
+    let block = tool.definition().interrupt_behavior == InterruptBehavior::Block;
+    let ask_gated = asked.contains(&call_id);
+    let outcome = if block || ask_gated {
         finish_outcome(
             tool.as_ref(),
             ctx.as_ref(),
             &call_id,
-            tool.run(ctx.as_ref(), call.arguments).await,
+            tool.run(ctx.as_ref(), args).await,
             single_limit,
         )
     } else {
-        match tokio::time::timeout(ctx.timeout, tool.run(ctx.as_ref(), call.arguments)).await {
+        match tokio::time::timeout(ctx.timeout, tool.run(ctx.as_ref(), args)).await {
             Ok(executed) => finish_outcome(
                 tool.as_ref(),
                 ctx.as_ref(),
@@ -1132,6 +1162,51 @@ mod tests {
                 .as_inline()
                 .is_some_and(|t| t.contains("timed out")),
             "Cancel backfills tool timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ask_gated_call_is_exempt_from_per_call_timeout() {
+        // Contract 169: a call whose id is in the ask set parks on the
+        // approval gate inside its tool future; the per-call exec budget
+        // must NOT kill that park (spec 153: no auto-timeout on the approval
+        // gate). The same slow tool NOT in the ask set still times out —
+        // proving the exemption is keyed on the ask mark, not the tool.
+        let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(TimedSlowTool::new(
+            "slow",
+            InterruptBehavior::Cancel,
+            60,
+            Arc::clone(&start),
+            Arc::clone(&finish),
+        ));
+        let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
+        let (mut ctx, _guard) = temp_ctx();
+        Arc::get_mut(&mut ctx).expect("unique arc").timeout = std::time::Duration::from_millis(10);
+        let mut asked = std::collections::HashSet::new();
+        asked.insert("c-asked".to_owned());
+        let exempt = orchestrator
+            .execute_asked(Arc::clone(&ctx), vec![call(0, "c-asked", "slow")], &asked)
+            .await;
+        assert!(
+            exempt[0].ok,
+            "the ask-gated call survives past the exec budget"
+        );
+        assert!(
+            exempt[0]
+                .reference
+                .as_inline()
+                .is_some_and(|t| t.contains("done")),
+            "the ask-gated call returns its real result, not a timeout"
+        );
+        let unmarked = orchestrator
+            .execute_asked(ctx, vec![call(0, "c-plain", "slow")], &asked)
+            .await;
+        assert!(
+            !unmarked[0].ok,
+            "an unmarked slow Cancel call still times out"
         );
     }
 

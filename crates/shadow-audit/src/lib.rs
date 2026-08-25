@@ -82,6 +82,7 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             permission_kind,
             tool,
             decision,
+            ..
         } => format!(
             "permission_request {permission_kind} {tool} -> {}",
             sanitize_text(decision)

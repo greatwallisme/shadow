@@ -31,7 +31,7 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// prompt cache hit/miss and completion tokens). No rewrite of existing
 /// lines — older v3 files read as-is; older binaries reject v4 headers with
 /// `VersionTooNew` by design.
-pub const CURRENT_SESSION_VERSION: u32 = 4;
+pub const CURRENT_SESSION_VERSION: u32 = 5;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

@@ -107,6 +107,12 @@ struct LineBuilder {
     list_prefix: Vec<String>,
     /// Open table nesting (holdback detection).
     table_depth: u8,
+    /// The current table row is the header row (render a separator after it).
+    in_table_head: bool,
+    /// Completed cell texts of the current table row.
+    table_cells: Vec<String>,
+    /// The cell text currently accumulating (inline text inside a cell).
+    table_cell_text: String,
     /// Link underline state (link text is cyan + underlined).
     link: bool,
     colors: MdColors,
@@ -185,14 +191,30 @@ impl LineBuilder {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag_end) => self.end_tag(tag_end),
             Event::Text(text) => {
-                let style = self.inline_style(false);
-                self.ensure_open().push_text(&text, style);
+                if self.table_depth > 0 {
+                    self.table_cell_text.push_str(&text);
+                } else {
+                    let style = self.inline_style(false);
+                    self.ensure_open().push_text(&text, style);
+                }
             }
             Event::Code(code) => {
-                let style = self.inline_style(true);
-                self.ensure_open().push_text(&code, style);
+                if self.table_depth > 0 {
+                    self.table_cell_text.push_str(&code);
+                } else {
+                    let style = self.inline_style(true);
+                    self.ensure_open().push_text(&code, style);
+                }
             }
-            Event::SoftBreak | Event::HardBreak => self.close_line(),
+            Event::SoftBreak | Event::HardBreak => {
+                if self.table_depth > 0 {
+                    // A break inside a cell folds to a single space: a cell is
+                    // one logical unit in the rendered table row.
+                    self.table_cell_text.push(' ');
+                } else {
+                    self.close_line();
+                }
+            }
             Event::Rule => {
                 self.close_line();
                 self.lines.push(Line::from(Span::raw("───")));
@@ -263,11 +285,23 @@ impl LineBuilder {
             Tag::Table(_) => {
                 self.table_depth = self.table_depth.saturating_add(1);
                 self.close_line();
+                // A new table starts with an empty row and cell buffer.
+                self.in_table_head = false;
+                self.table_cells.clear();
+                self.table_cell_text.clear();
             }
-            Tag::TableHead | Tag::TableRow | Tag::TableCell => {
-                if !matches!(tag, Tag::TableHead) {
-                    self.close_line();
-                }
+            Tag::TableHead => {
+                self.in_table_head = true;
+            }
+            Tag::TableRow => {
+                // Begin a new row: drop any accumulated cells from the
+                // previous row (it was already rendered at End(TableRow)).
+                self.table_cells.clear();
+                self.table_cell_text.clear();
+            }
+            Tag::TableCell => {
+                // Begin a new cell.
+                self.table_cell_text.clear();
             }
         }
     }
@@ -278,11 +312,7 @@ impl LineBuilder {
                 self.strong = self.strong.saturating_sub(1);
                 self.close_line();
             }
-            TagEnd::Paragraph
-            | TagEnd::List(_)
-            | TagEnd::Item
-            | TagEnd::TableHead
-            | TagEnd::TableRow => self.close_line(),
+            TagEnd::Paragraph | TagEnd::List(_) | TagEnd::Item => self.close_line(),
             TagEnd::CodeBlock => {
                 self.in_code_block = false;
                 self.close_line();
@@ -299,12 +329,37 @@ impl LineBuilder {
             TagEnd::Link => {
                 self.link = false;
             }
+            // A completed cell joins the current row buffer (contract 167:
+            // cells are columns, not stacked lines).
+            TagEnd::TableCell => {
+                let cell = std::mem::take(&mut self.table_cell_text);
+                self.table_cells.push(cell);
+            }
+            // A completed row renders as one `| a | b |` line. pulldown-cmark
+            // wraps DATA rows in TableRow, but the HEADER row's cells close
+            // with End(TableHead) directly — so both ends must emit, and the
+            // header additionally emits a `| --- | --- |` separator so the
+            // table reads as a table.
+            TagEnd::TableRow | TagEnd::TableHead => {
+                let cells = std::mem::take(&mut self.table_cells);
+                if cells.is_empty() {
+                    self.in_table_head = false;
+                    return;
+                }
+                self.lines
+                    .push(Line::from(Span::raw(format!("| {} |", cells.join(" | ")))));
+                if self.in_table_head {
+                    let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
+                    self.lines
+                        .push(Line::from(Span::raw(format!("| {} |", sep.join(" | ")))));
+                    self.in_table_head = false;
+                }
+            }
             TagEnd::Table => {
                 self.table_depth = self.table_depth.saturating_sub(1);
                 self.close_line();
             }
-            TagEnd::TableCell
-            | TagEnd::Image
+            TagEnd::Image
             | TagEnd::FootnoteDefinition
             | TagEnd::Strikethrough
             | TagEnd::MetadataBlock(_)
@@ -432,7 +487,21 @@ mod tests {
         // closed table does not.
         let closed = render_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n");
         assert!(!closed.table_open, "a complete table is not held back");
-        assert!(text(&closed.lines[0]).contains('a'), "table header renders");
+        assert!(
+            text(&closed.lines[0]).contains("| a | b |"),
+            "table header renders as a pipe row"
+        );
+        assert!(
+            closed
+                .lines
+                .iter()
+                .any(|l| text(l).contains("| --- | --- |")),
+            "the header is followed by a separator row"
+        );
+        assert!(
+            closed.lines.iter().any(|l| text(l).contains("| 1 | 2 |")),
+            "data rows render as pipe rows"
+        );
 
         let truncated = render_markdown("| a | b |\n|---|---|\n| 1 | 2");
         assert!(
@@ -443,6 +512,43 @@ mod tests {
         assert!(
             mid_separator.table_open,
             "a table whose separator row is incomplete is held back"
+        );
+    }
+
+    #[test]
+    fn test_markdown_table_cells_share_a_row() {
+        // Contract 167: a table renders as `| cell | cell |` rows with a
+        // separator under the header — never the pre-167 shape where every
+        // cell collapsed onto its own stacked line.
+        let out = render_markdown("| 名称 | 值 |\n|---|---|\n| cpu | 90% |\n| mem | 41% |\n");
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        assert!(
+            joined.iter().any(|l| l.contains("| 名称 | 值 |")),
+            "header row joins its cells: {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|l| l.contains("| --- | --- |")),
+            "separator row follows the header: {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|l| l.contains("| cpu | 90% |")),
+            "first data row joins its cells: {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|l| l.contains("| mem | 41% |")),
+            "second data row joins its cells: {joined:?}"
+        );
+        // Inline formatting inside a cell folds to plain text, one break
+        // becomes a space.
+        let inline = render_markdown("| a`x`b | c |\n|---|---|\n| **bold** | d |\n");
+        let inline_joined: Vec<String> = inline.lines.iter().map(text).collect();
+        assert!(
+            inline_joined.iter().any(|l| l.contains("| axb | c |")),
+            "code inside a cell folds into the cell text: {inline_joined:?}"
+        );
+        assert!(
+            inline_joined.iter().any(|l| l.contains("| bold | d |")),
+            "strong inside a cell folds into the cell text: {inline_joined:?}"
         );
     }
 }

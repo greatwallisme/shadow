@@ -66,6 +66,11 @@ pub enum EventKind {
         permission_kind: String,
         tool: String,
         decision: String,
+        /// The evaluated command / operation text the operator is asked to
+        /// approve (contract 153's dialog payload). Additive field: older
+        /// session files without it deserialize with an empty string.
+        #[serde(default)]
+        text: String,
     },
     /// A permission request was granted by the operator (contract 153):
     /// emitted when an ask-gated call is approved and proceeds.

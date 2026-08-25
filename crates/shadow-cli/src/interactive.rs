@@ -27,14 +27,20 @@ use crate::{err_out, out};
 /// oneshot; the interactive loop's y/n/Esc key arms resolve through the
 /// sender side.
 ///
-/// THE RACE THIS STRUCT EXISTS FOR (2026-08-24 field report "y 有时没反应"):
-/// the dialog renders when the PermissionRequest EVENT reaches the TUI over
-/// the live bus, but the gate parks only when the orchestrator actually
-/// executes the tool — two independent paths. A keystroke landing between
-/// the two used to hit an EMPTY pending map and was silently dropped,
-/// wedging the turn forever. `pre_decided` closes it: a decision arriving
-/// before its request is queued and handed to `approve` on arrival. Never
-/// drop a decision.
+/// THE RACES THIS STRUCT EXISTS FOR:
+/// 1. "y 有时没反应" (2026-08-24): the dialog renders when the
+///    PermissionRequest EVENT reaches the TUI over the live bus, but the
+///    gate parks only when the orchestrator actually executes the tool — two
+///    independent paths. A keystroke landing between the two used to hit an
+///    EMPTY pending map and was silently dropped, wedging the turn forever.
+///    `pre_decided` (a single-slot decision) closes it: a decision arriving
+///    before its request is queued and handed to `approve` on arrival.
+/// 2. "重复 y 泄漏" (2026-08-25): a dialog stays open for a moment after a
+///    decision resolves its parked request (until PermissionGranted clears
+///    it). A second y in that window must be DROPPED, not queued — a stale
+///    queued Allow used to auto-approve the NEXT turn's first ask. The
+///    single-slot `pre_decided` plus a `just_resolved` latch make the gate
+///    idempotent per ask: at most one decision is ever in flight or queued.
 #[derive(Debug)]
 struct DialogApprovalGate {
     /// Requests awaiting a decision, keyed by kind|tool|text.
@@ -44,9 +50,16 @@ struct DialogApprovalGate {
             tokio::sync::oneshot::Sender<shadow_core::tools::Approval>,
         >,
     >,
-    /// Decisions made while no request had parked yet (FIFO): consumed by
-    /// the next `approve` call instead of being lost.
-    pre_decided: std::sync::Mutex<std::collections::VecDeque<shadow_core::tools::Approval>>,
+    /// One decision made while no request had parked yet: consumed by the
+    /// next `approve` call instead of being lost. Single-slot on purpose —
+    /// state-changing asks are serialized, so at most one decision can
+    /// legitimately precede its request; a second pre-park decision is a
+    /// duplicate and is dropped.
+    pre_decided: std::sync::Mutex<Option<shadow_core::tools::Approval>>,
+    /// True after a decision resolved a parked request and until the next
+    /// request parks: any further decision in that window is a duplicate for
+    /// an already-answered ask and is dropped.
+    just_resolved: std::sync::atomic::AtomicBool,
 }
 
 impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
@@ -59,14 +72,11 @@ impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
         Box::pin(async move {
             // A decision that arrived before this request gets it first
             // (the race-closing half of contract 153).
-            if let Some(decision) = self
-                .pre_decided
-                .lock()
-                .expect("pre-decided lock")
-                .pop_front()
-            {
+            if let Some(decision) = self.pre_decided.lock().expect("pre-decided lock").take() {
                 return decision;
             }
+            self.just_resolved
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.pending
                 .lock()
@@ -82,15 +92,30 @@ impl DialogApprovalGate {
     fn new() -> Self {
         Self {
             pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-            pre_decided: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pre_decided: std::sync::Mutex::new(None),
+            just_resolved: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// True while an ask is in flight (a parked request, or a queued
+    /// pre-park decision): the interactive loop uses this to route y/n/Esc
+    /// to the gate even before the dialog has rendered in the model.
+    fn has_inflight(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .expect("pending approvals lock")
+            .is_empty()
+            || self.pre_decided.lock().expect("pre-decided lock").is_some()
     }
 
     /// Clears queued decisions from a finished/cancelled turn so they can
     /// never leak into the next one (a Deny meant for a dead ask must not
     /// auto-refuse the next turn's first question).
     fn reset(&self) {
-        self.pre_decided.lock().expect("pre-decided lock").clear();
+        *self.pre_decided.lock().expect("pre-decided lock") = None;
+        self.just_resolved
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resolves EVERY pending request as Deny (contract 153 cancel path):
@@ -101,9 +126,11 @@ impl DialogApprovalGate {
         for (_, tx) in pending.drain() {
             let _unused = tx.send(shadow_core::tools::Approval::Deny);
         }
-        let mut pre = self.pre_decided.lock().expect("pre-decided lock");
-        pre.clear();
-        pre.push_back(shadow_core::tools::Approval::Deny);
+        drop(pending);
+        *self.pre_decided.lock().expect("pre-decided lock") =
+            Some(shadow_core::tools::Approval::Deny);
+        self.just_resolved
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn resolve_any(&self, decision: shadow_core::tools::Approval) {
@@ -113,16 +140,25 @@ impl DialogApprovalGate {
             && let Some(tx) = pending.remove(&key)
         {
             let _unused = tx.send(decision);
+            drop(pending);
+            self.just_resolved
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        drop(pending);
+        // A decision landing after its ask was already resolved is a duplicate
+        // (the dialog lingers until PermissionGranted clears it): drop it.
+        if self.just_resolved.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         // No request has parked yet (the dialog rendered off the live-bus
-        // event before the orchestrator reached the gate): queue the
-        // decision instead of dropping it.
-        drop(pending);
-        self.pre_decided
-            .lock()
-            .expect("pre-decided lock")
-            .push_back(decision);
+        // event before the orchestrator reached the gate): queue the decision
+        // instead of dropping it — but only if no other pre-park decision is
+        // already queued (a second is a duplicate).
+        let mut pre = self.pre_decided.lock().expect("pre-decided lock");
+        if pre.is_none() {
+            *pre = Some(decision);
+        }
     }
 }
 
@@ -878,8 +914,14 @@ async fn event_loop(
                 }
             }
         }
-        // An open approval dialog owns the plain keys (contract 153).
-        if let Some(decision) = approval_decision(&event, model.approval.is_some()) {
+        // An open approval dialog (or a parked ask the model has not rendered
+        // yet) owns the plain keys (contract 153 / 169). Routing off the gate's
+        // in-flight state — not just the rendered dialog — closes the "y lost
+        // before the dialog painted" race.
+        if let Some(decision) = approval_decision(
+            &event,
+            model.approval.is_some() || approval_gate.has_inflight(),
+        ) {
             approval_gate.resolve_any(decision);
             continue;
         }
@@ -1234,9 +1276,13 @@ async fn event_loop(
                             let Some(event) = event else { return Ok(()) };
                             // Dialog keys first (contract 153): the dialog
                             // lives mid-turn, so THIS loop owns the decision.
-                            if let Some(decision) =
-                                approval_decision(&event, model.approval.is_some())
-                            {
+                            // Routing off the gate's in-flight state too — not
+                            // just the rendered dialog — closes the "y lost
+                            // before the dialog painted" race (contract 169).
+                            if let Some(decision) = approval_decision(
+                                &event,
+                                model.approval.is_some() || approval_gate.has_inflight(),
+                            ) {
                                 approval_gate.resolve_any(decision);
                                 continue;
                             }
@@ -2928,6 +2974,75 @@ mod tests {
             waited.expect("no hang"),
             shadow_core::tools::Approval::Allow,
             "pre-parked decision is delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_decision_after_resolve_is_dropped() {
+        // THE LEAK (2026-08-25 field report "重复 y 泄漏"): a dialog lingers
+        // after its decision resolves the parked request (until
+        // PermissionGranted clears it). A second y in that window must be
+        // DROPPED — never queued — or the next turn's first ask would
+        // auto-approve off the stale Allow.
+        use shadow_core::tools::ApprovalGate as _;
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new());
+        // Park a request, resolve it, then press y again while the dialog
+        // still lingers.
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "cmd").await })
+        };
+        // Let the request park first.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.resolve_any(shadow_core::tools::Approval::Allow);
+        assert_eq!(
+            parked.await.expect("parked resolves"),
+            shadow_core::tools::Approval::Allow
+        );
+        // The duplicate y must be dropped: the next approve has no queued
+        // Allow and parks until the caller answers.
+        gate.resolve_any(shadow_core::tools::Approval::Allow);
+        assert!(
+            !gate.has_inflight(),
+            "the duplicate left no queued decision in flight"
+        );
+        let next = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            gate.approve("shell", "bash", "next"),
+        )
+        .await;
+        assert!(
+            next.is_err(),
+            "no stale Allow auto-approves the next ask: approve parks"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_decision_before_park_is_dropped() {
+        // Two y presses in the pre-park window are one decision, not two: the
+        // single-slot queue must not accumulate duplicates that would bleed
+        // into a later ask.
+        use shadow_core::tools::ApprovalGate as _;
+        let gate = super::DialogApprovalGate::new();
+        gate.resolve_any(shadow_core::tools::Approval::Allow);
+        gate.resolve_any(shadow_core::tools::Approval::Allow);
+        let first = gate.approve("shell", "bash", "cmd").await;
+        assert_eq!(
+            first,
+            shadow_core::tools::Approval::Allow,
+            "first ask allowed"
+        );
+        // The second duplicate was dropped: a fresh ask parks instead of
+        // inheriting an Allow.
+        assert!(!gate.has_inflight(), "duplicate left nothing queued");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            gate.approve("shell", "bash", "other"),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "the duplicate did not auto-approve the next ask"
         );
     }
 

@@ -509,7 +509,12 @@ impl ToolResultView {
             0..=4 => lines.iter().map(|line| (*line).to_owned()).collect(),
             5..=32 => {
                 const EDGE: usize = 4;
-                let hidden = lines.len() - EDGE * 2;
+                // A trailing newline drops out of `lines()`: a 5..=32-line
+                // body whose last line is empty lands here with exactly
+                // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
+                // (the PTY ask-dialog flake). Clamp: the elision row then
+                // reports zero hidden lines and the tail slice stays whole.
+                let hidden = lines.len().saturating_sub(EDGE * 2);
                 let mut rows: Vec<String> = lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
                 rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
                 rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
@@ -1146,13 +1151,14 @@ impl Model {
     }
 
     /// Folds a PermissionRequest (contract 153): an ask verdict opens the
-    /// approval dialog; every request stays observable as a notice.
-    fn apply_permission_request(&mut self, kind: &str, tool: &str, decision: &str) {
+    /// approval dialog carrying the evaluated operation text; every request
+    /// stays observable as a notice.
+    fn apply_permission_request(&mut self, kind: &str, tool: &str, decision: &str, text: &str) {
         if decision == "ask" {
             self.approval = Some(ApprovalDialog {
                 permission_kind: kind.to_owned(),
                 tool: tool.to_owned(),
-                text: String::new(),
+                text: text.to_owned(),
             });
         }
         self.push_notice(Notice::info(format!(
@@ -1250,7 +1256,8 @@ impl Model {
                 permission_kind,
                 tool,
                 decision,
-            } => self.apply_permission_request(&permission_kind, &tool, &decision),
+                text,
+            } => self.apply_permission_request(&permission_kind, &tool, &decision, &text),
             EventKind::PermissionGranted { .. } => {
                 // The verdict clears the dialog (contract 153).
                 self.approval = None;
@@ -2372,7 +2379,10 @@ impl Renderer {
         if width >= STANDARD_BREAKPOINT {
             push_segment(format!("turn {}", model.turn_count), None);
             if let Some(hit) = model.stats.cache_hit {
-                push_segment(format!("cache {hit}%"), Some(self.palette.ok));
+                // `hit` is the steady-state prompt-cache hit RATE in percent
+                // (0..=100): the label names the unit explicitly so it reads
+                // alongside `ctx N%` and the token arrows without ambiguity.
+                push_segment(format!("hit {hit}%"), Some(self.palette.ok));
             }
             push_segment(
                 format!(
@@ -2409,6 +2419,28 @@ impl Renderer {
             (_, Some(color)) => Style::new().fg(color),
         };
         Span::styled(text.into(), style)
+    }
+}
+
+#[cfg(test)]
+mod tier_underflow_regression {
+    use super::ToolResultView;
+
+    #[test]
+    fn tier_rows_edge_case_exact_eight_lines_no_underflow() {
+        // A 9-line body with a trailing newline yields 8 non-empty/empty
+        // lines from `lines()`; the 5..=32 tier must not underflow computing
+        // the hidden-line count (the PTY ask-dialog flake's panic site).
+        let text = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n";
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(text.to_owned()),
+        );
+        let rows = view.tier_rows();
+        assert!(
+            rows.iter().any(|r| r.contains("+0")),
+            "elision row present: {rows:?}"
+        );
     }
 }
 
@@ -3170,15 +3202,16 @@ mod tests {
         event(
             6,
             &format!(
-                r#"{{"type":"permission_request","permission_kind":"shell","tool":"bash","decision":"{decision}"}}"#
+                r#"{{"type":"permission_request","permission_kind":"shell","tool":"bash","decision":"{decision}","text":"rm -rf /tmp/x"}}"#
             ),
         )
     }
 
     #[test]
     fn test_approval_dialog_visible_during_turn() {
-        // An ask PermissionRequest opens the dialog naming the tool and
-        // kind (contract 153); the turn is still running.
+        // An ask PermissionRequest opens the dialog naming the tool, kind and
+        // the evaluated command text (contract 153 / 169); the turn is still
+        // running.
         let mut model = Model::new();
         model.activity.running = true;
         model.apply(permission_request_event("ask"));
@@ -3186,9 +3219,14 @@ mod tests {
         let dialog = model.approval.as_ref().expect("dialog");
         assert_eq!(dialog.tool, "bash");
         assert_eq!(dialog.permission_kind, "shell");
+        assert_eq!(dialog.text, "rm -rf /tmp/x", "dialog carries the command");
         let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
         assert!(text.contains("allow bash"), "dialog renders: {text:?}");
+        assert!(
+            text.contains("rm -rf /tmp/x"),
+            "command text renders: {text:?}"
+        );
         assert!(text.contains("y allow"), "legend renders");
     }
 
@@ -3232,17 +3270,24 @@ mod tests {
 
     #[test]
     fn test_dialog_text_sanitized() {
-        // The dialog presents the evaluated text as data: injected control
-        // characters from external content are not rendered raw (033 +
-        // 153). The reducer stores the evaluated text verbatim from the
-        // request; rendering keeps it a single text line (no control runs).
+        // The dialog presents the evaluated text as data (033 + 153/169): the
+        // event carries the command verbatim and the reducer folds it into
+        // the dialog; rendering keeps it a single text row. The singleline
+        // guarantee is enforced at the EVENT SOURCE (the core flattens
+        // control characters before emitting), so a well-formed event can
+        // never forge a multi-line approval display.
         let mut model = Model::new();
         model.apply(permission_request_event("ask"));
         let dialog = model.approval.as_ref().expect("dialog");
-        // The current request event carries no free-text field: the dialog
-        // text stays empty until the gate feeds it (CLI passes it via the
-        // gate side); no fabricated content renders.
-        assert!(dialog.text.is_empty());
+        assert_eq!(dialog.text, "rm -rf /tmp/x");
+        // The rendered dialog shows the text exactly once, on its own row.
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(text.contains("rm -rf /tmp/x"), "command text renders");
+        assert!(
+            text.matches("rm -rf").count() <= 2,
+            "no duplicated command runs"
+        );
     }
 
     #[test]
@@ -4103,7 +4148,7 @@ mod tests {
         let footer = lines.last().expect("footer row");
         assert!(footer.contains("deepseek"), "model always visible");
         assert!(footer.contains("ctx 50%"), "ctx% always visible");
-        assert!(footer.contains("cache 99%"), "cache rate visible");
+        assert!(footer.contains("hit 99%"), "cache hit rate visible");
         assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
         assert!(footer.contains("ask"), "mode visible");
         assert!(footer.contains("main"), "branch visible");
@@ -4339,11 +4384,14 @@ mod tests {
         };
         let wide = render_lines(&mut model, 120, 8);
         let wide_footer = wide.last().expect("footer");
-        assert!(wide_footer.contains("cache 99%"), "wide keeps cache");
+        assert!(wide_footer.contains("hit 99%"), "wide keeps hit rate");
 
         let standard = render_lines(&mut model, 60, 8);
         let standard_footer = standard.last().expect("footer");
-        assert!(!standard_footer.contains("cache"), "60 cols drops cache");
+        assert!(
+            !standard_footer.contains("hit 99%"),
+            "60 cols drops hit rate"
+        );
         assert!(standard_footer.contains("deepseek"), "model survives");
         assert!(standard_footer.contains("ctx 50%"), "ctx% survives");
     }

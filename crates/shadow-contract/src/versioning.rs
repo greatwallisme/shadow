@@ -202,6 +202,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v4 migration registers");
+    // The v4→v5 session extension really shipped (contract 169): the
+    // `permission_request` event gains a `text` field (the command the
+    // operator is asked to approve). Additive field only — older files load
+    // with an empty default, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 5,
+            surface: Surface::Session,
+            description: "permission_request event gains text field (approval dialog payload)"
+                .to_owned(),
+        },
+        "session: additive field on permission_request only — header identity, no data migration",
+    )
+    .expect("shipped session v5 migration registers");
     log
 }
 

@@ -1284,7 +1284,8 @@ impl AgentLoop {
         // Ask-gated call ids this round (contract 153): their results
         // backfill a PermissionGranted (approved) or PermissionDenied
         // (refused) decision event so the session log carries the verdict.
-        let mut asked_calls = std::collections::HashSet::new();
+        let mut asked_calls: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for call in &tool_calls {
             emit_event(
                 &self.event_bus,
@@ -1300,18 +1301,22 @@ impl AgentLoop {
                     },
                 },
             );
-            // Permission decisions are observable (contract 007 / 035): a bash
-            // call that needs approval — or is denied — records its decision
-            // event before the tool runs, so the session log carries the
-            // request even though the call is blocked. The tool still enforces
-            // the same gate as the execution backstop.
+            // Permission decisions are observable (contract 007 / 035): a
+            // bash / ssh call that needs approval — or is denied — records its
+            // decision event before the tool runs, so the session log carries
+            // the request even though the call is blocked. The tool still
+            // enforces the same gate as the execution backstop.
             if self.emit_permission_events(turn_id, events, call) {
-                asked_calls.insert(call.call_id.clone());
+                asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
             }
         }
+        // The orchestrator only needs the ask-eligible call IDS; extract them
+        // from the (id, tool) record set.
+        let asked_ids: std::collections::HashSet<String> =
+            asked_calls.iter().map(|(id, _)| id.clone()).collect();
         let outcomes = self
             .orchestrator
-            .execute(Arc::clone(&self.context), tool_calls.clone())
+            .execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids)
             .await;
         // A `task` tool invocation completed a nested spawn: surface the
         // child's lifecycle events (subagent_start / subagent_stop / child
@@ -1342,17 +1347,18 @@ impl AgentLoop {
                 },
             );
             // Decision backfill (contract 153): an ask-gated call resolves to
-            // Granted when it ran, Denied when it was refused.
-            if asked_calls.contains(&outcome.call_id) {
+            // Granted when it ran, Denied when it was refused. The event
+            // names the tool that actually asked (bash / ssh — contract 169).
+            if let Some((_, tool)) = asked_calls.iter().find(|(id, _)| *id == outcome.call_id) {
                 let decision = if outcome.ok {
                     EventKind::PermissionGranted {
                         permission_kind: "shell".to_owned(),
-                        tool: "bash".to_owned(),
+                        tool: tool.clone(),
                     }
                 } else {
                     EventKind::PermissionDenied {
                         permission_kind: "shell".to_owned(),
-                        tool: "bash".to_owned(),
+                        tool: tool.clone(),
                         reason: "denied by approval".to_owned(),
                     }
                 };
@@ -1380,36 +1386,43 @@ impl AgentLoop {
         Ok(())
     }
 
-    /// Emits a permission decision event for a bash call whose command would
-    /// require approval or is denied (contract 035). Allow decisions emit no
-    /// event; the tool itself remains the execution backstop.
+    /// Emits a permission decision event for a gated call (bash / ssh) whose
+    /// operation would require approval or is denied (contract 035 / 124).
+    /// Allow decisions emit no event; the tool itself remains the execution
+    /// backstop. The event carries the evaluated operation text so the TUI
+    /// dialog can show exactly what the operator is asked to approve
+    /// (contract 153 / 169).
     fn emit_permission_events(
         &self,
         turn_id: &str,
         events: &mut Vec<Event>,
         call: &ToolCallRequest,
     ) -> bool {
-        if call.tool_name != "bash" {
-            return false;
-        }
         let Some(gate) = self.context.permission.as_ref() else {
             return false;
         };
-        let Some(command) = call
-            .arguments
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-        else {
+        let (tool, text) = match call.tool_name.as_str() {
+            "bash" => (
+                "bash",
+                call.arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            ),
+            "ssh" => ("ssh", crate::tooling::ssh_evaluation_text(&call.arguments)),
+            _ => return false,
+        };
+        let Some(text) = text else {
             return false;
         };
-        let verdict = gate.evaluate(command);
+        let verdict = gate.evaluate(&text);
         let kind = match verdict.decision {
             Decision::Ask => {
-                crate::tooling::permission_event(verdict.permission_kind(), "bash", "ask")
+                crate::tooling::permission_event(verdict.permission_kind(), tool, "ask", &text)
             }
             Decision::Deny => crate::tooling::permission_denied_event(
                 verdict.permission_kind(),
-                "bash",
+                tool,
                 "denied by execution policy",
             ),
             Decision::Allow => return false,
@@ -3806,12 +3819,24 @@ mod tests {
                 permission_kind,
                 tool,
                 decision,
-            } => Some((permission_kind.clone(), tool.clone(), decision.clone())),
+                text,
+            } => Some((
+                permission_kind.clone(),
+                tool.clone(),
+                decision.clone(),
+                text.clone(),
+            )),
             _ => None,
         });
         assert_eq!(
             request,
-            Some(("command".to_owned(), "bash".to_owned(), "ask".to_owned()))
+            Some((
+                "command".to_owned(),
+                "bash".to_owned(),
+                "ask".to_owned(),
+                "npm install lodash".to_owned(),
+            )),
+            "the request event carries the command text the dialog shows"
         );
     }
 
@@ -3869,6 +3894,82 @@ mod tests {
                 EventKind::PermissionRequest { .. } | EventKind::PermissionDenied { .. }
             )),
             "no permission event for an allowed command"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ssh_ask_emits_permission_request_with_evaluation_text() {
+        // Contract 169: an ssh call that needs approval emits the SAME
+        // request event shape as bash — before the fix, only bash asked
+        // visibly and an ssh ask parked with NO dialog at all (the field
+        // report's "有些时候无法弹出窗口" for every ssh operation). The
+        // event carries the `ssh <action> <...>` evaluation text so the
+        // dialog shows the real operation.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "c-ssh".to_owned(),
+                    tool_name: "ssh".to_owned(),
+                    arguments: serde_json::json!({
+                        "action": "exec",
+                        "command": "rm -rf /tmp/remote-probe"
+                    }),
+                }],
+                vec![text_chunk("after")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let gate = Arc::new(crate::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        ));
+        let context = Arc::new(
+            ToolContext::new(cwd, std::env::temp_dir())
+                .with_permission(gate)
+                .with_ssh(crate::tools::SshEndpoint {
+                    host: "h".to_owned(),
+                    port: 22,
+                    user: "u".to_owned(),
+                    key_path: None,
+                }),
+        );
+        // Headless (no approval gate): the ask denies at once, but the
+        // REQUEST event must still be on the stream for the record.
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("run remote").expect("injects");
+        let events = loop_.run_turn().await.expect("turn completes");
+        let request = events.iter().find_map(|e| match &e.kind {
+            EventKind::PermissionRequest {
+                permission_kind,
+                tool,
+                decision,
+                text,
+            } => Some((
+                permission_kind.clone(),
+                tool.clone(),
+                decision.clone(),
+                text.clone(),
+            )),
+            _ => None,
+        });
+        assert_eq!(
+            request,
+            Some((
+                "network".to_owned(),
+                "ssh".to_owned(),
+                "ask".to_owned(),
+                "ssh exec rm -rf /tmp/remote-probe".to_owned(),
+            )),
+            "the ssh ask emits a request event naming the evaluation text"
+        );
+        // The backfill denial also names ssh (not the hardcoded bash).
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::PermissionDenied { tool, .. } if tool == "ssh"
+            )),
+            "the denied backfill names the ssh tool"
         );
     }
 
@@ -6197,6 +6298,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ask_park_outlives_the_exec_timeout() {
+        // Contract 169: the parked ask must NOT be killed by the 30s default
+        // exec budget — before the fix, `tokio::time::timeout(ctx.timeout,
+        // tool.run(...))` dropped the parked future and the ask failed as
+        // `tool timed out`. With a context timeout far SHORTER than the park
+        // window, the turn still parks (the field report's "30 秒后执行
+        // 失败" shape, compressed).
+        let mut loop_ = ask_agent(Some(Arc::new(ParkedGate)));
+        let context = Arc::get_mut(&mut loop_.context).expect("unique arc before the turn pins it");
+        context.timeout = Duration::from_millis(50);
+        let mut run = Box::pin(loop_.run_turn());
+        let raced = tokio::select! {
+            result = &mut run => Some(result),
+            () = tokio::time::sleep(Duration::from_millis(400)) => None,
+        };
+        drop(run);
+        assert!(
+            raced.is_none(),
+            "the ask parks past the exec timeout instead of failing as timed out"
+        );
+        let parked_not_timed_out = loop_
+            .last_events()
+            .iter()
+            .all(|e| {
+                !matches!(
+                    &e.kind,
+                    EventKind::ToolResult { reference, .. }
+                        if matches!(reference, shadow_protocol::ToolResultRef::Inline(t) if t.contains("timed out"))
+                )
+            });
+        assert!(
+            parked_not_timed_out,
+            "no `tool timed out` backfill while the ask is parked"
+        );
+    }
+
+    #[tokio::test]
     async fn test_allow_resumes_execution() {
         // Allow unblocks the gated command: it runs to a ToolResult and the
         // turn completes with a PermissionGranted event (contract 153).
@@ -6278,8 +6416,10 @@ mod tests {
 
     #[test]
     fn test_versioning_registers_permission_granted() {
-        // PermissionGranted rides the v4 additive set (contract 153).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 4);
+        // PermissionGranted rides the v4 additive set (contract 153); the
+        // live version has since moved to v5 (permission_request text,
+        // contract 169).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 5);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -6319,10 +6459,10 @@ mod tests {
 
     #[test]
     fn test_versioning_registers_turn_usage_event() {
-        // The schema version is pinned to 4 (the registration point for the
-        // turn_usage kind) and the kind roundtrips through serde snake_case
-        // (contract 150).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 4);
+        // The turn_usage kind registered at v4 (contract 150); the live
+        // version has since moved to v5 (permission_request text, contract
+        // 169). The kind roundtrips through serde snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 5);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

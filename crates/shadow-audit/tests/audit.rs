@@ -31,6 +31,7 @@ fn test_tool_call_audited() {
             permission_kind: "command".to_owned(),
             tool: "bash".to_owned(),
             decision: "allow".to_owned(),
+            text: "ls".to_owned(),
         },
     );
     let record = project(&call).expect("tool call audited");
@@ -254,6 +255,7 @@ fn test_audit_rollout_projection_same_set() {
             permission_kind: "command".into(),
             tool: "bash".into(),
             decision: "ask".into(),
+            text: "rm -rf /".into(),
         },
         EventKind::PermissionDenied {
             permission_kind: "command".into(),

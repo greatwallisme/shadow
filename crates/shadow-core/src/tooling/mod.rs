@@ -886,6 +886,24 @@ struct SshTool;
 /// The actions one `ssh` invocation can take.
 const SSH_ACTIONS: &str = "exec <command> | read <path> | write <path> <contents>";
 
+/// The permission-gate evaluation text for one `ssh` call (contract 124 R7):
+/// the `ssh <action> <...>` prefix keeps remote commands distinguishable from
+/// local bash on the gate. Single-source — the tool AND the agent's
+/// `emit_permission_events` build the dialog/verdict text from this helper, so
+/// the request event and the enforcement path can never drift.
+#[must_use]
+pub fn ssh_evaluation_text(args: &serde_json::Value) -> Option<String> {
+    let action = args.get("action").and_then(serde_json::Value::as_str)?;
+    let path = args.get("path").and_then(serde_json::Value::as_str);
+    let command = args.get("command").and_then(serde_json::Value::as_str);
+    match action {
+        "exec" => command.map(|c| format!("ssh exec {}", singleline(c))),
+        "read" => path.map(|p| format!("ssh read {}", singleline(p))),
+        "write" => path.map(|p| format!("ssh write {}", singleline(p))),
+        _ => None,
+    }
+}
+
 /// One validated `ssh` invocation (contract 124): the action whitelist and
 /// per-action required arguments are resolved before any network I/O.
 enum SshInvocation<'a> {
@@ -927,33 +945,10 @@ impl Tool for SshTool {
             // whitelist and per-action required arguments are checked
             // before any network I/O — an invalid call never dials.
             let action = arg(&args, "action")?;
-            let (evaluation, invocation) = match action {
-                "exec" => {
-                    let command = arg(&args, "command")?;
-                    // The `ssh exec <command>` prefix (contract 124 R7)
-                    // keeps the ssh surface distinguishable from local
-                    // bash on the permission gate — a deny rule on
-                    // `ssh exec` applies to every remote command.
-                    (
-                        format!("ssh exec {}", singleline(command)),
-                        SshInvocation::Exec(command),
-                    )
-                }
-                "read" => {
-                    let path = arg(&args, "path")?;
-                    (
-                        format!("ssh read {}", singleline(path)),
-                        SshInvocation::Read(path),
-                    )
-                }
-                "write" => {
-                    let path = arg(&args, "path")?;
-                    let contents = arg(&args, "contents")?;
-                    (
-                        format!("ssh write {}", singleline(path)),
-                        SshInvocation::Write(path, contents),
-                    )
-                }
+            let invocation = match action {
+                "exec" => SshInvocation::Exec(arg(&args, "command")?),
+                "read" => SshInvocation::Read(arg(&args, "path")?),
+                "write" => SshInvocation::Write(arg(&args, "path")?, arg(&args, "contents")?),
                 other => {
                     return Err(ToolError::InvalidArguments {
                         tool: "ssh".to_owned(),
@@ -961,6 +956,11 @@ impl Tool for SshTool {
                     });
                 }
             };
+            // The gate evaluation text is single-sourced (contract 124 R7):
+            // the `ssh <action> <...>` prefix keeps the surface distinguishable
+            // from local bash. The action was validated above, so the helper
+            // resolves; the fallback is unreachable by construction.
+            let evaluation = ssh_evaluation_text(&args).unwrap_or_else(|| format!("ssh {action}"));
             // Endpoint resolution: the classified config error (contract
             // 125) or the unconfigured guidance (contract 121) — never a
             // silent absence.
@@ -1641,11 +1641,17 @@ impl Tool for TodoTool {
 
 /// Produces a [`shadow_protocol::EventKind`] for a tool call that needs approval.
 #[must_use]
-pub fn permission_event(permission_kind: &str, tool: &str, decision: &str) -> EventKind {
+pub fn permission_event(
+    permission_kind: &str,
+    tool: &str,
+    decision: &str,
+    text: &str,
+) -> EventKind {
     EventKind::PermissionRequest {
         permission_kind: permission_kind.to_owned(),
         tool: tool.to_owned(),
         decision: decision.to_owned(),
+        text: text.to_owned(),
     }
 }
 
