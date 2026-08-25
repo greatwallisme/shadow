@@ -528,18 +528,54 @@ struct GrepHit {
     line: String,
 }
 
-/// Sink for one file's search: collects `行号:行文本` hits (contract 157).
-struct GrepSink {
-    hits: Vec<GrepHit>,
+/// Why one file yielded no hits even though the walk reached it: unreadable
+/// (EACCES and friends) or not valid UTF-8. Aggregated into a trailing note
+/// instead of aborting the whole search (contract 157 review fix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepSkipReason {
+    Unreadable,
+    NotUtf8,
 }
 
-impl GrepSink {
-    fn new() -> Self {
-        Self { hits: Vec::new() }
+impl GrepSkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotUtf8 => "not-utf8",
+        }
     }
 }
 
-impl grep_searcher::Sink for GrepSink {
+/// Sink for one file's search: collects `行号:行文本` hits and stops early on
+/// cancel or on the collected-chars budget, so even a single huge file stays
+/// cancellable and memory-bounded (contract 157).
+struct GrepSink<'a> {
+    hits: Vec<GrepHit>,
+    cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>,
+    /// Collected output chars against [`SINGLE_RESULT_LIMIT_CHARS`]; the sink
+    /// stops matching once the budget is spent (anti-OOM accumulation stop,
+    /// not a second result pipeline — the orchestrator budget still owns the
+    /// inline/spill decision).
+    budget: usize,
+    cancelled: bool,
+    over_budget: bool,
+    utf8_broken: bool,
+}
+
+impl<'a> GrepSink<'a> {
+    fn new(cancel: Option<&'a Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        Self {
+            hits: Vec::new(),
+            cancel,
+            budget: crate::tools::SINGLE_RESULT_LIMIT_CHARS,
+            cancelled: false,
+            over_budget: false,
+            utf8_broken: false,
+        }
+    }
+}
+
+impl grep_searcher::Sink for GrepSink<'_> {
     type Error = std::io::Error;
 
     fn matched(
@@ -547,12 +583,33 @@ impl grep_searcher::Sink for GrepSink {
         _searcher: &grep_searcher::Searcher,
         mat: &grep_searcher::SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
+        if let Some(flag) = self.cancel
+            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.cancelled = true;
+            return Ok(false);
+        }
         // Multi-line search is disabled, so every match spans exactly one
         // line; `lines()` yields it with the terminator included.
         let Some(line_bytes) = mat.lines().next() else {
             return Ok(true);
         };
-        let line = strip_line_terminator(line_bytes);
+        // UTF-8 validity is checked on the RAW bytes — after
+        // `from_utf8_lossy` the replacement characters would make every
+        // slice valid and the check vacuous.
+        let Ok(valid) = std::str::from_utf8(line_bytes) else {
+            // Legacy behavior on invalid UTF-8 was a whole-file error; in
+            // directory mode the file is skipped with a trailing note
+            // instead (single-file mode surfaces it as an error).
+            self.utf8_broken = true;
+            return Ok(false);
+        };
+        let line = strip_line_terminator(valid.as_bytes());
+        self.budget = self.budget.saturating_sub(line.chars().count() + 16);
+        if self.budget == 0 {
+            self.over_budget = true;
+            return Ok(false);
+        }
         self.hits.push(GrepHit {
             line_number: mat.line_number().unwrap_or(0),
             line,
@@ -576,15 +633,68 @@ fn strip_line_terminator(bytes: &[u8]) -> String {
 }
 
 /// Builds the ripgrep kernel matcher. Case sensitivity follows the pattern
-/// verbatim — no implicit smart-case (contract 157).
+/// verbatim — no implicit smart-case (contract 157). A pattern containing
+/// `\n` is rejected up front with a readable error — the kernel itself
+/// refuses it, and the legacy implementation would have accepted it only to
+/// match nothing on a line-by-line scan.
 fn grep_matcher(pattern: &str) -> Result<grep_regex::RegexMatcher, ToolError> {
+    if pattern.contains('\n') {
+        return Err(ToolError::InvalidArguments {
+            tool: "grep".to_owned(),
+            detail: "pattern must not contain a newline (search is line-by-line)".to_owned(),
+        });
+    }
     grep_regex::RegexMatcherBuilder::new()
         .line_terminator(Some(b'\n'))
-        .build(pattern)
+        .build(&adapt_pattern_anchors(pattern))
         .map_err(|e| ToolError::InvalidArguments {
             tool: "grep".to_owned(),
             detail: e.to_string(),
         })
+}
+
+/// Rewrites line-end anchors for CRLF parity with the legacy implementation
+/// (contract 157 review fix): the legacy whole-file scan matched against
+/// `str::lines` output, which strips one trailing `\r` before the `\n`, so
+/// `needle$` hit on CRLF files. The kernel matcher sees the raw line with
+/// the `\r` intact and its `$` anchor refuses to match before a `\r`, so
+/// every anchoring `$` becomes `\r?$` — identical on LF lines (no `\r`
+/// present) and restored on CRLF lines. A `$` inside a character class
+/// (`[a$]`) or escaped (`\$`) is a literal and is left untouched.
+#[must_use]
+fn adapt_pattern_anchors(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let chars = pattern.chars();
+    let mut in_class = false;
+    let mut prev_backslash = false;
+    for c in chars {
+        match c {
+            '\\' if !prev_backslash => {
+                prev_backslash = true;
+                out.push(c);
+            }
+            '[' if !prev_backslash && !in_class => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if !prev_backslash && in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            '$' if !prev_backslash && !in_class => {
+                out.push_str("\\r?$");
+            }
+            _ => {
+                out.push(c);
+            }
+        }
+        if c != '\\' {
+            prev_backslash = false;
+        }
+        // A backslash inside a class still escapes the next char ([\]] must
+        // not close the class), so prev_backslash handling is uniform.
+    }
+    out
 }
 
 /// Runs the blocking walk+search on the tokio blocking pool and returns the
@@ -595,7 +705,7 @@ async fn run_grep_kernel(
     pattern: String,
     include: Vec<String>,
     single_file: bool,
-) -> Result<(String, bool), ToolError> {
+) -> Result<GrepWalkOutcome, ToolError> {
     let owned_cancel = cancel.cloned();
     tokio::task::spawn_blocking(move || {
         grep_walk_sync(
@@ -613,68 +723,140 @@ async fn run_grep_kernel(
     })?
 }
 
+/// Aggregated result of one recursive search: hit lines, cancellation
+/// marker, accumulated-chars stop, and files skipped mid-walk with reasons.
+struct GrepWalkOutcome {
+    out: String,
+    cancelled: bool,
+    over_budget: bool,
+    skipped: Vec<(String, GrepSkipReason)>,
+}
+
+/// Builds the walker's include whitelist (contract 157): `include` globs
+/// become an `ignore` override — only matching files (relative to the
+/// search root) enter the walk; multiple globs are OR-ed.
+fn grep_overrides(
+    root: &Path,
+    include: &[String],
+) -> Result<Option<ignore::overrides::Override>, ToolError> {
+    if include.is_empty() {
+        return Ok(None);
+    }
+    let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+    for glob in include {
+        overrides
+            .add(glob)
+            .map_err(|e| ToolError::InvalidArguments {
+                tool: "grep".to_owned(),
+                detail: format!("invalid include glob `{glob}`: {e}"),
+            })?;
+    }
+    overrides
+        .build()
+        .map(Some)
+        .map_err(|e| ToolError::Execution {
+            tool: "grep".to_owned(),
+            message: format!("include globs: {e}"),
+        })
+}
+
 /// Synchronous recursive search over the ripgrep kernel (contract 157).
 ///
 /// The walker's defaults ARE the product semantics: respect `.gitignore` /
 /// `.ignore` / `.git/info/exclude`, skip hidden entries, never follow symlinks.
 /// `include` globs (when present) become an `ignore` override whitelist —
 /// only matching files enter the search; multiple globs are OR-ed.
+///
+/// Per-file failures do not abort the search (ripgrep semantics): unreadable
+/// or non-UTF-8 files are skipped and reported in a trailing note. Collection
+/// stops once [`SINGLE_RESULT_LIMIT_CHARS`] chars of hits have accumulated,
+/// so memory stays bounded no matter how wide the tree or pattern is.
 fn grep_walk_sync(
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     root: &Path,
     pattern: &str,
     include: &[String],
     single_file: bool,
-) -> Result<(String, bool), ToolError> {
+) -> Result<GrepWalkOutcome, ToolError> {
     let matcher = grep_matcher(pattern)?;
     let mut builder = ignore::WalkBuilder::new(root);
-    if !include.is_empty() {
-        let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-        for glob in include {
-            overrides
-                .add(glob)
-                .map_err(|e| ToolError::InvalidArguments {
-                    tool: "grep".to_owned(),
-                    detail: format!("invalid include glob `{glob}`: {e}"),
-                })?;
-        }
-        let overrides = overrides.build().map_err(|e| ToolError::Execution {
-            tool: "grep".to_owned(),
-            message: format!("include globs: {e}"),
-        })?;
+    if let Some(overrides) = grep_overrides(root, include)? {
         builder.overrides(overrides);
     }
     let mut searcher = grep_searcher::SearcherBuilder::new()
         .binary_detection(grep_searcher::BinaryDetection::quit(0))
         .build();
-    let mut out = String::new();
-    let mut cancelled = false;
+    let mut outcome = GrepWalkOutcome {
+        out: String::new(),
+        cancelled: false,
+        over_budget: false,
+        skipped: Vec::new(),
+    };
+    let mut saw_entry = false;
     for entry in builder.build() {
         if let Some(flag) = cancel
             && flag.load(std::sync::atomic::Ordering::SeqCst)
         {
-            cancelled = true;
+            outcome.cancelled = true;
             break;
         }
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
+                // Walk errors after the root was opened are transient
+                // (entries vanishing mid-walk, e.g. procfs threads); they
+                // degrade to a skip note like per-file search errors. An
+                // error before any entry means the root itself could not
+                // be opened — nothing was searched, so it stays a hard
+                // error (ripgrep semantics).
+                if saw_entry {
+                    outcome
+                        .skipped
+                        .push((format!("(walk) {err}"), GrepSkipReason::Unreadable));
+                    continue;
+                }
                 return Err(ToolError::Execution {
                     tool: "grep".to_owned(),
                     message: format!("{}: {err}", root.display()),
                 });
             }
         };
+        saw_entry = true;
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let mut sink = GrepSink::new();
+        let mut sink = GrepSink::new(cancel);
         let search_result = searcher.search_path(&matcher, entry.path(), &mut sink);
+        // Per-file search errors never abort the walk (ripgrep semantics,
+        // contract 157 review fix): an unreadable file is recorded as
+        // skipped and the remaining files still get searched.
         if let Err(err) = search_result {
-            return Err(ToolError::Execution {
-                tool: "grep".to_owned(),
-                message: format!("{}: {err}", entry.path().display()),
-            });
+            outcome.skipped.push((
+                entry.path().to_string_lossy().into_owned(),
+                GrepSkipReason::Unreadable,
+            ));
+            let _ = err;
+            continue;
+        }
+        if sink.cancelled {
+            outcome.cancelled = true;
+            break;
+        }
+        if sink.utf8_broken {
+            if single_file {
+                return Err(ToolError::Execution {
+                    tool: "grep".to_owned(),
+                    message: format!(
+                        "{}: stream does not contain valid UTF-8",
+                        entry.path().display()
+                    ),
+                });
+            }
+            outcome.skipped.push((
+                entry.path().to_string_lossy().into_owned(),
+                GrepSkipReason::NotUtf8,
+            ));
+            continue;
         }
         let display = if single_file {
             String::new()
@@ -687,15 +869,19 @@ fn grep_walk_sync(
         };
         for hit in sink.hits {
             if single_file {
-                writeln!(out, "{}:{}", hit.line_number, hit.line)
+                writeln!(outcome.out, "{}:{}", hit.line_number, hit.line)
                     .expect("string writes never fail");
             } else {
-                writeln!(out, "{display}{}:{}", hit.line_number, hit.line)
+                writeln!(outcome.out, "{display}{}:{}", hit.line_number, hit.line)
                     .expect("string writes never fail");
             }
         }
+        if sink.over_budget {
+            outcome.over_budget = true;
+            break;
+        }
     }
-    Ok((out, cancelled))
+    Ok(outcome)
 }
 
 impl Tool for GrepTool {
@@ -720,34 +906,96 @@ impl Tool for GrepTool {
         Box::pin(async move {
             let pattern = arg(&args, "pattern")?.to_owned();
             let path = checked_path(ctx, arg(&args, "path")?, "grep")?;
-            let include: Vec<String> = args
-                .get("include")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let include = parse_include_globs(&args)?;
+            // Resolve symlinks before walking: the ignore walker exempts the
+            // depth-0 root entry from its no-follow rule, so a symlink root
+            // would descend into the target tree. Canonicalizing first keeps
+            // a sandbox-checked link root from reaching paths the lexical
+            // boundary check never approved (contract 157 review fix), and
+            // the canonical target is re-checked against the sandbox.
+            let path = match path.canonicalize() {
+                Ok(resolved) => {
+                    checked_path(ctx, &resolved.to_string_lossy(), "grep")?;
+                    resolved
+                }
+                Err(e) => {
+                    return Err(ToolError::Execution {
+                        tool: "grep".to_owned(),
+                        message: format!("{}: {e}", path.display()),
+                    });
+                }
+            };
             let meta = std::fs::metadata(&path).map_err(|e| ToolError::Execution {
                 tool: "grep".to_owned(),
                 message: format!("{}: {e}", path.display()),
             })?;
             let single_file = meta.file_type().is_file();
             let cancel = ctx.cancel.get().cloned();
-            let (out, cancelled) =
+            let outcome =
                 run_grep_kernel(cancel.as_ref(), path, pattern, include, single_file).await?;
-            if cancelled {
+            if outcome.cancelled {
                 return Err(ToolError::Execution {
                     tool: "grep".to_owned(),
                     message: "cancelled".to_owned(),
                 });
             }
+            let mut out = outcome.out;
+            if outcome.over_budget
+                && !out
+                    .lines()
+                    .any(|l| l.contains(crate::tools::TRUNCATION_NOTE))
+            {
+                writeln!(out, "{}", crate::tools::TRUNCATION_NOTE)
+                    .expect("string writes never fail");
+            }
+            if !outcome.skipped.is_empty() {
+                let mut note = outcome
+                    .skipped
+                    .iter()
+                    .map(|(p, r)| format!("{} ({})", p, r.label()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Keep the note itself inside the result budget.
+                let cap = crate::tools::SINGLE_RESULT_LIMIT_CHARS;
+                if note.chars().count() > cap / 4 {
+                    note.truncate(cap / 4);
+                    note.push_str(" …");
+                }
+                writeln!(out, "[grep skipped: {note}]").expect("string writes never fail");
+            }
             // Matched lines carry untrusted file content (contract 033).
             Ok(ToolOutput::ok(sanitize_external(&out)))
         })
     }
+}
+
+/// Parses the optional `include` globs argument (contract 157): `null` /
+/// absent means no filter; any other non-array shape, or a non-string array
+/// element, is an explicit `InvalidArguments` error — a malformed filter
+/// must never silently degrade into an unfiltered whole-tree search.
+fn parse_include_globs(args: &serde_json::Value) -> Result<Vec<String>, ToolError> {
+    let Some(value) = args.get("include") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = value.as_array() else {
+        return Err(ToolError::InvalidArguments {
+            tool: "grep".to_owned(),
+            detail: "`include` must be an array of glob strings".to_owned(),
+        });
+    };
+    arr.iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "grep".to_owned(),
+                    detail: "`include` must be an array of glob strings".to_owned(),
+                })
+        })
+        .collect()
 }
 
 /// `glob` — expands a glob pattern under the working directory.
@@ -1898,10 +2146,13 @@ pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn 
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use shadow_protocol::ToolResultRef;
+
+    use crate::tools::ToolError;
 
     use super::BashTool;
     use super::RemoteExecSession;
@@ -2827,6 +3078,364 @@ mod tests {
         assert!(
             err.to_string().contains("cancelled"),
             "error names cancellation: {err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_grep_unreadable_file_skipped_not_fatal() {
+        // Contract 157 review fix: one unreadable file must not abort the
+        // whole search — the remaining readable files still report hits and
+        // the skip is called out in a trailing note (ripgrep semantics).
+        // The unreadable entry is /proc/self/mem pinned into the walk via
+        // an include whitelist: its metadata says regular file, but read()
+        // fails with EIO for every reader including root — the same
+        // per-file error path as EACCES without depending on the test
+        // user's ability to chmod (root bypasses permission bits).
+        let ctx = crate::tools::ToolContext::new(
+            std::path::Path::new("/proc/self").to_path_buf(),
+            std::env::temp_dir(),
+        );
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "pattern": "needle",
+                    "path": "/proc/self",
+                    "include": ["mem"]
+                }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains("[grep skipped:") && body.contains("mem"),
+            "skip note names the unreadable entry: {body}"
+        );
+        assert!(
+            !body.lines().any(|l| l.contains(":1:")),
+            "no hit lines leak from the unreadable file: {body}"
+        );
+        assert!(!out.is_error, "partial skip is not an error");
+    }
+
+    #[tokio::test]
+    async fn test_grep_collection_budget_stops_with_note() {
+        // Contract 157 review fix: hit accumulation stops at the single-
+        // result budget with an explicit note — memory stays bounded no
+        // matter how wide the tree is, and the stop is observable.
+        let (dir, _guard) = temp_dir();
+        // One file with far more matching lines than the budget chars.
+        let mut content = String::new();
+        for n in 0..20_000 {
+            use std::fmt::Write as _;
+            writeln!(content, "hit {n:05} padding padding padding").expect("string writes");
+        }
+        std::fs::write(dir.join("big.txt"), content).expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "hit", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains(crate::tools::TRUNCATION_NOTE),
+            "collection stop is stamped with the note: {} chars",
+            body.chars().count()
+        );
+        assert!(
+            body.chars().count() < 60_000,
+            "collected output stays bounded: {} chars",
+            body.chars().count()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_grep_symlink_root_resolved_and_sandbox_rechecked() {
+        // Sandbox: a gate that approves only the sandbox dir prefix must
+        // reject the resolved outside target on the re-check.
+        #[derive(Debug)]
+        struct InsideOnly(std::path::PathBuf);
+        impl crate::tools::SandboxGate for InsideOnly {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: std::time::Duration,
+            ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>>
+            {
+                Box::pin(async { Err("not used".to_owned()) })
+            }
+            fn check_path(&self, path: &Path) -> Result<(), String> {
+                if path.starts_with(&self.0) {
+                    Ok(())
+                } else {
+                    Err(format!("path outside sandbox: {}", path.display()))
+                }
+            }
+        }
+        // Contract 157 review fix: the ignore walker exempts the depth-0
+        // root from its no-follow rule, so a symlink root would descend
+        // into the target tree. The tool canonicalizes the root first — the
+        // walk runs on the resolved path and a sandboxed context re-checks
+        // the resolved target against the boundary.
+        let (dir, _guard) = temp_dir();
+        let outside = std::env::temp_dir().join("grep-157-outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("secret.txt"), "needle\n").expect("writes");
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).expect("symlink");
+        // No sandbox: the search still works through the symlink (resolved),
+        // proving canonicalization does not break legitimate symlink roots.
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.join("escape").to_string_lossy() }),
+            )
+            .await
+            .expect("search through symlink root succeeds");
+        let body = unwrap_external(&out.text);
+        assert_eq!(body, "secret.txt:1:needle", "resolved root reports hits");
+        let ctx_sandboxed = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_sandbox(Arc::new(InsideOnly(dir.clone())));
+        // The symlink itself is inside `dir` (approved), but its canonical
+        // target is the outside temp dir — the re-check must reject it.
+        let err = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx_sandboxed,
+                serde_json::json!({ "pattern": "needle", "path": dir.join("escape").to_string_lossy() }),
+            )
+            .await
+            .expect_err("resolved outside target is rejected by the re-check");
+        assert!(
+            err.to_string().contains("outside sandbox"),
+            "error names the boundary rejection: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_crlf_dollar_anchor_parity() {
+        // Contract 157 review fix: the legacy scan matched `str::lines`
+        // output (trailing `\r` stripped), so `needle$` hit CRLF files.
+        // The kernel must keep that parity on CRLF and LF alike.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("crlf.txt"), b"needle\r\nplain\r\n").expect("writes");
+        std::fs::write(dir.join("lf.txt"), b"needle\nplain\n").expect("writes");
+        std::fs::write(dir.join("dollar.txt"), b"a$b\nplain\n").expect("writes");
+        std::fs::write(dir.join("price.txt"), b"cost $5\nplain\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        for (pattern, expect_crlf, expect_lf) in [
+            ("needle$", "crlf.txt:1:needle", "lf.txt:1:needle"),
+            ("^needle", "crlf.txt:1:needle", "lf.txt:1:needle"),
+        ] {
+            let out = registry
+                .get("grep")
+                .expect("grep registered")
+                .run(
+                    &ctx,
+                    serde_json::json!({ "pattern": pattern, "path": dir.to_string_lossy() }),
+                )
+                .await
+                .expect("search succeeds");
+            let body = unwrap_external(&out.text);
+            let mut hits: Vec<&str> = body.lines().collect();
+            hits.sort_unstable();
+            assert_eq!(
+                hits,
+                vec![expect_crlf, expect_lf],
+                "pattern {pattern}: $ anchor hits CRLF and LF alike (legacy parity)"
+            );
+        }
+        // A literal `$` inside a character class must NOT be rewritten.
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "[a$]b", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains("dollar.txt:1:a$b"),
+            "class-internal $ stays literal: {body}"
+        );
+        // An escaped `\$` is a literal dollar sign, not an anchor.
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": r"\$5", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains("price.txt:1:cost $5"),
+            "escaped $ stays literal: {body}"
+        );
+    }
+
+    #[test]
+    fn test_grep_anchor_adaptation_table() {
+        // Class-level table for the anchor rewriter (contract 157 review
+        // fix): every `$` form and its rewritten output.
+        use super::adapt_pattern_anchors;
+        let cases = [
+            ("needle$", "needle\\r?$"),
+            ("a$b", "a\\r?$b"),
+            ("(foo|bar)$", "(foo|bar)\\r?$"),
+            ("[a$]", "[a$]"),
+            ("[a$]x$", "[a$]x\\r?$"),
+            (r"\$", r"\$"),
+            (r"a\$b$", r"a\$b\r?$"),
+            ("no anchor", "no anchor"),
+            ("^start", "^start"),
+            (r"[\]]$", r"[\]]\r?$"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(adapt_pattern_anchors(input), expected, "input: {input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grep_include_malformed_is_invalid_arguments() {
+        // Contract 157 review fix: a malformed include filter is an explicit
+        // error, never a silent degrade into an unfiltered whole-tree search.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "needle\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        for bad in [
+            serde_json::json!("*.rs"),
+            serde_json::json!(42),
+            serde_json::json!(["*.rs", 42]),
+            serde_json::json!([true]),
+        ] {
+            let err = registry
+                .get("grep")
+                .expect("grep registered")
+                .run(
+                    &ctx,
+                    serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy(), "include": bad }),
+                )
+                .await
+                .expect_err("malformed include is rejected");
+            assert!(
+                matches!(err, ToolError::InvalidArguments { .. }),
+                "include shape error must be InvalidArguments: {err}"
+            );
+        }
+        // `null` and absence stay equivalent to "no filter".
+        for good in [serde_json::json!(null), serde_json::json!(["*.txt"])] {
+            let out = registry
+                .get("grep")
+                .expect("grep registered")
+                .run(
+                    &ctx,
+                    serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy(), "include": good }),
+                )
+                .await
+                .expect("valid include shapes pass");
+            assert!(unwrap_external(&out.text).contains("a.txt:1:needle"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grep_newline_pattern_rejected_readable() {
+        // Contract 157 review fix: a pattern containing `\n` fails up front
+        // with a readable InvalidArguments message instead of the kernel's
+        // opaque NotAllowed error (or the legacy silent never-match).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("a.txt"), "x\ny\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let err = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "e\np", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect_err("newline pattern is rejected");
+        assert!(
+            matches!(err, ToolError::InvalidArguments { .. }),
+            "newline pattern must be InvalidArguments: {err}"
+        );
+        assert!(
+            err.to_string().contains("newline"),
+            "error explains the newline restriction: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_invalid_utf8_single_file_errors_dir_mode_skips() {
+        // Contract 157 review fix: legacy single-file behavior errored on
+        // invalid UTF-8 (whole-file read_to_string); that error is kept for
+        // single-file targets, while directory mode skips the file with a
+        // trailing note instead of silently replacing bytes (ripgrep
+        // semantics).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("bad.bin"), b"needle \xff\xfe end\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let err = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.join("bad.bin").to_string_lossy() }),
+            )
+            .await
+            .expect_err("single-file invalid UTF-8 errors like the legacy read");
+        assert!(
+            err.to_string().contains("UTF-8"),
+            "error names the encoding failure: {err}"
+        );
+        // Directory mode: a good sibling still reports, the bad file is
+        // noted, and no replacement characters reach the output.
+        std::fs::write(dir.join("good.txt"), "needle\n").expect("writes");
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("directory search succeeds");
+        let body = unwrap_external(&out.text);
+        assert!(
+            body.contains("good.txt:1:needle"),
+            "sibling hit kept: {body}"
+        );
+        assert!(
+            body.contains("[grep skipped:") && body.contains("bad.bin"),
+            "skip note names the non-UTF-8 file: {body}"
+        );
+        assert!(
+            !body.contains('\u{fffd}'),
+            "no lossy replacement characters leak: {body}"
         );
     }
 

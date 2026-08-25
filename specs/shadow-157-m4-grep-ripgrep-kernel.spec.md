@@ -44,7 +44,41 @@ include 过滤。本合约按 PRD §6.7.1「ripgrep 内核」定案兑现：内�
 - 目录模式输出路径基准：命中行的相对路径以 path 参数所指根为基准
   （非进程 cwd），path 为绝对路径时同样成立
 - 输出上限数值不自建：复用 052 输出预算家族既有常量与 spill 管线，
-  本合约零新阈值
+  本合约零新阈值；工具内以同一常量做**累积止损**（命中收集到
+  SINGLE_RESULT_LIMIT_CHARS 即停，尾注 TRUNCATION_NOTE 标记），防
+  大树宽 pattern 下工具返回前内存无界增长（OOM 前科），截断语义仍属
+  既有预算家族而非第二套管线
+<!-- lint-ack: decision-coverage — 由收集预算止损场景覆盖 -->
+- 单文件错误不中止整树（评审修订，对齐 ripgrep 语义）：递归中任一文件
+  读取失败（EACCES/EIO 等）或含无效 UTF-8 时跳过该文件继续搜索，输出
+  尾注 `[grep skipped: 路径 (原因), …]` 聚合呈现；walker 在根打开后的
+  transient 错误（条目消失竞态）同样降级为跳过；根本身打不开（首个
+  entry 前出错）仍为硬错误
+<!-- lint-ack: decision-coverage — 由不可读文件跳过不致命场景覆盖 -->
+- 单文件模式无效 UTF-8 维持旧实现整文件报错语义（read_to_string 的
+  InvalidData 等价错误），目录模式跳过+尾注——不再 lossy 替换字符静默
+  进模型上下文
+<!-- lint-ack: decision-coverage — 由无效 UTF-8 双模式场景覆盖 -->
+- 根路径 canonicalize 后再走沙箱复检（评审修订）：ignore walker 对
+  depth-0 根条目豁免不跟随规则，符号链接根会递归下降目标树；先
+  canonicalize 使搜索始终在真实路径上执行，解析结果重过
+  SandboxGate::check_path，词法边界检查被符号链接绕过的口子闭合
+<!-- lint-ack: decision-coverage — 由符号链接根解析与沙箱复检场景覆盖 -->
+- CRLF 锚点兼容（评审修订）：旧实现匹配 str::lines 输出（行尾 \r 已
+  剥离），needle$ 在 CRLF 文件命中；内核通过 pattern 层锚点适配（作为
+  锚的 $ 改写为 \r?$，字符类内 [a$] 与转义 \$ 的字面量不动）复刻该
+  语义，LF 文件行为不变
+<!-- lint-ack: decision-coverage — 由 CRLF 锚点 parity 场景与锚点改写表场景覆盖 -->
+- include 形状严格校验（评审修订）：include 非 null/缺省/字符串数组
+  形态（标量、数字元素、布尔元素等）一律 InvalidArguments 明确报错，
+  禁止静默丢弃退化为整树搜索
+<!-- lint-ack: decision-coverage — 由 include 形状错误明确报错场景覆盖 -->
+- pattern 含换行符预先拒绝（评审修订）：含 \n 的 pattern 提前以可读的
+  InvalidArguments 报错（内核底层 NotAllowed 语义上浮），不再出现
+  内部错误文案或旧实现永不匹配的静默行为
+<!-- lint-ack: decision-coverage — 由换行 pattern 可读拒绝场景覆盖 -->
+- 取消检查下沉到 sink 逐 match（评审修订）：单个巨型文件搜索期间取消
+  旗翻转也能即时中止，不再只在文件间检查
 
 ## 边界
 
@@ -122,6 +156,71 @@ include 过滤。本合约按 PRD §6.7.1「ripgrep 内核」定案兑现：内�
     层级: 单元
   当 以已翻转的取消旗构造上下文执行递归检索
   那么 工具在进入遍历后立即中止并返回取消错误，不做全量扫描
+
+场景: 不可读文件跳过不致命
+  测试:
+    过滤: test_grep_unreadable_file_skipped_not_fatal
+    层级: 单元
+  假设 树内含一个读取必然失败的 regular 文件（/proc/self/mem 经 include 白名单钉入）
+  当 递归检索
+  那么 搜索以成功态收场、其余可读文件命中保留、尾注 [grep skipped: …] 点名跳过项
+
+场景: 收集预算止损带标记
+  测试:
+    过滤: test_grep_collection_budget_stops_with_note
+    层级: 单元
+  假设 单文件含远超预算字符数的命中行
+  当 检索
+  那么 命中收集在预算处停止、输出尾注 TRUNCATION_NOTE、总输出字符数有界
+
+场景: 符号链接根解析与沙箱复检
+  测试:
+    过滤: test_grep_symlink_root_resolved_and_sandbox_rechecked
+    层级: 单元
+  假设 沙箱内符号链接指向沙箱外目录且外目录含命中文件
+  当 以该符号链接为 path 检索（沙箱 gate 仅批准沙箱内前缀）
+  那么 canonicalize 后的解析目标被 check_path 复检拒绝（边界错误）；
+  无沙箱时合法符号链接根检索行为不受影响（解析后正常报命中）
+
+场景: CRLF 锚点 parity
+  测试:
+    过滤: test_grep_crlf_dollar_anchor_parity
+    层级: 单元
+  假设 树内同时含 CRLF 与 LF 文件且首行均为样式串
+  当 以 needle$ 与 ^needle 分别检索
+  那么 两种行尾的 $ 锚命中一致（旧 str::lines 语义）；字符类内 [a$] 与
+  转义 \$ 的字面量 $ 不被改写
+
+场景: 锚点改写表
+  测试:
+    过滤: test_grep_anchor_adaptation_table
+    层级: 单元
+  当 对锚点改写纯函数施加表驱动断言（行尾锚/类内字面量/转义/多锚/类内转义右括号）
+  那么 每一输入形态的改写输出与表逐项一致
+<!-- lint-ack: bdd-implementation-detail-step — 纯函数表驱动断言，断言对象即改写算法本身，无 UI 层可折射 -->
+
+场景: include 形状错误明确报错
+  测试:
+    过滤: test_grep_include_malformed_is_invalid_arguments
+    层级: 单元
+  当 include 分别传字符串标量/数字/含非字符串元素数组/布尔元素数组
+  那么 一律 InvalidArguments 报错（非静默退化）；null 与合法数组仍通过
+
+场景: 换行 pattern 可读拒绝
+  测试:
+    过滤: test_grep_newline_pattern_rejected_readable
+    层级: 单元
+  当 pattern 含 \n
+  那么 InvalidArguments 报错且文案点名 newline 限制
+
+场景: 无效 UTF-8 双模式
+  测试:
+    过滤: test_grep_invalid_utf8_single_file_errors_dir_mode_skips
+    层级: 单元
+  假设 树内含无效 UTF-8 文件与正常文件
+  当 单文件模式检索该无效文件 / 目录模式检索整树
+  那么 单文件报含 UTF-8 的错误（旧语义）；目录模式正常文件命中保留、
+  无效文件进跳过尾注、输出无 U+FFFD 替换字符
 
 ### Rule: kernel-guard — 内核依赖与系统二进制禁令
 

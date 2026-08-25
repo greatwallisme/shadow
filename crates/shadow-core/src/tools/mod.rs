@@ -512,6 +512,14 @@ pub const SINGLE_RESULT_LIMIT_CHARS: usize = 50_000;
 /// Default per-turn aggregate result budget (contract 006).
 pub const AGGREGATE_LIMIT_CHARS: usize = 200_000;
 
+/// Truncation note stamped when a tool stops collecting its own output at
+/// [`SINGLE_RESULT_LIMIT_CHARS`] before the orchestrator budget pipeline
+/// sees it (contract 157 review: grep's anti-OOM accumulation stop). The
+/// orchestrator spill pipeline keeps its own marker; this note exists so a
+/// collection-side stop is distinguishable from a pipeline-side spill.
+pub const TRUNCATION_NOTE: &str =
+    "[output truncated: too many matches — narrow the pattern or use include]";
+
 /// Computes a spill file path inside the spill directory.
 ///
 /// The `call_id` is provider-controlled and must never be joined onto the

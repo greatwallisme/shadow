@@ -172,6 +172,39 @@ specs/shadow-157-m4-grep-ripgrep-kernel.spec.md）
 specs/shadow-159-m4-agents-md-auto-load-wiring.spec.md、
 specs/shadow-160-m4-memory-recall-wiring.spec.md）
 
+### 2026-08-25 评审处置（a1b57be 合约 157 实现后 /code-review max，7 findings 全 CONFIRMED 全修复）
+
+探针实证方法：独立探针工程直调 ignore 0.4.31 / grep-regex / grep-searcher
+0.1.17 与生产同参数组合，逐项钉死第三方语义（符号链接根递归、CRLF `$` 锚
+新旧对照、同行双 match、`\n` pattern 拒绝、invalid UTF-8、无尾换行、
+`su nobody` EACCES、include 白名单）。修复（原地修订 157，零新建合约）：
+
+1. **单文件读取失败中止整树**：EACCES/EIO 等任一文件错误曾使整次搜索失败。
+   改为跳过+尾注 `[grep skipped: …]` 聚合（对齐 ripgrep）；walker 根打开后的
+   transient 错误（procfs 线程目录消失竞态——并行测试实测撞上）同样降级；
+   根本身打不开仍硬错误。测试用 /proc/self/mem 经 include 钉入（root 下
+   chmod 000 无效、符号链接不跟随、FIFO 非 regular 均不可行的第四方案）。
+2. **输出无界累积+超时后 spawn_blocking 脱缰**：命中收集在
+   SINGLE_RESULT_LIMIT_CHARS 处止损（TRUNCATION_NOTE 尾注，防 OOM 前科），
+   cancel 检查下沉 sink 逐 match（巨型文件内可取消）。
+3. **符号链接根绕沙箱**：walker 对 depth-0 根豁免不跟随（ignore walk.rs
+   `if ent.depth() == 0 { return Ok(false) }` + 探针 case2 实证）。修复=
+   canonicalize 后搜索 + 解析目标重过 SandboxGate::check_path。
+4. **CRLF `$` 锚回归**：旧实现匹配 str::lines（剥 \r）故 CRLF 命中；内核
+   匹配对象含 \r 故不命中。grep-searcher 无「双行尾同锚」配置（crlf(true)
+   组合矩阵探针四态全试：双 CRLF 坏 LF 文件、matcher 单开报终止符不匹配）。
+   修复=pattern 层锚点适配：作为锚的 `$`→`\r?$`（字符类内 [a$] 与转义 \$
+   字面量不动，表驱动十例钉死）。
+5. **include 形状静默忽略**：非数组/非字符串元素曾静默丢弃退化整树搜索。
+   改 InvalidArguments 明确报错；null/缺省仍等价无过滤。
+6. **含 \n pattern 从成功变内部错误**：提前以可读 InvalidArguments 拒绝。
+7. **invalid UTF-8 从报错变静默替换**：单文件模式恢复旧整文件报错语义；
+   目录模式跳过+尾注，U+FFFD 不再进模型上下文。首版检测在 lossy 之后做
+   （恒真）——检测必须对原始 bytes（教训入注）。
+
+验证：lifecycle 18/18 零 skip（10 旧+8 新）；workspace 1404 passed 零失败；
+clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%。
+
 ### 2026-08-25 全库暗坑清剿结果（26 crate pub 符号外部引用穷举 + 定向甄别 + REQ 映射核对）
 
 ## A 类：整库完成、生产零接线（PRD 功能面整体缺失，实锤）
