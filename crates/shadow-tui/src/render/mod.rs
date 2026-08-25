@@ -2228,9 +2228,12 @@ impl Renderer {
             .collect()
     }
 
-    /// Per-mille (0..=1000) of the context window currently in use; `None`
-    /// without a window. Pure integer math — threshold decisions never inherit
-    /// display rounding error (contract 154).
+    /// Ceiling per-mille (0..=1000) of the context window currently in use;
+    /// `None` without a window. Pure integer math — the CEILING makes the
+    /// strict thresholds lossless in the integer domain: ratio > 90% is
+    /// exactly `per_mille > 900` (a floor would swallow the (90.0%,90.1%)
+    /// band into warn), and exactly 90.0% lands on 900, correctly NOT an
+    /// error while still being warn-worthy under >70% (contract 154).
     #[must_use]
     pub fn ctx_permille(used: u64, window: u64) -> Option<u64> {
         if window == 0 {
@@ -2238,7 +2241,7 @@ impl Renderer {
         }
         let used = u128::from(used);
         let window = u128::from(window);
-        let per_mille = used.saturating_mul(1000) / window;
+        let per_mille = used.saturating_mul(1000).div_ceil(window);
         Some(u64::try_from(per_mille.min(1000)).unwrap_or(1000))
     }
 
@@ -2269,6 +2272,29 @@ impl Renderer {
         }
     }
 
+    /// Narrow-footer compaction (contract 154): integer band or a sub-1%
+    /// floor marker — positive usage never renders as zero, and the widest
+    /// label ("ctx 100%") matches contract 131's hard-floor budget so the
+    /// trailing `%` survives on extremely narrow terminals.
+    #[must_use]
+    fn format_ctx_percent_compact(used: u64, window: u64) -> Option<String> {
+        if window == 0 {
+            return None;
+        }
+        if used == 0 {
+            return Some("0%".to_owned());
+        }
+        // Thousandths of a percent, capped at exactly 100%; rounded to the
+        // nearest whole percent — zero after rounding means the true ratio
+        // is under 0.05%, shown as an explicit sub-1% marker instead of a
+        // lying "0%".
+        let t = (u128::from(used).saturating_mul(100_000) / u128::from(window)).min(100_000);
+        match (t + 500) / 1000 {
+            0 => Some("<1%".to_owned()),
+            pct => Some(format!("{pct}%")),
+        }
+    }
+
     /// Footer: the contextual hint on the left (idle / running / exit
     /// pending) and the width-degrading stats on the right (contract 131).
     fn footer_line<'a>(&self, model: &Model, width: u16) -> Line<'a> {
@@ -2286,7 +2312,14 @@ impl Renderer {
             "? for shortcuts"
         };
         let mut spans = vec![self.span(hint, Some(self.palette.dim))];
-        spans.push(Span::raw("   "));
+        // Same narrow philosophy as the segment separators below: on very
+        // narrow terminals the hint gap collapses too, so the model+ctx
+        // hard floor keeps its trailing `%` inside the width (contract 154).
+        spans.push(Span::raw(if width < NARROW_BREAKPOINT {
+            " "
+        } else {
+            "   "
+        }));
         spans.extend(self.stats_spans(model, width));
         Line::from(spans)
     }
@@ -2320,9 +2353,15 @@ impl Renderer {
             };
             push_segment(label, Some(self.palette.accent));
         }
-        if let Some(percent) =
+        // Contract 154: the decimal formatter only fits above the narrow
+        // breakpoint; below it the compact integer/sub-1% form keeps the
+        // model+ctx hard floor inside the width so `%` is never clipped.
+        let percent = if width < NARROW_BREAKPOINT {
+            Self::format_ctx_percent_compact(model.stats.ctx_used, model.stats.ctx_window)
+        } else {
             Self::format_ctx_percent(model.stats.ctx_used, model.stats.ctx_window)
-        {
+        };
+        if let Some(percent) = percent {
             let color = match Self::ctx_permille(model.stats.ctx_used, model.stats.ctx_window) {
                 Some(per_mille) if per_mille > 900 => Some(self.palette.ctx_error),
                 Some(per_mille) if per_mille > 700 => Some(self.palette.ctx_warn),
@@ -4164,13 +4203,43 @@ mod tests {
     }
 
     #[test]
+    fn test_ctx_percent_band_edge_ten_point_zero() {
+        // Band edge pinned as intended behavior (contract 154 revision):
+        // 9.999% rounds half-up to one decimal "10.0%" just before the
+        // integer band takes over at exactly 10%.
+        assert_eq!(
+            Renderer::format_ctx_percent(9_999, 100_000).as_deref(),
+            Some("10.0%")
+        );
+    }
+
+    #[test]
+    fn test_ctx_permille_ceil_semantics() {
+        // The CEILING is what makes strict >90%/>70% lossless: a floor would
+        // report 900 for ratio (90.0%,90.1%) and miss the error threshold.
+        assert_eq!(Renderer::ctx_permille(1, 1_000), Some(1));
+        assert_eq!(Renderer::ctx_permille(450, 1_000), Some(450));
+        assert_eq!(Renderer::ctx_permille(899, 1_000), Some(899));
+        // Exactly 0.9 stays 900 (not an error) while any hair above hits 901.
+        assert_eq!(Renderer::ctx_permille(900, 1_000), Some(900));
+        assert_eq!(Renderer::ctx_permille(901, 1_000), Some(901));
+        // Over-window caps at exactly 100%.
+        assert_eq!(Renderer::ctx_permille(2_001, 1_000), Some(1_000));
+    }
+
+    #[test]
     fn test_ctx_color_thresholds_permille() {
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let palette = Palette::default();
-        let cases: [(u64, Option<Color>); 4] = [
+        // Six probes pin both EXACT thresholds and the bands around them:
+        // exactly 70.0% uncolored, exactly 90.0% warn (>70% holds), anything
+        // above 90.0% error — ceil-permille semantics (contract 154).
+        let cases: [(u64, Option<Color>); 6] = [
             (69_900, None),
+            (70_000, None),
             (70_100, Some(palette.ctx_warn)),
             (89_900, Some(palette.ctx_warn)),
+            (90_000, Some(palette.ctx_warn)),
             (90_100, Some(palette.ctx_error)),
         ];
         for (used, want) in cases {
@@ -4191,6 +4260,40 @@ mod tests {
     }
 
     #[test]
+    fn test_narrow_ctx_label_no_clipped_percent() {
+        // Contract 154 narrow degradation: below NARROW_BREAKPOINT the label
+        // compacts to integer / sub-1% form so the widest shape ("ctx 100%")
+        // fits contract 131's hard floor even at 20 columns — the trailing
+        // `%` must never be clipped away.
+        for width in [20u16, 30] {
+            let cases: [(u64, &str); 3] = [
+                (4_000, "ctx <1%"),
+                (50_000, "ctx 5%"),
+                (1_100_000, "ctx 100%"),
+            ];
+            for (used, want) in cases {
+                let mut model = Model::new();
+                model.apply(turn_started());
+                model.stats = super::UiStats {
+                    ctx_used: used,
+                    ctx_window: 967_000,
+                    ..super::UiStats::default()
+                };
+                let lines = render_lines(&mut model, width, 8);
+                let footer = lines.last().expect("footer row");
+                assert!(
+                    footer.contains(want),
+                    "compact ctx label at width {width}, used={used}: {footer:?}"
+                );
+                assert!(
+                    footer.trim_end().ends_with('%'),
+                    "percent sign intact at width {width}, used={used}: {footer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_no_second_ctx_division_structural() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
@@ -4203,10 +4306,20 @@ mod tests {
             production.contains("format_ctx_percent(model.stats"),
             "footer consumes the single formatter"
         );
-        assert!(
-            !production.contains(".checked_div(model.stats.ctx_window)"),
-            "the truncated integer division must not reappear"
-        );
+        // Banned reintroduction shapes (contract 154 revision): the
+        // checked_div literal, a bare division, and any multiply-by-100
+        // truncation — each would resurrect the 0% bug, the last one also
+        // a window==0 panic.
+        for banned in [
+            ".checked_div(model.stats.ctx_window)",
+            "/ model.stats.ctx_window",
+            "* 100",
+        ] {
+            assert!(
+                !production.contains(banned),
+                "second ctx percentage computation must not reappear: {banned}"
+            );
+        }
     }
 
     #[test]

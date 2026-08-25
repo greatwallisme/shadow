@@ -179,6 +179,24 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   当 分别提交 "/quit"、"/exit"、"/compact"
   那么 前两者退出交互循环、第三者走宿主压缩路径（066）
 
+场景: 宿主直处理命令入补全源（critical）
+  标签: critical
+  测试:
+    过滤: test_completion_sources_include_host_slash_commands
+    层级: 单元
+  当 以仅含 status 的 dispatcher 注册表装配补全源（2026-08-25 复审修订：
+    /quit、/exit 由宿主路由直处理、从不经过 dispatcher，注册表单源装配使
+    其对一切模糊前缀不可见）
+  那么 源内含 /quit、/exit、/compact 标签且与注册表项去重并存
+
+场景: 停手后菜单真实渲染于真机终端
+  测试:
+    过滤: test_pty_completion_menu_renders_live
+    层级: 集成
+  当 真机 pty 中键入 "/qu" 后不再有任何按键（2026-08-25 复审修订：
+    152 防抖曾无唤醒源致停手后菜单永不出现，单元级过滤测试全数漏检）
+  那么 屏幕流中出现含 "/quit" 的模糊过滤菜单行
+
 ## 排除范围
 
 - `!` shell 直执行（合约 141）

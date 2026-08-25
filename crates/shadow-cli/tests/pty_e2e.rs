@@ -11,10 +11,15 @@
 //!
 //! shadow-146: every unix-only API in this file sits under the file-level
 //! `#![cfg(unix)]` gate above, and liveness probing is scoped to the spawned
-//! process GROUP — a global `/proc` cmdline scan would be fooled by
-//! `script`'s own argv (which embeds the binary path) and by any other
-//! concurrently running shadow instance.
+//! tree. shadow-166 revision: a process-GROUP scan is structurally blind
+//! here — util-linux `script` puts its command child in a NEW process group,
+//! so the shadow grandchild is invisible to any pgid match, while `script`'s
+//! own `-qec` argv embeds the binary path and fakes a hit. The probe instead
+//! walks the ppid-descendant subtree of the spawned `script` pid and matches
+//! on comm (the kernel's executable name, immune to argv[0] spoofing such
+//! as `exec -a`) among non-zombie processes.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -96,72 +101,143 @@ fn wait_for(reader: &OutputReader, needle: &str, timeout: Duration) -> String {
     }
 }
 
+/// One row of `/proc/<pid>/stat` truth the scanner needs (proc(5)).
+#[derive(Debug, PartialEq, Eq)]
+struct ProcRow {
+    pid: i32,
+    ppid: i32,
+    /// Single-char process state from stat (`S`, `R`, `Z`, ...).
+    state: char,
+    /// Kernel executable name from stat — derived from the binary itself,
+    /// so argv[0] spoofing (`exec -a`) and `-qec` embedded paths cannot
+    /// influence it.
+    comm: String,
+}
+
+/// Parses one stat line: `pid (comm) state ppid pgrp ...`. comm may contain
+/// spaces and parentheses, so the name spans from the FIRST `(` to the LAST
+/// `)`; the fixed fields restart right after it.
+fn parse_proc_row(stat: &str) -> Option<ProcRow> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let pid = stat[..open].trim().parse::<i32>().ok()?;
+    let comm = stat[open + 1..close].to_string();
+    let mut fields = stat[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let parent_pid = fields.next()?.parse::<i32>().ok()?;
+    Some(ProcRow {
+        pid,
+        ppid: parent_pid,
+        state,
+        comm,
+    })
+}
+
+/// Snapshots the live /proc table; empty when /proc is unreadable.
+fn read_proc_rows() -> Vec<ProcRow> {
+    let mut rows = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let is_numeric = entry.file_name().to_string_lossy().parse::<i32>().is_ok();
+        if !is_numeric {
+            continue;
+        }
+        if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+            && let Some(row) = parse_proc_row(&stat)
+        {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// Pure core (unit-testable): pids strictly descending from `root`,
+/// breadth-first over ppid edges with a cycle guard. The root itself is NOT
+/// included — it is `script`, whose comm can never match anyway.
+fn descendant_rows(rows: &[ProcRow], root: i32) -> Vec<&ProcRow> {
+    let mut children: HashMap<i32, Vec<&ProcRow>> = HashMap::new();
+    for row in rows {
+        children.entry(row.ppid).or_default().push(row);
+    }
+    let mut visited = vec![root];
+    let mut queue = VecDeque::from(vec![root]);
+    let mut order = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if visited.contains(&child.pid) {
+                continue;
+            }
+            visited.push(child.pid);
+            queue.push_back(child.pid);
+            order.push(*child);
+        }
+    }
+    order
+}
+
+/// Pure core: shadow-binary processes within `root`'s subtree — comm equals
+/// the binary's kernel name and the process is not a zombie. This defeats
+/// BOTH spoofing shapes at once: script's own `-qec` argv carries the path
+/// but its comm is "script", and an `exec -a <path>` decoy keeps the comm of
+/// whatever it really executed. Subtree scoping excludes unrelated shadow
+/// instances running elsewhere on the host.
+fn shadow_hits_in_tree(rows: &[ProcRow], root: i32) -> Vec<i32> {
+    descendant_rows(rows, root)
+        .into_iter()
+        .filter(|row| row.comm == "shadow" && row.state != 'Z')
+        .map(|row| row.pid)
+        .collect()
+}
+
+/// Live /proc variant of [`shadow_hits_in_tree`] rooted at the spawned
+/// `script` pid (shadow-166 probe precision).
+fn tree_shadow_pids(script_pid: libc::pid_t) -> Vec<i32> {
+    shadow_hits_in_tree(&read_proc_rows(), script_pid)
+}
+
+/// True while any process of the spawned tree runs the shadow binary under
+/// test (shadow-146; tree+comm scoped per the shadow-166 revision).
+fn tree_has_shadow_binary(script_pid: libc::pid_t) -> bool {
+    !tree_shadow_pids(script_pid).is_empty()
+}
+
+/// Every pid descending from `root` in one live sweep — used by teardown to
+/// snapshot victims BEFORE killing (once `script` dies its orphans reparent
+/// to init and the ppid trail goes cold).
+fn collect_descendants(root: libc::pid_t) -> Vec<i32> {
+    descendant_rows(&read_proc_rows(), root)
+        .into_iter()
+        .map(|row| row.pid)
+        .collect()
+}
+
 /// Guarantees the WHOLE spawned subtree is killed and reaped on any exit
-/// path (shadow-145): the group kill reaches the `shadow` grandchild that a
-/// direct-child-only kill left behind as a session-leader orphan.
+/// path (shadow-145 + shadow-166 revision): `script` setpgrps its command
+/// child into a NEW process group, so a group kill alone cannot reach the
+/// shadow grandchild — the drop therefore snapshots the subtree first,
+/// group-kills, then SIGKILLs every surviving descendant BY PID.
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            // The group id equals the child's pid (`process_group(0)`), so
-            // one killpg SIGKILLs `script` AND its `shadow` grandchild.
+            let victims = collect_descendants(child.id() as libc::pid_t);
             //
             // SAFETY: the pgid names a process group this test created via
             // `process_group(0)` and has not yet reaped; killing it cannot
             // hit an unrelated group.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            for pid in victims {
+                // SAFETY: the pid belonged to our own spawned subtree
+                // moments ago; ESRCH on an already-dead pid is ignored.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-}
-
-/// PIDs inside `pgid` whose cmdline names the shadow binary under test
-/// (shadow-146 probe precision): scanning only the spawned tree's group can
-/// neither be fooled by `script`'s own argv nor count an unrelated running
-/// shadow instance.
-fn group_shadow_pids(pgid: libc::pid_t) -> Vec<i32> {
-    let mut hits = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return hits;
-    };
-    for entry in entries.flatten() {
-        let Ok(proc_id) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // proc(5): after `comm)` come state, ppid, pgrp, ... — comm may
-        // contain spaces, so split after its closing parenthesis.
-        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
-            continue;
-        };
-        let Some(pgrp) = rest
-            .split_whitespace()
-            .nth(2)
-            .and_then(|field| field.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if pgrp != pgid {
-            continue;
-        }
-        let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if cmdline.contains(env!("CARGO_BIN_EXE_shadow")) {
-            hits.push(proc_id);
-        }
-    }
-    hits
-}
-
-/// True while any process of the spawned tree runs the shadow binary under
-/// test (shadow-146).
-fn group_has_shadow_binary(pgid: libc::pid_t) -> bool {
-    !group_shadow_pids(pgid).is_empty()
 }
 
 /// Group-scoped kill-on-drop for ad-hoc spawns (decoys and one-off ptys):
@@ -171,10 +247,18 @@ struct KillOnDrop(Option<Child>);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            let victims = collect_descendants(child.id() as libc::pid_t);
+            //
             // SAFETY: kills a group this test created via
             // `process_group(0)` before reaping it; it cannot name an
             // unrelated group.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            for pid in victims {
+                // SAFETY: own spawned subtree; dead pids yield ESRCH which
+                // is ignored.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
@@ -313,7 +397,7 @@ fn test_pty_quit_exits_without_stray_input() {
     let child = guard.0.as_mut().expect("child");
     wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
     assert!(
-        group_has_shadow_binary(pgid),
+        tree_has_shadow_binary(pgid),
         "the TUI booted into its idle loop"
     );
 
@@ -327,7 +411,7 @@ fn test_pty_quit_exits_without_stray_input() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let exited = loop {
-        if !group_has_shadow_binary(pgid) {
+        if !tree_has_shadow_binary(pgid) {
             break true;
         }
         assert!(Instant::now() < deadline, "deadline passed");
@@ -336,6 +420,37 @@ fn test_pty_quit_exits_without_stray_input() {
     assert!(
         exited,
         "shadow survived a clean /quit with zero follow-up input (shadow-146)"
+    );
+}
+
+#[test]
+fn test_pty_completion_menu_renders_live() {
+    // Contract 142 LIVE detection (the surface its first delivery left
+    // uncovered): typing a slash prefix must render the fuzzy-filtered menu
+    // WITHOUT any further keystroke. The 152 debounce originally shipped
+    // without a wake source, so after the last key the loop parked on
+    // rx.recv() and the menu never appeared — invisible to every unit test
+    // of the pure filtering stack, exactly the class of gap the 166 review
+    // flagged. Harness note: script(1) may inject one stray Ctrl-D byte
+    // after a burst, so the assertion keys on the FIRST menu render, which
+    // stays in the captured stream even if a later byte closes the menu.
+    let (child, reader) = spawn_shadow();
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/qu")
+        .expect("slash prefix written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    let menu = wait_for(&reader, "/quit", Duration::from_secs(5));
+    assert!(
+        menu.contains("/quit"),
+        "live fuzzy menu lists /quit for prefix /qu: {menu:?}"
     );
 }
 
@@ -369,7 +484,7 @@ fn test_pty_resize_redraws_idle_tui() {
     // below predates the winsize change: ANY later byte growth is the
     // idle redraw (no keystrokes are ever sent).
     wait_for(&reader, "? for shortcuts", Duration::from_secs(8));
-    assert!(group_has_shadow_binary(pgid), "the TUI booted");
+    assert!(tree_has_shadow_binary(pgid), "the TUI booted");
     std::thread::sleep(Duration::from_millis(500));
     let before = reader.snapshot().len();
 
@@ -388,9 +503,36 @@ fn test_pty_resize_redraws_idle_tui() {
         "idle TUI produced no redraw bytes after a real winsize change (shadow-146)"
     );
     assert!(
-        group_has_shadow_binary(pgid),
+        tree_has_shadow_binary(pgid),
         "the resize redraw must not tear the session down"
     );
+}
+
+/// Boot gate shared by the lifecycle e2e tests (shadow-166): polls until the
+/// SHADOW process itself is observed inside script's subtree. script's own
+/// argv carries the binary path but its comm never matches, so this latch
+/// can only be satisfied by the real grandchild — an empty scan at deadline
+/// FAILS instead of passing vacuously.
+fn wait_for_shadow_boot(script_pid: libc::pid_t) {
+    let booted = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < booted {
+        if tree_has_shadow_binary(script_pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the TUI never came up within 10s (shadow itself never observed)");
+}
+
+/// True while `pid` still names a live (non-zombie) shadow process; false
+/// once it exits, is reaped, or the pid was recycled by another binary.
+fn live_shadow(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            parse_proc_row(&stat).is_some_and(|row| row.comm == "shadow" && row.state != 'Z')
+        }
+        Err(_) => false,
+    }
 }
 
 #[test]
@@ -399,8 +541,10 @@ fn test_pty_hangup_exits_idle_tui() {
     // the direct child (`script`) closes the pty master; the kernel SIGHUPs
     // the session and the idle loop must observe the flipped shutdown watch
     // and EXIT — not park on its input channel forever as a PPID-1 orphan.
-    // shadow-146: boot and exit probes are GROUP-scoped, so script's own
-    // argv (which embeds the binary path) cannot fake the latch.
+    // shadow-166 revision: boot and exit probes key on the shadow PROCESS
+    // via subtree+comm truth (script's setpgrp put the grandchild outside
+    // any pgid scan, and its own argv faked the old latch — the test passed
+    // in 0.01s without ever seeing shadow).
     let mut child = Command::new("script")
         .args([
             "-qec",
@@ -413,39 +557,44 @@ fn test_pty_hangup_exits_idle_tui() {
         .stderr(Stdio::null())
         .spawn()
         .expect("script spawns shadow in a pty");
-    let pgid = child.id() as libc::pid_t;
-    // Let the TUI boot into its idle loop first: boot time varies with
-    // machine load, so poll instead of a fixed sleep.
-    // shadow-166 anti-vacuity: the FIRST scan races script's fork of the
-    // grandchild — an empty group here must FAIL the test, not pass it.
-    // Boot counts only when the binary is actually observed in the group.
-    let booted = Instant::now() + Duration::from_secs(10);
-    let mut seen = false;
-    while Instant::now() < booted {
-        if group_has_shadow_binary(pgid) {
-            seen = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(seen, "the TUI never came up within 10s");
+    let script_pid = child.id() as libc::pid_t;
+    wait_for_shadow_boot(script_pid);
+    let shadow_pids = tree_shadow_pids(script_pid);
+    assert!(!shadow_pids.is_empty(), "shadow observed before the kill");
+
+    // Kill ONLY script (direct-child kill, NOT the sweeping ChildGuard):
+    // the pts master closes while the grandchild survives as an orphan —
+    // exactly the production shape the torn-tty layers and the watchdog
+    // must self-heal from. A failing assertion may briefly leave the orphan
+    // to its own ~1s torn-tty exit; the trailing sweep cleans up on the
+    // success path.
     let _ = child.kill();
     let _ = child.wait();
     let deadline = Instant::now() + Duration::from_secs(5);
     let exited = loop {
-        if !group_has_shadow_binary(pgid) {
+        if !shadow_pids.iter().any(|pid| live_shadow(*pid)) {
             break true;
         }
         assert!(Instant::now() < deadline, "deadline passed");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     };
     assert!(exited, "shadow survived its terminal hangup (shadow-145)");
+    for pid in shadow_pids {
+        // SAFETY: pid belonged to this test's own spawned subtree moments
+        // ago; ESRCH on an already-dead pid is ignored.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
 }
 
 #[test]
 fn test_pty_live_session_survives_watchdog_window() {
     // shadow-166 false-positive smoke: a LIVE tty keeps its devtmpfs link,
-    // so three watchdog sweeps must not terminate the idle session.
+    // so three watchdog sweeps must not terminate the idle session. The
+    // liveness assertion tracks the SHADOW pid captured at boot — under the
+    // old group scan this was satisfied by the surviving `script` shell
+    // alone and could never observe a watchdog false positive.
     let child = Command::new("script")
         .args([
             "-qec",
@@ -458,36 +607,99 @@ fn test_pty_live_session_survives_watchdog_window() {
         .stderr(Stdio::null())
         .spawn()
         .expect("script spawns shadow in a pty");
+    let script_pid = child.id() as libc::pid_t;
     let guard = ChildGuard(Some(child));
-    let pgid = guard.0.as_ref().expect("child").id() as libc::pid_t;
-    let booted = Instant::now() + Duration::from_secs(10);
-    let mut seen = false;
-    while Instant::now() < booted {
-        if group_has_shadow_binary(pgid) {
-            seen = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(seen, "the TUI never came up within 10s");
+    wait_for_shadow_boot(script_pid);
+    let shadow_pids = tree_shadow_pids(script_pid);
+    assert!(!shadow_pids.is_empty(), "shadow observed at boot");
     std::thread::sleep(Duration::from_secs(1));
     assert!(
-        group_has_shadow_binary(pgid),
+        shadow_pids.iter().any(|pid| live_shadow(*pid)),
         "watchdog killed a live session (false positive)"
     );
+    drop(guard);
+}
+
+#[test]
+fn test_childguard_reaps_setpgrp_grandchild() {
+    // shadow-166 teardown completeness: util-linux script setpgrps its
+    // command child, so killpg(script's group) CANNOT reach the shadow
+    // grandchild. Dropping the harness must sweep every descendant by pid —
+    // asserted here with no manual kill and no reliance on shadow's own
+    // torn-tty self-rescue to clean up after the test run.
+    let (child, _reader) = spawn_shadow();
+    let script_pid = child.id() as libc::pid_t;
+    let guard = ChildGuard(Some(child));
+    wait_for_shadow_boot(script_pid);
+    let shadow_pids = tree_shadow_pids(script_pid);
+    assert!(!shadow_pids.is_empty(), "shadow observed before drop");
+    drop(guard);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reaped = loop {
+        if !shadow_pids.iter().any(|pid| live_shadow(*pid)) {
+            break true;
+        }
+        assert!(Instant::now() < deadline, "grandchild outlived its harness");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(reaped, "ChildGuard left the setpgrp'd grandchild alive");
+}
+
+/// Builds one synthetic /proc row for the scanner unit tests.
+fn proc_row(pid: i32, parent_pid: i32, state: char, comm: &str) -> ProcRow {
+    ProcRow {
+        pid,
+        ppid: parent_pid,
+        state,
+        comm: comm.to_string(),
+    }
+}
+
+#[test]
+fn test_group_scanner_rejects_argv_spoof() {
+    // shadow-166: comm comes from the kernel's executable name, so BOTH
+    // spoofing shapes go blind at once — script's own `-qec` argv embeds
+    // the binary path but its comm is "script", and an `exec -a <path>`
+    // decoy keeps the comm of what it really executed ("sleep").
+    let rows = vec![
+        proc_row(100, 1, 'S', "script"),
+        proc_row(101, 100, 'S', "sh"),
+        proc_row(102, 101, 'S', "shadow"),
+        proc_row(103, 100, 'S', "sleep"),
+        proc_row(104, 1, 'S', "shadow"),
+    ];
+    assert_eq!(shadow_hits_in_tree(&rows, 100), vec![102]);
+}
+
+#[test]
+fn test_group_scanner_subtree_scope() {
+    // shadow-166: a setpgrp'd grandchild (different pgid, intact ppid chain)
+    // IS reachable; zombies are not alive; an unrelated same-comm instance
+    // outside the subtree is excluded.
+    let rows = vec![
+        proc_row(200, 1, 'S', "script"),
+        proc_row(201, 200, 'S', "shadow"),
+        proc_row(202, 200, 'Z', "shadow"),
+        proc_row(203, 1, 'S', "shadow"),
+    ];
+    assert_eq!(shadow_hits_in_tree(&rows, 200), vec![201]);
+    assert!(shadow_hits_in_tree(&rows, 999).is_empty(), "unknown root");
 }
 
 #[test]
 fn test_pty_harness_probe_scoped_to_spawned_tree() {
-    // shadow-146 probe precision: an unrelated process whose ARGV embeds
-    // the binary path must not satisfy the group-scoped liveness check,
-    // even though a global cmdline scan (the old probe's flaw) sees it.
+    // shadow-146 probe precision + shadow-166 comm truth: an unrelated
+    // process whose ARGV embeds the binary path must not satisfy the
+    // liveness check. History note: the previous decoy used `exec -a`,
+    // which /bin/sh (dash) REJECTS — the decoy died instantly and the old
+    // assertions only ever passed because stray orphan shadows from the
+    // P-15 leak carried the path in THEIR cmdlines. The embed now rides in
+    // a plain argument (`sleep 30 <path>`) so the decoy genuinely lives,
+    // and the scoped check roots at a FRESH subtree so concurrent sibling
+    // tests cannot pollute it.
     let decoy = Command::new("sh")
         .arg("-c")
-        .arg(format!(
-            "exec -a '{}' sleep 30",
-            env!("CARGO_BIN_EXE_shadow")
-        ))
+        .arg(format!("exec sleep 30 '{}'", env!("CARGO_BIN_EXE_shadow")))
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -496,8 +708,23 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
         .expect("decoy spawns in its own group");
     let _decoy_guard = KillOnDrop(Some(decoy));
 
-    // Sanity: the exec -a spoof takes effect (global scan sees the path),
-    // retried briefly so the sh->exec handoff never races the assert.
+    // Fresh unrelated subtree root: its descendants are only sh+sleep, so
+    // the assertion below measures THIS decoy, not leftover state.
+    let root = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("clean subtree root spawns");
+    let root_pid = root.id() as libc::pid_t;
+    let _root_guard = KillOnDrop(Some(root));
+
+    // Sanity: the embedded path IS visible to a global cmdline scan (the
+    // old probe's blind spot), retried briefly so the sh->exec handoff
+    // never races the assert.
     let global_deadline = Instant::now() + Duration::from_secs(2);
     let global_hit = loop {
         let hit = std::fs::read_dir("/proc")
@@ -514,19 +741,21 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
     };
     assert!(global_hit, "decoy argv carries the binary path");
 
-    // Scoped: this test harness's OWN group contains no shadow binary, so
-    // the probe stays false despite the global hit above.
+    // Scoped: subtree+comm truth stays false for the clean root despite the
+    // globally visible decoy — comm never lies about the executable.
     assert!(
-        !group_has_shadow_binary(std::process::id() as libc::pid_t),
-        "probe must not match processes outside the spawned tree"
+        !tree_has_shadow_binary(root_pid),
+        "probe must not match argv-spoofed processes outside real shadow runs"
     );
 }
 
 #[test]
 fn test_pty_harness_kills_whole_group() {
-    // Structural guard (shadow-145): the harness must spawn in its own
-    // process group AND reap via killpg — a same-shape rewrite back to a
-    // direct-child-only kill must fail here.
+    // Structural guard (shadow-145 + shadow-166 revision): the harness must
+    // spawn in its own process group, reap via killpg, AND sweep the
+    // setpgrp'd descendants by pid — a same-shape rewrite back to a bare
+    // group kill (which script's setpgrp'd grandchild survives) must fail
+    // here.
     let source = include_str!("pty_e2e.rs");
     assert!(
         source.contains(".process_group(0)"),
@@ -535,6 +764,12 @@ fn test_pty_harness_kills_whole_group() {
     assert!(
         source.contains("killpg") && source.contains("libc::SIGKILL"),
         "teardown must SIGKILL the whole process group"
+    );
+    let needle = concat!("collect", "_descendants(child.id()");
+    assert_eq!(
+        source.matches(needle).count(),
+        2,
+        "both guard types must snapshot descendants before the group kill"
     );
 }
 

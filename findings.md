@@ -30,6 +30,16 @@
 - 通过autodream自动保存的项目的记忆文件如何加载消费
 - shadow根本没有有内置默认的各种prompt，没有精细的prompt，agent根本无法可靠工作, 你有没有仔细参考学习pi/codex/claude code的prompt
 
+## TUI界面新问题
+- tui界面无法渲染Markdown表格
+- ask模式下有些时候还是无法弹出Permission ask requested窗口，有的时候可以弹出，还是不稳定
+- 为什么ask模式下Permission ask requested有超时设定，这个设计很不合理，如果开发者没有注意到，就会超时导致执行失败，你认真看过claude code/codex/pi的相关机制吗，还是你闭门造车编的
+- 状态栏 cache的单位是什么，有没有像input, output, ctx那样有较高的可读性
+
+## 连续运行稳定性
+- agent经常工作一段时间就无故停掉，用户提示继续才会继续运行，这其中肯定你内部判断停止的逻辑有问题，不要甩锅ask模式的问题，因为停止时根本没有向用户请示相关步骤，agent loop是一个非常细致的工作，你放着那么多成熟的案例不参考，给我写了这么粗糙垃圾的半成品
+
+
 ## 实现中的发现（实时记录）
 
 ### 2026-08-24 排查结论（选中两节：ctx 0% + session 记录）

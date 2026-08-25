@@ -455,30 +455,40 @@ pub(crate) fn persist_failed_turn(
 /// matching the `run` mode's persistence symmetry (contract 065).
 /// The single normal-exit arm of the TUI lifecycle (shadow-146): flipping
 /// the SAME watch the signals and the hangup probe use releases the blocking
-/// input reader after a clean `/quit`, whose otherwise-endless poll loop
-/// used to hang the tokio runtime drop as a zombie. Called exactly once,
-/// from [`run_tui`] right after `event_loop` returns.
+/// Kernel ground truth for the torn-terminal check (shadow-166): a pty
+/// ripped out of devtmpfs reports `st_nlink == 0` while every live device
+/// node carries exactly one link. One predicate, two callers — the reader
+/// fast path and the independent watchdog must never drift apart.
+#[cfg(unix)]
+fn fd_link_broken(fd: libc::c_int) -> bool {
+    // SAFETY: zeroed scratch for a kernel-populated stat plus an fstat on
+    // a descriptor this process owns; `st` is a valid local and the
+    // pointer is passed explicitly.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &raw mut st) == 0 && st.st_nlink == 0
+    }
+}
+
 /// shadow-166 watchdog body: polls the TTY device truth every 300ms; a
 /// torn-down pty (`st_nlink == 0`) flips the shared shutdown watch for the
 /// graceful window, then hard-exits — a wedged reader stuck inside
 /// crossterm's readiness loop cannot observe the watch, and an orphaned
 /// burning process is worse than losing raw-mode restore on a deleted pts.
+/// The probe is the SAME resolution the reader task received (a duplicated
+/// `/dev/tty` description or stdin itself), never a bare fd number: a
+/// released number would be reused by unrelated opens and judged instead.
 #[cfg(unix)]
 #[allow(
     clippy::exit,
     reason = "torn-terminal last resort: the pts is unlinked so raw-mode restore has no target; termination beats an immortal burning process"
 )]
-fn spawn_torn_tty_watchdog(hangup: tokio::sync::watch::Sender<bool>) {
+fn spawn_torn_tty_watchdog(probe: ProbeFd, hangup: tokio::sync::watch::Sender<bool>) {
     std::thread::spawn(move || {
+        let fd = probe.raw();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let done = unsafe {
-                // SAFETY: fstat on this process's own fd 0; `st` is a valid local
-                // and the pointer is passed explicitly.
-                let mut st: libc::stat = std::mem::zeroed();
-                libc::fstat(0, &raw mut st) == 0 && st.st_nlink == 0
-            };
-            if done {
+            if fd_link_broken(fd) {
                 let _ = hangup.send(true);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 std::process::exit(0);
@@ -549,6 +559,20 @@ impl ProbeFd {
             Self::DevTty(file) => std::os::unix::io::AsRawFd::as_raw_fd(file),
         }
     }
+
+    /// Independent ownership of the same resolution for the watchdog thread
+    /// (shadow-166): stdin stays fd 0; `/dev/tty` gets a duplicated handle
+    /// so the description outlives whichever task drops first. `None` when
+    /// duplication fails — the caller skips the watchdog and keeps the
+    /// reader fast path as the sole remaining layer. Handing out a raw fd
+    /// NUMBER without owned backing is never acceptable: released numbers
+    /// are reused and the watchdog would judge an unrelated file.
+    fn try_dup(&self) -> Option<Self> {
+        match self {
+            Self::Stdin => Some(Self::Stdin),
+            Self::DevTty(file) => file.try_clone().ok().map(Self::DevTty),
+        }
+    }
 }
 
 /// Classifies one NON-BLOCKING tty poll for hangup (shadow-146): HUP-family
@@ -562,6 +586,16 @@ fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
         return errno != Some(libc::EINTR);
     }
     revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+/// What woke the idle select inside [`event_loop`]: a terminal event, or the
+/// completion debounce deadline that demands a loop-back so the head-of-body
+/// refresh turns the dirty flag into a menu (contract 152 revision).
+enum IdleWake {
+    /// A key / resize / paste event, or the receive timeout.
+    Event(Result<Option<Event>, tokio::time::error::Elapsed>),
+    /// The completion debounce deadline elapsed.
+    Debounce,
 }
 
 #[allow(
@@ -589,6 +623,14 @@ async fn event_loop(
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
+    // shadow-166 single resolution: the probe descriptor is decided ONCE
+    // here and shared by both defense layers — the blocking reader below
+    // receives the original, and an independently-owned duplicate feeds the
+    // torn-tty watchdog so neither layer can drift onto a different file.
+    #[cfg(unix)]
+    let probe = ProbeFd::open();
+    #[cfg(unix)]
+    let watchdog_probe = probe.as_ref().and_then(ProbeFd::try_dup);
     // A blocking reader forwards terminal events to the channel so the async
     // loop can `select!` between keys and the in-flight turn (contract 050).
     // It polls with a short timeout and exits as soon as the channel closes
@@ -598,12 +640,12 @@ async fn event_loop(
         let shutdown = shutdown_rx.clone();
         let hangup_tx = hangup_tx.clone();
         move || {
-            // The tty-lifecycle probe resolves its descriptor by crossterm's
-            // own rule (stdin when a tty, else /dev/tty): a redirected stdin
-            // can no longer split hangup detection from key consumption
-            // (shadow-146).
+            // The shared tty-lifecycle probe resolves its descriptor by
+            // crossterm's own rule (stdin when a tty, else /dev/tty): a
+            // redirected stdin can no longer split hangup detection from key
+            // consumption (shadow-146).
             #[cfg(unix)]
-            let Some(probe) = ProbeFd::open() else {
+            let Some(probe) = probe else {
                 // No controlling terminal: nothing readable can ever arrive;
                 // tear down exactly like a hangup would.
                 let _ = hangup_tx.send(true);
@@ -627,13 +669,7 @@ async fn event_loop(
                     // this loop body would never run again. Kernel ground
                     // truth beats readability lies; live tty nodes always
                     // carry one link.
-                    let torn = unsafe {
-                        // SAFETY: plain fstat on the owned probe fd; `st` is
-                        // a valid local and the pointer is passed explicitly.
-                        let mut st: libc::stat = std::mem::zeroed();
-                        libc::fstat(probe.raw(), &raw mut st) == 0 && st.st_nlink == 0
-                    };
-                    if torn {
+                    if fd_link_broken(probe.raw()) {
                         let _ = hangup_tx.send(true);
                         break;
                     }
@@ -683,12 +719,16 @@ async fn event_loop(
     });
     // shadow-166 WATCHDOG: independent of the reader task on purpose — the
     // orphaned-pty shape wedges the reader INSIDE crossterm's own readiness
-    // loop where no further probe code ever runs. Polling the device truth
-    // from a separate thread guarantees detection; after flipping the watch
-    // (graceful window) a wedged reader that still pins the runtime forces
-    // termination — a torn terminal has no state worth saving.
+    // loop where no further probe code ever runs. It watches an owned
+    // duplicate of the SAME probe resolution (never a bare fd number); if
+    // duplication failed the fast path above remains as the sole layer.
+    // After flipping the watch (graceful window) a wedged reader that still
+    // pins the runtime forces termination — a torn terminal has no state
+    // worth saving.
     #[cfg(unix)]
-    spawn_torn_tty_watchdog(hangup_tx.clone());
+    if let Some(watchdog_probe) = watchdog_probe {
+        spawn_torn_tty_watchdog(watchdog_probe, hangup_tx.clone());
+    }
     let cancel = agent.cancel_signal();
     let mut prompt = crate::editing::LineEdit::new();
     let mut router = RouterState::default();
@@ -701,10 +741,9 @@ async fn event_loop(
     // skills form the slash candidates; project files are scanned per
     // keystroke under the entry cap.
     let dispatcher = shadow_commands::CommandDispatcher::new();
-    let sources = crate::completion::build_sources(
-        &dispatcher.names().map(str::to_owned).collect::<Vec<_>>(),
-        &skills,
-    );
+    let dispatcher_names = dispatcher.names().map(str::to_owned).collect::<Vec<_>>();
+    let slash_names = completion_slash_names(&dispatcher_names);
+    let sources = crate::completion::build_sources(&slash_names, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -743,11 +782,24 @@ async fn event_loop(
         // select: a hangup while idle must break this loop within moments —
         // waiting on `rx.recv()` alone parked the process for up to an hour
         // per iteration with nobody consuming the flipped watch (shadow-145).
-        let recv = tokio::select! {
+        let idle = tokio::select! {
             () = async {
                 let _ = shutdown_rx.changed().await;
             } => {
                 return Ok(());
+            }
+            // Contract 152's quiet-period refresh needs a WAKE SOURCE: with
+            // only the receive arm below, the loop parked on rx.recv() for
+            // up to an hour after the last keystroke and the live menu never
+            // rendered (the "fuzzy matching is dead" regression). Armed ONLY
+            // while dirty, anchored on the same instant the head-of-loop
+            // check compares against.
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_key_at + std::time::Duration::from_millis(120),
+            )),
+              if completion_dirty =>
+            {
+                IdleWake::Debounce
             }
             recv = tokio::time::timeout(
                 if router.exit_pending {
@@ -756,20 +808,25 @@ async fn event_loop(
                     std::time::Duration::from_hours(1)
                 },
                 rx.recv(),
-            ) => recv,
+            ) => IdleWake::Event(recv),
         };
-        let event = match recv {
-            Ok(Some(event)) => {
-                last_key_at = std::time::Instant::now();
-                event
-            }
-            // The reader thread ended: exit the loop.
-            Ok(None) => break,
-            // Timeout: disarm the exit confirmation and keep waiting.
-            Err(_) => {
-                router.exit_pending = false;
+        let event = match idle {
+            IdleWake::Debounce => {
                 continue;
             }
+            IdleWake::Event(recv) => match recv {
+                Ok(Some(event)) => {
+                    last_key_at = std::time::Instant::now();
+                    event
+                }
+                // The reader thread ended: exit the loop.
+                Ok(None) => break,
+                // Timeout: disarm the exit confirmation and keep waiting.
+                Err(_) => {
+                    router.exit_pending = false;
+                    continue;
+                }
+            },
         };
         // Contract 142: with an open menu the navigation keys belong to
         // completion first — Up/Down move the selection, Tab applies without
@@ -1379,6 +1436,14 @@ fn approval_decision(event: &Event, dialog_open: bool) -> Option<shadow_core::to
     }
 }
 
+/// Host-handled slash names (contracts 141/142): routed verbatim by the
+/// submit routers below AND surfaced to the completion menu so every
+/// executable command is fuzzy-reachable — the dispatcher registry alone
+/// knows only its own builtins, leaving `/quit` invisible to `/q`-style
+/// prefixes.
+pub(crate) const HOST_QUIT_SLASH: &[&str] = &["exit", "quit"];
+pub(crate) const HOST_COMPACT_SLASH: &[&str] = &["compact"];
+
 /// The outcome of a submitted prompt line (contract 131): `/quit` and
 /// `/exit` exit, everything else is a prompt (the `/compact` command keeps
 /// its existing path in the loop).
@@ -1393,10 +1458,26 @@ pub enum SubmitOutcome {
 /// Classifies a submitted line as a quit command or a prompt (pure).
 #[must_use]
 pub fn classify_submit(line: &str) -> SubmitOutcome {
-    match line.trim() {
-        "/quit" | "/exit" => SubmitOutcome::Quit,
+    match line.trim().strip_prefix('/').unwrap_or("") {
+        name if HOST_QUIT_SLASH.contains(&name) => SubmitOutcome::Quit,
         _ => SubmitOutcome::Prompt,
     }
+}
+
+/// The full slash-command universe offered to the completion menu
+/// (contract 142 revision): the dispatcher registry names PLUS the
+/// host-handled names, deduped — `/quit` and `/exit` never reach the
+/// dispatcher yet must stay fuzzy-reachable from the menu. One assembly
+/// point so the event loop and its unit test cannot drift apart.
+#[must_use]
+pub fn completion_slash_names(dispatcher_names: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = dispatcher_names.to_vec();
+    for name in HOST_QUIT_SLASH.iter().chain(HOST_COMPACT_SLASH.iter()) {
+        if !names.iter().any(|known| known == name) {
+            names.push((*name).to_owned());
+        }
+    }
+    names
 }
 
 // --- Contract 141: `!` direct shell execution ---
@@ -1439,7 +1520,10 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         return SubmitRoute::Quit;
     }
     let trimmed = line.trim();
-    if trimmed == "/compact" {
+    if trimmed
+        .strip_prefix('/')
+        .is_some_and(|name| HOST_COMPACT_SLASH.contains(&name))
+    {
         return SubmitRoute::Compact;
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
@@ -1701,6 +1785,7 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use super::{HOST_COMPACT_SLASH, HOST_QUIT_SLASH, completion_slash_names};
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -1715,14 +1800,30 @@ mod tests {
 
     #[test]
     fn test_orphan_owner_kill_no_cpu_burn_structural() {
-        // P-15 closure mechanics: both defense layers must exist in the
-        // production reader/watchdog source.
+        // P-15 closure mechanics (shadow-166 revision): ONE kernel-truth
+        // predicate, both defense layers consuming it, and the watchdog's
+        // independent thread with its hard-exit fallback.
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
                 .expect("source readable");
+        // Needles are composed so this test's own text cannot self-match
+        // the source scan.
+        let def_needle = concat!("fn", " fd_link_broken");
+        let call_needle = concat!("fd_link_broken", "(");
+        assert!(
+            source.matches(def_needle).count() == 1,
+            "the nlink predicate must be defined exactly once"
+        );
+        assert_eq!(
+            // Two call sites (reader fast path + watchdog); the definition
+            // line itself does not carry call syntax.
+            source.matches(call_needle).count(),
+            3,
+            "exactly three mentions: definition + two callers"
+        );
         assert!(
             source.contains("st.st_nlink == 0"),
-            "reader fast path on torn device missing"
+            "kernel truth (unlinked device node) missing from the predicate"
         );
         assert!(
             source.contains("std::process::exit(0)"),
@@ -1732,20 +1833,50 @@ mod tests {
             source.contains("Duration::from_millis(300)"),
             "watchdog cadence missing"
         );
+        let spawn_needle = concat!("spawn_torn", "_tty_watchdog(watchdog_probe,");
+        assert!(
+            source.contains(concat!("fn", " try_dup")) && source.matches(spawn_needle).count() == 1,
+            "watchdog must receive an owned duplicate of the shared probe"
+        );
     }
 
     #[test]
     fn test_no_watchdog_outside_tui_structural() {
-        let rpc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rpc.rs"))
-            .unwrap_or_default();
-        let run = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
-            .unwrap_or_default();
-        for (name, source) in [("rpc.rs", rpc), ("run.rs", run)] {
-            assert!(
-                !source.contains("st_nlink == 0") && !source.contains("std::process::exit(0)"),
-                "watchdog leaked into non-TUI assembly: {name}"
-            );
+        // Full-directory sweep instead of a hand-picked file list: a new or
+        // renamed assembly module cannot silently escape the guard, and an
+        // unreadable file FAILS instead of vacuously passing.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&src_dir).expect("src dir readable") {
+            let path = entry.expect("dir entry readable").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            if path
+                .file_name()
+                .is_some_and(|name| name == "interactive.rs")
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
+            checked += 1;
+            for banned in [
+                "fd_link_broken",
+                "spawn_torn_tty_watchdog",
+                "std::process::exit",
+            ] {
+                assert!(
+                    !source.contains(banned),
+                    "watchdog symbol `{banned}` leaked into non-TUI assembly: {}",
+                    path.display()
+                );
+            }
         }
+        assert!(
+            checked >= 5,
+            "unexpectedly few cli sources scanned ({checked}) — directory layout drifted"
+        );
     }
 
     #[test]
@@ -1878,8 +2009,44 @@ mod tests {
         // other line stays a prompt.
         assert_eq!(classify_submit("/quit"), SubmitOutcome::Quit);
         assert_eq!(classify_submit("/exit"), SubmitOutcome::Quit);
+        assert_eq!(
+            classify_submit("/compact"),
+            SubmitOutcome::Prompt,
+            "compact keeps its host-driven path"
+        );
         assert_eq!(classify_submit("/compact"), SubmitOutcome::Prompt);
         assert_eq!(classify_submit("check the repo"), SubmitOutcome::Prompt);
+    }
+
+    #[test]
+    fn test_completion_sources_include_host_slash_commands() {
+        // Contract 142 revision: the menu universe is dispatcher registry
+        // ∪ host-handled names. `/quit` and `/exit` never reach the
+        // dispatcher, so a registry-only assembly made them invisible to
+        // every `/q`-style fuzzy prefix. Asserts through the SAME
+        // completion_slash_names path the event loop uses.
+        let names = completion_slash_names(&["status".to_owned(), "compact".to_owned()]);
+        let sources = crate::completion::build_sources(&names, &[]);
+        let labels: Vec<String> = sources
+            .slash
+            .iter()
+            .map(|(item, _)| item.label.clone())
+            .collect();
+        for name in HOST_QUIT_SLASH.iter().chain(HOST_COMPACT_SLASH.iter()) {
+            let label = format!("/{name}");
+            assert!(
+                labels.contains(&label),
+                "{label} missing from completion sources: {labels:?}"
+            );
+        }
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|label| label.as_str() == "/compact")
+                .count(),
+            1,
+            "host/dispatcher overlap must be deduped: {labels:?}"
+        );
     }
 
     #[test]

@@ -36,8 +36,12 @@ pop）；按键路径上每个字符同步执行补全 refresh（含文件系统
 <!-- lint-ack: decision-coverage — 由键位归属场景覆盖 -->
 - 补全调度：`completion::refresh` 移出按键同步路径——按键后置脏标记，刷新
   由防抖任务执行（空闲 120ms 无新按键才扫文件）；菜单已开启时导航与应用
-  不受防抖影响（ApplyTab/ApplyEnter 立即生效）
-<!-- lint-ack: observable-decision-coverage — 由 ime-instant-render 规则场景覆盖 -->
+  不受防抖影响（ApplyTab/ApplyEnter 立即生效）。2026-08-25 复审修订：防抖
+  必须绑定**调度唤醒源**——空闲等待的 select 以 `last_key_at+120ms` 为锚、
+  仅脏标记置位时武装的 sleep_until 臂唤醒循环体执行刷新；无该臂则停手后
+  循环停在事件接收上、刷新分支成死代码、实时菜单永不渲染（142 集成场景
+  test_pty_completion_menu_renders_live 钉死此面）
+<!-- lint-ack: observable-decision-coverage — 由 ime-instant-render 规则场景与 142 实时菜单集成场景覆盖 -->
 - IME 提交零丢字断言：Paste 整词经 Insert 插入后**同帧**渲染全部字符——
   132 的 bracketed paste e2e 断言从单行存在升级为「提交后首帧即含全部字符
   且无中间帧只含部分字符」
