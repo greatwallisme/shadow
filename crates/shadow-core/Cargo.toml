@@ -35,6 +35,9 @@ shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sanitize = { path = "../shadow-sanitize" }
 shadow-ssh = { path = "../shadow-ssh" }
+shadow-config = { path = "../shadow-config" }
+shadow-memory = { path = "../shadow-memory" }
+shadow-frontmatter = { path = "../shadow-frontmatter" }
 
 [lints]
 workspace = true

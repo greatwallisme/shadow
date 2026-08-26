@@ -192,7 +192,7 @@ pub fn safe_topic_name(name: &str) -> Option<String> {
 }
 
 /// The structured memory store (contract 025).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MemoryStore {
     dir: PathBuf,
 }

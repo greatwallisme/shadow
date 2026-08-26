@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use chrono::Utc;
 use serde::Deserialize;
 use shadow_config::CredentialSource;
 use shadow_core::agent::{AgentLoop, ScriptedProvider};
@@ -1178,18 +1179,70 @@ fn discover_project_context(
 ///
 /// The layer snapshot reads the registry and the working directory off the
 /// assembled loop, so the tool listing and the environment tail come from
-/// the same sources the wire's tool table and tools use (zero drift), and
-/// the date is frozen here — day granularity, no clock re-reads
-/// mid-session (the prefix-stability first law).
-pub(crate) fn apply_project_instructions(
+/// Resolves the session's memory store (contract 160): the base directory is
+/// the SAME platform global directory the instruction chain resolves against
+/// (single coordinate system), and `MemoryStore::open` sanitizes the project
+/// root into `projects/<sanitized>/memory/`.
+///
+/// Returns `Err` for INVALID `[memory]` keys — a zero cadence is a classified
+/// startup error, never a silent default (the spec pins this). `Ok(None)`
+/// means memory is disabled or the store cannot open — the session then runs
+/// with no memory layer and no auto extraction (a warning, never a startup
+/// failure: memory is an enhancement, not a dependency).
+pub(crate) fn open_memory_store(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<shadow_memory::MemoryStore>, String> {
+    let settings = shadow_config::resolve_memory_settings(config)?;
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let Some(base) = shadow_instructions::InstructionLoader::platform_global_dir() else {
+        return Ok(None);
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    match shadow_memory::MemoryStore::open(&base, &cwd) {
+        Ok(store) => Ok(Some(store)),
+        Err(error) => {
+            err_out(format!(
+                "shadow: warning: memory store unavailable ({error}); continuing without memory"
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// Renders the `<memory>` prompt layer (contract 160) over the store: the
+/// directory header line plus the `MEMORY.md` index verbatim, or empty when
+/// the store is absent or its index empty. Read ONCE here — the snapshot
+/// discipline (158/159/160) means mid-session disk writes reach the prompt
+/// next session, never this one.
+pub(crate) fn memory_layer_of(store: Option<&shadow_memory::MemoryStore>) -> String {
+    store.map_or_else(String::new, shadow_core::memory::memory_layer)
+}
+
+/// The ONE memory-aware assembly (contract 160): resolves the store, renders
+/// the index layer into the composed system prompt through the shared
+/// `_with_globals` path (global-dir discovery stays in this file — the
+/// single-discovery structural guard pins that), and hands the store back so
+/// the entry point can build its [`MemoryRecaller`] over the SAME instance.
+///
+/// # Errors
+///
+/// Returns the classified `[memory]` resolution error (invalid cadence keys
+/// are startup errors, never silent defaults).
+pub(crate) fn apply_memory_instructions(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
-) {
+) -> Result<Option<shadow_memory::MemoryStore>, String> {
+    let memory_store = open_memory_store(config)?;
+    let layer = memory_layer_of(memory_store.as_ref());
     apply_project_instructions_with_globals(
         agent,
         config,
         shadow_instructions::InstructionLoader::platform_global_dir(),
+        &layer,
     );
+    Ok(memory_store)
 }
 
 /// Renders the `<project-context>` layer for one assembly, degrading to an
@@ -1213,16 +1266,19 @@ fn project_context_layer_or_warn(
     }
 }
 
-/// Composes the session system prompt over an already-resolved layer pair
-/// (the trusted `[project] instructions` text and the rendered AGENTS.md
-/// chain). Registry, working directory and frozen date come off the loop —
-/// the same single-source composition [`apply_project_instructions_with_globals`]
+/// Composes the session system prompt over an already-resolved layer triple
+/// (the trusted `[project] instructions` text, the rendered AGENTS.md chain,
+/// and the memory index layer — contract 160's compose parameter, the ONLY
+/// channel memory content enters the system prompt through). Registry,
+/// working directory and frozen date come off the loop — the same
+/// single-source composition [`apply_project_instructions_with_globals`]
 /// freezes with and the contract-062 rebuild path recomposes with, so a
 /// rebuild can never drift from the startup shape.
 fn compose_session_prompt(
     agent: &AgentLoop,
     user_instructions: &str,
     project_context: &str,
+    memory: &str,
 ) -> String {
     // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
     // grep tool's path handling), never to an empty tail line — the model
@@ -1236,7 +1292,7 @@ fn compose_session_prompt(
     let layers = shadow_core::prompt::PromptLayers {
         user_instructions,
         project_context,
-        memory: "",
+        memory,
         skills: "",
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
@@ -1252,18 +1308,22 @@ fn compose_session_prompt(
 /// The assembly with the global instruction directory injected: production
 /// passes the platform default (`InstructionLoader::platform_global_dir`,
 /// `None` when no home directory exists), tests pass an isolated temporary
-/// directory so fixtures never read the operator's real global file.
+/// directory so fixtures never read the operator's real global file. The
+/// memory layer text is the caller-resolved render (contract 160: the entry
+/// points resolve the store once and reuse it for the recaller); an empty
+/// string omits the section entirely.
 pub(crate) fn apply_project_instructions_with_globals(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
     global_dir: Option<std::path::PathBuf>,
+    memory_layer: &str,
 ) {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
-    let prompt = compose_session_prompt(agent, &joined, &project_context);
+    let prompt = compose_session_prompt(agent, &joined, &project_context, memory_layer);
     agent.set_system_prompt(prompt);
 }
 
@@ -1379,7 +1439,28 @@ pub async fn run(
             child_boundary_from(&limits),
         );
     agent = apply_session_limits(agent, &limits);
-    apply_project_instructions(&mut agent, config.as_ref());
+    // Contract 160: resolve the memory store once (invalid `[memory]` keys
+    // fail the run here — a zero cadence is a classified startup error, never
+    // a silent default), render the index layer over it, and let the same
+    // store feed the turn-end recaller below.
+    let memory_store = match apply_memory_instructions(&mut agent, config.as_ref()) {
+        Ok(store) => store,
+        Err(e) => return fail(json, &e, 2),
+    };
+    // The recaller forks the assembled session (provider, registry, prompt
+    // prefix); `None` when memory is disabled — no store, no observer.
+    let recaller = memory_store.map(|store| {
+        let boundary = child_boundary_from(&limits);
+        shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::resolve_memory_settings(config.as_ref())
+                .expect("open_memory_store validated the same resolution"),
+            Arc::clone(&provider),
+            &agent,
+            Arc::clone(agent.registry()),
+            boundary,
+        )
+    });
     let store = session_store();
     let mut persisted = true;
     let resolved = resolve_session(
@@ -1418,6 +1499,11 @@ pub async fn run(
         Ok(events) => events,
         Err(e) => return fail_turn(json, &store, session_id.as_deref(), &agent, &e),
     };
+    // Contract 160: a successful turn feeds the auto-memory observer
+    // (fire-and-forget; the derivation itself never blocks this path).
+    if let Some(recaller) = &recaller {
+        recaller.observe(&agent, &events).await;
+    }
     // Persist the produced events to the session (append-only, one pass so a
     // long session is not re-scanned once per event).
     if let Some(sid) = &session_id
@@ -1450,11 +1536,55 @@ pub async fn run(
             events.len()
         ));
     }
+    // Contract 160 exit arm: drain in-flight extractions under the configured
+    // deadline, then run the passive dream consolidation when the operator
+    // opted in. Both ride AFTER the report — a memory write must never delay
+    // the answer's visibility.
+    if let Some(recaller) = &recaller {
+        recaller.drain(Some(&agent)).await;
+        if recaller.settings().auto_dream_on_exit {
+            run_exit_dream(recaller.store());
+        }
+    }
     ExitCode::SUCCESS
+}
+
+/// The exit-time dream consolidation (contract 160): the same deterministic
+/// four-phase pass `/dream` runs, synchronous and file-bound, AFTER the
+/// session answer is out — the exit path waits for it (bounded by the pass's
+/// own file scanning), and a busy lock is a no-op, never an exit failure.
+pub(crate) fn run_exit_dream(store: &shadow_memory::MemoryStore) {
+    match shadow_memory::DreamPass::run(store, Utc::now()) {
+        Ok(report) => {
+            err_out(format!(
+                "shadow: dream consolidated ({} topics, index {} -> {} lines)",
+                report.topics, report.index_lines_before, report.index_lines_after
+            ));
+        }
+        Err(shadow_memory::MemoryError::Locked) => {
+            err_out("shadow: dream skipped (another pass holds the lock)");
+        }
+        Err(error) => {
+            err_out(format!("shadow: warning: dream failed ({error})"));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// The hermetic two-arg assembly the 158/159 test families drive: no
+    /// store resolution, empty memory layer (fixtures must never touch the
+    /// operator's real global memory directory). Production entries call
+    /// the memory-aware helper instead.
+    fn apply_project_instructions(agent: &mut AgentLoop, config: Option<&shadow_config::Config>) {
+        super::apply_project_instructions_with_globals(
+            agent,
+            config,
+            shadow_instructions::InstructionLoader::platform_global_dir(),
+            "",
+        );
+    }
+
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -3572,7 +3702,7 @@ mod tests {
         // identity section — no agent runs on an empty system prompt.
         let (dir, _guard) = temp_dir();
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, None);
+        apply_project_instructions(&mut agent, None);
         let prompt = agent.context_manager().system_prompt();
         let prompt = prompt.as_deref().expect("prompt set with empty config");
         assert!(prompt.contains("# Shadow"));
@@ -3590,7 +3720,7 @@ mod tests {
         // this test goes red the moment that happens.
         let (dir, _guard) = temp_dir();
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, None);
+        apply_project_instructions(&mut agent, None);
         assert!(
             agent
                 .context_manager()
@@ -3608,7 +3738,7 @@ mod tests {
         // plus the structural ordering arm for the rpc entry file.
         let (dir, _guard) = temp_dir();
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, None);
+        apply_project_instructions(&mut agent, None);
         assert!(
             agent
                 .context_manager()
@@ -3632,8 +3762,10 @@ mod tests {
         let limits_pos = production
             .find("apply_session_limits")
             .unwrap_or_else(|| panic!("{entry_file} never applies session limits"));
+        // Contract 160 renamed the production assembly to the memory-aware
+        // helper (same ordering constraint, same composition path).
         let prompt_pos = production
-            .find("apply_project_instructions")
+            .find("apply_memory_instructions")
             .unwrap_or_else(|| panic!("{entry_file} never applies project instructions"));
         assert!(
             limits_pos < prompt_pos,
@@ -3658,7 +3790,7 @@ mod tests {
             .load()
             .expect("loads config");
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, Some(&config));
+        apply_project_instructions(&mut agent, Some(&config));
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let baseline_end = prompt.find("run this").expect("instructions present");
         assert!(
@@ -3688,14 +3820,14 @@ mod tests {
             .load()
             .expect("loads config");
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, Some(&untrusted));
+        apply_project_instructions(&mut agent, Some(&untrusted));
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(!prompt.contains("run this"), "untrusted text rejected");
         assert!(prompt.contains("# Shadow"), "baseline still present");
 
         // Same loop shape, no config at all: byte-identical output.
         let mut bare = wired_agent(&dir);
-        super::apply_project_instructions(&mut bare, None);
+        apply_project_instructions(&mut bare, None);
         let bare_prompt = bare.context_manager().system_prompt().expect("prompt set");
         assert_eq!(prompt, bare_prompt);
     }
@@ -3713,7 +3845,7 @@ mod tests {
             turn_timeout: None,
         };
         let mut agent = apply_session_limits(agent, &limits);
-        super::apply_project_instructions(&mut agent, None);
+        apply_project_instructions(&mut agent, None);
         agent.inject("go").expect("injects");
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3780,7 +3912,7 @@ mod tests {
             registry,
             context,
         );
-        super::apply_project_instructions(&mut agent, None);
+        apply_project_instructions(&mut agent, None);
         agent.inject("go").expect("injects");
         agent.run_turn().await.expect("turn runs");
         let requests = provider.requests.lock().expect("requests lock");
@@ -3845,9 +3977,15 @@ mod tests {
                                 let is_composition_path = call
                                     .contains(".set_system_prompt(prompt)")
                                     || call.contains(".set_system_prompt(instructions");
+                                // Contract 160's extractor fork seeds the child
+                                // with the PARENT's captured prompt verbatim
+                                // (the perfect-fork prefix — restoring, not
+                                // composing; the composition happened once at
+                                // parent assembly).
+                                let is_fork_restore = call.contains("fork.system_prompt");
                                 let is_definition = call.starts_with("pub fn set_system_prompt")
                                     || call.starts_with("fn set_system_prompt");
-                                if !is_composition_path && !is_definition {
+                                if !is_composition_path && !is_fork_restore && !is_definition {
                                     violations.push(format!("{}:{lineno}: {call}", path.display()));
                                 }
                             }
@@ -3905,7 +4043,7 @@ mod tests {
                 .expect("loads")
         };
         let mut agent = wired_agent(&dir);
-        super::apply_project_instructions(&mut agent, Some(&load()));
+        apply_project_instructions(&mut agent, Some(&load()));
         let frozen = agent
             .context_manager()
             .system_prompt()
@@ -3923,7 +4061,7 @@ mod tests {
             "mid-session disk change never re-flows into the assembled session"
         );
         // A second call on the latched loop is a no-op (session-frozen).
-        super::apply_project_instructions(&mut agent, Some(&load()));
+        apply_project_instructions(&mut agent, Some(&load()));
         assert_eq!(
             agent.context_manager().system_prompt().as_deref(),
             Some(frozen.as_str())
@@ -3971,6 +4109,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4006,6 +4145,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let positions = [
@@ -4046,6 +4186,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4081,6 +4222,7 @@ mod tests {
             &mut agent,
             Some(&untrusted),
             Some(dir.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4093,7 +4235,12 @@ mod tests {
         );
 
         let mut bare = wired_agent(&dir);
-        super::apply_project_instructions_with_globals(&mut bare, None, Some(dir.join("global")));
+        super::apply_project_instructions_with_globals(
+            &mut bare,
+            None,
+            Some(dir.join("global")),
+            "",
+        );
         let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
         assert_eq!(
             prompt, bare_prompt,
@@ -4160,6 +4307,7 @@ mod tests {
             &mut agent,
             None,
             Some(bad_root.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(prompt.contains("# Shadow"), "baseline survives the failure");
@@ -4186,6 +4334,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
+            "",
         );
         let frozen = agent
             .context_manager()
@@ -4207,7 +4356,7 @@ mod tests {
 
         let layer = super::project_context_layer_or_warn(&dir, Some(dir.join("global")), true);
         assert!(layer.contains("v2 chain guidance"), "{layer}");
-        let rebuilt = super::compose_session_prompt(&agent, "", &layer);
+        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "");
         assert!(
             !rebuilt.contains("v1 chain guidance") && rebuilt.contains("v2 chain guidance"),
             "recomposition carries only the new content"
@@ -4238,6 +4387,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let root_pos = prompt
@@ -4265,6 +4415,7 @@ mod tests {
             &mut agent,
             Some(&trusted_config(&dir)),
             None,
+            "",
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(

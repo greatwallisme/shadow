@@ -445,6 +445,18 @@ enabled = false
 # [telemetry]
 # enabled = false                  # 用量遥测
 # crash_reports = false            # 崩溃报告
+
+# ---- 跨会话记忆（合约 160：六键默认全部生效，注释形态即默认值）----
+# 记忆是纯 markdown：MEMORY.md 索引常驻系统提示词，主题文件由模型 read 消费；
+# 回合结束自动 fork 一个受限子代理（只许读项目、只许写记忆目录）沉淀新记忆；
+# /dream 手动收敛、/remember 手动补充。全部键可写在任意配置层。
+# [memory]
+# enabled = true                   # 总开关：false 时无记忆层、无自动抽取
+# auto_extract = true              # 回合末自动抽取开关（false = 只保留手动 /remember）
+# extract_every_n_turns = 1        # 每 N 个「安静收场」回合才派生一次抽取（正整数，0/负数启动报错）
+# extract_max_turns = 5            # 抽取子代理的回合帽（正整数）
+# extract_drain_timeout_secs = 60  # 退出前等待在飞抽取收尾的上限秒数（正整数）
+# auto_dream_on_exit = false       # 会话退出时自动跑一次 /dream 四阶段收敛
 "#;
 
 /// Prints the effective redacted configuration, or with `--init` writes the
@@ -719,5 +731,28 @@ mod tests {
             sample.contains("TAVILY_API_KEY") && sample.contains("BOCHA_API_KEY"),
             "example env-var names document the recommended shape"
         );
+    }
+
+    #[test]
+    fn test_example_template_documents_memory_section() {
+        // Contract 160 sample guard: the [memory] section documents the six
+        // keys of shadow-config's resolve_memory_settings one-to-one, and the
+        // sample keeps loading through ConfigLoader (the contract-134 mirror
+        // family above stays green — the section is comment-only defaults).
+        let sample = include_str!("../../../shadow.toml.example");
+        assert!(sample.contains("[memory]"), "sample documents [memory]");
+        for key in [
+            "enabled",
+            "auto_extract",
+            "extract_every_n_turns",
+            "extract_max_turns",
+            "extract_drain_timeout_secs",
+            "auto_dream_on_exit",
+        ] {
+            assert!(
+                sample.contains(key),
+                "the {key} key is documented in the memory section"
+            );
+        }
     }
 }

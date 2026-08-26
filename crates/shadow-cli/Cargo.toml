@@ -37,6 +37,8 @@ shadow-config = { path = "../shadow-config" }
 # Contract 159: the AGENTS.md chain discovery feeds the composed system
 # prompt's <project-context> layer from the shared CLI assembly helper.
 shadow-instructions = { path = "../shadow-instructions" }
+shadow-memory = { path = "../shadow-memory" }
+chrono = { workspace = true }
 shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sandbox = { path = "../shadow-sandbox" }
@@ -51,7 +53,6 @@ crossterm = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 glob = "0.3"
 axum = { workspace = true, features = ["macros"] }
 reqwest = { workspace = true }

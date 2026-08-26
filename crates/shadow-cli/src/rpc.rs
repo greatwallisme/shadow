@@ -13,6 +13,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::out;
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one-shot assembly + request loop: provider, limits, memory wiring and the exit drain read as one linear script; splitting it would hide the ordering constraints (limits before prompt, drain after the loop)"
+)]
 pub async fn run(no_approve: bool) -> ExitCode {
     let config = crate::run::load_config().ok();
     let provider = match crate::run::build_provider(None, config.as_ref()) {
@@ -78,15 +82,36 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let boundary = crate::run::child_boundary_from(&limits);
     let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            provider,
-            registry,
+            Arc::clone(&provider),
+            Arc::clone(&registry),
             &Arc::new(context),
-            crate::run::child_boundary_from(&limits),
+            boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
-    crate::run::apply_project_instructions(&mut agent, config.as_ref());
+    // Contract 160 (same memory wiring as `run` / interactive): the store
+    // resolves once, the index layer rides the composed prompt, and the
+    // recaller observes every successful `agent.run` turn.
+    let memory_store = match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
+        Ok(store) => store,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let recaller = memory_store.map(|store| {
+        shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::resolve_memory_settings(config.as_ref())
+                .expect("open_memory_store validated the same resolution"),
+            provider,
+            &agent,
+            registry,
+            boundary,
+        )
+    });
 
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
@@ -111,12 +136,29 @@ pub async fn run(no_approve: bool) -> ExitCode {
         // a notification (no `id`) is processed but never answered — both per
         // the JSON-RPC 2.0 spec (contract 052).
         let response = if line.trim_start().starts_with('[') {
-            handle_batch(&mut agent, &line).await
+            handle_batch(&mut agent, &line, recaller.as_ref()).await
         } else {
-            process_single(&mut agent, &mut lines, &mut deferred, &line).await
+            process_single(
+                &mut agent,
+                &mut lines,
+                &mut deferred,
+                &line,
+                recaller.as_ref(),
+            )
+            .await
         };
         if let Some(response) = response {
             out(response);
+        }
+    }
+    // Contract 160 exit arm (rpc): stdin EOF is the session end — drain
+    // in-flight extractions under the configured deadline, then run the
+    // opt-in dream consolidation. Both ride after the response loop, so no
+    // request ever waits on memory bookkeeping.
+    if let Some(recaller) = &recaller {
+        recaller.drain(Some(&agent)).await;
+        if recaller.settings().auto_dream_on_exit {
+            crate::run::run_exit_dream(recaller.store());
         }
     }
     ExitCode::SUCCESS
@@ -130,6 +172,7 @@ async fn process_single<R>(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
     deferred: &mut std::collections::VecDeque<String>,
     line: &str,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
 ) -> Option<String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -139,16 +182,16 @@ where
         .is_some_and(|value| value.get("id").is_none());
     if notification {
         if method_of(line) == "agent.run" {
-            handle_run_cancellable(agent, lines, deferred, line).await;
+            handle_run_cancellable(agent, lines, deferred, line, recaller).await;
         } else {
-            handle(agent, line).await;
+            handle(agent, line, recaller).await;
         }
         return None;
     }
     Some(if method_of(line) == "agent.run" {
-        handle_run_cancellable(agent, lines, deferred, line).await
+        handle_run_cancellable(agent, lines, deferred, line, recaller).await
     } else {
-        handle(agent, line).await
+        handle(agent, line, recaller).await
     })
 }
 
@@ -156,7 +199,11 @@ where
 /// processed and answered with an element-level response array; notifications
 /// inside the batch emit no entry. A malformed batch yields a single parse
 /// error response. Returns `None` when every element is a notification.
-async fn handle_batch(agent: &mut AgentLoop, line: &str) -> Option<String> {
+async fn handle_batch(
+    agent: &mut AgentLoop,
+    line: &str,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+) -> Option<String> {
     let elements: Result<Vec<Value>, _> = serde_json::from_str(line);
     let Ok(elements) = elements else {
         return Some(
@@ -173,11 +220,11 @@ async fn handle_batch(agent: &mut AgentLoop, line: &str) -> Option<String> {
         let element_line = element.to_string();
         if element.get("id").is_none() {
             // A notification within the batch is processed but not answered.
-            let _ = handle(agent, &element_line).await;
+            let _ = handle(agent, &element_line, recaller).await;
             continue;
         }
         responses.push(
-            serde_json::from_str::<Value>(&handle(agent, &element_line).await)
+            serde_json::from_str::<Value>(&handle(agent, &element_line, recaller).await)
                 .unwrap_or(Value::Null),
         );
     }
@@ -211,6 +258,7 @@ async fn handle_run_cancellable<R>(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
     deferred: &mut std::collections::VecDeque<String>,
     line: &str,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
 ) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -231,8 +279,19 @@ where
     loop {
         tokio::select! {
             result = &mut run => {
+                // The future completed: dropping it releases the mutable
+                // borrow so the recaller can observe the agent (same pattern
+                // as the interactive loop's completion arm).
+                drop(run);
                 return match result {
-                    Ok(events) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "events": events } }).to_string(),
+                    Ok(events) => {
+                        // Contract 160: a successful turn feeds the
+                        // auto-memory observer (fire-and-forget).
+                        if let Some(recaller) = recaller {
+                            recaller.observe(agent, &events).await;
+                        }
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "events": events } }).to_string()
+                    }
                     Err(shadow_core::agent::LoopError::Cancelled) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string(),
                     Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e.to_string() } }).to_string(),
                 };
@@ -254,7 +313,11 @@ where
 }
 
 /// Handles one request line, always producing a well-formed JSON-RPC response.
-async fn handle(agent: &mut AgentLoop, line: &str) -> String {
+async fn handle(
+    agent: &mut AgentLoop,
+    line: &str,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+) -> String {
     let parsed: Result<Value, serde_json::Error> = serde_json::from_str(line);
     let (id, method, params) = match parsed {
         Ok(value) => (
@@ -305,7 +368,14 @@ async fn handle(agent: &mut AgentLoop, line: &str) -> String {
                 }))
             } else {
                 match agent.run_turn().await {
-                    Ok(events) => Ok(json!({ "ok": true, "events": events })),
+                    Ok(events) => {
+                        // Contract 160: a successful turn feeds the
+                        // auto-memory observer (fire-and-forget).
+                        if let Some(recaller) = recaller {
+                            recaller.observe(agent, &events).await;
+                        }
+                        Ok(json!({ "ok": true, "events": events }))
+                    }
                     Err(shadow_core::agent::LoopError::Cancelled) => {
                         Ok(json!({ "ok": false, "interrupted": true }))
                     }
@@ -395,7 +465,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(&mut agent, "{not json"));
+            .block_on(handle(&mut agent, "{not json}", None));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32700);
     }
@@ -410,6 +480,7 @@ mod tests {
             .block_on(handle(
                 &mut agent,
                 r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                None,
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["id"], 1);
@@ -426,6 +497,7 @@ mod tests {
             .block_on(handle(
                 &mut agent,
                 r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#,
+                None,
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32000);
@@ -440,6 +512,7 @@ mod tests {
         let cancel = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+            None,
         )
         .await;
         let value: serde_json::Value =
@@ -448,6 +521,7 @@ mod tests {
         let run = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+            None,
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&run).expect("run response is JSON");
@@ -459,6 +533,7 @@ mod tests {
         let inject = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
+            None,
         )
         .await;
         let value: serde_json::Value =
@@ -476,6 +551,7 @@ mod tests {
         let reset = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.reset"}"#,
+            None,
         )
         .await;
         let value: serde_json::Value =
@@ -513,6 +589,7 @@ mod tests {
             &mut lines,
             &mut deferred,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            None,
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
@@ -536,6 +613,7 @@ mod tests {
             &mut lines,
             &mut deferred,
             r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            None,
         )
         .await;
         assert!(
@@ -553,6 +631,7 @@ mod tests {
         let response = handle_batch(
             &mut agent,
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
+            None,
         )
         .await
         .expect("batch produces a response array");

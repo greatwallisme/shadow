@@ -71,6 +71,14 @@ pub enum Builtin {
     /// (contract 066). The dispatcher routes to the host's compaction path;
     /// the command layer itself holds no compaction logic.
     Compact,
+    /// `/dream`: run the deterministic four-phase memory consolidation
+    /// (contract 160). Host-driven like `/compact` — the command layer holds
+    /// no memory logic; the host runs `DreamPass` and reports the outcome.
+    Dream,
+    /// `/remember <text>`: append one manual memory entry (contract 160).
+    /// The host writes the topic file and index line through the same
+    /// `MemoryStore` the extractor uses; missing text is a usage error.
+    Remember,
 }
 
 /// A slash-command dispatcher with built-ins and layered registrations.
@@ -87,6 +95,8 @@ impl CommandDispatcher {
         dispatcher.register("status", Command::Builtin(Builtin::Status));
         dispatcher.register("help", Command::Builtin(Builtin::Help));
         dispatcher.register("compact", Command::Builtin(Builtin::Compact));
+        dispatcher.register("dream", Command::Builtin(Builtin::Dream));
+        dispatcher.register("remember", Command::Builtin(Builtin::Remember));
         dispatcher
     }
 
@@ -173,6 +183,14 @@ impl CommandDispatcher {
             // path on seeing this builtin (contract 066).
             Builtin::Compact => CommandResult::Output(
                 "compact: session compaction triggered (contract 066)".to_owned(),
+            ),
+            // Contract 160: both memory built-ins are host-driven the same
+            // way — the host owns the MemoryStore; dispatch only routes.
+            Builtin::Dream => CommandResult::Output(
+                "dream: memory consolidation triggered (contract 160)".to_owned(),
+            ),
+            Builtin::Remember => CommandResult::Output(
+                "remember: manual memory append triggered (contract 160)".to_owned(),
             ),
         }
     }

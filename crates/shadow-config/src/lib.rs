@@ -1088,6 +1088,81 @@ fn read_non_negative_u64(config: &Config, key: &str) -> Result<Option<u64>, Stri
     }
 }
 
+/// The resolved `[memory]` auto-memory settings (contract 160): the single
+/// typed source every entry point hands to the memory recaller. Constructed
+/// ONLY by [`resolve_memory_settings`] — the structural guard pins that no
+/// production code builds this struct from literals (the user's hard rule:
+/// the cadence family never appears as hardcoded constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySettings {
+    /// Master switch for turn-end auto extraction (`auto_extract`).
+    pub auto_extract: bool,
+    /// Derive one extraction per N qualifying quiet turns
+    /// (`extract_every_n_turns`; strictly positive).
+    pub extract_every_n_turns: u64,
+    /// Turn cap for the forked extraction agent (`extract_max_turns`;
+    /// strictly positive).
+    pub extract_max_turns: u64,
+    /// Exit-drain deadline for in-flight extractions, seconds
+    /// (`extract_drain_timeout_secs`; strictly positive).
+    pub extract_drain_timeout_secs: u64,
+    /// Run one mechanical dream consolidation on session exit
+    /// (`auto_dream_on_exit`).
+    pub auto_dream_on_exit: bool,
+    /// `[memory] enabled`: the memory layer resident in the system prompt and
+    /// the `/remember` command (v1 covers recall; extraction follows it).
+    pub enabled: bool,
+}
+
+/// Resolves the `[memory]` section into the typed auto-memory settings
+/// (contract 160). The six keys are the single source for every cadence /
+/// turn-cap / drain value — production code must not carry literals for
+/// them (user's hard rule, pinned by the contract's structural guard).
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the key when a numeric key is present but
+/// not a strictly positive integer (0 / negative / wrong type) — startup
+/// fails with the classified error instead of silently falling back to a
+/// default.
+pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings, String> {
+    /// Reads one strictly positive integer under `memory.<key>`; `None` when
+    /// absent. Zero and negatives are rejected: a cadence of 0 would mean
+    /// "spawn every event loop tick" and a cap of 0 would wedge the drain.
+    fn read_strictly_positive(config: &Config, key: &str) -> Result<Option<u64>, String> {
+        match config.get(key) {
+            None => Ok(None),
+            Some(toml::Value::Integer(value)) if *value > 0 => Ok(Some(*value as u64)),
+            Some(other) => Err(format!("{key} must be a positive integer, got {other}")),
+        }
+    }
+    let Some(config) = config else {
+        return Ok(MemorySettings {
+            auto_extract: true,
+            extract_every_n_turns: 1,
+            extract_max_turns: 5,
+            extract_drain_timeout_secs: 60,
+            auto_dream_on_exit: false,
+            enabled: true,
+        });
+    };
+    Ok(MemorySettings {
+        enabled: config.get_bool("memory.enabled").unwrap_or(true),
+        auto_extract: config.get_bool("memory.auto_extract").unwrap_or(true),
+        extract_every_n_turns: read_strictly_positive(config, "memory.extract_every_n_turns")?
+            .unwrap_or(1),
+        extract_max_turns: read_strictly_positive(config, "memory.extract_max_turns")?.unwrap_or(5),
+        extract_drain_timeout_secs: read_strictly_positive(
+            config,
+            "memory.extract_drain_timeout_secs",
+        )?
+        .unwrap_or(60),
+        auto_dream_on_exit: config
+            .get_bool("memory.auto_dream_on_exit")
+            .unwrap_or(false),
+    })
+}
+
 /// Resolves the session limits from the active provider section plus the
 /// `[agent]` section (shadow-143/144/147). The caller supplies the active
 /// provider's compiled-in capability window; the config override wins when
@@ -2327,5 +2402,76 @@ mod tests {
             .expect("configured");
         assert_eq!(resolved.provider, "bocha");
         assert_eq!(resolved.base_url, "https://api.bochaai.com/v1/web-search");
+    }
+
+    #[test]
+    fn test_memory_settings_defaults_and_overrides() {
+        // Contract 160: the six-key resolution single point. No config and an
+        // empty config both yield the documented defaults.
+        let defaults = super::MemorySettings {
+            auto_extract: true,
+            extract_every_n_turns: 1,
+            extract_max_turns: 5,
+            extract_drain_timeout_secs: 60,
+            auto_dream_on_exit: false,
+            enabled: true,
+        };
+        assert_eq!(
+            super::resolve_memory_settings(None).expect("no config resolves"),
+            defaults
+        );
+        let empty = loader_with(BTreeMap::new())
+            .with_project_dir(&temp_root().0)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            super::resolve_memory_settings(Some(&empty)).expect("empty config resolves"),
+            defaults
+        );
+        // Every key overrides; booleans and integers ride the merged table.
+        let config = web_config(
+            "[memory]\nenabled = false\nauto_extract = false\nextract_every_n_turns = 3\n\
+             extract_max_turns = 2\nextract_drain_timeout_secs = 30\nauto_dream_on_exit = true\n",
+            BTreeMap::new(),
+        );
+        let resolved = super::resolve_memory_settings(Some(&config)).expect("resolves");
+        assert_eq!(
+            resolved,
+            super::MemorySettings {
+                enabled: false,
+                auto_extract: false,
+                extract_every_n_turns: 3,
+                extract_max_turns: 2,
+                extract_drain_timeout_secs: 30,
+                auto_dream_on_exit: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_invalid_every_n_turns_rejected_at_startup() {
+        // Contract 160: zero / negative cadence values are classified startup
+        // errors naming the key — never a silent fall-back to the default.
+        for (body, key) in [
+            ("extract_every_n_turns = 0", "memory.extract_every_n_turns"),
+            ("extract_every_n_turns = -3", "memory.extract_every_n_turns"),
+            ("extract_max_turns = 0", "memory.extract_max_turns"),
+            (
+                "extract_drain_timeout_secs = 0",
+                "memory.extract_drain_timeout_secs",
+            ),
+            (
+                "extract_every_n_turns = \"3\"",
+                "memory.extract_every_n_turns",
+            ),
+        ] {
+            let config = web_config(&format!("[memory]\n{body}\n"), BTreeMap::new());
+            let error = super::resolve_memory_settings(Some(&config))
+                .expect_err("non-positive memory key must fail startup");
+            assert!(
+                error.contains(key) && error.contains("positive"),
+                "error names key {key} and the rule: {error}"
+            );
+        }
     }
 }

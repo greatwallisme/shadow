@@ -58,8 +58,7 @@ Step 1 — write the memory to its own file (for example `user_role.md`,
 ---
 name: short-kebab-case-slug
 description: one-line summary used for recall relevance
-metadata:
-  type: user | feedback | project | reference
+type: user | feedback | project | reference
 ---
 
 The fact itself. For feedback/project entries follow with **Why:** and

@@ -168,7 +168,7 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode) = match build_agent(
+    let (agent, restored, mode, recaller) = match build_agent(
         resume.as_deref(),
         no_approve,
         &mut session_id,
@@ -184,7 +184,18 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     };
     let context = TermContext::detect();
     match context.mode() {
-        Mode::Tui => run_tui(context, agent, approval_gate, restored, session_id, &mode).await,
+        Mode::Tui => {
+            run_tui(
+                context,
+                agent,
+                approval_gate,
+                restored,
+                session_id,
+                &mode,
+                recaller,
+            )
+            .await
+        }
         Mode::Plain | Mode::Headless => {
             if !restored.is_empty() {
                 for event in &restored {
@@ -216,7 +227,15 @@ async fn build_agent(
     no_approve: bool,
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
-) -> Result<(AgentLoop, Vec<shadow_protocol::Event>, String), String> {
+) -> Result<
+    (
+        AgentLoop,
+        Vec<shadow_protocol::Event>,
+        String,
+        Option<shadow_core::memory::MemoryRecaller>,
+    ),
+    String,
+> {
     let config = crate::run::load_config().ok();
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let model = provider.model().to_owned();
@@ -255,15 +274,31 @@ async fn build_agent(
         provider.capability().context_window,
         config.as_ref(),
     )?;
+    let boundary = crate::run::child_boundary_from(&limits);
     let (mut agent, _wired_context) =
         shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            provider,
-            registry,
+            Arc::clone(&provider),
+            Arc::clone(&registry),
             &Arc::new(context),
-            crate::run::child_boundary_from(&limits),
+            boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
-    crate::run::apply_project_instructions(&mut agent, config.as_ref());
+    // Contract 160: resolve the memory store once, render the index layer
+    // into the composed prompt, and build the turn-end recaller over the
+    // SAME store (invalid `[memory]` keys fail the session build — the
+    // classified startup error, never a silent default).
+    let memory_store = crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    let recaller = memory_store.map(|store| {
+        shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::resolve_memory_settings(config.as_ref())
+                .expect("open_memory_store validated the same resolution"),
+            provider,
+            &agent,
+            registry,
+            boundary,
+        )
+    });
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
         agent.set_turn_counter(loaded.last_turn);
@@ -279,7 +314,7 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&loaded.events),
             summary_path.exists().then_some(summary_path),
         );
-        Ok((agent, loaded.events, mode.to_owned()))
+        Ok((agent, loaded.events, mode.to_owned(), recaller))
     } else {
         let store = crate::run::session_store();
         match store.create(&model) {
@@ -290,7 +325,7 @@ async fn build_agent(
                 ));
             }
         }
-        Ok((agent, Vec::new(), mode.to_owned()))
+        Ok((agent, Vec::new(), mode.to_owned(), recaller))
     }
 }
 
@@ -302,6 +337,7 @@ async fn run_tui(
     restored: Vec<shadow_protocol::Event>,
     session_id: Option<String>,
     mode: &str,
+    recaller: Option<shadow_core::memory::MemoryRecaller>,
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
@@ -368,6 +404,7 @@ async fn run_tui(
         mode,
         &branch,
         skills,
+        recaller.as_ref(),
     )
     .await;
     // The ONE normal-exit arm (shadow-146): every `UiAction::Exit` return
@@ -377,6 +414,16 @@ async fn run_tui(
     // zombie after every clean quit.
     request_reader_shutdown(&exit_flip_tx);
     let _ = guard.restore();
+    // Contract 160 exit arm (interactive): drain in-flight extractions and
+    // run the opt-in dream consolidation AFTER the terminal is restored —
+    // memory bookkeeping must never hold the operator's screen hostage, and
+    // the single funnel here covers every event_loop exit path.
+    if let Some(recaller) = &recaller {
+        recaller.drain(Some(&agent)).await;
+        if recaller.settings().auto_dream_on_exit {
+            crate::run::run_exit_dream(recaller.store());
+        }
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -396,6 +443,87 @@ async fn run_tui(
 pub(crate) struct CompactOutcome {
     pub events: Vec<shadow_protocol::Event>,
     pub session_id: Option<String>,
+}
+
+/// Runs the `/dream` path for the interactive session (contract 160): the
+/// deterministic four-phase pass on the blocking pool (pure file IO — the
+/// event loop never blocks on it), the `DreamReport` rendered as the timeline
+/// notice. A held consolidate-lock is a busy notice, never an error; a
+/// missing store (memory disabled) reports the same. Unit-testable so the
+/// terminal-bound event loop is not the only driver.
+pub(crate) async fn run_dream_command(
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+) -> String {
+    let Some(recaller) = recaller else {
+        return "dream: memory is disabled ([memory] enabled = false)".to_owned();
+    };
+    let store = recaller.store().clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        shadow_memory::DreamPass::run(&store, chrono::Utc::now())
+    })
+    .await;
+    match outcome {
+        Ok(Ok(report)) => format!(
+            "dream: consolidated {} topics (index {} -> {} lines)",
+            report.topics, report.index_lines_before, report.index_lines_after
+        ),
+        Ok(Err(shadow_memory::MemoryError::Locked)) => {
+            "dream: busy (another consolidation holds the lock)".to_owned()
+        }
+        Ok(Err(error)) => format!("dream: failed ({error})"),
+        Err(error) => format!("dream: failed ({error})"),
+    }
+}
+
+/// Runs the `/remember <text>` path for the interactive session (contract
+/// 160): one manual entry (type=project) through the SAME `MemoryStore::append`
+/// the extractor's writes land in — topic file plus capped index line in one
+/// call. The topic slug is the text's first words (validated by
+/// `safe_topic_name`), the description its first line; the full text is the
+/// body. Empty text is a usage error reported by the caller; the write
+/// reaches the prompt NEXT session (snapshot discipline).
+pub(crate) fn run_remember_command(
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    text: &str,
+) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "usage: /remember <text>".to_owned();
+    }
+    let Some(recaller) = recaller else {
+        return "remember: memory is disabled ([memory] enabled = false)".to_owned();
+    };
+    let description: String = trimmed
+        .lines()
+        .next()
+        .unwrap_or(trimmed)
+        .chars()
+        .take(80)
+        .collect();
+    let slug_source: String = trimmed
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("-");
+    let name = shadow_memory::safe_topic_name(&slug_source)
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| "remembered".to_owned());
+    // A same-slug rerun overwrites the topic file deterministically (the
+    // remember command's append semantics mirror the extractor's update
+    // step), so no disambiguation counter is needed.
+    let entry = shadow_memory::MemoryEntry {
+        name,
+        description,
+        kind: shadow_memory::MemoryType::Project,
+        body: trimmed.to_owned(),
+    };
+    match recaller.store().append(&entry) {
+        Ok(()) => format!(
+            "remember: saved {} (visible in the next session's memory layer)",
+            entry.name
+        ),
+        Err(error) => format!("remember: failed ({error})"),
+    }
 }
 
 /// Runs the `/compact` path for the interactive session (contract 066): one
@@ -657,7 +785,7 @@ enum IdleWake {
 )]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch, skills) into one select loop; grouping them would hide the wiring"
+    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch, skills, memory recaller) into one select loop; grouping them would hide the wiring"
 )]
 async fn event_loop(
     terminal: std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>>,
@@ -672,6 +800,7 @@ async fn event_loop(
     mode: &str,
     branch: &str,
     skills: Vec<shadow_skills::Skill>,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
 ) -> std::io::Result<()> {
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
@@ -996,6 +1125,28 @@ async fn event_loop(
                         }
                         continue;
                     }
+                    // Contract 160: `/dream` runs the deterministic four-phase
+                    // consolidation on the blocking pool (file IO) and
+                    // reports the outcome on the timeline — never a provider
+                    // round, never a prompt mutation.
+                    SubmitRoute::Dream => {
+                        let report = run_dream_command(recaller).await;
+                        model.info_notice(report);
+                        continue;
+                    }
+                    // Contract 160: `/remember <text>` appends one manual
+                    // entry through the SAME store the extractor writes;
+                    // the write reaches the prompt next session (snapshot
+                    // discipline), never mid-session.
+                    SubmitRoute::Remember(text) => {
+                        let report = run_remember_command(recaller, &text);
+                        if text.trim().is_empty() {
+                            model.apply(transient_error_event("command", &report));
+                        } else {
+                            model.info_notice(report);
+                        }
+                        continue;
+                    }
                     // Contract 142: every other slash line dispatches through
                     // the command registry — built-ins, markdown and Lua
                     // commands finally serve the interactive loop. Output
@@ -1217,6 +1368,12 @@ async fn event_loop(
                                         && let Err(e) = store.append_batch(sid, &events)
                                     {
                                         err_out(format!("shadow: warning: failed to persist turn: {e}"));
+                                    }
+                                    // Contract 160: a successful turn feeds the
+                                    // auto-memory observer (fire-and-forget —
+                                    // the derivation never blocks the loop).
+                                    if let Some(recaller) = recaller {
+                                        recaller.observe(agent, &events).await;
                                     }
                                     events
                                 }
@@ -1556,6 +1713,15 @@ pub enum SubmitRoute {
     Quit,
     /// The compaction command (host-driven path, contract 066).
     Compact,
+    /// The dream command (host-driven memory consolidation, contract 160).
+    Dream,
+    /// The remember command with its text body (host-driven manual memory
+    /// append, contract 160); empty text is a usage error at the host arm.
+    Remember(
+        /// The text after `/remember` (may be empty — the host reports the
+        /// usage error).
+        String,
+    ),
     /// A direct shell exec; `excluded` is the `!!` variant whose output never
     /// enters the model context.
     Bang {
@@ -1573,10 +1739,11 @@ pub enum SubmitRoute {
     Prompt,
 }
 
-/// Routes one submitted line (contracts 141/142). The quit classification
-/// wins first so `/quit` is never reinterpreted; `/compact` comes before the
-/// generic slash arm so it keeps its host path; the `!!` prefix must be
-/// tested before `!` or every excluded run would lose its marker.
+/// Routes one submitted line (contracts 141/142/160). The quit classification
+/// wins first so `/quit` is never reinterpreted; `/compact` and the memory
+/// pair come before the generic slash arm so they keep their host paths; the
+/// `!!` prefix must be tested before `!` or every excluded run would lose its
+/// marker.
 #[must_use]
 pub fn route_submit(line: &str) -> SubmitRoute {
     if matches!(classify_submit(line), SubmitOutcome::Quit) {
@@ -1588,6 +1755,18 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         .is_some_and(|name| HOST_COMPACT_SLASH.contains(&name))
     {
         return SubmitRoute::Compact;
+    }
+    if let Some(rest) = trimmed.strip_prefix("/dream") {
+        // `/dream` takes no arguments; anything after it (beyond whitespace)
+        // still routes to Dream so the host can report the usage shape.
+        let _ = rest;
+        return SubmitRoute::Dream;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/remember")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return SubmitRoute::Remember(rest.trim().to_owned());
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -4874,6 +5053,293 @@ mod tests {
                 assert_eq!(exit_code, None);
             }
             other => panic!("expected BashExec, got {other:?}"),
+        }
+    }
+
+    // --- Contract 160: /dream and /remember host commands ---
+
+    fn memory_recaller(tag: &str) -> shadow_core::memory::MemoryRecaller {
+        let dir = std::env::temp_dir().join(format!("shadow-dream-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let store =
+            shadow_memory::MemoryStore::open(&dir, std::path::Path::new("/root/project/shadow"))
+                .expect("store opens");
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "quiet".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), dir));
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn shadow_provider::Provider>,
+            Arc::clone(&registry),
+            context,
+        );
+        shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::MemorySettings {
+                auto_extract: true,
+                extract_every_n_turns: 1,
+                extract_max_turns: 5,
+                extract_drain_timeout_secs: 60,
+                auto_dream_on_exit: false,
+                enabled: true,
+            },
+            provider,
+            &agent,
+            registry,
+            shadow_core::subagent::ChildBoundary::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_dream_command_runs_consolidation_and_reports() {
+        // Contract 160 critical: /dream runs the four-phase pass and reports
+        // the outcome; a store seeded with duplicates is consolidated (the
+        // index is rewritten from the deduplicated topic set).
+        let recaller = memory_recaller("runs");
+        for round in 0..3 {
+            recaller
+                .store()
+                .append(&shadow_memory::MemoryEntry {
+                    name: format!("dup-topic-{round}"),
+                    description: format!("round {round}"),
+                    kind: shadow_memory::MemoryType::Project,
+                    body: format!("body {round}"),
+                })
+                .expect("append");
+        }
+        let report = super::run_dream_command(Some(&recaller)).await;
+        assert!(
+            report.contains("dream: consolidated"),
+            "the report names the consolidation: {report}"
+        );
+        let index = recaller.store().read_index();
+        assert_eq!(index.len(), 3, "every surviving topic has one line");
+        assert!(
+            recaller.store().topic_files().len() == 3,
+            "topic files persist through the rewrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dream_busy_under_lock() {
+        // A held consolidate-lock returns the busy notice, leaves the store
+        // intact, and a retry after release succeeds.
+        let recaller = memory_recaller("busy");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "locked-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let before = recaller.store().read_index();
+        // Hold the lock with a FRESH timestamp (the pass treats a >1h-old
+        // lock as stale and breaks it).
+        std::fs::write(
+            recaller.store().lock_path(),
+            chrono::Utc::now().to_rfc3339(),
+        )
+        .expect("lock writes");
+        let busy = super::run_dream_command(Some(&recaller)).await;
+        assert!(
+            busy.contains("busy"),
+            "the held lock yields the busy notice: {busy}"
+        );
+        assert_eq!(
+            recaller.store().read_index(),
+            before,
+            "the store is untouched under the busy return"
+        );
+        std::fs::remove_file(recaller.store().lock_path()).expect("lock releases");
+        let ok = super::run_dream_command(Some(&recaller)).await;
+        assert!(
+            ok.contains("dream: consolidated"),
+            "after release the pass runs: {ok}"
+        );
+    }
+
+    #[test]
+    fn test_auto_dream_on_exit_runs_passive_consolidation() {
+        // The exit arm calls run_exit_dream only under the settings guard:
+        // the same single entry /dream uses (structural pin on all three
+        // entry files), and the pass itself is exercised end-to-end.
+        let recaller = memory_recaller("exit");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "exit-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "yesterday".to_owned(),
+            })
+            .expect("append");
+        crate::run::run_exit_dream(recaller.store());
+        let index = recaller.store().read_index();
+        assert_eq!(index.len(), 1, "the passive pass consolidated the store");
+        // The three entry points guard the exit dream behind the resolved
+        // settings — a false setting means zero executions.
+        for entry in ["run.rs", "interactive.rs", "rpc.rs"] {
+            let source = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src")
+                    .join(entry),
+            )
+            .expect("entry readable");
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                production.contains("auto_dream_on_exit"),
+                "{entry} guards the exit dream behind the settings switch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_remember_command_writes_and_next_session_injects() {
+        // /remember writes one topic file plus its index line; the NEXT
+        // session's memory layer (a fresh render over the same store) carries
+        // the line, and the composed prompt contains it.
+        let recaller = memory_recaller("remember");
+        let report = super::run_remember_command(Some(&recaller), "prefers uv for python work");
+        assert!(report.contains("remember: saved"), "saved: {report}");
+        let index = recaller.store().read_index();
+        assert_eq!(index.len(), 1, "one index line");
+        assert!(
+            index[0].contains("prefers-uv-for"),
+            "the slug derives from the first words: {}",
+            index[0]
+        );
+        assert!(
+            recaller.store().topic_files().iter().any(|p| p
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy() == "prefers-uv-for")),
+            "the topic file lands"
+        );
+        // Next-session shape: a fresh layer render over the store.
+        let layer = shadow_core::memory::memory_layer(recaller.store());
+        assert!(
+            layer.contains("prefers-uv-for"),
+            "the next session's layer carries the line: {layer}"
+        );
+        assert!(
+            layer.starts_with("Memory directory: "),
+            "the header line leads"
+        );
+    }
+
+    #[test]
+    fn test_remember_without_text_fails_usage() {
+        // Empty text yields the usage error and zero writes.
+        let recaller = memory_recaller("usage");
+        let report = super::run_remember_command(Some(&recaller), "   ");
+        assert!(
+            report.contains("usage"),
+            "the usage error names the shape: {report}"
+        );
+        assert!(
+            recaller.store().topic_files().is_empty(),
+            "zero topic files on the usage error"
+        );
+        assert!(recaller.store().read_index().is_empty());
+    }
+
+    #[test]
+    fn test_memory_only_via_compose_layer_structural() {
+        // Contract 160 single-channel guard: memory content enters the
+        // system prompt ONLY through the compose parameter. The cli's single
+        // PromptLayers construction must pass the threaded memory argument
+        // (never a literal), and no other production site builds the layer
+        // into a prompt by string concatenation.
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let run_source =
+            std::fs::read_to_string(manifest.join("src").join("run.rs")).expect("run readable");
+        let production = run_source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&run_source);
+        let constructions = production.matches("PromptLayers {").count();
+        assert_eq!(
+            constructions, 1,
+            "exactly one PromptLayers construction in production run.rs"
+        );
+        assert!(
+            production.contains("memory,"),
+            "the construction threads the memory parameter"
+        );
+        // No production file formats a memory layer into a prompt outside
+        // the composer: the marker header appears only in shadow-core's
+        // memory module.
+        for entry in ["run.rs", "interactive.rs", "rpc.rs"] {
+            let source =
+                std::fs::read_to_string(manifest.join("src").join(entry)).expect("entry readable");
+            let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                !prod.contains("Memory directory: "),
+                "{entry} never hand-formats the memory layer header"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_hardcoded_cadence_constants_structural() {
+        // The cadence family resolves from [memory] keys ONLY: no production
+        // code outside shadow-config constructs a MemorySettings literal or
+        // assigns the six fields directly (tests and the config resolver are
+        // the sanctioned constructors).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest.ancestors().nth(1).expect("crates root");
+        for crate_name in ["shadow-core", "shadow-cli"] {
+            let src = crates_root.join(crate_name).join("src");
+            let mut stack = vec![src];
+            while let Some(current) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&current) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs")
+                        // Separate test-module files (memory/tests.rs and the
+                        // like) are #[cfg(test)] bodies by inclusion; the
+                        // in-file split cannot see that, so skip by name.
+                        && path.file_stem().is_some_and(|stem| stem != "tests")
+                    {
+                        let Ok(source) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                        // A struct LITERAL, not a fn signature returning the
+                        // type (`fn settings(&self) -> &MemorySettings {`).
+                        let literal = production.lines().any(|line| {
+                            line.contains("MemorySettings {")
+                                && !line.contains("fn ")
+                                && !line.contains('&')
+                        });
+                        assert!(
+                            !literal,
+                            "{} constructs a MemorySettings literal outside the config resolver",
+                            path.display()
+                        );
+                        for field in [
+                            "extract_every_n_turns:",
+                            "extract_max_turns:",
+                            "extract_drain_timeout_secs:",
+                        ] {
+                            assert!(
+                                !production.contains(field),
+                                "{} assigns {field} outside the config resolver",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
