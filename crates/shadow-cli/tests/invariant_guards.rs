@@ -72,6 +72,14 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
+    // --- shadow-158: the baseline accessor is consumed by the guard tests
+    // (static-compilation guard parses its text; asset/copy equality guard
+    // byte-compares it against specs/assets). Production composes through
+    // BaselineSource::Bundled, which reads the same constant directly.
+    (
+        "baseline_text",
+        "shadow-158 guard-surface accessor: production composes via BaselineSource::Bundled; the static-compilation and asset-equality guards are the consumers",
+    ),
     // --- AgentLoop builder / control-surface methods exposed for embedders
     // (the SDK AgentHarness is the in-tree consumer of the loop's driving
     // surface; these knobs complete that surface and are exercised by tests).
@@ -751,7 +759,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        33,
+        34,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

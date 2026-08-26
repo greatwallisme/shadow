@@ -360,6 +360,23 @@ impl AgentLoop {
         &self.context_manager
     }
 
+    /// The tool registry this session runs with (contract 158): the shared
+    /// assembly composes the system prompt's tool listing from the same
+    /// registry the wire's tool table serializes, so the prompt and the
+    /// table cannot drift.
+    #[must_use]
+    pub fn registry(&self) -> &Arc<ToolRegistry> {
+        &self.registry
+    }
+
+    /// The session's tool context (contract 158): the shared assembly reads
+    /// the frozen working directory for the prompt's environment tail from
+    /// the same context the tools execute against.
+    #[must_use]
+    pub fn tool_context(&self) -> &Arc<ToolContext> {
+        &self.context
+    }
+
     /// Freezes the session system prompt (contract 005). The CLI wires trusted
     /// project instructions here (contract 042); a second call is a no-op once
     /// the prompt is latched.

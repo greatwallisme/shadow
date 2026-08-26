@@ -1136,19 +1136,63 @@ fn resolve_session(
     }
 }
 
-/// Seeds the agent's system prompt with a trusted project's instruction lines
-/// (contract 042): the production consumer of `project_instructions()`, shared
-/// by `run` and `rpc`. Untrusted projects expose no instructions, so nothing
-/// is set.
+/// Assembles the session system prompt through the single composition
+/// point (contract 158): the compiled-in baseline is ALWAYS present — a
+/// trusted project's instruction lines ride the `<user-instructions>`
+/// layer over it, never replacing it. Untrusted projects contribute no
+/// instructions (the 042 trust gate stays upstream in
+/// [`shadow_config::Config::project_instructions`]), and the composed
+/// output is byte-identical to the no-instructions assembly. Shared by
+/// `run` / interactive / rpc — the shared caller of the three entries.
+///
+/// The layer snapshot reads the registry and the working directory off the
+/// assembled loop, so the tool listing and the environment tail come from
+/// the same sources the wire's tool table and tools use (zero drift), and
+/// the date is frozen here — day granularity, no clock re-reads
+/// mid-session (the prefix-stability first law).
 pub(crate) fn apply_project_instructions(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
 ) {
-    if let Some(instructions) = config.map(shadow_config::Config::project_instructions)
-        && !instructions.is_empty()
-    {
-        agent.set_system_prompt(instructions.join("\n"));
-    }
+    let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
+    let joined = instructions.join("\n");
+    let cwd = agent
+        .tool_context()
+        .cwd
+        .to_str()
+        .unwrap_or_default()
+        .to_owned();
+    let tools: Vec<(String, String)> = agent
+        .registry()
+        .names()
+        .map(|name| {
+            let definition = agent
+                .registry()
+                .get(name)
+                .expect("registered tool has definition")
+                .definition();
+            (definition.name.clone(), definition.description.clone())
+        })
+        .collect();
+    let tool_refs: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|(name, usage)| (name.as_str(), usage.as_str()))
+        .collect();
+    let layers = shadow_core::prompt::PromptLayers {
+        user_instructions: &joined,
+        project_context: "",
+        memory: "",
+        skills: "",
+        cwd: &cwd,
+        date: agent.context_manager().current_date().date_naive(),
+    };
+    let prompt = shadow_core::prompt::compose_system_prompt(
+        shadow_core::prompt::BaselineSource::Bundled,
+        &layers,
+        &tool_refs,
+    )
+    .expect("baseline asset contains the tools marker exactly once");
+    agent.set_system_prompt(prompt);
 }
 
 /// Persists the terminal events of a failed turn, so the prompt already
@@ -3430,6 +3474,358 @@ mod tests {
                 }
             ),
             "key_path type error: {err}"
+        );
+    }
+
+    // --- shadow-158: default system-prompt baseline + entry wiring ---
+
+    /// An agent wired exactly like the `run` entry: builtin registry, a
+    /// scripted provider and a ToolContext rooted at `cwd` — the minimum
+    /// the shared assembly reads (registry, tool context, context manager).
+    fn wired_agent(cwd: &Path) -> AgentLoop {
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
+            "wired",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.to_owned(), std::env::temp_dir()));
+        AgentLoop::new(provider, registry, context)
+    }
+
+    #[test]
+    fn test_run_entry_seeds_default_prompt() {
+        // Empty config: the composed prompt still carries the baseline
+        // identity section — no agent runs on an empty system prompt.
+        let (dir, _guard) = temp_dir();
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, None);
+        let prompt = agent.context_manager().system_prompt();
+        let prompt = prompt.as_deref().expect("prompt set with empty config");
+        assert!(prompt.contains("# Shadow"));
+        assert!(prompt.contains("## Working principles"));
+    }
+
+    #[test]
+    fn test_interactive_entry_seeds_default_prompt() {
+        // The interactive entry calls the same shared assembly
+        // (interactive.rs -> crate::run::apply_project_instructions); this
+        // guards that the assembly itself seeds the baseline for a loop
+        // built exactly like build_agent builds it.
+        let (dir, _guard) = temp_dir();
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, None);
+        assert!(
+            agent
+                .context_manager()
+                .system_prompt()
+                .is_some_and(|prompt| prompt.contains("# Shadow")),
+            "interactive-shaped assembly carries the baseline"
+        );
+    }
+
+    #[test]
+    fn test_rpc_entry_seeds_default_prompt() {
+        // The rpc entry calls the same shared assembly (rpc.rs ->
+        // crate::run::apply_project_instructions); same guard shape.
+        let (dir, _guard) = temp_dir();
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, None);
+        assert!(
+            agent
+                .context_manager()
+                .system_prompt()
+                .is_some_and(|prompt| prompt.contains("# Shadow")),
+            "rpc-shaped assembly carries the baseline"
+        );
+    }
+
+    #[test]
+    fn test_config_instructions_appended_after_baseline() {
+        // Trusted project instructions ride the <user-instructions> layer
+        // OVER the baseline — never replacing it.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[project]\ninstructions = [\"run this\"]\n",
+        )
+        .expect("writes config");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads config");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, Some(&config));
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        let baseline_end = prompt.find("run this").expect("instructions present");
+        assert!(
+            prompt.find("# Shadow").expect("baseline present") < baseline_end,
+            "instructions land after the baseline"
+        );
+        assert!(
+            prompt.contains("<user-instructions>\nrun this\n</user-instructions>"),
+            "config layer wrapped in its markers"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_config_instructions_stripped_in_compose() {
+        // Untrusted project: the instruction text never enters the composed
+        // prompt and the output is byte-identical to the no-instructions
+        // assembly (the 042 trust gate holds through the new path).
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[project]\ninstructions = [\"run this\"]\n",
+        )
+        .expect("writes config");
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads config");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, Some(&untrusted));
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(!prompt.contains("run this"), "untrusted text rejected");
+        assert!(prompt.contains("# Shadow"), "baseline still present");
+
+        // Same loop shape, no config at all: byte-identical output.
+        let mut bare = wired_agent(&dir);
+        super::apply_project_instructions(&mut bare, None);
+        let bare_prompt = bare.context_manager().system_prompt().expect("prompt set");
+        assert_eq!(prompt, bare_prompt);
+    }
+
+    #[test]
+    fn test_compose_assembly_before_prompt_seeding() {
+        // The assembly point sits before prompt seeding: driving the first
+        // turn already sends the composed system prompt (and the window
+        // rebuild in apply_session_limits never wipes it — 143/147 order).
+        let (dir, _guard) = temp_dir();
+        let agent = wired_agent(&dir);
+        let limits = shadow_config::SessionLimits {
+            context_window: 128_000,
+            max_output_tokens: None,
+            turn_timeout: None,
+        };
+        let mut agent = apply_session_limits(agent, &limits);
+        super::apply_project_instructions(&mut agent, None);
+        agent.inject("go").expect("injects");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds")
+            .block_on(agent.run_turn())
+            .expect("turn runs");
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt survives the window rebuild");
+        assert!(prompt.contains("# Shadow"));
+    }
+
+    #[tokio::test]
+    async fn test_first_request_system_field_starts_with_baseline() {
+        // End-to-end wire evidence: the first request's opening message is
+        // the full baseline asset (tool listing already expanded), not just
+        // an in-memory assertion.
+        #[derive(Debug)]
+        struct CapturingProvider {
+            requests: std::sync::Mutex<Vec<Vec<shadow_provider::ChatMessage>>>,
+        }
+        impl shadow_provider::Provider for CapturingProvider {
+            fn capability(&self) -> &shadow_provider::ProviderCapability {
+                static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                    std::sync::OnceLock::new();
+                CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+            }
+            fn model(&self) -> &'static str {
+                "capture"
+            }
+            fn name(&self) -> &'static str {
+                "capturing"
+            }
+            fn stream_chat(
+                &self,
+                request: shadow_provider::ChatRequest,
+            ) -> futures::future::BoxFuture<
+                '_,
+                Result<shadow_provider::Streaming, shadow_provider::ProviderError>,
+            > {
+                self.requests
+                    .lock()
+                    .expect("requests lock")
+                    .push(request.messages);
+                let chunks = vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok".to_owned(),
+                }];
+                Box::pin(async move {
+                    Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)))
+                        as shadow_provider::Streaming)
+                })
+            }
+        }
+        let (dir, _guard) = temp_dir();
+        let provider = Arc::new(CapturingProvider {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.clone(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn shadow_provider::Provider>,
+            registry,
+            context,
+        );
+        super::apply_project_instructions(&mut agent, None);
+        agent.inject("go").expect("injects");
+        agent.run_turn().await.expect("turn runs");
+        let requests = provider.requests.lock().expect("requests lock");
+        let first = requests.first().expect("first request captured");
+        let system = first.first().expect("system message at index 0");
+        assert_eq!(system.role, "system");
+        let system_content = system.content.as_deref().expect("system content");
+        let baseline = shadow_core::prompt::baseline_text();
+        // The full baseline with the listing substituted: everything before
+        // the tools marker opens the system field, everything after it
+        // (working principles through the precedence section) is present,
+        // and no literal marker survives.
+        let (before_marker, after_marker) = baseline
+            .split_once("{{TOOLS}}")
+            .expect("baseline carries the tools marker");
+        assert!(
+            system_content.starts_with(before_marker),
+            "first request opens with the baseline head"
+        );
+        assert!(
+            system_content.contains(after_marker.trim_start()),
+            "first request carries the baseline tail after the listing"
+        );
+        assert!(
+            system_content.contains("- read: "),
+            "expanded tool listing present in the wire system field"
+        );
+        assert!(
+            !system_content.contains("{{TOOLS}}"),
+            "no literal tools marker on the wire"
+        );
+    }
+
+    #[test]
+    fn test_no_bare_set_system_prompt_assembly_structural() {
+        // Structural guard: production `set_system_prompt` calls in the CLI
+        // must come only from the composition path — a bare-string startup
+        // assembly cannot reappear.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
+        let mut violations: Vec<String> = Vec::new();
+        let crates = ["shadow-core", "shadow-cli"];
+        for crate_name in crates {
+            let src = crates_root.join(crate_name).join("src");
+            let mut stack = vec![src];
+            while let Some(current) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&current) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let Ok(source) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                        for (lineno, line) in production.lines().enumerate() {
+                            if line.contains("set_system_prompt(") {
+                                let call = line.trim();
+                                let is_composition_path = call
+                                    .contains(".set_system_prompt(prompt)")
+                                    || call.contains(".set_system_prompt(instructions");
+                                let is_definition = call.starts_with("pub fn set_system_prompt")
+                                    || call.starts_with("fn set_system_prompt");
+                                if !is_composition_path && !is_definition {
+                                    violations.push(format!("{}:{lineno}: {call}", path.display()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "production set_system_prompt calls outside the composition path:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_baseline_asset_matches_compiled_copy_structural() {
+        // Asset guard: specs/assets/shadow-158-baseline.md and the crate's
+        // compiled copy are byte-identical (no drift between the reviewed
+        // asset and the shipped baseline).
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
+        let asset = crates_root
+            .join("..")
+            .join("specs")
+            .join("assets")
+            .join("shadow-158-baseline.md");
+        let asset_bytes = std::fs::read(&asset)
+            .unwrap_or_else(|e| panic!("asset readable at {}: {e}", asset.display()));
+        let compiled = shadow_core::prompt::baseline_text().as_bytes();
+        assert_eq!(
+            asset_bytes, compiled,
+            "specs/assets baseline and compiled copy must stay byte-identical"
+        );
+    }
+
+    #[test]
+    fn test_prefix_layers_snapshot_no_mid_session_reload() {
+        // Snapshot discipline: the assembly reads the registry/config once;
+        // later disk changes never flow back into the already-assembled
+        // session. Re-assembling from a CHANGED config into the same loop is
+        // a no-op (the prompt latches), and the assembled bytes are stable
+        // across repeated composition with unchanged inputs.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[project]\ninstructions = [\"v1\"]\n",
+        )
+        .expect("writes config");
+        let load = || {
+            shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_project_dir(&dir)
+                .with_project_trust(true)
+                .load()
+                .expect("loads")
+        };
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions(&mut agent, Some(&load()));
+        let frozen = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt latched");
+        // Disk changes mid-session (the instructions file on disk).
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[project]\ninstructions = [\"v2 mid-session edit\"]\n",
+        )
+        .expect("rewrites config");
+        // The assembled session keeps its frozen prompt byte-for-byte.
+        assert_eq!(
+            agent.context_manager().system_prompt().as_deref(),
+            Some(frozen.as_str()),
+            "mid-session disk change never re-flows into the assembled session"
+        );
+        // A second call on the latched loop is a no-op (session-frozen).
+        super::apply_project_instructions(&mut agent, Some(&load()));
+        assert_eq!(
+            agent.context_manager().system_prompt().as_deref(),
+            Some(frozen.as_str())
         );
     }
 }
