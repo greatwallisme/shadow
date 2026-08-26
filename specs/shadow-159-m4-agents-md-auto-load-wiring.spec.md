@@ -23,8 +23,22 @@ instructions` 配置字符串。本合约把该库接入 158 的组合函数 AGE
 
 - 装配期单点发现：三入口共用一个 CLI 装配助手执行
   `InstructionLoader::new(cwd, platform_global_dir(), trusted).discover()`，
-  结果渲染为 AGENTS.md 层文本传入 compose_system_prompt；trusted 取自配置
-  信任门控既有语义（008），不新增信任判定
+  发现范围为 git root→cwd 链上的三层文档（Global/Project/Workspace），
+  **不向下扫描 cwd 子目录**——模块级（子目录）指令文件由 lazy 尾部通道
+  合约（172）承载，本合约只管链上 eager 注入；结果渲染为 AGENTS.md 层
+  文本传入 compose_system_prompt；trusted 取自配置信任门控既有语义
+  （008），不新增信任判定
+- 注入通道选型（三家对照定案，doc/reference/prompt-mechanisms-comparison.md
+  §2/§7 证据）：本层进 system 组合层（pi 形——/root/project/reference/pi/
+  packages/coding-agent/src/core/system-prompt.ts `<project_context>` 同型）。
+  claude-code 与 codex 均放 user 消息位（CC `prependUserContext` 的
+  `<system-reminder>` 元消息 + 免责句；codex `# AGENTS.md instructions` +
+  `<INSTRUCTIONS>` fragment），三者都在稳定前缀内、缓存 profile 相同——
+  选 pi 形的理由是**可维护性**（单源组合函数+fingerprint 归因），不是缓存。
+  codex 的 REPLACEMENT_NOTICE 增量更新通道（AGENTS.md 变化时尾部追加替换
+  通知、前缀零破坏，world_state/agents_md.rs:60-77）v1 不做：为低频事件
+  多一条前缀位通道不值，shadow 以 fingerprint→rebuild 一次可归因全破
+  +下会话快照生效覆盖同一需求
 - 注入形态沿用库 `prefix_inject` 的 `<{tier}.md from {路径}>` 标记块并按
   Global → Project → Workspace 保序拼接
 <!-- lint-ack: decision-coverage — 由多层并存按层序全量在场场景覆盖 -->
@@ -66,6 +80,9 @@ instructions` 配置字符串。本合约把该库接入 158 的组合函数 AGE
 - paths frontmatter 的工具调用级强制隔离
 - 指令文件热重载（§9.3 全局热加载面另行处理）
 - marketplace/远程指令源
+- 模块级（cwd 子目录）指令文件的 lazy 尾部注入（172 承载）
+- codex 形 REPLACEMENT_NOTICE 增量替换通知通道（前缀零破坏的增量更新，
+  v1 以 fingerprint→rebuild 全破一次+快照纪律覆盖）
 
 ## 完成条件
 

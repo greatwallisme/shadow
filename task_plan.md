@@ -1,8 +1,17 @@
 # shadow 评审-修复收敛计划（当前周期：154/155 用户实测 findings 修复合约）
 
-## 实现顺序（用户指定，2026-08-25 锁定）
+## 实现顺序（2026-08-26 修订：154/157/156 已完成出队，171~174 按 D1-D12 定夺插入）
 
-**154 → 157 → 156 → 158 → 159 → 160 → 161 → 162 → 163 → 164 → 165**
+**158 → 159 → 160 → 171 → 172 → 173 → 174 → 161 → 162 → 163 → 164 → 165**
+
+分组依据（doc/reference/prompt-mechanisms-comparison.md §8）：
+- 前缀四层：158 组合器与基线 → 159 AGENTS.md 链上 eager → 160 记忆层 → 171
+  skills 层（四份共用 compose_system_prompt，顺序实现逐层可验）
+- 尾部通道三件：172 lazy 模块级注入 → 173 压缩重组 → 174 todo 提醒
+  （共用「尾部追加 `<system-reminder>` 不破前缀」通道形态，172 先行立通道，
+  173/174 复用；173 依赖 158 前缀存活不变量、174 独立可并行）
+- 生产接线五件：161 MCP → 162 serve → 163 hooks → 164 lua 扩展 → 165 audit
+  （与前两组无依赖，纯排队顺延）
 
 每份完成标准=四条排除标准（findings.md 台账）：lint 清+实现 lifecycle 零 skip、
 孤儿扫描复扫归零、workspace 全绿、真机验证留痕。
@@ -21,10 +30,14 @@
 | 5 | 相关工具节排查：grep「依赖系统 grep」证伪（纯 Rust 单文件）；web 两家 API 对官方文档核实；密钥键位经 SENSITIVE_KEYS 叶名自动安全分类 | 完成 |
 | 6 | 起草 specs/shadow-156-m4-web-search-fetch-tools.spec.md（Tavily/博查适配器+shadow.toml 密钥门控+反污染边界，17 场景） | 完成：lint 100% 零 finding |
 | 7 | 起草 specs/shadow-157-m4-grep-ripgrep-kernel.spec.md（ignore/grep-searcher 内核递归重写，10 场景三守卫） | 完成：lint 100% 零 finding |
-| 8 | 实现 154（shadow-tui format_ctx_percent） | 未开始 |
-| 9 | 实现 155（protocol 合并事件+rollout 单点+消费家族七装配点双形态+v5 迁移） | 未开始 |
-| 10 | 实现 156（web 工具+config 解析器+装配接线） | 未开始 |
-| 11 | 实现 157（GrepTool ripgrep 内核重写） | 未开始 |
+| 8 | 实现 154（shadow-tui format_ctx_percent） | 完成（2026-08-25 提交 6c865d1） |
+| 9 | 实现 155（protocol 合并事件+rollout 单点+消费家族七装配点双形态+v5 迁移） | 完成（随 6c865d1） |
+| 10 | 实现 156（web 工具+config 解析器+装配接线） | 完成（提交 29dc9a4+评审修复 2bdc038） |
+| 11 | 实现 157（GrepTool ripgrep 内核重写） | 完成（提交 a1b57be+评审修复 27640d7） |
+| 12 | 2026-08-26 prompt 体系定夺轮：三家机制对照取证（CC lazy 链/codex 压缩重组/断点交互亲读）→设计方案 D1-D12→158/159 原地修订+171~174 起草（六 spec lint 100%） | 完成（未提交，工作树待 commit） |
+| 13 | 实现 158~160+171（前缀四层：组合器/AGENTS.md eager/记忆/skills） | 未开始（顺序首位） |
+| 14 | 实现 172~174（尾部通道：lazy 注入/压缩重组/todo 状态机+提醒） | 未开始 |
+| 15 | 实现 161~165（生产接线五件：mcp/serve/hooks/lua/audit） | 未开始 |
 
 ## 上一周期归档：M4 R4~R9 + 131~153 全部闭环（HEAD f3011ff）
 

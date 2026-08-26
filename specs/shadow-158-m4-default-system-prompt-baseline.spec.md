@@ -24,8 +24,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - 单源组合函数：shadow-core 新增 prompt 模块
   `compose_system_prompt(layers) -> String`，层序固定且逐字节稳定——基线 ⊕
   全局/配置指令（既有 apply_project_instructions 内容并入此层）⊕ AGENTS.md 集
-  （159 接入的预留参数）⊕ 记忆索引（160 接入的预留参数）⊕ 环境尾注（当前工作
-  目录）；同输入重复组合输出完全相等（缓存前缀第一法则 §7.1）
+  （159 接入的预留参数，发现范围=git root→cwd 链三层）⊕ 记忆索引（160 接入的
+  预留参数）⊕ skills 清单（171 接入的预留参数）⊕ 环境尾注（工作目录+日期）；
+  同输入重复组合输出完全相等（缓存前缀第一法则 §7.1）。整体构成三层上下文
+  结构的第一层「稳定前缀」——第二层对话流天然追加、第三层尾部追加通道（lazy
+  指令注入/压缩 verbatim/todo 提醒）由 172/173/174 承载，不在本合约组合器内
 <!-- lint-ack: observable-decision-coverage — 由层序与字节稳定两场景覆盖 -->
 - 基线承载形态：markdown 文件经 include_str! 随二进制编译（codex default.md
   形态），内容五段——身份与能力 / 语气与简洁纪律 / 工具使用纪律（先读后改、
@@ -33,9 +36,22 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   答复结构（结论先行、变更清单），另含指令优先级声明（系统 > 用户 > 项目指令
   文件 > 记忆，codex AGENTS.md spec 移植）
 <!-- lint-ack: decision-coverage — 由基线静态编译守卫与优先级声明两场景覆盖 -->
-- 动态工具表：注册表工具名渲染进基线的 {{TOOLS}} 占位段（pi 形态），清单随
-  会话实际注册结果生成、会话内固定；与 156 门控联动——web 密钥未配置时清单
-  不含 web_search（工具表与提示词清单同源零漂移）
+- 动态工具表：注册表渲染进基线的 {{TOOLS}} 占位段，形态为 pi 形
+  `- {name}: {一行用法}` 对（/root/project/reference/pi/packages/coding-agent/
+  src/core/system-prompt.ts:83 实证形状——名字+一行用法成对，不是裸名逗号
+  清单；裸名单只回答「有什么」不回答「怎么用」）；清单随会话实际注册结果
+  生成、会话内固定；与 156 门控联动——web 密钥未配置时清单不含 web_search
+  （工具表与提示词清单同源零漂移）。用法一行取自 ToolDefinition.description
+  的首句（首句超 120 字符截断加省略号），渲染单一来源
+- 环境尾注双行：`Current working directory: {cwd}` 与 `Today's date:
+  {YYYY-MM-DD}`——日期粒度必须为日期级（不得带时分秒），值在会话装配时冻结；
+  日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
+  模型实际不知道当天日期。git branch 等会话内高频变化信息不进 system 尾注
+  （checkout 即全破前缀）
+- 快照纪律（通用不变量，171/160 的层同受约束）：前缀各内容层（AGENTS.md/
+  记忆索引/skills 清单）在会话装配时读盘一次，会话中途盘上变化不回灌当前
+  会话、下会话生效；唯一豁免是 159 的 AGENTS.md fingerprint→rebuild（人编辑
+  指令文件后须即时生效，一次可归因的全破换实时性）
 - 子代理独立性：task 子代理系统提示词由其 agent spec 承载，不经主会话基线
   组合叠加（避免双身份冲突；148 边界装配面不动）
 - 三入口接线：apply_project_instructions 升级为经 compose_system_prompt 装配，
@@ -67,7 +83,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   > 记忆，深层文件在自身作用域内优先，codex AGENTS.md spec 移植）/
   最终答复结构（改动清单 + 验证方式 + 后续事项）
 - 排除面：分模型提示词变体（codex gpt-5 专档形态）、压缩/评审等子任务提示词、
-  提示词多语言化
+  提示词多语言化、git branch/平台环境块进 system（会话内高频变化=高频全破
+  前缀）、codex 形 filesystem 权限 XML 与 network 域名清单进尾注（感知缺口
+  诚实记录，待权限上下文渲染另行立项）、跨午夜尾部日期提醒（CC attachments
+  :1486 注释实证清缓存重建烧 ~920K token/次的教训已知，v1 日期冻结在装配
+  时刻，接受跨午夜会话日期陈旧）
 <!-- lint-ack: decision-coverage — 排除性声明，行为面由排除范围节承载 -->
 
 ## 边界
@@ -122,6 +142,30 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
     层级: 单元
   当 以内建注册表构建 layers 组合
   那么 全部内建工具名出现在 tools 段
+
+场景: 工具清单为名字加一行用法对
+  测试:
+    过滤: test_compose_tools_listing_paired_with_usage
+    层级: 单元
+  当 以内建注册表组合并检查 tools 段行形状
+  那么 每个工具呈现为 `- {name}: {用法首句}` 行且不存在裸名逗号清单形态
+  （用法行来源 ToolDefinition.description 首句、超 120 字符截断加省略号）
+
+场景: 环境尾注双行含冻结日期
+  测试:
+    过滤: test_compose_env_tail_cwd_and_date_lines
+    层级: 单元
+  当 组合系统提示词并检查尾注
+  那么 尾注含 Current working directory 与 Today's date 两行、日期为
+  YYYY-MM-DD 粒度（无时分秒）、同会话重复组合日期行逐字节不变
+
+场景: 快照纪律不变量
+  测试:
+    过滤: test_prefix_layers_snapshot_no_mid_session_reload
+    层级: 集成
+  假设 会话装配完成后磁盘上的 AGENTS.md/记忆索引/skills 清单被修改
+  当 不重建前缀继续驱动后续回合
+  那么 已装配会话的组合输出逐字节不变（盘上变化不回灌，下会话生效）
 
 场景: 基线静态编译守卫
   测试:

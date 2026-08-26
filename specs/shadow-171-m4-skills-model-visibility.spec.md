@@ -1,0 +1,165 @@
+spec: task
+name: "shadow-171-m4-skills-model-visibility"
+inherits: project
+tags: [m4, feature, skills, core, prompt]
+depends:
+  - shadow-158-m4-default-system-prompt-baseline
+estimate: 1d
+---
+
+## 意图
+
+处置感知空洞（doc/reference/prompt-mechanisms-comparison.md §4/§6 取证）：
+shadow-skills 库完整且 TUI 斜杠菜单已消费（interactive.rs discover_skills），
+但模型侧零暴露——模型不知道 skills 存在、无清单、无消费指引，任务匹配
+技能描述时无从触发。三家参考均有模型可见面：pi 以 `<available_skills>`
+块进 system prompt 并附「用 read 工具读 SKILL.md」指引（skills.ts:335-348），
+codex 以 `<skills_instructions>` fragment 进 user 位，claude-code 以每回合
+skill_listing attachment + Skill 工具动态描述（预算=窗口 1%）。本合约取
+pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 read 消费
+指引，使模型可发现并自主加载技能。
+
+## 已定决策
+
+- 渲染形态（pi 形移植）：层内容为 `<available_skills>` 包裹的
+  `- {name}: {description}` 行清单（skill.rs name/description 字段既有），
+  后随两行消费指引——「任务匹配某技能 description 时用 read 工具读取该
+  SKILL.md 全文再执行」「SKILL.md 内相对路径以该技能目录为基准解析为
+  绝对路径」（pi skills.ts:343-348 指引原文语义移植）
+<!-- lint-ack: decision-coverage — 由清单渲染与消费指引两场景覆盖 -->
+- 清单源与过滤：SkillLoader::discover 既有产出（cwd 项目树+全局目录，
+  信任门控同 159 复用）；`disable-model-invocation: true` 的技能不入清单
+  （skill.rs:27-67 字段与判定既有），仅用户斜杠菜单可见的语义不变
+<!-- lint-ack: observable-decision-coverage — 由禁用模型调用过滤场景覆盖 -->
+- 清单帽：行数上限 `MAX_SKILL_LISTING_LINES = 50` 命名常量（shadow-core
+  tools/mod.rs 常量家族），超帽截断并尾注 `[skills listing truncated]`；
+  对齐 CC 1% 上下文预算思想（SkillTool/prompt.ts:21）取固定行数帽，v1
+  不做按窗口比例缩放
+- 快照纪律（158 D7 通用不变量约束本层）：会话装配时发现一次，会话中途
+  磁盘增删技能不回灌当前会话、下会话生效；不设 fingerprint→rebuild
+  豁免（技能增删频率低于 AGENTS.md 编辑，且豁免会引入会话内前缀变异）
+<!-- lint-ack: decision-coverage — 由会话中快照稳定场景覆盖 -->
+- 层序与缺席形态：skills 层位于记忆层之后、环境尾注之前（158 层序）；
+  清单为空（无技能或全部 disable）时连 `<available_skills>` 标记整体缺席
+- 装配接线：三入口（run/interactive/rpc）共享 158/159 同一 CLI 装配助手，
+  发现结果作为 compose_system_prompt 的 skills 层参数传入；TUI 斜杠菜单
+  补全的 discover_skills 调用点不动（两个消费者、同一 loader，互不干扰）
+
+## 边界
+
+### 允许修改
+- crates/shadow-core/src/**
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/interactive.rs
+
+### 禁止做
+- 不改 SkillLoader 公开语义与 SKILL.md 解析格式（纯消费新增）
+- 不引入 Skill 调用工具（模型以 read 工具直接读 SKILL.md 文件，v1 无
+  专用工具面）
+- 不做 CC 形每回合 attachment 重挂与按需 skill_discovery 提醒
+- 不做清单按上下文窗口比例缩放的动态预算
+- 不绕过 compose 的 skills 层参数旁路拼串进系统提示词
+
+## 排除范围
+
+- Skill 专用调用工具（CC SkillTool 形态）
+- 按需技能发现提醒（CC skill_discovery / EXPERIMENTAL_SKILL_SEARCH）
+- 清单动态预算与单条描述截断（CC MAX_LISTING_DESC_CHARS 形态）
+- MCP skills 并入清单（CC uniqBy 合并形态；shadow MCP 工具面另行评估）
+
+## 完成条件
+
+### Rule: listing-inject — 清单注入与形态
+
+场景: 技能清单进入系统提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_skills_listing_injected_into_system_prompt
+    层级: 集成
+  假设 项目树含两个技能（特征 description 各异）且项目受信
+  当 装配会话
+  那么 系统提示词 skills 层含 `<available_skills>` 包裹的两行
+  `- {name}: {description}` 且层序在记忆层之后尾注之前
+
+场景: 消费指引随清单在场
+  测试:
+    过滤: test_skills_consumption_guidance_present
+    层级: 单元
+  当 清单非空时组合
+  那么 read 工具读取指引与相对路径解析指引两行紧随清单
+
+场景: 空清单整体缺席
+  测试:
+    过滤: test_empty_skills_layer_omitted
+    层级: 单元
+  当 无技能目录或技能全部 disable-model-invocation
+  那么 `<available_skills>` 标记与指引整体缺席且无空段残留
+
+场景: disable-model-invocation 过滤
+  测试:
+    过滤: test_disable_model_invocation_excluded
+    层级: 单元
+  假设 两技能其一 frontmatter 声明 disable-model-invocation: true
+  当 装配会话
+  那么 清单仅含另一技能且被禁用者名字不出现在系统提示词
+
+### Rule: cap-and-snapshot — 帽与快照
+
+场景: 超帽截断带尾注
+  测试:
+    过滤: test_skill_listing_truncated_at_cap
+    层级: 单元
+  假设 55 个可注入技能
+  当 装配会话
+  那么 清单恰 50 行并尾注 `[skills listing truncated]`（5 个被截）
+
+场景: 会话中快照稳定
+  测试:
+    过滤: test_skills_snapshot_stable_within_session
+    层级: 集成
+  假设 会话装配完成后磁盘新增一个技能目录
+  当 继续驱动后续回合
+  那么 系统提示词 skills 层逐字节不变（新技能下会话才可见）
+
+场景: 清单帽为命名常量
+  测试:
+    过滤: test_skill_listing_cap_is_named_constant_structural
+    层级: 守卫
+  假设 shadow-core 生产段源码
+  当 扫描清单帽数值来源
+  那么 行数帽经命名常量单点定义、无生产字面量散布
+
+### Rule: wiring — 装配与旁路守卫
+
+场景: 三入口同点装配
+  测试:
+    过滤: test_skills_layer_wired_three_entries
+    层级: 集成
+  当 run/interactive/rpc 三入口分别以含技能的项目装配
+  那么 三处系统提示词 skills 层内容逐字节相等（同一装配助手单点发现）
+
+场景: 注入旁路结构守卫
+  测试:
+    过滤: test_skills_only_via_compose_layer_structural
+    层级: 守卫
+  假设 shadow-cli 与 shadow-core 生产段源码文本
+  当 扫描技能清单进入系统提示词的通道
+  那么 仅存在 compose skills 层参数一条通道
+
+场景: 不可信项目零注入
+  测试:
+    过滤: test_untrusted_project_zero_skills_injected
+    层级: 集成
+  假设 项目树含技能但信任门未放行
+  当 装配会话
+  那么 系统提示词无任何技能清单段落（零读取零注入）
+
+场景: 技能解析错误降级不致命
+  测试:
+    过滤: test_corrupt_skill_skipped_with_warning
+    层级: 单元
+  假设 项目树含一个 frontmatter 非法的 SKILL.md 与一个合法技能
+  当 装配会话
+  那么 清单仅含合法技能、装配不失败、损坏项以警告诊断输出
+  （对齐既有 discover 错误半返回语义，corrupt 不中断整体装配）
