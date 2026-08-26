@@ -35,7 +35,7 @@ use tokio::sync::Mutex;
 
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
-use crate::tools::{PermissionGate, ToolContext, ToolRegistry};
+use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 
 /// The `[memory]` settings single source: resolved by `shadow-config` from
 /// the merged configuration table, carried here as one typed value so the
@@ -172,9 +172,10 @@ impl ExtractionGate {
 impl PermissionGate for ExtractionGate {
     fn evaluate(&self, command: &str) -> shadow_execpolicy::PermissionVerdict {
         // Only `"<writing-tool> <path>"` texts can pass; bash command strings
-        // and anything else are denied before any path parsing. A store path
-        // containing a space truncates the parsed target and denies — the
-        // failure direction is safe (over-deny, never over-allow).
+        // and anything else are denied before any path parsing. Note
+        // `split_once(' ')` hands the FULL remainder (spaces included) as the
+        // target, so a store directory containing spaces evaluates correctly —
+        // the gate never over-denies a legitimate in-store write.
         let Some((tool, target)) = command.split_once(' ') else {
             return self.deny(command);
         };
@@ -257,19 +258,30 @@ pub struct MemoryRecaller {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
     facts: ExtractionFacts,
-    /// The session state lock: the cursor / cadence / inflight trio mutate
-    /// together under one lock so `observe` is single-logical-threaded even
-    /// when the entry points drive it from a select loop.
+    /// The session state lock: the wrote-flag / cadence / inflight trio
+    /// mutate together under one lock so `observe` is single-logical-threaded
+    /// even when the entry points drive it from a select loop.
     state: Mutex<RecallState>,
-    /// Stashed trailing segments (set when a derivation lands while one is
-    /// already in flight; drained at exit).
-    pending: Mutex<Vec<Event>>,
+    /// Shared with spawned extraction tasks so they can push their gate
+    /// denials back without borrowing the recaller (spawned futures must be
+    /// 'static).
+    denials: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Stashed trailing-run markers (the due turn's id, set when a
+    /// derivation lands while one is already in flight; the exit drain runs
+    /// one merged pass over a fresh fork when any marker exists).
+    pending: Mutex<Vec<String>>,
 }
 
 /// The mutable recall state.
 #[derive(Debug, Default)]
 struct RecallState {
-    cursor: u64,
+    /// Set by any turn whose events wrote inside the store, cleared by the
+    /// next quiet turn (which then skips its derivation — the main agent
+    /// already did the remembering). Event `seq` numbers restart per turn
+    /// (`next_seq` numbers a turn-local Vec), so a seq cursor can never be a
+    /// cross-turn "since" marker; this flag is the CC
+    /// `hasMemoryWritesSince` equivalent that actually works here.
+    main_wrote: bool,
     quiet_turns: u64,
     inflight: Option<tokio::task::JoinHandle<()>>,
 }
@@ -278,11 +290,18 @@ struct RecallState {
 /// its restricted child loop, owned.
 #[derive(Debug, Clone)]
 struct ExtractionFacts {
-    settings: MemorySettings,
     cwd: PathBuf,
     spill_dir: PathBuf,
     timeout: Duration,
     boundary: ChildBoundary,
+    /// The parent session's sandbox, if any: the extraction child inherits
+    /// the boundary for its read family (the 032 shared-pipeline discipline
+    /// `child_context_for` applies), wrapped so the store directory itself
+    /// stays reachable — the gate confines writes there and the extractor
+    /// must be able to read the manifest it just wrote.
+    sandbox: Option<Arc<dyn SandboxGate>>,
+    /// The absolute store directory the sandbox wrapper exempts.
+    store_dir: PathBuf,
 }
 
 impl MemoryRecaller {
@@ -301,7 +320,12 @@ impl MemoryRecaller {
     /// (the contract's structural guard pins that). `registry` is the
     /// session's FULL registry (the extraction child narrows it to
     /// [`EXTRACTION_TOOLS`]); `provider` is the SAME Arc the session was
-    /// assembled with (same model, same window — the perfect fork).
+    /// assembled with (same model, same window — the perfect fork). The
+    /// parent context's sandbox carries into the extraction facts so the
+    /// child's read family runs under the same boundary the main session
+    /// opted into (contract 032 inheritance, the `child_context_for`
+    /// discipline) — with the store directory exempted, since writing it is
+    /// the extractor's whole job.
     #[must_use]
     pub fn new(
         store: MemoryStore,
@@ -313,19 +337,21 @@ impl MemoryRecaller {
     ) -> Self {
         let tool_context = agent.tool_context();
         Self {
-            store,
-            settings,
-            provider,
-            registry,
             facts: ExtractionFacts {
-                settings,
                 cwd: tool_context.cwd.clone(),
                 spill_dir: tool_context.spill_dir.clone(),
                 timeout: tool_context.timeout,
                 boundary,
+                sandbox: tool_context.sandbox.clone(),
+                store_dir: store.dir().to_path_buf(),
             },
+            store,
+            settings,
+            provider,
+            registry,
             state: Mutex::new(RecallState::default()),
             pending: Mutex::new(Vec::new()),
+            denials: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -347,34 +373,32 @@ impl MemoryRecaller {
     /// return path — the derivation itself is `tokio::spawn`ed and its join
     /// handle stored for the exit drain.
     ///
-    /// Decision sequence: a non-quiet turn (tool calls happened) only
-    /// advances the segment cursor; a quiet turn counts toward the cadence; a
-    /// segment whose events already wrote inside the store needs no
-    /// derivation (the main agent did the writing — CC's
+    /// Decision sequence: a turn whose tool calls wrote inside the store sets
+    /// the main-wrote flag (such a turn is never quiet — it had tool calls —
+    /// so the flag is the cross-turn "wrote since" marker a seq cursor
+    /// cannot be, since `next_seq` numbers each turn's events from 1); a
+    /// quiet turn counts toward the cadence and skips its derivation when
+    /// the flag is set (the main agent already did the remembering — CC's
     /// `hasMemoryWritesSince`); and when a derivation is due but one is
-    /// already in flight the segment is stashed as the trailing run.
+    /// already in flight the turn is stashed as the trailing run.
     pub async fn observe(&self, agent: &AgentLoop, events: &[Event]) {
-        if !self.settings.enabled {
+        if !self.settings.enabled || events.is_empty() {
             return;
         }
-        let Some(last_seq) = events.last().map(|event| event.seq) else {
-            return;
-        };
         let quiet = is_quiet_turn(events);
         let mut state = self.state.lock().await;
-        let segment: Vec<Event> = events
-            .iter()
-            .filter(|event| event.seq > state.cursor)
-            .cloned()
-            .collect();
-        state.cursor = last_seq;
+        if segment_wrote_memory(events, self.store.dir()) {
+            state.main_wrote = true;
+        }
         if !quiet || !self.settings.auto_extract {
             return;
         }
+        let main_wrote = std::mem::take(&mut state.main_wrote);
         state.quiet_turns = state.quiet_turns.saturating_add(1);
-        if segment_wrote_memory(&segment, self.store.dir()) {
-            // The main agent already wrote the store in this segment: skip
-            // the derivation AND reset the cadence (the turn was productive).
+        if main_wrote {
+            // The main agent already wrote the store since the last
+            // derivation: skip this one AND reset the cadence (the turns
+            // since were productive).
             state.quiet_turns = 0;
             return;
         }
@@ -383,14 +407,21 @@ impl MemoryRecaller {
         }
         state.quiet_turns = 0;
         // A finished-but-uncollected handle must not block the next spawn:
-        // only a genuinely running extraction stashes the segment.
+        // only a genuinely running extraction stashes the trailing run. The
+        // stashed marker is the turn's last event id — the drain's trailing
+        // run forks the LIVE session anyway, so the marker only needs to
+        // record "a due turn happened", not its events.
         if state
             .inflight
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
         {
             drop(state);
-            self.pending.lock().await.extend(segment);
+            let marker = events
+                .last()
+                .map(|event| event.turn_id.clone())
+                .unwrap_or_default();
+            self.pending.lock().await.push(marker);
             return;
         }
         let fork = Self::fork_of(agent);
@@ -399,32 +430,33 @@ impl MemoryRecaller {
         let registry = Arc::clone(&self.registry);
         let mut context = ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
         context.timeout = self.facts.timeout;
+        context.sandbox = self.child_sandbox();
         let facts = self.facts.clone();
-        let max_turns = facts.settings.extract_max_turns;
+        let max_turns = self.settings.extract_max_turns;
+        let denials = Arc::clone(&self.denials);
         state.inflight = Some(tokio::spawn(async move {
-            let _ = run_extraction(
-                provider,
-                registry,
-                context,
-                facts.boundary,
-                &store,
-                &fork,
-                max_turns,
-            )
-            .await;
+            let outcome =
+                run_extraction(provider, registry, context, facts, &store, &fork, max_turns).await;
+            if !outcome.denials.is_empty()
+                && let Ok(mut log) = denials.lock()
+            {
+                log.extend(outcome.denials);
+            }
         }));
     }
 
     /// Drains every in-flight / trailing extraction at exit (contract 160):
-    /// awaits the current run, then executes the stashed trailing segments as
+    /// awaits the current run, then executes the stashed trailing markers as
     /// one merged run over a FRESH fork of the still-alive session (the entry
     /// points drain before dropping the agent), all under the configured
     /// deadline — past it the remaining task is aborted (its writes are
     /// atomic file writes, so a killed run leaves no half state) and no
-    /// orphan task outlives the process.
-    pub async fn drain(&self, agent: Option<&AgentLoop>) {
+    /// orphan task outlives the process. Returns the session's accumulated
+    /// gate-denial diagnostics (the contract's diagnostic trail — the entry
+    /// points surface them on stderr).
+    pub async fn drain(&self, agent: Option<&AgentLoop>) -> Vec<String> {
         if !self.settings.enabled {
-            return;
+            return Vec::new();
         }
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(self.settings.extract_drain_timeout_secs);
@@ -436,34 +468,47 @@ impl MemoryRecaller {
                 let _ = tokio::time::timeout_at(deadline, handle).await;
             }
         }
-        let pending: Vec<Event> = self.pending.lock().await.drain(..).collect();
-        if pending.is_empty() {
-            return;
+        let has_pending = !self.pending.lock().await.is_empty();
+        if has_pending && let Some(agent) = agent {
+            let fork = Self::fork_of(agent);
+            let store = self.store.clone();
+            let provider = Arc::clone(&self.provider);
+            let registry = Arc::clone(&self.registry);
+            let mut context =
+                ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
+            context.timeout = self.facts.timeout;
+            context.sandbox = self.child_sandbox();
+            let facts = self.facts.clone();
+            let max_turns = self.settings.extract_max_turns;
+            let outcome = tokio::time::timeout_at(
+                deadline,
+                run_extraction(provider, registry, context, facts, &store, &fork, max_turns),
+            )
+            .await;
+            if let Ok(outcome) = outcome
+                && let Ok(mut log) = self.denials.lock()
+            {
+                log.extend(outcome.denials);
+            }
         }
-        let Some(agent) = agent else {
-            return;
-        };
-        let fork = Self::fork_of(agent);
-        let store = self.store.clone();
-        let provider = Arc::clone(&self.provider);
-        let registry = Arc::clone(&self.registry);
-        let mut context = ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
-        context.timeout = self.facts.timeout;
-        let facts = self.facts.clone();
-        let max_turns = facts.settings.extract_max_turns;
-        let _ = tokio::time::timeout_at(
-            deadline,
-            run_extraction(
-                provider,
-                registry,
-                context,
-                facts.boundary,
-                &store,
-                &fork,
-                max_turns,
-            ),
-        )
-        .await;
+        self.pending.lock().await.clear();
+        match self.denials.lock() {
+            Ok(log) => log.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The extraction child's sandbox: the parent session's boundary wrapped
+    /// with the store directory exempted (the extractor's writes live there
+    /// — the `ExtractionGate` confines them — and it must be able to read
+    /// back what it wrote). `None` when the parent runs unsandboxed.
+    fn child_sandbox(&self) -> Option<Arc<dyn SandboxGate>> {
+        self.facts.sandbox.clone().map(|sandbox| {
+            Arc::new(StoreExemptSandbox {
+                inner: sandbox,
+                store_dir: self.facts.store_dir.clone(),
+            }) as Arc<dyn SandboxGate>
+        })
     }
 
     /// Whether an extraction is currently in flight (tests).
@@ -474,6 +519,37 @@ impl MemoryRecaller {
             .inflight
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
+    }
+}
+
+/// The parent sandbox with the store directory exempted: every path check
+/// delegates to the parent boundary (the extraction child's read family runs
+/// under the SAME isolation the main session opted into — contract 032
+/// inheritance), except a path inside the store directory, which the
+/// extractor must reach to write memories and read its own manifest back.
+/// `exec` is unreachable by construction: the extraction registry excludes
+/// bash, so the sandbox never runs a command through this wrapper.
+#[derive(Debug)]
+struct StoreExemptSandbox {
+    inner: Arc<dyn SandboxGate>,
+    store_dir: PathBuf,
+}
+
+impl SandboxGate for StoreExemptSandbox {
+    fn exec(
+        &self,
+        command: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        self.inner.exec(command, cwd, timeout)
+    }
+
+    fn check_path(&self, path: &Path) -> Result<(), String> {
+        if path_within(&path.display().to_string(), &self.store_dir) {
+            return Ok(());
+        }
+        self.inner.check_path(path)
     }
 }
 
@@ -507,13 +583,14 @@ fn segment_wrote_memory(events: &[Event], store_dir: &Path) -> bool {
 }
 
 /// Runs one extraction derivation: builds the restricted child registry and
-/// context, forks the parent prefix, and drives up to `max_turns` turns. The
-/// outcome diffs the topic set before/after and collects gate denials.
+/// context (inheriting the parent's sandbox with the store exempted), forks
+/// the parent prefix, and drives up to `max_turns` turns. The outcome diffs
+/// the topic set before/after and collects gate denials.
 async fn run_extraction(
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
-    base: ToolContext,
-    boundary: ChildBoundary,
+    mut base: ToolContext,
+    facts: ExtractionFacts,
     store: &MemoryStore,
     fork: &Fork,
     max_turns: u64,
@@ -530,11 +607,11 @@ async fn run_extraction(
             child_registry.register(Arc::clone(tool));
         }
     }
-    let mut context = ToolContext::new(base.cwd.clone(), base.spill_dir.clone());
-    context.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
-    context.timeout = base.timeout;
+    base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
+    let context = base;
     let prompt = extraction_prompt(fork.messages.len(), store);
-    let window = boundary
+    let window = facts
+        .boundary
         .context_window
         .unwrap_or_else(|| provider.capability().context_window);
     let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(context))
@@ -543,13 +620,13 @@ async fn run_extraction(
             crate::compaction::FileState::default(),
             None,
         );
-    if boundary.context_window.is_some() {
+    if facts.boundary.context_window.is_some() {
         child = child.with_context_window(window);
     }
-    if let Some(max_output_tokens) = boundary.max_output_tokens {
+    if let Some(max_output_tokens) = facts.boundary.max_output_tokens {
         child = child.with_max_output_tokens(Some(max_output_tokens));
     }
-    if let Some(turn_timeout) = boundary.turn_timeout {
+    if let Some(turn_timeout) = facts.boundary.turn_timeout {
         child = child.with_turn_timeout(turn_timeout);
     }
     if !fork.system_prompt.is_empty() {

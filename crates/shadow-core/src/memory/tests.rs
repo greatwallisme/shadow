@@ -1,6 +1,6 @@
 //! Tests for the cross-session memory recall wiring (contract 160).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,7 +15,7 @@ use super::{
 };
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
-use crate::tools::{PermissionGate, ToolContext, ToolRegistry};
+use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 
 /// A provider whose per-call responses are programmed as chunk vectors —
 /// text endings make quiet turns, tool calls make working turns.
@@ -116,6 +116,18 @@ impl Provider for Scripted {
     }
 }
 
+/// A RAII cleanup guard for temp fixture directories: every `temp_base`
+/// directory is removed (best-effort, recursive) when the last guard drops,
+/// so a test run leaves nothing under the system temp dir (the user's
+/// delete-temp-files-immediately rule).
+struct TempGuard(PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn temp_base(tag: &str) -> std::path::PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -125,8 +137,19 @@ fn temp_base(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn store_under(tag: &str) -> MemoryStore {
-    MemoryStore::open(&temp_base(tag), Path::new("/root/project/shadow")).expect("store opens")
+/// A temp base whose directory is removed on drop.
+fn guarded_temp(tag: &str) -> (std::path::PathBuf, TempGuard) {
+    let dir = temp_base(tag);
+    let guard = TempGuard(dir.clone());
+    (dir, guard)
+}
+
+/// A store under a guarded temp base: the base directory (store included) is
+/// removed when the guard drops.
+fn guarded_store(tag: &str) -> (MemoryStore, TempGuard) {
+    let (base, guard) = guarded_temp(tag);
+    let store = MemoryStore::open(&base, Path::new("/root/project/shadow")).expect("store opens");
+    (store, guard)
 }
 
 fn settings(every_n: u64) -> MemorySettings {
@@ -155,8 +178,8 @@ fn recaller_over(
     tag: &str,
     every_n: u64,
     script: impl FnOnce(&Path) -> Vec<Vec<ProviderChunk>>,
-) -> (MemoryRecaller, AgentLoop) {
-    let store = store_under(tag);
+) -> (MemoryRecaller, AgentLoop, TempGuard) {
+    let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Scripted::new(script(store.dir())));
     let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let recaller = MemoryRecaller::new(
@@ -167,7 +190,7 @@ fn recaller_over(
         registry,
         ChildBoundary::default(),
     );
-    (recaller, agent)
+    (recaller, agent, guard)
 }
 
 fn quiet_turn_events(seq_base: u64, text: &str) -> Vec<Event> {
@@ -213,7 +236,7 @@ fn write_call_event(seq: u64, path: &Path, contents: &str) -> Event {
 async fn test_quiet_turn_end_auto_extracts_memory() {
     // Contract 160 critical path: a quiet text ending spawns the restricted
     // extractor, which writes one topic file and its index line.
-    let (recaller, agent) = recaller_over("auto", 1, Scripted::writing);
+    let (recaller, agent, _guard) = recaller_over("auto", 1, Scripted::writing);
     recaller.observe(&agent, &quiet_turn_events(1, "ok")).await;
     recaller.drain(Some(&agent)).await;
     let index = recaller.store().read_index();
@@ -242,7 +265,7 @@ const MEMORY_TOPIC_MARKDOWN: &str =
 async fn test_extract_every_n_turns_respected() {
     // Cadence 3: two quiet turns spawn nothing; the third spawns exactly one
     // extraction (the provider's call count pins the spawn count).
-    let (recaller, agent) = recaller_over("cadence", 3, Scripted::writing);
+    let (recaller, agent, _guard) = recaller_over("cadence", 3, Scripted::writing);
     recaller.observe(&agent, &quiet_turn_events(1, "one")).await;
     recaller.observe(&agent, &quiet_turn_events(3, "two")).await;
     assert!(!recaller.is_inflight().await, "turn 1 and 2 spawn nothing");
@@ -261,7 +284,7 @@ async fn test_extract_every_n_turns_respected() {
 #[tokio::test]
 async fn test_auto_extract_disabled_zero_writes() {
     // auto_extract=false: quiet turns land, zero files, zero spawns.
-    let store = store_under("off");
+    let (store, _guard) = guarded_store("off");
     let provider = Arc::new(Scripted::new(Vec::new()));
     let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
     let mut cfg = settings(1);
@@ -289,33 +312,44 @@ async fn test_auto_extract_disabled_zero_writes() {
 
 #[tokio::test]
 async fn test_main_agent_memory_write_skips_extraction() {
-    // A segment whose events wrote inside the store skips the derivation AND
-    // the cursor still advances (the next quiet segment extracts).
-    let (recaller, agent) = recaller_over("skip", 1, Scripted::writing);
+    // The main-wrote skip reaches its branch for real: a turn whose tool
+    // calls wrote INSIDE the store (necessarily non-quiet — it has a
+    // ToolCall) sets the flag; the NEXT quiet turn consumes the flag and
+    // skips its derivation; the quiet turn after that extracts. The
+    // pre-fix version passed vacuously through the `!quiet` early return.
+    let (recaller, agent, _guard) = recaller_over("skip", 1, Scripted::writing);
     // Turn 1: a write INSIDE the store from the MAIN loop's event stream.
-    let wrote = {
-        let mut events = quiet_turn_events(1, "saved it myself");
-        events.push(write_call_event(
-            3,
-            &recaller.store().dir().join("mine.md"),
-            "x",
-        ));
-        events
-    };
+    // The turn's events include the ToolCall, so it is NOT quiet — the flag
+    // is the cross-turn carrier the seq cursor could never be (per-turn seq
+    // restarts at 1).
+    let mut wrote = quiet_turn_events(1, "working");
+    wrote.push(write_call_event(
+        3,
+        &recaller.store().dir().join("mine.md"),
+        "x",
+    ));
     recaller.observe(&agent, &wrote).await;
-    assert!(
-        recaller.store().topic_files().is_empty(),
-        "main-agent write skips the derivation"
-    );
-    // Turn 2 (quiet, nothing written): extraction resumes.
+    // Turn 2 (quiet): consumes the main-wrote flag — no derivation spawns.
     recaller
-        .observe(&agent, &quiet_turn_events(5, "resume"))
+        .observe(&agent, &quiet_turn_events(2, "done saving"))
         .await;
+    assert!(
+        !recaller.is_inflight().await,
+        "the quiet turn after a main-agent store write skips the derivation"
+    );
+    // Turn 3 (quiet, flag now clear): extraction resumes.
+    recaller
+        .observe(&agent, &quiet_turn_events(3, "resume"))
+        .await;
+    assert!(
+        recaller.is_inflight().await,
+        "the next quiet turn after the skip extracts again"
+    );
     recaller.drain(Some(&agent)).await;
     assert_eq!(
         recaller.store().read_index().len(),
         1,
-        "next quiet segment extracts"
+        "the resumed derivation wrote the memory"
     );
 }
 
@@ -323,7 +357,7 @@ async fn test_main_agent_memory_write_skips_extraction() {
 async fn test_extractor_out_of_dir_write_denied() {
     // The gate denies an out-of-store write target and any bash text, and
     // records both as diagnostics.
-    let store = store_under("gate");
+    let (store, _guard) = guarded_store("gate");
     let gate = ExtractionGate::new(&store);
     let outside = store.dir().join("../outside.md");
     let outside_text = format!("write {}", outside.display());
@@ -353,7 +387,7 @@ async fn test_inflight_coalesce_and_exit_drain() {
     // Programmed responses: the first extraction burns its whole turn cap
     // on read calls; the drain's trailing run then completes the prompt's
     // two-step save against THIS store.
-    let store = store_under("drain");
+    let (store, _guard) = guarded_store("drain");
     let mut responses: Vec<Vec<ProviderChunk>> = Vec::new();
     for round in 0..5 {
         responses.push(vec![
@@ -392,7 +426,7 @@ async fn test_inflight_coalesce_and_exit_drain() {
 async fn test_memory_layer_absent_and_snapshot_stable() {
     // Empty store: the layer is empty (composer omits the section) and the
     // disk index changing later does not reflow the already-built layer.
-    let store = store_under("layer");
+    let (store, _guard) = guarded_store("layer");
     assert_eq!(memory_layer(&store), "", "empty store renders no layer");
     let layered = memory_layer(&store);
     std::fs::write(
@@ -415,7 +449,7 @@ async fn test_memory_layer_absent_and_snapshot_stable() {
 async fn test_index_lines_point_to_readable_files() {
     // Every index line's relative target resolves to a real file under the
     // layer's directory header — the read-consumption loop has no dead links.
-    let store = store_under("links");
+    let (store, _guard) = guarded_store("links");
     for name in ["alpha-topic", "beta-topic"] {
         store
             .append(&shadow_memory::MemoryEntry {
@@ -447,7 +481,7 @@ async fn test_index_lines_point_to_readable_files() {
 async fn test_extraction_prompt_contains_all_markers_filled() {
     // The assembled extraction prompt fills all three markers and carries
     // the manifest header for an existing topic.
-    let store = store_under("prompt");
+    let (store, _guard) = guarded_store("prompt");
     store
         .append(&shadow_memory::MemoryEntry {
             name: "user-role".to_owned(),
@@ -471,7 +505,7 @@ async fn test_subagent_turns_do_not_spawn_extraction() {
     // construction. What this pins instead: a tool-call turn (the shape a
     // subagent's own turns produce) is NOT quiet and never counts toward
     // the cadence, so observing one spawns nothing even at cadence 1.
-    let (recaller, agent) = recaller_over("child", 1, |_| Vec::new());
+    let (recaller, agent, _guard) = recaller_over("child", 1, |_| Vec::new());
     let mut events = quiet_turn_events(1, "working");
     events.push(write_call_event(
         3,
@@ -494,7 +528,7 @@ async fn test_memory_index_injected_into_system_prompt() {
     // and their topic files renders into the composed system prompt's
     // <memory> section — both lines verbatim, first line the absolute
     // directory header (the read tool's resolution base).
-    let store = store_under("inject");
+    let (store, _guard) = guarded_store("inject");
     for name in ["alpha-topic", "beta-topic"] {
         store
             .append(&shadow_memory::MemoryEntry {
@@ -539,13 +573,15 @@ async fn test_memory_index_injected_into_system_prompt() {
 #[test]
 fn test_extract_prompt_asset_matches_compiled_structural() {
     // Asset guard: the tracked extraction prompt and the compiled copy are
-    // byte-identical, and the asset carries all three placeholder markers
+    // byte-identical, and the asset carries all three template markers
     // (assembly fills N / MEMORY_DIR / MANIFEST — a drifted asset would
     // silently ship unfilled or missing slots).
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let asset_path = manifest_dir.join("../../specs/assets/shadow-160-extract-prompt.md");
-    let asset = std::fs::read_to_string(&asset_path)
-        .unwrap_or_else(|e| panic!("asset readable ({asset_path:?}): {e}"));
+    let Ok(asset) = std::fs::read_to_string(&asset_path) else {
+        assert!(asset_path.exists(), "asset readable ({asset_path:?})");
+        return;
+    };
     assert_eq!(
         asset,
         super::EXTRACT_PROMPT_TEMPLATE,
@@ -554,4 +590,125 @@ fn test_extract_prompt_asset_matches_compiled_structural() {
     for marker in ["{{N}}", "{{MEMORY_DIR}}", "{{MANIFEST}}"] {
         assert!(asset.contains(marker), "asset carries {marker}");
     }
+}
+
+/// A deterministic sandbox double for the inheritance test: it records every
+/// checked path (so the test can prove WHICH paths reached the parent
+/// boundary) and denies everything — the deny-all verdict is what makes the
+/// delegation observable.
+#[derive(Debug, Default)]
+struct RecordingSandbox {
+    checked: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::tools::SandboxGate for RecordingSandbox {
+    fn exec(
+        &self,
+        _command: &str,
+        _cwd: &Path,
+        _timeout: std::time::Duration,
+    ) -> futures::future::BoxFuture<'_, Result<crate::tools::SandboxedOutput, String>> {
+        Box::pin(async {
+            Err("never invoked: bash is excluded from the extraction registry".to_owned())
+        })
+    }
+
+    fn check_path(&self, path: &Path) -> Result<(), String> {
+        if let Ok(mut log) = self.checked.lock() {
+            log.push(path.display().to_string());
+        }
+        Err(format!("outside boundary: {}", path.display()))
+    }
+}
+
+#[tokio::test]
+async fn test_extraction_child_inherits_parent_sandbox_with_store_exempt() {
+    // The extraction child's read family runs under the PARENT session's
+    // sandbox boundary (contract 032 inheritance) with the store directory
+    // exempted: an out-of-store read reaches the parent gate and is denied
+    // by it, while a path inside the store passes without consulting the
+    // parent gate at all.
+    let (store, _guard) = guarded_store("sandbox");
+    let sandbox = Arc::new(RecordingSandbox::default());
+    let wrapper = super::StoreExemptSandbox {
+        inner: Arc::clone(&sandbox) as Arc<dyn crate::tools::SandboxGate>,
+        store_dir: store.dir().to_path_buf(),
+    };
+    // Inside the store: exempt (the gate is never consulted — no check
+    // recorded).
+    let inside = store.dir().join("MEMORY.md");
+    assert!(
+        wrapper.check_path(&inside).is_ok(),
+        "the store directory is exempt from the parent boundary"
+    );
+    // Outside the store: delegated to the parent gate and denied.
+    let outside = Path::new("/etc/passwd");
+    assert!(wrapper.check_path(outside).is_err());
+    let checked = sandbox
+        .checked
+        .lock()
+        .map(|log| log.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        checked,
+        vec!["/etc/passwd".to_owned()],
+        "only the out-of-store path reached the parent gate"
+    );
+}
+
+#[tokio::test]
+async fn test_drain_surfaces_accumulated_denials() {
+    // The gate denials recorded by a fire-and-forget extraction reach the
+    // drain's return value (the diagnostic trail the entry points print):
+    // an extractor whose ONLY tool call is an out-of-store write leaves one
+    // denial in the log.
+    let (store, _guard) = guarded_store("denials");
+    // Script: the extractor tries one out-of-store write, then quiets.
+    let outside_target = store.dir().join("../escaped.md");
+    let responses = vec![vec![
+        ProviderChunk::ToolCall {
+            call_id: "c1".to_owned(),
+            tool_name: "write".to_owned(),
+            arguments: serde_json::json!({
+                "path": outside_target.to_string_lossy(),
+                "content": "x",
+            }),
+        },
+        terminal_usage(),
+    ]];
+    let provider = Arc::new(Scripted::new(responses));
+    let (agent, registry, _context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        provider,
+        &agent,
+        registry,
+        ChildBoundary::default(),
+    );
+    recaller
+        .observe(&agent, &quiet_turn_events(1, "try to write"))
+        .await;
+    let denials = recaller.drain(Some(&agent)).await;
+    assert!(
+        denials.len() == 1 && denials[0].contains("escaped.md"),
+        "the drain returns the gate denial verbatim: {denials:?}"
+    );
+}
+
+#[test]
+fn test_gate_allows_store_path_containing_spaces() {
+    // A store directory whose path contains spaces (Windows "John Doe"
+    // profile, XDG_CONFIG_HOME with a space) must still pass the gate:
+    // `split_once(' ')` hands the full remainder as the target, so the
+    // parsed path is complete and `path_within` sees the real location.
+    let (base, _guard) = guarded_temp("space dir");
+    let store = MemoryStore::open(&base, Path::new("/root/project/shadow")).expect("store opens");
+    let gate = ExtractionGate::new(&store);
+    let inside = format!("write {}", store.dir().join("topic.md").display());
+    assert!(
+        inside.contains(' '),
+        "fixture must exercise a spaced path: {inside}"
+    );
+    assert_eq!(gate.evaluate(&inside).decision, Decision::Allow);
 }

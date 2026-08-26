@@ -91,25 +91,20 @@ pub async fn run(no_approve: bool) -> ExitCode {
             boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
-    // Contract 160 (same memory wiring as `run` / interactive): the store
-    // resolves once, the index layer rides the composed prompt, and the
-    // recaller observes every successful `agent.run` turn.
-    let memory_store = match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
-        Ok(store) => store,
-        Err(e) => {
-            crate::err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
-    let recaller = memory_store.map(|store| {
+    // Contract 160 (same memory wiring as `run` / interactive): the store and
+    // typed settings resolve once, the index layer rides the composed prompt,
+    // and the recaller observes every successful `agent.run` turn.
+    let (memory_store, memory_settings) =
+        match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                crate::err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         shadow_core::memory::MemoryRecaller::new(
-            store,
-            shadow_config::resolve_memory_settings(config.as_ref())
-                .expect("open_memory_store validated the same resolution"),
-            provider,
-            &agent,
-            registry,
-            boundary,
+            store, settings, provider, &agent, registry, boundary,
         )
     });
 
@@ -152,13 +147,15 @@ pub async fn run(no_approve: bool) -> ExitCode {
         }
     }
     // Contract 160 exit arm (rpc): stdin EOF is the session end — drain
-    // in-flight extractions under the configured deadline, then run the
-    // opt-in dream consolidation. Both ride after the response loop, so no
-    // request ever waits on memory bookkeeping.
+    // in-flight extractions under the configured deadline (surfacing the
+    // gate-denial diagnostics), then run the opt-in dream consolidation on
+    // the blocking pool. Both ride after the response loop, so no request
+    // ever waits on memory bookkeeping.
     if let Some(recaller) = &recaller {
-        recaller.drain(Some(&agent)).await;
+        let denials = recaller.drain(Some(&agent)).await;
+        crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller.store());
+            crate::run::run_exit_dream(recaller.store()).await;
         }
     }
     ExitCode::SUCCESS

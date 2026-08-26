@@ -283,20 +283,16 @@ async fn build_agent(
             boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
-    // Contract 160: resolve the memory store once, render the index layer
-    // into the composed prompt, and build the turn-end recaller over the
-    // SAME store (invalid `[memory]` keys fail the session build — the
-    // classified startup error, never a silent default).
-    let memory_store = crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
-    let recaller = memory_store.map(|store| {
+    // Contract 160: resolve the memory store and typed settings once (invalid
+    // `[memory]` keys fail the session build — the classified startup error,
+    // never a silent default), render the index layer into the composed
+    // prompt, and build the turn-end recaller over the SAME store with the
+    // SAME resolution.
+    let (memory_store, memory_settings) =
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         shadow_core::memory::MemoryRecaller::new(
-            store,
-            shadow_config::resolve_memory_settings(config.as_ref())
-                .expect("open_memory_store validated the same resolution"),
-            provider,
-            &agent,
-            registry,
-            boundary,
+            store, settings, provider, &agent, registry, boundary,
         )
     });
     if let Some(id) = resume {
@@ -414,14 +410,16 @@ async fn run_tui(
     // zombie after every clean quit.
     request_reader_shutdown(&exit_flip_tx);
     let _ = guard.restore();
-    // Contract 160 exit arm (interactive): drain in-flight extractions and
-    // run the opt-in dream consolidation AFTER the terminal is restored —
-    // memory bookkeeping must never hold the operator's screen hostage, and
-    // the single funnel here covers every event_loop exit path.
+    // Contract 160 exit arm (interactive): drain in-flight extractions
+    // (surfacing the gate-denial diagnostics) and run the opt-in dream
+    // consolidation AFTER the terminal is restored — memory bookkeeping must
+    // never hold the operator's screen hostage, and the single funnel here
+    // covers every event_loop exit path.
     if let Some(recaller) = &recaller {
-        recaller.drain(Some(&agent)).await;
+        let denials = recaller.drain(Some(&agent)).await;
+        crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller.store());
+            crate::run::run_exit_dream(recaller.store()).await;
         }
     }
     match result {
@@ -478,10 +476,11 @@ pub(crate) async fn run_dream_command(
 /// Runs the `/remember <text>` path for the interactive session (contract
 /// 160): one manual entry (type=project) through the SAME `MemoryStore::append`
 /// the extractor's writes land in — topic file plus capped index line in one
-/// call. The topic slug is the text's first words (validated by
-/// `safe_topic_name`), the description its first line; the full text is the
-/// body. Empty text is a usage error reported by the caller; the write
-/// reaches the prompt NEXT session (snapshot discipline).
+/// call. The topic slug is the text's first words projected to the
+/// safe-topic charset (see [`remember_slug`]), the description its first
+/// line; the full text is the body. Empty text is a usage error reported by
+/// the caller; the write reaches the prompt NEXT session (snapshot
+/// discipline).
 pub(crate) fn run_remember_command(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     text: &str,
@@ -500,14 +499,7 @@ pub(crate) fn run_remember_command(
         .chars()
         .take(80)
         .collect();
-    let slug_source: String = trimmed
-        .split_whitespace()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("-");
-    let name = shadow_memory::safe_topic_name(&slug_source)
-        .filter(|slug| !slug.is_empty())
-        .unwrap_or_else(|| "remembered".to_owned());
+    let name = remember_slug(trimmed, recaller.store());
     // A same-slug rerun overwrites the topic file deterministically (the
     // remember command's append semantics mirror the extractor's update
     // step), so no disambiguation counter is needed.
@@ -524,6 +516,46 @@ pub(crate) fn run_remember_command(
         ),
         Err(error) => format!("remember: failed ({error})"),
     }
+}
+
+/// Derives the `/remember` topic slug from the text's first three words:
+/// each word keeps only the characters `safe_topic_name` accepts (ASCII
+/// alphanumerics, `-`, `_`), words with an empty projection drop out. Text
+/// with NO projectable word (pure CJK, pure punctuation) falls back to a
+/// `manual-<N>` counter derived from the store's existing files — every
+/// such entry gets its OWN topic file instead of collapsing onto one shared
+/// name that each later `/remember` would overwrite (the pre-fix behavior
+/// silently destroyed earlier CJK memories).
+fn remember_slug(text: &str, store: &shadow_memory::MemoryStore) -> String {
+    let slug: String = text
+        .split_whitespace()
+        .take(3)
+        .filter_map(|word| {
+            let projected: String = word
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            (!projected.is_empty()).then_some(projected)
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("-");
+    if let Some(name) = shadow_memory::safe_topic_name(&slug)
+        && !name.is_empty()
+    {
+        return name;
+    }
+    // No projectable word: number after the highest existing manual-N stem.
+    let next = store
+        .topic_files()
+        .iter()
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
+        .filter_map(|stem| stem.strip_prefix("manual-"))
+        .filter_map(|suffix| suffix.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    format!("manual-{next}")
 }
 
 /// Runs the `/compact` path for the interactive session (contract 066): one
@@ -1756,9 +1788,15 @@ pub fn route_submit(line: &str) -> SubmitRoute {
     {
         return SubmitRoute::Compact;
     }
-    if let Some(rest) = trimmed.strip_prefix("/dream") {
-        // `/dream` takes no arguments; anything after it (beyond whitespace)
-        // still routes to Dream so the host can report the usage shape.
+    if let Some(rest) = trimmed
+        .strip_prefix("/dream")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Same word-boundary rule as `/remember`: "/dreamxyz" is NOT the
+        // dream command (it falls through to the generic slash arm, where a
+        // user-defined command or the unknown-command notice handles it) —
+        // a bare prefix match would hijack every /dream* line into running
+        // a consolidation pass.
         let _ = rest;
         return SubmitRoute::Dream;
     }
@@ -5058,9 +5096,24 @@ mod tests {
 
     // --- Contract 160: /dream and /remember host commands ---
 
-    fn memory_recaller(tag: &str) -> shadow_core::memory::MemoryRecaller {
-        let dir = std::env::temp_dir().join(format!("shadow-dream-{tag}-{}", std::process::id()));
+    /// RAII cleanup for the memory fixture directory (the user's
+    /// delete-temp-files-immediately rule).
+    struct MemDirGuard(std::path::PathBuf);
+
+    impl Drop for MemDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn memory_recaller(tag: &str) -> (shadow_core::memory::MemoryRecaller, MemDirGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-dream-{tag}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
         std::fs::create_dir_all(&dir).expect("dir creates");
+        let guard = MemDirGuard(dir.clone());
         let store =
             shadow_memory::MemoryStore::open(&dir, std::path::Path::new("/root/project/shadow"))
                 .expect("store opens");
@@ -5077,7 +5130,7 @@ mod tests {
             Arc::clone(&registry),
             context,
         );
-        shadow_core::memory::MemoryRecaller::new(
+        let recaller = shadow_core::memory::MemoryRecaller::new(
             store,
             shadow_config::MemorySettings {
                 auto_extract: true,
@@ -5091,7 +5144,8 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
-        )
+        );
+        (recaller, guard)
     }
 
     #[tokio::test]
@@ -5099,7 +5153,7 @@ mod tests {
         // Contract 160 critical: /dream runs the four-phase pass and reports
         // the outcome; a store seeded with duplicates is consolidated (the
         // index is rewritten from the deduplicated topic set).
-        let recaller = memory_recaller("runs");
+        let (recaller, _mem_guard) = memory_recaller("runs");
         for round in 0..3 {
             recaller
                 .store()
@@ -5128,7 +5182,7 @@ mod tests {
     async fn test_dream_busy_under_lock() {
         // A held consolidate-lock returns the busy notice, leaves the store
         // intact, and a retry after release succeeds.
-        let recaller = memory_recaller("busy");
+        let (recaller, _mem_guard) = memory_recaller("busy");
         recaller
             .store()
             .append(&shadow_memory::MemoryEntry {
@@ -5164,12 +5218,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_auto_dream_on_exit_runs_passive_consolidation() {
+    #[tokio::test]
+    async fn test_auto_dream_on_exit_runs_passive_consolidation() {
         // The exit arm calls run_exit_dream only under the settings guard:
         // the same single entry /dream uses (structural pin on all three
-        // entry files), and the pass itself is exercised end-to-end.
-        let recaller = memory_recaller("exit");
+        // entry files), and the pass itself is exercised end-to-end on the
+        // blocking pool (the async exit path never blocks a runtime worker).
+        let (recaller, _mem_guard) = memory_recaller("exit");
         recaller
             .store()
             .append(&shadow_memory::MemoryEntry {
@@ -5179,7 +5234,7 @@ mod tests {
                 body: "yesterday".to_owned(),
             })
             .expect("append");
-        crate::run::run_exit_dream(recaller.store());
+        crate::run::run_exit_dream(recaller.store()).await;
         let index = recaller.store().read_index();
         assert_eq!(index.len(), 1, "the passive pass consolidated the store");
         // The three entry points guard the exit dream behind the resolved
@@ -5204,7 +5259,7 @@ mod tests {
         // /remember writes one topic file plus its index line; the NEXT
         // session's memory layer (a fresh render over the same store) carries
         // the line, and the composed prompt contains it.
-        let recaller = memory_recaller("remember");
+        let (recaller, _mem_guard) = memory_recaller("remember");
         let report = super::run_remember_command(Some(&recaller), "prefers uv for python work");
         assert!(report.contains("remember: saved"), "saved: {report}");
         let index = recaller.store().read_index();
@@ -5235,7 +5290,7 @@ mod tests {
     #[test]
     fn test_remember_without_text_fails_usage() {
         // Empty text yields the usage error and zero writes.
-        let recaller = memory_recaller("usage");
+        let (recaller, _mem_guard) = memory_recaller("usage");
         let report = super::run_remember_command(Some(&recaller), "   ");
         assert!(
             report.contains("usage"),
@@ -5246,6 +5301,73 @@ mod tests {
             "zero topic files on the usage error"
         );
         assert!(recaller.store().read_index().is_empty());
+    }
+
+    #[test]
+    fn test_remember_cjk_text_gets_distinct_topics() {
+        // Text with NO safe-charset word (pure CJK) must NOT collapse onto a
+        // single shared fallback name — the pre-fix behavior silently
+        // overwrote the previous CJK memory on every later /remember. Each
+        // such entry takes its own manual-N topic file, and both index lines
+        // survive.
+        let (recaller, _mem_guard) = memory_recaller("cjk");
+        let first = super::run_remember_command(Some(&recaller), "优先使用 uv 管理 Python 环境");
+        assert!(first.contains("remember: saved"), "first saved: {first}");
+        let second = super::run_remember_command(Some(&recaller), "部署之前必须跑完整的测试套件");
+        assert!(second.contains("remember: saved"), "second saved: {second}");
+        let index = recaller.store().read_index();
+        assert_eq!(index.len(), 2, "two distinct index lines: {index:?}");
+        assert_eq!(
+            recaller.store().topic_files().len(),
+            2,
+            "two distinct topic files — no shared-name overwrite"
+        );
+        // A second run of a DIFFERENT CJK text must not have destroyed the
+        // first body.
+        let bodies: Vec<String> = recaller
+            .store()
+            .topic_files()
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect();
+        assert!(
+            bodies.iter().any(|b| b.contains("uv")),
+            "the first CJK memory body survived: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|b| b.contains("测试套件")),
+            "the second CJK memory body landed: {bodies:?}"
+        );
+    }
+
+    #[test]
+    fn test_dream_route_requires_word_boundary() {
+        // "/dream" routes to Dream; "/dreamxyz" (and any /dream* word) is NOT
+        // the dream command — the bare-prefix match used to hijack custom
+        // commands into running a consolidation pass.
+        assert!(matches!(
+            super::route_submit("/dream"),
+            super::SubmitRoute::Dream
+        ));
+        assert!(matches!(
+            super::route_submit("  /dream  "),
+            super::SubmitRoute::Dream
+        ));
+        assert!(
+            !matches!(super::route_submit("/dreamxyz"), super::SubmitRoute::Dream),
+            "a /dream* word is not the dream command"
+        );
+        assert!(
+            !matches!(
+                super::route_submit("/dreamscape reset"),
+                super::SubmitRoute::Dream
+            ),
+            "a custom /dream* command line is not hijacked"
+        );
+        assert!(matches!(
+            super::route_submit("/dreamscape reset"),
+            super::SubmitRoute::Command(_)
+        ));
     }
 
     #[test]

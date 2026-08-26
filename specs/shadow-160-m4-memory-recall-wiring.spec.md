@@ -46,21 +46,40 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
   write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；bash 整体拒绝。
   越界请求一律拒绝并留诊断记录
 <!-- lint-ack: decision-coverage — 由越界写拒绝场景覆盖 -->
-- 游标语义：会话内 last_extracted_seq 成功后才推进；本段事件存在 write/edit
-  目标命中 store.dir 时跳过派生并推进游标（主对话已写则免重复，CC
-  hasMemoryWritesSince 同构）；155 合并流的事件 seq 即天然有序游标
+- 诊断上浮：抽取门拒绝记录由 fire-and-forget 任务末尾推入会话级累积日志，
+  drain 返回该日志、三入口退出臂经 err_out 逐条上浮（截帽 10 条+溢出计数）
+  ——「拒绝留痕」在操作者可见面兑现，非仅内存字段
+- 沙箱继承（032 纪律同构 child_context_for）：抽取子代理 context 继承父会话
+  sandbox——父沙箱经 StoreExemptSandbox 包装，store.dir 内路径豁免（写记忆
+  是抽取器的本职），其余路径全部委托父边界；父无沙箱则子亦无。抽取代理的
+  读面与主会话同界，不因 fork 受限工具面而获得比父会话更宽的文件可达性
+- 游标语义（评审修复定案）：事件 seq 按回合本地 Vec 从 1 重编（next_seq），
+  跨回合必然重叠，seq 游标不成立；改为 main_wrote 跨回合旗标——任一回合事件
+  含写目标命中 store.dir 即立旗（该回合必非 quiet，含 ToolCall），下一个
+  安静回合消费旗标跳过派生并清零周期，再下一个安静回合恢复派生（CC
+  hasMemoryWritesSince 的会话内等价物）
 <!-- lint-ack: observable-decision-coverage — 由主对话已写跳过场景覆盖 -->
-- 进行中合并与退出 drain：抽取已在跑时新到终局暂存为尾随运行（不丢段）；
-  interactive 退出路径在 shutdown watch 时序内 drain 全部在飞抽取（复用 146
-  出口臂），超时上限取 extract_drain_timeout_secs，超时放弃不留孤儿任务
+- 进行中合并与退出 drain：抽取已在跑时新到终局暂存为尾随标记（到期回合
+  turn_id，不丢段——drain 的尾随运行本就 fork 活会话，标记只需证明「有到期
+  回合」不需事件本体）；interactive 退出路径在 shutdown watch 时序内 drain
+  全部在飞抽取（复用 146 出口臂），超时上限取 extract_drain_timeout_secs，
+  超时放弃不留孤儿任务
 <!-- lint-ack: observable-decision-coverage — 由尾随合并与退出 drain 场景覆盖 -->
 - /dream 斜杠命令：执行确定性 DreamPass::run 四阶段并把 DreamReport 以系统
   消息回显时间线；命令臂 spawn_blocking 包裹不阻塞事件循环；consolidate-lock
   防并发入，锁被占用时返回忙提示且存储不受损；auto_dream_on_exit=true 时
-  会话退出走同一 DreamPass 入口（机械收敛无需 LLM，满足 PRD 自动臂）
+  会话退出走同一 DreamPass 入口（机械收敛无需 LLM，满足 PRD 自动臂）——
+  退出臂同样 spawn_blocking（异步退出路径不在 runtime worker 上做目录扫描）
+- /dream 路由边界（评审修复定案）：与 /remember 同款空白边界匹配——
+  rest 为空或以空白开头才路由 Dream；/dreamxyz、/dreamscape 等词边界外
+  形态落入通用斜杠臂（自定义命令/未知命令通知），不被劫持为收敛执行
 - /remember 手动写入：参数必填缺失返回用法错误；落地单主题文件（type=project）
   并同步 MEMORY.md 追加一行（超帽走既有 write_index_capped）；写入当次会话
   提示词不变（快照纪律），下次装配生效
+- /remember slug 投影（评审修复定案）：slug 取正文前三词的安全字符集投影
+  （ASCII 字母数字与 -/_，逐词投影、空投影词剔除）；无任何可投影词的正文
+  （纯 CJK/纯标点）回落 manual-<N> 序号名（N 取 store 现有同前缀最大值+1）
+  ——每条此类记忆各占一个主题文件，绝不共用固定名相互覆盖
 - 索引消费 v1：索引行相对路径以记忆层首行绝对目录为基准由模型 read；
   per-query 相关性选择（CC findRelevantMemories 形态）明示后续合约
 - 安全面定性：记忆目录是用户可信本地面，注入不经 sanitize 数据边界标注
@@ -134,8 +153,9 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
   测试:
     过滤: test_main_agent_memory_write_skips_extraction
     层级: 单元
-  当 本段事件中存在写目标命中 store.dir 的记录
-  那么 该段跳过派生且游标照常推进（下段恢复抽取）
+  当 写目标命中 store.dir 的回合之后紧跟一个纯文本收场回合
+  那么 该安静回合消费旗标跳过派生、再下一个安静回合恢复派生
+  并且 三步各自断言（写回合立旗/跳过回合零派生/恢复回合派生）
 
 场景: 抽取代理越界写被拒绝
   测试:
@@ -143,6 +163,28 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
     层级: 单元
   当 抽取代理请求写项目源码文件
   那么 请求被直接拒绝且诊断留痕、bash 请求同样全拒
+
+场景: 抽取子代理继承父沙箱且 store 豁免
+  测试:
+    过滤: test_extraction_child_inherits_parent_sandbox_with_store_exempt
+    层级: 单元
+  假设 父会话配置了沙箱边界（拒绝一切路径的记录型桩）
+  当 子代理路径经 StoreExemptSandbox 检查 store 内与 store 外各一路径
+  那么 store 内路径豁免放行且父门零记录、store 外路径委托父门被拒
+
+场景: drain 返回累积的拒绝诊断
+  测试:
+    过滤: test_drain_surfaces_accumulated_denials
+    层级: 集成
+  当 fire-and-forget 抽取的唯一次工具调用为越界写随后进程退出
+  那么 drain 返回值逐字携带该条拒绝记录（诊断上浮承诺兑现）
+
+场景: 含空格的 store 路径正常过门
+  测试:
+    过滤: test_gate_allows_store_path_containing_spaces
+    层级: 单元
+  当 store 目录路径含空格且门评估 store 内写目标
+  那么 split_once 全余串语义下解析目标完整、判定为 Allow
 
 场景: 进行中合并与退出 drain
   测试:
@@ -247,6 +289,20 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
     层级: 单元
   当 执行无正文的 remember 命令
   那么 返回用法类错误且存储零写入
+
+场景: 纯 CJK 正文各占独立主题不互相覆盖
+  测试:
+    过滤: test_remember_cjk_text_gets_distinct_topics
+    层级: 集成
+  当 连续执行两条无安全字符集词的 /remember（纯中文正文）
+  那么 两条各落 manual-N 主题文件与两行索引、前一条正文不被后一条覆盖
+
+场景: dream 路由词边界
+  测试:
+    过滤: test_dream_route_requires_word_boundary
+    层级: 单元
+  当 提交 /dream、尾随空白的 /dream、/dreamxyz、/dreamscape reset
+  那么 前两者路由 Dream、后两者落入通用斜杠命令臂不被劫持
 
 场景: 注入旁路结构守卫
   测试:

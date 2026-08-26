@@ -1179,34 +1179,43 @@ fn discover_project_context(
 ///
 /// The layer snapshot reads the registry and the working directory off the
 /// assembled loop, so the tool listing and the environment tail come from
-/// Resolves the session's memory store (contract 160): the base directory is
-/// the SAME platform global directory the instruction chain resolves against
-/// (single coordinate system), and `MemoryStore::open` sanitizes the project
-/// root into `projects/<sanitized>/memory/`.
+/// Resolves the session's memory store AND settings in ONE pass (contract
+/// 160): the base directory is the SAME platform global directory the
+/// instruction chain resolves against (single coordinate system), and
+/// `MemoryStore::open` sanitizes the project root into
+/// `projects/<sanitized>/memory/`. Returning both kills the second
+/// `resolve_memory_settings` call the recaller construction used to make —
+/// one resolution, one typed value threaded everywhere.
 ///
 /// Returns `Err` for INVALID `[memory]` keys — a zero cadence is a classified
-/// startup error, never a silent default (the spec pins this). `Ok(None)`
-/// means memory is disabled or the store cannot open — the session then runs
-/// with no memory layer and no auto extraction (a warning, never a startup
-/// failure: memory is an enhancement, not a dependency).
+/// startup error, never a silent default (the spec pins this). `Ok((None,
+/// _))` means memory is disabled or the store cannot open — the session then
+/// runs with no memory layer and no auto extraction (a warning, never a
+/// startup failure: memory is an enhancement, not a dependency).
 pub(crate) fn open_memory_store(
     config: Option<&shadow_config::Config>,
-) -> Result<Option<shadow_memory::MemoryStore>, String> {
+) -> Result<
+    (
+        Option<shadow_memory::MemoryStore>,
+        shadow_config::MemorySettings,
+    ),
+    String,
+> {
     let settings = shadow_config::resolve_memory_settings(config)?;
     if !settings.enabled {
-        return Ok(None);
+        return Ok((None, settings));
     }
     let Some(base) = shadow_instructions::InstructionLoader::platform_global_dir() else {
-        return Ok(None);
+        return Ok((None, settings));
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     match shadow_memory::MemoryStore::open(&base, &cwd) {
-        Ok(store) => Ok(Some(store)),
+        Ok(store) => Ok((Some(store), settings)),
         Err(error) => {
             err_out(format!(
                 "shadow: warning: memory store unavailable ({error}); continuing without memory"
             ));
-            Ok(None)
+            Ok((None, settings))
         }
     }
 }
@@ -1220,11 +1229,12 @@ pub(crate) fn memory_layer_of(store: Option<&shadow_memory::MemoryStore>) -> Str
     store.map_or_else(String::new, shadow_core::memory::memory_layer)
 }
 
-/// The ONE memory-aware assembly (contract 160): resolves the store, renders
-/// the index layer into the composed system prompt through the shared
-/// `_with_globals` path (global-dir discovery stays in this file — the
-/// single-discovery structural guard pins that), and hands the store back so
-/// the entry point can build its [`MemoryRecaller`] over the SAME instance.
+/// The ONE memory-aware assembly (contract 160): resolves the store and the
+/// typed settings, renders the index layer into the composed system prompt
+/// through the shared `_with_globals` path (global-dir discovery stays in
+/// this file — the single-discovery structural guard pins that), and hands
+/// both back so the entry point builds its [`MemoryRecaller`] over the SAME
+/// store instance with the SAME resolution.
 ///
 /// # Errors
 ///
@@ -1233,8 +1243,14 @@ pub(crate) fn memory_layer_of(store: Option<&shadow_memory::MemoryStore>) -> Str
 pub(crate) fn apply_memory_instructions(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
-) -> Result<Option<shadow_memory::MemoryStore>, String> {
-    let memory_store = open_memory_store(config)?;
+) -> Result<
+    (
+        Option<shadow_memory::MemoryStore>,
+        Option<shadow_config::MemorySettings>,
+    ),
+    String,
+> {
+    let (memory_store, settings) = open_memory_store(config)?;
     let layer = memory_layer_of(memory_store.as_ref());
     apply_project_instructions_with_globals(
         agent,
@@ -1242,7 +1258,8 @@ pub(crate) fn apply_memory_instructions(
         shadow_instructions::InstructionLoader::platform_global_dir(),
         &layer,
     );
-    Ok(memory_store)
+    let settings = memory_store.is_some().then_some(settings);
+    Ok((memory_store, settings))
 }
 
 /// Renders the `<project-context>` layer for one assembly, degrading to an
@@ -1443,18 +1460,20 @@ pub async fn run(
     // fail the run here — a zero cadence is a classified startup error, never
     // a silent default), render the index layer over it, and let the same
     // store feed the turn-end recaller below.
-    let memory_store = match apply_memory_instructions(&mut agent, config.as_ref()) {
-        Ok(store) => store,
-        Err(e) => return fail(json, &e, 2),
-    };
+    let (memory_store, memory_settings) =
+        match apply_memory_instructions(&mut agent, config.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return fail(json, &e, 2),
+        };
     // The recaller forks the assembled session (provider, registry, prompt
-    // prefix); `None` when memory is disabled — no store, no observer.
-    let recaller = memory_store.map(|store| {
+    // prefix); `None` when memory is disabled — no store, no observer. The
+    // settings ride the SAME resolution the assembly made (one pass, no
+    // re-resolve).
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         let boundary = child_boundary_from(&limits);
         shadow_core::memory::MemoryRecaller::new(
             store,
-            shadow_config::resolve_memory_settings(config.as_ref())
-                .expect("open_memory_store validated the same resolution"),
+            settings,
             Arc::clone(&provider),
             &agent,
             Arc::clone(agent.registry()),
@@ -1537,32 +1556,60 @@ pub async fn run(
         ));
     }
     // Contract 160 exit arm: drain in-flight extractions under the configured
-    // deadline, then run the passive dream consolidation when the operator
-    // opted in. Both ride AFTER the report — a memory write must never delay
-    // the answer's visibility.
+    // deadline (surfacing the session's gate-denial diagnostics), then run
+    // the passive dream consolidation when the operator opted in. Both ride
+    // AFTER the report — a memory write must never delay the answer's
+    // visibility.
     if let Some(recaller) = &recaller {
-        recaller.drain(Some(&agent)).await;
+        let denials = recaller.drain(Some(&agent)).await;
+        report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            run_exit_dream(recaller.store());
+            run_exit_dream(recaller.store()).await;
         }
     }
     ExitCode::SUCCESS
 }
 
+/// Surfaces the extraction gate-denial diagnostic trail on stderr (contract
+/// 160's "denials leave a trace" promise): one line per denial, capped so a
+/// runaway extractor cannot flood the terminal.
+pub(crate) fn report_extraction_denials(denials: &[String]) {
+    const MAX_REPORTED: usize = 10;
+    for denial in denials.iter().take(MAX_REPORTED) {
+        err_out(format!(
+            "shadow: warning: memory extraction denied: {denial}"
+        ));
+    }
+    let extra = denials.len().saturating_sub(MAX_REPORTED);
+    if extra > 0 {
+        err_out(format!(
+            "shadow: warning: {extra} more extraction denials suppressed"
+        ));
+    }
+}
+
 /// The exit-time dream consolidation (contract 160): the same deterministic
-/// four-phase pass `/dream` runs, synchronous and file-bound, AFTER the
-/// session answer is out — the exit path waits for it (bounded by the pass's
-/// own file scanning), and a busy lock is a no-op, never an exit failure.
-pub(crate) fn run_exit_dream(store: &shadow_memory::MemoryStore) {
-    match shadow_memory::DreamPass::run(store, Utc::now()) {
-        Ok(report) => {
+/// four-phase pass `/dream` runs on the blocking pool (pure file IO — the
+/// same discipline `run_dream_command` applies; the async exit path never
+/// blocks a runtime worker on directory scanning), AFTER the session answer
+/// is out, and a busy lock is a no-op, never an exit failure.
+pub(crate) async fn run_exit_dream(store: &shadow_memory::MemoryStore) {
+    let store = store.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || shadow_memory::DreamPass::run(&store, Utc::now()))
+            .await;
+    match outcome {
+        Ok(Ok(report)) => {
             err_out(format!(
                 "shadow: dream consolidated ({} topics, index {} -> {} lines)",
                 report.topics, report.index_lines_before, report.index_lines_after
             ));
         }
-        Err(shadow_memory::MemoryError::Locked) => {
+        Ok(Err(shadow_memory::MemoryError::Locked)) => {
             err_out("shadow: dream skipped (another pass holds the lock)");
+        }
+        Ok(Err(error)) => {
+            err_out(format!("shadow: warning: dream failed ({error})"));
         }
         Err(error) => {
             err_out(format!("shadow: warning: dream failed ({error})"));
