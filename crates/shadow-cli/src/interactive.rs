@@ -227,7 +227,19 @@ async fn build_agent(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 resolution rides at the entry point (same failure
+    // semantics as `run` / rpc): a web-search config error fails the
+    // session build instead of silently degrading to no-web.
+    let web_search = crate::run::resolve_web_search(config.as_ref())?;
+    let context = crate::run::gated_context(
+        cwd,
+        no_approve,
+        mode,
+        rules,
+        sandbox,
+        config.as_ref(),
+        web_search,
+    );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / rpc): web_search enters the table only with a resolved
     // provider credential.
@@ -2545,6 +2557,7 @@ mod tests {
             rules,
             None,
             None,
+            None,
         ));
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
@@ -3123,6 +3136,7 @@ mod tests {
             false,
             "ask",
             shadow_execpolicy::rules::RuleFile::default(),
+            None,
             None,
             None,
         );

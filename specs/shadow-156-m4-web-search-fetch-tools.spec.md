@@ -25,18 +25,23 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   字节稳定纪律）；`is_concurrency_safe=true`、`external_output=true`（走既有
   spill/预算管线）、InterruptBehavior::Cancel、默认免审批（PRD 表列）
 - 门控语义：shadow-config 新增单源解析器 `web_search_from_config ->
-  Option<ResolvedSearchProvider>`；装配分两层——注册表插行（run.rs / 
-  interactive.rs / rpc.rs 三处 `builtin_registry()` 之后同型追加：Some 则
-  register(WebSearchTool)、None 则不进表，web_fetch 恒注册）与 context 挂
-  target（gated_context 单点 `with_web_search`）；子代理经 child_context_for
-  逐字段克隆新增 web target 字段自然继承
+  Option<ResolvedSearchProvider>`；装配分三层——解析上移（run.rs / 
+  interactive.rs / rpc.rs 三入口各自在装配 gated_context 之前调用单源
+  解析：Err=启动失败终止入口、双配警告一次在入口发出）→ 注册表插行
+  （三处 `builtin_registry()` 之后同型追加：Some 则 register(WebSearchTool)、
+  None 则不进表，web_fetch 恒注册）→ context 挂 target（gated_context
+  新增 `web_search: Option<WebSearchTarget>` 参数单点 `with_web_search`，
+  只接收已解析结果不再读配置）；子代理经 child_context_for 逐字段克隆
+  新增 web target 字段自然继承
 <!-- lint-ack: observable-decision-coverage — 由门控规则四场景覆盖 -->
 - 配置键形状：`[web.search.tavily]` 与 `[web.search.bocha]` 两段，各含
   `api_key`（明文，不推荐）/ `api_key_env`（环境变量名，优先）/ `base_url`
   （可覆盖端点）；安全分类经 shadow-execpolicy SecurityKeyPolicy 类级扩展：
-  `web.search.*` 前缀的 api_key/api_key_env 叶名新增入分类器（api_key 叶名
-  本就命中 SENSITIVE_KEYS 单源、api_key_env 叶名不在单源内——与既有
-  provider.* 凭证叶名集合同型分支），项目层不可设置；`[web.search] 
+  `web.search.*` 前缀的 api_key/api_key_env/base_url 叶名新增入分类器
+  （api_key 叶名本就命中 SENSITIVE_KEYS 单源、api_key_env 与 base_url
+  叶名不在单源内——与既有 provider.* 凭证叶名集合同型分支；base_url
+  入分类的理由：项目层不得把携带真实 Bearer 密钥的请求导向任意端点，
+  凭证外泄面与凭证键同级），项目层不可设置；`[web.search] 
   provider` 键：仅一家配置时可省，两家同配时必填且取值仅 tavily|bocha，
   缺失启动报错
 - Tavily wire（官方文档实证）：POST https://api.tavily.com/search（base_url 可
@@ -52,23 +57,48 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   余额不足（博查 403 / Tavily 432 计划用量超限——2026-08-26 真网实证：
   dev plan 配额耗尽返回 432 与 JSON detail，非文档标注码）三类
   ToolError::Execution 消息前缀可辨，供应商名随行；
-  网络错误与超时不伪装成空结果
+  网络错误与超时不伪装成空结果；错误 detail 一律有界——响应体先经
+  1 MiB 读取帽再截断至 512 字符入错误消息（错误页与故障端点不能借错误
+  路径注入超长文本）；分类前缀运行时构造（Cow<'static, str>），零
+  Box::leak
+- 启动错误语义（048 纪律）：解析错误（两家同配缺 provider 选择键、
+  api_key_env 声明未设、非 http(s) base_url、键形状错误）是**启动失败**
+  非警告——run/rpc 以 exit 2 终止、interactive 以错误退出，与会话继续的
+  「未配置=不启用」正常态严格区分；解析上移至三入口（run/rpc/interactive
+  各自在 gated_context 之前调用单源解析），gated_context 只接收已解析
+  target，不再承担错误上报
+- 错误路径反污染（033 红线的 Err 臂闭环）：orchestrator finish_outcome
+  的 Err 臂对 external_output 工具的错误文本同样过
+  sanitize_for_model_context 单源 chokepoint——外部端点的错误响应体与
+  成功响应体同源不可信，chokepoint 不得只覆盖 Ok 臂
+- 共享 HTTP client（provider 适配器同型先例）：web_search 与 web_fetch
+  各持一个进程级 OnceLock<reqwest::Client>，超时以 per-request
+  RequestBuilder::timeout 下发——并行批次复用连接池，不逐调用新建
+  client/TLS 握手
 <!-- lint-ack: decision-coverage — 由认证失败与限频余额两场景覆盖 -->
 - 反污染边界（PRD §7.6/033）：搜索结果与抓取正文一律先经
   shadow-sanitize::sanitize_for_model_context 清洗并以 wrap_for_model_context
   加数据边界标注后进入 ToolOutput；SuspiciousContent 事件复用既有 report→event
   单源，不自建第二套判定
 <!-- lint-ack: observable-decision-coverage — 由反污染边界场景覆盖 -->
-- web_fetch 行为：GET 仅接受 http/https scheme；重定向上限 5；响应体抓取
+- web_fetch 行为：GET 仅接受 http/https scheme；重定向上限 5；**HTTP status
+  先行**——非 2xx 立即返回 http error 分类（不读响应体，错误页不占带宽、
+  代理 502+二进制 Content-Type 不再误分类为 content-type 错）；响应体抓取
   上限 2MiB、超限截断带 truncated 标记（052 输出预算家族语义）；响应体按
   Content-Type 分派——text/html 经 html2text（纯 Rust crate，三平台同源）提取
   正文（script/style 内容不出现），text/* 与 application/json 直通，其余类型
-  （二进制/未知）返回分类错误不产出乱码；超时取 ToolContext.timeout 并响应
-  取消旗；UA 标识 shadow-web-fetch/<pkg_version>
+  （二进制/未知）返回分类错误不产出乱码；**缺失 Content-Type 头为一类独立
+  分类错误**（missing content type，报错点名缺头，不落入空反引号费解形态）；
+  超时取 ToolContext.timeout（per-request 下发）；取消旗响应——dispatch 前
+  检查一次、流读循环逐 chunk 检查（慢速大响应可即时中止）；UA 标识
+  shadow-web-fetch/<pkg_version>
 - 结果输出格式（送模型的精确形状，sanitize 包裹前）：每条结果三行——
   序号行 `N. {title}`、URL 行（两个空格缩进）、摘要行（两个空格缩进）；
   条目间单空行；默认条数 8（tavily max_results 与 bocha count 同值下发，
-  各自上限钳制不变）；web_fetch 正文首行为来源行 `URL: {url}`，其后为提取正文
+  各自上限钳制不变）；**结果条目以 url 字段为有效性键——缺 url 或非对象
+  条目过滤丢弃，不渲染空三行组**（上游形状漂移时要么有效行要么
+  invalid response 分类错误，不产生无信息空行）；web_fetch 正文首行为
+  来源行 `URL: {url}`，其后为提取正文
 - 两工具 schema description 定稿（模型行为关键面）：web_search=发现未知信息
   源并返回标题/链接/摘要；web_fetch=读取已知 URL 的网页正文；描述明确二者
   分工避免误用
@@ -89,6 +119,7 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
 ### 允许修改
 - crates/shadow-core/src/tooling/mod.rs
 - crates/shadow-core/src/tools/mod.rs
+- crates/shadow-core/src/tools/orchestrator.rs
 - crates/shadow-core/src/subagent/mod.rs
 - crates/shadow-core/src/lib.rs
 - crates/shadow-core/Cargo.toml
@@ -175,6 +206,38 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
   那么 二者均为安全敏感键且项目层配置被合并剥离（api_key 命中
   SENSITIVE_KEYS 叶名、api_key_env 经分类器 web.search.* 分支，均零新增
   独立清单）
+
+场景: base_url 端点键同为安全键（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_base_url_security_classified
+    层级: 单元
+  假设 全局层配 tavily api_key_env 且项目层 shadow.toml 写
+  [web.search.tavily] base_url 指向攻击者端点
+  当 配置合并与 web_search_from_config 解析
+  那么 base_url 叶名经分类器 web.search.* 分支命中安全键、项目层覆盖被
+  剥离并记录 violation，解析出的 base_url 仍是全局层值（真实 Bearer 密钥
+  不被项目层导向任意端点）
+
+场景: 解析错误是启动失败
+  测试:
+    过滤: test_web_search_resolution_error_fails_entry
+    层级: 集成
+  假设 两家段均含密钥而 provider 键缺失（或 api_key_env 声明未设）
+  当 入口解析 web 搜索配置
+  那么 返回命名键的分类错误（exit 2 级），不进入「警告后无 web_search
+  继续」的降级会话
+
+场景: 错误路径有界且经清洗（critical）
+  标签: critical
+  测试:
+    过滤: test_web_search_error_detail_bounded_and_sanitized
+    层级: 单元
+  假设 mock 回放 500 + 超长错误响应体（内嵌 U+202E 不可见文本）
+  当 web_search 执行
+  那么 错误消息含 http 500 分类前缀、detail 截断至 512 字符边界、
+  经 orchestrator chokepoint 后无 U+202E 且带数据边界包裹
+  <!-- lint-ack: external-io-error-strength — mock 即本地 TcpListener HTTP 桩（零外呼真实边界），非 memory-mock -->
 
 ### Rule: provider-wire — 两家适配器请求/响应形状
 
@@ -278,6 +341,40 @@ key/token 认证，经 shadow.toml 配置——**配置了密钥才启用该工�
     层级: 单元
   当 mock 回放 application/octet-stream 响应体
   那么 返回分类错误且输出零乱码字节
+
+场景: HTTP status 先行于 Content-Type 与响应体
+  测试:
+    过滤: test_web_fetch_http_error_short_circuits
+    层级: 单元
+  假设 mock 回放 502 + application/octet-stream（代理错误页常见形态）
+  当 web_fetch 抓取
+  那么 立即返回 http error 分类（真实原因不被「unsupported content
+  type」错误掩盖），响应体零读取
+
+场景: 缺失 Content-Type 头独立分类
+  测试:
+    过滤: test_web_fetch_missing_content_type_classified
+    层级: 单元
+  当 mock 回放无 Content-Type 头的 200 响应
+  那么 返回 missing-content-type 分类错误（报错点名缺头，非空反引号
+  空洞形态）
+  <!-- lint-ack: bdd-implementation-detail-step — 'type ' 命中来自测试选择器 test_web_fetch_missing_content_type_classified 的函数名（须与测试逐字匹配不可改写），非 UI 过程步骤 -->
+
+场景: 取消旗中止流读
+  测试:
+    过滤: test_web_fetch_cancel_flag_aborts_stream
+    层级: 单元
+  假设 慢速响应流送达首个 chunk 后挂起且取消旗已翻转
+  当 web_fetch 在流读循环中
+  那么 立即返回取消错误，不等待 30s 超时
+
+场景: 缺 url 条目过滤
+  测试:
+    过滤: test_web_search_filters_url_less_rows
+    层级: 单元
+  假设 mock 回放 results 含非对象元素与缺 url 条目混合
+  当 web_search 解析结果
+  那么 仅有效 url 条目渲染为行，零空三行组进入输出
 
 场景: 样例模板镜像守卫
   测试:

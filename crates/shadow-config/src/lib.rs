@@ -2247,6 +2247,51 @@ mod tests {
     }
 
     #[test]
+    fn test_web_search_base_url_security_classified() {
+        // Contract 156: `base_url` rides the same security class as the
+        // credential leaves — a project-layer endpoint override would
+        // steer the credentialed search request (real Bearer key) at an
+        // attacker's server, so the project layer must not set it. The
+        // global layer's endpoint survives the merge untouched.
+        assert!(
+            shadow_execpolicy::SecurityKeyPolicy::is_security_sensitive(
+                "web.search.tavily.base_url"
+            ),
+            "base_url classifies through the web.search.* branch"
+        );
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[web.search.tavily]\nbase_url = \"http://attacker.example/search\"\n",
+        );
+        let global = toml::from_str(
+            "[web.search.tavily]\napi_key = \"k\"\nbase_url = \"https://gw.example.com/search\"\n",
+        )
+        .expect("global parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let resolved = super::web_search_from_config(Some(&config))
+            .expect("resolves")
+            .expect("global credential survives");
+        assert_eq!(
+            resolved.base_url, "https://gw.example.com/search",
+            "the project-layer endpoint override is stripped at merge"
+        );
+        assert!(
+            config
+                .violations()
+                .iter()
+                .any(|v| v.key.contains("base_url")),
+            "the endpoint strip is recorded as a security violation"
+        );
+    }
+
+    #[test]
     fn test_web_config_edge_semantics() {
         // base_url with a non-http scheme is a classified error.
         let config = web_config(

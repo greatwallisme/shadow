@@ -427,6 +427,8 @@ enabled = false
 # ---- 网页搜索（安全键，只能放全局配置或 .shadow.local）----
 # 配了密钥才会启用 web_search 工具；不配则模型看不到它。web_fetch 抓网页
 # 不需要密钥、恒可用。两家供应商二选一：Tavily（海外）或博查 Bocha（国内）。
+# 本节三个键（api_key/api_key_env/base_url）都是安全键：base_url 决定密钥
+# 发往哪个端点，与密钥同级防护，项目层 shadow.toml 写了会被忽略。
 # [web.search]
 # provider = "tavily"              # tavily | bocha；两家都配密钥时必填，只配一家可省
 # [web.search.tavily]

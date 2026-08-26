@@ -45,7 +45,24 @@ pub async fn run(no_approve: bool) -> ExitCode {
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = crate::run::gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 resolution rides at the entry point (same failure
+    // semantics as `run`): a web-search config error fails the session.
+    let web_search = match crate::run::resolve_web_search(config.as_ref()) {
+        Ok(target) => target,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let context = crate::run::gated_context(
+        cwd,
+        no_approve,
+        mode,
+        rules,
+        sandbox,
+        config.as_ref(),
+        web_search,
+    );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / interactive): web_search enters the table only with a
     // resolved provider credential.

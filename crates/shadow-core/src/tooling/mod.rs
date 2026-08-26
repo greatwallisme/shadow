@@ -2126,12 +2126,84 @@ fn render_search_rows(rows: &[WebSearchRow]) -> String {
 
 /// Builds a `web_search` error with the vendor name riding along (contract
 /// 156 error classification): the message carries the class prefix and the
-/// provider; the API key never appears.
+/// provider; the API key never appears. The detail is bounded by
+/// [`WEB_ERROR_DETAIL_CHARS`] — an endpoint's error page must not ride the
+/// error path into unbounded model context.
 fn web_search_error(provider: &str, class: &str, detail: &str) -> ToolError {
     ToolError::Execution {
         tool: "web_search".to_owned(),
-        message: format!("web_search [{provider}] {class}: {detail}"),
+        message: format!(
+            "web_search [{provider}] {class}: {}",
+            truncate_chars(detail, WEB_ERROR_DETAIL_CHARS)
+        ),
     }
+}
+
+/// Character ceiling for any external detail riding a web-tool error
+/// message (contract 156): error pages are untrusted external text, so the
+/// class prefix stays identifiable while the payload stays bounded.
+const WEB_ERROR_DETAIL_CHARS: usize = 512;
+
+/// Truncates `text` to at most `limit` characters on a char boundary,
+/// appending an explicit marker when truncation happened.
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(limit).collect();
+    format!("{cut}...[truncated {limit} chars]")
+}
+
+/// The error-class prefix for a non-success HTTP status (contract 156
+/// vendor taxonomy): tavily 401 auth / 429 rate limit / 432 plan usage
+/// limit; bocha 401 auth / 403 quota / 429 rate limit. Constructed per
+/// call — never `Box::leak`ed (a leaking match arm would grow monotonically
+/// in a long session retrying a failing endpoint).
+fn web_search_status_class(status: reqwest::StatusCode) -> String {
+    match status.as_u16() {
+        401 => "authentication failed".to_owned(),
+        403 | 432 => "quota exhausted".to_owned(),
+        429 => "rate limited".to_owned(),
+        other => format!("http {other}"),
+    }
+}
+
+/// The process-shared HTTP client for `web_search` (contract 156): built
+/// once, reused across calls so parallel batches share the connection pool
+/// (the provider adapters' build-once precedent); the per-call timeout
+/// rides each request builder instead of the client.
+fn web_search_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        // A build failure here is environmental (TLS backend unavailable);
+        // reqwest documents no recoverable cause, so the tool surface turns
+        // it into a network-class error per call via `get_or_init` fallback.
+        reqwest::Client::builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Reads at most `cap` bytes of a response body (contract 156 error-path
+/// bound): the 052 budget-family semantics applied to the error face — an
+/// oversized error page is sampled, never buffered whole.
+async fn read_body_capped(response: reqwest::Response, cap: usize) -> Result<String, ToolError> {
+    use futures::StreamExt as _;
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ToolError::Execution {
+            tool: "web_search".to_owned(),
+            message: format!("web_search network: {e}"),
+        })?;
+        if body.len() + chunk.len() > cap {
+            let room = cap.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Runs one web-search POST against `base_url` with the Bearer credential,
@@ -2143,10 +2215,6 @@ async fn web_search_post(
     timeout: std::time::Duration,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<serde_json::Value, ToolError> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| web_search_error(&target.provider, "network", &e.to_string()))?;
     if let Some(flag) = cancel
         && flag.load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -2155,8 +2223,9 @@ async fn web_search_post(
             message: "web_search canceled".to_owned(),
         });
     }
-    let response = client
+    let response = web_search_client()
         .post(&target.base_url)
+        .timeout(timeout)
         .bearer_auth(&target.api_key)
         .json(&body)
         .send()
@@ -2174,22 +2243,22 @@ async fn web_search_post(
             web_search_error(&target.provider, class, &e.to_string())
         })?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| web_search_error(&target.provider, "network", &e.to_string()))?;
+    // Error bodies are external untrusted text: read under a hard cap, then
+    // truncate again at the message boundary (web_search_error). One
+    // megabyte is a generous sample of any vendor error envelope.
+    let text = read_body_capped(response, 1024 * 1024).await.map_err(|e| {
+        let detail = e.to_string();
+        let trimmed = detail
+            .strip_prefix("web_search network: ")
+            .unwrap_or(&detail);
+        web_search_error(&target.provider, "network", trimmed)
+    })?;
     if !status.is_success() {
-        // Vendor error taxonomy (official docs plus the live-verified
-        // tavily code): tavily 401 auth / 429 rate limit / 432 plan usage
-        // limit; bocha 401 auth / 403 quota / 429 rate limit; the provider
-        // name rides every class.
-        let class = match status.as_u16() {
-            401 => "authentication failed",
-            403 | 432 => "quota exhausted",
-            429 => "rate limited",
-            other => Box::leak(format!("http {other}").into_boxed_str()),
-        };
-        return Err(web_search_error(&target.provider, class, &text));
+        return Err(web_search_error(
+            &target.provider,
+            &web_search_status_class(status),
+            &text,
+        ));
     }
     serde_json::from_str(&text).map_err(|e| {
         web_search_error(
@@ -2231,24 +2300,26 @@ async fn tavily_search(
                 "missing `results` array",
             )
         })?;
+    // Entries without a url are dropped (contract 156): a shape-drifted
+    // payload yields valid rows or an invalid-response error, never blank
+    // three-line groups in the model context.
     Ok(results
         .iter()
-        .map(|item| WebSearchRow {
-            title: item
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            url: item
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            snippet: item
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+        .filter_map(|item| {
+            let url = item.get("url").and_then(serde_json::Value::as_str)?;
+            Some(WebSearchRow {
+                title: item
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                url: url.to_owned(),
+                snippet: item
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
         })
         .collect())
 }
@@ -2282,11 +2353,11 @@ async fn bocha_search(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown error");
         let class = if code == 401 {
-            "authentication failed"
+            "authentication failed".to_owned()
         } else {
-            Box::leak(format!("code {code}").into_boxed_str())
+            format!("code {code}")
         };
-        return Err(web_search_error(&target.provider, class, message));
+        return Err(web_search_error(&target.provider, &class, message));
     }
     let results = json
         .pointer("/data/webPages/value")
@@ -2298,27 +2369,26 @@ async fn bocha_search(
                 "missing `data.webPages.value` array",
             )
         })?;
+    // Entries without a url are dropped (contract 156): same validity key
+    // as the tavily dialect — no blank three-line groups from shape drift.
     Ok(results
         .iter()
-        .map(|item| {
+        .filter_map(|item| {
+            let url = item.get("url").and_then(serde_json::Value::as_str)?;
             let snippet = item
                 .get("summary")
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| item.get("snippet").and_then(serde_json::Value::as_str))
                 .unwrap_or_default();
-            WebSearchRow {
+            Some(WebSearchRow {
                 title: item
                     .get("name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                url: item
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                url: url.to_owned(),
                 snippet: snippet.to_owned(),
-            }
+            })
         })
         .collect())
 }
@@ -2409,6 +2479,20 @@ const WEB_FETCH_BODY_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// error, not an unbounded chase.
 const WEB_FETCH_MAX_REDIRECTS: usize = 5;
 
+/// The process-shared HTTP client for `web_fetch` (contract 156): built
+/// once with the redirect policy and UA, reused across calls (connection
+/// pooling); the per-call timeout rides each request builder.
+fn web_fetch_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(WEB_FETCH_MAX_REDIRECTS))
+            .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// `web_fetch`: read the text of a known URL (contract 156). Credential-free
 /// and always registered. HTML bodies are converted to readable text
 /// (script/style content never appears); text and JSON pass through; other
@@ -2442,102 +2526,160 @@ impl Tool for WebFetchTool {
         ctx: &'a ToolContext,
         args: serde_json::Value,
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
-        Box::pin(async move {
-            use futures::StreamExt as _;
-            let url = arg(&args, "url")?;
-            // Scheme gate BEFORE any I/O: a file:// target is rejected
-            // without touching the filesystem.
-            let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
-                tool: "web_fetch".to_owned(),
-                detail: format!("invalid URL: {e}"),
-            })?;
-            if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                return Err(ToolError::InvalidArguments {
-                    tool: "web_fetch".to_owned(),
-                    detail: format!(
-                        "only http/https URLs are supported, got scheme `{}`",
-                        parsed.scheme()
-                    ),
-                });
-            }
-            let fetch_error = |class: &str, detail: String| ToolError::Execution {
-                tool: "web_fetch".to_owned(),
-                message: format!("web_fetch {class}: {detail}"),
-            };
-            let client = reqwest::Client::builder()
-                .timeout(ctx.timeout)
-                .redirect(reqwest::redirect::Policy::limited(WEB_FETCH_MAX_REDIRECTS))
-                .user_agent(concat!("shadow-web-fetch/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|e| fetch_error("network", e.to_string()))?;
-            let response = client.get(url).send().await.map_err(|e| {
-                let class = if e.is_timeout() {
-                    "timeout"
-                } else if e.is_redirect() {
-                    "too many redirects"
-                } else {
-                    "network"
-                };
-                fetch_error(class, e.to_string())
-            })?;
-            let status = response.status();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
+        Box::pin(web_fetch_execute(ctx, args))
+    }
+}
+
+/// Builds a `web_fetch` execution-class error with the shared detail bound.
+fn web_fetch_error(class: &str, detail: &str) -> ToolError {
+    ToolError::Execution {
+        tool: "web_fetch".to_owned(),
+        message: format!(
+            "web_fetch {class}: {}",
+            truncate_chars(detail, WEB_ERROR_DETAIL_CHARS)
+        ),
+    }
+}
+
+/// Validates one fetched response head (contract 156): HTTP status FIRST —
+/// a non-2xx is reported immediately without reading the body (the real
+/// failure cause is never masked by a content-type verdict on the error
+/// page); then the Content-Type dispatch, with a missing header as its own
+/// class. Returns the lowercased mime of a text-ish 2xx response.
+fn web_fetch_validate_head(response: &reqwest::Response) -> Result<String, ToolError> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(web_fetch_error("http error", &format!("status {status}")));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
                 .split(';')
                 .next()
                 .unwrap_or_default()
                 .trim()
-                .to_ascii_lowercase();
-            let mime = content_type.as_str();
-            let is_text = mime == "text/html"
-                || mime == "application/xhtml+xml"
-                || mime.starts_with("text/")
-                || mime == "application/json"
-                || mime.ends_with("+json");
-            if !is_text {
-                return Err(fetch_error(
-                    "unsupported content type",
-                    format!("`{mime}` is not a text or HTML response"),
-                ));
-            }
-            // Bounded capture: read at most cap+1 bytes so an oversized body
-            // is detectable without loading it whole (052 budget family).
-            let mut stream = response.bytes_stream();
-            let mut body: Vec<u8> = Vec::new();
-            let mut truncated = false;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| fetch_error("network", e.to_string()))?;
-                if body.len() + chunk.len() > WEB_FETCH_BODY_CAP_BYTES {
-                    let room = WEB_FETCH_BODY_CAP_BYTES.saturating_sub(body.len());
-                    body.extend_from_slice(&chunk[..room]);
-                    truncated = true;
-                    break;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            if !status.is_success() {
-                return Err(fetch_error(
-                    "http error",
-                    format!("status {status} after fetching body for error reporting"),
-                ));
-            }
-            let text = String::from_utf8_lossy(&body);
-            let extracted = if mime == "text/html" || mime == "application/xhtml+xml" {
-                html2text::from_read(text.as_bytes(), usize::MAX)
-                    .map_err(|e| fetch_error("html extraction", format!("malformed HTML: {e}")))?
-            } else {
-                text.into_owned()
-            };
-            let mut output = format!("URL: {url}\n{extracted}");
-            if truncated {
-                output.push_str("\n[web_fetch: response body truncated at 2 MiB]");
-            }
-            Ok(ToolOutput::ok(output))
-        })
+                .to_ascii_lowercase()
+        });
+    // A missing Content-Type header is its own classified error: the
+    // message names the missing header instead of rendering an empty mime
+    // in backticks.
+    let Some(mime) = content_type else {
+        return Err(web_fetch_error(
+            "missing content type",
+            "the response carries no Content-Type header",
+        ));
+    };
+    let is_text = mime == "text/html"
+        || mime == "application/xhtml+xml"
+        || mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json");
+    if !is_text {
+        return Err(web_fetch_error(
+            "unsupported content type",
+            &format!("`{mime}` is not a text or HTML response"),
+        ));
     }
+    Ok(mime)
+}
+
+/// Bounded cancel-aware body capture (contract 156): reads at most
+/// [`WEB_FETCH_BODY_CAP_BYTES`] so an oversized body is detectable without
+/// loading it whole (052 budget family); the cancel flag is re-checked per
+/// chunk so a slow large response aborts promptly on turn cancel. Returns
+/// the captured bytes and whether truncation happened.
+async fn web_fetch_capture(
+    response: reqwest::Response,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(Vec<u8>, bool), ToolError> {
+    use futures::StreamExt as _;
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        if let Some(flag) = cancel
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(web_fetch_error(
+                "canceled",
+                "turn cancel observed mid-stream",
+            ));
+        }
+        let chunk = chunk.map_err(|e| web_fetch_error("network", &e.to_string()))?;
+        if body.len() + chunk.len() > WEB_FETCH_BODY_CAP_BYTES {
+            let room = WEB_FETCH_BODY_CAP_BYTES.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
+/// The `web_fetch` body (contract 156), split from the `Tool` impl so the
+/// trait method stays a one-liner: scheme gate → shared-client GET →
+/// status-first verdict → content-type dispatch → bounded cancel-aware
+/// capture → HTML extraction.
+async fn web_fetch_execute(
+    ctx: &ToolContext,
+    args: serde_json::Value,
+) -> Result<ToolOutput, ToolError> {
+    let url = arg(&args, "url")?;
+    // Scheme gate BEFORE any I/O: a file:// target is rejected
+    // without touching the filesystem.
+    let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
+        tool: "web_fetch".to_owned(),
+        detail: format!("invalid URL: {e}"),
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ToolError::InvalidArguments {
+            tool: "web_fetch".to_owned(),
+            detail: format!(
+                "only http/https URLs are supported, got scheme `{}`",
+                parsed.scheme()
+            ),
+        });
+    }
+    let cancel = ctx.cancel.get();
+    if let Some(flag) = cancel
+        && flag.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(web_fetch_error(
+            "canceled",
+            "turn cancel observed before dispatch",
+        ));
+    }
+    let response = web_fetch_client()
+        .get(url)
+        .timeout(ctx.timeout)
+        .send()
+        .await
+        .map_err(|e| {
+            let class = if e.is_timeout() {
+                "timeout"
+            } else if e.is_redirect() {
+                "too many redirects"
+            } else {
+                "network"
+            };
+            web_fetch_error(class, &e.to_string())
+        })?;
+    let mime = web_fetch_validate_head(&response)?;
+    let (body, truncated) = web_fetch_capture(response, cancel).await?;
+    let text = String::from_utf8_lossy(&body);
+    let extracted = if mime == "text/html" || mime == "application/xhtml+xml" {
+        html2text::from_read(text.as_bytes(), usize::MAX)
+            .map_err(|e| web_fetch_error("html extraction", &format!("malformed HTML: {e}")))?
+    } else {
+        text.into_owned()
+    };
+    let mut output = format!("URL: {url}\n{extracted}");
+    if truncated {
+        output.push_str("\n[web_fetch: response body truncated at 2 MiB]");
+    }
+    Ok(ToolOutput::ok(output))
 }
 
 /// Produces a [`shadow_protocol::EventKind`] for a tool call that needs approval.
@@ -6032,5 +6174,229 @@ mod tests {
         let mut rebuild = builtin_registry();
         super::register_web_tools(&mut rebuild, true);
         assert_eq!(defs(&first), defs(&rebuild), "byte-stable across builds");
+    }
+
+    #[tokio::test]
+    async fn test_web_search_error_detail_bounded_and_sanitized() {
+        // Contract 156 error-path bounds: a huge error page riding a 500 is
+        // capped at the read limit and truncated at the 512-char message
+        // boundary; the orchestrator chokepoint then strips invisible
+        // text (U+202E) from the error message itself — the Err arm rides
+        // the same contract-033 pipeline as the Ok arm.
+        let huge_detail = format!("{}U+202E-\u{202E} injected", "x".repeat(100_000));
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html\r\n\r\n{huge_detail}"
+        );
+        let leaked: &'static str = response.leak();
+        let mock = HttpMock::spawn(leaked);
+        let ctx = web_context(Some(tavily_target(mock.url())));
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, true);
+            r
+        };
+        let error = run_tool(
+            &registry,
+            &ctx,
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await
+        .expect_err("500 is an error");
+        let message = error.to_string();
+        assert!(
+            message.contains("http 500"),
+            "unmapped status renders a per-call class, no leak needed: {message}"
+        );
+        assert!(
+            message.len() < 1024,
+            "detail truncates near the 512-char boundary: {} bytes",
+            message.len()
+        );
+        // The chokepoint face over the ERROR text (the orchestrator's Err
+        // arm now sanitizes external-output tools).
+        let sanitized = shadow_sanitize::sanitize_for_model_context(&message);
+        assert!(
+            !sanitized.contains('\u{202E}'),
+            "invisible bidi text is stripped from error messages too"
+        );
+        assert!(
+            sanitized.starts_with(shadow_sanitize::EXTERNAL_DATA_BOUNDARY)
+                || sanitized.starts_with("[suspicious content stripped:"),
+            "error text enters the model behind the data boundary"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_web_search_filters_url_less_rows() {
+        // Contract 156 validity key: entries without a url (non-object
+        // elements, missing-field objects) are dropped — no blank
+        // three-line groups reach the model.
+        let body = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+            {\"results\":[\"junk\",{\"title\":\"no-url\"},\
+             {\"title\":\"Rust\",\"url\":\"https://rust-lang.org\",\"content\":\"ok\"}]}";
+        let mock = HttpMock::spawn(body);
+        let ctx = web_context(Some(tavily_target(mock.url())));
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, true);
+            r
+        };
+        let output = run_tool(
+            &registry,
+            &ctx,
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await
+        .expect("valid rows succeed");
+        assert_eq!(
+            output.text, "1. Rust\n  https://rust-lang.org\n  ok",
+            "only the url-bearing entry renders"
+        );
+        // All junk: the tool reports zero results, never empty rows.
+        let body = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+            {\"results\":[\"junk\",{\"title\":\"no-url\"}]}";
+        let mock = HttpMock::spawn(body);
+        let ctx = web_context(Some(tavily_target(mock.url())));
+        let output = run_tool(
+            &registry,
+            &ctx,
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await
+        .expect("junk-only payload is not an error");
+        assert_eq!(output.text, "no results", "junk rows yield no results");
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_http_error_short_circuits() {
+        // Contract 156 status-first: a 502 with a binary content type is
+        // an http error (the real cause), not a content-type error, and
+        // the error body is never read.
+        let gateway_error =
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01";
+        let mock = HttpMock::spawn(gateway_error);
+        let ctx = web_context(None);
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, false);
+            r
+        };
+        let error = run_tool(
+            &registry,
+            &ctx,
+            "web_fetch",
+            serde_json::json!({"url": mock.url()}),
+        )
+        .await
+        .expect_err("502 is an error");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("http failure classified as execution error: {error:?}")
+        };
+        assert!(
+            message.contains("http error") && message.contains("502"),
+            "status is the reported cause: {message}"
+        );
+        assert!(
+            !message.contains("content type"),
+            "the content-type verdict does not mask the http failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_missing_content_type_classified() {
+        // Contract 156: a missing Content-Type header is its own class —
+        // the message names the missing header, no empty-backtick mime.
+        let no_ct = "HTTP/1.1 200 OK\r\n\r\nplain text body";
+        let mock = HttpMock::spawn(no_ct);
+        let ctx = web_context(None);
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, false);
+            r
+        };
+        let error = run_tool(
+            &registry,
+            &ctx,
+            "web_fetch",
+            serde_json::json!({"url": mock.url()}),
+        )
+        .await
+        .expect_err("missing content type is an error");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("classified as execution error: {error:?}")
+        };
+        assert!(
+            message.contains("missing content type") && message.contains("no Content-Type header"),
+            "the error names the missing header: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_cancel_flag_aborts_stream() {
+        // Contract 156 cancel parity: the fetch checks the flag per chunk —
+        // a slow stream aborts on cancel instead of running to the 30s
+        // timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0_u8; 8192];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    // Head, then a drip-feed of chunks: each arriving chunk
+                    // re-runs the tool's per-chunk cancel check.
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                                Content-Length: 1000000\r\n\r\n";
+                    let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                    for _ in 0..50 {
+                        let _ = std::io::Write::write_all(&mut stream, b"chunk ");
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                });
+            }
+        });
+        let (dir, _guard) = temp_dir();
+        let mut ctx = ToolContext::new(dir, std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_secs(20);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = ctx.cancel.set(std::sync::Arc::clone(&flag));
+        let ctx = std::sync::Arc::new(ctx);
+        let registry = {
+            let mut r = ToolRegistry::new();
+            super::register_web_tools(&mut r, false);
+            r
+        };
+        let registry = std::sync::Arc::new(registry);
+        let url = format!("http://{addr}");
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            run_tool(
+                registry.as_ref(),
+                ctx.as_ref(),
+                "web_fetch",
+                serde_json::json!({ "url": url }),
+            )
+            .await
+        });
+        // Let the first chunk land, then flip the cancel flag.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = handle.await.expect("task joins");
+        let error = result.expect_err("canceled fetch is an error");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("cancel classified as execution error: {error:?}")
+        };
+        assert!(
+            message.contains("canceled"),
+            "cancel rides the message: {message}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "aborts promptly, not at the 20s timeout"
+        );
     }
 }

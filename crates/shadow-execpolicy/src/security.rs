@@ -26,12 +26,15 @@ pub enum SecurityKey {
     /// redaction), so config display never shows a value the audit pipeline
     /// would redact (contract 052).
     SensitiveLeaf,
-    /// A web-search provider credential under `web.search.*` (contract 156):
-    /// `api_key` / `api_key_env`. `api_key` already matches
-    /// [`SecurityKey::SensitiveLeaf`]; `api_key_env` does not appear in the
-    /// shared leaf-name source, so this explicit branch classifies the pair
-    /// the same way `provider.*` credentials are — a project layer must not
-    /// turn the web_search tool on or steer it at an attacker's endpoint.
+    /// A web-search provider credential or endpoint under `web.search.*`
+    /// (contract 156): `api_key` / `api_key_env` / `base_url`. `api_key`
+    /// already matches [`SecurityKey::SensitiveLeaf`]; `api_key_env` and
+    /// `base_url` do not appear in the shared leaf-name source, so this
+    /// explicit branch classifies them the same way `provider.*`
+    /// credentials are. `base_url` rides the same class because a
+    /// project-layer endpoint override would steer requests carrying the
+    /// real Bearer credential at an attacker's server — credential
+    /// exfiltration is the same threat as a stolen credential key.
     WebSearchCredential,
 }
 
@@ -82,11 +85,13 @@ impl SecurityKeyPolicy {
         {
             return Some(SecurityKey::SensitiveLeaf);
         }
-        // Web-search provider credentials (contract 156): the same
-        // class-level treatment as `provider.*` — only the `api_key_env`
-        // leaf reaches here (`api_key` matched SENSITIVE_KEYS above).
+        // Web-search provider credentials and endpoint (contract 156): the
+        // same class-level treatment as `provider.*` — only `api_key_env`
+        // and `base_url` reach here (`api_key` matched SENSITIVE_KEYS
+        // above). `base_url` joins the credential leaves because an
+        // endpoint override steers the credentialed request itself.
         if k.starts_with("web.search.")
-            && ["api_key", "api_key_env"]
+            && ["api_key", "api_key_env", "base_url"]
                 .iter()
                 .any(|suffix| k.ends_with(&format!(".{suffix}")))
         {

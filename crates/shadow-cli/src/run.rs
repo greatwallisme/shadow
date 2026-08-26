@@ -711,14 +711,40 @@ fn assistant_text(events: &[Event]) -> String {
         .collect()
 }
 
-/// Runs one prompt.
-/// Builds the tool context with the shared permission gate and sandbox
-/// boundary attached (contract 032: every entry point gates state-changing
-/// tools the same way, with the `--no-approve` override, `permissions.mode`
-/// and the explicit `.rules` layer applied at model construction and tool
-/// execution routed through the configured sandbox).
+/// Resolves the `[web.search]` section for one entry point (contract 156):
+/// the single call face over `shadow-config`'s resolver. `Err` is a startup
+/// FAILURE naming the offending key (048 discipline — a misdeclared
+/// `api_key_env` or a both-configured-no-selector config must not silently
+/// degrade to a no-web session); the both-configured warning is emitted
+/// here, once, at the entry point where the user sees it.
+pub(crate) fn resolve_web_search(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<shadow_core::tools::WebSearchTarget>, String> {
+    match shadow_config::web_search_from_config(config) {
+        Ok(Some(resolved)) => {
+            if let Some(ignored) = &resolved.ignored_provider {
+                err_out(format!(
+                    "shadow: warning: both web search providers carry credentials; using `{}`, \
+                     ignoring `{}` (set web.search.provider to change)",
+                    resolved.provider, ignored
+                ));
+            }
+            Ok(Some(shadow_core::tools::WebSearchTarget {
+                provider: resolved.provider,
+                api_key: resolved.api_key,
+                base_url: resolved.base_url,
+            }))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!("shadow: web search config error — {error}")),
+    }
+}
+
 /// This is the one CLI assembly factory — `run` and `rpc` both route
-/// through it so the two entry points cannot drift.
+/// through it so the two entry points cannot drift. The web-search target
+/// arrives pre-resolved (see [`resolve_web_search`]): the factory attaches,
+/// it never re-resolves, so a config error fails the entry point instead of
+/// silently degrading here.
 pub(crate) fn gated_context(
     cwd: std::path::PathBuf,
     no_approve: bool,
@@ -726,6 +752,7 @@ pub(crate) fn gated_context(
     rules: shadow_execpolicy::rules::RuleFile,
     sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
     config: Option<&shadow_config::Config>,
+    web_search: Option<shadow_core::tools::WebSearchTarget>,
 ) -> ToolContext {
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
@@ -761,31 +788,13 @@ pub(crate) fn gated_context(
     if let Some(prefix) = config.and_then(bash_command_prefix_from_config) {
         context = context.with_bash_command_prefix(prefix);
     }
-    // [web.search] resolution (contract 156): the single-source resolver in
-    // shadow-config decides whether the web_search tool is enabled at all —
-    // `Some` attaches the resolved provider (and the registration face adds
-    // the tool); `None` leaves it off the model's tool table. A resolution
-    // error is a startup failure naming the offending key, never a silent
-    // no-web session.
-    match shadow_config::web_search_from_config(config) {
-        Ok(Some(resolved)) => {
-            if let Some(ignored) = &resolved.ignored_provider {
-                err_out(format!(
-                    "shadow: warning: both web search providers carry credentials; using `{}`, \
-                     ignoring `{}` (set web.search.provider to change)",
-                    resolved.provider, ignored
-                ));
-            }
-            context = context.with_web_search(shadow_core::tools::WebSearchTarget {
-                provider: resolved.provider,
-                api_key: resolved.api_key,
-                base_url: resolved.base_url,
-            });
-        }
-        Ok(None) => {}
-        Err(error) => {
-            err_out(format!("shadow: web search disabled — {error}"));
-        }
+    // [web.search] target (contract 156): the entry point already resolved
+    // the config (resolve_web_search) — a resolution error never reaches
+    // here, it fails the entry; `Some` attaches the provider and the
+    // registration face adds the tool, `None` leaves it off the model's
+    // tool table.
+    if let Some(target) = web_search {
+        context = context.with_web_search(target);
     }
     context
 }
@@ -1216,9 +1225,24 @@ pub async fn run(
     let mode = config
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
-    let context = gated_context(cwd, no_approve, mode, rules, sandbox, config.as_ref());
+    // Contract-156 resolution rides at the entry point: a config error
+    // (both-configured without a selector, misdeclared api_key_env, bad
+    // base_url) fails the run here — never a silent no-web session.
+    let web_search = match resolve_web_search(config.as_ref()) {
+        Ok(target) => target,
+        Err(e) => return fail(json, &e, 2),
+    };
+    let context = gated_context(
+        cwd,
+        no_approve,
+        mode,
+        rules,
+        sandbox,
+        config.as_ref(),
+        web_search,
+    );
     // Contract-156 registration rides the resolved context: web_search is
-    // only in the table when gated_context resolved a provider credential.
+    // only in the table when the entry point resolved a provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
@@ -2910,11 +2934,11 @@ mod tests {
     #[test]
     fn test_web_search_enabled_with_configured_key() {
         // Contract 156 CLI assembly: a trusted-layer tavily credential
-        // resolves through the single-source resolver and the target rides
-        // the SAME gated_context factory run / rpc / interactive share. The
-        // registry insertion (register_web_tools with the context flag) is
-        // exercised end-to-end here: the context flag is what the three
-        // entry points pass.
+        // resolves through the entry-point face (resolve_web_search) and
+        // the target rides the SAME gated_context factory run / rpc /
+        // interactive share. The registry insertion (register_web_tools
+        // with the context flag) is exercised end-to-end here: the context
+        // flag is what the three entry points pass.
         let (dir, _guard) = temp_dir();
         std::fs::create_dir_all(dir.join(".shadow.local")).expect("creates the local layer dir");
         std::fs::write(
@@ -2931,6 +2955,9 @@ mod tests {
             .with_project_trust(true)
             .load()
             .expect("config loads");
+        let web_search = super::resolve_web_search(Some(&config))
+            .expect("resolution succeeds")
+            .expect("tavily configured");
         let ctx = super::gated_context(
             dir.clone(),
             false,
@@ -2938,6 +2965,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&config),
+            Some(web_search),
         );
         let target = ctx
             .web_search
@@ -2962,6 +2990,11 @@ mod tests {
         // 156). web_fetch remains registered.
         let (dir, _guard) = temp_dir();
         let config = local_config(&dir, "[effort]\ndefault = \"medium\"\n");
+        let web_search = super::resolve_web_search(Some(&config)).expect("resolves");
+        assert!(
+            web_search.is_none(),
+            "no credential means no provider at the entry-point face"
+        );
         let ctx = super::gated_context(
             dir.clone(),
             false,
@@ -2969,6 +3002,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&config),
+            web_search,
         );
         assert!(
             ctx.web_search.is_none(),
@@ -2983,6 +3017,53 @@ mod tests {
         assert!(
             registry.get("web_fetch").is_some(),
             "web_fetch is credential-free and always available"
+        );
+    }
+
+    #[test]
+    fn test_web_search_resolution_error_fails_entry() {
+        // Contract 156 startup-error semantics (048 discipline): a config
+        // error — both providers configured without the selector — is an
+        // Err from the entry-point face, the value `run` turns into exit 2
+        // and interactive into a session-build failure. Never a warned,
+        // silently degraded no-web session.
+        let env = BTreeMap::from([
+            ("TAVILY_TEST_KEY_156".to_owned(), "tvly-x".to_owned()),
+            ("BOCHA_TEST_KEY_156".to_owned(), "sk-x".to_owned()),
+        ]);
+        let global = toml::from_str(
+            "[web.search.tavily]\napi_key_env = \"TAVILY_TEST_KEY_156\"\n\
+             [web.search.bocha]\napi_key_env = \"BOCHA_TEST_KEY_156\"\n",
+        )
+        .expect("parses global");
+        let (dir, _guard) = temp_dir();
+        let config = shadow_config::ConfigLoader::new(Arc::new(env))
+            .with_global(global)
+            .with_project_dir(&dir)
+            .load()
+            .expect("config loads");
+        let error = super::resolve_web_search(Some(&config))
+            .expect_err("missing selector is a startup error");
+        assert!(
+            error.contains("web.search.provider"),
+            "error names the selector key: {error}"
+        );
+        // The unset api_key_env face: same entry-point Err, naming the
+        // variable (mirrors the provider api_key_env discipline).
+        let global = toml::from_str(
+            "[web.search.tavily]\napi_key_env = \"UNSET_VAR_156\"\napi_key = \"inline\"\n",
+        )
+        .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(global)
+            .with_project_dir(&dir)
+            .load()
+            .expect("config loads");
+        let error = super::resolve_web_search(Some(&config))
+            .expect_err("unset api_key_env is a startup error");
+        assert!(
+            error.contains("UNSET_VAR_156"),
+            "error names the unset variable: {error}"
         );
     }
 
@@ -3004,6 +3085,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&config),
+            None,
         );
         assert_eq!(
             ctx.bash_command_prefix.as_deref(),
@@ -3023,6 +3105,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&project),
+            None,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
@@ -3045,6 +3128,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&invalid),
+            None,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
@@ -3060,6 +3144,7 @@ mod tests {
             shadow_execpolicy::rules::RuleFile::default(),
             None,
             Some(&empty),
+            None,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
