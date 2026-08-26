@@ -1146,10 +1146,17 @@ fn resolve_session(
 /// never has its instruction files read.
 fn discover_project_context(
     cwd: &std::path::Path,
-    global_dir: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> Result<String, shadow_instructions::InstructionError> {
-    let set = shadow_instructions::InstructionLoader::new(cwd, global_dir, trusted).discover()?;
+    let loader = match global_dir {
+        Some(dir) => shadow_instructions::InstructionLoader::new(cwd, dir, trusted),
+        // No home directory determinable on this platform/env: no globals,
+        // chain only — never a cwd-relative stand-in for the operator's own
+        // instruction store.
+        None => shadow_instructions::InstructionLoader::without_global(cwd, trusted),
+    };
+    let set = loader.discover()?;
     Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
 }
 
@@ -1181,7 +1188,7 @@ pub(crate) fn apply_project_instructions(
     apply_project_instructions_with_globals(
         agent,
         config,
-        &shadow_instructions::InstructionLoader::platform_global_dir(),
+        shadow_instructions::InstructionLoader::platform_global_dir(),
     );
 }
 
@@ -1191,7 +1198,7 @@ pub(crate) fn apply_project_instructions(
 /// markdown file.
 fn project_context_layer_or_warn(
     cwd: &std::path::Path,
-    global_dir: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> String {
     match discover_project_context(cwd, global_dir, trusted) {
@@ -1243,13 +1250,13 @@ fn compose_session_prompt(
 }
 
 /// The assembly with the global instruction directory injected: production
-/// passes the platform default (`InstructionLoader::platform_global_dir`),
-/// tests pass an isolated temporary directory so fixtures never read the
-/// operator's real global file.
+/// passes the platform default (`InstructionLoader::platform_global_dir`,
+/// `None` when no home directory exists), tests pass an isolated temporary
+/// directory so fixtures never read the operator's real global file.
 pub(crate) fn apply_project_instructions_with_globals(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
-    global_dir: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
 ) {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
@@ -3963,7 +3970,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&trusted_config(&dir)),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -3998,7 +4005,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&trusted_config(&dir)),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let positions = [
@@ -4038,7 +4045,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&trusted_config(&dir)),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4073,7 +4080,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&untrusted),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4086,7 +4093,7 @@ mod tests {
         );
 
         let mut bare = wired_agent(&dir);
-        super::apply_project_instructions_with_globals(&mut bare, None, &dir.join("global"));
+        super::apply_project_instructions_with_globals(&mut bare, None, Some(dir.join("global")));
         let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
         assert_eq!(
             prompt, bare_prompt,
@@ -4107,8 +4114,9 @@ mod tests {
             "AGENTS.md",
             "@import parts/common.md\ntop level line\n",
         );
-        let expanded = super::discover_project_context(&ok_root, &ok_root.join("global"), true)
-            .expect("legal imports expand");
+        let expanded =
+            super::discover_project_context(&ok_root, Some(ok_root.join("global")), true)
+                .expect("legal imports expand");
         assert!(expanded.contains("shared import line"), "{expanded}");
         assert!(expanded.contains("top level line"), "{expanded}");
         assert!(
@@ -4131,7 +4139,7 @@ mod tests {
                     .to_string_lossy()
             ),
         );
-        let error = super::discover_project_context(&bad_root, &bad_root.join("global"), true)
+        let error = super::discover_project_context(&bad_root, Some(bad_root.join("global")), true)
             .expect_err("escaping import rejected");
         assert!(
             matches!(
@@ -4148,7 +4156,11 @@ mod tests {
         // Wired degradation: the broken tree still yields the full baseline,
         // with the project-context layer absent.
         let mut agent = wired_agent(&bad_root);
-        super::apply_project_instructions_with_globals(&mut agent, None, &bad_root.join("global"));
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            None,
+            Some(bad_root.join("global")),
+        );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(prompt.contains("# Shadow"), "baseline survives the failure");
         assert!(
@@ -4173,7 +4185,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&trusted_config(&dir)),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let frozen = agent
             .context_manager()
@@ -4193,7 +4205,7 @@ mod tests {
         assert_eq!(changed.len(), 1, "one attributable file: {changed:?}");
         assert!(changed[0].ends_with("AGENTS.md"));
 
-        let layer = super::project_context_layer_or_warn(&dir, &dir.join("global"), true);
+        let layer = super::project_context_layer_or_warn(&dir, Some(dir.join("global")), true);
         assert!(layer.contains("v2 chain guidance"), "{layer}");
         let rebuilt = super::compose_session_prompt(&agent, "", &layer);
         assert!(
@@ -4225,7 +4237,7 @@ mod tests {
         super::apply_project_instructions_with_globals(
             &mut agent,
             Some(&trusted_config(&dir)),
-            &dir.join("global"),
+            Some(dir.join("global")),
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let root_pos = prompt
@@ -4238,6 +4250,32 @@ mod tests {
             root_pos < mid_pos,
             "repo-root block precedes the deeper block:\n{prompt}"
         );
+    }
+
+    #[test]
+    fn test_no_global_dir_assembly_keeps_chain() {
+        // No home directory determinable: the assembly receives `None` for
+        // the global directory, the chain still injects, and no `<global.md`
+        // marker block can appear (nothing was read as globals).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "none-global chain sentence\n");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("none-global chain sentence"),
+            "chain doc still injected without a global dir: {prompt}"
+        );
+        assert!(
+            !prompt.contains("<global.md"),
+            "no global marker block when no global dir exists: {prompt}"
+        );
+        assert!(prompt.contains("# Shadow"), "baseline present: {prompt}");
     }
 
     #[test]

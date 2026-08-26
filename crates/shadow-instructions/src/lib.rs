@@ -4,13 +4,15 @@
 //! system-prompt prefix (HLD §7.1). The `loader` module holds the discovery
 //! and precedence semantics; contract 159 wires the discovered chain into the
 //! composed system prompt's `<project-context>` layer (same-directory mutual
-//! exclusion, root→cwd injection order, a 256KiB per-document cap).
+//! exclusion on exact byte names, root→cwd injection order, a 256KiB
+//! per-document cap, a 1MiB chain aggregate cap, and containment of
+//! project-chain documents — links included — inside their root).
 
 mod loader;
 
 pub use loader::{
     InstructionDoc, InstructionError, InstructionLoader, InstructionSet, InstructionTier,
-    MAX_DOC_BYTES,
+    MAX_CHAIN_BYTES, MAX_DOC_BYTES,
 };
 
 #[cfg(test)]

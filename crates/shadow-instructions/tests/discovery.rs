@@ -150,3 +150,38 @@ fn test_within_tier_order_root_toward_cwd() {
         "repo-root doc precedes the deeper doc in the injected prefix:\n{prefix}"
     );
 }
+
+#[test]
+fn test_non_git_ancestors_injected() {
+    // Contract 159 documented fallback: with NO `.git` marker anywhere the
+    // walk runs to the filesystem root, so ancestor instruction files above
+    // any project boundary still contribute (trust gate stays upstream).
+    let (root, _guard) = temp_root();
+    write(&root, "AGENTS.md", "ancestor guidance body\n");
+    write(&root, "proj/inner/AGENTS.md", "inner guidance body\n");
+    let cwd = root.join("proj").join("inner");
+    let set = InstructionLoader::new(&cwd, root.join("global"), true)
+        .discover()
+        .expect("discovers without git markers");
+    assert_eq!(
+        set.docs().len(),
+        2,
+        "both ancestors found: {:?}",
+        set.docs()
+    );
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    let outer_pos = prefix
+        .find("ancestor guidance body")
+        .expect("outer doc present");
+    let inner_pos = prefix
+        .find("inner guidance body")
+        .expect("inner doc present");
+    assert!(
+        outer_pos < inner_pos,
+        "farther ancestor precedes the nearer one:\n{prefix}"
+    );
+    assert!(
+        prefix.contains("<project.md from "),
+        "non-cwd chain docs carry the Project tier marker: {prefix}"
+    );
+}

@@ -22,6 +22,14 @@ const MAX_IMPORT_DEPTH: usize = 8;
 /// enter the system prompt.
 pub const MAX_DOC_BYTES: usize = 256 * 1024;
 
+/// Maximum total expanded size of the merged chain (contract 159 review
+/// fix). The per-document cap alone lets a deep monorepo stack dozens of
+/// near-cap documents into a multi-megabyte system prompt; the aggregate
+/// bounds the whole layer at four documents' worth of budget — generous
+/// against realistic chains (a few kilobytes each), tight against context
+/// blowout.
+pub const MAX_CHAIN_BYTES: usize = MAX_DOC_BYTES * 4;
+
 /// Errors produced while discovering or expanding instruction files.
 #[derive(Debug, Error)]
 pub enum InstructionError {
@@ -51,6 +59,15 @@ pub enum InstructionError {
         size: usize,
         limit: usize,
     },
+    /// An instruction document itself lives outside the instruction root
+    /// (typically a committed symlink), the same escape `@import` targets
+    /// are blocked from (contract 159 review fix).
+    #[error("instruction document {path} escapes the instruction root")]
+    DocEscape { path: PathBuf },
+    /// The merged chain expands past the aggregate budget even though each
+    /// single document fits its own cap (contract 159 review fix).
+    #[error("instruction chain expands to {total} bytes, over the {limit}-byte aggregate cap")]
+    ChainOversized { total: usize, limit: usize },
 }
 
 /// Where an instruction document came from; determines its precedence.
@@ -199,80 +216,111 @@ impl InstructionSet {
 #[derive(Debug, Clone)]
 pub struct InstructionLoader {
     cwd: PathBuf,
-    global_dir: PathBuf,
+    global_dir: Option<PathBuf>,
     trusted: bool,
 }
 
 impl InstructionLoader {
-    /// Creates a loader rooted at `cwd` with an explicit global directory.
+    /// Creates a loader rooted at `cwd`, reading the explicit global
+    /// directory in addition to the project chain.
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>, global_dir: impl Into<PathBuf>, trusted: bool) -> Self {
         Self {
             cwd: cwd.into(),
-            global_dir: global_dir.into(),
+            global_dir: Some(global_dir.into()),
             trusted,
         }
     }
 
-    /// The default global instruction directory for the platform.
+    /// Creates a loader rooted at `cwd` with NO global directory: only the
+    /// project chain contributes. This is the honest shape for environments
+    /// where no home directory can be determined — falling back to a
+    /// cwd-relative path would let a project-local `shadow/AGENTS.md` pose
+    /// as the operator's global file and ride past the trust gate under the
+    /// Global tier label (contract 159 review fix).
     #[must_use]
-    pub fn platform_global_dir() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        {
-            let base = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .or_else(|_| {
-                    std::env::var("USERPROFILE")
-                        .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
-                })
-                .unwrap_or_else(|_| PathBuf::from("."));
-            base.join("shadow")
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let base = std::env::var("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|_| std::env::var("HOME").map(|home| PathBuf::from(home).join(".config")))
-                .unwrap_or_else(|_| PathBuf::from("."));
-            base.join("shadow")
+    pub fn without_global(cwd: impl Into<PathBuf>, trusted: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            global_dir: None,
+            trusted,
         }
     }
 
-    /// Discovers instruction files from the global directory and from the
-    /// working directory up to the git root.
+    /// The default global instruction directory for the platform, or `None`
+    /// when no home directory can be determined (callers then construct via
+    /// [`InstructionLoader::without_global`] instead of inventing a
+    /// cwd-relative store). XDG/APPDATA take precedence; an empty variable
+    /// counts as unset per the XDG specification.
+    #[must_use]
+    pub fn platform_global_dir() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            let appdata = std::env::var_os("APPDATA")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let profile = std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            appdata
+                .or_else(|| profile.map(|home| home.join("AppData").join("Roaming")))
+                .map(|base| base.join("shadow"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let home = std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            xdg.or_else(|| home.map(|dir| dir.join(".config")))
+                .map(|base| base.join("shadow"))
+        }
+    }
+
+    /// Discovers instruction files from the global directory (when one is
+    /// configured) and from the working directory up to the git root.
     ///
-    /// An untrusted project never has its instruction files read.
+    /// An untrusted project never has its project-chain instruction files
+    /// read; with no global directory configured (see
+    /// [`InstructionLoader::without_global`]) only the chain contributes.
     ///
     /// # Errors
     ///
     /// Returns an error when a present instruction file cannot be read or an
-    /// `@import` cannot be resolved.
+    /// `@import` cannot be resolved, when a project-chain document escapes
+    /// its containment root, when one document exceeds [`MAX_DOC_BYTES`] or
+    /// the merged chain exceeds [`MAX_CHAIN_BYTES`].
     pub fn discover(&self) -> Result<InstructionSet, InstructionError> {
         let mut docs = Vec::new();
-        // The containment root for `@import`: the global dir for global docs,
-        // the git root (falling back to the cwd) for project docs. Imports
-        // resolving outside their root are rejected.
-        let global_root =
-            std::fs::canonicalize(&self.global_dir).unwrap_or(self.global_dir.clone());
-        self.collect_global(&mut docs, &global_root)?;
+        // The containment root for documents AND their `@import`s: the
+        // global dir for global docs; for project docs the walk boundary —
+        // the git root, falling back to the filesystem root when no
+        // repository encloses the cwd (the same root `collect_project`
+        // walks to, so every collected document sits inside it).
+        if let Some(global_dir) = self.global_dir.as_deref() {
+            let global_root =
+                std::fs::canonicalize(global_dir).unwrap_or_else(|_| global_dir.to_path_buf());
+            collect_global(&mut docs, global_dir, &global_root)?;
+        }
         if self.trusted {
-            let project_root = git_root(&self.cwd).map_or_else(|| self.cwd.clone(), PathBuf::from);
+            let project_root = git_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
             let project_root = std::fs::canonicalize(&project_root).unwrap_or(project_root);
             self.collect_project(&mut docs, &project_root)?;
         }
-        Ok(build_set(docs))
-    }
-
-    /// Collects the global instruction file, if any.
-    fn collect_global(
-        &self,
-        docs: &mut Vec<InstructionDoc>,
-        root: &Path,
-    ) -> Result<(), InstructionError> {
-        for path in directory_docs(&self.global_dir) {
-            docs.push(load_doc(InstructionTier::Global, &path, root)?);
+        let set = build_set(docs);
+        // Aggregate budget check after precedence resolution: the cap binds
+        // what actually enters the prompt, not intermediate duplicates lost
+        // to topic resolution.
+        let total: usize = set.docs().iter().map(|doc| doc.content.len()).sum();
+        if total > MAX_CHAIN_BYTES {
+            return Err(InstructionError::ChainOversized {
+                total,
+                limit: MAX_CHAIN_BYTES,
+            });
         }
-        Ok(())
+        Ok(set)
     }
 
     /// Collects instruction files from the working directory up to the git
@@ -302,6 +350,18 @@ impl InstructionLoader {
     }
 }
 
+/// Collects the global instruction file, if any.
+fn collect_global(
+    docs: &mut Vec<InstructionDoc>,
+    dir: &Path,
+    root: &Path,
+) -> Result<(), InstructionError> {
+    for path in directory_docs(dir) {
+        docs.push(load_doc(InstructionTier::Global, &path, root)?);
+    }
+    Ok(())
+}
+
 /// The instruction files one directory contributes (contract 159 mutual
 /// exclusion): when a directory carries both `AGENTS.md` and `CLAUDE.md`,
 /// only `AGENTS.md` is collected — the sibling would inject the same
@@ -310,18 +370,34 @@ impl InstructionLoader {
 /// either sibling file.
 fn directory_docs(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = dir.join(name);
-        if path.exists() {
-            found.push(path);
-            break;
-        }
+    if let Some(path) =
+        exact_named_file(dir, "AGENTS.md").or_else(|| exact_named_file(dir, "CLAUDE.md"))
+    {
+        found.push(path);
     }
-    let shadowed = dir.join(".shadow").join("AGENTS.md");
-    if shadowed.exists() {
+    if let Some(shadowed) = exact_named_file(&dir.join(".shadow"), "AGENTS.md") {
         found.push(shadowed);
     }
     found
+}
+
+/// The one entry in `dir` spelled exactly `name`, or none. Matching runs on
+/// the on-disk byte names from `read_dir`, so case-insensitive filesystems
+/// (macOS APFS / Windows NTFS defaults) cannot make a lowercase `agents.md`
+/// answer to an `AGENTS.md` probe the way a bare `exists()` would — every
+/// platform resolves the same selector outcome for the same checkout.
+/// Metadata follows links, so a dangling symlink filters out here and keeps
+/// the old `exists()` absence semantics.
+fn exact_named_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|entry| entry.file_name().to_str() == Some(name))
+        .map(|entry| entry.path());
+    match candidate {
+        Some(path) if std::fs::metadata(&path).is_ok() => Some(path),
+        _ => None,
+    }
 }
 
 /// Reads and expands one instruction document.
@@ -330,6 +406,34 @@ fn load_doc(
     path: &Path,
     root: &Path,
 ) -> Result<InstructionDoc, InstructionError> {
+    // Contract 159 review fix: a project-chain document is repo-controlled
+    // input, so the document ITSELF must live inside the canonical project
+    // root — the same invariant `expand_imports` enforces for import targets
+    // (a committed symlink must not smuggle out-of-tree files into the
+    // prompt). Global documents stay exempt: the global directory belongs to
+    // the operator (dotfile-style links are legitimate), and writing there
+    // already implies local code execution.
+    if tier != InstructionTier::Global {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !resolved.starts_with(root) {
+            return Err(InstructionError::DocEscape { path: resolved });
+        }
+    }
+    // Pre-read size guard (contract 159 review fix): rejection happens
+    // before the allocation, not after reading an arbitrary file into
+    // memory. The post-expansion check below stays authoritative for the
+    // closed-boundary semantics; this guard only bounds memory for raw
+    // oversize inputs.
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(size) = usize::try_from(meta.len())
+        && size > MAX_DOC_BYTES
+    {
+        return Err(InstructionError::Oversized {
+            path: path.to_path_buf(),
+            size,
+            limit: MAX_DOC_BYTES,
+        });
+    }
     let raw = std::fs::read_to_string(path).map_err(|source| InstructionError::Io {
         path: path.to_path_buf(),
         source,
@@ -480,6 +584,19 @@ fn expand_imports(
             }
             if chain.contains(&target) {
                 return Err(InstructionError::ImportCycle { path: target });
+            }
+            // Same pre-read guard as `load_doc`: a giant import target is
+            // rejected before its bytes are allocated, naming the target —
+            // the abnormal artifact — rather than the importing document.
+            if let Ok(meta) = std::fs::metadata(&target)
+                && let Ok(size) = usize::try_from(meta.len())
+                && size > MAX_DOC_BYTES
+            {
+                return Err(InstructionError::Oversized {
+                    path: target.clone(),
+                    size,
+                    limit: MAX_DOC_BYTES,
+                });
             }
             let text = match std::fs::read_to_string(&target) {
                 Ok(text) => text,

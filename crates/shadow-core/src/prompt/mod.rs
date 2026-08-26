@@ -27,7 +27,9 @@
 //! Snapshot discipline (the shared invariant, also binding 160/171): content
 //! layers are read from disk once at session assembly; mid-session disk
 //! changes do not flow back into the assembled session and take effect next
-//! session. The only exemption is 159's AGENTS.md fingerprint rebuild.
+//! session. Contract 159's fingerprint machinery attributes such changes for
+//! cache diagnostics, and `toolset_changed_rebuild` is the explicit
+//! recomposition path — neither re-discovers on its own.
 
 use chrono::NaiveDate;
 

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{InstructionError, InstructionLoader, MAX_DOC_BYTES};
+use crate::{InstructionError, InstructionLoader, MAX_CHAIN_BYTES, MAX_DOC_BYTES};
 
 /// Creates a unique temp root with a `.git` marker (so discovery stops there)
 /// and returns a guard that removes it on drop.
@@ -317,4 +317,156 @@ fn test_oversized_instruction_doc_rejected() {
         MAX_DOC_BYTES,
         "expanded body sits exactly at the cap"
     );
+}
+
+// --- contract 159 review fixes: containment, selector parity, budgets ---
+
+#[test]
+#[cfg(unix)]
+fn test_symlinked_doc_escape_rejected() {
+    // Windows arm is intentionally absent: symlink creation there needs
+    // developer mode or admin rights, so the escape fixture cannot run
+    // portably; the containment check itself is platform-independent code.
+    let (root, _guard) = temp_root();
+    let (outside, _outside_guard) = temp_root();
+    write(&outside, "secret.md", "outside secret body\n");
+    std::os::unix::fs::symlink(outside.join("secret.md"), root.join("AGENTS.md"))
+        .expect("escape link creates");
+    let error = InstructionLoader::new(&root, root.join("global"), true)
+        .discover()
+        .expect_err("out-of-root linked document rejected");
+    assert!(
+        matches!(&error, InstructionError::DocEscape { .. }),
+        "classified escape error: {error}"
+    );
+    assert!(
+        error.to_string().contains("secret.md"),
+        "error names the resolved target: {error}"
+    );
+
+    // Positive control: a chain-named link resolving INSIDE the project
+    // root loads normally — only out-of-root resolution is the attack.
+    let (inside, _inside_guard) = temp_root();
+    write(&inside, "shared.md", "inner linked guidance\n");
+    std::fs::create_dir_all(inside.join(".shadow")).expect(".shadow dir creates");
+    std::os::unix::fs::symlink(
+        inside.join("shared.md"),
+        inside.join(".shadow").join("AGENTS.md"),
+    )
+    .expect("in-root link creates");
+    let set = InstructionLoader::new(&inside, inside.join("global"), true)
+        .discover()
+        .expect("in-root linked document loads");
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    assert!(prefix.contains("inner linked guidance"), "{prefix}");
+}
+
+#[test]
+fn test_lowercase_sibling_never_matches_selector() {
+    // The selector matches on-disk byte names, so a lowercase `agents.md`
+    // never answers to an `AGENTS.md` probe — and therefore never triggers
+    // sibling exclusion either. On case-sensitive CI this pins the shape;
+    // on APFS/NTFS it is the parity guarantee itself (a bare exists()
+    // probe would load the impostor AND suppress CLAUDE.md there).
+    let (root, _guard) = temp_root();
+    write(&root, "agents.md", "lowercase impostor body\n");
+    write(&root, "CLAUDE.md", "claude real guidance\n");
+    let set = InstructionLoader::new(&root, root.join("global"), true)
+        .discover()
+        .expect("discovers");
+    assert_eq!(
+        set.docs().len(),
+        1,
+        "only the real file loads: {:?}",
+        set.docs()
+    );
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    assert!(prefix.contains("claude real guidance"), "{prefix}");
+    assert!(
+        !prefix.contains("lowercase impostor"),
+        "the impostor must not enter the prefix: {prefix}"
+    );
+}
+
+#[test]
+fn test_without_global_discovery_skips_only_global() {
+    // No home directory determinable: the loader runs with no global store
+    // at all. A lookalike global directory on disk stays unread while the
+    // project chain contributes normally.
+    let (root, _guard) = temp_root();
+    write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+    write(&root, "AGENTS.md", "chain guidance present\n");
+    // A populated global directory exists on disk; `without_global` must
+    // never probe it (with `new` this exact path WOULD be read as globals).
+    write(&root, "global/AGENTS.md", "operator global body\n");
+    let set = InstructionLoader::without_global(&root, true)
+        .discover()
+        .expect("discovers");
+    assert_eq!(set.docs().len(), 1, "chain doc only: {:?}", set.docs());
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    assert!(prefix.contains("chain guidance present"), "{prefix}");
+    assert!(
+        !prefix.contains("operator global body"),
+        "nothing global enters without a global dir: {prefix}"
+    );
+}
+
+#[test]
+fn test_raw_oversize_rejected_before_read() {
+    // Frontmatter-heavy pathological input: raw bytes over the cap while
+    // the expanded body would sit far under it. The pre-read metadata guard
+    // rejects on RAW size (size field equals the on-disk length), proving
+    // rejection happened before any read/expansion.
+    let (root, _guard) = temp_root();
+    let raw = format!(
+        "---\ntopic: t\npad: {}\n---\ntiny body\n",
+        "p".repeat(MAX_DOC_BYTES)
+    );
+    assert!(raw.len() > MAX_DOC_BYTES);
+    write(&root, "AGENTS.md", &raw);
+    let error = InstructionLoader::new(&root, root.join("global"), true)
+        .discover()
+        .expect_err("raw oversize rejected before reading");
+    assert!(
+        matches!(&error, InstructionError::Oversized { path, size, limit }
+            if path.ends_with("AGENTS.md")
+                && *size == raw.len()
+                && *limit == MAX_DOC_BYTES),
+        "raw-size classified error expected: {error}"
+    );
+}
+
+#[test]
+fn test_chain_aggregate_cap_rejected() {
+    // Six chain documents each far under the per-document cap but summing
+    // past the 1MiB aggregate: discovery rejects with ChainOversized naming
+    // total and limit.
+    let build_tree = |count: usize| {
+        let (root, guard) = temp_root();
+        write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+        let mut dir = root.clone();
+        for level in 0..count {
+            write(&dir, "AGENTS.md", &"a".repeat(180 * 1024));
+            dir = dir.join(format!("l{level}"));
+            std::fs::create_dir_all(&dir).expect("level dir creates");
+        }
+        (root, dir, guard)
+    };
+    let (over_root, over_cwd, _over_guard) = build_tree(6);
+    let error = InstructionLoader::new(&over_cwd, over_root.join("global"), true)
+        .discover()
+        .expect_err("aggregate overshoot rejected");
+    assert!(
+        matches!(&error, InstructionError::ChainOversized { total, limit }
+            if *total > MAX_CHAIN_BYTES && *limit == MAX_CHAIN_BYTES),
+        "classified chain error expected: {error}"
+    );
+    assert!(error.to_string().contains("aggregate cap"), "{error}");
+
+    // Closed-boundary control: five documents stay under the cap and pass.
+    let (ok_root, ok_cwd, _ok_guard) = build_tree(5);
+    let set = InstructionLoader::new(&ok_cwd, ok_root.join("global"), true)
+        .discover()
+        .expect("under-cap chain accepted");
+    assert_eq!(set.docs().len(), 5);
 }
