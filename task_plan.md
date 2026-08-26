@@ -35,7 +35,7 @@
 | 10 | 实现 156（web 工具+config 解析器+装配接线） | 完成（提交 29dc9a4+评审修复 2bdc038） |
 | 11 | 实现 157（GrepTool ripgrep 内核重写） | 完成（提交 a1b57be+评审修复 27640d7） |
 | 12 | 2026-08-26 prompt 体系定夺轮：三家机制对照取证（CC lazy 链/codex 压缩重组/断点交互亲读）→设计方案 D1-D12→158/159 原地修订+171~174 起草（六 spec lint 100%） | 完成（未提交，工作树待 commit） |
-| 13 | 实现 158~160+171（前缀四层：组合器/AGENTS.md eager/记忆/skills） | 未开始（顺序首位） |
+| 13 | 实现 158~160+171（前缀四层：组合器/AGENTS.md eager/记忆/skills）——158 完成（60b0904+224a55f）；159 完成：loader 三改动（directory_docs 同目录互斥/build_set 深度序 root→cwd/256KiB Oversized 帽）+run.rs 装配单点接线（discover_project_context 单源+compose_session_prompt 拆分+失败降级空层警告），lifecycle 10/10 零 skip、023 8/8、158 29/29、009 6/6、workspace 1473 tests 全绿；160/171 未开始 | 进行中（159 已实现待提交） |
 | 14 | 实现 172~174（尾部通道：lazy 注入/压缩重组/todo 状态机+提醒） | 未开始 |
 | 15 | 实现 161~165（生产接线五件：mcp/serve/hooks/lua/audit） | 未开始 |
 

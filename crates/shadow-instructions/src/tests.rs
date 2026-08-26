@@ -1,9 +1,9 @@
-//! Unit tests for the instruction-file layer (contract 023).
+//! Unit tests for the instruction-file layer (contracts 023 / 159).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::InstructionLoader;
+use crate::{InstructionError, InstructionLoader, MAX_DOC_BYTES};
 
 /// Creates a unique temp root with a `.git` marker (so discovery stops there)
 /// and returns a guard that removes it on drop.
@@ -235,4 +235,86 @@ fn test_frontmatter_close_at_eof() {
         .find(|d| d.source_path.ends_with("AGENTS.md"))
         .expect("instruction found");
     assert_eq!(doc.topic.as_deref(), Some("build"), "topic parsed");
+}
+
+// --- contract 159: same-directory mutual exclusion + size cap ---
+
+#[test]
+fn test_agents_md_supersedes_sibling_claude_md() {
+    let (root, _guard) = temp_root();
+    write(&root, "AGENTS.md", "agents content\n");
+    write(&root, "CLAUDE.md", "claude sibling content\n");
+    // The `.shadow/AGENTS.md` variant lives in its own subdirectory: it is
+    // NOT a sibling of either root file and loads alongside the winner.
+    write(&root, ".shadow/AGENTS.md", "shadow subdir content\n");
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let set = loader.discover().expect("loads");
+    assert_eq!(
+        set.docs().len(),
+        2,
+        "AGENTS.md + .shadow/AGENTS.md only: {:?}",
+        set.docs()
+    );
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    assert!(prefix.contains("agents content"), "{prefix}");
+    assert!(
+        !prefix.contains("claude sibling"),
+        "the CLAUDE.md sibling must not produce a second block: {prefix}"
+    );
+    assert!(
+        prefix.contains("shadow subdir content"),
+        ".shadow/AGENTS.md stays independent of the sibling rule: {prefix}"
+    );
+}
+
+#[test]
+fn test_oversized_instruction_doc_rejected() {
+    let (root, _guard) = temp_root();
+    // One byte over the cap: discovery returns the classified error naming
+    // the offending file.
+    let oversized = "x".repeat(MAX_DOC_BYTES + 1);
+    write(&root, "AGENTS.md", &oversized);
+    let loader = InstructionLoader::new(&root, root.join("global"), true);
+    let error = loader.discover().expect_err("over-cap document rejected");
+    assert!(
+        matches!(&error, InstructionError::Oversized { path, .. } if path.ends_with("AGENTS.md")),
+        "classified oversized error naming the file: {error}"
+    );
+    if let InstructionError::Oversized { size, limit, .. } = &error {
+        assert_eq!(*limit, MAX_DOC_BYTES);
+        assert!(*size > MAX_DOC_BYTES, "reported size: {size}");
+    }
+    assert!(
+        error.to_string().contains("AGENTS.md"),
+        "error message names the path: {error}"
+    );
+
+    // An `@import`-inlined expansion counts toward the same cap — the MAIN
+    // document is the one named (it is what enters the prompt).
+    let (import_root, _import_guard) = temp_root();
+    write(&import_root, "parts/heavy.md", &"y".repeat(MAX_DOC_BYTES));
+    write(&import_root, "AGENTS.md", "@import parts/heavy.md\ntail\n");
+    let error = InstructionLoader::new(&import_root, import_root.join("global"), true)
+        .discover()
+        .expect_err("expanded overshoot rejected");
+    assert!(
+        matches!(&error, InstructionError::Oversized { path, .. } if path.ends_with("AGENTS.md")),
+        "expanded document named: {error}"
+    );
+
+    // The cap applies to the EXPANDED text and is inclusive: expansion
+    // normalizes a missing trailing newline (+1 byte), so an on-disk body
+    // one byte under the cap lands exactly at it and is accepted.
+    let (ok_root, _ok_guard) = temp_root();
+    write(&ok_root, "AGENTS.md", &"z".repeat(MAX_DOC_BYTES - 1));
+    let set = InstructionLoader::new(&ok_root, ok_root.join("global"), true)
+        .discover()
+        .expect("cap-sized document accepted");
+    assert_eq!(set.docs().len(), 1);
+    let doc = &set.docs()[0];
+    assert_eq!(
+        doc.content.len(),
+        MAX_DOC_BYTES,
+        "expanded body sits exactly at the cap"
+    );
 }

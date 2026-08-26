@@ -1136,6 +1136,23 @@ fn resolve_session(
     }
 }
 
+/// Discovers the on-chain instruction files and renders the
+/// `<project-context>` layer text (contract 159): the SINGLE production
+/// discovery point — `run` / interactive / rpc all assemble through this
+/// helper and none of them discovers privately. The walk covers the global
+/// file plus the git-root→cwd chain; module-level (subdirectory) files are
+/// lazy-channel material (contract 172), not this layer's scope. `trusted`
+/// rides the config trust gate (008/042) unchanged: an untrusted project
+/// never has its instruction files read.
+fn discover_project_context(
+    cwd: &std::path::Path,
+    global_dir: &std::path::Path,
+    trusted: bool,
+) -> Result<String, shadow_instructions::InstructionError> {
+    let set = shadow_instructions::InstructionLoader::new(cwd, global_dir, trusted).discover()?;
+    Ok(String::from_utf8_lossy(&set.prefix_inject()).into_owned())
+}
+
 /// Assembles the session system prompt through the single composition
 /// point (contract 158): the compiled-in baseline is ALWAYS present — a
 /// trusted project's instruction lines ride the `<user-instructions>`
@@ -1144,6 +1161,13 @@ fn resolve_session(
 /// [`shadow_config::Config::project_instructions`]), and the composed
 /// output is byte-identical to the no-instructions assembly. Shared by
 /// `run` / interactive / rpc — the shared caller of the three entries.
+///
+/// The AGENTS.md chain (contract 159) rides the `<project-context>` layer:
+/// discovered once here through [`discover_project_context`], the only
+/// production discovery call. A discovery failure (unreadable file, broken
+/// `@import`, oversized document) degrades to an empty layer with a named
+/// warning on stderr — the session still runs on the full baseline instead
+/// of losing it to one bad markdown file.
 ///
 /// The layer snapshot reads the registry and the working directory off the
 /// assembled loop, so the tool listing and the environment tail come from
@@ -1154,8 +1178,45 @@ pub(crate) fn apply_project_instructions(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
 ) {
-    let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
-    let joined = instructions.join("\n");
+    apply_project_instructions_with_globals(
+        agent,
+        config,
+        &shadow_instructions::InstructionLoader::platform_global_dir(),
+    );
+}
+
+/// Renders the `<project-context>` layer for one assembly, degrading to an
+/// empty layer with a named stderr warning when discovery fails — the
+/// session still runs on the full baseline instead of losing it to one bad
+/// markdown file.
+fn project_context_layer_or_warn(
+    cwd: &std::path::Path,
+    global_dir: &std::path::Path,
+    trusted: bool,
+) -> String {
+    match discover_project_context(cwd, global_dir, trusted) {
+        Ok(text) => text,
+        Err(error) => {
+            err_out(format!(
+                "shadow: warning: project instruction files not loaded ({error}); \
+                 continuing without them"
+            ));
+            String::new()
+        }
+    }
+}
+
+/// Composes the session system prompt over an already-resolved layer pair
+/// (the trusted `[project] instructions` text and the rendered AGENTS.md
+/// chain). Registry, working directory and frozen date come off the loop —
+/// the same single-source composition [`apply_project_instructions_with_globals`]
+/// freezes with and the contract-062 rebuild path recomposes with, so a
+/// rebuild can never drift from the startup shape.
+fn compose_session_prompt(
+    agent: &AgentLoop,
+    user_instructions: &str,
+    project_context: &str,
+) -> String {
     // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
     // grep tool's path handling), never to an empty tail line — the model
     // must always see the directory tools execute against.
@@ -1166,19 +1227,36 @@ pub(crate) fn apply_project_instructions(
         .map(|(name, usage)| (name.as_str(), usage.as_str()))
         .collect();
     let layers = shadow_core::prompt::PromptLayers {
-        user_instructions: &joined,
-        project_context: "",
+        user_instructions,
+        project_context,
         memory: "",
         skills: "",
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
     };
-    let prompt = shadow_core::prompt::compose_system_prompt(
+    shadow_core::prompt::compose_system_prompt(
         shadow_core::prompt::BaselineSource::Bundled,
         &layers,
         &tool_refs,
     )
-    .expect("baseline asset contains the tools marker exactly once");
+    .expect("baseline asset contains the tools marker exactly once")
+}
+
+/// The assembly with the global instruction directory injected: production
+/// passes the platform default (`InstructionLoader::platform_global_dir`),
+/// tests pass an isolated temporary directory so fixtures never read the
+/// operator's real global file.
+pub(crate) fn apply_project_instructions_with_globals(
+    agent: &mut AgentLoop,
+    config: Option<&shadow_config::Config>,
+    global_dir: &std::path::Path,
+) {
+    let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
+    let joined = instructions.join("\n");
+    let trusted = config.is_some_and(shadow_config::Config::project_trusted);
+    let project_context =
+        project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
+    let prompt = compose_session_prompt(agent, &joined, &project_context);
     agent.set_system_prompt(prompt);
 }
 
@@ -3842,6 +3920,381 @@ mod tests {
         assert_eq!(
             agent.context_manager().system_prompt().as_deref(),
             Some(frozen.as_str())
+        );
+    }
+
+    // --- shadow-159: AGENTS.md chain eager injection ---
+
+    /// Writes a file inside `root`, creating parent directories.
+    fn write_tree_file(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("fixture dirs create");
+        }
+        std::fs::write(&path, content).expect("fixture file writes");
+    }
+
+    /// A trusted config bound to `dir` — the shape every assembly fixture
+    /// uses (`projectTrust` set, project files rooted at `dir`).
+    fn trusted_config(dir: &Path) -> shadow_config::Config {
+        shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads trusted config")
+    }
+
+    #[test]
+    fn test_project_agents_md_loaded_into_system_prompt() {
+        // Critical: the discovered chain rides <project-context> over the
+        // baseline — the file's content reaches the composed system prompt
+        // wrapped in the tier/source marker block. The session starts in a
+        // subdirectory (`shadow run` from `crates/foo` shape) so the
+        // project-root document lands in the PROJECT tier.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            "AGENTS.md",
+            "prefer rustfmt defaults in the 159 fixture\n",
+        );
+        write_tree_file(&dir, "app/.gitkeep", "");
+        let mut agent = wired_agent(&dir.join("app"));
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            &dir.join("global"),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("prefer rustfmt defaults in the 159 fixture"),
+            "feature sentence present: {prompt}"
+        );
+        assert!(
+            prompt.contains("<project-context>\n<project.md from "),
+            "Project tier marker block opens the layer:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("</project.md>\n\n</project-context>"),
+            "marker blocks close in order"
+        );
+        let baseline_pos = prompt.find("# Shadow").expect("baseline present");
+        let context_pos = prompt
+            .find("prefer rustfmt defaults")
+            .expect("context layer");
+        assert!(baseline_pos < context_pos, "chain rides AFTER the baseline");
+    }
+
+    #[test]
+    fn test_three_tiers_all_present_in_order() {
+        // Global, project root and workspace docs all inject, ordered
+        // Global -> Project -> Workspace.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "project tier body\n");
+        write_tree_file(&dir, "work/AGENTS.md", "workspace tier body\n");
+        write_tree_file(&dir, "global/CLAUDE.md", "global tier body\n");
+        let mut agent = wired_agent(&dir.join("work"));
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            &dir.join("global"),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        let positions = [
+            (
+                prompt.find("global tier body").expect("global doc present"),
+                "global",
+            ),
+            (
+                prompt.find("<project.md from ").expect("project block"),
+                "project",
+            ),
+            (
+                prompt
+                    .find("workspace tier body")
+                    .expect("workspace doc present"),
+                "workspace",
+            ),
+        ];
+        assert!(
+            positions[0].0 < positions[1].0 && positions[1].0 < positions[2].0,
+            "tier order fixed Global -> Project -> Workspace: {positions:?}"
+        );
+    }
+
+    #[test]
+    fn test_workspace_subdir_agents_md_loaded() {
+        // Starting in a repo subdirectory: its `.shadow/AGENTS.md` enters as
+        // the Workspace tier (cwd-to-git-root discovery walks upward).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            "sub/.shadow/AGENTS.md",
+            "workspace shadow-dir guidance\n",
+        );
+        let mut agent = wired_agent(&dir.join("sub"));
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            &dir.join("global"),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("workspace shadow-dir guidance"),
+            "subdirectory document loaded: {prompt}"
+        );
+        assert!(
+            prompt.contains("<workspace.md from "),
+            "Workspace tier marker present"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_zero_instruction_read() {
+        // Trust gate upstream of discovery (008/042): an untrusted tree's
+        // instruction files contribute nothing and the composed output is
+        // byte-identical to the bare assembly.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            "AGENTS.md",
+            "untrusted tree must never surface this line\n",
+        );
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads untrusted config");
+        assert!(!untrusted.project_trusted());
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&untrusted),
+            &dir.join("global"),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            !prompt.contains("untrusted tree must never surface this line"),
+            "no untrusted content in the prompt"
+        );
+        assert!(
+            !prompt.contains("<project-context>"),
+            "no project instruction section at all"
+        );
+
+        let mut bare = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(&mut bare, None, &dir.join("global"));
+        let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
+        assert_eq!(
+            prompt, bare_prompt,
+            "untrusted assembly is byte-identical to the no-instructions one"
+        );
+    }
+
+    #[test]
+    fn test_import_expansion_and_escape_rejection_wired() {
+        // Legal relative @import expands inline; an import escaping the
+        // instruction root returns the classified error, names the target,
+        // and the assembly degrades to the bare baseline instead of dying.
+        let (ok_root, _ok_guard) = temp_dir();
+        write_tree_file(&ok_root, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&ok_root, "parts/common.md", "shared import line\n");
+        write_tree_file(
+            &ok_root,
+            "AGENTS.md",
+            "@import parts/common.md\ntop level line\n",
+        );
+        let expanded = super::discover_project_context(&ok_root, &ok_root.join("global"), true)
+            .expect("legal imports expand");
+        assert!(expanded.contains("shared import line"), "{expanded}");
+        assert!(expanded.contains("top level line"), "{expanded}");
+        assert!(
+            !expanded.contains("@import"),
+            "directive lines are replaced by their targets"
+        );
+
+        let (bad_root, _bad_guard) = temp_dir();
+        let (outside, _outside_guard) = temp_dir();
+        write_tree_file(&outside, "secret.md", "secret body\n");
+        write_tree_file(&bad_root, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &bad_root,
+            "AGENTS.md",
+            &format!(
+                "@import ../{}/secret.md\n",
+                outside
+                    .file_name()
+                    .expect("named temp dir")
+                    .to_string_lossy()
+            ),
+        );
+        let error = super::discover_project_context(&bad_root, &bad_root.join("global"), true)
+            .expect_err("escaping import rejected");
+        assert!(
+            matches!(
+                error,
+                shadow_instructions::InstructionError::ImportEscape { .. }
+            ),
+            "classified escape error: {error}"
+        );
+        assert!(
+            error.to_string().contains("secret.md"),
+            "error names the rejected target: {error}"
+        );
+
+        // Wired degradation: the broken tree still yields the full baseline,
+        // with the project-context layer absent.
+        let mut agent = wired_agent(&bad_root);
+        super::apply_project_instructions_with_globals(&mut agent, None, &bad_root.join("global"));
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(prompt.contains("# Shadow"), "baseline survives the failure");
+        assert!(
+            !prompt.contains("<project-context>") && !prompt.contains("secret body"),
+            "nothing from the broken chain entered the prompt"
+        );
+    }
+
+    #[test]
+    fn test_fingerprint_change_triggers_rebuild() {
+        // Between two discoveries a file edit moves the fingerprint; the
+        // recomposed prompt installs through the ONLY legitimate replace
+        // path (contract 062) and the prefix fingerprint the per-turn cache
+        // diagnostics record changes with it.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "v1 chain guidance\n");
+        let loader = shadow_instructions::InstructionLoader::new(&dir, dir.join("global"), true);
+        let v1 = loader.discover().expect("v1 discovers");
+
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            &dir.join("global"),
+        );
+        let frozen = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt frozen with v1");
+        assert!(frozen.contains("v1 chain guidance"), "{frozen}");
+        let before_hash = shadow_protocol::fnv1a(frozen.as_bytes());
+
+        write_tree_file(&dir, "AGENTS.md", "v2 chain guidance rewritten\n");
+        let v2 = loader.discover().expect("v2 discovers");
+        assert_ne!(
+            v1.fingerprint(),
+            v2.fingerprint(),
+            "fingerprint tracks content"
+        );
+        let changed = v2.changed_vs(&v1);
+        assert_eq!(changed.len(), 1, "one attributable file: {changed:?}");
+        assert!(changed[0].ends_with("AGENTS.md"));
+
+        let layer = super::project_context_layer_or_warn(&dir, &dir.join("global"), true);
+        assert!(layer.contains("v2 chain guidance"), "{layer}");
+        let rebuilt = super::compose_session_prompt(&agent, "", &layer);
+        assert!(
+            !rebuilt.contains("v1 chain guidance") && rebuilt.contains("v2 chain guidance"),
+            "recomposition carries only the new content"
+        );
+        agent.toolset_changed_rebuild(rebuilt);
+        let now = agent.context_manager().system_prompt().expect("rebuilt");
+        assert!(now.contains("v2 chain guidance"), "{now}");
+        assert_ne!(
+            shadow_protocol::fnv1a(now.as_bytes()),
+            before_hash,
+            "diagnostics-visible prefix fingerprint moved"
+        );
+    }
+
+    #[test]
+    fn test_same_tier_docs_ordered_root_to_cwd() {
+        // Two Project-tier documents on one chain: the repo-root doc's block
+        // precedes the deeper one (near-cwd lands later, more significant).
+        // The file shapes invert lexicographic byte order, so a regression
+        // to plain path sorting fails here.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "CLAUDE.md", "root level wiring doc\n");
+        write_tree_file(&dir, "mid/.shadow/AGENTS.md", "mid level wiring doc\n");
+        write_tree_file(&dir, "mid/deep/.gitkeep", "");
+        let mut agent = wired_agent(&dir.join("mid").join("deep"));
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            &dir.join("global"),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        let root_pos = prompt
+            .find("root level wiring doc")
+            .expect("root doc present");
+        let mid_pos = prompt
+            .find("mid level wiring doc")
+            .expect("mid doc present");
+        assert!(
+            root_pos < mid_pos,
+            "repo-root block precedes the deeper block:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn test_single_discovery_assembly_structural() {
+        // Structural guard: production InstructionLoader use lives ONLY in
+        // run.rs's shared assembly helpers — the three entries never
+        // discover privately, and shadow-core stays free of any direct
+        // loader dependency (assembly is a CLI concern).
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
+        let run_rs = crates_root.join("shadow-cli").join("src").join("run.rs");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut helper_hits = 0usize;
+        for crate_name in ["shadow-core", "shadow-cli"] {
+            let src = crates_root.join(crate_name).join("src");
+            let mut stack = vec![src];
+            while let Some(current) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&current) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        let Ok(source) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                        for line in production.lines() {
+                            if line.contains("InstructionLoader") && path == run_rs {
+                                helper_hits += 1;
+                            } else if line.contains("InstructionLoader") {
+                                offenders.push(format!("{}: {}", path.display(), line.trim()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "InstructionLoader referenced outside the shared assembly helper:\n{}",
+            offenders.join("\n")
+        );
+        assert!(
+            helper_hits > 0,
+            "the shared helper must perform the discovery"
+        );
+        let run_source = std::fs::read_to_string(&run_rs).expect("run.rs readable");
+        let production = run_source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&run_source);
+        assert!(
+            production.contains(".discover()"),
+            "the single production discovery call sits in the shared helper"
         );
     }
 }

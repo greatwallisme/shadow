@@ -15,6 +15,13 @@ use thiserror::Error;
 /// Maximum `@import` nesting depth.
 const MAX_IMPORT_DEPTH: usize = 8;
 
+/// Maximum expanded size of ONE instruction document (contract 159). A file
+/// whose content (with `@import` inlined) grows past this cap is abnormal
+/// input that would blow the context budget on its own — discovery rejects
+/// it as a classified error naming the file instead of letting it silently
+/// enter the system prompt.
+pub const MAX_DOC_BYTES: usize = 256 * 1024;
+
 /// Errors produced while discovering or expanding instruction files.
 #[derive(Debug, Error)]
 pub enum InstructionError {
@@ -37,6 +44,13 @@ pub enum InstructionError {
     /// An `@import` escaped the instruction root via `..` or a symlink.
     #[error("instruction `@import` target {path} escapes the instruction root")]
     ImportEscape { path: PathBuf },
+    /// One instruction document expanded past the size cap (contract 159).
+    #[error("instruction document {path} expands to {size} bytes, over the {limit}-byte cap")]
+    Oversized {
+        path: PathBuf,
+        size: usize,
+        limit: usize,
+    },
 }
 
 /// Where an instruction document came from; determines its precedence.
@@ -138,8 +152,9 @@ impl InstructionSet {
         &self.fingerprint
     }
 
-    /// The stable system-prompt prefix: one marked block per document, in
-    /// precedence order (global first, workspace last).
+    /// The stable system-prompt prefix: one marked block per document,
+    /// tiers global-first / workspace-last and, within a tier, repo root
+    /// toward the working directory (contract 159 injection order).
     #[must_use]
     pub fn prefix_inject(&self) -> Vec<u8> {
         let mut prefix = Vec::new();
@@ -254,11 +269,8 @@ impl InstructionLoader {
         docs: &mut Vec<InstructionDoc>,
         root: &Path,
     ) -> Result<(), InstructionError> {
-        for name in ["AGENTS.md", "CLAUDE.md"] {
-            let path = self.global_dir.join(name);
-            if path.exists() {
-                docs.push(load_doc(InstructionTier::Global, &path, root)?);
-            }
+        for path in directory_docs(&self.global_dir) {
+            docs.push(load_doc(InstructionTier::Global, &path, root)?);
         }
         Ok(())
     }
@@ -278,11 +290,8 @@ impl InstructionLoader {
             } else {
                 InstructionTier::Project
             };
-            for name in ["AGENTS.md", "CLAUDE.md", ".shadow/AGENTS.md"] {
-                let path = current.join(name);
-                if path.exists() {
-                    docs.push(load_doc(tier, &path, root)?);
-                }
+            for path in directory_docs(current) {
+                docs.push(load_doc(tier, &path, root)?);
             }
             if current == walk_root {
                 break;
@@ -291,6 +300,28 @@ impl InstructionLoader {
         }
         Ok(())
     }
+}
+
+/// The instruction files one directory contributes (contract 159 mutual
+/// exclusion): when a directory carries both `AGENTS.md` and `CLAUDE.md`,
+/// only `AGENTS.md` is collected — the sibling would inject the same
+/// guidance twice (claude-code compatibility semantics). `.shadow/AGENTS.md`
+/// lives in its own subdirectory, so it is collected independently of
+/// either sibling file.
+fn directory_docs(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = dir.join(name);
+        if path.exists() {
+            found.push(path);
+            break;
+        }
+    }
+    let shadowed = dir.join(".shadow").join("AGENTS.md");
+    if shadowed.exists() {
+        found.push(shadowed);
+    }
+    found
 }
 
 /// Reads and expands one instruction document.
@@ -306,6 +337,13 @@ fn load_doc(
     let (topic, paths, body) = parse_frontmatter(&raw);
     let base = path.parent().unwrap_or(Path::new("."));
     let content = expand_imports(&body, base, root, 0, &mut Vec::new())?;
+    if content.len() > MAX_DOC_BYTES {
+        return Err(InstructionError::Oversized {
+            path: path.to_path_buf(),
+            size: content.len(),
+            limit: MAX_DOC_BYTES,
+        });
+    }
     Ok(InstructionDoc {
         tier,
         source_path: path.to_path_buf(),
@@ -315,8 +353,21 @@ fn load_doc(
     })
 }
 
+/// The number of components in a path — the proxy for how far a document
+/// sits from the filesystem root (deeper = nearer the working directory).
+#[must_use]
+fn path_depth(path: &Path) -> usize {
+    path.components().count()
+}
+
 /// Builds the merged set: per-topic, keep the highest-precedence doc, then
-/// order by tier (global first, workspace last), then compute the fingerprint.
+/// order the output (tiers global-first; within a tier, repo root toward
+/// the working directory), then compute the fingerprint.
+///
+/// Topic resolution iterates the discovery walk, which visits nearest-first:
+/// a same-tier topic tie therefore keeps the document closer to the working
+/// directory (the higher-precedence one). The final ordering is applied
+/// AFTER that resolution, so it only re-arranges display order.
 #[must_use]
 fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     let mut by_topic: std::collections::BTreeMap<String, InstructionDoc> =
@@ -334,7 +385,15 @@ fn build_set(docs: Vec<InstructionDoc>) -> InstructionSet {
     }
     let mut merged = untopicked;
     merged.extend(by_topic.into_values());
-    merged.sort_by_key(|doc| (doc.tier, doc.source_path.clone()));
+    // Contract 159 injection order: tiers ascending (Global → Project →
+    // Workspace), and within a tier shallower paths first — the file nearer
+    // the working directory sits deeper and therefore lands later in the
+    // system prompt, where significance is highest (the baseline's "deeper
+    // files take precedence" declaration matches this shape). Depth is
+    // derived from the source path so topic winners keep their walk
+    // position without carrying extra state; equal depths (one directory's
+    // own files) stay in discovery order via the stable sort.
+    merged.sort_by_key(|doc| (doc.tier, path_depth(&doc.source_path)));
     let mut fingerprint_bytes = Vec::new();
     for doc in &merged {
         fingerprint_bytes.extend_from_slice(doc.tier.label().as_bytes());

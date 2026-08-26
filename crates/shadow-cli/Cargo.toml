@@ -34,6 +34,9 @@ shadow-provider = { path = "../shadow-provider" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-config = { path = "../shadow-config" }
+# Contract 159: the AGENTS.md chain discovery feeds the composed system
+# prompt's <project-context> layer from the shared CLI assembly helper.
+shadow-instructions = { path = "../shadow-instructions" }
 shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sandbox = { path = "../shadow-sandbox" }

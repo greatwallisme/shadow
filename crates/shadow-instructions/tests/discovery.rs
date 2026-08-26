@@ -120,3 +120,33 @@ fn test_instruction_precedence() {
     assert!(!doc.content.contains("project-cmd"));
     assert!(!doc.content.contains("global-cmd"));
 }
+
+#[test]
+fn test_within_tier_order_root_toward_cwd() {
+    // Contract 159 injection order within one tier: farther-from-cwd first.
+    // The file names deliberately invert plain lexicographic path order
+    // (`mid/.shadow/…` sorts before `CLAUDE.md` by bytes) so a regression
+    // back to path-string sorting fails this test.
+    let (root, _guard) = temp_root();
+    write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+    write(&root, "CLAUDE.md", "root level doc\n");
+    write(&root, "mid/.shadow/AGENTS.md", "mid level doc\n");
+    let cwd = root.join("mid").join("deep");
+    std::fs::create_dir_all(&cwd).expect("cwd dir creates");
+    let set = InstructionLoader::new(&cwd, root.join("global"), true)
+        .discover()
+        .expect("discovers");
+    assert_eq!(
+        set.docs().len(),
+        2,
+        "both chain docs found: {:?}",
+        set.docs()
+    );
+    let prefix = String::from_utf8(set.prefix_inject()).expect("prefix is utf8");
+    let root_pos = prefix.find("root level doc").expect("root doc present");
+    let mid_pos = prefix.find("mid level doc").expect("mid doc present");
+    assert!(
+        root_pos < mid_pos,
+        "repo-root doc precedes the deeper doc in the injected prefix:\n{prefix}"
+    );
+}

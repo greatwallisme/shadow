@@ -3059,6 +3059,7 @@ dependencies = [
  "shadow-contract",
  "shadow-core",
  "shadow-execpolicy",
+ "shadow-instructions",
  "shadow-protocol",
  "shadow-provider",
  "shadow-rollout",

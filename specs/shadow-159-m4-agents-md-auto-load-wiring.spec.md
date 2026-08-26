@@ -21,13 +21,18 @@ instructions` 配置字符串。本合约把该库接入 158 的组合函数 AGE
 
 ## 已定决策
 
-- 装配期单点发现：三入口共用一个 CLI 装配助手执行
+- 装配期单点发现（落地形态）：三入口共用 run.rs 的共享装配助手执行
   `InstructionLoader::new(cwd, platform_global_dir(), trusted).discover()`，
-  发现范围为 git root→cwd 链上的三层文档（Global/Project/Workspace），
-  **不向下扫描 cwd 子目录**——模块级（子目录）指令文件由 lazy 尾部通道
-  合约（172）承载，本合约只管链上 eager 注入；结果渲染为 AGENTS.md 层
-  文本传入 compose_system_prompt；trusted 取自配置信任门控既有语义
-  （008），不新增信任判定
+  生产 discover 调用仅此一处（结构守卫钉死）；助手拆两层——
+  `discover_project_context`（发现+渲染层文本，返回分类错误）与
+  `compose_session_prompt`（纯组合，注册表/日期取自 loop）；global_dir 经
+  `apply_project_instructions_with_globals` 参数注入供测试隔离。发现范围
+  为 git root→cwd 链上的三层文档（Global/Project/Workspace），**不向下扫描
+  cwd 子目录**——模块级（子目录）指令文件由 lazy 尾部通道合约（172）承载；
+  trusted 取自配置信任门控既有语义（008/042 `project_trusted`），不新增
+  信任判定。发现失败（Io/@import 类/Oversized）降级为**空层 + stderr 可辨
+  警告（点名文件与错误类）**，会话仍以完整基线运行——单份坏 markdown
+  文件不得夺走整个系统提示词
 - 注入通道选型（三家对照定案，doc/reference/prompt-mechanisms-comparison.md
   §2/§7 证据）：本层进 system 组合层（pi 形——/root/project/reference/pi/
   packages/coding-agent/src/core/system-prompt.ts `<project_context>` 同型）。
@@ -42,22 +47,32 @@ instructions` 配置字符串。本合约把该库接入 158 的组合函数 AGE
 - 注入形态沿用库 `prefix_inject` 的 `<{tier}.md from {路径}>` 标记块并按
   Global → Project → Workspace 保序拼接
 <!-- lint-ack: decision-coverage — 由多层并存按层序全量在场场景覆盖 -->
-- 同目录互斥去重：同目录同时存在 AGENTS.md 与 CLAUDE.md 时仅读 AGENTS.md
-  （claude-code 兼容语义、避免双份注入）——loader collect 阶段落地此规则
-- 同层多文档注入序：自仓库根向 cwd 排列（远者先、近者后）——越靠近 cwd 的
-  文件在系统提示词中位置越靠后、显著性越高，与基线中「深层文件优先」声明
-  一致；loader 现行收集序为近先远后，接线时在 build_set 排序处翻转并钉测试
-- fingerprint 联动缓存：fingerprint 进入缓存前缀诊断记录；文件变化即系统
-  提示词变化，经既有 rebuild_system_prompt 触发重建（PRD §5.4/§9.3 缓存联动）
-- untrusted 项目零读取零注入（loader 既有门控，集成场景钉死）；@import 越界
-  拒绝维持库语义
+- 同目录互斥去重（落地形态）：loader 新增 `directory_docs` 单源选择器——
+  目录内 AGENTS.md 与 CLAUDE.md 同时存在时仅收集前者（claude-code 兼容
+  语义、避免双份注入），`.shadow/AGENTS.md` 位于独立子目录不受互斥约束、
+  与前两者并行收集；Global 与 Project 收集走同一选择器
+- 同层多文档注入序（落地形态）：build_set 以 `(tier, source_path 组件深度
+  升序)` 排序——浅路径（远者）在前、深路径（近者）在后，越靠近 cwd 的文件
+  在系统提示词中位置越靠后、显著性越高，与基线中「深层文件优先」声明一致；
+  同深度（同目录自身两文件）经稳定排序保持发现序；topic 并列胜者仍按发现
+  近先序解析（023 语义不变）。排序键用路径深度而非路径字典序——后者会把
+  `mid/.shadow/AGENTS.md` 排到 `CLAUDE.md` 前（`.` < 字母），专设反字典序
+  夹具钉死该回归
+- fingerprint 联动缓存（落地形态）：fingerprint 与 changed_vs 承担缓存前缀
+  归因——两次 discover 之间文件变化 ⇒ fingerprint 变化且 changed_vs 点名
+  变更文件；重组走 `AgentLoop::toolset_changed_rebuild`（062 唯一合法替换
+  路径）经 compose_session_prompt 重装，诊断可见性=逐回合 PrefixFingerprint
+  的 system_prompt 段随层文本变化（PRD §5.4/§9.3 缓存联动）
+- untrusted 项目零读取零注入（loader 既有门控，集成场景钉死且断言与裸装配
+  逐字节相等）；@import 越界拒绝维持库语义
 - 模块级作用域执行 v1 策略：全部文档带来源路径标记注入，作用域遵守交由基线
   中移植的 codex AGENTS.md spec 规则由模型判断（与 codex 生产形态一致）
 <!-- lint-ack: decision-coverage — 由 cwd 子目录模块级文件加载场景覆盖 -->
 - 与配置指令层的相对序：由 158 层序钉死——`[project] instructions` 配置层在
   前、AGENTS.md 文件层在后，两层各自独立包裹不合并
-- 单文档体积帽：单个指令文件展开（含 @import 内联后）超过 256KiB 视为异常
-  输入，discover 返回分类错误并点名该文件——防止单文件撑爆上下文预算
+- 单文档体积帽（落地形态）：`InstructionError::Oversized { path, size,
+  limit }` 分类错误，帽=`MAX_DOC_BYTES`（256KiB）作用于展开后文本（含
+  @import 内联与尾换行归一化）、闭边界可过，错误信息点名该文件路径
 - 测试隔离手段：全局目录经 loader 参数注入而非进程 HOME 直读，集成夹具以
   临时目录作 global_dir（既有 new(cwd, global_dir, trusted) 签名即为此设）
 
@@ -65,7 +80,9 @@ instructions` 配置字符串。本合约把该库接入 158 的组合函数 AGE
 
 ### 允许修改
 - crates/shadow-instructions/src/**
+- crates/shadow-instructions/tests/**
 - crates/shadow-cli/src/run.rs
+- crates/shadow-cli/Cargo.toml（shadow-instructions 路径依赖接线）
 - crates/shadow-core/src/**
 
 ### 禁止做
