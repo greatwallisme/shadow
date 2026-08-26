@@ -42,7 +42,15 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   清单；裸名单只回答「有什么」不回答「怎么用」）；清单随会话实际注册结果
   生成、会话内固定；与 156 门控联动——web 密钥未配置时清单不含 web_search
   （工具表与提示词清单同源零漂移）。用法一行取自 ToolDefinition.description
-  的首句（首句超 120 字符截断加省略号），渲染单一来源
+  的首句（首句超 120 字符截断加省略号），渲染单一来源；(name, description)
+  对的收集单源 registry_tool_pairs——CLI 三入口与 SDK harness 共用，清单与
+  wire 工具表同序同源。首句边界：句点仅在其为末字符或后随空白+大写次词时
+  终结句子——缩写（e.g./vs.）、小数（1.5）、前导点名（.NET）不切断（朴素
+  首 `.` 切会把「Run e.」或孤「.」渲染成用法行）；usage 行内裸 \r 清洗
+  （CRLF 描述不把裸回车带进清单）；空注册表=组合错误（tools 段坍缩成空行
+  不是退化态是错装配）。基线散文与 156 门控事实一致：web_fetch 恒注册
+  credential-free、web_search 仅配置时在场——散文按此表述，不出现
+  「web_search/web_fetch 仅配置时」的合并错误措辞
 - 环境尾注双行：`Current working directory: {cwd}` 与 `Today's date:
   {YYYY-MM-DD}`——日期粒度必须为日期级（不得带时分秒），值在会话装配时冻结；
   日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
@@ -58,7 +66,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   run / interactive / rpc 同点生效；无任何配置时也携带基线——空系统提示词
   启动形态被结构守卫禁绝；装配时序维持 143/147 既有约束——组合发生在
   with_context_window/with_max_output_tokens 重建之后、prompt 播种之前，
-  升级不得移动该时序
+  升级不得移动该时序；interactive/rpc 两入口文件的生产段调用顺序
+  （apply_session_limits 先于 apply_project_instructions）由结构守卫扫描钉死
+  （对调即红——窗口重建丢弃早播 prompt 的回归不可静默通过）。cwd 非法 UTF-8
+  时尾注以 to_string_lossy 降级渲染（与 grep 工具路径处理同源），绝不输出
+  空目录行
 - 层间分隔标记（字节稳定的唯一来源）：配置指令层包裹
   `<user-instructions>\n…\n</user-instructions>`；AGENTS.md 层以
   `<project-context>\n…\n</project-context>` 包裹库 prefix_inject 原始字节
@@ -67,8 +79,13 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   层间以单个空行分隔，除此之外组合器零添零改
 - 工具占位符：基线 md 内tools 段使用独占一行的 `{{TOOLS}}` 标记，组合器以
   注册表工具名的逗号清单原位替换（pi 动态形态）；标记未被替换即组合错误
-- SDK 面：SDK AgentHarness 装配同源走 compose；embedder 以显式系统提示词
-  整体覆盖时覆盖优先于基线（128 先例：CLI 是首个嵌入者，SDK 不私接第二套）
+- SDK 面：SDK AgentHarness 装配同源走 compose——new 与 new_with_limits 构造
+  尾部经 compose_system_prompt 组合基线（limits 构造中组合时序同 CLI 143/147：
+  在 with_context_window 重建之后）；embedder 以显式系统提示词整体覆盖时
+  覆盖优先于基线，唯一覆盖路径 override_system_prompt 经
+  toolset_changed_rebuild（前缀指纹正确归因变更；128 先例：CLI 是首个嵌入者，
+  SDK 不私接第二套）；空串覆盖=操作错误（空系统提示词正是 158 禁绝的形态）；
+  harness 暴露 system_prompt() 只读访问器供 embedder 与测试观察装配结果
 - 基线全文（include_str 编译资产定稿内容，英文承载、三家结构综合适配
   shadow 工具集）：
 
@@ -94,8 +111,13 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 
 ### 允许修改
 - crates/shadow-core/src/**
+- crates/shadow-core/src/prompt/baseline.md 与 specs/assets/shadow-158-baseline.md
+  （两份须字节一致，守卫场景钉死）
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/interactive.rs（仅装配时序相关行；时序守卫扫描对象）
+- crates/shadow-cli/tests/invariant_guards.rs（072 allowlist 计数与理由条目）
+- crates/shadow-sdk/src/harness.rs（SDK 组合装配+覆盖 API+只读访问器）
 
 ### 禁止做
 - 不改变缓存前缀稳定性语义（组合函数必须纯且确定性，禁时钟/随机/env 读取）
@@ -276,3 +298,63 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 扫描系统提示词启动装配形态
   那么 set_system_prompt 的生产调用仅来自组合装配路径（裸字符串直设的启动
   形态不存在）
+
+场景: interactive/rpc 入口文件装配时序结构守卫
+  测试:
+    过滤: test_interactive_entry_seeds_default_prompt
+    层级: 守卫
+  假设 interactive.rs 与 rpc.rs 生产段源码
+  当 扫描 apply_session_limits 与 apply_project_instructions 两调用的字节位置
+  那么 limits 先于 prompt 装配（对调即红——窗口重建会丢弃早播的 prompt，
+  时序回归不可静默通过）
+
+场景: 首句边界不切缩写与小数与前导点
+  测试:
+    过滤: test_first_sentence_abbreviation_boundary
+    层级: 单元
+  当 描述含 e.g./vs./1.5/.NET 与真终结点（末位或空白+大写次词）多形态样料
+  那么 缩写/小数/前导点保持完整、真终结点处截断（朴素首 `.` 切被禁绝）
+
+场景: 空工具清单拒绝组合
+  测试:
+    过滤: test_compose_rejects_empty_tool_listing
+    层级: 单元
+  当 以空 names/descriptions 调用 compose_system_prompt
+  那么 返回错误点名空清单（tools 段坍缩成空行是错装配非退化态）
+
+场景: 清单剥离裸回车
+  测试:
+    过滤: test_listing_strips_bare_cr_from_usage
+    层级: 单元
+  当 描述含 CRLF 行尾
+  那么 清单行内不出现裸 \r 且首句形态保持（外部 CRLF 描述不污染提示词）
+
+场景: 注册表对收集器同序单源
+  测试:
+    过滤: test_registry_tool_pairs_matches_registry_order
+    层级: 单元
+  当 经 registry_tool_pairs 收集内建注册表（含 156 追加的 web 表）
+  那么 (name, description) 对与注册表插入序逐项一致且描述非空
+
+场景: SDK harness 携带基线
+  测试:
+    过滤: test_sdk_harness_seeds_default_prompt
+    层级: 单元
+  当 以 AgentHarness::new 构造会话
+  那么 系统提示词含基线身份段与展开的工具清单（SDK 面不再以空系统提示词运行）
+
+场景: SDK harness 基线过窗口重建存活
+  测试:
+    过滤: test_sdk_harness_prompt_survives_window_rebuild
+    层级: 单元
+  当 以 AgentHarness::new_with_limits 构造会话
+  那么 组合时序在 with_context_window 重建之后（limits 构造同样携带基线，
+  143/147 时序在 SDK 面同构）
+
+场景: SDK 覆盖优先与空覆盖拒绝
+  测试:
+    过滤: test_sdk_harness_override_wins_and_empty_rejected
+    层级: 单元
+  当 embedder 以非空提示词调用 override_system_prompt 后再以空串调用
+  那么 非空覆盖替换基线（唯一覆盖路径经 toolset_changed_rebuild）、
+  空串返回操作错误（空系统提示词是 158 禁绝的形态）

@@ -57,8 +57,9 @@ impl AgentHarness {
         registry: Arc<ToolRegistry>,
         context: &Arc<ToolContext>,
     ) -> Self {
-        let (agent, context) =
+        let (mut agent, context) =
             shadow_core::subagent::wire_runtime_capabilities(provider, registry, context);
+        Self::assemble_default_prompt(&mut agent);
         Self {
             agent,
             context,
@@ -100,18 +101,80 @@ impl AgentHarness {
         );
         // Parent-side parity with the CLI assembly (shadow-147): the same
         // application glue runs AFTER wiring so the resolved window reaches
-        // BOTH the manager and the installed auto-compaction driver.
+        // BOTH the manager and the installed auto-compaction driver. The
+        // default prompt composes LAST — after the window builder replaced
+        // the context manager — mirroring the CLI's 143/147 ordering
+        // (shadow-158).
         let mut agent = agent
             .with_context_window(limits.context_window)
             .with_max_output_tokens(limits.max_output_tokens);
         if let Some(timeout) = limits.turn_timeout {
             agent = agent.with_turn_timeout(timeout);
         }
+        Self::assemble_default_prompt(&mut agent);
         Self {
             agent,
             context,
             cancelled: false,
         }
+    }
+
+    /// Composes and freezes the default baseline prompt on a freshly wired
+    /// loop (shadow-158): the SDK surface runs on the same composed
+    /// baseline the CLI entries do — an embedder's harness never starts on
+    /// an empty system prompt. Must run AFTER any `with_context_window`
+    /// rebuild (the builder replaces the context manager, dropping a
+    /// prompt seeded earlier).
+    fn assemble_default_prompt(agent: &mut AgentLoop) {
+        let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
+        let tool_refs: Vec<(&str, &str)> = tools
+            .iter()
+            .map(|(name, usage)| (name.as_str(), usage.as_str()))
+            .collect();
+        let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+        let layers = shadow_core::prompt::PromptLayers {
+            user_instructions: "",
+            project_context: "",
+            memory: "",
+            skills: "",
+            cwd: &cwd,
+            date: agent.context_manager().current_date().date_naive(),
+        };
+        let prompt = shadow_core::prompt::compose_system_prompt(
+            shadow_core::prompt::BaselineSource::Bundled,
+            &layers,
+            &tool_refs,
+        )
+        .expect("baseline asset contains the tools marker exactly once");
+        agent.set_system_prompt(prompt);
+    }
+
+    /// Replaces the session system prompt with an embedder-supplied text
+    /// (shadow-158): an explicit override wins over the composed baseline —
+    /// the CLI is the first embedder and the SDK keeps a single override
+    /// path (128 precedent), routed through the loop's toolset-change
+    /// rebuild so the prefix fingerprint attributes the change correctly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation error when the override text is empty (an
+    /// empty system prompt is the exact misassembly 158 forbids).
+    pub fn override_system_prompt(&mut self, prompt: &str) -> Result<(), SdkError> {
+        if prompt.is_empty() {
+            return Err(SdkError::Operation(
+                "system prompt override must not be empty".to_owned(),
+            ));
+        }
+        self.agent.toolset_changed_rebuild(prompt.to_owned());
+        Ok(())
+    }
+
+    /// The frozen session system prompt, if one is assembled (shadow-158):
+    /// the composed baseline right after construction, the embedder's
+    /// override after [`Self::override_system_prompt`].
+    #[must_use]
+    pub fn system_prompt(&self) -> Option<String> {
+        self.agent.context_manager().system_prompt()
     }
 
     /// True when a cancel has been issued and not cleared.
@@ -320,6 +383,81 @@ mod tests {
         assert_eq!(
             harness.agent.turn_timeout(),
             Some(std::time::Duration::from_secs(1))
+        );
+    }
+
+    fn scripted_harness() -> AgentHarness {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        AgentHarness::new(provider, registry, &context)
+    }
+
+    #[test]
+    fn test_sdk_harness_seeds_default_prompt() {
+        // shadow-158: the SDK surface runs on the composed baseline — a
+        // fresh harness never starts on an empty system prompt (the exact
+        // misassembly the CLI entries were fixed for).
+        let harness = scripted_harness();
+        let prompt = harness.system_prompt().expect("baseline composed");
+        assert!(prompt.contains("# Shadow"));
+        assert!(prompt.contains("## Working principles"));
+        assert!(prompt.contains("- read: "), "tool listing expanded");
+    }
+
+    #[test]
+    fn test_sdk_harness_prompt_survives_window_rebuild() {
+        // The 143/147 ordering holds on the SDK path too: the default
+        // prompt composes AFTER the window builder replaced the context
+        // manager, so the limits constructor still carries the baseline.
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "sdk-test",
+            vec![vec![ProviderChunk::Text {
+                text: "answer".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let harness = AgentHarness::new_with_limits(
+            provider,
+            registry,
+            &context,
+            shadow_config::SessionLimits {
+                context_window: 128_000,
+                max_output_tokens: None,
+                turn_timeout: None,
+            },
+        );
+        let prompt = harness.system_prompt().expect("baseline composed");
+        assert!(prompt.contains("# Shadow"), "baseline survives the rebuild");
+    }
+
+    #[test]
+    fn test_sdk_harness_override_wins_and_empty_rejected() {
+        // An embedder's explicit override replaces the baseline (128
+        // precedent: one override path, no second assembly); an empty
+        // override is rejected — an empty system prompt is the misassembly
+        // 158 forbids.
+        let mut harness = scripted_harness();
+        harness
+            .override_system_prompt("custom embedder prompt")
+            .expect("override applies");
+        assert_eq!(
+            harness.system_prompt().as_deref(),
+            Some("custom embedder prompt"),
+            "the override wins over the baseline"
+        );
+        let err = harness
+            .override_system_prompt("")
+            .expect_err("empty override rejected");
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "error names the empty override: {err}"
         );
     }
 }

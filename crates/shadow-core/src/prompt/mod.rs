@@ -99,7 +99,10 @@ pub struct PromptLayers<'a> {
 pub fn render_tool_listing(names: &[&str], descriptions: &[&str]) -> String {
     let mut out = String::new();
     for (name, description) in names.iter().zip(descriptions.iter()) {
-        let usage = first_sentence(description);
+        // A bare CR inside a usage line would corrupt the listing (CRLF
+        // endings ride external tool descriptions — Windows MCP servers
+        // especially); LF alone separates listing lines.
+        let usage = first_sentence(description).replace('\r', "");
         let usage = truncate_chars(&usage, TOOL_USAGE_MAX_CHARS);
         out.push_str("- ");
         out.push_str(name);
@@ -113,8 +116,11 @@ pub fn render_tool_listing(names: &[&str], descriptions: &[&str]) -> String {
 /// Expands `{{TOOLS}}` in the baseline with the registry's paired listing.
 /// The marker must occur exactly once: zero occurrences would ship the raw
 /// listing nowhere (and a second occurrence would leak a literal marker to
-/// the model) — both are composition errors. Trailing newlines are trimmed
-/// off the expanded baseline so every appended segment joins on exactly one
+/// the model) — both are composition errors. An empty listing is equally a
+/// composition error: the marker would vanish into a run of blank lines and
+/// the tools section would promise nothing (an agent without tools is a
+/// misassembly, not a degenerate case). Trailing newlines are trimmed off
+/// the expanded baseline so every appended segment joins on exactly one
 /// blank line, never a run of them.
 fn expand_tools(baseline: &str, listing: &str) -> Result<String, String> {
     if baseline.matches(TOOLS_MARKER).count() != 1 {
@@ -123,6 +129,11 @@ fn expand_tools(baseline: &str, listing: &str) -> Result<String, String> {
         ));
     }
     let listing_trimmed = listing.trim_end_matches('\n');
+    if listing_trimmed.is_empty() {
+        return Err(
+            "tool listing is empty — the tools section cannot be composed with no tools".to_owned(),
+        );
+    }
     let expanded = baseline.replacen(TOOLS_MARKER, listing_trimmed, 1);
     Ok(expanded.trim_end().to_owned())
 }
@@ -180,15 +191,45 @@ pub fn compose_system_prompt(
 }
 
 /// The first sentence of a tool description: everything up to the first
-/// sentence-terminating punctuation (`.` `!` `?`; a terminal `.` is kept as
-/// part of the sentence). Text without a terminator is the whole
-/// description.
+/// sentence-terminating punctuation (`.` `!` `?`), or the whole text when
+/// no terminator qualifies. A terminator qualifies only when it is the last
+/// character or is followed by whitespace AND an uppercase next word — a
+/// bare `.` inside abbreviations (`e.g.`, `vs.`), decimals (`1.5`) and
+/// leading-dot names (`.NET`) does not end the sentence (a naive
+/// first-`.` cut renders `Run e.` or a lone `.` as the usage line, which
+/// tells the model nothing).
 fn first_sentence(text: &str) -> String {
     let trimmed = text.trim();
-    match trimmed.find(['.', '!', '?']) {
-        Some(idx) => trimmed[..=idx].to_owned(),
-        None => trimmed.to_owned(),
+    let chars: Vec<char> = trimmed.chars().collect();
+    for (idx, ch) in chars.iter().enumerate() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let end = char_end(trimmed, idx, *ch);
+        // Terminal terminator: the sentence ends here.
+        if idx + 1 == chars.len() {
+            return trimmed[..end].to_owned();
+        }
+        // Mid-text terminator: requires whitespace next, then an uppercase
+        // start of the following word.
+        if chars[idx + 1].is_whitespace() {
+            let after_ws = chars[idx + 2..].iter().find(|c| !c.is_whitespace());
+            if let Some(next) = after_ws
+                && next.is_uppercase()
+            {
+                return trimmed[..end].to_owned();
+            }
+        }
     }
+    trimmed.to_owned()
+}
+
+/// The byte index one past the char at `char_idx` (the sentence's exclusive
+/// end in byte space), derived from the char itself so the slice boundary
+/// always lands on a char boundary.
+fn char_end(text: &str, char_idx: usize, ch: char) -> usize {
+    let prefix: usize = text.chars().take(char_idx).map(char::len_utf8).sum();
+    prefix + ch.len_utf8()
 }
 
 /// Truncates to at most `max_chars` Unicode scalar values, appending an
@@ -206,6 +247,24 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[must_use]
 pub fn baseline_text() -> &'static str {
     BASELINE_MD
+}
+
+/// Collects `(name, description)` pairs from a registry in insertion order
+/// — the single source every assembly point (CLI entries, SDK harness)
+/// feeds `compose_system_prompt` with, so the prompt's tool listing and the
+/// wire's tool table can never diverge in shape or order.
+#[must_use]
+pub fn registry_tool_pairs(registry: &crate::tools::ToolRegistry) -> Vec<(String, String)> {
+    registry
+        .names()
+        .map(|name| {
+            let definition = registry
+                .get(name)
+                .expect("registered tool has definition")
+                .definition();
+            (definition.name.clone(), definition.description.clone())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -303,18 +362,10 @@ mod tests {
     #[test]
     fn test_compose_embeds_registry_tool_names() {
         // The builtin registry's full tool set renders into the tools
-        // section of the composed prompt.
+        // section of the composed prompt — collected through the same
+        // single-source helper the assembly points use.
         let registry = crate::tooling::builtin_registry();
-        let tools: Vec<(String, String)> = registry
-            .names()
-            .map(|name| {
-                let definition = registry
-                    .get(name)
-                    .expect("registered tool has definition")
-                    .definition();
-                (definition.name.clone(), definition.description.clone())
-            })
-            .collect();
+        let tools = registry_tool_pairs(&registry);
         let refs: Vec<(&str, &str)> = tools
             .iter()
             .map(|(name, usage)| (name.as_str(), usage.as_str()))
@@ -490,6 +541,75 @@ mod tests {
         let result =
             compose_system_prompt(BaselineSource::Custom(bad), &test_layers(), &test_tools());
         result.expect_err("missing marker fails composition");
+    }
+
+    #[test]
+    fn test_compose_rejects_empty_tool_listing() {
+        // An empty registry is a misassembly, not a degenerate case: the
+        // tools section would collapse into a run of blank lines. Empty
+        // names/descriptions slices fail composition instead.
+        let result =
+            compose_system_prompt(BaselineSource::Custom(TEST_BASELINE), &test_layers(), &[]);
+        let err = result.expect_err("empty listing fails composition");
+        assert!(
+            err.contains("tool listing is empty"),
+            "error names the empty listing: {err}"
+        );
+    }
+
+    #[test]
+    fn test_first_sentence_abbreviation_boundary() {
+        // A bare `.` does not end the sentence: abbreviations (e.g./vs.),
+        // decimals (1.5) and leading-dot names (.NET) stay intact. A real
+        // terminator (terminal, or whitespace + uppercase next word) ends it.
+        let cases: [(&str, &str); 7] = [
+            ("Run e.g. ls in the shell.", "Run e.g. ls in the shell."),
+            ("Truncate to 1.5 MiB.", "Truncate to 1.5 MiB."),
+            (".NET-aware search.", ".NET-aware search."),
+            ("Read a file. Second sentence.", "Read a file."),
+            ("Search files. Then stop.", "Search files."),
+            (
+                "lowercase next. not a boundary.",
+                "lowercase next. not a boundary.",
+            ),
+            ("No terminator at all", "No terminator at all"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(first_sentence(input), expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_listing_strips_bare_cr_from_usage() {
+        // A CRLF-ending description (Windows MCP servers) must not leak a
+        // bare \r into the listing lines.
+        let listing = render_tool_listing(&["web_probe"], &["Fetch a page.\r\nSecond."]);
+        assert!(
+            !listing.contains('\r'),
+            "bare CR must be stripped from the listing: {listing:?}"
+        );
+        assert!(
+            listing.starts_with("- web_probe: Fetch a page.\n"),
+            "first-sentence form preserved: {listing:?}"
+        );
+    }
+
+    #[test]
+    fn test_registry_tool_pairs_matches_registry_order() {
+        // The single-source collector returns (name, description) in
+        // insertion order — the same order the wire tool table serializes.
+        let mut registry = crate::tooling::builtin_registry();
+        let expected: Vec<&str> = {
+            crate::tooling::register_web_tools(&mut registry, false);
+            registry.names().collect()
+        };
+        let pairs = registry_tool_pairs(&registry);
+        let names: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, expected.as_slice());
+        assert!(
+            pairs.iter().all(|(_, description)| !description.is_empty()),
+            "every builtin tool carries a description"
+        );
     }
 
     #[test]

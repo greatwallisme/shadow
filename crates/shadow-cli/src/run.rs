@@ -1156,24 +1156,11 @@ pub(crate) fn apply_project_instructions(
 ) {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
-    let cwd = agent
-        .tool_context()
-        .cwd
-        .to_str()
-        .unwrap_or_default()
-        .to_owned();
-    let tools: Vec<(String, String)> = agent
-        .registry()
-        .names()
-        .map(|name| {
-            let definition = agent
-                .registry()
-                .get(name)
-                .expect("registered tool has definition")
-                .definition();
-            (definition.name.clone(), definition.description.clone())
-        })
-        .collect();
+    // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
+    // grep tool's path handling), never to an empty tail line — the model
+    // must always see the directory tools execute against.
+    let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+    let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
     let tool_refs: Vec<(&str, &str)> = tools
         .iter()
         .map(|(name, usage)| (name.as_str(), usage.as_str()))
@@ -3510,9 +3497,12 @@ mod tests {
     #[test]
     fn test_interactive_entry_seeds_default_prompt() {
         // The interactive entry calls the same shared assembly
-        // (interactive.rs -> crate::run::apply_project_instructions); this
-        // guards that the assembly itself seeds the baseline for a loop
-        // built exactly like build_agent builds it.
+        // (interactive.rs -> crate::run::apply_project_instructions); the
+        // in-memory guard proves the composed baseline, and the STRUCTURAL
+        // arm below pins the entry file's real call ordering: limits first,
+        // prompt after — swapping the two calls in interactive.rs would let
+        // the window builder's fresh context manager drop the prompt, and
+        // this test goes red the moment that happens.
         let (dir, _guard) = temp_dir();
         let mut agent = wired_agent(&dir);
         super::apply_project_instructions(&mut agent, None);
@@ -3523,12 +3513,14 @@ mod tests {
                 .is_some_and(|prompt| prompt.contains("# Shadow")),
             "interactive-shaped assembly carries the baseline"
         );
+        assert_entry_orders_prompt_after_limits("interactive.rs");
     }
 
     #[test]
     fn test_rpc_entry_seeds_default_prompt() {
         // The rpc entry calls the same shared assembly (rpc.rs ->
-        // crate::run::apply_project_instructions); same guard shape.
+        // crate::run::apply_project_instructions); same in-memory guard
+        // plus the structural ordering arm for the rpc entry file.
         let (dir, _guard) = temp_dir();
         let mut agent = wired_agent(&dir);
         super::apply_project_instructions(&mut agent, None);
@@ -3538,6 +3530,30 @@ mod tests {
                 .system_prompt()
                 .is_some_and(|prompt| prompt.contains("# Shadow")),
             "rpc-shaped assembly carries the baseline"
+        );
+        assert_entry_orders_prompt_after_limits("rpc.rs");
+    }
+
+    /// Structural ordering guard (shadow-158, 143/147): the entry file's
+    /// production source must call `apply_session_limits` before
+    /// `apply_project_instructions` — the window builder replaces the
+    /// context manager, so a prompt seeded before the rebuild is silently
+    /// dropped and the session runs empty.
+    fn assert_entry_orders_prompt_after_limits(entry_file: &str) {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source_path = manifest_dir.join("src").join(entry_file);
+        let source = std::fs::read_to_string(&source_path).unwrap_or_else(|e| panic!("{}", e));
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let limits_pos = production
+            .find("apply_session_limits")
+            .unwrap_or_else(|| panic!("{entry_file} never applies session limits"));
+        let prompt_pos = production
+            .find("apply_project_instructions")
+            .unwrap_or_else(|| panic!("{entry_file} never applies project instructions"));
+        assert!(
+            limits_pos < prompt_pos,
+            "{entry_file} must apply session limits BEFORE the prompt assembly \
+             (the window rebuild drops an earlier-seeded prompt)"
         );
     }
 
