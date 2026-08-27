@@ -25,6 +25,16 @@ use crate::diagnostics::CacheDiagnostics;
 
 /// Summary ceiling (contract 027 / HLD reserved window).
 pub const SUMMARY_CAP_TOKENS: u64 = 20_000;
+/// Verbatim recent-message keep budget for a rebuild round (contract 173,
+/// the codex COMPACT_USER_MESSAGE_MAX_TOKENS shape): after the summary, the
+/// newest user/assistant plain-text messages re-enter verbatim until this
+/// budget is spent.
+pub const COMPACT_KEEP_TOKENS: u64 = 20_000;
+/// Upper bound on the rebuilt post-compaction BASE (`[file state]` +
+/// summary + verbatim keeps, excluding the live prompt), so two stacked caps
+/// can never creep toward the auto-compaction threshold window — a base that
+/// approaches it would defeat compaction itself (contract 173).
+pub const COMPACT_BASE_MAX_TOKENS: u64 = 45_000;
 /// session-memory compression must preserve at least this many tokens.
 pub const SESSION_MEMORY_MIN_TOKENS: u64 = 10_000;
 /// session-memory compression must preserve at least this many messages.
@@ -34,6 +44,19 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// Time-based micro-compaction threshold: idle time after the last assistant
 /// message beyond which stale turn tails are dropped.
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
+
+/// The leading sentence a rebuilt summary message opens with (contract 173):
+/// the claude-code `prompt.ts` / codex `summary_prefix.md` same-shape lead,
+/// localized. It sits between the `[compacted session summary]` marker line
+/// and the summary body so the model knows the conversation continues from a
+/// compacted earlier part instead of reading an orphan user text.
+pub const SUMMARY_LEAD_SENTENCE: &str =
+    "本会话延续自先前因上下文耗尽而压缩的对话，以下摘要覆盖先前部分：";
+
+/// The wrapper tag of a lazily injected instruction reminder (contract 172
+/// `<system-reminder>` channel); messages carrying it are excluded from the
+/// verbatim keep region (contract 173).
+const REMINDER_TAG: &str = "<system-reminder>";
 
 /// Errors surfaced by the compaction runtime.
 #[derive(Debug, Error)]
@@ -47,6 +70,13 @@ pub enum CompactionError {
     /// The summary generator (fork subagent) failed.
     #[error("summary generation failed: {0}")]
     SummaryFailed(String),
+    /// The rebuilt post-compaction base exceeded
+    /// [`COMPACT_BASE_MAX_TOKENS`] — the stacked-cap regression contract 173
+    /// asserts against (an over-budget base means the rebuild lost its
+    /// meaning; the caller surfaces the error instead of entering a degraded
+    /// compacted state).
+    #[error("rebuilt compaction base exceeds the {COMPACT_BASE_MAX_TOKENS}-token cap: {actual}")]
+    BaseOverBudget { actual: u64 },
 }
 
 /// Why a compaction round started. The wire contract allows
@@ -325,17 +355,25 @@ impl Compactor {
     /// Drops stale turn tails older than the idle threshold.
     fn drop_stale_tails(messages: &[ChatMessage]) -> CompactionOutcome {
         let tokens_before = estimate_tokens_messages(messages);
-        // Keep EVERY leading system message (the summary AND the file-state
-        // announcement a previous round placed — a system message is
-        // identified by position, never culled by count, so the file records
-        // survive micro rounds, contract 114) plus the most recent exchange:
-        // idle sessions drop the stale middle, never the latest turn.
+        // Keep EVERY leading system message AND every rebuilt-round message
+        // ahead of the conversation body (contract 173): a rebuild round
+        // places [system file state][user summary][verbatim keeps...] and
+        // the idle stage must cull only the STALE conversation middle, never
+        // the summary/file records. The head boundary walks from the leading
+        // system run through the user summary to the end of its contiguous
+        // keep region; any prior compacted-session marker wins outright (an
+        // older round's shape is always head-protected). The latest exchange
+        // itself is kept via the unchanged tail window — idle sessions drop
+        // the stale middle only.
         let mut kept: Vec<ChatMessage> = Vec::new();
-        for message in messages.iter().take(system_end(messages)) {
+        let head_end = rebuild_head_end(messages);
+        for message in messages.iter().take(head_end) {
             kept.push(message.clone());
         }
         let tail_start = tail_start(messages);
-        kept.extend_from_slice(&messages[tail_start..]);
+        if tail_start > head_end {
+            kept.extend_from_slice(&messages[tail_start..]);
+        }
         let tokens_after = estimate_tokens_messages(&kept);
         CompactionOutcome {
             strategy: CompactionStrategy::Micro,
@@ -356,7 +394,10 @@ impl Compactor {
     /// # Errors
     ///
     /// Returns [`CompactionError::Busy`] when another round holds the mutex,
-    /// or [`CompactionError::SummaryFailed`] when both strategies fail.
+    /// [`CompactionError::SummaryFailed`] when both strategies fail, or
+    /// [`CompactionError::BaseOverBudget`] when the rebuilt base exceeds
+    /// [`COMPACT_BASE_MAX_TOKENS`] (the stacked-caps regression contract 173
+    /// refuses to enter).
     pub async fn compact(
         &self,
         messages: &[ChatMessage],
@@ -369,11 +410,21 @@ impl Compactor {
             .map_err(|_busy| CompactionError::Busy)?;
         let tokens_before = estimate_tokens_messages(messages);
         // Session-memory first: a disk summary preserving enough context.
+        // Corrupt bytes fall back to the full strategy — the round proceeds
+        // without the disk summary instead of aborting (contract 173).
         if let Some(path) = session_summary_path
             && let Ok(summary) = std::fs::read_to_string(path)
-            && let Some(outcome) = Self::session_memory_outcome(&summary, file_state, tokens_before)
         {
-            return Ok(outcome);
+            // The keep region is computed ONCE and shared by both strategies:
+            // the verbatim region is a property of the conversation, not of
+            // which strategy summarizes it (contract 173 same-shape rule).
+            let keep = keep_region(messages);
+            if let Some(outcome) =
+                Self::session_memory_outcome(&summary, &keep, file_state, tokens_before)
+            {
+                Self::assert_base_within_budget(&outcome)?;
+                return Ok(outcome);
+            }
         }
         // Full compaction: the generator (a fork subagent in production)
         // reuses the parent prefix; the one-shot request must not write a
@@ -389,19 +440,39 @@ impl Compactor {
             .map_err(|e| CompactionError::SummaryFailed(e.to_string()))?;
         drop(guard);
         let summary = truncate_tokens(&summary, SUMMARY_CAP_TOKENS);
-        Ok(Self::rebuild(
+        let outcome = Self::rebuild(
             &summary,
+            &keep_region(messages),
             CompactionStrategy::Full,
             file_state,
             tokens_before,
             skip_cache_write,
-        ))
+        );
+        Self::assert_base_within_budget(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// Enforces the rebuilt-base cap ([`COMPACT_BASE_MAX_TOKENS`], contract
+    /// 173): two stacked caps may never push the base toward the
+    /// auto-compaction threshold window.
+    fn assert_base_within_budget(outcome: &CompactionOutcome) -> Result<(), CompactionError> {
+        let base_tokens = estimate_tokens_messages(&outcome.messages);
+        if base_tokens > COMPACT_BASE_MAX_TOKENS {
+            return Err(CompactionError::BaseOverBudget {
+                actual: base_tokens,
+            });
+        }
+        Ok(())
     }
 
     /// Builds the session-memory outcome when the disk summary preserves the
-    /// minimum context (≥10k tokens / ≥5 messages worth).
+    /// minimum context (≥10k tokens / ≥5 messages worth). `keep` is the
+    /// SHARED verbatim region (same selection as the full strategy — contract
+    /// 173 same-shape rule); the summary cap shrinks by the tokens the keep
+    /// region consumed so the stacked total respects the base cap arithmetic.
     fn session_memory_outcome(
         summary: &str,
+        keep: &[ChatMessage],
         file_state: &FileState,
         tokens_before: u64,
     ) -> Option<CompactionOutcome> {
@@ -416,9 +487,16 @@ impl Compactor {
                 // pre-compaction one. The minimum-fidelity gate is judged on
                 // the disk summary BEFORE truncation; once adopted, the summary
                 // is capped to the reserved window and not re-rejected.
+                //
+                // The two caps stay INDEPENDENT (contract 173): the summary
+                // never crowds the verbatim keep region and vice versa —
+                // shrinking one by the other's spend would let a full keep
+                // region erase the summary entirely. Their stacked total is
+                // enforced separately by [`Compactor::assert_base_within_budget`].
                 let capped = truncate_tokens(summary, SUMMARY_CAP_TOKENS);
                 Self::rebuild(
                     &capped,
+                    keep,
                     CompactionStrategy::SessionMemory,
                     file_state,
                     tokens_before,
@@ -428,19 +506,99 @@ impl Compactor {
             })
     }
 
-    /// Rebuilds the post-compaction message list: summary + file state.
+    /// Attempts the compaction mutex.
+    fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, CompactionError> {
+        self.lock.try_lock().map_err(|_busy| CompactionError::Busy)
+    }
+}
+
+/// The verbatim keep region for a rebuild round (contract 173): selects
+/// plain-text user/assistant messages from NEWEST to OLDEST until
+/// [`COMPACT_KEEP_TOKENS`] is spent, then returns them OLD→NEW so the
+/// rebuilt conversation keeps chronological order. Tool announcements and
+/// tool results never enter (the summary already covers their conclusions);
+/// `[file state]`/summary system messages and tail-injected lazy
+/// `<system-reminder>` user messages are likewise excluded — their content
+/// re-enters via a later read, so no keep budget is spent on them.
+///
+/// A boundary message that does not fully fit is CJK-weighted truncated via
+/// [`truncate_tokens`] (its token cost is what remains of the budget); once
+/// the budget is spent, older messages drop entirely.
+#[must_use]
+pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    // Newest-first selection, then one reversal into chronological order.
+    let eligible = |message: &ChatMessage| {
+        message.tool_call_id.is_none()
+            && message.tool_calls.is_none()
+            && (message.role == "user" || message.role == "assistant")
+            // Tail-injected lazy reminders (contract 172) are harness
+            // messages, not conversation turns (contract 173): their content
+            // re-enters via a later read, so no keep budget is spent on them.
+            && !message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains(REMINDER_TAG))
+    };
+    let mut budget_left = COMPACT_KEEP_TOKENS;
+    // Newest-first; when the boundary message does not fully fit, its entry
+    // carries the remaining-budget prefix and the loop ends below.
+    let mut newest_first: Vec<ChatMessage> = Vec::new();
+    for message in messages.iter().rev() {
+        if budget_left == 0 {
+            break;
+        }
+        if !eligible(message) {
+            continue;
+        }
+        let text = message.content.as_deref().unwrap_or("");
+        let cost = estimate_tokens(text);
+        let kept = if cost > budget_left {
+            // The boundary message carries only its remaining-budget prefix.
+            let fitted = truncate_tokens(text, budget_left);
+            budget_left = 0;
+            ChatMessage {
+                content: Some(fitted),
+                ..message.clone()
+            }
+        } else {
+            budget_left -= cost;
+            message.clone()
+        };
+        newest_first.push(kept);
+    }
+    newest_first.reverse();
+    newest_first
+}
+
+/// The post-compaction summary message: `user` role with the marker line,
+/// the leading sentence, then the capped summary body — the claude-code /
+/// codex same-shape placement (the model treats the compaction summary as a
+/// historical user turn; codex compact.rs notes the model is trained to see
+/// it as the last history item), contract 173.
+fn summary_message(summary: &str) -> ChatMessage {
+    ChatMessage::text(
+        "user",
+        format!("[compacted session summary]\n{SUMMARY_LEAD_SENTENCE}{summary}"),
+    )
+}
+
+impl Compactor {
+    /// Rebuilds the post-compaction message list (contract 173 target
+    /// shape): `[system] [file state]` first — the ONLY system slot, so
+    /// every system message stays inside the request's leading-system block
+    /// and a mid-list system role can never reach the Messages API (the
+    /// Anthropic mapper would forward it verbatim, an illegal role there) —
+    /// then the `[u]` summary with the leading sentence, then the verbatim
+    /// keep region old→new.
     fn rebuild(
         summary: &str,
+        keep_region: &[ChatMessage],
         strategy: CompactionStrategy,
         file_state: &FileState,
         tokens_before: u64,
         skip_cache_write: bool,
     ) -> CompactionOutcome {
         let mut messages = Vec::new();
-        messages.push(ChatMessage::text(
-            "system",
-            format!("[compacted session summary]\n{summary}"),
-        ));
         if !file_state.read.is_empty() || !file_state.modified.is_empty() {
             messages.push(ChatMessage::text(
                 "system",
@@ -451,6 +609,8 @@ impl Compactor {
                 ),
             ));
         }
+        messages.push(summary_message(summary));
+        messages.extend_from_slice(keep_region);
         let tokens_after = estimate_tokens_messages(&messages);
         CompactionOutcome {
             strategy,
@@ -462,11 +622,6 @@ impl Compactor {
             // anti-pollution flag from the outcome (contract 027).
             skip_cache_write,
         }
-    }
-
-    /// Attempts the compaction mutex.
-    fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, CompactionError> {
-        self.lock.try_lock().map_err(|_busy| CompactionError::Busy)
     }
 }
 
@@ -517,6 +672,43 @@ fn system_end(messages: &[ChatMessage]) -> usize {
     messages.iter().take_while(|m| m.role == "system").count()
 }
 
+/// The end index (exclusive) of a rebuild round's head-protected block
+/// (contract 173): the leading system run (the `[file state]` record), the
+/// following `[compacted session summary]` user message, and its contiguous
+/// verbatim keep region — everything the idle stage must never cull. When
+/// the store carries no rebuilt marker the result is [`system_end`] plus the
+/// tail-injected lazy `<system-reminder>` head of a live turn... except lazy
+/// reminders are NOT cullable either, so they join the head too.
+///
+/// Prior-round markers win outright: a rebuilt summary anywhere before the
+/// latest exchange means that whole block predates the idle window and is
+/// protected without walking further.
+fn rebuild_head_end(messages: &[ChatMessage]) -> usize {
+    let mut end = system_end(messages);
+    // A rebuilt-round summary marker immediately after the leading system run.
+    if messages.get(end).is_some_and(is_compacted_marker) {
+        end += 1;
+        // The contiguous keep region is plain user/assistant text; it ends at
+        // the first tool message or assistant tool-call announcement.
+        while messages
+            .get(end)
+            .is_some_and(|m| m.tool_call_id.is_none() && m.tool_calls.is_none())
+        {
+            end += 1;
+        }
+    }
+    end.max(system_end(messages))
+}
+
+/// True for the `[compacted session summary]` marker message of a rebuild
+/// round (`user` role since contract 173; `system` for pre-173 sessions).
+fn is_compacted_marker(message: &ChatMessage) -> bool {
+    message
+        .content
+        .as_deref()
+        .is_some_and(|content| content.starts_with("[compacted session summary]"))
+}
+
 /// The tail-start index for micro-compaction: at least the last two
 /// messages. When that window lands inside a `role: "tool"` run the start
 /// moves BACK to the assistant `tool_calls` message that announced it: the
@@ -528,6 +720,13 @@ fn tail_start(messages: &[ChatMessage]) -> usize {
     let mut start = messages.len().saturating_sub(2).max(system_end(messages));
     while start > system_end(messages) && messages.get(start).is_some_and(|m| m.role == "tool") {
         start -= 1;
+    }
+    // A rebuilt head (file state + summary + keeps) is never cullable middle:
+    // if the whole cullable span vanished, the tail extends back to the head
+    // end so the latest exchange still survives (contract 173).
+    let head = rebuild_head_end(messages);
+    if start < head {
+        return head;
     }
     start
 }

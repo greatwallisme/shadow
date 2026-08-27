@@ -3871,7 +3871,10 @@ mod tests {
 
     fn compactable_agent_with_model(lines: usize, model: &str) -> AgentLoop {
         // A scripted provider plus a long restored conversation: enough
-        // messages that the compaction round has real work to do.
+        // messages at a realistic per-message bulk that the compaction round
+        // has real work to do — the contract-173 verbatim keep region
+        // (20K-token budget) must retain only a MINORITY tail of the
+        // history, not every fixture message.
         let provider = Arc::new(ScriptedProvider::new(
             model,
             vec![vec![shadow_provider::ProviderChunk::Text {
@@ -3882,7 +3885,12 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
         let history: Vec<shadow_provider::ChatMessage> = (0..lines)
-            .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
+            .map(|i| {
+                shadow_provider::ChatMessage::text(
+                    "user",
+                    format!("message {i} {}", "filler ".repeat(2_000)),
+                )
+            })
             .collect();
         agent.restore_messages(history);
         agent
@@ -3900,7 +3908,12 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
         let history: Vec<shadow_provider::ChatMessage> = (0..lines)
-            .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
+            .map(|i| {
+                shadow_provider::ChatMessage::text(
+                    "user",
+                    format!("message {i} {}", "filler ".repeat(2_000)),
+                )
+            })
             .collect();
         agent.restore_messages(history);
         agent
@@ -4744,7 +4757,17 @@ mod tests {
                 outcome.tokens_before,
                 outcome.tokens_after
             );
-            assert_eq!(outcome.messages.first().expect("rebuilt").role, "system");
+            // The summary leads the rebuild at role=user with the marker
+            // line (contract 173 role change — system before).
+            let first = outcome.messages.first().expect("rebuilt");
+            assert_eq!(first.role, "user");
+            assert!(
+                first
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("[compacted session summary]")),
+                "summary marker on the leading message"
+            );
         });
     }
 

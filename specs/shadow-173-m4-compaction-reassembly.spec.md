@@ -23,17 +23,28 @@ prompt-mechanisms-comparison.md §3/§5 取证）：①shadow 压缩摘要落在
 ## 已定决策
 
 - 摘要角色定案：`[compacted session summary]` 从 system 消息改为 user
-  消息（rebuild 输出首条 role=user）；引导语前缀移植两家同型语义——
+  消息（rebuild 输出首个 role=user）；引导语前缀移植两家同型语义——
   摘要正文前带一句「本会话延续自先前因上下文耗尽而压缩的对话，以下摘要
   覆盖先前部分」（CC prompt.ts:345 / codex summary_prefix.md 同构中文化），
-  后随既有摘要正文；`[file state]` 消息维持 system 位不变（内部记账非
-  对话内容）
-<!-- lint-ack: observable-decision-coverage — 由摘要角色与引导语场景覆盖 -->
-- verbatim 近期保留：压缩重建时在摘要消息之前按 token 预算从新到旧选取
-  近期消息逐字保留（预算 `COMPACT_KEEP_TOKENS = 20_000` 命名常量，codex
-  COMPACT_USER_MESSAGE_MAX_TOKENS 同值同构）；选取只收 user/assistant
+  后随既有摘要正文；消息首行保留 `[compacted session summary]` 标记以维持
+  审计/测试可识别面；`[file state]` 消息维持 system 角色不变但落位重建输出
+  首条 leading 位（内部记账非对话内容，且必须留在 leading system 连续段内——
+  anthropic map_messages 只映射 leading system 进 system blocks）
+- verbatim 近期保留：压缩重建时在摘要消息之后按 token 预算从新到旧装填
+  近期消息逐字保留，最终顺序保持旧→新（预算 `COMPACT_KEEP_TOKENS = 20_000`
+  命名常量，codex COMPACT_USER_MESSAGE_MAX_TOKENS 同值同构）；wire 排位为
+  摘要 user 消息在前、保留区随其后——摘要永远首条 user（三家同型、模型把
+  摘要视为历史第一项），保留区是摘要的历史实例补充。选取只收 user/assistant
   纯文本消息（工具调用与工具结果不保留——体积大且摘要已覆盖其结论），
-  被截断的边界消息按既有 truncate_tokens 截断；保留消息顺序保持旧→新
+  被截断的边界消息按既有 truncate_tokens 截断
+<!-- lint-ack: decision-coverage — 由保留选取与截断边界场景覆盖 -->
+- `[file state]` 落位定案：维持 system 角色（内部记账非对话内容），但落位于
+  frozen system prompt 之后的首部 leading 位（system 前缀尾端），而非 D8 图
+  所画的 user 保留区之后——anthropic map_messages 只把 leading system 映射进
+  system blocks，中部位 system 角色会原样透传进 Messages API messages 数组
+  （合法角色仅 user/assistant）必 400；system 前缀内落位同时使其进入压缩后
+  稳定前缀（同一会话后续压缩轮 file state 集合不变则字节稳定），对缓存纪律
+  是净改善。D8 图的排位以本定案为准修订理解
 <!-- lint-ack: decision-coverage — 由保留选取与截断边界场景覆盖 -->
 - system 前缀存活不变量：压缩重建只替换 messages 存储与重置请求缓存，
   不触碰 ContextManager 的 system_prompt/schema/date——下一请求组装时
@@ -88,15 +99,17 @@ prompt-mechanisms-comparison.md §3/§5 取证）：①shadow 压缩摘要落在
     过滤: test_compact_summary_is_user_role
     层级: 单元
   当 驱动一次全量压缩
-  那么 重建消息首条 role=user 且含压缩摘要引导语、无 system 位摘要消息
+  那么 重建消息含 user 角色摘要（无 system 位摘要消息），摘要 user 消息
+  早于保留区全部消息；当 file_state 非空时唯一 system 消息是 file state、
+  且位于该 user 摘要之前
 
 场景: 引导语形态
   测试:
     过滤: test_compact_summary_leading_sentence
     层级: 单元
   当 检查摘要消息正文
-  那么 以「本会话延续自先前因上下文耗尽而压缩的对话」起头、摘要正文
-  随后（两家参考同构语义中文化）
+  那么 标记行 `[compacted session summary]` 之后紧跟引导语「本会话延续自
+  先前因上下文耗尽而压缩的对话」（两家参考同构语义中文化）、摘要正文随后
 
 场景: file state 维持 system 位
   测试:
@@ -104,7 +117,21 @@ prompt-mechanisms-comparison.md §3/§5 取证）：①shadow 压缩摘要落在
     层级: 单元
   假设 送入压缩的会话含非空 file_state
   当 重建完成
-  那么 `[file state]` 消息仍为 system 位且内容形态不变
+  那么 `[file state]` 消息仍为 system 角色且位于重建输出首条（leading 区）、
+  内容形态不变——rebuild 输出形如 [system: [file state], user: 摘要,
+  verbatim 保留区…]；agent 请求组装在 index 0 前置 frozen prompt 后，
+  file state 与 frozen prompt 同属 leading system 连续段、全部进入 anthropic
+  system blocks。禁止落位到 user 摘要或保留区之后的中部位（Messages API
+  合法消息角色仅 user/assistant，中部 system 原样透传必 400）
+
+场景: 保留区排位为摘要之后旧到新
+  测试:
+    过滤: test_keep_region_after_summary_old_to_new
+    层级: 单元
+  当 检查重建输出顺序
+  那么 首个 user 角色消息为摘要（索引 = leading system 数），其后保留区按
+    旧→新排列直至存储末尾（装填方向新→旧仅是预算紧缩时丢弃远端，
+    不改变最终序）——D8 图画法以本排位为准
 
 场景: session-memory 路径同形态
   测试:
@@ -123,7 +150,7 @@ prompt-mechanisms-comparison.md §3/§5 取证）：①shadow 压缩摘要落在
     层级: 单元
   假设 末尾三条 user/assistant 纯文本消息合计在保留预算内
   当 压缩重建
-  那么 三条消息逐字节出现在摘要消息之前且顺序旧→新
+  那么 三条消息逐字节出现且顺序旧→新、全部位于摘要 user 消息之后
 
 场景: 预算耗尽从新到旧截断
   测试:

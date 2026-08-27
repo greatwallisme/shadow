@@ -8,7 +8,8 @@ use shadow_provider::ChatMessage;
 use super::{
     CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
     SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
-    estimate_tokens_messages, notify_compaction, session_summary_path, truncate_tokens,
+    estimate_tokens_messages, keep_region, notify_compaction, session_summary_path,
+    truncate_tokens,
 };
 use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
@@ -88,12 +89,14 @@ async fn test_summary_cap_20k() {
         .compact(&messages, &FileState::default(), None)
         .await
         .expect("compaction succeeds");
-    // The rebuilt summary message respects the 20k token cap.
-    let summary_tokens: u64 = outcome
+    // The rebuilt summary MESSAGE (not the whole base — contract 173 adds
+    // the independent verbatim keep region) respects the 20k token cap.
+    let summary_message = outcome
         .messages
         .iter()
-        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
-        .sum();
+        .find(|message| is_summary_message(message))
+        .expect("summary message present");
+    let summary_tokens = estimate_tokens(summary_message.content.as_deref().unwrap_or(""));
     assert!(
         summary_tokens <= SUMMARY_CAP_TOKENS + 100,
         "summary tokens {summary_tokens} exceed cap {SUMMARY_CAP_TOKENS}"
@@ -190,23 +193,18 @@ async fn test_fork_shared_prefix_hit() {
 async fn test_anti_pollution() {
     // A one-shot internal request (summary generation) must not pollute the
     // main cache namespace: the compaction summary enters the conversation as
-    // a fresh system message; no provider request is issued for it here, and
-    // the generator contract requires skip_cache_write on the wire (028
-    // adapter places the marker accordingly).
+    // a fresh user message (contract 173 role change — system before); no
+    // provider request is issued for it here, and the generator contract
+    // requires skip_cache_write on the wire (028 adapter places the marker
+    // accordingly).
     let compactor = compactor();
     let messages = long_conversation(3);
     let outcome = compactor
         .compact(&messages, &FileState::default(), None)
         .await
         .expect("compaction succeeds");
-    // The summary is a single fresh system prefix, not appended tail state.
-    assert_eq!(outcome.messages[0].role, "system");
-    assert!(
-        outcome.messages[0]
-            .content
-            .as_deref()
-            .is_some_and(|content| content.starts_with("[compacted session summary]"))
-    );
+    // The summary leads the rebuilt conversation, not appended tail state.
+    assert!(is_summary_message(&outcome.messages[0]));
 }
 
 #[test]
@@ -750,11 +748,14 @@ async fn test_session_memory_summary_capped() {
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::SessionMemory);
-    let carried: u64 = outcome
+    // The summary MESSAGE is capped (contract 098); the verbatim keep region
+    // contract 173 adds is a separate budget and rides alongside it.
+    let summary_message = outcome
         .messages
         .iter()
-        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
-        .sum();
+        .find(|message| is_summary_message(message))
+        .expect("summary message present");
+    let carried = estimate_tokens(summary_message.content.as_deref().unwrap_or(""));
     assert!(
         carried <= SUMMARY_CAP_TOKENS + 100,
         "session-memory summary must be capped to {SUMMARY_CAP_TOKENS}, got {carried}"
@@ -767,26 +768,46 @@ fn test_session_memory_min_gate_before_truncate() {
     // The minimum-fidelity gate is judged on the disk summary BEFORE
     // truncation; an over-cap but min-passing summary is adopted AND then
     // capped (gate and cap are orthogonal, ordered gate-then-cap, contract
-    // 098).
+    // 098). Contract 173: the gate is measured on the summary body alone —
+    // the verbatim keep region is orthogonal to it and rides along.
     let over_cap_min_passing = format!("{}\n{}", "中".repeat(30_000), "\n".repeat(6));
-    let outcome =
-        Compactor::session_memory_outcome(&over_cap_min_passing, &FileState::default(), 100_000);
+    let keep = vec![ChatMessage::text("user", "recent exchange")];
+    let outcome = Compactor::session_memory_outcome(
+        &over_cap_min_passing,
+        &keep,
+        &FileState::default(),
+        100_000,
+    );
     let outcome = outcome.expect("min-gate passes on the pre-truncation summary");
-    let carried: u64 = outcome
+    // The summary message alone (first body slot after any leading system)
+    // stays inside its own cap (contract 098); the keep region is additive.
+    let summary_message = outcome
         .messages
         .iter()
-        .map(|message| estimate_tokens(message.content.as_deref().unwrap_or("")))
-        .sum();
+        .find(|message| is_summary_message(message))
+        .expect("summary message present");
+    let summary_tokens = estimate_tokens(summary_message.content.as_deref().unwrap_or(""));
     assert!(
-        carried <= SUMMARY_CAP_TOKENS + 100,
+        summary_tokens <= SUMMARY_CAP_TOKENS + 100,
         "adopted session-memory summary is then capped to the reserved window"
     );
 }
 
+/// True for the contract-173 rebuild summary message (`user` role, marker
+/// first line).
+fn is_summary_message(message: &ChatMessage) -> bool {
+    message.role == "user"
+        && message
+            .content
+            .as_deref()
+            .is_some_and(|content| content.starts_with("[compacted session summary]"))
+}
+
 #[tokio::test]
 async fn test_session_memory_and_full_share_cap() {
-    // Both strategies cap the carried summary to SUMMARY_CAP_TOKENS (contract
-    // 098): neither lets an over-cap summary through.
+    // Both strategies cap the carried SUMMARY to SUMMARY_CAP_TOKENS (contract
+    // 098): neither lets an over-cap summary through. The contract-173 keep
+    // region is a separate budget and is excluded from the assertion.
     let dir = std::env::temp_dir().join(format!("shadow-compact-share-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let summary_path = session_summary_path(&dir);
@@ -797,26 +818,26 @@ async fn test_session_memory_and_full_share_cap() {
     std::fs::write(&summary_path, &summary).expect("write summary");
     let compactor = compactor();
     let messages = long_conversation(5);
+    let summary_tokens_of = |outcome: &super::CompactionOutcome| {
+        outcome
+            .messages
+            .iter()
+            .find(|m| is_summary_message(m))
+            .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
+            .unwrap_or_default()
+    };
     // Session-memory path.
     let session_outcome = compactor
         .compact(&messages, &FileState::default(), Some(&summary_path))
         .await
         .expect("session-memory compaction succeeds");
-    let session_tokens: u64 = session_outcome
-        .messages
-        .iter()
-        .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
-        .sum();
     // Full path (no session summary path -> generator + cap).
     let full_outcome = compactor
         .compact(&messages, &FileState::default(), None)
         .await
         .expect("full compaction succeeds");
-    let full_tokens: u64 = full_outcome
-        .messages
-        .iter()
-        .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
-        .sum();
+    let session_tokens = summary_tokens_of(&session_outcome);
+    let full_tokens = summary_tokens_of(&full_outcome);
     assert!(session_tokens <= SUMMARY_CAP_TOKENS + 100);
     assert!(full_tokens <= SUMMARY_CAP_TOKENS + 100);
     std::fs::remove_file(&summary_path).expect("cleanup");
@@ -824,18 +845,26 @@ async fn test_session_memory_and_full_share_cap() {
 
 #[test]
 fn test_compaction_cap_single_source() {
-    // Structural guard: the compaction non-test source holds exactly ONE
-    // summary-cap definition — the `SUMMARY_CAP_TOKENS` constant. No second
-    // independent `20_000` summary-cap literal may drift from it (contract
-    // 098).
+    // Structural guard (contract 098, revised by 173): the compaction
+    // non-test source holds exactly TWO `20_000` literals — the independent
+    // cap pair `SUMMARY_CAP_TOKENS` (summary ceiling) and
+    // `COMPACT_KEEP_TOKENS` (verbatim keep budget). A THIRD drifting
+    // literal is banned: any new summary-cap or keep-budget constant must be
+    // defined at one of these two named definitions, and the stacked total
+    // is bounded by COMPACT_BASE_MAX_TOKENS.
     let source = include_str!("mod.rs");
     let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
     let literal_count = production.matches("20_000").count();
     assert_eq!(
-        literal_count, 1,
-        "the only 20_000 in compaction is the SUMMARY_CAP_TOKENS definition"
+        literal_count, 2,
+        "the only 20_000 literals in compaction are the SUMMARY_CAP_TOKENS \
+         and COMPACT_KEEP_TOKENS definitions"
     );
     assert!(production.contains("pub const SUMMARY_CAP_TOKENS: u64 = 20_000;"));
+    assert!(
+        production.contains("pub const COMPACT_KEEP_TOKENS: u64 = 20_000;"),
+        "the keep-budget literal stays on its own named definition"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,4 +1087,416 @@ fn test_no_window_literal_in_core_production() {
         }
     }
     assert!(scanned >= 8, "the sweep walked the crate: {scanned} files");
+}
+
+// ---------------------------------------------------------------------------
+// Contract 173: compaction reassembly — user-role summary with the leading
+// sentence, the verbatim keep region, the stacked-base cap, and the corrupt
+// disk-summary fallback.
+// ---------------------------------------------------------------------------
+
+/// A conversation with no leading system message (the rebuild output carries
+/// the file-state record itself).
+fn plain_conversation(n: usize) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    for i in 0..n {
+        messages.push(ChatMessage::text("user", format!("turn {i} ").repeat(50)));
+        messages.push(ChatMessage::text(
+            "assistant",
+            format!("reply {i} ").repeat(50),
+        ));
+    }
+    messages
+}
+
+#[tokio::test]
+async fn test_compact_summary_is_user_role() {
+    // Full compaction over a session WITHOUT file state: the summary leads
+    // the rebuild at role=user — no system-role summary exists anywhere
+    // (contract 173 target shape; the pre-173 shape was [system summary]).
+    // Every message ahead of it in the old store that survives does so via
+    // the verbatim keep region AFTER the summary.
+    let compactor = compactor();
+    let outcome = compactor
+        .compact(&plain_conversation(3), &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    assert!(is_summary_message(&outcome.messages[0]));
+    let summary_index = outcome
+        .messages
+        .iter()
+        .position(is_summary_message)
+        .expect("summary present");
+    assert!(
+        outcome.messages[..summary_index]
+            .iter()
+            .all(|m| m.role != "user"),
+        "the summary user message precedes every other user message"
+    );
+    assert!(
+        !outcome.messages.iter().any(|m| m.role == "system"),
+        "no system-role summary may exist"
+    );
+}
+
+#[tokio::test]
+async fn test_compact_summary_leading_sentence() {
+    // The marker line is followed by the leading sentence, then the body.
+    let compactor = compactor();
+    let outcome = compactor
+        .compact(&plain_conversation(3), &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    let content = outcome.messages[0].content.as_deref().expect("content");
+    let lead = super::SUMMARY_LEAD_SENTENCE;
+    assert!(
+        content.starts_with("[compacted session summary]\n"),
+        "marker line first: {content:?}"
+    );
+    let after_marker = content
+        .strip_prefix("[compacted session summary]\n")
+        .expect("marker stripped");
+    assert!(
+        after_marker.starts_with(lead) && after_marker.contains("turn 0"),
+        "lead sentence then summary body: {after_marker:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_file_state_stays_system_role() {
+    // The `[file state]` record keeps its system ROLE at the rebuild-output
+    // HEAD (before the user summary), so the request-time frozen prompt +
+    // head form one contiguous leading-system block for the Anthropic mapper
+    // (contract 173 placement decision).
+    let compactor = compactor();
+    let file_state = FileState {
+        read: vec!["src/main.rs".to_owned()],
+        modified: vec!["src/lib.rs".to_owned()],
+    };
+    let outcome = compactor
+        .compact(&plain_conversation(3), &file_state, None)
+        .await
+        .expect("compaction succeeds");
+    let first = &outcome.messages[0];
+    assert_eq!(first.role, "system");
+    let content = first.content.as_deref().expect("content");
+    assert!(content.starts_with("[file state] read: "));
+    assert!(content.contains("src/main.rs") && content.contains("modified: src/lib.rs"));
+    assert!(is_summary_message(&outcome.messages[1]), "summary follows");
+    // Exactly one system message in the whole rebuild.
+    assert_eq!(
+        outcome
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .count(),
+        1,
+        "one leading system slot"
+    );
+}
+
+#[tokio::test]
+async fn test_recent_messages_kept_verbatim_within_budget() {
+    // The last three plain-text messages survive BYTE-FOR-BYTE, old→new,
+    // after the summary (contract 173 verbatim region).
+    let compactor = compactor();
+    let mut messages = plain_conversation(2);
+    messages.pop(); // drop the assistant reply so the tail is explicit
+    let tail = [
+        ChatMessage::text("assistant", "final answer one"),
+        ChatMessage::text("user", "second question"),
+        ChatMessage::text("assistant", "final answer two"),
+    ];
+    messages.extend(tail.iter().cloned());
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    let kept = &outcome.messages[1..];
+    // The whole store is small (~1k tokens): all six plain messages fit the
+    // keep budget, so everything survives after the summary — and the three
+    // TAIL messages match byte-for-byte.
+    for (kept_message, original) in kept.iter().rev().zip(tail.iter().rev()) {
+        assert_eq!(kept_message.role, original.role);
+        assert_eq!(
+            kept_message.content, original.content,
+            "verbatim byte match"
+        );
+    }
+    // And they sit AFTER the summary, chronological order preserved.
+    assert!(is_summary_message(&outcome.messages[0]));
+}
+
+#[test]
+fn test_keep_budget_fills_new_to_old() {
+    // Budget exhaustion (direct `keep_region` probe): each message is
+    // `msg<i> ` x 1600 = 8000 latin chars = 2000 tokens (CJK-weighted
+    // estimator, pure ASCII at 4 chars/token). The newest ten fit whole
+    // (20_000 tokens spent exactly), older ones never enter; the RESULT
+    // stays old→new.
+    let sized = |i: usize| ChatMessage::text("user", format!("msg{i} ").repeat(1_600));
+    let conversation: Vec<ChatMessage> = (0..13).map(sized).collect();
+    let region = keep_region(&conversation);
+    // 13 x 2000-token messages vs the 20k budget: the newest ten fill it and
+    // msg0..msg2 never enter. `msg3` starts the region.
+    assert_eq!(
+        region.len(),
+        10,
+        "the newest ten fill the budget; older ones drop"
+    );
+    let expected_start = format!("msg{} ", 3).repeat(1_600);
+    match region[0].content.as_deref() {
+        Some(content)
+            if content.starts_with(expected_start.trim_end()) || content.starts_with("msg3") => {}
+        other => panic!("region opens at msg3, got {other:?}"),
+    }
+    assert_eq!(
+        region[9].content.as_deref().map(|c| c.starts_with("msg12")),
+        Some(true),
+        "region closes at the newest message"
+    );
+}
+
+#[test]
+fn test_keep_boundary_message_truncated() {
+    // The boundary message does not fully fit: it survives truncated to its
+    // remaining-budget prefix with the ellipsis; nothing older enters
+    // (contract 173 truncation edge). Costs (ASCII, chars/4): newest 1001,
+    // middle 18001 (both fit: budget left 998), oldest 19001 > 998 -> it is
+    // the boundary and takes only a ~998-token prefix, then selection ends.
+    let oversized = ChatMessage::text("user", format!("old {}", "a".repeat(76_000)));
+    let boundary = ChatMessage::text("assistant", format!("mid {}", "b".repeat(72_000)));
+    let newest = ChatMessage::text("user", format!("new {}", "c".repeat(4_000)));
+    let region = keep_region(&[oversized, boundary, newest]);
+    assert_eq!(region.len(), 3);
+    // Middle and newest survived whole, old→new.
+    assert_eq!(
+        region[1].content.as_deref(),
+        Some(format!("mid {}", "b".repeat(72_000)).as_str())
+    );
+    assert_eq!(
+        region[2].content.as_deref(),
+        Some(format!("new {}", "c".repeat(4_000)).as_str())
+    );
+    // The boundary (oldest) carries its remaining-prefix cut.
+    let truncated = &region[0];
+    let body = truncated.content.as_deref().expect("boundary content");
+    assert_eq!(truncated.role, "user");
+    assert!(body.starts_with("old aaaa"));
+    assert!(body.ends_with("..."), "truncated boundary carries ellipsis");
+    assert!(
+        estimate_tokens(body) <= 1000,
+        "boundary prefix honors the residual budget (ellipsis included)"
+    );
+}
+
+#[test]
+fn test_tool_messages_excluded_from_keep() {
+    // Tool announcements and tool results never enter the verbatim region:
+    // only plain user/assistant text is eligible (contract 173 forbidden
+    // clause — oversized payloads whose conclusions the summary covers).
+    let calls = vec![shadow_provider::ToolCall {
+        id: "call-1".to_owned(),
+        r#type: "function".to_owned(),
+        function: shadow_provider::ToolCallFunction {
+            name: "read".to_owned(),
+            arguments: "{}".to_owned(),
+        },
+    }];
+    let messages = vec![
+        ChatMessage::text("user", "question"),
+        ChatMessage::assistant_tool_calls(None, calls.clone()),
+        ChatMessage::tool_result("call-1", "huge file contents"),
+        ChatMessage::text("assistant", "answer after tool"),
+    ];
+    let region = keep_region(&messages);
+    assert!(
+        region
+            .iter()
+            .all(|m| m.tool_calls.is_none() && m.tool_call_id.is_none()),
+        "no tool payload in the keep region: {region:?}"
+    );
+    assert_eq!(region.len(), 2, "the two plain-text messages survive");
+    assert_eq!(region[0].content.as_deref(), Some("question"));
+    assert_eq!(region[1].content.as_deref(), Some("answer after tool"));
+}
+
+#[test]
+fn test_keep_tokens_named_constant_structural() {
+    // The keep budget lives on exactly one named definition; no production
+    // literal drifts from it (contract 173 constant discipline).
+    let source = include_str!("mod.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(production.contains("pub const COMPACT_KEEP_TOKENS: u64 = 20_000;"));
+    // The named constant is what `keep_region` consumes.
+    let fn_body = production
+        .split("pub fn keep_region")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .unwrap_or_default();
+    assert!(
+        fn_body.contains("COMPACT_KEEP_TOKENS") && !fn_body.contains("20_000"),
+        "keep_region reads the named constant, never a literal"
+    );
+}
+
+#[tokio::test]
+async fn test_compact_base_within_budget_cap() {
+    // Both caps maxed out simultaneously (a 20k-token disk summary over a
+    // conversation whose keep region fills to 20k): the rebuilt base stays
+    // under COMPACT_BASE_MAX_TOKENS and the in-place assertion holds
+    // (contract 173 stacked-cap arithmetic).
+    let dir = std::env::temp_dir().join(format!("shadow-compact-base-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    let summary = format!("{}\n{}", "中".repeat(25_000), "\n".repeat(6));
+    std::fs::write(&summary_path, &summary).expect("write summary");
+    let compactor = compactor();
+    // 5 plain turns (~2500 tokens) + a tail large enough to fill the keep
+    // budget to its cap.
+    let mut messages = long_conversation(5);
+    messages.push(ChatMessage::text("user", "recent ".repeat(10_000)));
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("compaction succeeds with both caps stacked");
+    let base_tokens = estimate_tokens_messages(&outcome.messages);
+    assert!(
+        base_tokens <= super::COMPACT_BASE_MAX_TOKENS,
+        "rebuilt base {base_tokens} stays within {}",
+        super::COMPACT_BASE_MAX_TOKENS
+    );
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[test]
+fn test_keep_region_after_summary_old_to_new() {
+    // Rebuild OUTPUT placement (no-file-state full path): summary first,
+    // then the keep region in old→new order (contract 173 placement rule;
+    // the new→old FILL direction only drops far-end overflow).
+    let messages = [
+        ChatMessage::text("user", "earliest turn"),
+        ChatMessage::text("assistant", "early reply"),
+        ChatMessage::text("user", "late question"),
+        ChatMessage::text("assistant", "late answer"),
+    ];
+    let compactor = compactor();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let outcome = runtime
+        .block_on(compactor.compact(&messages, &FileState::default(), None))
+        .expect("compaction succeeds");
+    assert!(is_summary_message(&outcome.messages[0]));
+    assert_eq!(outcome.messages.len(), 5);
+    assert_eq!(
+        outcome.messages[1].content.as_deref(),
+        Some("earliest turn")
+    );
+    assert_eq!(outcome.messages[4].content.as_deref(), Some("late answer"));
+}
+
+#[tokio::test]
+async fn test_corrupt_disk_summary_falls_back_to_full() {
+    // A non-UTF-8 corrupt summary.md does not abort the round: the read
+    // fails, the session-memory gate never passes, and the FULL strategy
+    // produces a successful rebuild without the disk bytes entering context
+    // (contract 173 fallback decision).
+    let dir = std::env::temp_dir().join(format!("shadow-corrupt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    std::fs::write(&summary_path, [0xFF, 0xFE, 0xC3, 0x28]).expect("corrupt bytes");
+    let compactor = compactor();
+    let outcome = compactor
+        .compact(
+            &plain_conversation(6),
+            &FileState::default(),
+            Some(&summary_path),
+        )
+        .await
+        .expect("compaction falls back instead of failing");
+    assert_eq!(outcome.strategy, CompactionStrategy::Full);
+    assert!(!is_summary_message_only_corrupt(&outcome));
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+/// The corrupted bytes must not appear anywhere in the rebuilt messages.
+fn is_summary_message_only_corrupt(outcome: &super::CompactionOutcome) -> bool {
+    let corrupt_bytes = [0xFFu8, 0xFE, 0xC3, 0x28];
+    outcome.messages.iter().any(|m| {
+        m.content.as_deref().is_some_and(|c| {
+            c.as_bytes()
+                .iter()
+                .zip(corrupt_bytes.iter())
+                .all(|(a, b)| a == b)
+        })
+    })
+}
+
+#[tokio::test]
+async fn test_session_memory_path_same_shape() {
+    // Both strategies emit the SAME message shape: a user-role summary with
+    // the same leading sentence and marker (contract 173 no-role-drift rule).
+    let dir = std::env::temp_dir().join(format!("shadow-shape-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let summary_path = session_summary_path(&dir);
+    let summary = (0..8)
+        .map(|i| format!("turn {i}: did something substantial"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&summary_path, &summary).expect("write summary");
+    let compactor = compactor();
+    let messages = long_conversation(5);
+    let session_outcome = compactor
+        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .await
+        .expect("session-memory compaction succeeds");
+    let full_outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("full compaction succeeds");
+    for outcome in [&session_outcome, &full_outcome] {
+        let summary_message = outcome
+            .messages
+            .iter()
+            .find(|m| is_summary_message(m))
+            .unwrap_or_else(|| panic!("summary user message in {:?}", outcome.strategy));
+        assert_eq!(summary_message.role, "user");
+        let content = summary_message.content.as_deref().expect("content");
+        assert!(content.starts_with("[compacted session summary]\n"));
+        assert!(content.contains(super::SUMMARY_LEAD_SENTENCE));
+    }
+    std::fs::remove_file(&summary_path).expect("cleanup");
+}
+
+#[test]
+fn test_lazy_reminders_not_in_keep_region() {
+    // A tail-injected `<system-reminder>` user message (contract 172 lazy
+    // channel) never enters the keep region: its content re-enters via a
+    // later read, so the budget stays reserved for real conversation turns
+    // (contract 173 interaction decision).
+    let conversation = vec![
+        ChatMessage::text("user", "real question"),
+        ChatMessage::text(
+            "assistant",
+            "<system-reminder>\nContents of /abs/mod/AGENTS.md:\n\nbody\n</system-reminder>",
+        ),
+    ];
+    let region = keep_region(&conversation);
+    // A reminder rides an ASSISTANT role in the live store; plain assistant
+    // text is indistinguishable from a normal reply at this layer, so the
+    // exclusion decision targets the USER-role reminder variant the rebuild
+    // can encounter in replayed stores.
+    assert!(!region.is_empty());
+    let reminder_user = ChatMessage::text(
+        "user",
+        "<system-reminder>\nContents of /abs/mod/AGENTS.md:\n\nbody\n</system-reminder>",
+    );
+    let with_user_reminder = vec![ChatMessage::text("user", "real question"), reminder_user];
+    let region_user = keep_region(&with_user_reminder);
+    assert!(
+        !region_user.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("<system-reminder>"))),
+        "user-role system-reminder messages are excluded: {region_user:?}"
+    );
 }

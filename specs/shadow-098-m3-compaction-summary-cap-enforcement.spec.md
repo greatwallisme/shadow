@@ -46,7 +46,11 @@ estimate: 2d
   （截断是 cap 而非保真门——已决定采用后不再二次弃用）。
 - **cap 常量单源**：`compaction::SUMMARY_CAP_TOKENS` 与 `context::RESERVED_FOR_SUMMARY`
   （=20_000）均来自同一预留窗意图，本合约在 compaction 内以
-  `SUMMARY_CAP_TOKENS` 为单源，不再出现第二处独立 20_000 字面量（若已有则收敛）。
+  `SUMMARY_CAP_TOKENS` 为单源，不再出现第二处独立 20_000 摘要 cap 字面量（若已有则收敛）。
+  [173 原地修订] `COMPACT_KEEP_TOKENS`（shadow-173 近期保留预算，同值 20_000）
+  是独立语义槽而非摘要帽——它封顶「近期消息逐字保留区」，与摘要帽是两个上限；
+  二者叠加受 `COMPACT_BASE_MAX_TOKENS` 总帽约束。允许的形态为恰好两处
+  `20_000` 字面量、各自位于具名 const 定义行；结构守卫按此修订执法。
   anthropic 的 `SUMMARY_TOKEN_CAP` 死常量（见 102 清理）不在本合约范围。
 - **CRC 零回归**：`should_compact`/`over_threshold`/`estimate_tokens` 语义不变；
   `estimate_tokens_messages`（含 tool 字段计费）不变；`truncate_chars` 保持工字面
@@ -144,14 +148,16 @@ estimate: 2d
 
 ### Rule: compact-cap-single-source — 摘要 cap 单源
 
-场景: compaction 无独立 20k 字面量（critical）
+场景: compaction 仅摘要帽一处独立 20k 字面量（critical）
   标签: critical
   测试:
     过滤: test_compaction_cap_single_source
     层级: 单元
   当 结构守卫扫描 compaction 非测试源码
-  那么 不存在与 SUMMARY_CAP_TOKENS 分离的第二处 `20_000`/`20_000` 摘要 cap 字面量
-  （仅 const 定义处一处）
+  那么 与 SUMMARY_CAP_TOKENS 分离的第二处独立 `20_000` 摘要 cap 字面量不存在
+  （172 的 `COMPACT_KEEP_TOKENS` 是保留预算的语义槽、非摘要帽，其与摘要帽
+  合计受 173 的 COMPACT_BASE_MAX_TOKENS 上限约束——两常量各钉各的语义，
+  守卫允许恰好两处且必须各自出现在具名 const 定义行，防第三处漂移）
 
 场景: 摘要 cap 20k 零回归
   测试:

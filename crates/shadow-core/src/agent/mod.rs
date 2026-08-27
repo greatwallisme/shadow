@@ -7545,4 +7545,122 @@ mod tests {
             "the seeded set dedups the resumed session's first read"
         );
     }
+
+    // --- shadow-173: compaction reassembly — prefix survival and the unsent
+    // tail semantics over the NEW rebuild shape (user summary + keep region).
+    // ---
+
+    #[tokio::test]
+    async fn test_prefix_survives_compaction_unchanged() {
+        // With the 158-layer prefix frozen into the ContextManager, a
+        // compaction round must leave it byte-identical: the next request's
+        // system message matches the pre-compaction one byte-for-byte
+        // (contract 173 prefix-survival invariant; layer content never
+        // renders into messages, so there is no double injection either).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        let capture =
+            CapturingProvider::new(vec![vec![text_chunk("before")], vec![text_chunk("after")]]);
+        let provider: Arc<dyn Provider> = Arc::clone(&capture) as Arc<dyn Provider>;
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let window = 25_000u64;
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(window),
+            Arc::new(crate::compaction::TruncatingGenerator),
+        ));
+        let mut loop_ = AgentLoop::new(provider, registry, context).with_compactor(
+            compactor,
+            crate::compaction::FileState::default(),
+            None,
+        );
+        loop_.set_system_prompt("You are shadow.\nCore instructions.".to_owned());
+        // Turn 1 records the pre-compaction prefix. The 25k window makes the
+        // threshold effectively zero (effective_window = 5000, guard 13000
+        // saturates), so this FIRST turn already triggers the auto round and
+        // its request goes out on the compacted base.
+        loop_.inject(&"warmup ".repeat(10)).expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1");
+        // A second turn on the compacted base for the post-compaction record.
+        loop_.inject("after compaction").expect("injects");
+        let _ = loop_.run_turn().await.expect("post-compaction turn");
+        let requests = capture.requests();
+        assert!(
+            requests.len() >= 2,
+            "pre- and post-compaction phases recorded: {}",
+            requests.len()
+        );
+        let system_of = |messages: &[ChatMessage]| {
+            messages
+                .first()
+                .filter(|m| m.role == "system")
+                .and_then(|m| m.content.clone())
+                .expect("a system prompt opens every request")
+        };
+        let before = system_of(requests.first().expect("turn-1 request").messages.as_ref());
+        let after = system_of(requests.last().expect("final request").messages.as_ref());
+        assert_eq!(before, after, "system bytes identical across compaction");
+        // And no compacted marker leaked into any request's non-system slot.
+        assert!(
+            !requests
+                .last()
+                .expect("final")
+                .messages
+                .iter()
+                .any(|m| m.role != "system"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("You are shadow."))),
+            "no layer-content copy rendered into messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unsent_tail_restore_after_reassembly() {
+        // After an auto-compaction round replaces the store with [file state,
+        // user summary, keeps...], the just-injected unsent prompt remains
+        // the FINAL store message with its original text (contract 104
+        // semantics unchanged by the contract-173 reassembly shape).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        loop_.inject("live final prompt").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { strategy, .. } if strategy != "micro"
+            )),
+            "a full/session-memory compaction fired: {events:?}"
+        );
+        // After the turn completes the trailing messages are
+        // [user "live final prompt", assistant reply] — the live prompt was
+        // restored as the final USER message before the provider phase.
+        let user_tail: Vec<&ChatMessage> = loop_
+            .messages()
+            .iter()
+            .filter(|m| m.role == "user")
+            .collect();
+        let live = *user_tail.last().expect("a live user prompt exists");
+        assert_eq!(live.content.as_deref(), Some("live final prompt"));
+        assert!(
+            loop_.messages().last().expect("store tail").role == "assistant",
+            "the turn's reply closed the store after the restored prompt"
+        );
+        // The rebuilt summary user message precedes the live prompt.
+        assert!(
+            loop_.messages().iter().any(|m| {
+                m.role == "user"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("[compacted session summary]"))
+            }),
+            "rebuild carried a summary user message"
+        );
+    }
 }

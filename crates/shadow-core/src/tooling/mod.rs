@@ -1791,7 +1791,7 @@ impl Tool for BashTool {
 /// unsupported error instead of failing on a missing `sh`. The child runs in
 /// its own process group and is killed as a group on a deadline abort or
 /// when the future is dropped on timeout, so a grandchild
-/// (`sh -c "sleep 3719"` → `sleep`) is not orphaned (contracts 043/126).
+/// (`sh -c "sleep 37xx"` → `sleep`) is not orphaned (contracts 043/126).
 /// The collection itself goes through the shared capped collector with the
 /// tool's run deadline as its bound (contract 127): a natural end keeps its
 /// real exit code and `success` even when the cap latched; a deadline abort
@@ -3003,7 +3003,11 @@ mod tests {
         let mut command = tokio::process::Command::new("sh");
         command
             .arg("-c")
-            .arg("sleep 3719")
+            // A UNIQUE non-round sleep value per test arm: the pgrep/pkill
+            // probes of sibling tests key on their own token, so a live
+            // sleeper from a concurrently running test must never match
+            // another test's "no match on the host" assertion.
+            .arg("sleep 3709")
             .current_dir(&dir)
             .kill_on_drop(true)
             .process_group(0);
@@ -3035,7 +3039,7 @@ mod tests {
         let mut command = tokio::process::Command::new("sh");
         command
             .arg("-c")
-            .arg("sleep 3719")
+            .arg("sleep 3729")
             .current_dir(&dir)
             .kill_on_drop(true)
             .process_group(0);
@@ -4270,7 +4274,7 @@ mod tests {
         // graceful inner deadline wins over the outer drop: the outcome is
         // the tool's error output (not the outer "tool timed out"), and the
         // group kill still reaches the grandchild.
-        kill_stale_probe("sleep 3719");
+        kill_stale_probe("sleep 3739");
         let (dir, _guard) = temp_dir();
         let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         // The budget must clear the host's spawn latency (measured 60-200 ms
@@ -4289,7 +4293,7 @@ mod tests {
             tool_name: "bash".to_owned(),
             // A unique non-round probe token so `pgrep -f` cannot match an
             // ambient `sleep N` on the host (contract 128 R9 token hygiene).
-            arguments: serde_json::json!({ "command": "sleep 3719" }),
+            arguments: serde_json::json!({ "command": "sleep 3739" }),
             original_order: 0,
         };
         let outcomes = orchestrator.execute(Arc::new(ctx), vec![call]).await;
@@ -4307,7 +4311,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let probe = std::process::Command::new("pgrep")
             .arg("-f")
-            .arg("sleep 3719")
+            .arg("sleep 3739")
             .output()
             .expect("pgrep runs");
         assert!(
