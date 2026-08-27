@@ -54,6 +54,36 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
 <!-- lint-ack: observable-decision-coverage — 由不可信项目零触发场景覆盖 -->
 - 三入口同点：run/interactive/rpc 的回合驱动路径统一接入（shadow-core
   回合边界单点实现，三入口零各自接线）
+- 路径规范化（评审修复定案）：触发判定前 cwd 与 read 目标均经
+  canonicalize（159 同形 unwrap_or 回退，解析失败不触发）——`..`/symlink
+  词法形态不得欺骗 starts_with 门；dedup 集键随 canonical 形态统一，
+  `mod/a.rs` 与 `./mod/a.rs` 不产生双键；collect 侧每链级再锚定 canonical
+  cwd，cwd 之上层级零贡献（防御纵深）
+<!-- lint-ack: decision-coverage — 由 dotslash 规范化单键与逃逸路径端到端两场景覆盖 -->
+- wire 交替合规（评审修复定案）：尾部注入合法产生相邻 plain user 消息，
+  anthropic 适配器 map_messages 将连续 plain user 消息合并为单 user 多
+  text 块（消息序与内容逐字保留）——Messages API `roles must alternate`
+  400 在 adapter 层根除，且零前缀字节变动（store 层不动已发送历史）
+<!-- lint-ack: observable-decision-coverage — 由相邻 user 合并 wire 场景覆盖 -->
+- 事件持久化（评审修复定案）：每次注入产 `LazyInstructionInjected{path,
+  content}` 事件、每次跳过产 `LazyInstructionSkipped{path,reason}` 事件
+  （shadow-protocol 词汇表扩展，TUI 渲染/audit 投影/rollout scrub 三消费
+  面同步接线）；resume 重建：reconstruct_messages 以事件 content 逐字节
+  重放 reminder 消息 + seed_lazy_injected_from_events 以最后一次 Compaction
+  之后的注入路径重建 dedup 集——恢复后前缀字节与退出时全等、已注入文件
+  不重复注入
+<!-- lint-ack: decision-coverage — 由注入事件与 resume 去重两场景覆盖 -->
+- 跳过诊断上浮（评审修复定案）：denials 经 take_denials 消费即清，注入
+  点单回合截帽 10 条以事件上浮——「超帽/不可读/非常规文件跳过并诊断」
+  在操作者可见面兑现（160 同形纪律）
+- 收集有界与阻塞纪律（评审修复定案）：单回合收集聚合帽 = MAX_CHAIN_BYTES
+  （1MiB，159 链帽同值，先查后读形）——链深×文件数的尾部增长结构性有界
+  （与 dedup 集非逐出语义正交：集无帽，回合注入量有帽）；collect/read
+  全程 spawn_blocking（052 纪律）；非常规文件（FIFO/目录）拒绝读取记
+  denial（052 特殊文件教训在收集面的钉死）
+- 路径解析单源（评审修复定案）：触发门判定所用 resolve 与工具层
+  resolve_path 单源（tooling pub(crate) 化）——「判定 read 实际读的路径」
+  不由复制体承载
 
 ## 边界
 
@@ -65,14 +95,24 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/interactive.rs
+- crates/shadow-protocol/src/event.rs（新增两 lazy 事件变体 + type_name +
+  is_audit_event 单源扩展）
+- crates/shadow-provider/src/anthropic/**（map_messages 相邻 plain user
+  合并——wire 交替合规）
+- crates/shadow-tui/src/render/**（两 lazy 事件渲染臂）
+- crates/shadow-audit/src/lib.rs（LazyInstructionInjected 投影臂）
+- crates/shadow-rollout/src/store.rs（两 lazy 事件 redact 臂）
 
 ### 禁止做
 - 不把 lazy 注入内容拼进 system 前缀（那是全破前缀的通道，本合约价值
   恰在于零破坏）
-- 不引入 LRU/容量上限到已注入集合（非逐出是硬语义，CC 回归教训）
+- 不引入 LRU/容量上限到已注入集合（非逐出是硬语义，CC 回归教训；单回合
+  收集聚合帽是回合注入量的界，不是集合的界——两者不得混同）
 - 不可信项目不得读取任何指令文件（绝对规则）
 - 不做 grep/glob/edit 触发（v1 只 read）
 - 不做 CC 形条件规则（globs/ifCond frontmatter）与 IDE 打开文件触发
+- 不在 store 层改写/插入已发送历史来修交替（合并只发生在 anthropic
+  adapter 的 wire 映射层；112 gap-filler 语义不动）
 
 ## 排除范围
 
@@ -182,3 +222,105 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   当 收集执行
   那么 已消失文件跳过、其余文件照常注入、回合不失败
   （真实文件系统边界：tempdir unlink 制造消失，非 mock 拦截）
+
+### Rule: review-fixes — 评审修复定案（2026-08-27 七 findings 处置）
+
+场景: dotslash 与多形态路径单 dedup 键
+  测试:
+    过滤: test_dotslash_and_dots_trigger_paths_normalize_to_one_dedup_key
+    层级: 单元
+  假设 mod/ 目录含 AGENTS.md 且触发路径以 canonical 形态进入 trigger 集
+  当 同目录两个不同文件的触发被收集
+  那么 仅一条注入消息且 dedup 集恰一键（canonical 入 canonical 去重）
+
+场景: 逃逸路径端到端不触发（hermetic 形态）
+  <!-- lint-ack: external-io-error-strength — 该场景即 fixture 临时目录真实文件系统边界（tempdir 子目录 cwd + 真实 read 工具执行），非 mock 拦截；lint 对步骤文字的 IO 形态推断在此误判 -->
+  测试:
+    过滤: test_dotdot_read_path_never_arms_above_cwd
+    层级: 集成
+  假设 会话 cwd 为 tempdir 子目录、escape 目标与 AGENTS.md 位于 tempdir
+  根（cwd 之上）且 read 参数含 a/.././../outside.rs
+  当 read 成功执行并驱动下一回合
+  那么 零触发零注入（canonicalize 后 starts_with 门拒绝），cwd 之上文件
+  从未被读取
+
+场景: 链上级再锚定零贡献
+  测试:
+    过滤: test_chain_levels_above_cwd_contribute_nothing
+    层级: 单元
+  假设 非规范 trigger（词法链越出 cwd）进入收集
+  当 收集执行
+  那么 零注入（每链级 starts_with canonical cwd 再锚定，防御纵深）
+
+场景: 相邻 plain user 合法上 wire（critical）
+  标签: critical
+  测试:
+    包: shadow-provider
+    过滤: test_consecutive_plain_user_messages_merge_into_single_user_message
+    层级: 单元
+  假设 消息流为 [user prompt, user reminder]（尾部注入产生的相邻 plain
+  user）且 provider 为 anthropic
+  当 build_body 映射执行
+  那么 连续 user 合并为单 user 消息多 text 块（顺序与内容逐字保留），
+  wire 上无任何相邻 user 对（Messages API 400 根除）
+
+场景: user run 与 tool result 保序
+  测试:
+    包: shadow-provider
+    过滤: test_user_run_order_preserved_around_tool_result
+    层级: 单元
+  假设 消息流含 [user, assistant(tool_use), tool result]
+  当 build_body 映射执行
+  那么 合并 user 消息位于 tool_result 消息之前（顺序不因合并漂移）
+
+场景: 注入产事件且跳过上浮（critical）
+  标签: critical
+  测试:
+    过滤: test_lazy_injection_emits_events_and_survives_resume_shape
+    层级: 集成
+  假设 read 回合命中正常目录与超帽目录各一
+  当 下一回合注入执行
+  那么 恰一条 LazyInstructionInjected 事件（content 与 store 内 reminder
+  逐字节相同）+ 恰一条 LazyInstructionSkipped 事件（超帽文件），
+  read 回合自身零注入事件
+
+场景: resume 重建 dedup 集
+  测试:
+    过滤: test_seed_lazy_injected_from_events_resumes_dedup
+    层级: 集成
+  假设 会话曾注入 mod/AGENTS.md 且以其事件流 seed 新 loop
+  当 恢复会话再次 read mod/ 并驱动下一回合
+  那么 零新注入（seed 集命中，无重复 reminder）
+
+场景: 单回合收集聚合帽
+  测试:
+    过滤: test_chain_aggregate_cap_bounds_one_turn
+    层级: 单元
+  假设 八个目录各含 200KiB 指令文件（总计 1.6MiB > 1MiB 帽）
+  当 单回合收集执行
+  那么 恰六条注入（先查后读边界语义）且余下目录各记 aggregate denial
+
+场景: 非常规文件拒绝读取
+  测试:
+    过滤: test_non_regular_file_skipped
+    层级: 单元
+  假设 某目录的 CLAUDE.md 是目录非常规文件
+  当 收集执行
+  那么 仅常规文件注入，目录形态记 not a regular file denial（FIFO 挂死
+  在收集面根除）
+
+场景: denials 消费即清
+  测试:
+    过滤: test_take_denials_consumes_log
+    层级: 单元
+  假设 收集产生一条超帽 denial
+  当 take_denials 调用两次
+  那么 第一次返回该条、第二次为空（跳过恰上浮一次）
+
+场景: seed 集跨 tracker 恢复
+  测试:
+    过滤: test_seed_injected_restores_dedup_set
+    层级: 单元
+  假设 新 tracker 以已注入路径 seed
+  当 同目录另一文件触发收集
+  那么 零注入（seed 集即 dedup 集）

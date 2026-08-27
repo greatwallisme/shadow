@@ -895,6 +895,19 @@ fn redact_event(event: &Event) -> Event {
             // it before export (contract 049 — both surfaces sanitize it).
             text: shadow_audit::sanitize_text(text),
         },
+        EventKind::LazyInstructionInjected { path, content } => {
+            EventKind::LazyInstructionInjected {
+                // An injected instruction file is disk content entering the
+                // conversation: the same text redaction as UserPrompt scrubs
+                // credential-shaped lines before export (contract 172/049).
+                path: path.clone(),
+                content: shadow_audit::sanitize_text(content),
+            }
+        }
+        EventKind::LazyInstructionSkipped { path, reason } => EventKind::LazyInstructionSkipped {
+            path: path.clone(),
+            reason: shadow_audit::sanitize_text(reason),
+        },
         EventKind::PermissionDenied {
             permission_kind,
             tool,

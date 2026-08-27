@@ -319,6 +319,11 @@ pub(crate) fn seed_from_store(
         .max()
         .unwrap_or(0);
     agent.restore_messages(reconstruct_messages(&loaded.events));
+    // Re-seed the lazy dedup set from the persisted injection events
+    // (contract 172 review fix F3): the reminders replay above, and their
+    // paths must re-enter the non-evicting set so the resumed session never
+    // re-injects one.
+    agent.seed_lazy_injected_from_events(&loaded.events);
     Ok(LoadedSession {
         events: loaded.events,
         last_turn,
@@ -357,45 +362,74 @@ fn resolved_call_ids(events: &[Event]) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// The reconstruction accumulator (contract 036): the buffers every event
+/// arm folds into travel as ONE bundle — a user-role insertion point always
+/// flushes the pending assistant segment first, and grouping the fields
+/// keeps that contract visible at each call site.
+struct ReconState {
+    messages: Vec<shadow_provider::ChatMessage>,
+    assistant_text: String,
+    tool_calls: Vec<shadow_provider::ToolCall>,
+    has_assistant: bool,
+    has_tools: bool,
+    reasoning: String,
+    resolved: std::collections::HashSet<String>,
+}
+
+impl ReconState {
+    /// Flushes the pending assistant segment (if any) as the next message.
+    fn flush_pending_assistant(&mut self) {
+        flush_assistant(
+            &mut self.messages,
+            &mut self.assistant_text,
+            &mut self.tool_calls,
+            &mut self.has_assistant,
+            &mut self.has_tools,
+            &mut self.reasoning,
+            &self.resolved,
+        );
+    }
+}
+
 pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
-    let resolved = resolved_call_ids(events);
-    let mut messages = Vec::new();
-    let mut assistant_text = String::new();
-    let mut tool_calls: Vec<shadow_provider::ToolCall> = Vec::new();
-    let mut has_assistant = false;
-    let mut has_tools = false;
-    let mut reasoning = String::new();
+    let mut state = ReconState {
+        messages: Vec::new(),
+        assistant_text: String::new(),
+        tool_calls: Vec::new(),
+        has_assistant: false,
+        has_tools: false,
+        reasoning: String::new(),
+        resolved: resolved_call_ids(events),
+    };
     for event in events {
         match &event.kind {
             EventKind::ReasoningDelta { text } => {
                 // Chain-of-thought deltas accumulate into the pending
                 // assistant segment (contract 137) so the rebuilt tool-call
                 // message carries the replay field the live loop attached.
-                reasoning.push_str(text);
+                state.reasoning.push_str(text);
             }
             EventKind::UserPrompt { text } => {
-                flush_assistant(
-                    &mut messages,
-                    &mut assistant_text,
-                    &mut tool_calls,
-                    &mut has_assistant,
-                    &mut has_tools,
-                    &mut reasoning,
-                    &resolved,
-                );
-                messages.push(shadow_provider::ChatMessage::text("user", text));
+                state.flush_pending_assistant();
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::text("user", text));
             }
             EventKind::Steer { instruction } => {
-                reconstruct_steer(
-                    &mut messages,
-                    &mut assistant_text,
-                    &mut tool_calls,
-                    &mut has_assistant,
-                    &mut has_tools,
-                    &mut reasoning,
-                    &resolved,
-                    instruction,
-                );
+                state.flush_pending_assistant();
+                state.messages.push(shadow_provider::ChatMessage::text(
+                    "user",
+                    format!("[system instruction] {instruction}"),
+                ));
+            }
+            EventKind::LazyInstructionInjected { content, .. } => {
+                // The reminder replays verbatim (contract 172 review fix
+                // F3): the event carries the exact body the live loop
+                // pushed, so the resumed prefix stays byte-identical.
+                state.flush_pending_assistant();
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::text("user", content));
             }
             EventKind::BashExec {
                 command,
@@ -404,13 +438,13 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 excluded,
                 timed_out,
             } => reconstruct_bash_exec(
-                &mut messages,
-                &mut assistant_text,
-                &mut tool_calls,
-                &mut has_assistant,
-                &mut has_tools,
-                &mut reasoning,
-                &resolved,
+                &mut state.messages,
+                &mut state.assistant_text,
+                &mut state.tool_calls,
+                &mut state.has_assistant,
+                &mut state.has_tools,
+                &mut state.reasoning,
+                &state.resolved,
                 command,
                 output,
                 *exit_code,
@@ -418,52 +452,47 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 *timed_out,
             ),
             EventKind::TextDelta { text, .. } if !text.is_empty() => {
-                assistant_text.push_str(text);
-                has_assistant = true;
+                state.assistant_text.push_str(text);
+                state.has_assistant = true;
             }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
                 arguments,
             } => {
-                push_tool_call(&mut tool_calls, call_id, tool_name, arguments);
-                has_tools = true;
+                push_tool_call(&mut state.tool_calls, call_id, tool_name, arguments);
+                state.has_tools = true;
             }
             EventKind::ToolResult {
                 call_id, reference, ..
-            } => reconstruct_tool_result(
-                &mut messages,
-                &mut assistant_text,
-                &mut tool_calls,
-                &mut has_assistant,
-                &mut has_tools,
-                &mut reasoning,
-                &resolved,
-                call_id,
-                reference,
-            ),
+            } => {
+                let call_id = call_id.clone();
+                let reference = reference.clone();
+                state.flush_pending_assistant();
+                let text = match reference {
+                    shadow_protocol::ToolResultRef::Inline(t) => t,
+                    shadow_protocol::ToolResultRef::Spilled { path } => {
+                        format!("[result spilled to {path}]")
+                    }
+                };
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::tool_result(call_id, text));
+            }
             _ => {}
         }
     }
-    flush_assistant(
-        &mut messages,
-        &mut assistant_text,
-        &mut tool_calls,
-        &mut has_assistant,
-        &mut has_tools,
-        &mut reasoning,
-        &resolved,
-    );
+    state.flush_pending_assistant();
     // Well-formedness invariant (contract 064): every assistant message that
     // carries tool calls is immediately followed by the tool messages
     // answering all of them. The resolution filter maintains this for any
     // event tail; the debug assertion catches a future event shape that
     // violates it instead of waiting for the next review round.
     debug_assert!(
-        well_formed_tool_pairs(&messages),
+        well_formed_tool_pairs(&state.messages),
         "reconstructed messages must pair every assistant tool call with its results"
     );
-    messages
+    state.messages
 }
 
 /// The user-role replay text of one `!` direct exec (contract 141): a Ran
@@ -510,78 +539,6 @@ fn push_tool_call(
             arguments: arguments.to_string(),
         },
     });
-}
-
-/// Folds one `Steer` event into the reconstruction (contract 044): the
-/// steering instruction was injected live as a `[system instruction]` user
-/// message; rebuilding it keeps the resumed session's wire prefix identical.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
-)]
-fn reconstruct_steer(
-    messages: &mut Vec<shadow_provider::ChatMessage>,
-    assistant_text: &mut String,
-    tool_calls: &mut Vec<shadow_provider::ToolCall>,
-    has_assistant: &mut bool,
-    has_tools: &mut bool,
-    reasoning: &mut String,
-    resolved: &std::collections::HashSet<String>,
-    instruction: &str,
-) {
-    flush_assistant(
-        messages,
-        assistant_text,
-        tool_calls,
-        has_assistant,
-        has_tools,
-        reasoning,
-        resolved,
-    );
-    messages.push(shadow_provider::ChatMessage::text(
-        "user",
-        format!("[system instruction] {instruction}"),
-    ));
-}
-
-/// Folds one `ToolResult` event into the reconstruction (contract 002 tool
-/// loop): the pending assistant segment flushes first, then the tool message
-/// answers the call — a spilled result keeps its `file://` pointer instead of
-/// re-reading the file.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
-)]
-fn reconstruct_tool_result(
-    messages: &mut Vec<shadow_provider::ChatMessage>,
-    assistant_text: &mut String,
-    tool_calls: &mut Vec<shadow_provider::ToolCall>,
-    has_assistant: &mut bool,
-    has_tools: &mut bool,
-    reasoning: &mut String,
-    resolved: &std::collections::HashSet<String>,
-    call_id: &str,
-    reference: &shadow_protocol::ToolResultRef,
-) {
-    flush_assistant(
-        messages,
-        assistant_text,
-        tool_calls,
-        has_assistant,
-        has_tools,
-        reasoning,
-        resolved,
-    );
-    let text = match reference {
-        shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
-        shadow_protocol::ToolResultRef::Spilled { path } => {
-            format!("[result spilled to {path}]")
-        }
-    };
-    messages.push(shadow_provider::ChatMessage::tool_result(
-        call_id.to_owned(),
-        text,
-    ));
 }
 
 /// Folds one `BashExec` event into the reconstruction buffers (contract

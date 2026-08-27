@@ -2261,3 +2261,79 @@ fn test_no_fabricated_retries_exhausted() {
         );
     }
 }
+
+#[test]
+fn test_consecutive_plain_user_messages_merge_into_single_user_message() {
+    // The alternation contract (Messages API `roles must alternate`, 400):
+    // a plain user message run — the live prompt followed by tail-append
+    // reminders (contract 172) — maps to ONE user message with one text
+    // block per member, preserving both order and content (contract 172
+    // review fix F1).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "look at the demo crate"),
+        ChatMessage::text("assistant", "done"),
+        ChatMessage::text("user", "continue"),
+        ChatMessage::text(
+            "user",
+            "<system-reminder>\nContents of /tmp/mod/AGENTS.md:\n\nbody\n</system-reminder>",
+        ),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    // user, assistant, user(merged x2) = 3 messages, no consecutive users.
+    assert_eq!(messages.len(), 3, "merged: {messages:?}");
+    let merged = messages.last().expect("merged message");
+    assert_eq!(merged["role"], "user");
+    let blocks = merged["content"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2, "both texts in one message");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "continue");
+    assert!(
+        blocks[1]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<system-reminder>\nContents of /tmp/mod/AGENTS.md"),
+        "the reminder text rides the second block verbatim"
+    );
+    for pair in messages.windows(2) {
+        assert!(
+            !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
+            "consecutive user messages: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn test_user_run_order_preserved_around_tool_result() {
+    // A `[user, tool]` shape (an announcement pruned by contract 052 can
+    // leave one behind): the plain-user run's merged message must keep its
+    // position BEFORE the tool-result message (order preservation, F1).
+    let provider = provider();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "run it"),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![crate::provider::ToolCall {
+                id: "call-a".to_owned(),
+                r#type: "function".to_owned(),
+                function: crate::provider::ToolCallFunction {
+                    name: "bash".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call-a", "ok"),
+    ]);
+    let body = provider.build_body(&req, CacheControlOptions::default());
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 3, "user, assistant(tool_use), user(result)");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(
+        messages[2]["content"][0]["type"], "tool_result",
+        "the tool result rides the final message"
+    );
+}

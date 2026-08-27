@@ -74,7 +74,7 @@ fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, ToolError>
         })
 }
 
-fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
+pub(crate) fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     let path = PathBuf::from(p);
     if path.is_absolute() {
         path

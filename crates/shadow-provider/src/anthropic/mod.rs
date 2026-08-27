@@ -919,10 +919,30 @@ fn system_message_count(messages: &[crate::provider::ChatMessage]) -> usize {
     messages.iter().take_while(|m| m.role == "system").count()
 }
 
+/// Flushes a pending plain-user run, if any, as one merged user message.
+/// Called before ANY later message enters `mapped`, so the merged run
+/// always keeps its true position in the flow (the alternation contract
+/// `map_messages` upholds).
+fn flush_user_run(mapped: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if !pending.is_empty() {
+        mapped.push(json!({
+            "role": "user",
+            "content": std::mem::take(pending),
+        }));
+    }
+}
+
 /// Maps OpenAI-shaped messages to the Anthropic content-block shape, placing
 /// the message-level marker on the final block of the target message.
 /// Assistant tool calls become `tool_use` blocks and `role: "tool"` results
 /// become `tool_result` blocks (the Messages API tool contract).
+/// Consecutive PLAIN user messages (no tool parts) merge into one user
+/// message with one text block each: the Messages API requires role
+/// alternation (`roles must alternate`, 400), and the tail-append channels
+/// (lazy instruction reminders, contract 172; steer's `[system
+/// instruction]` follow-ons) legitimately land a user message adjacent to
+/// the live user prompt. Merging at the adapter is the zero-prefix-mutation
+/// answer — the wire prefix bytes of every earlier message are untouched.
 fn map_messages<'a>(
     messages: impl Iterator<Item = &'a crate::provider::ChatMessage>,
     options: CacheControlOptions,
@@ -933,8 +953,16 @@ fn map_messages<'a>(
     // consecutive `role: "tool"` messages that must become one message with
     // one `tool_result` block per call.
     let mut pending_tool_results: Vec<Value> = Vec::new();
+    // Plain-text blocks of a run of consecutive user messages, merged into
+    // ONE user message when the run ends (the alternation contract above).
+    let mut pending_user_texts: Vec<Value> = Vec::new();
     for message in messages {
         if message.role == "tool" {
+            // A tool result ends any open plain-user run first: the run's
+            // message must precede the tool-result message in `mapped`
+            // (order preservation for shapes like `[user, tool]` that a
+            // pruned announcement can leave behind).
+            flush_user_run(&mut mapped, &mut pending_user_texts);
             pending_tool_results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
@@ -948,6 +976,17 @@ fn map_messages<'a>(
                 "content": std::mem::take(&mut pending_tool_results),
             }));
         }
+        // A plain user message (no tool parts on the message itself) joins
+        // the pending user run instead of emitting its own message; any
+        // other role ends (and flushes) the run below.
+        if message.role == "user" && message.tool_calls.is_none() {
+            pending_user_texts.push(json!({
+                "type": "text",
+                "text": message.content.clone().unwrap_or_default(),
+            }));
+            continue;
+        }
+        flush_user_run(&mut mapped, &mut pending_user_texts);
         if let Some(tool_calls) = &message.tool_calls {
             // An assistant message announcing tool invocations: optional text
             // block first, then one tool_use block per call.
@@ -980,6 +1019,9 @@ fn map_messages<'a>(
             "content": pending_tool_results,
         }));
     }
+    // A conversation ending on a plain-user run (the live prompt with tail
+    // reminders, contract 172) still owes its merged user message.
+    flush_user_run(&mut mapped, &mut pending_user_texts);
     // Place the marker: the section decision comes from `marker_section` —
     // the same source `plan_breakpoints` declares its layout from, so the
     // planned layout and the wire placement cannot drift apart. The marker

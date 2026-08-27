@@ -1263,17 +1263,10 @@ impl Model {
                 self.approval = None;
             }
             EventKind::PermissionDenied {
-                permission_kind,
-                tool,
-                reason,
-            } => {
-                // The verdict clears the dialog and stays visible as a
-                // notice (contract 153).
-                self.approval = None;
-                self.push_notice(Notice::warn(format!(
-                    "Permission denied for {tool} ({permission_kind}): {reason}"
-                )));
-            }
+                ref permission_kind,
+                ref tool,
+                ref reason,
+            } => self.apply_permission_denied(permission_kind, tool, reason),
             EventKind::UserPrompt { text } => self.push_user_block(text),
             EventKind::BashExec {
                 command,
@@ -1305,17 +1298,51 @@ impl Model {
             } => self.push_notice(Notice::info(format!(
                 "Subagent started: {agent_name} ({subagent_id})"
             ))),
-            EventKind::SubagentStop { subagent_id, ok } => {
-                self.push_notice(Notice::info(format!(
-                    "Subagent finished: {subagent_id} ok={ok}"
-                )));
-            }
+            EventKind::SubagentStop {
+                ref subagent_id,
+                ok,
+            } => self.push_subagent_stop_notice(subagent_id, ok),
             EventKind::SuspiciousContent { source, findings } => {
                 self.apply_suspicious_content(&source, &findings);
             }
             EventKind::Error { kind, message } => {
                 self.push_notice(Notice::error(format!("{kind}: {message}")));
             }
+            EventKind::LazyInstructionInjected { ref path, .. }
+            | EventKind::LazyInstructionSkipped { ref path, .. } => {
+                self.apply_lazy_instruction_notice(&event.kind, path);
+            }
+        }
+    }
+
+    /// Applies a denial verdict (contract 153): the dialog clears and the
+    /// denial stays visible as a warning notice.
+    fn apply_permission_denied(&mut self, permission_kind: &str, tool: &str, reason: &str) {
+        self.approval = None;
+        self.push_notice(Notice::warn(format!(
+            "Permission denied for {tool} ({permission_kind}): {reason}"
+        )));
+    }
+
+    /// Renders the subagent-finished notice (the stop arm of the subagent
+    /// lifecycle pair).
+    fn push_subagent_stop_notice(&mut self, subagent_id: &str, ok: bool) {
+        self.push_notice(Notice::info(format!(
+            "Subagent finished: {subagent_id} ok={ok}"
+        )));
+    }
+
+    /// Renders the lazy instruction channel's two observable facts (contract
+    /// 172): an injection is a one-line info notice (the reminder body is
+    /// already in the conversation tail — the operator surface only needs
+    /// the fact), a skip is a warning naming the reason.
+    fn apply_lazy_instruction_notice(&mut self, kind: &EventKind, path: &str) {
+        if let EventKind::LazyInstructionSkipped { reason, .. } = kind {
+            self.push_notice(Notice::warn(format!(
+                "Module instructions skipped ({reason}): {path}"
+            )));
+        } else {
+            self.push_notice(Notice::info(format!("Loaded module instructions: {path}")));
         }
     }
 

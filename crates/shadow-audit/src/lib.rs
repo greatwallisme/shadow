@@ -98,6 +98,12 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
         EventKind::UserPrompt { text } => {
             format!("user_prompt: {}", sanitize_text(text))
         }
+        EventKind::LazyInstructionInjected { path, .. } => {
+            // The path is the auditable fact; the reminder body is the
+            // file's own content and never enters the summary (contract
+            // 172 audit face).
+            format!("lazy_instruction_injected: {path}")
+        }
         EventKind::SubagentStart {
             agent_name,
             subagent_id,

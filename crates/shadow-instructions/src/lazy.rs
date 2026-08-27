@@ -8,19 +8,33 @@
 //! strict subdirectory of the cwd; at the START of the next turn each
 //! trigger's directory chain (file's directory up to, but NOT including, the
 //! cwd) is collected with the same selector semantics as the eager loader
-//! ([`directory_docs`]: exact byte names, `AGENTS.md` over `CLAUDE.md`), and
+//! ([`directory_docs`]: exact byte names, `AGENTS.md` over `CLAUDE.md`]), and
 //! every hit becomes one `<system-reminder>` user message appended at the
 //! conversation tail. The system prefix and the already-sent conversation
 //! bytes are never touched — this is the zero-prefix-mutation channel.
 //!
+//! Path discipline (review fix F2): triggers are CANONICALIZED absolute
+//! paths before entering the trigger set, and every chain level is
+//! re-anchored against the canonical cwd at collection — a `..`-laden read
+//! path can never walk the chain above the cwd into eager territory or
+//! outside the project, and the dedup set's keys cannot drift between
+//! lexical spellings of one file.
+//!
+//! Bounded collection (review fix F6): the per-turn aggregate is capped at
+//! [`MAX_CHAIN_BYTES`] (the eager chain's own cap) and only regular files
+//! are read (a FIFO named `AGENTS.md` must not hang the turn — the 052
+//! lesson); skips are surfaced, never silent.
+//!
 //! Dedup discipline (the CC regression lesson this contract pins): the
 //! injected set is a NON-EVICTING set of absolute paths. A compaction round
 //! clears it (the summary does not carry injected tails, so one re-injection
-//! after compaction is the price of correct state).
+//! after compaction is the price of correct state). A resumed session
+//! re-seeds it from the persisted injection events (review fix F3).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::MAX_CHAIN_BYTES;
 use crate::MAX_DOC_BYTES;
 use crate::loader::directory_docs;
 
@@ -61,9 +75,10 @@ pub struct LazyTracker {
 impl LazyTracker {
     /// Records a `read` trigger for `path` (the caller has already verified
     /// the read succeeded and the path sits in a strict subdirectory of the
-    /// cwd). The path is recorded verbatim; resolution to absolute form is
-    /// the caller's job (the tool layer's `resolve_path` already produced an
-    /// absolute path).
+    /// cwd). The path must be the CANONICALIZED absolute form (review fix
+    /// F2): the caller canonicalizes before this call, so the trigger set
+    /// and the dedup keys can never carry `..` segments or lexical-variant
+    /// spellings of one file.
     pub fn trigger(&mut self, path: PathBuf) {
         self.triggers.push(path);
     }
@@ -72,7 +87,10 @@ impl LazyTracker {
     /// `cwd`) should produce a trigger: `resolved` must be a strict
     /// subdirectory path of `cwd` — the cwd itself and everything above it
     /// belong to the eager chain (contract 159) and never re-enter through
-    /// the lazy channel.
+    /// the lazy channel. Both paths must already be canonical: `..`
+    /// segments and symlink targets are resolved by the caller before this
+    /// judgment (a lexical `starts_with` over un-normalized paths is the
+    /// escape hatch review F2 closed).
     #[must_use]
     pub fn should_trigger(cwd: &Path, resolved: &Path) -> bool {
         resolved.starts_with(cwd) && resolved.parent().is_some_and(|p| p != cwd)
@@ -87,11 +105,22 @@ impl LazyTracker {
     /// just below the cwd lands before the deeper one's. Files already in
     /// the injected set are skipped; newly injected ones are added
     /// (non-evicting). Errors are non-fatal skips with a denial entry
-    /// naming the path.
+    /// naming the path. The turn's collection is bounded by the eager
+    /// chain's aggregate cap ([`MAX_CHAIN_BYTES`], contract 159/172): once
+    /// the collected content reaches it, the remaining chain levels are
+    /// skipped with a denial naming the cap — the per-turn tail growth is
+    /// structurally bounded no matter how deep the chains run.
     pub fn collect(&mut self, cwd: &Path) -> Vec<LazyDoc> {
         let triggers = std::mem::take(&mut self.triggers);
         let mut docs = Vec::new();
+        let mut total = 0usize;
         for trigger in triggers {
+            // Defense-in-depth vs lexical escape (review F2): triggers are
+            // canonicalized at RECORD time, but a stale or resumed-session
+            // trigger could carry `..` segments whose OS-resolved chain
+            // would walk ABOVE the cwd. Re-anchor every level against the
+            // canonical cwd before collecting: a level that is not a
+            // strict descendant of the cwd contributes nothing.
             let Some(parent) = trigger.parent() else {
                 continue;
             };
@@ -99,6 +128,13 @@ impl LazyTracker {
             let mut level = Some(parent);
             while let Some(dir) = level {
                 if dir == cwd {
+                    break;
+                }
+                // A `..` segment resolves ABOVE the cwd: the level (and
+                // every level above it in this chain) is outside the lazy
+                // channel's territory — the eager chain (contract 159)
+                // owns the cwd and above.
+                if !dir.starts_with(cwd) {
                     break;
                 }
                 levels.push(dir);
@@ -110,8 +146,17 @@ impl LazyTracker {
                     if self.injected.contains(&path) {
                         continue;
                     }
+                    if total >= MAX_CHAIN_BYTES {
+                        self.denials.push(format!(
+                            "lazy instruction skipped (chain aggregate over the {}-byte cap): {}",
+                            MAX_CHAIN_BYTES,
+                            path.display()
+                        ));
+                        continue;
+                    }
                     match read_lazy_doc(&path) {
                         Ok(doc) => {
+                            total += doc.content.len();
                             self.injected.insert(path.clone());
                             docs.push(doc);
                         }
@@ -140,17 +185,31 @@ impl LazyTracker {
         self.injected.clear();
     }
 
+    /// Re-seeds the injected dedup set after a session resume (contract
+    /// 172 review fix F3): the persisted `LazyInstructionInjected` events
+    /// after the last compaction record every path the live session had
+    /// injected; without re-seeding, a resumed session's first read of an
+    /// already-injected directory would inject a duplicate reminder.
+    pub fn seed_injected<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        self.injected
+            .extend(paths.into_iter().map(Path::to_path_buf));
+    }
+
+    /// Takes the recorded skip diagnostics (unreadable / over-cap /
+    /// non-regular files), oldest first, clearing the log: the caller
+    /// surfaces them as `LazyInstructionSkipped` events at the turn's
+    /// injection point (contract 172 observability — a skip the operator
+    /// never sees is a skip the contract did not pin).
+    pub fn take_denials(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.denials)
+    }
+
     /// The recorded skip diagnostics (unreadable / over-cap files), oldest
-    /// first. Read once at observability points; never cleared mid-session.
+    /// first. Read-only observability; prefer [`Self::take_denials`] at the
+    /// production emission point.
     #[must_use]
     pub fn denials(&self) -> &[String] {
         &self.denials
-    }
-
-    /// The pending trigger count (tests observe consumption discipline).
-    #[must_use]
-    pub fn pending_triggers(&self) -> usize {
-        self.triggers.len()
     }
 
     /// The injected dedup set size (tests observe the non-evicting shape).
@@ -165,18 +224,27 @@ impl LazyTracker {
 /// contract 159/172). No frontmatter parsing and no `@import` expansion —
 /// the lazy channel injects the file verbatim (contract 172 exclusions).
 /// A pre-read metadata check bounds memory before the allocation (the 159
-/// pre-read guard discipline).
+/// pre-read guard discipline) and rejects non-regular files: a FIFO or
+/// device named `AGENTS.md` would block the collection read forever (the
+/// 052 special-file lesson pinned at the collection face).
 fn read_lazy_doc(path: &Path) -> Result<LazyDoc, String> {
-    if let Ok(meta) = std::fs::metadata(path)
-        && let Ok(size) = usize::try_from(meta.len())
-        && size > MAX_DOC_BYTES
-    {
-        return Err(format!(
-            "lazy instruction skipped ({} bytes over the {}-byte cap): {}",
-            size,
-            MAX_DOC_BYTES,
-            path.display()
-        ));
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(format!(
+                "lazy instruction skipped (not a regular file): {}",
+                path.display()
+            ));
+        }
+        if let Ok(size) = usize::try_from(meta.len())
+            && size > MAX_DOC_BYTES
+        {
+            return Err(format!(
+                "lazy instruction skipped ({} bytes over the {}-byte cap): {}",
+                size,
+                MAX_DOC_BYTES,
+                path.display()
+            ));
+        }
     }
     let content = std::fs::read_to_string(path).map_err(|e| {
         format!(

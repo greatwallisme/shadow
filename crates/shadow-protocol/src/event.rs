@@ -150,6 +150,28 @@ pub enum EventKind {
     },
     /// A provider / tool / hook error surfaced into the stream.
     Error { kind: String, message: String },
+    /// A lazily collected module-level instruction file entered the
+    /// conversation as a tail `<system-reminder>` user message (contract
+    /// 172). Recorded at injection so a resumed session can reconstruct the
+    /// reminder message byte-for-byte and re-seed the non-evicting dedup set
+    /// — without this event the reminder silently vanishes on resume and the
+    /// previously-sent prefix bytes change.
+    LazyInstructionInjected {
+        /// The absolute on-disk path, verbatim as the reminder names it.
+        path: String,
+        /// The injected reminder body (the full `<system-reminder>` form).
+        content: String,
+    },
+    /// A lazily collected instruction file was skipped (contract 172):
+    /// over the 256KiB single-document cap, unreadable, non-regular, or
+    /// over the per-turn chain aggregate cap. The diagnostic trail the
+    /// contract pins — never fatal, always observable.
+    LazyInstructionSkipped {
+        /// The skipped file's path (or the chain marker naming the turn).
+        path: String,
+        /// The skip reason (over-cap / unreadable / non-regular).
+        reason: String,
+    },
 }
 
 impl EventKind {
@@ -175,6 +197,8 @@ impl EventKind {
             Self::SubagentStop { .. } => "subagent_stop",
             Self::SuspiciousContent { .. } => "suspicious_content",
             Self::Error { .. } => "error",
+            Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
+            Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
         }
     }
 
@@ -216,6 +240,11 @@ impl EventKind {
                 // gate and the sandbox must not be an audit blind spot
                 // (contract 141, 2026-08-22 revision).
                 | Self::BashExec { .. }
+                // Module-level instruction content entering the model
+                // context through the lazy channel is the same audit face
+                // as a user prompt: files below the cwd influencing the
+                // model must be traceable (contract 172).
+                | Self::LazyInstructionInjected { .. }
         )
     }
 }

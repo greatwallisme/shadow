@@ -612,3 +612,157 @@ fn test_reminder_message_form() {
         "<system-reminder>\nContents of /abs/mod/AGENTS.md:\n\nbody\n</system-reminder>"
     );
 }
+
+#[test]
+fn test_dotslash_and_dots_trigger_paths_normalize_to_one_dedup_key() {
+    // Review F2's dedup-key drift: `mod/a.rs`, `./mod/a.rs` and
+    // `mod/./a.rs` are one file on disk; the CALLER canonicalizes before
+    // triggering (the core gate), and the tracker's set keys are those
+    // canonical forms — collect treats the canonical trigger's chain with
+    // no lexical variants left to double-inject. This pins the contract
+    // the core side fulfills: canonical in, canonical dedup.
+    let (root, _guard) = temp_root();
+    write(&root, "mod/AGENTS.md", "mod guidance\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    let canonical_a = cwd.join("mod/a.rs");
+    let canonical_b = cwd.join("mod/b.rs");
+    tracker.trigger(canonical_a);
+    tracker.trigger(canonical_b);
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 1, "one directory, one injection: {docs:?}");
+    assert_eq!(tracker.injected_len(), 1, "one dedup key");
+    // A second turn over the same directory (canonical form again)
+    // injects nothing — the non-evicting set holds the file.
+    tracker.trigger(cwd.join("mod/a.rs"));
+    let docs = tracker.collect(&cwd);
+    assert!(docs.is_empty(), "dedup holds across turns");
+}
+
+#[test]
+fn test_chain_levels_above_cwd_contribute_nothing() {
+    // Review F2's escape: a trigger whose chain would walk ABOVE the cwd
+    // (a `..`-laden path that escaped canonicalization upstream) collects
+    // nothing from those levels — every level is re-anchored against the
+    // cwd before directory_docs runs.
+    let (root, _guard) = temp_root();
+    // An AGENTS.md at the ROOT (== the cwd here) belongs to the eager
+    // chain; a sneaky trigger must not make the lazy channel read it.
+    write(&root, "AGENTS.md", "eager territory\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    // A stale non-canonical trigger: its lexical chain escapes the cwd.
+    let sneaky = cwd.join("sub/../sub/../sneaky.rs");
+    tracker.trigger(sneaky);
+    let docs = tracker.collect(&cwd);
+    // The re-anchor drops every level that is not a strict descendant of
+    // the cwd: nothing below the cwd carries a doc here, and the cwd level
+    // itself is excluded (eager territory) — the sneaky trigger yields
+    // zero injections.
+    assert!(
+        docs.is_empty(),
+        "a non-canonical trigger injects nothing: {docs:?}"
+    );
+}
+
+#[test]
+fn test_chain_aggregate_cap_bounds_one_turn() {
+    // Review F6: the per-turn aggregate is bounded by MAX_CHAIN_BYTES
+    // (1MiB), checked BEFORE each read (the 159 loader's own shape): docs
+    // keep injecting while the running total is under the cap, and the
+    // first doc that would push past a FULL cap is skipped with a denial.
+    // Eight docs of 200KiB: the first five land (1000KiB), the sixth
+    // still passes the pre-check (1000 < 1024) and lands (1200KiB), the
+    // seventh and eighth are refused.
+    let (root, _guard) = temp_root();
+    let body = "x".repeat(200 * 1024);
+    for index in 0..8 {
+        write(&root, &format!("m{index}/AGENTS.md"), &body);
+    }
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    for index in 0..8 {
+        tracker.trigger(cwd.join(format!("m{index}/lib.rs")));
+    }
+    let docs = tracker.collect(&cwd);
+    assert_eq!(
+        docs.len(),
+        6,
+        "six docs land before the aggregate cap refuses: {len}",
+        len = docs.len()
+    );
+    let denials = tracker.denials();
+    assert_eq!(
+        denials.len(),
+        2,
+        "the refused pair records denials: {denials:?}"
+    );
+    assert!(
+        denials.iter().all(|d| d.contains("aggregate")),
+        "every denial names the aggregate cap: {denials:?}"
+    );
+}
+
+#[test]
+fn test_non_regular_file_skipped() {
+    // Review F7: a directory named like a doc (read_dir yields it, the
+    // metadata check in exact_named_file passes) is not a regular file —
+    // the read is refused, not hung or misread.
+    let (root, _guard) = temp_root();
+    write(&root, "mod/AGENTS.md", "regular\n");
+    std::fs::create_dir_all(root.join("mod2/CLAUDE.md")).expect("dir named like a doc");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("mod/lib.rs"));
+    tracker.trigger(cwd.join("mod2/lib.rs"));
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 1, "only the regular file injects: {docs:?}");
+    assert!(
+        tracker
+            .denials()
+            .iter()
+            .any(|d| d.contains("not a regular file")),
+        "the directory-shaped doc records a non-regular denial: {:?}",
+        tracker.denials()
+    );
+}
+
+#[test]
+fn test_take_denials_consumes_log() {
+    // The production emission point drains the log (take, not read): a
+    // second take returns empty — skips surface exactly once per turn.
+    let (root, _guard) = temp_root();
+    write(&root, "big/AGENTS.md", &"x".repeat(MAX_DOC_BYTES + 1));
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("big/lib.rs"));
+    let docs = tracker.collect(&cwd);
+    assert!(docs.is_empty());
+    let first = tracker.take_denials();
+    assert_eq!(first.len(), 1);
+    assert!(tracker.take_denials().is_empty(), "consumed once");
+}
+
+#[test]
+fn test_seed_injected_restores_dedup_set() {
+    // Review F3: a resumed session re-seeds the set from the persisted
+    // injection events — a re-read of the seeded directory injects
+    // nothing (no duplicate reminder after resume).
+    let (root, _guard) = temp_root();
+    write(&root, "mod/AGENTS.md", "mod guidance\n");
+    let cwd = root.clone();
+    let mut live = crate::LazyTracker::default();
+    live.trigger(cwd.join("mod/a.rs"));
+    let docs = live.collect(&cwd);
+    assert_eq!(docs.len(), 1);
+
+    // A fresh tracker (the resumed session's) seeded from the event paths.
+    let mut resumed = crate::LazyTracker::default();
+    resumed.seed_injected(docs.iter().map(|doc| doc.path.as_path()));
+    resumed.trigger(cwd.join("mod/b.rs"));
+    let again = resumed.collect(&cwd);
+    assert!(
+        again.is_empty(),
+        "the seeded set dedups the resumed session's first read"
+    );
+}
