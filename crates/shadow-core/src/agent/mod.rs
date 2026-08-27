@@ -1027,7 +1027,7 @@ impl AgentLoop {
         // list re-enters attention (CC's turn-boundary reminder; same append
         // channel as contract 172 — the prefix never changes). Emitted BEFORE
         // `drive_turn`: the appended user message joins THIS turn's request.
-        self.todo_reminder_boundary();
+        self.todo_reminder_boundary(&turn_id, &mut events).await;
 
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
@@ -1501,7 +1501,11 @@ impl AgentLoop {
         // Todo touch (contract 174): any successful todo action resets the
         // reminder's idle counter. A failed action (usage error / corrupt
         // file) never counts — the model did not actually reach its list.
-        if tool_calls.iter().any(|call| call.tool_name == "todo") && outcomes.iter().any(|o| o.ok) {
+        if tool_calls
+            .iter()
+            .zip(outcomes.iter())
+            .any(|(call, outcome)| call.tool_name == "todo" && outcome.ok)
+        {
             self.record_todo_touch();
         }
         // A `task` tool invocation completed a nested spawn: surface the
@@ -1714,73 +1718,75 @@ impl AgentLoop {
 
     /// Records successful todo-tool actions this turn (contract 174): any
     /// touch — read or write — resets the idle counter at the boundary. The
-    /// flag is an in-turn accumulator; [`Self::inject_todo_reminder`]'s drain
-    /// is its only consumer.
+    /// flag is an in-turn accumulator; [`Self::todo_reminder_boundary`]'s
+    /// drain is its only consumer.
     fn record_todo_touch(&mut self) {
         self.todo_touched = true;
     }
 
-    /// Emits at most one todo reminder (contract 174): when the list holds
-    /// open work and no todo action succeeded for
-    /// [`TODO_REMINDER_AFTER_TURNS`] turns, one tail `<system-reminder>`
-    /// user message carries the current list back into attention. The shape
-    /// follows contract 172's channel exactly (`REMINDER_OPEN`/`CLOSE` wrap)
-    /// so the compaction keep-rule already recognizes it; nothing is rewritten,
-    /// the prefix never changes. The message rides the store silently — the
-    /// event vocabulary stays untouched — and returns whether a reminder was
-    /// sent.
-    fn inject_todo_reminder(&mut self) -> bool {
-        // Touch drain comes first: actions recorded during the PREVIOUS turn
-        // reset the idle window here — an actively updated list earns silence.
+    /// Runs the turn-boundary todo reminder (contract 174): touch-drain,
+    /// threshold check and tail injection with its announcement event. The
+    /// filesystem read runs OFF the async worker (contract 052's
+    /// spawn_blocking discipline, the same face as the lazy-instruction
+    /// chain collection above); the counter arithmetic gates first so a
+    /// below-threshold turn never touches disk.
+    async fn todo_reminder_boundary(&mut self, turn_id: &str, events: &mut Vec<Event>) {
+        // The pure-arithmetic gates run before any filesystem access: an
+        // idle turn below the threshold or an actively-touched turn reads
+        // nothing. The touch flag is consumed only when a gate decides.
         let touched = std::mem::take(&mut self.todo_touched);
         if touched {
             self.turns_since_todo_touch = 0;
-            return false;
-        }
-        // Gate order matters (contract 174): the list gates run BEFORE the
-        // counter advances, so a fully-completed or empty list never burns
-        // the window and a late completion still reminds on the next breach.
-        if !self.todo_list_has_open_work() {
-            return false;
+            return;
         }
         if self.turns_since_todo_touch < crate::tooling::TODO_REMINDER_AFTER_TURNS {
             self.turns_since_todo_touch =
                 turns_since_todo_touch_next(self.turns_since_todo_touch, false);
-            return false;
+            return;
+        }
+        let cwd = self.context.cwd.clone();
+        let items = tokio::task::spawn_blocking(move || {
+            TodoTool::read_todos_pure(&TodoTool::todo_path(&cwd)).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        self.inject_todo_reminder_with_items(turn_id, &items, events);
+    }
+
+    /// The item-consuming half of the boundary: applies the list gate and,
+    /// when it holds open work, emits the one reminder (contract 174).
+    fn inject_todo_reminder_with_items(
+        &mut self,
+        turn_id: &str,
+        items: &[TodoItem],
+        events: &mut Vec<Event>,
+    ) {
+        if !TodoTool::has_open_work(items) {
+            return;
         }
         let body = format!(
             "{open}{heading}{lead}\n{list}{close}",
             open = shadow_instructions::REMINDER_OPEN,
             heading = "todo:\n\n",
             lead = TODO_REMINDER_LEAD_SENTENCE,
-            list = TodoTool::render_list(&self.cached_todo_items()),
+            list = TodoTool::render_list(items),
             close = shadow_instructions::REMINDER_CLOSE
         );
-        self.messages.push(ChatMessage::text("user", body));
-        // The window restarts after a fired reminder: even if the boundary
-        // were re-entered in the same turn, at most ONE reminder is appended
-        // (contract 174's no-stacking rule).
+        self.messages.push(ChatMessage::text("user", body.clone()));
+        emit_event(
+            &self.event_bus,
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind: EventKind::TodoReminderInjected {
+                    content: body.clone(),
+                },
+            },
+        );
+        // The window restarts after a fired reminder (no-stacking rule).
         self.turns_since_todo_touch = 0;
-        true
-    }
-
-    /// Reads the persisted list for the reminder gate; a corrupt file is an
-    /// empty list here (an unreadable list earns silence, not a broken turn).
-    fn cached_todo_items(&self) -> Vec<TodoItem> {
-        TodoTool::read_todos(&TodoTool::todo_path(&self.context.cwd)).unwrap_or_default()
-    }
-
-    /// True when at least one entry still demands work.
-    fn todo_list_has_open_work(&self) -> bool {
-        TodoTool::has_open_work(&self.cached_todo_items())
-    }
-
-    /// Runs the boundary sequence for one turn (contract 174): touch-drain,
-    /// threshold check and tail injection. Split from [`Self::run_turn`] so
-    /// the wiring stays a single call and the test can drive the same
-    /// transition in isolation.
-    fn todo_reminder_boundary(&mut self) -> bool {
-        self.inject_todo_reminder()
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume
@@ -5328,6 +5334,98 @@ mod tests {
             reminders <= 1,
             "no stacking beyond one reminder across the boundary sequence"
         );
+    }
+
+    #[tokio::test]
+    async fn test_failed_todo_call_does_not_touch_counter() {
+        // The touch pairing is per-call (contract 174 review): a todo action
+        // that FAILS while an unrelated tool in the same round succeeds must
+        // NOT reset the idle window — the any/any shape would have let the
+        // read's success launder the failed todo call into a touch.
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("r1")],
+            vec![text_chunk("r2")],
+            // Turn 3 phase 1: a failed todo call (unknown entry) alongside a
+            // successful read of an existing file.
+            vec![
+                todo_tool_call("td-x", "start", "missing-entry"),
+                ProviderChunk::ToolCall {
+                    call_id: "call-r".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "notes.txt" }),
+                },
+            ],
+            // Turn 3 phase 2: the follow-up after both results land.
+            vec![text_chunk("after tools")],
+            vec![text_chunk("r4")],
+        ]);
+        seed_pending_todo(&cwd, "still open");
+        std::fs::write(cwd.join("notes.txt"), "hello").expect("seeds read target");
+        for turn in 1..=4 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
+            "the failed todo call never reset the window: the reminder fires"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reminder_emits_event_for_resume_replay() {
+        // The reminder is announced (contract 174 review): the injection
+        // event enters the turn stream with the exact body the loop pushed,
+        // so a resume can replay the previously-sent bytes (the 172 face).
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("r1")],
+            vec![text_chunk("r2")],
+            vec![text_chunk("r3")],
+            vec![text_chunk("r4")],
+        ]);
+        seed_pending_todo(&cwd, "ship it");
+        for turn in 1..=4 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            let events = loop_.run_turn().await.expect("turn runs");
+            if turn == 4 {
+                let fired: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::TodoReminderInjected { content } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(fired.len(), 1, "exactly one announcement event");
+                assert_eq!(
+                    loop_
+                        .messages()
+                        .iter()
+                        .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    fired[0],
+                    loop_
+                        .messages()
+                        .iter()
+                        .find(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+                        .and_then(|m| m.content.clone())
+                        .expect("reminder message"),
+                    "the event carries the exact pushed body byte-for-byte"
+                );
+                assert!(
+                    events.iter().any(|e| {
+                        matches!(&e.kind, EventKind::TodoReminderInjected { .. } if e.turn_id == format!("turn-{turn}"))
+                    }),
+                    "the event is tagged with the current turn id"
+                );
+            }
+        }
     }
 
     #[tokio::test]

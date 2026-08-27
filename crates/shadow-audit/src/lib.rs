@@ -104,6 +104,12 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // 172 audit face).
             format!("lazy_instruction_injected: {path}")
         }
+        EventKind::TodoReminderInjected { .. } => {
+            // The fact recorded is THAT the reminder was delivered; the
+            // task-list body is session state and never enters the summary
+            // (contract 174 audit face).
+            "task_list_reminder_injected".to_owned()
+        }
         EventKind::SubagentStart {
             agent_name,
             subagent_id,

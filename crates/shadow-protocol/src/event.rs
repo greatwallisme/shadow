@@ -172,6 +172,17 @@ pub enum EventKind {
         /// The skip reason (over-cap / unreadable / non-regular).
         reason: String,
     },
+    /// The turn-boundary task-list reminder entered the conversation as a
+    /// tail `<system-reminder>` user message (contract 174). Recorded at
+    /// injection so a resumed session reconstructs the message
+    /// byte-for-byte — without this event the reminder silently vanishes
+    /// on resume and the previously-sent prefix bytes change (the same
+    /// face [`EventKind::LazyInstructionInjected`] covers for the lazy
+    /// channel).
+    TodoReminderInjected {
+        /// The injected reminder body (the full `<system-reminder>` form).
+        content: String,
+    },
 }
 
 impl EventKind {
@@ -199,6 +210,7 @@ impl EventKind {
             Self::Error { .. } => "error",
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
+            Self::TodoReminderInjected { .. } => "todo_reminder_injected",
         }
     }
 
@@ -245,6 +257,10 @@ impl EventKind {
                 // as a user prompt: files below the cwd influencing the
                 // model must be traceable (contract 172).
                 | Self::LazyInstructionInjected { .. }
+                // The turn-boundary task-list reminder rides the same face:
+                // harness-generated content the model actually received
+                // must be traceable (contract 174).
+                | Self::TodoReminderInjected { .. }
         )
     }
 }

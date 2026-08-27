@@ -431,6 +431,16 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     .messages
                     .push(shadow_provider::ChatMessage::text("user", content));
             }
+            EventKind::TodoReminderInjected { content } => {
+                // The task-list reminder replays verbatim (contract 174):
+                // the same previously-sent prefix face as the lazy channel
+                // — a resume that drops it changes bytes the provider
+                // already saw.
+                state.flush_pending_assistant();
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::text("user", content));
+            }
             EventKind::BashExec {
                 command,
                 output,
@@ -1756,6 +1766,43 @@ mod tests {
             turn_id: turn_id.to_owned(),
             kind,
         }
+    }
+
+    #[test]
+    fn test_reconstruct_replays_todo_reminder_event() {
+        // The task-list reminder replays verbatim on resume (contract 174):
+        // the event carries the exact body the live loop pushed, so the
+        // resumed prefix keeps the bytes the provider already saw — the
+        // same face the lazy channel's replay covers (contract 172).
+        let body = format!(
+            "{open}todo:\n\nlist\n{close}",
+            open = shadow_instructions::REMINDER_OPEN,
+            close = shadow_instructions::REMINDER_CLOSE
+        );
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::TodoReminderInjected {
+                    content: body.clone(),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert_eq!(messages.len(), 2, "prompt + replayed reminder");
+        assert_eq!(messages[1].role, "user", "the reminder rides user role");
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some(body.as_str()),
+            "byte-for-byte replay of the reminder body"
+        );
     }
 
     /// Restores a process env var on drop (panic-safe test env hygiene).

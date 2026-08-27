@@ -2099,7 +2099,9 @@ impl TodoTool {
     /// list is empty (the write side rebuilds corrupt data on add, contract
     /// 043). A legacy string-array file migrates IN PLACE: the upgraded
     /// entries are written back before the caller sees them, so the very
-    /// first touch completes the transition with zero user action.
+    /// first touch completes the transition with zero user action. A failed
+    /// migration write propagates: a caller must never treat half-migrated
+    /// data as fully read.
     pub(crate) fn read_todos(path: &Path) -> Result<Vec<TodoItem>, ToolError> {
         if !path.exists() {
             return Ok(Vec::new());
@@ -2117,11 +2119,37 @@ impl TodoTool {
         }
     }
 
+    /// The pure read: interprets the file without ever writing. The
+    /// ungated consumers (the agent-loop reminder boundary, and any
+    /// future harness-side reader) use this — a read that can mutate the
+    /// file behind a denied policy has no business outside the
+    /// permission-gated tool path (contract 174 review). A legacy payload
+    /// still upgrades to pending entries IN MEMORY; only the write-back
+    /// is skipped, and the next gated action completes the on-disk
+    /// transition.
+    pub(crate) fn read_todos_pure(path: &Path) -> Result<Vec<TodoItem>, ToolError> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| ToolError::Execution {
+            tool: "todo".to_owned(),
+            message: format!("{}: {e}", path.display()),
+        })?;
+        // Both interpretations converge to the same in-memory items: the
+        // distinction only matters to the WRITE-back decision on the gated
+        // tool path, not to the read itself.
+        Ok(match parse_todos(&text)? {
+            ParsedTodos::Current(items) | ParsedTodos::Legacy(items) => items,
+        })
+    }
+
     /// Reads the task list for a write operation. A corrupt file degrades to
     /// an empty list so the write side can rebuild it atomically instead of
-    /// being locked out forever (contract 043). A legacy file upgrades the
-    /// same way as the read side, minus surfacing a write error: the action
-    /// about to run overwrites it anyway, so the migration rides along.
+    /// being locked out forever (contract 043). A legacy file upgrades
+    /// entry-by-entry in memory; the action's own atomic write persists the
+    /// new format, and a read whose migration could not be surfaced is
+    /// followed by an action write that overwrites with the FULL list —
+    /// never the action's new row alone.
     fn read_todos_for_write(path: &Path) -> Vec<TodoItem> {
         Self::read_todos(path).unwrap_or_default()
     }
@@ -2192,9 +2220,20 @@ impl Tool for TodoTool {
                     // `add` always produces `pending` (contract 174): the
                     // action takes no status argument, so a completed entry
                     // can never be re-created in a done state — revival goes
-                    // through a fresh entry.
+                    // through a fresh entry. Duplicate names are refused:
+                    // `start`/`complete` address entries by name, so a twin
+                    // would make the later copy permanently unreachable
+                    // (contract 174 review — the name IS the address).
                     let item = arg(&args, "item")?;
                     let mut todos = Self::read_todos_for_write(&path);
+                    if todos.iter().any(|t| t.content == item) {
+                        return Err(ToolError::InvalidArguments {
+                            tool: "todo".to_owned(),
+                            detail: format!(
+                                "`{item}` already exists; complete or remove it before re-adding"
+                            ),
+                        });
+                    }
                     todos.push(TodoItem {
                         content: item.to_owned(),
                         status: TodoStatus::Pending,
@@ -3038,6 +3077,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_add_duplicate_name_refused() {
+        // The name IS the address (contract 174 review): start/complete
+        // resolve entries by name, so a twin would leave the later copy
+        // permanently unreachable. The duplicate is refused up front.
+        let (ctx, path, tool, _guard) = todo_sandbox();
+        tool.run(&ctx, serde_json::json!({"action": "add", "item": "A"}))
+            .await
+            .expect("adds A");
+        tool.run(&ctx, serde_json::json!({"action": "start", "item": "A"}))
+            .await
+            .expect("starts A");
+        let err = tool
+            .run(&ctx, serde_json::json!({"action": "add", "item": "A"}))
+            .await
+            .expect_err("a duplicate name is refused");
+        match err {
+            ToolError::InvalidArguments { detail, .. } => {
+                assert!(
+                    detail.contains("`A` already exists"),
+                    "the error names the colliding entry: {detail}"
+                );
+            }
+            other => panic!("expected InvalidArguments, got {other:?}"),
+        }
+        let parsed: Vec<super::TodoItem> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads")).expect("parses");
+        assert_eq!(parsed.len(), 1, "no twin was written");
+    }
+
+    #[test]
+    fn test_read_todos_pure_never_writes() {
+        // The ungated harness-side read (reminder boundary) must never
+        // mutate the file behind a denied policy (contract 174 review): a
+        // legacy payload upgrades IN MEMORY only — the mtime and the bytes
+        // are untouched, and the parsed entries are still pending.
+        let (dir, _guard) = temp_dir();
+        let path = super::TodoTool::todo_path(&dir);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, "[\"legacy-one\",\"legacy-two\"]").expect("writes legacy");
+        let before = std::fs::read_to_string(&path).expect("reads before");
+        let items = super::TodoTool::read_todos_pure(&path).expect("pure read");
+        assert_eq!(
+            items,
+            vec![
+                super::TodoItem {
+                    content: "legacy-one".to_owned(),
+                    status: super::TodoStatus::Pending
+                },
+                super::TodoItem {
+                    content: "legacy-two".to_owned(),
+                    status: super::TodoStatus::Pending
+                },
+            ],
+            "legacy entries upgrade in memory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads after"),
+            before,
+            "the file bytes are untouched by the pure read"
+        );
+    }
+
+    #[tokio::test]
     async fn test_list_renders_status_lines() {
         let (ctx, path, tool, _guard) = todo_sandbox();
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
@@ -3189,18 +3291,14 @@ mod tests {
         for (name, source) in [("tooling", tooling), ("agent", agent)] {
             let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
             assert!(
-                name != "tooling"
-                    || production.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 3;")
-                        == production.contains("TODO_REMINDER_AFTER_TURNS"),
-                "the constant is defined in the tooling module"
-            );
-            assert!(
                 production.matches("= 3;").count()
                     <= production.matches("TODO_REMINDER_AFTER_TURNS").count(),
                 "{name} module: no production literal substitutes for the threshold"
             );
         }
-        // And both consumers read the named constant.
+        // The constant is DEFINED in the tooling module and both consumers
+        // read the named constant (both assertions must actually bite — a
+        // vacuous disjunct here would leave the agent module unguarded).
         assert!(tooling.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 3"));
         assert!(agent.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS"));
     }

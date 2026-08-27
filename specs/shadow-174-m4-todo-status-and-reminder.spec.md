@@ -45,10 +45,17 @@ todo.json 平滑迁移、并以尾部追加通道实现回合级提醒（与 172
 - 提醒通道与缓存语义：尾部追加 `<system-reminder>` 包裹消息（172 同
   通道同包裹形态），前缀零破坏；已发送对话流不重写
 <!-- lint-ack: decision-coverage — 由提醒前缀零破坏场景覆盖 -->
+- [174 评审修订] 提醒注入事件化：每次注入经 shadow-protocol 单源发
+  `TodoReminderInjected { content }` 事件（content 携带被推送的完整包裹
+  体），resume 侧 reconstruct_messages 回放该事件使已发送前缀字节逐字
+  保留（172 通道 LazyInstructionInjected 的同构三面：注入事件 + 回放 +
+  审计投影 is_audit_event 纳入）；rollout 导出 redaction 臂与 TUI 收敛
+  臂同步接线。取代本合约最初的「事件词汇表零扩展」取舍——resume 前缀
+  分叉违反缓存第一法则，事件化是提高标准而非降低
 - 常量单源：TODO_REMINDER_AFTER_TURNS 命名常量（shadow-core 常量家族），
   禁生产字面量；提醒渲染复用 list 的行格式单源函数
-- 会话作用域：触达计数与提醒状态为会话内存态（不入 todo.json、不入
-  会话事件流）；resume 会话计数从零起（v1 不持久化计数）
+- 会话作用域：触达计数与提醒状态为会话内存态（不入 todo.json）；
+  resume 会话计数从零起（v1 不持久化计数）
 
 ## 边界
 
@@ -56,6 +63,11 @@ todo.json 平滑迁移、并以尾部追加通道实现回合级提醒（与 172
 - crates/shadow-core/src/tooling/**
 - crates/shadow-core/src/agent/**
 - crates/shadow-core/src/context/**
+- [174 评审修订] crates/shadow-protocol/src/event.rs（TodoReminderInjected
+  单源扩展）、crates/shadow-cli/src/run.rs（resume 回放臂）、
+  crates/shadow-rollout/src/store.rs（导出 redaction 臂）、
+  crates/shadow-audit/src/lib.rs（审计投影臂）、
+  crates/shadow-tui/src/render/mod.rs（事件收敛臂）
 
 ### 禁止做
 - 不拆分三工具（CC TaskCreate/TaskUpdate/TaskList 形态不做——单工具
@@ -64,6 +76,11 @@ todo.json 平滑迁移、并以尾部追加通道实现回合级提醒（与 172
 - 不做提醒的用户可见开关配置（v1 恒开，配置面待需求实证）
 - 不持久化提醒触达计数（会话内存态）
 - 不引入 emoji 或图形符号进 status 渲染（纯文本原词）
+- [174 评审修订] 提醒边界（未过权限门的 harness 侧）不得写 todo.json：
+  旧格式迁移写回只存在于过 gate_permission 的工具路径，边界读一律
+  read_todos_pure 纯读
+- [174 评审修订] add 拒绝重名：条目以 name 寻址，重名副本使状态机
+  永久不可达（name IS the address）
 
 ## 排除范围
 
@@ -191,6 +208,45 @@ todo.json 平滑迁移、并以尾部追加通道实现回合级提醒（与 172
     层级: 单元
   当 单回合内提醒条件多次满足
   那么 恰追加一条提醒消息（不重复堆叠）
+
+场景: [174 评审修订] 失败的 todo 调用不重置触达窗口
+  测试:
+    过滤: test_failed_todo_call_does_not_touch_counter
+    层级: 集成
+  假设 同一工具回合内 todo 调用失败而其他工具成功
+  当 驱动后续回合越过阈值
+  那么 提醒照常触发（逐对判定，任何他工具的成功不洗白失败的 todo 调用）
+
+场景: [174 评审修订] 提醒注入发出事件供 resume 回放
+  测试:
+    过滤: test_reminder_emits_event_for_resume_replay
+    层级: 集成
+  当 提醒触发
+  那么 回合流含恰一条 TodoReminderInjected 事件、携带被推送消息的逐字
+  字节、turn_id 为当前回合
+
+场景: [174 评审修订] resume 重建回放提醒事件
+  测试:
+    过滤: test_reconstruct_replays_todo_reminder_event
+    层级: 单元
+  假设 会话事件流含 TodoReminderInjected
+  当 reconstruct_messages 重建消息序列
+  那么 提醒以 user 角色逐字节回放（resume 前缀零分叉）
+
+场景: [174 评审修订] add 拒绝重名条目
+  测试:
+    过滤: test_add_duplicate_name_refused
+    层级: 单元
+  当 对已存在同名条目执行 add
+  那么 返回 InvalidArguments 点名冲突且磁盘零写入（name IS the address）
+
+场景: [174 评审修订] 边界纯读不写盘
+  测试:
+    过滤: test_read_todos_pure_never_writes
+    层级: 单元
+  假设 todo.json 为旧格式字符串数组
+  当 read_todos_pure 读取
+  那么 条目在内存升级为 pending 且文件字节零改动（未过权限门不落盘）
 
 场景: 提醒阈值命名常量结构守卫
   测试:

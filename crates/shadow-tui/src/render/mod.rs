@@ -1312,6 +1312,10 @@ impl Model {
             | EventKind::LazyInstructionSkipped { ref path, .. } => {
                 self.apply_lazy_instruction_notice(&event.kind, path);
             }
+            EventKind::TodoReminderInjected { .. } => {
+                // Harness-generated, already visible as conversation tail
+                // content: a notice would duplicate it (contract 174).
+            }
         }
     }
 

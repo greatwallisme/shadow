@@ -908,6 +908,13 @@ fn redact_event(event: &Event) -> Event {
             path: path.clone(),
             reason: shadow_audit::sanitize_text(reason),
         },
+        EventKind::TodoReminderInjected { content } => EventKind::TodoReminderInjected {
+            // The reminder body embeds the task list — user-shaped disk
+            // content entering the conversation: the same text redaction
+            // as UserPrompt scrubs credential-shaped lines before export
+            // (contract 174/049).
+            content: shadow_audit::sanitize_text(content),
+        },
         EventKind::PermissionDenied {
             permission_kind,
             tool,
