@@ -145,6 +145,13 @@ pub struct AgentLoop {
     /// non-fatal by design — the Vec remains the single source of truth for
     /// persistence and post-turn consumers.
     event_bus: tokio::sync::broadcast::Sender<Event>,
+    /// Lazy module-level instruction channel (contract 172): records
+    /// successful `read` hits below the cwd and injects the directory
+    /// chain's instruction files as tail `<system-reminder>` user messages
+    /// at the start of the next turn. `None` disables the channel entirely
+    /// — the untrusted-project gate (zero reads, zero injections, absolute
+    /// rule) and tests that predate the channel.
+    lazy_instructions: Option<Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>>,
 }
 
 /// Result of one provider request phase.
@@ -178,6 +185,20 @@ struct RequestCache {
 #[must_use]
 fn next_seq(events: &[Event]) -> u64 {
     events.len() as u64 + 1
+}
+
+/// Resolves a tool argument path the same way the tool layer does (absolute
+/// verbatim, relative joined onto the session cwd) — the lazy trigger check
+/// (contract 172) must judge the exact path the `read` tool actually read,
+/// not a re-derived variant.
+#[must_use]
+fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
 }
 
 /// Appends `event` to the turn's Vec and broadcasts it on the live bus in the
@@ -232,6 +253,7 @@ impl AgentLoop {
             session_summary_path: None,
             last_assistant_at: None,
             event_bus: tokio::sync::broadcast::channel(256).0,
+            lazy_instructions: None,
         }
     }
 
@@ -354,6 +376,31 @@ impl AgentLoop {
         self
     }
 
+    /// Enables the lazy module-level instruction channel (contract 172).
+    /// The assembly calls this ONLY for trusted projects — an untrusted
+    /// project never gets a tracker, so no instruction file below the cwd is
+    /// ever read or injected (zero reads, zero injections, the absolute
+    /// rule). The shared `Arc` lets observability surfaces read the
+    /// tracker's diagnostics.
+    #[must_use]
+    pub fn with_lazy_instructions(
+        mut self,
+        tracker: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
+    ) -> Self {
+        self.lazy_instructions = Some(tracker);
+        self
+    }
+
+    /// `set`-form of [`Self::with_lazy_instructions`] for the shared
+    /// assembly point, which owns the loop as `&mut` (the same shape as
+    /// `set_compaction_inputs`).
+    pub fn enable_lazy_instructions(
+        &mut self,
+        tracker: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
+    ) {
+        self.lazy_instructions = Some(tracker);
+    }
+
     /// The prefix-stability manager this loop builds requests through.
     #[must_use]
     pub fn context_manager(&self) -> &ContextManager {
@@ -406,11 +453,15 @@ impl AgentLoop {
     /// next recorded turn as the post-compaction cold-cache re-warm (excluded
     /// from the steady-state window), and when `clear_latches` is set (the
     /// `/clear` semantics) also resets every latched session flag so the
-    /// fingerprint's `latches` section returns to the empty-set hash.
+    /// fingerprint's `latches` section returns to the empty-set hash. The
+    /// lazy instruction dedup set drops with the compacted tail (contract
+    /// 172): the summary does not carry tail-injected reminders, so the
+    /// set must not remember them either.
     pub fn end_session_compact(&mut self, clear_latches: bool) {
         if clear_latches {
             self.context_manager.reset_latches();
         }
+        self.clear_lazy_injected();
         self.mark_post_compact();
     }
 
@@ -882,6 +933,11 @@ impl AgentLoop {
         // post-compaction (excluded from the steady-state cache window).
         self.compact_for_turn(&mut events).await;
 
+        // Lazy instruction channel (contract 172): the turn's first provider
+        // request is assembled AFTER this injection so the collected
+        // reminders ride the tail of the message flow the request builds.
+        self.inject_lazy_instructions();
+
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
@@ -1335,6 +1391,12 @@ impl AgentLoop {
             .orchestrator
             .execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids)
             .await;
+        // Lazy instruction channel triggers (contract 172): every successful
+        // `read` of a file in a strict subdirectory of the cwd arms the next
+        // turn's tail injection. Recorded here — after the outcome knows
+        // `ok` — so a failed read never arms anything. Only the `read` tool
+        // triggers (v1 narrowing; grep/glob/edit do not).
+        self.record_lazy_read_triggers(&tool_calls, &outcomes);
         // A `task` tool invocation completed a nested spawn: surface the
         // child's lifecycle events (subagent_start / subagent_stop / child
         // errors) into the parent turn's stream so the session log records
@@ -1401,6 +1463,81 @@ impl AgentLoop {
                 .push(ChatMessage::tool_result(outcome.call_id.clone(), text));
         }
         Ok(())
+    }
+
+    /// Arms lazy instruction triggers from one tool round's outcomes
+    /// (contract 172): a SUCCESSFUL `read` whose resolved path sits in a
+    /// strict subdirectory of the cwd. The trigger set is consumed by the
+    /// NEXT turn's [`Self::inject_lazy_instructions`].
+    fn record_lazy_read_triggers(
+        &self,
+        calls: &[ToolCallRequest],
+        outcomes: &[crate::tools::ToolCallOutcome],
+    ) {
+        let Some(tracker) = self.lazy_instructions.clone() else {
+            return;
+        };
+        let Ok(mut tracker) = tracker.lock() else {
+            return;
+        };
+        for call in calls {
+            if call.tool_name != "read" {
+                continue;
+            }
+            let Some(ok) = outcomes
+                .iter()
+                .find(|outcome| outcome.call_id == call.call_id)
+                .map(|outcome| outcome.ok)
+            else {
+                continue;
+            };
+            if !ok {
+                continue;
+            }
+            let Some(raw) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let resolved = resolve_tool_path(&self.context.cwd, raw);
+            if shadow_instructions::LazyTracker::should_trigger(&self.context.cwd, &resolved) {
+                tracker.trigger(resolved);
+            }
+        }
+    }
+
+    /// Consumes the armed lazy triggers and appends the collected
+    /// instruction files as tail `<system-reminder>` user messages
+    /// (contract 172). Runs at the START of a turn, BEFORE the first
+    /// provider phase builds its request — the reminders ride the tail of
+    /// the message flow, the system prefix and the already-sent
+    /// conversation bytes are untouched (the zero-prefix-mutation channel).
+    /// The previous turn ended with an assistant message, so the injected
+    /// user messages keep the role alternation the Messages API requires.
+    fn inject_lazy_instructions(&mut self) {
+        let Some(tracker) = self.lazy_instructions.clone() else {
+            return;
+        };
+        let docs = {
+            let Ok(mut tracker) = tracker.lock() else {
+                return;
+            };
+            tracker.collect(&self.context.cwd)
+        };
+        for doc in docs {
+            let body = shadow_instructions::LazyTracker::reminder_message(&doc);
+            self.messages.push(ChatMessage::text("user", body));
+        }
+    }
+
+    /// Clears the lazy instruction dedup set (contract 172): a compaction
+    /// round drops the tail-injected reminders from the conversation, so
+    /// the set must drop with them — a post-compaction re-read re-injects
+    /// the file exactly once (CC's accepted trade).
+    fn clear_lazy_injected(&self) {
+        if let Some(tracker) = self.lazy_instructions.as_ref()
+            && let Ok(mut tracker) = tracker.lock()
+        {
+            tracker.clear_injected();
+        }
     }
 
     /// Emits a permission decision event for a gated call (bash / ssh) whose
@@ -6593,5 +6730,542 @@ mod tests {
             offenders.is_empty(),
             "second emission sites found: {offenders:?}"
         );
+    }
+
+    // --- shadow-172: lazy module-level instruction channel ---
+
+    /// A scripted provider that ALSO records every request's messages, so
+    /// lazy-channel tests can both script multi-turn read→text sequences and
+    /// assert the exact tail messages a turn's request carried (contract 172).
+    #[derive(Debug)]
+    struct CapturingScriptedProvider {
+        scripted: super::ScriptedProvider,
+        requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl CapturingScriptedProvider {
+        fn new(model: impl Into<String>, responses: Vec<Vec<ProviderChunk>>) -> Self {
+            Self {
+                scripted: super::ScriptedProvider::new(model, responses),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<ChatMessage>> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    impl Provider for CapturingScriptedProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            self.scripted.capability()
+        }
+
+        fn model(&self) -> &str {
+            self.scripted.model()
+        }
+
+        fn name(&self) -> &'static str {
+            "capturing-scripted"
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(request.messages.clone());
+            self.scripted.stream_chat(request)
+        }
+    }
+
+    /// A `read` tool-call chunk hitting `path` (contract 172 trigger shape).
+    fn lazy_read_call(call_id: &str, path: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: call_id.to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": path }),
+        }
+    }
+
+    /// One `<system-reminder>` tail message body for a collected instruction
+    /// file, as the lazy channel injects it (contract 172 form).
+    fn reminder_body(path: &std::path::Path) -> String {
+        format!("<system-reminder>\nContents of {}:\n\n", path.display())
+    }
+
+    /// Builds a lazy-channel-enabled loop over a capturing scripted provider
+    /// rooted at `cwd`: the shared tracker is returned alongside so tests can
+    /// observe the dedup set / trigger counts (contract 172).
+    fn lazy_loop(
+        cwd: std::path::PathBuf,
+        responses: Vec<Vec<ProviderChunk>>,
+    ) -> (
+        AgentLoop,
+        Arc<CapturingScriptedProvider>,
+        Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
+    ) {
+        let provider = Arc::new(CapturingScriptedProvider::new("lazy-model", responses));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let tracker = Arc::new(std::sync::Mutex::new(
+            shadow_instructions::LazyTracker::default(),
+        ));
+        (
+            AgentLoop::new(
+                Arc::clone(&provider) as Arc<dyn Provider>,
+                registry,
+                context,
+            )
+            .with_lazy_instructions(Arc::clone(&tracker)),
+            provider,
+            tracker,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_read_subdir_triggers_next_turn_injection() {
+        // The core contract shape: turn 1 reads a file under a subdirectory
+        // (real read tool execution); turn 2's request tail carries the
+        // `<system-reminder>` message wrapping the directory's AGENTS.md full
+        // text (contract 172 critical scenario).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("crates/demo/src")).expect("dirs create");
+        std::fs::write(cwd.join("crates/demo/src/lib.rs"), "fn main() {}\n")
+            .expect("source writes");
+        std::fs::write(cwd.join("crates/demo/AGENTS.md"), "demo crate discipline\n")
+            .expect("instructions write");
+        let (mut loop_, provider, _tracker) = lazy_loop(
+            cwd.clone(),
+            vec![
+                // Turn 1: read the submodule source, then the follow-up phase
+                // closes the turn with text.
+                vec![lazy_read_call("c-1", "crates/demo/src/lib.rs")],
+                vec![text_chunk("read done")],
+                // Turn 2: plain text.
+                vec![text_chunk("ok")],
+            ],
+        );
+        loop_.inject("look at the demo crate").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+
+        let requests = provider.requests();
+        let turn2 = requests.last().expect("turn 2 request recorded");
+        let agents_path = cwd.join("crates/demo/AGENTS.md");
+        let expected_head = reminder_body(&agents_path);
+        let hit = turn2.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.starts_with(&expected_head))
+        });
+        assert!(
+            hit,
+            "turn 2's request carries the reminder head: {expected_head:?} in {turn2:?}"
+        );
+        // The full text rides inside the reminder.
+        let full = turn2.iter().find_map(|message| {
+            message
+                .content
+                .as_deref()
+                .filter(|content| content.starts_with(&expected_head))
+        });
+        assert!(
+            full.is_some_and(|content| content.contains("demo crate discipline")),
+            "the reminder wraps the file's full text"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_never_duplicates_eager_layers() {
+        // The cwd level belongs to the eager chain (contract 159); reading a
+        // file directly in the cwd never arms the lazy channel, and neither
+        // does a file outside the project. Zero injections across turns
+        // (contract 172 no-duplication-of-eager scenario).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::write(cwd.join("AGENTS.md"), "eager root guidance\n").expect("writes");
+        std::fs::write(cwd.join("top.txt"), "top-level file\n").expect("writes");
+        let (mut loop_, provider, tracker) = lazy_loop(
+            cwd.clone(),
+            vec![
+                vec![lazy_read_call("c-1", "top.txt")],
+                vec![text_chunk("done")],
+                vec![text_chunk("ok")],
+            ],
+        );
+        loop_.inject("read the top file").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            0,
+            "a cwd-level read never injects lazily"
+        );
+        for request in provider.requests() {
+            for message in request {
+                assert!(
+                    !message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("<system-reminder>")),
+                    "no lazy reminder anywhere: {message:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_read_no_duplicate_injection() {
+        // Once injected, the file's absolute path stays in the non-evicting
+        // dedup set: a later read in the same directory injects nothing
+        // (contract 172 critical scenario — the CC LRU regression pinned as
+        // a structural non-eviction).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("mod")).expect("dir creates");
+        std::fs::write(cwd.join("mod/AGENTS.md"), "mod guidance\n").expect("writes");
+        std::fs::write(cwd.join("mod/a.rs"), "a\n").expect("writes");
+        std::fs::write(cwd.join("mod/b.rs"), "b\n").expect("writes");
+        let (mut loop_, provider, tracker) = lazy_loop(
+            cwd.clone(),
+            vec![
+                vec![lazy_read_call("c-1", "mod/a.rs")],
+                vec![text_chunk("done")],
+                vec![text_chunk("ok")],
+                vec![text_chunk("ok2")],
+            ],
+        );
+        loop_.inject("read a").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("read b").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 injects once");
+        loop_.inject("again").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 3 runs");
+
+        // One injection event ever: the conversation STORE holds exactly
+        // one reminder message (turn 3's request carries that same stored
+        // message — riding the tail is not a re-injection), and the dedup
+        // set still holds exactly the one file.
+        let head = reminder_body(&cwd.join("mod/AGENTS.md"));
+        let store_count = loop_
+            .message_store()
+            .get()
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(&head))
+            })
+            .count();
+        assert_eq!(store_count, 1, "exactly one reminder message in the store");
+        let turn3_count = provider
+            .requests()
+            .last()
+            .expect("turn 3 request")
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(&head))
+            })
+            .count();
+        assert_eq!(
+            turn3_count, 1,
+            "turn 3's request carries the same single reminder, no second one"
+        );
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            1,
+            "the dedup set holds the one file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tail_injection_prefix_unchanged() {
+        // The zero-prefix-mutation invariant: the wire prefix (system prompt
+        // bytes + frozen latches + tool schema) is identical between a turn
+        // whose request tail carries a lazy reminder and the adjacent turn
+        // without one — only the message tail grew (contract 172 cache
+        // semantics).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("mod")).expect("dir creates");
+        std::fs::write(cwd.join("mod/AGENTS.md"), "stable body\n").expect("writes");
+        std::fs::write(cwd.join("mod/a.rs"), "a\n").expect("writes");
+        let (mut loop_, provider, _tracker) = lazy_loop(
+            cwd,
+            vec![
+                vec![lazy_read_call("c-1", "mod/a.rs")],
+                vec![text_chunk("done")],
+                vec![text_chunk("ok")],
+            ],
+        );
+        loop_.inject("read a").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+
+        let requests = provider.requests();
+        // The system message (index 0) is byte-identical across every
+        // request — the reminder only ever appends user messages at the
+        // tail.
+        let systems: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                request
+                    .first()
+                    .filter(|message| message.role == "system")
+                    .and_then(|message| message.content.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(systems.len() >= 3, "both turns' requests recorded");
+        assert!(
+            systems.windows(2).all(|pair| pair[0] == pair[1]),
+            "system prompt bytes unchanged across the injection boundary"
+        );
+        // The prefix of conversation messages BEFORE the reminder is a
+        // strict prefix of the reminder-carrying request's messages.
+        let with_reminder = requests.last().expect("last request");
+        let reminder_index = with_reminder
+            .iter()
+            .position(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("<system-reminder>"))
+            })
+            .expect("the reminder is in the tail");
+        assert!(
+            reminder_index + 1 >= with_reminder.len() - 2,
+            "the reminder sits at the message tail, not inside the prefix: index {reminder_index} of {}",
+            with_reminder.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_untrusted_project_zero_lazy_injection() {
+        // The trust gate: without a tracker armed (the untrusted-project
+        // assembly shape — `lazy_instructions: None`), successful reads of
+        // subdirectory files produce zero injections across any number of
+        // turns (contract 172 critical scenario: zero reads, zero
+        // injections).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("mod")).expect("dir creates");
+        std::fs::write(cwd.join("mod/AGENTS.md"), "would-be secret\n").expect("writes");
+        std::fs::write(cwd.join("mod/a.rs"), "a\n").expect("writes");
+        let provider = Arc::new(CapturingScriptedProvider::new(
+            "lazy-model",
+            vec![
+                vec![lazy_read_call("c-1", "mod/a.rs")],
+                vec![text_chunk("done")],
+                vec![text_chunk("ok")],
+                vec![text_chunk("ok2")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            registry,
+            context,
+        );
+        loop_.inject("read a").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 runs");
+        for request in provider.requests() {
+            for message in request {
+                assert!(
+                    !message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("<system-reminder>")),
+                    "no reminder in an untrusted session: {message:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compaction_clears_dedup_set() {
+        // A compaction round clears the injected dedup set: a post-round
+        // re-read of the same directory re-injects the file exactly once
+        // more, and the compacted conversation (the summary base) does not
+        // carry the pre-round reminder (contract 172 compaction
+        // interaction).
+        let guard = super::testutil::TempDirGuard::new();
+        let cwd = guard.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join("mod")).expect("dir creates");
+        std::fs::write(cwd.join("mod/AGENTS.md"), "mod guidance\n").expect("writes");
+        std::fs::write(cwd.join("mod/a.rs"), "a\n").expect("writes");
+        let (mut loop_, provider, tracker) = lazy_loop(
+            cwd.clone(),
+            vec![
+                // Turn 1: read, then close with text.
+                vec![lazy_read_call("c-1", "mod/a.rs")],
+                vec![text_chunk("done")],
+                // Turn 2 (carries the first reminder).
+                vec![text_chunk("ok")],
+                // Turn 3 after compaction: re-read, then close with text.
+                vec![lazy_read_call("c-2", "mod/a.rs")],
+                vec![text_chunk("done again")],
+                // Turn 4 (carries the second reminder).
+                vec![text_chunk("ok")],
+            ],
+        );
+        let reminder_head = reminder_body(&cwd.join("mod/AGENTS.md"));
+        let count_reminders = |requests: &Vec<Vec<ChatMessage>>| {
+            requests
+                .iter()
+                .flatten()
+                .filter(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(&reminder_head))
+                })
+                .count()
+        };
+        loop_.inject("read a").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 1 runs");
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 2 injects");
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            1,
+            "the file injected once pre-compaction"
+        );
+        assert_eq!(count_reminders(&provider.requests()), 1);
+
+        // A manual compaction round clears the set (contract 172).
+        loop_.end_session_compact(false);
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            0,
+            "compaction cleared the dedup set"
+        );
+
+        // Post-compaction re-read + next turn: the file injects again
+        // exactly once. `end_session_compact` clears the dedup set (the
+        // lazy-channel arm of the round); the pre-round reminder already
+        // sits in the conversation and rides requests like any user
+        // message until a REAL compaction round's generator handles it —
+        // lazy messages are ordinary user messages to the compactor, and
+        // contract 173 pins the verbatim-keep region excludes this channel.
+        // What this cycle proves: no re-injection at turn 3 (the read turn
+        // itself carries no NEW reminder), exactly one NEW reminder at
+        // turn 4, and the set returns to holding the one file.
+        loop_.inject("read a again").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 3 runs");
+        let count_at_turn3 = {
+            let requests = provider.requests();
+            let turn3_last = requests.last().expect("turn 3 request");
+            turn3_last
+                .iter()
+                .filter(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(&reminder_head))
+                })
+                .count()
+        };
+        assert_eq!(count_at_turn3, 1, "the read turn adds no new reminder");
+
+        loop_.inject("continue").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn 4 injects again");
+        let requests = provider.requests();
+        let final_request = requests.last().expect("final request");
+        let final_count = final_request
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(&reminder_head))
+            })
+            .count();
+        assert_eq!(
+            final_count, 2,
+            "pre-round reminder + exactly one fresh re-injection"
+        );
+        assert_eq!(
+            tracker.lock().expect("tracker").injected_len(),
+            1,
+            "the set holds the re-injected file (cleared then re-armed)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dedup_set_non_evicting_structural() {
+        // Structural guard (contract 172): the injected dedup set admits no
+        // capacity bound, no eviction, no LRU — a plain grow-only set. The
+        // guard is three-armed so documentation wording ("non-evicting"
+        // appears in the module docs by design) cannot false-positive:
+        // 1. the set TYPE is a HashSet (unordered — no LRU semantics can
+        //    attach to it structurally);
+        // 2. no eviction-family CALL exists anywhere in the file (remove /
+        //    retain / truncate / pop / take on the set would be the
+        //    eviction mechanics);
+        // 3. no LRU/capacity IDENTIFIER exists (a bounded-ring rewrite would
+        //    have to name itself).
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shadow-instructions/src/lazy.rs"
+        ))
+        .expect("lazy source reads");
+        // Arm 1: the type pin.
+        assert!(
+            source.contains("injected: HashSet<PathBuf>"),
+            "the dedup set is a plain HashSet"
+        );
+        // Arm 2: the eviction-call ban. `std::mem::take(&mut self.triggers)`
+        // is the trigger set's consume-and-clear (contract semantics), NOT
+        // the dedup set — only the dedup set's methods are banned.
+        for banned_call in [
+            "injected.remove",
+            "injected.retain",
+            "injected.truncate",
+            "injected.pop",
+            "injected.take",
+            "injected.drain",
+            "injected.clear_except",
+        ] {
+            assert!(
+                !source.contains(banned_call),
+                "the lazy dedup set must stay non-evicting: found call `{banned_call}`"
+            );
+        }
+        // Arm 3: the vocabulary ban, in IDENTIFIER shape only — the module
+        // docs legitimately SAY "no capacity bound" while describing the
+        // invariant, so prose substrings cannot be banned wholesale. A
+        // real bound would have to name a field (`capacity:`), a constant
+        // (`const ... CAPACITY`) or a constructor call (`with_capacity`).
+        for banned_shape in [
+            "capacity:",
+            "CAPACITY",
+            "capacity =",
+            "with_capacity",
+            "max_len",
+            "lru",
+            "Lru",
+        ] {
+            assert!(
+                !source.contains(banned_shape),
+                "no capacity/LRU machinery may exist in the lazy channel: `{banned_shape}`"
+            );
+        }
     }
 }

@@ -8,8 +8,10 @@
 //! per-document cap, a 1MiB chain aggregate cap, and containment of
 //! project-chain documents — links included — inside their root).
 
+mod lazy;
 mod loader;
 
+pub use lazy::{LazyDoc, LazyTracker};
 pub use loader::{
     InstructionDoc, InstructionError, InstructionLoader, InstructionSet, InstructionTier,
     MAX_CHAIN_BYTES, MAX_DOC_BYTES,

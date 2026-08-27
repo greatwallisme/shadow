@@ -111,6 +111,10 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "with_context_manager",
         "AgentLoop builder knob for embedders; SDK harness completes the surface",
     ),
+    (
+        "with_lazy_instructions",
+        "AgentLoop builder knob for the lazy instruction channel (172): the core tests' lazy_loop fixture is the consumer; production wiring uses the set-form enable_lazy_instructions at the shared assembly point",
+    ),
     // --- R6 (contract 062) hook surface: exposed for the flags / reload
     // integrations to consume; no CLI surface drives them yet (pending
     // PRD §6.7 / §6.8), so they are forward wiring, not dead code.
@@ -759,7 +763,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        34,
+        35,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

@@ -38,6 +38,7 @@ shadow-ssh = { path = "../shadow-ssh" }
 shadow-config = { path = "../shadow-config" }
 shadow-memory = { path = "../shadow-memory" }
 shadow-frontmatter = { path = "../shadow-frontmatter" }
+shadow-instructions = { path = "../shadow-instructions" }
 
 [lints]
 workspace = true

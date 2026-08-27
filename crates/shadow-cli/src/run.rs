@@ -1344,6 +1344,16 @@ pub(crate) fn apply_project_instructions_with_globals(
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
+    // Lazy module-level instruction channel (contract 172): armed ONLY for
+    // trusted projects — an untrusted project never gets a tracker, so no
+    // instruction file below the cwd is ever read or injected through the
+    // lazy channel (zero reads, zero injections, the absolute rule; the
+    // same trust gate the eager chain rides).
+    if trusted {
+        agent.enable_lazy_instructions(Arc::new(std::sync::Mutex::new(
+            shadow_instructions::LazyTracker::default(),
+        )));
+    }
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
     let (skills, skill_warnings) =

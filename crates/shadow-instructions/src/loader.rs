@@ -367,8 +367,10 @@ fn collect_global(
 /// only `AGENTS.md` is collected — the sibling would inject the same
 /// guidance twice (claude-code compatibility semantics). `.shadow/AGENTS.md`
 /// lives in its own subdirectory, so it is collected independently of
-/// either sibling file.
-fn directory_docs(dir: &Path) -> Vec<PathBuf> {
+/// either sibling file. The lazy channel (contract 172) collects with the
+/// same selector so the two layers can never disagree on what a directory
+/// contributes.
+pub(crate) fn directory_docs(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     if let Some(path) =
         exact_named_file(dir, "AGENTS.md").or_else(|| exact_named_file(dir, "CLAUDE.md"))

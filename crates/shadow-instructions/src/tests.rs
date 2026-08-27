@@ -470,3 +470,145 @@ fn test_chain_aggregate_cap_rejected() {
         .expect("under-cap chain accepted");
     assert_eq!(set.docs().len(), 5);
 }
+
+// --- contract 172: lazy module-level instruction channel ---
+
+#[test]
+fn test_directory_chain_collected_per_level() {
+    // Two levels below the cwd each carry an instruction file; the read hit
+    // sits at the deeper level. Collection walks from the file's parent UP
+    // to (excluding) the cwd, so the near-cwd file's message lands FIRST
+    // (outer before inner — contract 172 chain order).
+    let (root, _guard) = temp_root();
+    write(&root, "crates/demo/AGENTS.md", "crate-level guidance\n");
+    write(&root, "crates/demo/src/AGENTS.md", "src-level guidance\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("crates/demo/src/lib.rs"));
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 2, "both levels contribute: {docs:?}");
+    assert!(
+        docs[0].path.ends_with("crates/demo/AGENTS.md"),
+        "near-cwd level first: {:?}",
+        docs[0].path
+    );
+    assert!(
+        docs[1].path.ends_with("crates/demo/src/AGENTS.md"),
+        "deeper level second: {:?}",
+        docs[1].path
+    );
+    assert_eq!(docs[0].content, "crate-level guidance\n");
+    assert_eq!(docs[1].content, "src-level guidance\n");
+}
+
+#[test]
+fn test_lazy_same_dir_agents_md_preferred() {
+    // Same-directory mutual exclusion rides the SAME selector as the eager
+    // chain (159): AGENTS.md wins, the CLAUDE.md sibling never injects.
+    let (root, _guard) = temp_root();
+    write(&root, "mod/AGENTS.md", "agents body\n");
+    write(&root, "mod/CLAUDE.md", "claude sibling body\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("mod/lib.rs"));
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 1, "only the winner injects: {docs:?}");
+    assert!(docs[0].path.ends_with("mod/AGENTS.md"));
+    assert_eq!(docs[0].content, "agents body\n");
+}
+
+#[test]
+fn test_oversized_file_skipped_with_warning() {
+    // A real over-cap file on disk (256KiB + 1): skipped without failing
+    // collection, the denial names the path, and the sibling file at the
+    // same level still injects.
+    let (root, _guard) = temp_root();
+    write(&root, "big/AGENTS.md", &"x".repeat(MAX_DOC_BYTES + 1));
+    write(&root, "big/.shadow/AGENTS.md", "small sibling\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("big/lib.rs"));
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 1, "only the sibling injects: {docs:?}");
+    assert!(docs[0].path.ends_with(".shadow/AGENTS.md"));
+    let denials = tracker.denials();
+    assert_eq!(denials.len(), 1, "one skip recorded: {denials:?}");
+    assert!(
+        denials[0].contains("big"),
+        "denial names the path: {}",
+        denials[0]
+    );
+    assert!(
+        denials[0].contains("cap"),
+        "denial names the reason: {}",
+        denials[0]
+    );
+}
+
+#[test]
+fn test_unreadable_file_skipped_not_fatal() {
+    // A chain file that VANISHES between the read trigger and collection
+    // (the contract's real-filesystem shape: tempdir unlink, no mock
+    // interception). The vanished file injects nothing and collection never
+    // fails; the surviving levels of the chain inject as usual.
+    let (root, _guard) = temp_root();
+    write(&root, "chain/mid/AGENTS.md", "will vanish\n");
+    write(&root, "chain/mid/deep/AGENTS.md", "deep survives\n");
+    let cwd = root.clone();
+    let mut tracker = crate::LazyTracker::default();
+    tracker.trigger(cwd.join("chain/mid/deep/lib.rs"));
+    std::fs::remove_file(root.join("chain/mid/AGENTS.md")).expect("unlink between arms");
+    let docs = tracker.collect(&cwd);
+    assert_eq!(
+        docs.len(),
+        1,
+        "only the surviving deep file injects: {docs:?}"
+    );
+    assert!(
+        docs[0].path.ends_with("chain/mid/deep/AGENTS.md"),
+        "the deep file injects normally"
+    );
+    // The channel stays healthy after the skip: a later trigger over the
+    // same tree (with the vanished file replaced) collects normally.
+    write(&root, "chain/mid/AGENTS.md", "restored\n");
+    tracker.trigger(cwd.join("chain/mid/deep/other.rs"));
+    let docs = tracker.collect(&cwd);
+    assert_eq!(docs.len(), 1, "the restored file injects: {docs:?}");
+    assert!(docs[0].path.ends_with("chain/mid/AGENTS.md"));
+}
+
+#[test]
+fn test_should_trigger_strict_subdirectory_only() {
+    // The trigger gate: strict subdirectories of the cwd arm the channel;
+    // the cwd itself and outside paths never do (the cwd level belongs to
+    // the eager chain, contract 159).
+    let (root, _guard) = temp_root();
+    let cwd = root.clone();
+    assert!(crate::LazyTracker::should_trigger(
+        &cwd,
+        &cwd.join("sub/file.rs")
+    ));
+    assert!(!crate::LazyTracker::should_trigger(
+        &cwd,
+        &cwd.join("file.rs")
+    ));
+    assert!(!crate::LazyTracker::should_trigger(
+        &cwd,
+        std::path::Path::new("/elsewhere/file.rs")
+    ));
+}
+
+#[test]
+fn test_reminder_message_form() {
+    // The injected body is the CC form verbatim: reminder open, absolute
+    // path, blank-line separator, full text, reminder close.
+    let doc = crate::LazyDoc {
+        path: std::path::PathBuf::from("/abs/mod/AGENTS.md"),
+        content: "body".to_owned(),
+    };
+    let message = crate::LazyTracker::reminder_message(&doc);
+    assert_eq!(
+        message,
+        "<system-reminder>\nContents of /abs/mod/AGENTS.md:\n\nbody\n</system-reminder>"
+    );
+}

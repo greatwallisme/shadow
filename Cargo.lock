@@ -3131,6 +3131,7 @@ dependencies = [
  "shadow-config",
  "shadow-execpolicy",
  "shadow-frontmatter",
+ "shadow-instructions",
  "shadow-memory",
  "shadow-protocol",
  "shadow-provider",
