@@ -14,12 +14,14 @@ pub mod error;
 pub mod protocol;
 pub mod tool;
 pub mod transport;
+pub mod wiring;
 
 pub use client::{McpClient, McpServerConfig, TransportKind};
 pub use error::{McpError, McpErrorKind};
 pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
 pub use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
 pub use tool::{McpTool, register_mcp_tools, sanitize_for_context};
+pub use wiring::{McpWiringServer, McpWiringWarning, wire_mcp_servers};
 
 #[cfg(test)]
 mod tests;

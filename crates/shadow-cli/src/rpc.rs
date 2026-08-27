@@ -71,6 +71,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
     // `run` / interactive): web_search enters the table only with a
     // resolved provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract 161: declared MCP servers connect here (same order and
+    // degradation semantics as `run` / interactive).
+    crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     let registry = Arc::new(registry);
     let limits = match shadow_config::resolve_session_limits(
         provider.capability().context_window,

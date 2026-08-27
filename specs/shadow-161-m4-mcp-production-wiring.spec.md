@@ -20,21 +20,37 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
 ## 已定决策
 
 - 配置键族：[mcp.servers.<name>] 两形二选一——stdio 形 command(+args 数组+
-  env 表)、remote 形 url（http 或 sse scheme 自动选传输）；同段混写两类键
-  启动报分类错误；未配置任何 server 时整面缺席零开销
+  env 数组)、remote 形 url（http/https 走 streamable HTTP，sse 走 SSE scheme
+  自动选传输）；同段混写两类键启动报分类错误；未配置任何 server 时整面
+  缺席零开销。[161 修订] env 为 "KEY=VALUE" 字符串数组而非表：合约 047
+  冻结的全表键小写归一会把表形 env 的变量名（如 NODE_OPTIONS）破坏成小写，
+  数组元素是值不受归一影响；解析产物 McpServerDeclaration 落 shadow-config
+  （单源），shadow-mcp 侧 McpWiringServer 为最小消费面，转换函数落 cli
+  （resolve_mcp_servers，依赖方向 config←mcp 禁止反向）
 <!-- lint-ack: decision-coverage — 由双形态与降级场景覆盖 -->
-- 装配点唯一：registry 构建助手（run/interactive/rpc 三入口共享的单点，156
-  的 builtin_registry_for 同处扩展）在 builtin 注册后逐 server 连接——
-  initialize → tools/list → register_mcp_tools 注入，工具名沿用库内既定命名
-  规则（返回值清单即注册结果），不自造第二套前缀
-- 失败语义：单 server 连接或枚举失败=启动警告一条（含 server 名与错误类）
-  并跳过该 server，其余 server 与主流程照常；全部失败亦不阻断会话建立
+- 装配点唯一：registry 构建助手（run/interactive/rpc 三入口共享的单点
+  wire_mcp_into_registry，156 的 register_web_tools 同处扩展）在 builtin 与
+  web 工具注册后逐 server 连接——initialize → tools/list →
+  register_mcp_tools 注入，工具名沿用库内既定命名规则（返回值清单即注册
+  结果），不自造第二套前缀；每 server 单连接：握手成功的 client 即工具
+  共享连接，禁止二次 dial（会 spawn 重复 stdio 子进程并孤儿化握手连接）
+- 失败语义：单 server 连接或枚举失败=启动警告一条（含 server 名与错误类
+  transport/protocol/handshake）并跳过该 server，其余 server 与主流程照常；
+  全部失败亦不阻断会话建立；配置解析错误（混写形/坏 scheme/坏超时）在装配
+  点分类报告后同样不中断会话（降级非中止）
 - 信任与安全分级：trusted=true 时工具输出直通；false（默认）时输出经
   shadow-sanitize 边界清洗（033 mcp-data 面，库内 sanitize_for_context 单源）；
   工具并发安全默认 false（串行）、审批随 permissions.mode 既有语义
+  （012 McpTool 的 Ask 直拒为库内既有公开语义，接线不重构；153 的
+  park-on-gate 升级属 McpTool 自身后续演进面）
 <!-- lint-ack: observable-decision-coverage — 由不可信输出边界清洗场景覆盖 -->
-- 连接超时 [mcp] connect_timeout_secs 默认 10（严格正整数）；调用超时取
-  ToolContext.timeout 既有链
+- 连接超时 connect_timeout_secs（[mcp.servers.<name>] 段内）默认 10（严格
+  正整数），同时封顶握手与后续工具调用；调用超时取 ToolContext.timeout
+  既有链
+- [161 修订] 安全键面：mcp.servers.<name>.env 的凭证形叶名（token/api_key
+  等 SENSITIVE_KEYS 单源）随既有 SecurityKeyPolicy 在项目层自动剥离并记
+  violation（数组整体存续、元素键名不参与分类——数组元素是值）；command/
+  args/url 非安全键，项目层可声明
 - 测试纪律：stdio 形以仓库自带 shadow-mcp-mock 演示二进制为真实子进程夹具，
   remote 形以本地 TcpListener mock 回放握手与工具响应；CI 零外网
 
@@ -43,7 +59,9 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
 ### 允许修改
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/interactive.rs
-- crates/shadow-core/src/tooling/mod.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/lib.rs（SAMPLE_CONFIG 样例段，字节镜像守卫同步）
+- crates/shadow-cli/Cargo.toml（新增 shadow-mcp 依赖，156 先例）
 - crates/shadow-config/src/lib.rs
 - crates/shadow-mcp/src/**
 - shadow.toml.example

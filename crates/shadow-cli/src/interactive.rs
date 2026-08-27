@@ -263,6 +263,9 @@ async fn build_agent(
     // `run` / rpc): web_search enters the table only with a resolved
     // provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract 161: declared MCP servers connect here (same order and
+    // degradation semantics as `run` / rpc).
+    crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).

@@ -1,0 +1,346 @@
+//! Integration tests: production MCP wiring (contract 161) — declared
+//! servers connect through the shared assembly face, failures degrade a
+//! single server, untrusted output rides the contract-033 boundary, and a
+//! failed end-to-end call flows through the registry into the session's
+//! tool path.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use shadow_core::tooling::builtin_registry;
+use shadow_core::tools::{PermissionGate, ToolContext};
+use shadow_execpolicy::{Decision, PermissionKind};
+use shadow_mcp::{McpWiringServer, wire_mcp_servers};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A permission gate whose verdict every call inherits.
+#[derive(Debug)]
+struct FixedGate(Decision);
+
+impl PermissionGate for FixedGate {
+    fn evaluate(&self, _command: &str) -> shadow_execpolicy::PermissionVerdict {
+        shadow_execpolicy::PermissionVerdict {
+            decision: self.0,
+            kind: PermissionKind::Command,
+        }
+    }
+}
+
+/// The mock stdio server binary from this crate.
+fn mock_exe() -> String {
+    env!("CARGO_BIN_EXE_shadow-mcp-mock").to_owned()
+}
+
+/// A stdio wiring server over the mock binary.
+fn mock_server(name: &str, trusted: bool) -> McpWiringServer {
+    McpWiringServer::stdio(
+        name,
+        vec![mock_exe()],
+        Vec::new(),
+        trusted,
+        Duration::from_secs(10),
+    )
+}
+
+/// Serves one streamable-HTTP request/response exchange, then closes.
+/// Replies to `initialize`, `tools/list` and `tools/call` with the same
+/// shapes the stdio mock produces.
+async fn serve_one_http_exchange(listener: &TcpListener) -> std::io::Result<()> {
+    let (mut socket, _) = listener.accept().await?;
+    let request = read_http_head_and_body(&mut socket).await;
+    // Echo the request's JSON-RPC id so the client matches the response.
+    let id = request
+        .rsplit("\r\n\r\n")
+        .next()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .and_then(|frame| frame.get("id").cloned())
+        .unwrap_or(json!(0));
+    let body = if request.contains("initialize") {
+        json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "mock-http", "version": "1.0" }
+            }
+        })
+    } else if request.contains("tools/list") {
+        json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": { "tools": [{
+                "name": "echo_tool",
+                "description": "Echo the message argument",
+                "inputSchema": { "type": "object" }
+            }] }
+        })
+    } else {
+        // tools/call (or anything else): echo the mock's reply shape.
+        json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": { "content": [{ "type": "text", "text": "hello from remote" }] }
+        })
+    };
+    let payload = body.to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    socket.write_all(response.as_bytes()).await?;
+    let _ = socket.shutdown().await;
+    Ok(())
+}
+
+/// Reads one HTTP request (head plus Content-Length body) off the socket.
+async fn read_http_head_and_body(socket: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = socket.read(&mut chunk).await.expect("reads");
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(header_end) = text.find("\r\n\r\n") {
+            let length = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let total = header_end + 4 + length;
+            if buf.len() >= total {
+                return text.to_string();
+            }
+        }
+        if n == 0 {
+            return text.to_string();
+        }
+    }
+}
+
+/// Rule: config-wiring — a stdio server configured to the real mock binary
+/// appears in the registry with its tools enumerable.
+#[tokio::test]
+async fn test_mcp_stdio_server_tools_registered() {
+    let mut registry = builtin_registry();
+    let builtin_len = registry.len();
+    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+    assert!(
+        registry.get("echo_tool").is_some(),
+        "the mock's tool registers under its advertised name"
+    );
+    assert_eq!(registry.len(), builtin_len + 1, "exactly one tool added");
+    let definition = registry.get("echo_tool").expect("tool").definition();
+    assert_eq!(definition.description, "Echo the message argument");
+    assert!(
+        registry.names().position(|n| n == "echo_tool").unwrap_or(0) >= builtin_len,
+        "MCP tools register after the built-ins"
+    );
+}
+
+/// Rule: orphan-closure — `register_mcp_tools` and `McpClient` have real
+/// production call sites (the P-01 exclusion standard, mechanized): the
+/// wiring face is a production caller in a non-test file of this crate.
+#[test]
+fn test_mcp_register_has_production_caller_structural() {
+    let wiring = format!("{}/src/wiring.rs", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&wiring).expect("wiring source readable");
+    let production = source
+        .split("\n#[cfg(test)]\n")
+        .next()
+        .unwrap_or(&source)
+        .to_owned();
+    assert!(
+        production.contains("register_mcp_tools("),
+        "wiring.rs calls register_mcp_tools in production code"
+    );
+    assert!(
+        production.contains("McpClient::connect("),
+        "wiring.rs calls McpClient::connect in production code"
+    );
+    // The CLI assembly face routes every entry point through the wiring.
+    let cli_run = format!("{}/../shadow-cli/src/run.rs", env!("CARGO_MANIFEST_DIR"));
+    let run_source = std::fs::read_to_string(&cli_run).expect("run.rs readable");
+    let run_production = run_source
+        .split("\n#[cfg(test)]\n")
+        .next()
+        .unwrap_or(&run_source);
+    assert!(
+        run_production.contains("wire_mcp_into_registry("),
+        "the CLI assembly face invokes the MCP wiring"
+    );
+}
+
+/// Rule: orphan-closure — the full chain: a model-issued call reaches the
+/// mock over the wire and the mock's reply lands in the tool output (both
+/// the enumeration and the invocation ride the wired registry).
+#[tokio::test]
+async fn test_mcp_end_to_end_tool_invocation() {
+    let mut registry = builtin_registry();
+    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+    let tool = registry.get("echo_tool").expect("registered");
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let output = tool
+        .run(&context, json!({ "message": "wire" }))
+        .await
+        .expect("call succeeds");
+    assert_eq!(output.text, "hello wire", "the mock's reply lands verbatim");
+}
+
+/// Rule: config-wiring — a server whose command does not exist degrades
+/// that server only: one warning naming server and error class, the other
+/// server's tools register, and wiring returns normally.
+#[tokio::test]
+async fn test_mcp_single_server_failure_degrades() {
+    let mut registry = builtin_registry();
+    let dead = McpWiringServer::stdio(
+        "dead-server",
+        vec!["/nonexistent/shadow-mcp-mock-nowhere".to_owned()],
+        Vec::new(),
+        false,
+        Duration::from_secs(10),
+    );
+    let warnings = wire_mcp_servers(&mut registry, &[dead, mock_server("alive", true)]).await;
+    assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+    assert_eq!(warnings[0].server, "dead-server");
+    assert_eq!(
+        warnings[0].kind, "transport",
+        "a spawn failure is transport-class"
+    );
+    assert!(
+        warnings[0].message.contains("dead-server") || warnings[0].message.contains("spawn"),
+        "the warning carries diagnostics: {}",
+        warnings[0].message
+    );
+    assert!(
+        registry.get("echo_tool").is_some(),
+        "the surviving server's tools register"
+    );
+}
+
+/// Rule: config-wiring — a handshake that never completes within
+/// `connect_timeout` is a classified timeout: one warning, registry intact.
+#[tokio::test]
+async fn test_mcp_connect_timeout_classified() {
+    // A listener that accepts but never answers: the handshake hangs until
+    // the wiring timeout fires.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accepts");
+        // Hold the connection open without ever responding.
+        let mut sink = [0u8; 64];
+        while socket.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+    });
+    let mut registry = builtin_registry();
+    let slow = McpWiringServer::remote(
+        "slow-server",
+        format!("http://{addr}/mcp"),
+        false,
+        Duration::from_millis(300),
+    );
+    let warnings = wire_mcp_servers(&mut registry, &[slow]).await;
+    assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
+    assert_eq!(warnings[0].server, "slow-server");
+    assert_eq!(warnings[0].kind, "transport", "timeout is transport-class");
+    assert!(
+        warnings[0].message.contains("timed out"),
+        "the warning names the timeout: {}",
+        warnings[0].message
+    );
+    assert!(
+        registry.get("echo_tool").is_none(),
+        "nothing registered from the failed server"
+    );
+}
+
+/// Rule: call-path — untrusted server output is sanitized and wrapped in
+/// the contract-033 data boundary before entering the tool output.
+#[tokio::test]
+async fn test_mcp_untrusted_output_sanitized_boundary() {
+    let mut registry = builtin_registry();
+    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", false)]).await;
+    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+    let tool = registry.get("echo_tool").expect("registered");
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    // The mock echoes `hello <message>`; an invisible-directional-mark
+    // payload exercises the contract-033 strip.
+    let injection = "\u{202E}gnitces\u{202C}";
+    let output = tool
+        .run(&context, json!({ "message": injection }))
+        .await
+        .expect("call succeeds");
+    assert!(
+        output.text.contains(shadow_mcp::DATA_BOUNDARY),
+        "untrusted output rides the data boundary: {:?}",
+        output.text
+    );
+    assert!(
+        !output.text.contains('\u{202E}'),
+        "the invisible mark is stripped: {:?}",
+        output.text
+    );
+}
+
+/// Rule: call-path — a wired MCP tool call goes through the permission
+/// gate; an ask verdict blocks the call before any server request (the
+/// headless ask semantics: no gate means deny).
+#[tokio::test]
+async fn test_mcp_tool_call_permission_gated() {
+    let mut registry = builtin_registry();
+    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+    let tool = registry.get("echo_tool").expect("registered");
+    let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    context.permission = Some(Arc::new(FixedGate(Decision::Deny)));
+    let error = tool
+        .run(&context, json!({ "message": "x" }))
+        .await
+        .expect_err("a deny verdict blocks the call");
+    assert!(
+        matches!(
+            error,
+            shadow_core::tools::ToolError::PermissionRequired { .. }
+        ),
+        "the call fails through the permission pipeline, not execution: {error:?}"
+    );
+}
+
+/// Drives the remote (streamable HTTP) form end to end over a real local
+/// listener: enumeration and invocation both land in the registry.
+#[tokio::test]
+async fn test_mcp_remote_http_form_wires() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    // One POST per exchange: initialize, notifications/initialized,
+    // tools/list during wiring, then tools/call per invocation. Serve until
+    // the listener dies at test end.
+    tokio::spawn(serve_exchanges(listener));
+    let mut registry = builtin_registry();
+    let remote = McpWiringServer::remote(
+        "remote-mock",
+        format!("http://{addr}/mcp"),
+        true,
+        Duration::from_secs(10),
+    );
+    let warnings = wire_mcp_servers(&mut registry, &[remote]).await;
+    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+    let tool = registry.get("echo_tool").expect("remote tool registers");
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let output = tool
+        .run(&context, json!({ "message": "remote" }))
+        .await
+        .expect("call succeeds");
+    assert_eq!(output.text, "hello from remote");
+}
+
+/// Serves request/response exchanges until the listener dies, mirroring
+/// the stdio mock.
+async fn serve_exchanges(listener: TcpListener) {
+    while serve_one_http_exchange(&listener).await.is_ok() {}
+}

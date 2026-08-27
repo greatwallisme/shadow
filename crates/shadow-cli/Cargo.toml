@@ -34,6 +34,10 @@ shadow-provider = { path = "../shadow-provider" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-config = { path = "../shadow-config" }
+# Contract 161: the MCP wiring face — entry points convert resolved
+# `[mcp.servers]` config into `shadow-mcp` wiring servers and register
+# their tools through the shared registry assembly.
+shadow-mcp = { path = "../shadow-mcp" }
 # Contract 159: the AGENTS.md chain discovery feeds the composed system
 # prompt's <project-context> layer from the shared CLI assembly helper.
 shadow-instructions = { path = "../shadow-instructions" }

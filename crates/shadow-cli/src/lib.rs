@@ -457,6 +457,23 @@ enabled = false
 # extract_max_turns = 5            # 抽取子代理的回合帽（正整数）
 # extract_drain_timeout_secs = 60  # 退出前等待在飞抽取收尾的上限秒数（正整数）
 # auto_dream_on_exit = false       # 会话退出时自动跑一次 /dream 四阶段收敛
+
+# ---- MCP 服务器（合约 161：把外部 MCP 服务器的工具接进会话工具表）----
+# 每个 [mcp.servers.<name>] 段声明一台服务器，两形二选一：
+#   stdio 形：command（必填）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
+#   remote 形：url（必填），scheme 选传输 —— http(s):// 走 streamable HTTP，
+#              sse:// 走 SSE
+# 可选键：trusted = true 时工具输出直通（默认 false，输出经数据边界清洗）；
+#         connect_timeout_secs = 10（默认 10，严格正整数，握手超时上限）
+# 单台服务器连接失败只产生一条启动警告，不影响其余服务器与会话建立。
+# [mcp.servers.docs]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+# env = ["NODE_ENV=production"]
+# [mcp.servers.remote]
+# url = "http://127.0.0.1:8080/mcp"
+# trusted = false
+# connect_timeout_secs = 10
 "#;
 
 /// Prints the effective redacted configuration, or with `--init` writes the

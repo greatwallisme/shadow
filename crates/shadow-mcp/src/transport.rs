@@ -63,13 +63,30 @@ impl StdioTransport {
     /// Returns a transport error when the process cannot be spawned or its
     /// stdio pipes are unavailable.
     pub fn spawn(server: &str, argv: &[String]) -> Result<Self, McpError> {
+        Self::spawn_with_env(server, argv, &[])
+    }
+
+    /// Spawns `argv` with extra child-process environment variables on top
+    /// of the inherited environment (contract 161 `[mcp.servers.<name>]
+    /// env`). Inherited variables keep their values; a configured name
+    /// overrides.
+    ///
+    /// # Errors
+    ///
+    /// Same failure surface as [`spawn`](Self::spawn).
+    pub fn spawn_with_env(
+        server: &str,
+        argv: &[String],
+        env: &[(String, String)],
+    ) -> Result<Self, McpError> {
         let Some((program, program_args)) = argv.split_first() else {
             return Err(McpError::Transport {
                 server: server.to_owned(),
                 message: "stdio server command array is empty".to_owned(),
             });
         };
-        let mut child = tokio::process::Command::new(program)
+        let mut command = tokio::process::Command::new(program);
+        command
             .args(program_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -77,12 +94,14 @@ impl StdioTransport {
             // The server process must never outlive the client: dropping the
             // transport kills the child even when it ignores stdin EOF
             // (contract 078, same discipline as the hooks runner).
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| McpError::Transport {
-                server: server.to_owned(),
-                message: format!("spawn failed: {e}"),
-            })?;
+            .kill_on_drop(true);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("spawn failed: {e}"),
+        })?;
         let stdin = child.stdin.take().ok_or_else(|| McpError::Transport {
             server: server.to_owned(),
             message: "stdin pipe unavailable".to_owned(),

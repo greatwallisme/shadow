@@ -3060,6 +3060,7 @@ dependencies = [
  "shadow-core",
  "shadow-execpolicy",
  "shadow-instructions",
+ "shadow-mcp",
  "shadow-memory",
  "shadow-protocol",
  "shadow-provider",

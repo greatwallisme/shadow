@@ -708,6 +708,68 @@ pub(crate) fn resolve_web_search(
     }
 }
 
+/// Resolves the `[mcp.servers]` section into wiring servers (contract 161):
+/// the single conversion face over `shadow-config`'s resolver. `Err` is a
+/// startup FAILURE naming the offending server (the same contract-048
+/// discipline as `resolve_web_search` — a misdeclared server must not
+/// silently degrade to a no-MCP session).
+pub(crate) fn resolve_mcp_servers(
+    config: Option<&shadow_config::Config>,
+) -> Result<Vec<shadow_mcp::McpWiringServer>, String> {
+    let entries = shadow_config::mcp_servers_from_config(config)
+        .map_err(|error| format!("shadow: mcp config error — {error}"))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let timeout = std::time::Duration::from_secs(entry.connect_timeout_secs);
+            match entry.declaration {
+                shadow_config::McpServerDeclaration::Stdio { argv, env } => {
+                    shadow_mcp::McpWiringServer::stdio(
+                        entry.name,
+                        argv,
+                        env.into_iter().collect(),
+                        entry.trusted,
+                        timeout,
+                    )
+                }
+                shadow_config::McpServerDeclaration::Remote { url } => {
+                    shadow_mcp::McpWiringServer::remote(entry.name, url, entry.trusted, timeout)
+                }
+            }
+        })
+        .collect())
+}
+
+/// Connects declared MCP servers and injects their tools into the registry
+/// (contract 161), the single wiring point the three entry points share.
+/// Per-server failures degrade that server only: one warning line to
+/// stderr, the rest of the registry and the session build as usual.
+pub(crate) async fn wire_mcp_into_registry(
+    registry: &mut shadow_core::tools::ToolRegistry,
+    config: Option<&shadow_config::Config>,
+) {
+    let servers = match resolve_mcp_servers(config) {
+        Ok(servers) => servers,
+        Err(error) => {
+            // A misdeclared server is a config error, not a silent skip;
+            // the session keeps building (degradation, not abort), but the
+            // user must see why no MCP tools are present.
+            err_out(error);
+            return;
+        }
+    };
+    if servers.is_empty() {
+        return;
+    }
+    let warnings = shadow_mcp::wire_mcp_servers(registry, &servers).await;
+    for warning in warnings {
+        err_out(format!(
+            "shadow: warning: mcp server `{}` failed ({}): {}",
+            warning.server, warning.kind, warning.message
+        ));
+    }
+}
+
 /// This is the one CLI assembly factory — `run` and `rpc` both route
 /// through it so the two entry points cannot drift. The web-search target
 /// arrives pre-resolved (see [`resolve_web_search`]): the factory attaches,
@@ -1463,6 +1525,10 @@ pub async fn run(
     // Contract-156 registration rides the resolved context: web_search is
     // only in the table when the entry point resolved a provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
+    // Contract 161: declared MCP servers connect here, after the built-ins
+    // (registration order 内建 → 扩展 → MCP); per-server failures degrade
+    // that server only.
+    wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent
@@ -2549,6 +2615,47 @@ mod tests {
             matches!(&last.kind, EventKind::Error { .. }),
             "the session ends with a terminal event, not a dangling prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_wiring_degrades_in_production_assembly() {
+        // Contract 161 at the CLI assembly face: one declared server whose
+        // command does not exist degrades to a warning (captured via the
+        // err_out channel's exit-code-free path — the registry keeps every
+        // built-in, the assembly returns, no panic), while the absent-config
+        // face performs zero wiring at all.
+        let mut registry = builtin_registry();
+        let before = registry.len();
+        let config = mcp_config_with_dead_server();
+        super::wire_mcp_into_registry(&mut registry, Some(&config)).await;
+        assert_eq!(
+            registry.len(),
+            before,
+            "the failed server registers nothing; the built-ins are intact"
+        );
+        // Absent config: the zero-surface face (no connections attempted).
+        let mut registry = builtin_registry();
+        super::wire_mcp_into_registry(&mut registry, None).await;
+        assert_eq!(registry.len(), before, "no config, no wiring");
+    }
+
+    /// A project-layer config declaring one stdio server whose command
+    /// cannot spawn. `command` is not a security key, so the project layer
+    /// may declare it (contract 161 decision: server declarations ride the
+    /// project config; only the `env` credential leaves are stripped).
+    fn mcp_config_with_dead_server() -> shadow_config::Config {
+        let dir = std::env::temp_dir().join(format!("shadow-cli-mcp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-dead-cmd\"\n",
+        )
+        .expect("writes toml");
+        shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads")
     }
 
     #[test]

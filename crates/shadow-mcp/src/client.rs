@@ -33,6 +33,9 @@ pub struct McpServerConfig {
     pub kind: TransportKind,
     /// `stdio` server argv.
     pub command: Vec<String>,
+    /// Extra `stdio` child-process environment variables (contract 161);
+    /// inherited variables keep their values, configured names override.
+    pub env: Vec<(String, String)>,
     /// `http` / `sse` base URL.
     pub url: Option<String>,
     /// Whether the server is trusted (untrusted content is sanitized).
@@ -49,6 +52,7 @@ impl McpServerConfig {
             name: name.into(),
             kind: TransportKind::Stdio,
             command,
+            env: Vec::new(),
             url: None,
             trusted: true,
             timeout: Duration::from_secs(30),
@@ -62,6 +66,7 @@ impl McpServerConfig {
             name: name.into(),
             kind,
             command: Vec::new(),
+            env: Vec::new(),
             url: Some(url.into()),
             trusted: true,
             timeout: Duration::from_secs(30),
@@ -93,7 +98,11 @@ impl McpClient {
     pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
         let name = config.name.clone();
         let transport: Box<dyn JsonRpcTransport> = match config.kind {
-            TransportKind::Stdio => Box::new(StdioTransport::spawn(&name, &config.command)?),
+            TransportKind::Stdio => Box::new(StdioTransport::spawn_with_env(
+                &name,
+                &config.command,
+                &config.env,
+            )?),
             TransportKind::StreamableHttp => {
                 let url = config.url.clone().ok_or_else(|| McpError::Transport {
                     server: name.clone(),

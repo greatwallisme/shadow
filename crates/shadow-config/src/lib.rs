@@ -1368,6 +1368,237 @@ fn resolve_web_base_url(config: &Config, section: &str) -> Result<Option<String>
     }
 }
 
+/// One resolved `[mcp.servers.<name>]` declaration (contract 161): the
+/// transport-agnostic shape the wiring face consumes. The `remote` form
+/// keeps its url so the consumer can pick the transport by scheme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerDeclaration {
+    /// A child process over stdin/stdout: `command` + `args` + `env`.
+    Stdio {
+        /// argv: `command` first, `args` appended.
+        argv: Vec<String>,
+        /// Extra child-process environment variables.
+        env: BTreeMap<String, String>,
+    },
+    /// A remote endpoint: `url` with an `http(s)` (streamable HTTP) or
+    /// `sse` scheme.
+    Remote {
+        /// The endpoint URL.
+        url: String,
+    },
+}
+
+impl McpServerDeclaration {
+    /// The classification used in startup diagnostics.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Remote { .. } => "remote",
+        }
+    }
+}
+
+/// One configured MCP server: the parsed declaration plus its per-server
+/// keys (contract 161).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerEntry {
+    /// The `[mcp.servers.<name>]` section name; surfaces in errors and
+    /// startup warnings.
+    pub name: String,
+    /// The transport declaration (stdio or remote).
+    pub declaration: McpServerDeclaration,
+    /// `trusted = true` passes tool output straight through; `false` (the
+    /// default) sanitizes it behind the contract-033 data boundary.
+    pub trusted: bool,
+    /// The handshake timeout in seconds; defaults to 10.
+    pub connect_timeout_secs: u64,
+}
+
+/// The default handshake timeout for one MCP server (contract 161).
+pub const MCP_DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Resolves the `[mcp.servers]` section into declared servers, in config
+/// table order (contract 161). `Ok(vec![])` — nothing connects — when the
+/// section is absent. Each server MUST declare exactly one form: a `command`
+/// (stdio) or a `url` (remote); declaring both, or keys from both forms
+/// mixed in one section, is a classified error naming the server and the
+/// offending keys. `url` scheme picks the remote transport: `http://` /
+/// `https://` stream over streamable HTTP, `sse://` over SSE; any other
+/// scheme is a classified error. `connect_timeout_secs` must be a strictly
+/// positive integer.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the server and offending key on: a non-table
+/// section, a non-string `command` element, a mixed-form or both-forms
+/// section, a missing url, an unsupported url scheme, or a non-positive /
+/// non-integer `connect_timeout_secs`.
+pub fn mcp_servers_from_config(config: Option<&Config>) -> Result<Vec<McpServerEntry>, String> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let Some(servers) = config.get_table("mcp.servers") else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(servers.len());
+    for (name, value) in servers {
+        entries.push(McpServerEntry {
+            name: name.clone(),
+            declaration: resolve_mcp_declaration(name, value)?,
+            trusted: resolve_mcp_trusted(name, value)?,
+            connect_timeout_secs: resolve_mcp_connect_timeout(name, value)?,
+        });
+    }
+    Ok(entries)
+}
+
+/// Resolves one server's transport declaration: exactly one of the two
+/// forms must be present.
+fn resolve_mcp_declaration(
+    name: &str,
+    value: &toml::Value,
+) -> Result<McpServerDeclaration, String> {
+    let key_command = format!("mcp.servers.{name}.command");
+    let key_url = format!("mcp.servers.{name}.url");
+    let Some(table) = value.as_table() else {
+        return Err(format!(
+            "{key_command}: the `[mcp.servers.{name}]` section must be a table"
+        ));
+    };
+    let command = table.get("command");
+    let url = table.get("url");
+    match (command, url) {
+        (Some(cmd), None) => {
+            let mut argv = resolve_mcp_argv(name, cmd)?;
+            argv.extend(resolve_mcp_args(name, table)?);
+            let env = resolve_mcp_env(name, table)?;
+            Ok(McpServerDeclaration::Stdio { argv, env })
+        }
+        (None, Some(url_value)) => {
+            let url = url_value
+                .as_str()
+                .ok_or_else(|| format!("{key_url} must be a string, got `{url_value}`"))?;
+            if !(url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("sse://"))
+            {
+                return Err(format!(
+                    "{key_url} must use http://, https:// or sse:// scheme, got `{url}`"
+                ));
+            }
+            Ok(McpServerDeclaration::Remote {
+                url: url.to_owned(),
+            })
+        }
+        (Some(_), Some(_)) => Err(format!(
+            "mcp.servers.{name}: `command` and `url` are two different server forms; \
+             declare exactly one"
+        )),
+        (None, None) => Err(format!(
+            "mcp.servers.{name}: declare either `command` (stdio) or `url` (remote)"
+        )),
+    }
+}
+
+/// Resolves the stdio form's program name: `command` is the argv[0].
+fn resolve_mcp_argv(name: &str, command: &toml::Value) -> Result<Vec<String>, String> {
+    let key = format!("mcp.servers.{name}.command");
+    let program = command
+        .as_str()
+        .ok_or_else(|| format!("{key} must be a string, got `{command}`"))?;
+    if program.trim().is_empty() {
+        return Err(format!("{key} must not be blank"));
+    }
+    Ok(vec![program.to_owned()])
+}
+
+/// Reads one server's `args` array; absent is empty, non-string elements
+/// are classified errors.
+fn resolve_mcp_args(name: &str, table: &toml::Table) -> Result<Vec<String>, String> {
+    let key = format!("mcp.servers.{name}.args");
+    let Some(toml::Value::Array(items)) = table.get("args") else {
+        if table.contains_key("args") {
+            return Err(format!("{key} must be an array of strings"));
+        }
+        return Ok(Vec::new());
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key} must contain only strings, got `{item}`"))
+        })
+        .collect()
+}
+
+/// Reads one server's `env` as an array of `KEY=VALUE` strings; absent is
+/// empty. Array ELEMENTS are values, so the contract-047 key lowercasing
+/// never touches them — a variable name like `NODE_OPTIONS` keeps its case,
+/// which a `KEY = "value"` table could not (its keys are lowercased by the
+/// frozen contract-047 normalization). A malformed element is a classified
+/// error.
+fn resolve_mcp_env(name: &str, table: &toml::Table) -> Result<BTreeMap<String, String>, String> {
+    let key = format!("mcp.servers.{name}.env");
+    let Some(toml::Value::Array(items)) = table.get("env") else {
+        if table.contains_key("env") {
+            return Err(format!("{key} must be an array of \"KEY=VALUE\" strings"));
+        }
+        return Ok(BTreeMap::new());
+    };
+    let mut env = BTreeMap::new();
+    for item in items {
+        let Some(pair) = item.as_str() else {
+            return Err(format!(
+                "{key} must contain only \"KEY=VALUE\" strings, got `{item}`"
+            ));
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(format!(
+                "{key} entries must be \"KEY=VALUE\", got `{pair}` (no `=`)"
+            ));
+        };
+        if name.trim().is_empty() {
+            return Err(format!("{key} entries must name a variable, got `{pair}`"));
+        }
+        env.insert(name.to_owned(), value.to_owned());
+    }
+    Ok(env)
+}
+
+/// Reads `trusted` (default false) and rejects unknown types.
+fn resolve_mcp_trusted(name: &str, value: &toml::Value) -> Result<bool, String> {
+    let key = format!("mcp.servers.{name}.trusted");
+    let Some(table) = value.as_table() else {
+        return Ok(false);
+    };
+    match table.get("trusted") {
+        None => Ok(false),
+        Some(toml::Value::Boolean(trusted)) => Ok(*trusted),
+        Some(other) => Err(format!("{key} must be a boolean, got `{other}`")),
+    }
+}
+
+/// Reads `connect_timeout_secs` (default 10); must be a strictly positive
+/// integer (contract 161).
+fn resolve_mcp_connect_timeout(name: &str, value: &toml::Value) -> Result<u64, String> {
+    let key = format!("mcp.servers.{name}.connect_timeout_secs");
+    let Some(table) = value.as_table() else {
+        return Ok(MCP_DEFAULT_CONNECT_TIMEOUT_SECS);
+    };
+    match table.get("connect_timeout_secs") {
+        None => Ok(MCP_DEFAULT_CONNECT_TIMEOUT_SECS),
+        Some(toml::Value::Integer(secs)) if *secs > 0 => {
+            u64::try_from(*secs).map_err(|source| format!("{key} out of range: {source}"))
+        }
+        Some(toml::Value::Integer(secs)) => {
+            Err(format!("{key} must be a positive integer, got {secs}"))
+        }
+        Some(other) => Err(format!("{key} must be a positive integer, got `{other}`")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2402,6 +2633,169 @@ mod tests {
             .expect("configured");
         assert_eq!(resolved.provider, "bocha");
         assert_eq!(resolved.base_url, "https://api.bochaai.com/v1/web-search");
+    }
+
+    /// Builds a config whose project layer carries the given TOML.
+    fn mcp_config(toml_src: &str) -> super::Config {
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", toml_src);
+        loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads")
+    }
+
+    #[test]
+    fn test_mcp_server_config_two_forms_validated() {
+        // Contract 161: the stdio form resolves command/args/env; the remote
+        // form resolves the url and its scheme picks the transport; the two
+        // forms never mix. The env var name avoids the credential-leaf
+        // vocabulary (see the security-strip test below).
+        let config = mcp_config(
+            "[mcp.servers.demo]\ncommand = \"/bin/echo\"\nargs = [\"--x\", \"--y\"]\n\
+             env = [\"MOCK_FLAG=t\"]\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(servers.len(), 1, "one stdio server");
+        let demo = &servers[0];
+        assert_eq!(demo.name, "demo");
+        assert_eq!(
+            demo.declaration,
+            super::McpServerDeclaration::Stdio {
+                argv: vec!["/bin/echo".to_owned(), "--x".to_owned(), "--y".to_owned()],
+                env: BTreeMap::from([("MOCK_FLAG".to_owned(), "t".to_owned())]),
+            }
+        );
+        assert_eq!(
+            demo.connect_timeout_secs,
+            super::MCP_DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(demo.declaration.kind(), "stdio");
+
+        let config = mcp_config(
+            "[mcp.servers.local]\nurl = \"http://127.0.0.1:9/sse\"\ntrusted = true\n\
+             connect_timeout_secs = 3\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(
+            servers[0].declaration,
+            super::McpServerDeclaration::Remote {
+                url: "http://127.0.0.1:9/sse".to_owned()
+            }
+        );
+        assert!(servers[0].trusted, "trusted parses");
+        assert_eq!(servers[0].connect_timeout_secs, 3, "override applies");
+
+        // Mixed-form: both `command` and `url` in one section is a
+        // classified error naming the server and both keys.
+        let config = mcp_config("[mcp.servers.bad]\ncommand = \"x\"\nurl = \"http://h/\"\n");
+        let error = super::mcp_servers_from_config(Some(&config)).expect_err("mixed form rejects");
+        assert!(
+            error.contains("bad") && error.contains("command") && error.contains("url"),
+            "error names the server and both form keys: {error}"
+        );
+    }
+
+    #[test]
+    fn test_mcp_server_config_error_paths() {
+        // A malformed env element is a classified error.
+        for src in ["env = [\"NO_EQUALS\"]\n", "env = [\"=\"]\n", "env = 3\n"] {
+            let src = format!("[mcp.servers.e]\ncommand = \"x\"\n{src}");
+            let config = mcp_config(&src);
+            let error = super::mcp_servers_from_config(Some(&config)).expect_err("bad env rejects");
+            assert!(error.contains("env"), "error names the env key: {error}");
+        }
+        // Unknown url scheme.
+        let config = mcp_config("[mcp.servers.r]\nurl = \"ftp://h/x\"\n");
+        let error = super::mcp_servers_from_config(Some(&config)).expect_err("scheme rejects");
+        assert!(
+            error.contains("scheme"),
+            "error classifies the scheme: {error}"
+        );
+        // Neither form.
+        let config = mcp_config("[mcp.servers.empty]\ntrusted = true\n");
+        let error = super::mcp_servers_from_config(Some(&config)).expect_err("no form rejects");
+        assert!(error.contains("empty"), "error names the server: {error}");
+        // args with a non-string element.
+        let config = mcp_config("[mcp.servers.a]\ncommand = \"x\"\nargs = [1]\n");
+        let error =
+            super::mcp_servers_from_config(Some(&config)).expect_err("non-string arg rejects");
+        assert!(error.contains("args"), "error names args: {error}");
+        // Zero / negative / non-integer timeout.
+        for src in [
+            "connect_timeout_secs = 0\n",
+            "connect_timeout_secs = -1\n",
+            "connect_timeout_secs = \"ten\"\n",
+        ] {
+            let src = format!("[mcp.servers.t]\ncommand = \"x\"\n{src}");
+            let config = mcp_config(&src);
+            let error =
+                super::mcp_servers_from_config(Some(&config)).expect_err("bad timeout rejects");
+            assert!(
+                error.contains("connect_timeout_secs"),
+                "error names the timeout key: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_absent_config_zero_surface() {
+        // Contract 161: no config at all, a config without the section, and
+        // an empty section all resolve to an empty list — the wiring face
+        // then performs zero connection attempts.
+        assert!(
+            super::mcp_servers_from_config(None)
+                .expect("resolves")
+                .is_empty()
+        );
+        let config = mcp_config("[other]\nkey = 1\n");
+        assert!(
+            super::mcp_servers_from_config(Some(&config))
+                .expect("resolves")
+                .is_empty()
+        );
+        let config = mcp_config("[mcp.servers]\n");
+        assert!(
+            super::mcp_servers_from_config(Some(&config))
+                .expect("resolves")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_mcp_env_key_value_case_survives() {
+        // The env list can carry server credentials, so its key position
+        // (`mcp.servers.<name>.env`) still rides the security-key whitelist
+        // for structure: the whole `env` array survives or is stripped as a
+        // unit. The 047 lowercasing never touches array elements, so a
+        // credential pair spelled `API_TOKEN=...` keeps its case — the
+        // redaction of such secrets is the server process's environment,
+        // which never re-enters the merged config display.
+        let config = mcp_config(
+            "[mcp.servers.demo]\ncommand = \"x\"\nenv = [\"NODE_OPTIONS=--x\", \"TOKEN=secret\"]\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&config)).expect("resolves");
+        let super::McpServerDeclaration::Stdio { env, .. } = &servers[0].declaration else {
+            panic!("stdio form expected");
+        };
+        assert_eq!(
+            env.get("NODE_OPTIONS").map(String::as_str),
+            Some("--x"),
+            "the element case survives the 047 normalization"
+        );
+    }
+
+    #[test]
+    fn test_mcp_servers_section_not_a_table_rejects() {
+        // `mcp.servers.demo` holding a scalar is a classified error, not a
+        // silent skip.
+        let config = mcp_config("[mcp.servers]\ndemo = 3\n");
+        let error = super::mcp_servers_from_config(Some(&config)).expect_err("scalar rejects");
+        assert!(
+            error.contains("demo") && error.contains("table"),
+            "error classifies the non-table section: {error}"
+        );
     }
 
     #[test]
