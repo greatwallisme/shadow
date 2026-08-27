@@ -1257,6 +1257,7 @@ pub(crate) fn apply_memory_instructions(
         config,
         shadow_instructions::InstructionLoader::platform_global_dir(),
         &layer,
+        Some(crate::completion::global_skills_dir()),
     );
     let settings = memory_store.is_some().then_some(settings);
     Ok((memory_store, settings))
@@ -1296,6 +1297,7 @@ fn compose_session_prompt(
     user_instructions: &str,
     project_context: &str,
     memory: &str,
+    skills: &str,
 ) -> String {
     // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
     // grep tool's path handling), never to an empty tail line — the model
@@ -1310,7 +1312,7 @@ fn compose_session_prompt(
         user_instructions,
         project_context,
         memory,
-        skills: "",
+        skills,
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
     };
@@ -1328,20 +1330,57 @@ fn compose_session_prompt(
 /// directory so fixtures never read the operator's real global file. The
 /// memory layer text is the caller-resolved render (contract 160: the entry
 /// points resolve the store once and reuse it for the recaller); an empty
-/// string omits the section entirely.
+/// string omits the section entirely. The `skills_global_dir` feeds the
+/// skills listing discovery (contract 171); `None` skips global-skill
+/// collection entirely, keeping hermetic fixtures free of the operator's
+/// real global skills.
 pub(crate) fn apply_project_instructions_with_globals(
     agent: &mut AgentLoop,
     config: Option<&shadow_config::Config>,
     global_dir: Option<std::path::PathBuf>,
     memory_layer: &str,
+    skills_global_dir: Option<std::path::PathBuf>,
 ) {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
-    let prompt = compose_session_prompt(agent, &joined, &project_context, memory_layer);
+    let skills = skills_layer_or_warn(&agent.tool_context().cwd, skills_global_dir, trusted);
+    let prompt = compose_session_prompt(agent, &joined, &project_context, memory_layer, &skills);
     agent.set_system_prompt(prompt);
+}
+
+/// Renders the skills listing layer for one assembly (contract 171): the
+/// project tree plus the global directory, gated by project trust like
+/// every other project-content surface — an untrusted project reads
+/// neither source (zero read, zero inject). Only model-invocable skills
+/// enter the listing (`disable-model-invocation` hides a skill from the
+/// model, not from the user's slash menu). Parse errors are stderr
+/// warnings, never fatal — one corrupt SKILL.md must not cost the session
+/// its whole skills layer. Read ONCE here (snapshot discipline 158/171):
+/// mid-session disk changes reach the prompt next session.
+fn skills_layer_or_warn(
+    cwd: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
+    trusted: bool,
+) -> String {
+    if !trusted {
+        return String::new();
+    }
+    let Some(global_dir) = global_dir else {
+        return String::new();
+    };
+    let (skills, errors) = shadow_skills::SkillLoader::new(cwd, global_dir, trusted).discover();
+    for error in &errors {
+        err_out(format!("shadow: warning: skill skipped: {error}"));
+    }
+    let pairs: Vec<(&str, &str)> = skills
+        .iter()
+        .filter(|skill| skill.model_invocable())
+        .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+        .collect();
+    shadow_core::prompt::skill_listing_layer(&pairs)
 }
 
 /// Persists the terminal events of a failed turn, so the prompt already
@@ -1629,6 +1668,7 @@ mod tests {
             config,
             shadow_instructions::InstructionLoader::platform_global_dir(),
             "",
+            None,
         );
     }
 
@@ -4157,6 +4197,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4193,6 +4234,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let positions = [
@@ -4234,6 +4276,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4270,6 +4313,7 @@ mod tests {
             Some(&untrusted),
             Some(dir.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4287,6 +4331,7 @@ mod tests {
             None,
             Some(dir.join("global")),
             "",
+            None,
         );
         let bare_prompt = bare.context_manager().system_prompt().expect("bare set");
         assert_eq!(
@@ -4355,6 +4400,7 @@ mod tests {
             None,
             Some(bad_root.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(prompt.contains("# Shadow"), "baseline survives the failure");
@@ -4382,6 +4428,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
             "",
+            None,
         );
         let frozen = agent
             .context_manager()
@@ -4403,7 +4450,7 @@ mod tests {
 
         let layer = super::project_context_layer_or_warn(&dir, Some(dir.join("global")), true);
         assert!(layer.contains("v2 chain guidance"), "{layer}");
-        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "");
+        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "", "");
         assert!(
             !rebuilt.contains("v1 chain guidance") && rebuilt.contains("v2 chain guidance"),
             "recomposition carries only the new content"
@@ -4435,6 +4482,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             Some(dir.join("global")),
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         let root_pos = prompt
@@ -4463,6 +4511,7 @@ mod tests {
             Some(&trusted_config(&dir)),
             None,
             "",
+            None,
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
@@ -4531,6 +4580,267 @@ mod tests {
         assert!(
             production.contains(".discover()"),
             "the single production discovery call sits in the shared helper"
+        );
+    }
+
+    // --- shadow-171: skills listing model visibility ---
+
+    /// Writes one skill directory under `root/.shadow/skills/<name>/` with
+    /// the given frontmatter extras.
+    fn write_skill(root: &Path, name: &str, description: &str, extras: &str) {
+        write_tree_file(
+            root,
+            &format!(".shadow/skills/{name}/SKILL.md"),
+            &format!(
+                "---\nname: {name}\ndescription: {description}\n{extras}---\nBody of {name}.\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn test_skills_listing_injected_into_system_prompt() {
+        // Critical: two discovered skills render as `- name: description`
+        // lines inside <available_skills>, ordered after the memory layer
+        // and before the environment tail.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill for testing", "");
+        write_skill(&dir, "beta", "Beta skill for testing", "");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "MEMORY-INDEX-LINE",
+            Some(dir.join("no-global-skills")),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("<available_skills>\n- alpha: Alpha skill for testing\n- beta: Beta skill for testing\n"),
+            "both skills listed in discovery order: {prompt}"
+        );
+        let skills_pos = prompt.find("<available_skills>").expect("skills marker");
+        let memory_pos = prompt.find("MEMORY-INDEX-LINE").expect("memory layer");
+        let cwd_pos = prompt
+            .find("Current working directory: ")
+            .expect("env tail");
+        assert!(
+            memory_pos < skills_pos && skills_pos < cwd_pos,
+            "skills layer between memory and env tail"
+        );
+    }
+
+    #[test]
+    fn test_disable_model_invocation_excluded() {
+        // A skill with disable-model-invocation: true never enters the
+        // listing — its name must not appear anywhere in the prompt.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "visible", "Visible skill", "");
+        write_skill(
+            &dir,
+            "hidden",
+            "Hidden skill",
+            "disable-model-invocation: true\n",
+        );
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "",
+            Some(dir.join("no-global-skills")),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("- visible: Visible skill"),
+            "the invocable skill is listed: {prompt}"
+        );
+        assert!(
+            !prompt.contains("hidden"),
+            "the disabled skill's name never reaches the prompt: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_zero_skills_injected() {
+        // Untrusted project: zero read, zero inject — no skills section at
+        // all, even with skills on disk under both sources.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        write_skill(&dir.join("global-skills"), "global-one", "Global skill", "");
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads untrusted config");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&untrusted),
+            None,
+            "",
+            Some(dir.join("global-skills")),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            !prompt.contains("<available_skills>"),
+            "untrusted: no skills section: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Alpha skill") && !prompt.contains("Global skill"),
+            "no skill description from either source: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_corrupt_skill_skipped_with_warning() {
+        // A corrupt SKILL.md (invalid frontmatter) degrades to a stderr
+        // warning; the session still gets the healthy skill's listing.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "healthy", "Healthy skill", "");
+        write_tree_file(
+            &dir,
+            ".shadow/skills/corrupt/SKILL.md",
+            "no frontmatter at all\n",
+        );
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "",
+            Some(dir.join("no-global-skills")),
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("- healthy: Healthy skill"),
+            "the healthy skill still listed: {prompt}"
+        );
+        assert!(
+            !prompt.contains("corrupt"),
+            "the corrupt skill never enters the listing: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_skills_snapshot_stable_within_session() {
+        // A skill directory added mid-session never re-flows into the
+        // assembled prompt (snapshot discipline; next session sees it).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "",
+            Some(dir.join("no-global-skills")),
+        );
+        let frozen = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(frozen.contains("- alpha:"), "first skill listed");
+        write_skill(&dir, "late-arrival", "Added mid-session", "");
+        // Re-driving the shared assembly on the latched loop is a no-op;
+        // the prompt stays byte-identical.
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "",
+            Some(dir.join("no-global-skills")),
+        );
+        assert_eq!(
+            agent.context_manager().system_prompt().as_deref(),
+            Some(frozen.as_str()),
+            "mid-session skill addition never re-flows into the prompt"
+        );
+    }
+
+    #[test]
+    fn test_skills_layer_wired_three_entries() {
+        // All three entry points route through the one shared assembly —
+        // their skills layers are byte-identical for the same project. The
+        // structural arm of the same guarantee lives in
+        // assert_entry_orders_prompt_after_limits; this pins the composed
+        // output equality across the entry call shapes.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        let config = trusted_config(&dir);
+        let mut prompts = Vec::new();
+        for _ in 0..3 {
+            let mut agent = wired_agent(&dir);
+            super::apply_project_instructions_with_globals(
+                &mut agent,
+                Some(&config),
+                None,
+                "",
+                Some(dir.join("no-global-skills")),
+            );
+            prompts.push(agent.context_manager().system_prompt().expect("prompt"));
+        }
+        assert!(
+            prompts[0] == prompts[1] && prompts[1] == prompts[2],
+            "three entry assemblies produce byte-identical prompts"
+        );
+        assert!(
+            prompts[0].contains("- alpha: Alpha skill"),
+            "the listing rides every entry: {}",
+            prompts[0]
+        );
+    }
+
+    #[test]
+    fn test_skills_only_via_compose_layer_structural() {
+        // Structural guard: the skills listing enters the system prompt
+        // ONLY through the compose skills layer parameter — no production
+        // code builds an <available_skills> section by hand. The composer's
+        // tag-table entry is the single allowed marker site; doc comments
+        // documenting the layer shape are documentation, not assembly.
+        // (SkillLoader discovery itself is legitimately multi-consumer —
+        // the slash menu and the reload command share the loader; only the
+        // PROMPT channel must be single.)
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
+        let mut offenders = Vec::new();
+        for crate_name in ["shadow-core", "shadow-cli", "shadow-sdk"] {
+            let src = crates_root.join(crate_name).join("src");
+            let mut stack = vec![src];
+            while let Some(current) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&current) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        let Ok(source) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                        for (lineno, line) in production.lines().enumerate() {
+                            if line.contains("<available_skills>") {
+                                let is_tag_table = line.contains("\"available_skills\"");
+                                let is_doc = line.trim_start().starts_with("///")
+                                    || line.trim_start().starts_with("//!")
+                                    || line.trim_start().starts_with("//");
+                                if !is_tag_table && !is_doc {
+                                    offenders.push(format!("{}:{lineno}", path.display()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "hand-built <available_skills> markers outside the composer:\n{}",
+            offenders.join("\n")
         );
     }
 }

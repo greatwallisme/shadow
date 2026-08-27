@@ -48,6 +48,24 @@ const TOOL_USAGE_MAX_CHARS: usize = 120;
 /// The suffix appended when a usage line is truncated.
 const ELLIPSIS: &str = "…";
 
+/// The maximum number of skill listing lines rendered into the skills
+/// layer; anything beyond is cut and announced by the truncation note. A
+/// fixed named cap in the spirit of Claude Code's 1%-of-window listing
+/// budget, sized once instead of scaled per window in v1 (contract 171).
+const MAX_SKILL_LISTING_LINES: usize = 50;
+
+/// The note appended when the skill listing is cut at the cap.
+const SKILL_LISTING_TRUNCATION_NOTE: &str = "[skills listing truncated]";
+
+/// Consumption guidance line 1: how the model loads a matching skill
+/// (pi's wording, skills.ts:342).
+const SKILL_GUIDANCE_READ: &str =
+    "Use the read tool to load a skill's SKILL.md when the task matches its description.";
+
+/// Consumption guidance line 2: how paths referenced inside a SKILL.md
+/// resolve (pi's wording, skills.ts:343).
+const SKILL_GUIDANCE_PATHS: &str = "Resolve relative paths inside a SKILL.md against the skill's directory (the parent directory of SKILL.md) and use that absolute path in tool commands.";
+
 /// Which baseline text the composer expands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineSource {
@@ -267,6 +285,42 @@ pub fn registry_tool_pairs(registry: &crate::tools::ToolRegistry) -> Vec<(String
             (definition.name.clone(), definition.description.clone())
         })
         .collect()
+}
+
+/// Renders the skills layer content (contract 171): one
+/// `- {name}: {description}` line per invocable skill, followed by the two
+/// consumption guidance lines. An empty input yields an empty layer (the
+/// composer omits the section together with its `<available_skills>`
+/// markers); beyond [`MAX_SKILL_LISTING_LINES`] lines the listing is cut
+/// and the truncation note is appended so the model knows it is not seeing
+/// every skill.
+///
+/// The caller passes pre-filtered `(name, description)` pairs — the
+/// `disable-model-invocation` gate lives with the discovery side
+/// (shadow-skills), keeping this renderer dependency-free like the rest of
+/// the composer.
+#[must_use]
+pub fn skill_listing_layer(skills: &[(&str, &str)]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (name, description) in &skills[..skills.len().min(MAX_SKILL_LISTING_LINES)] {
+        out.push_str("- ");
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(description);
+        out.push('\n');
+    }
+    if skills.len() > MAX_SKILL_LISTING_LINES {
+        out.push_str(SKILL_LISTING_TRUNCATION_NOTE);
+        out.push('\n');
+    }
+    out.push_str(SKILL_GUIDANCE_READ);
+    out.push('\n');
+    out.push_str(SKILL_GUIDANCE_PATHS);
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -579,6 +633,98 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(first_sentence(input), expected, "input: {input:?}");
         }
+    }
+
+    #[test]
+    fn test_skills_consumption_guidance_present() {
+        // Non-empty listing: the two consumption guidance lines ride right
+        // after the skill lines (read-the-SKILL.md + relative-path
+        // resolution), so the model knows how to load a matching skill.
+        let layer = skill_listing_layer(&[("commit", "Create a git commit")]);
+        let listing_pos = layer.find("- commit: Create a git commit").expect("line 1");
+        let read_pos = layer.find(SKILL_GUIDANCE_READ).expect("read guidance");
+        let paths_pos = layer.find(SKILL_GUIDANCE_PATHS).expect("paths guidance");
+        assert!(listing_pos < read_pos, "guidance follows the listing");
+        assert!(
+            read_pos < paths_pos,
+            "read guidance precedes paths guidance"
+        );
+    }
+
+    #[test]
+    fn test_empty_skills_layer_omitted() {
+        // Empty input: the layer is empty, so the composed prompt omits the
+        // <available_skills> section entirely — no empty marker pair, no
+        // guidance lines, no blank-line residue.
+        assert_eq!(skill_listing_layer(&[]), "");
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(
+            !prompt.contains("<available_skills>"),
+            "no empty skills section"
+        );
+        assert!(
+            !prompt.contains(SKILL_GUIDANCE_READ),
+            "no orphan guidance lines"
+        );
+    }
+
+    #[test]
+    fn test_skill_listing_truncated_at_cap() {
+        // 55 skills: exactly MAX_SKILL_LISTING_LINES listing lines render,
+        // the tail is announced by the truncation note, and the guidance
+        // still follows the truncated listing.
+        let skills: Vec<(String, String)> = (0..55)
+            .map(|i| (format!("skill-{i:02}"), format!("description {i:02}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = skills
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        let layer = skill_listing_layer(&refs);
+        let rendered = layer.lines().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(rendered, MAX_SKILL_LISTING_LINES, "exactly the cap");
+        assert!(
+            layer.contains(SKILL_LISTING_TRUNCATION_NOTE),
+            "truncation note present"
+        );
+        assert!(!layer.contains("- skill-50:"), "skill #51 (0-based 50) cut");
+        assert!(
+            layer.contains("- skill-49:"),
+            "the first 50 (0-based 0..49) render"
+        );
+        // The note sits between the last rendered line and the guidance.
+        let last_line = layer.find("- skill-49:").expect("last rendered line");
+        let note = layer.find(SKILL_LISTING_TRUNCATION_NOTE).expect("note");
+        let guidance = layer.find(SKILL_GUIDANCE_READ).expect("guidance");
+        assert!(last_line < note && note < guidance, "note then guidance");
+    }
+
+    #[test]
+    fn test_skill_listing_cap_is_named_constant_structural() {
+        // Structural guard: the listing cap must stay the single named
+        // constant — the renderer body carries no bare numeric cap. The
+        // renderer is the last production item before the tests module, so
+        // the span between its definition and `#[cfg(test)]` is exactly its
+        // body.
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("pub fn skill_listing_layer")
+            .expect("renderer defined");
+        let end = source.find("\n#[cfg(test)]").expect("tests boundary");
+        let renderer = &source[start..end];
+        assert!(
+            renderer.contains("MAX_SKILL_LISTING_LINES"),
+            "the renderer references the named cap"
+        );
+        assert!(
+            !renderer.contains("50"),
+            "no bare numeric cap in the renderer body"
+        );
     }
 
     #[test]
