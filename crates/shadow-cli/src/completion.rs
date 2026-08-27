@@ -76,28 +76,45 @@ pub fn build_sources(command_names: &[String], skills: &[Skill]) -> CompletionSo
     CompletionSources { slash }
 }
 
-/// The global skills directory (contract 142 wiring): mirrors the global
-/// config layer's platform base (contract 008) so `~/.config/shadow/skills`
-/// (unix) / `%APPDATA%\shadow\skills` (windows) is discovered alongside the
-/// project tree.
+/// The global skills directory (contract 142 wiring, 171 Option-fix):
+/// mirrors the global config layer's platform base (contract 008) so
+/// `~/.config/shadow/skills` (unix) / `%APPDATA%\shadow\skills` (windows)
+/// is discovered alongside the project tree. `None` when no home base is
+/// determinable — NEVER a cwd-relative fallback (`shadow/skills` would
+/// resolve against the process CWD, letting a repository-supplied directory
+/// impersonate the operator's global skills; the same defect 159 removed
+/// from the instructions loader). Empty environment values count as unset.
 #[must_use]
-pub fn global_skills_dir() -> PathBuf {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .unwrap_or_default();
-        base.join("shadow").join("skills")
-    }
+pub fn global_skills_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("shadow")
-            .join("skills")
+        global_skills_dir_from(
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            None,
+        )
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        global_skills_dir_from(
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        )
+    }
+}
+
+/// The pure core of [`global_skills_dir`]: `xdg` wins over `home/.config`
+/// (unix shape — the windows caller passes its base as `xdg` and `None` as
+/// `home`), and no base at all yields `None` rather than a relative path.
+#[must_use]
+fn global_skills_dir_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let base = xdg.or_else(|| home.map(|home| home.join(".config")))?;
+    Some(base.join("shadow").join("skills"))
 }
 
 /// Entries the file scan never descends into (contract 142 decision): hidden
@@ -354,6 +371,54 @@ fn truncate_at_token(prompt: &mut String, trigger: char) {
     if let Some(index) = cut {
         let byte = chars[..index].iter().map(|ch| ch.len_utf8()).sum::<usize>();
         prompt.truncate(byte);
+    }
+}
+
+/// The pure core of [`global_skills_dir`]'s test battery lives here so the
+/// Option semantics (no home → None, never a cwd-relative path) are pinned
+/// on every platform — the env-reading wrapper differs per OS, the pure
+/// core does not.
+#[cfg(test)]
+mod global_dir_tests {
+    use super::global_skills_dir_from;
+
+    #[test]
+    fn test_global_skills_dir_none_without_any_base() {
+        // No XDG and no HOME: None — NEVER a bare "shadow/skills" relative
+        // path that would resolve against the process CWD (a repo-supplied
+        // directory impersonating the operator's globals; the 159 defect
+        // shape, removed here too).
+        assert_eq!(global_skills_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn test_global_skills_dir_xdg_wins_over_home() {
+        let xdg = std::path::PathBuf::from("/xdg/base");
+        let home = std::path::PathBuf::from("/home/op");
+        assert_eq!(
+            global_skills_dir_from(Some(xdg.clone()), Some(home)),
+            Some(xdg.join("shadow").join("skills"))
+        );
+    }
+
+    #[test]
+    fn test_global_skills_dir_home_fallback() {
+        let home = std::path::PathBuf::from("/home/op");
+        assert_eq!(
+            global_skills_dir_from(None, Some(home.clone())),
+            Some(home.join(".config").join("shadow").join("skills"))
+        );
+    }
+
+    #[test]
+    fn test_global_skills_dir_windows_shape() {
+        // The windows caller passes APPDATA as the first base and None as
+        // home: the pure core yields <APPDATA>/shadow/skills.
+        let appdata = std::path::PathBuf::from(r"C:\Users\op\AppData\Roaming");
+        assert_eq!(
+            global_skills_dir_from(Some(appdata.clone()), None),
+            Some(appdata.join("shadow").join("skills"))
+        );
     }
 }
 

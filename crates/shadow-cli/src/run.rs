@@ -1257,7 +1257,7 @@ pub(crate) fn apply_memory_instructions(
         config,
         shadow_instructions::InstructionLoader::platform_global_dir(),
         &layer,
-        Some(crate::completion::global_skills_dir()),
+        crate::completion::global_skills_dir(),
     );
     let settings = memory_store.is_some().then_some(settings);
     Ok((memory_store, settings))
@@ -1346,41 +1346,51 @@ pub(crate) fn apply_project_instructions_with_globals(
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
     let project_context =
         project_context_layer_or_warn(&agent.tool_context().cwd, global_dir, trusted);
-    let skills = skills_layer_or_warn(&agent.tool_context().cwd, skills_global_dir, trusted);
+    let (skills, skill_warnings) =
+        skills_layer_with_diagnostics(&agent.tool_context().cwd, skills_global_dir, trusted);
+    for warning in &skill_warnings {
+        err_out(warning);
+    }
     let prompt = compose_session_prompt(agent, &joined, &project_context, memory_layer, &skills);
     agent.set_system_prompt(prompt);
 }
 
 /// Renders the skills listing layer for one assembly (contract 171): the
-/// project tree plus the global directory, gated by project trust like
-/// every other project-content surface — an untrusted project reads
-/// neither source (zero read, zero inject). Only model-invocable skills
-/// enter the listing (`disable-model-invocation` hides a skill from the
-/// model, not from the user's slash menu). Parse errors are stderr
-/// warnings, never fatal — one corrupt SKILL.md must not cost the session
+/// global directory plus the project tree under 159's exact trust-family
+/// semantics — the global tier is the operator's own domain and loads
+/// regardless of project trust; the project tree loads only for trusted
+/// projects (`SkillLoader::discover` enforces both, the same shape
+/// `InstructionLoader::discover` gives instructions). `None` as the global
+/// dir means "no global directory configured": the project tier still
+/// contributes (`without_global` parity — None never silently costs the
+/// trusted project its own skills). Only model-invocable skills enter the
+/// listing; parse errors are returned as diagnostics (the caller warns on
+/// stderr), never fatal — one corrupt SKILL.md must not cost the session
 /// its whole skills layer. Read ONCE here (snapshot discipline 158/171):
 /// mid-session disk changes reach the prompt next session.
-fn skills_layer_or_warn(
+fn skills_layer_with_diagnostics(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
-) -> String {
-    if !trusted {
-        return String::new();
-    }
-    let Some(global_dir) = global_dir else {
-        return String::new();
-    };
+) -> (String, Vec<String>) {
+    // An empty stand-in keeps the loader's zero-collection semantics for
+    // "no global directory" (a nonexistent path collects nothing) without
+    //special-casing the loader call.
+    let global_dir = global_dir.unwrap_or_default();
     let (skills, errors) = shadow_skills::SkillLoader::new(cwd, global_dir, trusted).discover();
-    for error in &errors {
-        err_out(format!("shadow: warning: skill skipped: {error}"));
-    }
+    let diagnostics = errors
+        .iter()
+        .map(|error| format!("shadow: warning: skill skipped: {error}"))
+        .collect();
     let pairs: Vec<(&str, &str)> = skills
         .iter()
         .filter(|skill| skill.model_invocable())
         .map(|skill| (skill.name.as_str(), skill.description.as_str()))
         .collect();
-    shadow_core::prompt::skill_listing_layer(&pairs)
+    (
+        shadow_core::prompt::skill_listing_layer(&pairs),
+        diagnostics,
+    )
 }
 
 /// Persists the terminal events of a failed turn, so the prompt already
@@ -4586,7 +4596,7 @@ mod tests {
     // --- shadow-171: skills listing model visibility ---
 
     /// Writes one skill directory under `root/.shadow/skills/<name>/` with
-    /// the given frontmatter extras.
+    /// the given frontmatter extras (the PROJECT-tree layout).
     fn write_skill(root: &Path, name: &str, description: &str, extras: &str) {
         write_tree_file(
             root,
@@ -4594,6 +4604,17 @@ mod tests {
             &format!(
                 "---\nname: {name}\ndescription: {description}\n{extras}---\nBody of {name}.\n"
             ),
+        );
+    }
+
+    /// Writes one skill directory at `<root>/<name>/SKILL.md` — the GLOBAL
+    /// directory layout (a global skills dir holds `<name>/SKILL.md`
+    /// directly, no `.shadow/skills` infix).
+    fn write_global_skill(root: &Path, name: &str, description: &str) {
+        write_tree_file(
+            root,
+            &format!("{name}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: {description}\n---\nBody of {name}.\n"),
         );
     }
 
@@ -4664,12 +4685,14 @@ mod tests {
 
     #[test]
     fn test_untrusted_project_zero_skills_injected() {
-        // Untrusted project: zero read, zero inject — no skills section at
-        // all, even with skills on disk under both sources.
+        // 159 trust-family semantics: the untrusted PROJECT tree is never
+        // read (its skill never enters the listing), while the operator's
+        // GLOBAL tier still loads (the global dir is the operator's own
+        // domain, exempt from project trust — same as global AGENTS.md).
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
         write_skill(&dir, "alpha", "Alpha skill", "");
-        write_skill(&dir.join("global-skills"), "global-one", "Global skill", "");
+        write_global_skill(&dir.join("global-skills"), "global-one", "Global skill");
         let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
             .with_project_dir(&dir)
             .with_project_trust(false)
@@ -4685,19 +4708,44 @@ mod tests {
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
-            !prompt.contains("<available_skills>"),
-            "untrusted: no skills section: {prompt}"
+            !prompt.contains("Alpha skill"),
+            "untrusted project tree never contributes: {prompt}"
         );
         assert!(
-            !prompt.contains("Alpha skill") && !prompt.contains("Global skill"),
-            "no skill description from either source: {prompt}"
+            prompt.contains("- global-one: Global skill"),
+            "the operator's global tier loads regardless of trust: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_none_global_dir_still_loads_project_skills() {
+        // `None` means "no global directory configured", NOT "skip the
+        // skills layer": the trusted project's own skills still load
+        // (159 `without_global` parity — the chain still contributes).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_skill(&dir, "alpha", "Alpha skill", "");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            None,
+            "",
+            None,
+        );
+        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        assert!(
+            prompt.contains("- alpha: Alpha skill"),
+            "None global dir never costs the project its skills: {prompt}"
         );
     }
 
     #[test]
     fn test_corrupt_skill_skipped_with_warning() {
-        // A corrupt SKILL.md (invalid frontmatter) degrades to a stderr
-        // warning; the session still gets the healthy skill's listing.
+        // A corrupt SKILL.md (invalid frontmatter) degrades to a returned
+        // diagnostic (the assembly warns on stderr) and never costs the
+        // session the healthy skill's listing. Both arms assert: the layer
+        // content AND the warning text — a silent skip would fail here.
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
         write_skill(&dir, "healthy", "Healthy skill", "");
@@ -4706,22 +4754,26 @@ mod tests {
             ".shadow/skills/corrupt/SKILL.md",
             "no frontmatter at all\n",
         );
-        let mut agent = wired_agent(&dir);
-        super::apply_project_instructions_with_globals(
-            &mut agent,
-            Some(&trusted_config(&dir)),
-            None,
-            "",
-            Some(dir.join("no-global-skills")),
-        );
-        let prompt = agent.context_manager().system_prompt().expect("prompt set");
+        let (layer, warnings) =
+            super::skills_layer_with_diagnostics(&dir, Some(dir.join("no-global-skills")), true);
         assert!(
-            prompt.contains("- healthy: Healthy skill"),
-            "the healthy skill still listed: {prompt}"
+            layer.contains("- healthy: Healthy skill"),
+            "the healthy skill still listed: {layer}"
         );
         assert!(
-            !prompt.contains("corrupt"),
-            "the corrupt skill never enters the listing: {prompt}"
+            !layer.contains("corrupt"),
+            "the corrupt skill never enters the listing: {layer}"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one diagnostic for the corrupt file"
+        );
+        assert!(
+            warnings[0].contains("shadow: warning: skill skipped:")
+                && warnings[0].contains("corrupt"),
+            "the warning names the corrupt skill: {:?}",
+            warnings[0]
         );
     }
 
@@ -4763,9 +4815,11 @@ mod tests {
     fn test_skills_layer_wired_three_entries() {
         // All three entry points route through the one shared assembly —
         // their skills layers are byte-identical for the same project. The
-        // structural arm of the same guarantee lives in
-        // assert_entry_orders_prompt_after_limits; this pins the composed
-        // output equality across the entry call shapes.
+        // behavioral arm drives the shared helper; the STRUCTURAL arms pin
+        // the entry files themselves: each entry's production segment must
+        // call apply_memory_instructions (the single assembly that carries
+        // the skills wiring), so no entry can silently bypass the skills
+        // layer by assembling its own prompt.
         let (dir, _guard) = temp_dir();
         write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
         write_skill(&dir, "alpha", "Alpha skill", "");
@@ -4790,6 +4844,31 @@ mod tests {
             prompts[0].contains("- alpha: Alpha skill"),
             "the listing rides every entry: {}",
             prompts[0]
+        );
+        // Structural arms: the three REAL entry files route through the
+        // shared assembly (run.rs's own call + interactive.rs + rpc.rs).
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for entry_file in ["interactive.rs", "rpc.rs"] {
+            let source = std::fs::read_to_string(manifest_dir.join("src").join(entry_file))
+                .unwrap_or_else(|e| panic!("{entry_file}: {e}"));
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                production.contains("apply_memory_instructions"),
+                "{entry_file} must route its prompt assembly through the shared \
+                 memory-aware helper (the skills layer rides it)"
+            );
+        }
+        // And the shared helper itself wires the global skills dir through
+        // the platform resolver (not a hand-rolled path).
+        let run_source = std::fs::read_to_string(manifest_dir.join("src").join("run.rs"))
+            .unwrap_or_else(|e| panic!("run.rs: {e}"));
+        let production = run_source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&run_source);
+        assert!(
+            production.contains("global_skills_dir()"),
+            "the shared assembly resolves the global skills dir through the platform resolver"
         );
     }
 

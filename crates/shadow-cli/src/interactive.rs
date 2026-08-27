@@ -1856,9 +1856,12 @@ fn discover_skills() -> Vec<shadow_skills::Skill> {
         .as_ref()
         .is_some_and(shadow_config::Config::project_trusted);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (skills, errors) =
-        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted)
-            .discover();
+    let (skills, errors) = shadow_skills::SkillLoader::new(
+        cwd,
+        crate::completion::global_skills_dir().unwrap_or_default(),
+        trusted,
+    )
+    .discover();
     for error in errors {
         err_out(format!("shadow: warning: skill skipped: {error}"));
     }

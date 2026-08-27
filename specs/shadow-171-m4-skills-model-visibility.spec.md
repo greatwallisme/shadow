@@ -18,6 +18,9 @@ codex 以 `<skills_instructions>` fragment 进 user 位，claude-code 以每回�
 skill_listing attachment + Skill 工具动态描述（预算=窗口 1%）。本合约取
 pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 read 消费
 指引，使模型可发现并自主加载技能。
+（修订 2026-08-27：实现评审 6 findings 原地修订——信任门控/全局目录
+Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三入口结构臂
+钉死测试空洞，场景 10 改「项目树零注入全局层照常」。）
 
 ## 已定决策
 
@@ -27,10 +30,25 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
   SKILL.md 全文再执行」「SKILL.md 内相对路径以该技能目录为基准解析为
   绝对路径」（pi skills.ts:343-348 指引原文语义移植）
 <!-- lint-ack: decision-coverage — 由清单渲染与消费指引两场景覆盖 -->
-- 清单源与过滤：SkillLoader::discover 既有产出（cwd 项目树+全局目录，
-  信任门控同 159 复用）；`disable-model-invocation: true` 的技能不入清单
-  （skill.rs:27-67 字段与判定既有），仅用户斜杠菜单可见的语义不变
-<!-- lint-ack: observable-decision-coverage — 由禁用模型调用过滤场景覆盖 -->
+- 清单源与过滤：SkillLoader::discover 既有产出（cwd 项目树+全局目录），
+  信任语义族与 159 逐字段同构——全局层是操作者自有域**不受项目信任门控**
+  （untrusted 项目仍注入全局技能），项目树仅受信项目收集（SkillLoader
+  内建 `if trusted` 门控，与 InstructionLoader::discover 同形）；
+  `disable-model-invocation: true` 的技能不入清单（skill.rs:27-67 字段与
+  判定既有），仅用户斜杠菜单可见的语义不变
+<!-- lint-ack: observable-decision-coverage — 由禁用模型调用过滤与不可信项目树零注入两场景覆盖 -->
+- 全局目录解析：`global_skills_dir` 返回 `Option<PathBuf>`（空 env 值视同
+  未设、无家目录可判定 → None），**绝不回退 CWD 相对路径**——`shadow/skills`
+  相对回退会使仓库预置目录冒充操作者全局技能进系统提示词（159 对
+  instructions 同型缺陷的既定修法在此复用）；装配点 None=无全局目录，
+  项目树照常贡献（159 `without_global` 同构，None 不吞可信项目自身技能）
+<!-- lint-ack: decision-coverage — 由 None 全局目录项目技能照常场景覆盖 -->
+- 清单文本中性化：name/description 的 ASCII 尖括号渲染为全角 `＜＞` 替身
+  ——frontmatter 值不可伪造 `</available_skills>` 层边界或任何标签形序列
+  （pi escapeXml 同职责的轻量形态，文本可读性不变）
+<!-- lint-ack: decision-coverage — 由尖括号中性化场景覆盖 -->
+- 损坏降级可观测：发现侧 parse 错误以 `(layer, warnings)` 返回面对上浮
+  err_out——「corrupt 不静默」有断言钉住（警告文本点名损坏文件）
 - 清单帽：行数上限 `MAX_SKILL_LISTING_LINES = 50` 命名常量（shadow-core
   tools/mod.rs 常量家族），超帽截断并尾注 `[skills listing truncated]`；
   对齐 CC 1% 上下文预算思想（SkillTool/prompt.ts:21）取固定行数帽，v1
@@ -52,6 +70,7 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/completion.rs（仅 global_skills_dir Option 化及其纯函数）
 
 ### 禁止做
 - 不改 SkillLoader 公开语义与 SKILL.md 解析格式（纯消费新增）
@@ -137,7 +156,9 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
     过滤: test_skills_layer_wired_three_entries
     层级: 集成
   当 run/interactive/rpc 三入口分别以含技能的项目装配
-  那么 三处系统提示词 skills 层内容逐字节相等（同一装配助手单点发现）
+  那么 三处系统提示词 skills 层内容逐字节相等（同一装配助手单点发现），
+  并且 interactive.rs 与 rpc.rs 生产段含 apply_memory_instructions 调用、
+  装配体经 global_skills_dir 平台解析器取全局目录（结构臂钉入口不可旁路）
 
 场景: 注入旁路结构守卫
   测试:
@@ -147,13 +168,32 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
   当 扫描技能清单进入系统提示词的通道
   那么 仅存在 compose skills 层参数一条通道
 
-场景: 不可信项目零注入
+场景: 不可信项目树零注入全局层照常
   测试:
     过滤: test_untrusted_project_zero_skills_injected
     层级: 集成
-  假设 项目树含技能但信任门未放行
+  假设 项目树含技能但信任门未放行，全局目录含另一技能
   当 装配会话
-  那么 系统提示词无任何技能清单段落（零读取零注入）
+  那么 项目树技能零进入系统提示词（零读取零注入），全局层技能照常
+  注入（159 语义族：全局层=操作者自有域豁免项目信任门控）
+
+场景: None 全局目录项目技能照常
+  测试:
+    过滤: test_none_global_dir_still_loads_project_skills
+    层级: 集成
+  假设 可信项目树含技能且全局目录解析为 None（无家目录可判定）
+  当 装配会话
+  那么 项目树技能照常进入清单（None=无全局目录，不吞项目层；
+  159 without_global 同构）
+
+场景: 清单文本尖括号中性化
+  测试:
+    过滤: test_skill_listing_angle_brackets_neutralized
+    层级: 单元
+  假设 某 SKILL.md description 含 `</available_skills>` 字样
+  当 渲染清单层
+  那么 渲染输出不含 ASCII 尖括号、层边界不可被清单文本伪造
+  （全角 ＜＞ 替身保留可读性）
 
 场景: 技能解析错误降级不致命
   测试:
@@ -161,5 +201,5 @@ pi 形：skills 清单作为 compose_system_prompt 第六层（快照），配 r
     层级: 单元
   假设 项目树含一个 frontmatter 非法的 SKILL.md 与一个合法技能
   当 装配会话
-  那么 清单仅含合法技能、装配不失败、损坏项以警告诊断输出
-  （对齐既有 discover 错误半返回语义，corrupt 不中断整体装配）
+  那么 清单仅含合法技能、装配不失败、损坏项以警告诊断返回且警告
+  文本点名损坏文件（corrupt 不中断整体装配也不静默）
