@@ -356,7 +356,7 @@ async fn test_time_based_micro_compaction() {
     // short-circuits the remaining stages.
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale)
+        .micro_compact(&messages, stale, None)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
@@ -384,7 +384,7 @@ async fn test_time_based_micro_compaction() {
     // Recent assistant message: no micro-compaction fires.
     let fresh = Some(Utc::now());
     let none = compactor
-        .micro_compact(&messages, fresh)
+        .micro_compact(&messages, fresh, None)
         .await
         .expect("micro compaction succeeds");
     assert!(none.is_none());
@@ -416,7 +416,7 @@ async fn test_micro_compaction_never_orphans_tool_results() {
     ];
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale)
+        .micro_compact(&messages, stale, None)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
@@ -462,7 +462,7 @@ async fn test_micro_compaction_keeps_trailing_tool_run() {
     ];
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale)
+        .micro_compact(&messages, stale, None)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
@@ -1000,6 +1000,41 @@ fn test_file_state_from_events_dedup_deterministic() {
 }
 
 #[test]
+fn test_file_state_from_events_caps_read_paths() {
+    // Contract 173 review fix: the read list truncates to
+    // FILE_STATE_MAX_PATHS (sorted order) — an uncapped list would grow the
+    // [file state] announcement past the stacked-base headroom and fail
+    // every compaction round's cap assertion terminally.
+    let spilled = |path: String| shadow_protocol::Event {
+        seq: 1,
+        ts: Utc::now(),
+        turn_id: "t".to_owned(),
+        kind: shadow_protocol::EventKind::ToolResult {
+            call_id: "c".to_owned(),
+            ok: true,
+            budget_kind: Some("spilled".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Spilled { path },
+        },
+    };
+    let total = super::FILE_STATE_MAX_PATHS + 64;
+    let events: Vec<_> = (0..total)
+        .map(|i| spilled(format!("/tmp/file-{i:04}.rs")))
+        .collect();
+    let state = super::file_state_from_events(&events);
+    assert_eq!(state.read.len(), super::FILE_STATE_MAX_PATHS);
+    assert_eq!(
+        state.read.first().map(String::as_str),
+        Some("/tmp/file-0000.rs"),
+        "the sorted head survives"
+    );
+    assert_eq!(
+        state.read.last().map(String::as_str),
+        Some(format!("/tmp/file-{:04}.rs", super::FILE_STATE_MAX_PATHS - 1).as_str()),
+        "the tail past the cap drops"
+    );
+}
+
+#[test]
 fn test_last_compact_index_extracts() {
     // The compaction counter seeds from the highest `compact-N` turn id in
     // the event stream: a continued session continues the family instead of
@@ -1044,7 +1079,7 @@ fn test_fixed_clock_determinism() {
     let at_boundary =
         Some(base - chrono::Duration::from_std(super::TIME_BASED_IDLE).expect("duration"));
     let messages = long_conversation(1);
-    let none = futures::executor::block_on(compactor.micro_compact(&messages, at_boundary))
+    let none = futures::executor::block_on(compactor.micro_compact(&messages, at_boundary, None))
         .expect("micro compaction succeeds");
     assert!(none.is_none());
     let _ = SystemClock;
@@ -1499,4 +1534,128 @@ fn test_lazy_reminders_not_in_keep_region() {
             .is_some_and(|c| c.contains("<system-reminder>"))),
         "user-role system-reminder messages are excluded: {region_user:?}"
     );
+}
+
+#[test]
+fn test_user_text_mentioning_tag_kept() {
+    // Contract 173 review fix: the reminder exclusion is shape-exact (full
+    // wrapper form). User text that merely CONTAINS the literal tag — e.g.
+    // discussing the mechanism or quoting harness docs — stays eligible;
+    // substring sniffing would silently drop legitimate content.
+    let user_text = ChatMessage::text(
+        "user",
+        "What does the <system-reminder> tag in my transcript mean?",
+    );
+    let quoted = ChatMessage::text(
+        "assistant",
+        "It wraps lazy injections like \"<system-reminder>\" but my answer is plain text.",
+    );
+    let region = keep_region(&[user_text, quoted]);
+    assert_eq!(region.len(), 2, "both non-wrapper messages survive");
+    assert_eq!(
+        region[0].content.as_deref(),
+        Some("What does the <system-reminder> tag in my transcript mean?")
+    );
+}
+
+#[test]
+fn test_previous_summary_excluded_from_keep_region() {
+    // Contract 173 multi-round idempotence (review fix): a previous round's
+    // [compacted session summary] message is NEVER eligible for the verbatim
+    // region and never spends its budget — the new summary replaces it.
+    // Without this, round 2 re-admits the old summary right after the new
+    // one, duplicating up to a full SUMMARY_CAP of stale content.
+    let prior_summary = ChatMessage::text(
+        "user",
+        "[compacted session summary]\n本会话延续自先前因上下文耗尽而压缩的对话，以下摘要覆盖先前部分：old body",
+    );
+    let recent = ChatMessage::text("user", "recent question after the last compaction");
+    let store = vec![
+        ChatMessage::text("assistant", "an even older plain reply"),
+        prior_summary,
+        ChatMessage::text("user", "question"),
+        ChatMessage::text("assistant", "answer"),
+        recent,
+    ];
+    let region = keep_region(&store);
+    assert!(
+        !region.iter().any(super::is_compacted_marker),
+        "no previous summary marker may enter the keep region: {region:?}"
+    );
+    // And it did not spend budget: all four real conversation messages fit.
+    assert_eq!(region.len(), 4);
+}
+
+#[tokio::test]
+async fn test_summary_input_excludes_ineligible_messages() {
+    // Contract 173 review fix: both summary strategies consume only
+    // keep-ELIGIBLE messages — harness noise (lazy reminder wrappers) and a
+    // previous round's own marker must not spend summary budget. Probed via
+    // TruncatingGenerator output through compact(): an ineligible tail
+    // message never appears in the generated summary body.
+    let compactor = compactor();
+    let mut messages = plain_conversation(1);
+    messages.push(ChatMessage::text(
+        "user",
+        "<system-reminder>\nContents of /abs/AGENTS.md:\n\ninstruction body marker-xyz\n</system-reminder>",
+    ));
+    let outcome = compactor
+        .compact(&messages, &FileState::default(), None)
+        .await
+        .expect("compaction succeeds");
+    let summary = outcome
+        .messages
+        .iter()
+        .find(|m| super::is_compacted_marker(m))
+        .and_then(|m| m.content.clone())
+        .expect("summary present");
+    assert!(
+        !summary.contains("marker-xyz"),
+        "harness wrapper content must not reach the generator: {summary:?}"
+    );
+}
+
+#[test]
+fn test_head_end_stops_at_role_repeat_after_marker() {
+    // Contract 173 review fix: micro-compaction's head boundary comes from
+    // the loop-RECORDED rebuild length (primary source) — the lexical
+    // alternation guess is ambiguous (the first kept message may share the
+    // summary's role), so the exact producer-side length is carried instead.
+    // The recorded path culls post-rebuild stale middle again, ending idle
+    // micro-compaction's whole-store no-op degeneration. The lexical walk is
+    // only the resume/lost-provenance FALLBACK and stays conservative (its
+    // over-protection is bounded by the record when present).
+    let store = vec![
+        // Rebuilt head: file state + summary + alternating keeps.
+        ChatMessage::text("system", "[file state] read: a.rs"),
+        ChatMessage::text("user", "[compacted session summary]\nlead:body"),
+        ChatMessage::text("assistant", "kept answer one"),
+        ChatMessage::text("user", "kept question two"),
+        // Post-rebuild ordinary turns.
+        ChatMessage::text("assistant", "live answer one"),
+        ChatMessage::text("user", "stale middle question"),
+        ChatMessage::text("assistant", "stale middle answer"),
+        // The newest exchange (the tail window).
+        ChatMessage::text("user", "newest question"),
+        ChatMessage::text("assistant", "newest answer"),
+    ];
+    let head_len = 4usize;
+    let outcome = Compactor::drop_stale_tails(&store, Some(head_len));
+    let kept_texts: Vec<_> = outcome
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert!(
+        !kept_texts.iter().any(|t| t.contains("stale middle")),
+        "recorded boundary: post-rebuild stale middle is culled: {kept_texts:?}"
+    );
+    assert!(
+        kept_texts.iter().any(|t| t.contains("newest question")),
+        "the latest exchange survives in the tail window"
+    );
+    // Fallback arm: a store with the marker but NO recording (resume) still
+    // protects at least [system]+[summary]+opposite-role keeps.
+    let fallback = Compactor::drop_stale_tails(&store, None);
+    assert!(fallback.messages.len() >= 4);
 }

@@ -49,10 +49,14 @@ pub struct LazyDoc {
 }
 
 /// The `<system-reminder>` wrapper injected around one lazily collected
-/// instruction file (claude-code messages.ts form).
-const REMINDER_OPEN: &str = "<system-reminder>\nContents of ";
+/// instruction file (claude-code messages.ts form). Exported so downstream
+/// consumers (compaction keep-region selection, contract 173) can recognize
+/// the exact injected shape instead of re-deriving it lexically.
+pub const REMINDER_OPEN: &str = "<system-reminder>\nContents of ";
 const REMINDER_MIDDLE: &str = ":\n\n";
-const REMINDER_CLOSE: &str = "\n</system-reminder>";
+/// The closing half of the [`REMINDER_OPEN`] wrapper; exported with it for
+/// the same shape-exact recognition (contract 173 review fix).
+pub const REMINDER_CLOSE: &str = "\n</system-reminder>";
 
 /// Session state for the lazy instruction channel (contract 172): the
 /// per-turn trigger set (consumed-and-cleared by the next turn's

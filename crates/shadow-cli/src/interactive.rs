@@ -3870,40 +3870,34 @@ mod tests {
     }
 
     fn compactable_agent_with_model(lines: usize, model: &str) -> AgentLoop {
+        compactable_agent_with_replies(
+            lines,
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+            Some(model),
+        )
+    }
+
+    /// An agent whose scripted provider answers with the given reply chunks
+    /// and whose restored history is long enough to compact (contract 073
+    /// helpers). Single shared builder: every compaction-fixture variant
+    /// differs ONLY in its provider script, never in the history shape — the
+    /// contract-173 bulk change must land in exactly one place.
+    fn compactable_agent_with_replies(
+        lines: usize,
+        replies: Vec<Vec<shadow_provider::ProviderChunk>>,
+        model: Option<&str>,
+    ) -> AgentLoop {
         // A scripted provider plus a long restored conversation: enough
         // messages at a realistic per-message bulk that the compaction round
         // has real work to do — the contract-173 verbatim keep region
         // (20K-token budget) must retain only a MINORITY tail of the
         // history, not every fixture message.
         let provider = Arc::new(ScriptedProvider::new(
-            model,
-            vec![vec![shadow_provider::ProviderChunk::Text {
-                text: "ok".to_owned(),
-            }]],
+            model.unwrap_or("deepseek-v4-flash"),
+            replies,
         ));
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let mut agent = AgentLoop::new(provider, registry, context);
-        let history: Vec<shadow_provider::ChatMessage> = (0..lines)
-            .map(|i| {
-                shadow_provider::ChatMessage::text(
-                    "user",
-                    format!("message {i} {}", "filler ".repeat(2_000)),
-                )
-            })
-            .collect();
-        agent.restore_messages(history);
-        agent
-    }
-
-    /// An agent whose scripted provider answers with the given reply chunks
-    /// and whose restored history is long enough to compact
-    /// (contract 073 helpers).
-    fn compactable_agent_with_replies(
-        lines: usize,
-        replies: Vec<Vec<shadow_provider::ProviderChunk>>,
-    ) -> AgentLoop {
-        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", replies));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
@@ -4178,6 +4172,7 @@ mod tests {
                     text: "post-compact reply".to_owned(),
                 }],
             ],
+            None,
         );
         run_turn_into(&store, &parent, &mut agent, "first prompt").await;
         let parent_len = store.resume(&parent).expect("resumes").events.len();
@@ -4251,6 +4246,7 @@ mod tests {
             vec![vec![shadow_provider::ProviderChunk::Text {
                 text: "ok".to_owned(),
             }]],
+            None,
         );
         let outcome = super::run_compact_command(ok_agent, Some(&store), Some(&parent))
             .await
@@ -4316,6 +4312,7 @@ mod tests {
                     text: "reply two".to_owned(),
                 }],
             ],
+            None,
         );
         run_turn_into(&store, &parent, &mut agent, "prompt one").await;
         let mut active = Some(parent.clone());
@@ -4382,6 +4379,7 @@ mod tests {
             vec![vec![shadow_provider::ProviderChunk::Text {
                 text: "ok".to_owned(),
             }]],
+            None,
         );
         // Corrupt the fork source: a session id with no file makes fork fail
         // with UnknownParent while the active pointer names the real parent.
@@ -4483,6 +4481,7 @@ mod tests {
                 vec![vec![shadow_provider::ProviderChunk::Text {
                     text: "ok".to_owned(),
                 }]],
+                None,
             );
             run_turn_into(&store, &parent, &mut agent2, "parent alive").await;
             let loaded = store.resume(&parent).expect("parent resumes");

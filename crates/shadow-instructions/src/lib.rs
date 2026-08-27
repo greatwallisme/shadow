@@ -11,7 +11,7 @@
 mod lazy;
 mod loader;
 
-pub use lazy::{LazyDoc, LazyTracker};
+pub use lazy::{LazyDoc, LazyTracker, REMINDER_CLOSE, REMINDER_OPEN};
 pub use loader::{
     InstructionDoc, InstructionError, InstructionLoader, InstructionSet, InstructionTier,
     MAX_CHAIN_BYTES, MAX_DOC_BYTES,

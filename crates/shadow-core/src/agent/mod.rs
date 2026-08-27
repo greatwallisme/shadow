@@ -113,6 +113,16 @@ pub struct AgentLoop {
     /// allocates a `compact-<n>` turn id from this monotonic counter so the
     /// Compaction event never shares a turn id with the next real turn.
     compact_counter: usize,
+    /// The length of the head-protected block a rebuild round installed
+    /// (contract 173 review fix): `[file state]` + summary + keep region.
+    /// `None` before the first rebuild and after `/clear`-class resets. This
+    /// is the PRIMARY source for micro-compaction's head boundary — produced
+    /// where the shape is known exactly — while compaction's own lexical
+    /// walk (`rebuild_head_end`) stays as the resume/lost-provenance
+    /// fallback. Deriving this boundary lexically is ambiguous (the first
+    /// kept message may share the summary's role), which is why the loop
+    /// records it instead of re-guessing it later.
+    rebuild_head_len: Option<usize>,
     /// Per-turn request memoization (contract 068): the request messages built
     /// at the previous provider phase, so a multi-phase turn appends only the
     /// messages the store gained since instead of re-cloning the whole
@@ -241,6 +251,7 @@ impl AgentLoop {
             max_output_tokens: None,
             turn_counter: 0,
             compact_counter: 0,
+            rebuild_head_len: None,
             request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
             compactor: None,
@@ -490,7 +501,9 @@ impl AgentLoop {
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
+        let head_len = outcome.messages.len();
         self.messages.mark_sent();
+        self.rebuild_head_len = Some(head_len);
         self.request_cache = None;
         // The Compaction event carries a dedicated `compact-<n>` turn id, not
         // the next real turn's id (contract 075). Its seq comes from the
@@ -542,7 +555,9 @@ impl AgentLoop {
         // threshold round when it fires.
         let micro = {
             let sent = &self.messages.get()[..self.messages.sent_count()];
-            compactor.micro_compact(sent, self.last_assistant_at).await
+            compactor
+                .micro_compact(sent, self.last_assistant_at, self.rebuild_head_len)
+                .await
         };
         if let Ok(Some(outcome)) = micro {
             let unsent = self.messages.unsent().to_vec();
@@ -579,22 +594,61 @@ impl AgentLoop {
                 .compact(sent, &self.file_state, self.session_summary_path.as_deref())
                 .await
         };
-        if let Ok(outcome) = round {
-            let unsent = self.messages.unsent().to_vec();
-            self.apply_compaction_outcome(&outcome);
-            self.restore_unsent(unsent);
-            for event in crate::compaction::compaction_events(
-                next_seq(events),
-                &self.compaction_turn_id(),
-                self.clock.now(),
-                &outcome,
-                crate::compaction::CompactionReason::Threshold,
-            ) {
-                emit_event(&self.event_bus, events, event);
+        match round {
+            Ok(outcome) => {
+                let unsent = self.messages.unsent().to_vec();
+                self.apply_compaction_outcome(&outcome);
+                self.restore_unsent(unsent);
+                for event in crate::compaction::compaction_events(
+                    next_seq(events),
+                    &self.compaction_turn_id(),
+                    self.clock.now(),
+                    &outcome,
+                    crate::compaction::CompactionReason::Threshold,
+                ) {
+                    emit_event(&self.event_bus, events, event);
+                }
+                self.end_session_compact(false);
+                // Same idle-anchor reset as the micro arm (contract 118).
+                self.last_assistant_at = Some(self.clock.now());
             }
-            self.end_session_compact(false);
-            // Same idle-anchor reset as the micro arm (contract 118).
-            self.last_assistant_at = Some(self.clock.now());
+            // A failed AUTO round must stay observable (contract 173 review
+            // fix): a terminal BaseOverBudget swallowed here silently kills
+            // compaction while the context keeps growing. The store is left
+            // untouched and the turn proceeds; the Error event surfaces the
+            // failure to every consumer (TUI/audit/server already render the
+            // Error variant — no protocol vocabulary extension). Busy and
+            // summary failures keep their established best-effort skip.
+            Err(err @ crate::compaction::CompactionError::BaseOverBudget { actual }) => {
+                tracing::warn!(
+                    actual,
+                    cap = crate::compaction::COMPACT_BASE_MAX_TOKENS,
+                    "auto-compaction aborted: rebuilt base exceeds the cap"
+                );
+                let turn_id = self.compaction_turn_id();
+                emit_event(
+                    &self.event_bus,
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id,
+                        kind: EventKind::Error {
+                            kind: "compaction_failed".to_owned(),
+                            message: err.to_string(),
+                        },
+                    },
+                );
+            }
+            // SessionMemory errors are unreachable on this path (only
+            // produced when reading the disk summary, which falls back to
+            // full inside compact()) — covered with Busy/SummaryFailed in the
+            // established best-effort skip arm.
+            Err(
+                crate::compaction::CompactionError::SessionMemory(_)
+                | crate::compaction::CompactionError::Busy
+                | crate::compaction::CompactionError::SummaryFailed(_),
+            ) => {}
         }
     }
 
@@ -617,7 +671,13 @@ impl AgentLoop {
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
+        // Record the exact head-protected length (contract 173 review fix):
+        // the whole rebuild output IS the head ([file state] + summary +
+        // keeps) — later turns append beyond it and the micro-compaction
+        // boundary reads this instead of re-guessing it lexically.
+        let head_len = outcome.messages.len();
         self.messages.mark_sent();
+        self.rebuild_head_len = Some(head_len);
         // The round's file state merges back into the loop (contract 114): a
         // round that carried file records (full / session-memory rebuilds)
         // replaces the loop's state; a round without records (micro) leaves
@@ -1033,6 +1093,10 @@ impl AgentLoop {
         if !needs_repair {
             return;
         }
+        // The repair only ever INSERTS messages (never removes a rebuild's
+        // head block), so the recorded head length shifts by the number of
+        // insertions below the old boundary (contract 173 review fix).
+        let prior_head = self.rebuild_head_len;
         let original = self.messages.get().to_vec();
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
@@ -1088,10 +1152,16 @@ impl AgentLoop {
             index += 1;
         }
         self.messages = MessageStore::new();
+        let head_shift = rebuilt.len().saturating_sub(original.len());
         for message in rebuilt {
             self.messages.push(message);
         }
         self.messages.mark_prefix_sent(new_sent);
+        // Insertions moved the rebuild boundary: shift the recorded length by
+        // the net growth (the repair only inserts, never removes).
+        if let Some(head) = prior_head {
+            self.rebuild_head_len = Some(head + head_shift);
+        }
     }
 
     /// Drives the provider/tool iterations of one turn. There is NO
@@ -4881,6 +4951,55 @@ mod tests {
             clock,
             crate::compaction::FileState::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_base_over_budget_emits_error_event() {
+        // Contract 173 review fix: a terminal BaseOverBudget on the AUTO path
+        // is OBSERVABLE — an Error event (kind="compaction_failed") enters the
+        // turn stream, the store stays pre-compaction, and the turn itself
+        // still completes. Before this fix the if-let-Ok silently dropped the
+        // error and auto-compaction died without any signal.
+        let (cwd, _guard) = temp_cwd();
+        // A window small enough that should_compact fires; the oversize file
+        // state then pushes the REBUILT base past COMPACT_BASE_MAX_TOKENS.
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        // Oversize file state (6k paths x ~11 tokens of announcement text
+        // ≈ 66k tokens, well past the 45k base cap by itself). Attached
+        // through the production mutator — `file_state` is a private field.
+        loop_.set_compaction_inputs(
+            crate::compaction::FileState {
+                read: (0..6_000)
+                    .map(|i| format!("/very/long/path/component/segment-{i:05}/file.rs"))
+                    .collect(),
+                modified: Vec::new(),
+            },
+            None,
+        );
+        loop_
+            .inject("prompt under a permanently failing round")
+            .expect("injects");
+        let events = loop_.run_turn().await.expect("the turn still completes");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "compaction_failed"
+            )),
+            "a compaction_failed Error event is emitted: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::Compaction { .. })),
+            "no Compaction event fired: the store was never replaced"
+        );
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref() == Some("prompt under a permanently failing round")),
+            "the live prompt survives in the untouched store"
+        );
     }
 
     /// Builds a loop wired with a truncating compactor and a caller-supplied
