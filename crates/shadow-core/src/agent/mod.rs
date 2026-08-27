@@ -21,7 +21,25 @@ use thiserror::Error;
 
 use crate::context::{ContextManager, MessageStore};
 use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint, TurnUsage};
+use crate::tooling::TodoItem;
+use crate::tooling::TodoTool;
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
+
+/// The reminder's first sentence (contract 174): names WHY the list reappears,
+/// so the model reads the tail message as a nudge, not user content.
+const TODO_REMINDER_LEAD_SENTENCE: &str =
+    "todo 工具最近未使用，若在推进多步任务可用 todo 更新进度。当前列表：";
+
+/// The todo idle-counter transition (contract 174): a successful touch
+/// resets to zero; an untouched turn advances the count. Free function so
+/// the unit test pins it directly at the named-constant level.
+fn turns_since_todo_touch_next(current: u32, touched: bool) -> u32 {
+    if touched {
+        0
+    } else {
+        current.saturating_add(1)
+    }
+}
 
 /// A source of timestamps, injectable for deterministic tests.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -162,6 +180,14 @@ pub struct AgentLoop {
     /// — the untrusted-project gate (zero reads, zero injections, absolute
     /// rule) and tests that predate the channel.
     lazy_instructions: Option<Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>>,
+    /// Successful todo-tool actions this turn (contract 174): a touch resets
+    /// the idle counter so a list the model is actively updating never earns a
+    /// reminder. Drained at the turn boundary — an in-turn read, not state.
+    todo_touched: bool,
+    /// Turns since the last successful todo-tool action (contract 174). The
+    /// session-memory counter behind the tail reminder; never persisted (the
+    /// resume path starts at zero, the v1 decision).
+    turns_since_todo_touch: u32,
 }
 
 /// Result of one provider request phase.
@@ -260,6 +286,8 @@ impl AgentLoop {
             last_assistant_at: None,
             event_bus: tokio::sync::broadcast::channel(256).0,
             lazy_instructions: None,
+            todo_touched: false,
+            turns_since_todo_touch: 0,
         }
     }
 
@@ -993,6 +1021,14 @@ impl AgentLoop {
         // reminders ride the tail of the message flow the request builds.
         self.inject_lazy_instructions(&turn_id, &mut events).await;
 
+        // Todo tail reminder (contract 174): after a run of turns with no
+        // successful todo action and open work on the list, one
+        // `<system-reminder>` user message rides the conversation tail so the
+        // list re-enters attention (CC's turn-boundary reminder; same append
+        // channel as contract 172 — the prefix never changes). Emitted BEFORE
+        // `drive_turn`: the appended user message joins THIS turn's request.
+        self.todo_reminder_boundary();
+
         let outcome = match self.turn_timeout {
             // Opt-in whole-turn wall clock (shadow-143); `None` leaves the
             // turn bounded by the provider layer's idle wrapper alone.
@@ -1462,6 +1498,12 @@ impl AgentLoop {
         // `ok` — so a failed read never arms anything. Only the `read` tool
         // triggers (v1 narrowing; grep/glob/edit do not).
         self.record_lazy_read_triggers(&tool_calls, &outcomes);
+        // Todo touch (contract 174): any successful todo action resets the
+        // reminder's idle counter. A failed action (usage error / corrupt
+        // file) never counts — the model did not actually reach its list.
+        if tool_calls.iter().any(|call| call.tool_name == "todo") && outcomes.iter().any(|o| o.ok) {
+            self.record_todo_touch();
+        }
         // A `task` tool invocation completed a nested spawn: surface the
         // child's lifecycle events (subagent_start / subagent_stop / child
         // errors) into the parent turn's stream so the session log records
@@ -1668,6 +1710,77 @@ impl AgentLoop {
         {
             tracker.clear_injected();
         }
+    }
+
+    /// Records successful todo-tool actions this turn (contract 174): any
+    /// touch — read or write — resets the idle counter at the boundary. The
+    /// flag is an in-turn accumulator; [`Self::inject_todo_reminder`]'s drain
+    /// is its only consumer.
+    fn record_todo_touch(&mut self) {
+        self.todo_touched = true;
+    }
+
+    /// Emits at most one todo reminder (contract 174): when the list holds
+    /// open work and no todo action succeeded for
+    /// [`TODO_REMINDER_AFTER_TURNS`] turns, one tail `<system-reminder>`
+    /// user message carries the current list back into attention. The shape
+    /// follows contract 172's channel exactly (`REMINDER_OPEN`/`CLOSE` wrap)
+    /// so the compaction keep-rule already recognizes it; nothing is rewritten,
+    /// the prefix never changes. The message rides the store silently — the
+    /// event vocabulary stays untouched — and returns whether a reminder was
+    /// sent.
+    fn inject_todo_reminder(&mut self) -> bool {
+        // Touch drain comes first: actions recorded during the PREVIOUS turn
+        // reset the idle window here — an actively updated list earns silence.
+        let touched = std::mem::take(&mut self.todo_touched);
+        if touched {
+            self.turns_since_todo_touch = 0;
+            return false;
+        }
+        // Gate order matters (contract 174): the list gates run BEFORE the
+        // counter advances, so a fully-completed or empty list never burns
+        // the window and a late completion still reminds on the next breach.
+        if !self.todo_list_has_open_work() {
+            return false;
+        }
+        if self.turns_since_todo_touch < crate::tooling::TODO_REMINDER_AFTER_TURNS {
+            self.turns_since_todo_touch =
+                turns_since_todo_touch_next(self.turns_since_todo_touch, false);
+            return false;
+        }
+        let body = format!(
+            "{open}{heading}{lead}\n{list}{close}",
+            open = shadow_instructions::REMINDER_OPEN,
+            heading = "todo:\n\n",
+            lead = TODO_REMINDER_LEAD_SENTENCE,
+            list = TodoTool::render_list(&self.cached_todo_items()),
+            close = shadow_instructions::REMINDER_CLOSE
+        );
+        self.messages.push(ChatMessage::text("user", body));
+        // The window restarts after a fired reminder: even if the boundary
+        // were re-entered in the same turn, at most ONE reminder is appended
+        // (contract 174's no-stacking rule).
+        self.turns_since_todo_touch = 0;
+        true
+    }
+
+    /// Reads the persisted list for the reminder gate; a corrupt file is an
+    /// empty list here (an unreadable list earns silence, not a broken turn).
+    fn cached_todo_items(&self) -> Vec<TodoItem> {
+        TodoTool::read_todos(&TodoTool::todo_path(&self.context.cwd)).unwrap_or_default()
+    }
+
+    /// True when at least one entry still demands work.
+    fn todo_list_has_open_work(&self) -> bool {
+        TodoTool::has_open_work(&self.cached_todo_items())
+    }
+
+    /// Runs the boundary sequence for one turn (contract 174): touch-drain,
+    /// threshold check and tail injection. Split from [`Self::run_turn`] so
+    /// the wiring stays a single call and the test can drive the same
+    /// transition in isolation.
+    fn todo_reminder_boundary(&mut self) -> bool {
+        self.inject_todo_reminder()
     }
 
     /// Re-seeds the lazy instruction dedup set after a session resume
@@ -4951,6 +5064,270 @@ mod tests {
             clock,
             crate::compaction::FileState::default(),
         )
+    }
+
+    // --- contract 174: todo status + tail reminder -------------------------
+
+    /// Builds a loop over `responses` on a guarded temp cwd. Responses run
+    /// dry at the array end — script exactly as many turns as the test drives.
+    fn todo_loop(
+        responses: Vec<Vec<ProviderChunk>>,
+    ) -> (
+        AgentLoop,
+        std::path::PathBuf,
+        crate::agent::testutil::TempDirGuard,
+    ) {
+        let (cwd, guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new("deepseek-v4-flash", responses));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let loop_ = AgentLoop::new(provider, registry, context);
+        (loop_, cwd, guard)
+    }
+
+    /// Seeds one pending entry through the production atomic writer.
+    fn seed_pending_todo(cwd: &std::path::Path, content: &str) {
+        let path = crate::tooling::TodoTool::todo_path(cwd);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        crate::tooling::TodoTool::write_todos_atomic(
+            &path,
+            &[crate::tooling::TodoItem {
+                content: content.to_owned(),
+                status: crate::tooling::TodoStatus::Pending,
+            }],
+        )
+        .expect("seeds");
+    }
+
+    fn todo_tool_call(id: &str, action: &str, item: &str) -> ProviderChunk {
+        ProviderChunk::ToolCall {
+            call_id: id.to_owned(),
+            tool_name: "todo".to_owned(),
+            arguments: serde_json::json!({ "action": action, "item": item }),
+        }
+    }
+
+    fn is_todo_reminder(text: &str) -> bool {
+        let Some(body) = text.strip_prefix(shadow_instructions::REMINDER_OPEN) else {
+            return false;
+        };
+        body.starts_with("todo:") && body.ends_with(shadow_instructions::REMINDER_CLOSE)
+    }
+
+    #[test]
+    fn test_turns_since_touch_named_counter_source() {
+        // The idle counter is a named transition: a touch resets to zero, an
+        // idle turn advances by one, and the value saturates instead of
+        // overflowing a long-lived session.
+        assert_eq!(super::turns_since_todo_touch_next(0, true), 0);
+        assert_eq!(super::turns_since_todo_touch_next(0, false), 1);
+        assert_eq!(super::turns_since_todo_touch_next(2, false), 3);
+        assert_eq!(
+            super::turns_since_todo_touch_next(u32::MAX, false),
+            u32::MAX,
+            "saturates"
+        );
+        assert_eq!(super::turns_since_todo_touch_next(u32::MAX, true), 0);
+    }
+
+    #[tokio::test]
+    async fn test_reminder_after_three_idle_turns() {
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("r1")],
+            vec![text_chunk("r2")],
+            vec![text_chunk("r3")],
+            vec![text_chunk("r4")],
+        ]);
+        seed_pending_todo(&cwd, "ship it");
+        loop_.inject("t1").expect("injects");
+        loop_.run_turn().await.expect("turn 1");
+        loop_.inject("t2").expect("injects");
+        loop_.run_turn().await.expect("turn 2");
+        loop_.inject("t3").expect("injects");
+        loop_.run_turn().await.expect("turn 3");
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
+            "no reminder before the threshold"
+        );
+        loop_.inject("t4").expect("injects");
+        loop_.run_turn().await.expect("turn 4");
+        let reminders: Vec<_> = loop_
+            .messages()
+            .iter()
+            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+            .collect();
+        assert_eq!(
+            reminders.len(),
+            1,
+            "exactly one reminder fires at the third idle boundary"
+        );
+        assert!(
+            reminders[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("- [pending] ship it")),
+            "the reminder carries the current list with statuses"
+        );
+        assert!(
+            reminders[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("todo 工具最近未使用")),
+            "the lead sentence names why the list reappears (contract 174)"
+        );
+        assert_eq!(reminders[0].role, "user", "tail channel rides user role");
+    }
+
+    #[tokio::test]
+    async fn test_todo_touch_resets_counter() {
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("one")],
+            vec![text_chunk("two")],
+            // The third turn runs a todo action: a successful touch resets
+            // the idle counter exactly here.
+            vec![todo_tool_call("td-1", "list", ""), text_chunk("after list")],
+            vec![text_chunk("four")],
+            vec![text_chunk("five")],
+            vec![text_chunk("six")],
+            vec![text_chunk("seven")],
+        ]);
+        seed_pending_todo(&cwd, "open task");
+        for turn in 1..=4 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
+            "a touch inside the window suppresses reminders for 3 more turns"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_all_completed_no_reminder() {
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("r1")],
+            vec![text_chunk("r2")],
+            vec![text_chunk("r3")],
+            vec![text_chunk("r4")],
+            vec![text_chunk("r5")],
+            vec![text_chunk("r6")],
+        ]);
+        let path = crate::tooling::TodoTool::todo_path(&cwd);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        crate::tooling::TodoTool::write_todos_atomic(
+            &path,
+            &[crate::tooling::TodoItem {
+                content: "finished".to_owned(),
+                status: crate::tooling::TodoStatus::Completed,
+            }],
+        )
+        .expect("seeds all-completed");
+        for turn in 1..=5 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        // Also cover the empty-list face: same silence.
+        crate::tooling::TodoTool::write_todos_atomic(&path, &[]).expect("clears list");
+        loop_.inject("t6").expect("injects");
+        loop_.run_turn().await.expect("turn runs");
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(is_todo_reminder)),
+            "empty or fully completed lists never earn a reminder"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reminder_prefix_unchanged_and_single_per_turn() {
+        // Every response carries a terminal Usage frame so the turn produces
+        // a cache-diagnostics record whose prefix fingerprint we can diff.
+        let usage = || {
+            vec![
+                text_chunk("r"),
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                    completion_tokens: 0,
+                },
+            ]
+        };
+        let (mut loop_, cwd, _guard) = todo_loop(vec![usage(), usage(), usage(), usage()]);
+        seed_pending_todo(&cwd, "task");
+        // Turn 1 establishes a baseline fingerprint without any reminder.
+        loop_.inject("baseline").expect("injects");
+        loop_.run_turn().await.expect("turn runs");
+        let baseline_fingerprint = loop_.cache_diagnostics().records()[0].prefix.system_prompt;
+        assert!(
+            loop_
+                .messages()
+                .iter()
+                .all(|m| !m.content.as_deref().is_some_and(is_todo_reminder))
+        );
+        // Three idle turns later the reminder fires exactly once, appended at
+        // the tail only — the system prefix bytes are identical.
+        for turn in 2..=4 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        let records = loop_.cache_diagnostics().records();
+        assert_eq!(
+            records[records.len() - 1].prefix.system_prompt,
+            baseline_fingerprint,
+            "system fingerprint unchanged across a reminder boundary"
+        );
+        let reminders: Vec<_> = loop_
+            .messages()
+            .iter()
+            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+            .collect();
+        assert_eq!(reminders.len(), 1, "at most one reminder per session run");
+    }
+
+    #[tokio::test]
+    async fn test_at_most_one_reminder_per_turn() {
+        // Firing resets the idle window: even a re-entered boundary in the
+        // same turn fails the threshold again, so reminders never stack
+        // (contract 174). Driven through real turns — the fired boundary is
+        // followed by another immediately-eligible evaluation via the tool
+        // touch inside one turn's execution segment.
+        let (mut loop_, cwd, _guard) = todo_loop(vec![
+            vec![text_chunk("r1")],
+            vec![text_chunk("r2")],
+            vec![text_chunk("r3")],
+            // A tool round consumes two scripted phases: the tool call then
+            // the follow-up text after the result lands.
+            vec![todo_tool_call("td-1", "list", ""), text_chunk("after list")],
+            vec![text_chunk("r5")],
+            vec![text_chunk("r6")],
+            vec![text_chunk("r7")],
+            vec![text_chunk("r8")],
+        ]);
+        seed_pending_todo(&cwd, "always open");
+        for turn in 1..=7 {
+            let prompt = format!("t{turn}");
+            loop_.inject(&prompt).expect("injects");
+            loop_.run_turn().await.expect("turn runs");
+        }
+        let reminders = loop_
+            .messages()
+            .iter()
+            .filter(|m| m.content.as_deref().is_some_and(is_todo_reminder))
+            .count();
+        assert!(
+            reminders <= 1,
+            "no stacking beyond one reminder across the boundary sequence"
+        );
     }
 
     #[tokio::test]

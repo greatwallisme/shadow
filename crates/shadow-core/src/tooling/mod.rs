@@ -1972,20 +1972,135 @@ impl Tool for TaskTool {
     }
 }
 
+/// Turns without any successful todo-tool action after which the turn-end
+/// reminder fires (contract 174; CC's message.ts:3770-3779 shape). Single
+/// source: the production loop reads this constant, never a literal.
+pub const TODO_REMINDER_AFTER_TURNS: u32 = 3;
+
 /// The session task-list tool; reads and updates a persisted JSON list.
+///
+/// Entries carry a three-state status machine (contract 174): `pending` /
+/// `in_progress` / `completed`, rendered verbatim in `list` output and in
+/// the turn-end tail reminder.
 #[derive(Debug)]
-struct TodoTool;
+pub struct TodoTool;
+
+/// One task-list entry with its lifecycle state (contract 174). The serde
+/// shape — a JSON object array of `{content, status}` — is the single source
+/// for both directions of the on-disk format (`list` renders FROM these; the
+/// reminder reuses that line renderer).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TodoItem {
+    /// The task description.
+    pub content: String,
+    /// The entry's lifecycle state.
+    pub status: TodoStatus,
+}
+
+/// Task-entry lifecycle states (contract 174's CC-shaped machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    /// Not started; the state every `add` produces.
+    #[default]
+    Pending,
+    /// Actively being worked; at most one per list (the `start` mutex).
+    InProgress,
+    /// Done; terminal — `start` refuses to revive it.
+    Completed,
+}
+
+impl TodoStatus {
+    /// The wire/verbatim word (`pending` / `in_progress` / `completed`) —
+    /// one source shared by `list` rendering and the reminder renderer.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// How [`TodoTool::parse_todos`] interpreted a `todo.json` payload.
+enum ParsedTodos {
+    /// Already in the object-array format; round-trips unchanged.
+    Current(Vec<TodoItem>),
+    /// The pre-174 string-array format; every entry upgrades to `pending`
+    /// (in-memory) and the caller writes the new format back.
+    Legacy(Vec<TodoItem>),
+}
+
+/// Reads and interprets a raw `todo.json` payload under the contract-174
+/// two-format rule: the object array parses as-is; the legacy string array
+/// upgrades entry-by-entry to `pending`; anything else is corrupt.
+fn parse_todos(text: &str) -> Result<ParsedTodos, ToolError> {
+    let corruption = |detail: String| ToolError::Execution {
+        tool: "todo".to_owned(),
+        message: format!("todo.json is corrupt: {detail}"),
+    };
+    if let Ok(items) = serde_json::from_str::<Vec<TodoItem>>(text) {
+        return Ok(ParsedTodos::Current(items));
+    }
+    // The legacy probe must not swallow non-array shapes into migration: try
+    // the string array explicitly so an object array with BAD entries falls
+    // through here as corrupt, not as a zero-item legacy migration (which
+    // would silently wipe bad data on write).
+    match serde_json::from_str::<Vec<String>>(text) {
+        Ok(strings) => Ok(ParsedTodos::Legacy(
+            strings
+                .into_iter()
+                .map(|content| TodoItem {
+                    content,
+                    status: TodoStatus::Pending,
+                })
+                .collect(),
+        )),
+        Err(e) => Err(corruption(e.to_string())),
+    }
+}
 
 impl TodoTool {
-    fn todo_path(cwd: &Path) -> PathBuf {
+    pub(crate) fn todo_path(cwd: &Path) -> PathBuf {
         cwd.join(".shadow").join("todo.json")
+    }
+
+    /// Renders one entry as the `- [status] content` line — the single row
+    /// format `list` prints and the turn-end reminder reuses (contract 174
+    /// single-source rule). Public so the agent-loop tail reminder renders
+    /// from the same source instead of re-implementing the row shape.
+    #[must_use]
+    pub fn render_line(item: &TodoItem) -> String {
+        format!("- [{}] {}", item.status.as_str(), item.content)
+    }
+
+    /// Renders the full list (`list` output and the reminder body share this;
+    /// an empty list renders as the empty string).
+    pub fn render_list(items: &[TodoItem]) -> String {
+        items
+            .iter()
+            .map(Self::render_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// True when at least one entry still demands work (contract 174 reminder
+    /// gate): an empty or all-completed list never earns a reminder.
+    #[must_use]
+    pub fn has_open_work(items: &[TodoItem]) -> bool {
+        items
+            .iter()
+            .any(|item| item.status != TodoStatus::Completed)
     }
 
     /// Reads the persisted task list. A corrupt JSON file is an error, not an
     /// empty list: the read side surfaces the damage instead of pretending the
     /// list is empty (the write side rebuilds corrupt data on add, contract
-    /// 043).
-    fn read_todos(path: &Path) -> Result<Vec<String>, ToolError> {
+    /// 043). A legacy string-array file migrates IN PLACE: the upgraded
+    /// entries are written back before the caller sees them, so the very
+    /// first touch completes the transition with zero user action.
+    pub(crate) fn read_todos(path: &Path) -> Result<Vec<TodoItem>, ToolError> {
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -1993,23 +2108,28 @@ impl TodoTool {
             tool: "todo".to_owned(),
             message: format!("{}: {e}", path.display()),
         })?;
-        serde_json::from_str(&text).map_err(|e| ToolError::Execution {
-            tool: "todo".to_owned(),
-            message: format!("todo.json is corrupt: {e}"),
-        })
+        match parse_todos(&text)? {
+            ParsedTodos::Current(items) => Ok(items),
+            ParsedTodos::Legacy(items) => {
+                Self::write_todos_atomic(path, &items)?;
+                Ok(items)
+            }
+        }
     }
 
     /// Reads the task list for a write operation. A corrupt file degrades to
     /// an empty list so the write side can rebuild it atomically instead of
-    /// being locked out forever (contract 043).
-    fn read_todos_for_write(path: &Path) -> Vec<String> {
+    /// being locked out forever (contract 043). A legacy file upgrades the
+    /// same way as the read side, minus surfacing a write error: the action
+    /// about to run overwrites it anyway, so the migration rides along.
+    fn read_todos_for_write(path: &Path) -> Vec<TodoItem> {
         Self::read_todos(path).unwrap_or_default()
     }
 
     /// Writes the task list atomically: temp file + fsync + rename, so a
     /// crash mid-write leaves either the old complete content or the new
     /// complete content — never a truncated file (contract 043).
-    fn write_todos_atomic(path: &Path, todos: &[String]) -> Result<(), ToolError> {
+    pub(crate) fn write_todos_atomic(path: &Path, todos: &[TodoItem]) -> Result<(), ToolError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ToolError::Execution {
                 tool: "todo".to_owned(),
@@ -2046,8 +2166,8 @@ impl Tool for TodoTool {
         DEF.get_or_init(|| {
             def(
                 "todo",
-                "List or update the session todo list (`action` in add/remove/list).",
-                serde_json::json!({ "type": "object", "properties": { "action": { "type": "string" }, "item": { "type": "string" } }, "required": ["action"] }),
+                "List or update the session todo list (`action` in add/remove/list/start/complete). `add` creates a pending entry; `start` marks one in_progress (demoting any other); `complete` finishes it.",
+                serde_json::json!({ "type": "object", "properties": { "action": { "type": "string", "enum": ["add", "remove", "list", "start", "complete"] }, "item": { "type": "string" } }, "required": ["action"] }),
                 false,
                 false,
             )
@@ -2066,21 +2186,63 @@ impl Tool for TodoTool {
             match action {
                 "list" => {
                     let todos = Self::read_todos(&path)?;
-                    Ok(ToolOutput::ok(todos.join("\n")))
+                    Ok(ToolOutput::ok(Self::render_list(&todos)))
                 }
                 "add" => {
+                    // `add` always produces `pending` (contract 174): the
+                    // action takes no status argument, so a completed entry
+                    // can never be re-created in a done state — revival goes
+                    // through a fresh entry.
                     let item = arg(&args, "item")?;
                     let mut todos = Self::read_todos_for_write(&path);
-                    todos.push(item.to_owned());
+                    todos.push(TodoItem {
+                        content: item.to_owned(),
+                        status: TodoStatus::Pending,
+                    });
                     Self::write_todos_atomic(&path, &todos)?;
                     Ok(ToolOutput::ok(format!("added: {item}")))
                 }
                 "remove" => {
                     let item = arg(&args, "item")?;
                     let mut todos = Self::read_todos_for_write(&path);
-                    todos.retain(|t| t != item);
+                    todos.retain(|t| t.content != item);
                     Self::write_todos_atomic(&path, &todos)?;
                     Ok(ToolOutput::ok(format!("removed: {item}")))
+                }
+                "start" | "complete" => {
+                    let item = arg(&args, "item")?;
+                    let mut todos = Self::read_todos_for_write(&path);
+                    let Some(position) = todos.iter().position(|t| t.content == item) else {
+                        return Err(ToolError::InvalidArguments {
+                            tool: "todo".to_owned(),
+                            detail: format!("no todo named `{item}`"),
+                        });
+                    };
+                    // A completed entry can never be revived (contract 174):
+                    // the lifecycles are one-way, so `start` refuses and the
+                    // model rebuilds via `add` instead of rewinding state.
+                    if action == "start" && todos[position].status == TodoStatus::Completed {
+                        return Err(ToolError::InvalidArguments {
+                            tool: "todo".to_owned(),
+                            detail: format!(
+                                "`{item}` is already completed; use add to create a new entry"
+                            ),
+                        });
+                    }
+                    if action == "complete" {
+                        todos[position].status = TodoStatus::Completed;
+                    } else {
+                        // The single-in-progress mutex: beginning B demotes A
+                        // back to pending (contract 174).
+                        for other in &mut todos {
+                            if other.status == TodoStatus::InProgress && other.content != item {
+                                other.status = TodoStatus::Pending;
+                            }
+                        }
+                        todos[position].status = TodoStatus::InProgress;
+                    }
+                    Self::write_todos_atomic(&path, &todos)?;
+                    Ok(ToolOutput::ok(Self::render_list(&todos)))
                 }
                 other => Err(ToolError::InvalidArguments {
                     tool: "todo".to_owned(),
@@ -2778,6 +2940,271 @@ mod tests {
         (guard.path().to_path_buf(), guard)
     }
 
+    /// A fresh guarded cwd plus its todo path and tool context — one shared
+    /// sandbox per test so multi-action scenarios hit the same todo.json.
+    fn todo_sandbox() -> (
+        crate::tools::ToolContext,
+        PathBuf,
+        Arc<dyn crate::tools::Tool>,
+        crate::agent::testutil::TempDirGuard,
+    ) {
+        let (dir, guard) = temp_dir();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let path = super::TodoTool::todo_path(&dir);
+        let tool = builtin_registry()
+            .get("todo")
+            .map(Arc::clone)
+            .expect("todo registered");
+        (ctx, path, tool, guard)
+    }
+
+    // --- contract 174: status machine -------------------------------------
+
+    #[tokio::test]
+    async fn test_start_marks_in_progress_exclusive() {
+        let (ctx, path, tool, _guard) = todo_sandbox();
+        for item in ["A", "B"] {
+            tool.run(&ctx, serde_json::json!({"action": "add", "item": item}))
+                .await
+                .expect("adds");
+        }
+        tool.run(&ctx, serde_json::json!({"action": "start", "item": "A"}))
+            .await
+            .expect("starts A");
+        tool.run(&ctx, serde_json::json!({"action": "start", "item": "B"}))
+            .await
+            .expect("starts B");
+        let parsed: Vec<super::TodoItem> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads")).expect("parses");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.iter().find(|t| t.content == "B").map(|t| t.status),
+            Some(super::TodoStatus::InProgress),
+            "started B is in progress"
+        );
+        assert_eq!(
+            parsed.iter().find(|t| t.content == "A").map(|t| t.status),
+            Some(super::TodoStatus::Pending),
+            "previous in-progress A demoted to pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_complete_marks_completed() {
+        let (ctx, path, tool, _guard) = todo_sandbox();
+        tool.run(&ctx, serde_json::json!({"action": "add", "item": "solo"}))
+            .await
+            .expect("adds");
+        tool.run(
+            &ctx,
+            serde_json::json!({"action": "complete", "item": "solo"}),
+        )
+        .await
+        .expect("completes");
+        let parsed: Vec<super::TodoItem> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads")).expect("parses");
+        assert_eq!(parsed[0].status, super::TodoStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_add_always_pending() {
+        let (ctx, path, tool, _guard) = todo_sandbox();
+        // Seed the file with entries in every state (the new-format write
+        // helper round-trips through the same serde source).
+        super::TodoTool::write_todos_atomic(
+            &path,
+            &[
+                super::TodoItem {
+                    content: "done".to_owned(),
+                    status: super::TodoStatus::Completed,
+                },
+                super::TodoItem {
+                    content: "active".to_owned(),
+                    status: super::TodoStatus::InProgress,
+                },
+            ],
+        )
+        .expect("seeds");
+        tool.run(&ctx, serde_json::json!({"action": "add", "item": "fresh"}))
+            .await
+            .expect("adds");
+        let parsed: Vec<super::TodoItem> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads")).expect("parses");
+        assert_eq!(
+            parsed.last().map(|t| (t.content.as_str(), t.status)),
+            Some(("fresh", super::TodoStatus::Pending)),
+            "add takes no status argument and always produces pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_renders_status_lines() {
+        let (ctx, path, tool, _guard) = todo_sandbox();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        super::TodoTool::write_todos_atomic(
+            &path,
+            &[
+                super::TodoItem {
+                    content: "p".to_owned(),
+                    status: super::TodoStatus::Pending,
+                },
+                super::TodoItem {
+                    content: "a".to_owned(),
+                    status: super::TodoStatus::InProgress,
+                },
+                super::TodoItem {
+                    content: "c".to_owned(),
+                    status: super::TodoStatus::Completed,
+                },
+            ],
+        )
+        .expect("seeds");
+        let out = tool
+            .run(&ctx, serde_json::json!({"action": "list"}))
+            .await
+            .expect("lists");
+        assert_eq!(
+            out.text, "- [pending] p\n- [in_progress] a\n- [completed] c",
+            "verbatim status words, one `- [status] content` row per entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_start_completed_returns_usage_error() {
+        let (ctx, _path, tool, _guard) = todo_sandbox();
+        tool.run(&ctx, serde_json::json!({"action": "add", "item": "gone"}))
+            .await
+            .expect("adds");
+        tool.run(
+            &ctx,
+            serde_json::json!({"action": "complete", "item": "gone"}),
+        )
+        .await
+        .expect("completes");
+        let err = tool
+            .run(&ctx, serde_json::json!({"action": "start", "item": "gone"}))
+            .await
+            .expect_err("reviving a completed entry is refused");
+        match err {
+            ToolError::InvalidArguments { detail, .. } => {
+                assert!(
+                    detail.contains("already completed") && detail.contains("add"),
+                    "error names the entry and points at add: {detail}"
+                );
+            }
+            other => panic!("expected InvalidArguments, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unknown_action_rejected() {
+        let (ctx, _path, tool, _guard) = todo_sandbox();
+        let err = tool
+            .run(&ctx, serde_json::json!({"action": "foo"}))
+            .await
+            .expect_err("unknown action rejected");
+        match err {
+            ToolError::InvalidArguments { detail, .. } => {
+                assert!(detail.contains("unknown action `foo`"), "{detail}");
+            }
+            other => panic!("expected InvalidArguments, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_new_format_roundtrip() {
+        // The object-array format round-trips field-for-field (serde is the
+        // single parse+serialize source, contract 174).
+        let items = vec![
+            super::TodoItem {
+                content: "a".to_owned(),
+                status: super::TodoStatus::Pending,
+            },
+            super::TodoItem {
+                content: "b".to_owned(),
+                status: super::TodoStatus::InProgress,
+            },
+            super::TodoItem {
+                content: "c".to_owned(),
+                status: super::TodoStatus::Completed,
+            },
+        ];
+        let json = serde_json::to_string_pretty(&items).expect("serializes");
+        let back: Vec<super::TodoItem> = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back, items);
+        // And the on-disk round trip via the atomic writer agrees.
+        let (dir, _guard) = temp_dir();
+        let path = super::TodoTool::todo_path(&dir);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        super::TodoTool::write_todos_atomic(&path, &items).expect("writes");
+        let text = std::fs::read_to_string(&path).expect("reads");
+        match super::parse_todos(&text).expect("parses") {
+            super::ParsedTodos::Current(back) => assert_eq!(back, items),
+            super::ParsedTodos::Legacy(_) => panic!("new format must not read as legacy"),
+        }
+    }
+
+    #[test]
+    fn test_corrupt_file_semantics_preserved() {
+        // Read side reports corruption; the write side degrades to a rebuild;
+        // neither path mis-classifies a bad ENTRY inside an object array as a
+        // legacy migration that would silently wipe it (contract 043 /
+        // contract 174).
+        let corrupt_object_array =
+            r#"[{"content":"x","status":"sideways"},{"content":"y","status":"pending"}]"#;
+        match super::parse_todos(corrupt_object_array) {
+            Ok(super::ParsedTodos::Current(items)) => {
+                panic!("a bad status value must not parse as current: {items:?}");
+            }
+            Ok(super::ParsedTodos::Legacy(items)) => {
+                panic!("a bad status value must not migrate as legacy (would wipe): {items:?}");
+            }
+            Err(_) => {}
+        }
+        // And a malformed JSON payload is equally corrupt.
+        assert!(super::parse_todos("{not valid json").is_err());
+    }
+
+    #[test]
+    fn render_line_is_single_source() {
+        // The reminder renderer and list share the exact same row shape.
+        let item = super::TodoItem {
+            content: "t".to_owned(),
+            status: super::TodoStatus::InProgress,
+        };
+        assert_eq!(
+            super::TodoTool::render_line(&item),
+            "- [in_progress] t",
+            "`list` output and the tail reminder must never drift"
+        );
+    }
+
+    #[test]
+    fn test_reminder_threshold_named_constant_structural() {
+        // The reminder turn threshold lives on exactly one named definition
+        // in shadow-core; neither the production tooling module nor the
+        // production agent loop carries a stray literal (contract 174).
+        let tooling = include_str!("mod.rs");
+        let agent = include_str!("../agent/mod.rs");
+        for (name, source) in [("tooling", tooling), ("agent", agent)] {
+            let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+            assert!(
+                name != "tooling"
+                    || production.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 3;")
+                        == production.contains("TODO_REMINDER_AFTER_TURNS"),
+                "the constant is defined in the tooling module"
+            );
+            assert!(
+                production.matches("= 3;").count()
+                    <= production.matches("TODO_REMINDER_AFTER_TURNS").count(),
+                "{name} module: no production literal substitutes for the threshold"
+            );
+        }
+        // And both consumers read the named constant.
+        assert!(tooling.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 3"));
+        assert!(agent.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS"));
+    }
+
     /// Kills stale probe-token processes left by a previously crashed run
     /// (contract 133 leak hygiene): a failed run can orphan its `sleep` /
     /// `yes` probe before the group kill lands, and the next run's `pgrep`
@@ -3378,30 +3805,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_todo_valid_json_roundtrip() {
-        // A legal task-list file reads back, accepts an addition and keeps
-        // the original entries intact (contract 040).
+    async fn test_legacy_string_array_migrated_in_place() {
+        // A pre-174 string-array todo.json upgrades entry-by-entry to
+        // pending on the first touch, is written back in the new object
+        // format, loses nothing, and then accepts an addition alongside the
+        // migrated entries (contract 174).
         let (dir, _guard) = temp_dir();
         let todo_dir = dir.join(".shadow");
         std::fs::create_dir_all(&todo_dir).expect("dir creates");
         let path = todo_dir.join("todo.json");
-        std::fs::write(&path, "[\"first\",\"second\"]").expect("writes");
+        std::fs::write(&path, "[\"first\",\"second\"]").expect("writes legacy format");
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         let registry = builtin_registry();
         let todo = registry.get("todo").expect("todo registered");
+        let listed = todo
+            .run(&ctx, serde_json::json!({ "action": "list" }))
+            .await
+            .expect("list migrates in place");
+        assert_eq!(
+            listed.text, "- [pending] first\n- [pending] second",
+            "legacy entries read as pending in the new render"
+        );
+        let parsed: Vec<super::TodoItem> =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
+                .expect("file rewritten in the new object format");
+        assert_eq!(parsed.len(), 2, "zero entries lost");
+        assert!(
+            parsed
+                .iter()
+                .all(|t| t.status == super::TodoStatus::Pending)
+        );
         todo.run(
             &ctx,
             serde_json::json!({ "action": "add", "item": "third" }),
         )
         .await
-        .expect("add succeeds");
-        let parsed: Vec<String> =
+        .expect("add succeeds after migration");
+        let parsed: Vec<super::TodoItem> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
                 .expect("valid json");
-        assert_eq!(
-            parsed,
-            vec!["first".to_owned(), "second".to_owned(), "third".to_owned()]
-        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].status, super::TodoStatus::Pending);
     }
 
     /// A test sandbox that admits only paths under its root (contract 043
@@ -4369,10 +4813,16 @@ mod tests {
         )
         .await
         .expect("add rebuilds");
-        let parsed: Vec<String> =
+        let parsed: Vec<super::TodoItem> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
                 .expect("valid json after rebuild");
-        assert_eq!(parsed, vec!["rebuilt".to_owned()]);
+        assert_eq!(
+            parsed,
+            vec![super::TodoItem {
+                content: "rebuilt".to_owned(),
+                status: super::TodoStatus::Pending
+            }]
+        );
     }
 
     #[tokio::test]
@@ -4392,10 +4842,16 @@ mod tests {
         todo.run(&ctx, serde_json::json!({ "action": "add", "item": "two" }))
             .await
             .expect("add succeeds");
-        let parsed: Vec<String> =
+        let parsed: Vec<super::TodoItem> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("reads"))
                 .expect("valid json");
-        assert_eq!(parsed, vec!["one".to_owned(), "two".to_owned()]);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|t| t.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
         assert!(
             !path.with_extension("json.tmp").exists(),
             "no temp file left behind after the atomic rename"
