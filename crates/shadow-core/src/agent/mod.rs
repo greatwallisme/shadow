@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use shadow_execpolicy::Decision;
-use shadow_protocol::{Event, EventKind};
+use shadow_protocol::{Event, EventKind, TurnUsageReport};
 use shadow_provider::{
     ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError,
     Streaming, ToolCall, ToolCallFunction,
@@ -85,6 +85,28 @@ pub enum LoopError {
     CompactionFailed(String),
 }
 
+/// The classified error kind for one failed turn (contract 044/091
+/// vocabulary, single source): `timeout` for a stream-idle deadline, the
+/// whole-turn timeout reports as `interrupted` (matching the cancellation
+/// convention), `empty` for an empty success (contract 052), everything
+/// else `provider`. Both the in-stream `Error` event and the
+/// `TurnCompleted` terminal marker classify through THIS function so the
+/// two faces of one failure can never drift.
+fn classify_loop_error(error: &LoopError) -> String {
+    match error {
+        LoopError::Provider(ProviderError::Upstream { status: 0, message })
+            if message == shadow_provider::STREAM_IDLE_MESSAGE =>
+        {
+            "timeout".to_owned()
+        }
+        // Cancellation and the whole-turn deadline share the interruption
+        // convention (contract 095).
+        LoopError::Cancelled | LoopError::TimedOut => "interrupted".to_owned(),
+        LoopError::EmptyResponse => "empty".to_owned(),
+        _ => "provider".to_owned(),
+    }
+}
+
 /// The agent main loop.
 #[derive(Debug)]
 pub struct AgentLoop {
@@ -150,6 +172,13 @@ pub struct AgentLoop {
     /// Per-session cache usage recorder (contract 020). Fed from the
     /// providers' terminal usage chunks; read via [`AgentLoop::cache_diagnostics`].
     cache_diagnostics: CacheDiagnostics,
+    /// The provider's usage report from the most recent provider phase of the
+    /// CURRENT turn (shadow-162 review fix): captured where the
+    /// `TurnUsage` event is emitted and consumed by the turn's
+    /// `TurnCompleted` terminal event, so the boundary is self-contained.
+    /// `take`n at the turn end; a turn whose provider never reported usage
+    /// carries `None`.
+    last_turn_usage: Option<(u64, u64, u64)>,
     /// The production compaction driver (contract 102): when present, the turn
     /// start drives time-based micro-compaction and the auto-compaction
     /// threshold so `micro_compact` / `should_compact` are no longer
@@ -280,6 +309,7 @@ impl AgentLoop {
             rebuild_head_len: None,
             request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
+            last_turn_usage: None,
             compactor: None,
             file_state: crate::compaction::FileState::default(),
             session_summary_path: None,
@@ -1037,23 +1067,51 @@ impl AgentLoop {
             }
             None => Ok(self.drive_turn(&turn_id, &mut events).await),
         };
-        let result = match outcome {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Err(_elapsed) => {
-                let timeout_event = Event {
-                    seq: next_seq(&events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.clone(),
-                    kind: EventKind::Error {
-                        kind: "interrupted".to_owned(),
-                        message: "turn timed out".to_owned(),
-                    },
-                };
-                emit_event(&self.event_bus, &mut events, timeout_event);
-                Err(LoopError::TimedOut)
-            }
+        // Turn terminal marker (shadow-162 review fix): every turn — success
+        // or failure — ends with one `TurnCompleted` event as the wire-visible
+        // boundary, so streaming consumers key end-of-turn on this event
+        // instead of guessing from frame shapes (`text_delta` is not
+        // terminal: a narrating turn emits text before tool phases). The
+        // usage report rides along when the provider reported one this turn;
+        // the classified failure kind rides along when it failed.
+        let (failure_kind, result) = match outcome {
+            Ok(Ok(())) => (None, Ok(())),
+            Ok(Err(error)) => (Some(classify_loop_error(&error)), Err(error)),
+            Err(_elapsed) => (Some("interrupted".to_owned()), Err(LoopError::TimedOut)),
         };
+        let turn_completed = Event {
+            seq: next_seq(&events),
+            ts: self.clock.now(),
+            turn_id: turn_id.clone(),
+            kind: EventKind::TurnCompleted {
+                usage: self
+                    .last_turn_usage
+                    .take()
+                    .map(|(hit, miss, completion)| TurnUsageReport {
+                        prompt_cache_hit_tokens: hit,
+                        prompt_cache_miss_tokens: miss,
+                        completion_tokens: completion,
+                    }),
+                failure: failure_kind.clone(),
+            },
+        };
+        emit_event(&self.event_bus, &mut events, turn_completed);
+        // The timeout arm's classified error event must still enter the
+        // stream (the in-flight provider phase was dropped by the deadline —
+        // contract 038/091): emit it before the failure is returned so the
+        // `TurnCompleted.failure` class and the retained error event agree.
+        if let Err(LoopError::TimedOut) = &result {
+            let timeout_event = Event {
+                seq: next_seq(&events),
+                ts: self.clock.now(),
+                turn_id: turn_id.clone(),
+                kind: EventKind::Error {
+                    kind: "interrupted".to_owned(),
+                    message: "turn timed out".to_owned(),
+                },
+            };
+            emit_event(&self.event_bus, &mut events, timeout_event);
+        }
         // last_events is the error-path view only: a failed turn's terminal
         // events (including the error event) are retained for callers to
         // record or audit; a successful turn does not grow it, so the retained
@@ -1230,21 +1288,11 @@ impl AgentLoop {
                 Err(error) => {
                     // A stream/provider failure surfaces as an error event
                     // instead of an empty success (contract 037): the partial
-                    // turn records what failed and why. A stream-idle timeout
-                    // arrives as the provider layer's `Upstream` idle error
-                    // (contract 091) and is tagged `timeout` (matching the
-                    // whole-turn `interrupted` convention), not `provider`
-                    // (contract 044). The message match goes through the
-                    // provider's shared constant so the vocabulary has one
-                    // source across crates (contract 095).
-                    let kind = match &error {
-                        LoopError::Provider(ProviderError::Upstream { status: 0, message })
-                            if message == shadow_provider::STREAM_IDLE_MESSAGE =>
-                        {
-                            "timeout".to_owned()
-                        }
-                        _ => "provider".to_owned(),
-                    };
+                    // turn records what failed and why. Classification goes
+                    // through the single source (shadow-162 review fix), so
+                    // this event and the turn's `TurnCompleted` marker carry
+                    // the same class by construction.
+                    let kind = classify_loop_error(&error);
                     emit_event(
                         &self.event_bus,
                         events,
@@ -1428,6 +1476,15 @@ impl AgentLoop {
                         },
                     };
                     emit_event(&self.event_bus, events, usage_event);
+                    // Capture for the turn's `TurnCompleted` terminal event
+                    // (shadow-162 review fix): the boundary carries the same
+                    // provider-truth numbers so consumers need no separate
+                    // usage-frame hunt.
+                    self.last_turn_usage = Some((
+                        prompt_cache_hit_tokens,
+                        prompt_cache_miss_tokens,
+                        completion_tokens,
+                    ));
                 }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
@@ -3389,23 +3446,20 @@ mod tests {
 
     #[test]
     fn test_drive_turn_match_arms_reachable() {
-        // Structural guard (contract 095): the drive_turn error-classification
-        // match carries NO `LoopError::TimedOut` arm (the whole-turn timeout
-        // drops the drive_turn future — its error is constructed and returned
-        // by run_turn itself and never reaches phase error handling), and the
-        // idle arm matches through the provider's shared constant, with a
-        // `provider` fallback arm present.
+        // Structural guard (contract 095, re-anchored by the shadow-162
+        // review fix): the turn error classification lives in the SINGLE
+        // source `classify_loop_error` — it matches the idle arm through the
+        // provider's shared constant and keeps a `provider` fallback. The
+        // `TimedOut` arm there is REACHABLE now (run_turn's terminal marker
+        // classifies through the same function), so the guard pins exactly
+        // that: one classification site, constant-based idle matching.
         let source = include_str!("mod.rs");
         let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
         let classification = production
-            .split("let kind = match &error {")
+            .split("fn classify_loop_error(error: &LoopError) -> String {")
             .nth(1)
-            .and_then(|rest| rest.split("\n                    };").next())
+            .and_then(|rest| rest.split("\n}").next())
             .unwrap_or("");
-        assert!(
-            !classification.contains("LoopError::TimedOut"),
-            "drive_turn classification must not carry the unreachable TimedOut arm:\n{classification}"
-        );
         assert!(
             classification.contains("shadow_provider::STREAM_IDLE_MESSAGE"),
             "the idle arm must match via the shared provider constant:\n{classification}"
@@ -3413,6 +3467,17 @@ mod tests {
         assert!(
             classification.contains("\"provider\""),
             "the provider fallback arm must remain:\n{classification}"
+        );
+        assert!(
+            classification.contains("\"interrupted\""),
+            "the cancellation/timeout arm shares the interruption convention:\n{classification}"
+        );
+        // Exactly one production classification site exists (no drifted
+        // copies).
+        assert_eq!(
+            production.matches("fn classify_loop_error").count(),
+            1,
+            "the classification is single-sourced"
         );
         // The idle message literal exists nowhere in core production source:
         // the vocabulary crosses crates as a symbol, not a string.
@@ -7336,7 +7401,9 @@ mod tests {
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, registry, context);
         let events = loop_.run_turn().await.expect("turn succeeds");
-        assert_eq!(events.len(), 2, "TurnStarted + one TextDelta");
+        // TurnStarted + one TextDelta + the TurnCompleted boundary
+        // (shadow-162 review fix: every turn ends with the terminal marker).
+        assert_eq!(events.len(), 3, "TurnStarted + TextDelta + TurnCompleted");
     }
 
     #[tokio::test]

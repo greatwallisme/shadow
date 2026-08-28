@@ -1210,18 +1210,21 @@ impl Model {
     /// into a notice instead of panicking (contract 010 render robustness).
     /// Any non-text event first flushes buffered text deltas in index order
     /// (contract 050).
+    /// Any non-reasoning event closes the open reasoning block so the
+    /// next chain-of-thought phase starts a fresh one (contract 137).
+    fn close_reasoning_block(&mut self, event: &Event) {
+        if !matches!(event.kind, EventKind::ReasoningDelta { .. })
+            && let Some(TimelineBlock::Reasoning { closed, .. }) = self.blocks.back_mut()
+        {
+            *closed = true;
+        }
+    }
+
     pub fn apply(&mut self, event: Event) {
-        let is_text = matches!(event.kind, EventKind::TextDelta { .. });
-        if !is_text {
+        if !matches!(event.kind, EventKind::TextDelta { .. }) {
             self.flush_text();
         }
-        if !matches!(event.kind, EventKind::ReasoningDelta { .. }) {
-            // Any non-reasoning event closes the open reasoning block so the
-            // next chain-of-thought phase starts a fresh one (contract 137).
-            if let Some(TimelineBlock::Reasoning { closed, .. }) = self.blocks.back_mut() {
-                *closed = true;
-            }
-        }
+        self.close_reasoning_block(&event);
         match event.kind {
             EventKind::TurnStarted { model, provider } => {
                 // The turn is reflected in the header; no notice needed.
@@ -1316,6 +1319,19 @@ impl Model {
                 // Harness-generated, already visible as conversation tail
                 // content: a notice would duplicate it (contract 174).
             }
+            EventKind::TurnCompleted { failure, .. } => {
+                self.apply_turn_completed(failure);
+            }
+        }
+    }
+
+    /// Applies the turn's terminal boundary (shadow-162 review fix): the
+    /// timeline's turn header already covers the successful shape; a failed
+    /// turn closes with one explicit notice so the terminal state is visible
+    /// without reading the error event that preceded it.
+    fn apply_turn_completed(&mut self, failure: Option<String>) {
+        if let Some(class) = failure {
+            self.push_notice(Notice::error(format!("turn failed ({class})")));
         }
     }
 

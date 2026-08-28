@@ -17,7 +17,7 @@ pub mod http;
 pub mod redact;
 pub mod session;
 
-pub use event::{Event, EventKind, TRUNCATION_MARKER, ToolResultRef};
+pub use event::{Event, EventKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport};
 pub use hashing::fnv1a;
 pub use redact::{REDACTED, redact_tree};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};

@@ -8,12 +8,14 @@
 //! Contract 162: the server drives REAL turns. The assembly here reuses the
 //! same single-source helpers `run` / `rpc` / interactive share — provider
 //! resolution, builtin registry, gated context (permission gate + sandbox
-//! routing), web-tool registration, MCP wiring, session limits and the
-//! composed system prompt — then hands the assembled harness to
-//! `shadow_server` behind its [`ServeDriver`] face. `shadow-server` holds
-//! no assembly decisions of its own (the transport drives, it does not
-//! assemble); a local stand-in test driver keeps the transport scenarios
-//! provider-free.
+//! routing), web-tool registration, MCP wiring, session limits, the composed
+//! system prompt with its FULL layer set (AGENTS.md chain, `[project]`
+//! instructions, memory, skills — the same `apply_memory_instructions` call
+//! the other entries make) and the turn-end memory recaller — then hands the
+//! assembled harness to `shadow_server` behind its [`ServeDriver`] face.
+//! `shadow-server` holds no assembly decisions of its own (the transport
+//! drives, it does not assemble); the driver-level test fixtures assemble
+//! the real harness over a scripted provider.
 //!
 //! The serve permission model is fixed at `no_approve = false`: a remote
 //! client is not the operator's terminal, so the `--no-approve` override
@@ -85,11 +87,17 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
     }
 }
 
-/// Assembles the real serve driver (contract 162): provider → registry →
-/// gated context → web tools → MCP → session limits → wired harness →
-/// composed prompt → rollout-backed [`ServeHarness`]. Every helper is the
-/// `run` / `rpc` / interactive shared one; this function adds ordering and
-/// serve-specific defaults only (no approval gate: ask denies at once).
+/// Assembles the real serve driver (contract 162, review-fixed): provider →
+/// registry → gated context → web tools → MCP → session limits → WIRED LOOP
+/// → prompt layers (AGENTS.md chain / `[project] instructions` / memory /
+/// skills, the same `apply_memory_instructions` call the CLI entries make)
+/// → rollout-backed [`ServeHarness`] + the turn-end memory recaller. Every
+/// helper is the `run` / `rpc` / interactive shared one; this function adds
+/// ordering and serve-specific defaults only (no approval gate: ask denies
+/// at once). The layer assembly runs on the bare loop BEFORE the SDK harness
+/// adopts it — the composed-prompt discipline (158) and the memory/single
+/// resolution (160) are shared verbatim, so a serve session sees the same
+/// system prompt a `shadow run` session would.
 async fn assemble_driver() -> Result<ServeRunner, String> {
     let config = crate::run::load_config().ok();
     let provider = crate::run::build_provider(None, config.as_ref())?;
@@ -115,17 +123,50 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     let registry = Arc::new(registry);
+    // Limits resolve BEFORE wiring: the boundary set travels into the
+    // subagent runtime at construction, so children inherit what the parent
+    // runs with (shadow-148) — same order as `run` / interactive.
     let limits = shadow_config::resolve_session_limits(
         provider.capability().context_window,
         config.as_ref(),
     )?;
-    let harness = shadow_sdk::AgentHarness::new_with_limits(
-        Arc::clone(&provider),
-        Arc::clone(&registry),
-        &Arc::new(context),
-        limits,
-    );
+    let boundary = crate::run::child_boundary_from(&limits);
+    // The bare wired loop (the SAME core assembly point `run` /
+    // interactive drive): layers are applied to it directly below, then the
+    // SDK harness adopts it (`from_assembled` runs no prompt assembly of its
+    // own, so the embedder's layers survive verbatim — F1 review fix).
+    let (mut agent, _wired_context) =
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+            Arc::clone(&provider),
+            Arc::clone(&registry),
+            &Arc::new(context),
+            boundary,
+        );
+    agent = crate::run::apply_session_limits(agent, &limits);
+    // The ONE memory-aware assembly (contract 160, the same call the CLI
+    // entries make): renders the AGENTS.md chain, `[project] instructions`,
+    // the memory index layer and the skills listing into the composed system
+    // prompt, and resolves the store + typed settings the recaller builds
+    // over. Invalid `[memory]` config fails the serve startup with the same
+    // classified diagnostics — never a silent empty-layer session.
+    let (memory_store, memory_settings) =
+        crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    // The turn-end recaller (contract 160): serve sessions observe completed
+    // turns exactly like `shadow run` does. The exit-drain arm (`drain` /
+    // dream) is a long-lived-server non-goal: the process has no exit
+    // boundary to drain at — recorded in spec 162's excluded scope.
+    let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
+        Arc::new(shadow_core::memory::MemoryRecaller::new(
+            store,
+            settings,
+            Arc::clone(&provider),
+            &agent,
+            Arc::clone(&registry),
+            boundary,
+        ))
+    });
+    let harness = shadow_sdk::AgentHarness::from_assembled(agent);
     let store = Arc::new(crate::run::session_store());
-    let serve_harness = ServeHarness::new(harness, store)?;
+    let serve_harness = ServeHarness::new(harness, store, recaller)?;
     Ok(ServeRunner::new(Box::new(serve_harness)))
 }

@@ -8,6 +8,14 @@
 //! embedder, the server is the second) so a WS message drives a REAL agent
 //! turn: composed system prompt, permission gate, tool orchestration and
 //! rollout persistence all ride the same assembly the CLI entries use.
+//!
+//! Streaming (162 review fix): a submit resolves into a LIVE event stream
+//! at once — the turn runs in a spawned task that forwards every event as
+//! the core loop broadcasts it and persists the authoritative batch before
+//! closing the stream, so a client reads frames while the turn is still
+//! running and the wire vocabulary matches the session file (a failed turn
+//! streams its classified `error` event and its `turn_completed` boundary —
+//! timeout / provider / interrupted — exactly what the store records).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,57 +23,64 @@ use std::sync::atomic::Ordering;
 
 use shadow_protocol::Event;
 use shadow_rollout::SessionStore;
+use tokio::sync::mpsc;
 
-/// The future one driver turn runs on (object-safety alias: the trait must
-/// stay object safe behind `Box<dyn ServeDriver>`, so the async turn body is
-/// a pinned boxed future — the same shape the core `ApprovalGate::approve`
-/// face uses).
+/// The future one submit runs on (object-safety alias: the trait must stay
+/// object safe behind `Box<dyn ServeDriver>`, so the async submit body is a
+/// pinned boxed future — the same shape the core `ApprovalGate::approve`
+/// face uses). It resolves into the LIVE event stream as soon as the turn
+/// has been accepted, not after the turn ends.
 pub type DriverFuture<'a> =
-    Pin<Box<dyn std::future::Future<Output = Result<Vec<Event>, String>> + Send + 'a>>;
+    Pin<Box<dyn std::future::Future<Output = Result<TurnStream, SubmitError>> + Send + 'a>>;
 
-/// The serve execution driver face (contract 162).
-///
-/// `shadow-server` defines the face and consumes it from the WS session
-/// loop; the concrete harness lives behind this trait so the transport
-/// crate's state holds the face, never assembly decisions (the transport
-/// drives, it does not assemble). One driver owns one conversation: the
-/// rollout session is created at construction and every turn appends to it.
-pub trait ServeDriver: Send + std::fmt::Debug {
-    /// Submits the user prompt and drives one real turn. The returned
-    /// stream starts with the prompt's `UserPrompt` event (contract 076:
-    /// same turn id the turn produces) followed by the turn's events, so
-    /// the frames a client receives match the session file exactly. The
-    /// driver persists both to the rollout store itself.
-    ///
-    /// `Err` carries the turn failure text (provider / interrupted) with
-    /// the failed turn's terminal events already persisted.
-    fn submit<'a>(&'a mut self, text: &'a str) -> DriverFuture<'a>;
-
-    /// The failed turn's terminal events, for callers that surface the
-    /// error class after the driver already persisted them.
-    fn last_events(&self) -> Vec<Event>;
+/// The live event stream of one accepted turn (162 review fix): events
+/// arrive as the turn produces them, in order; the stream closes only after
+/// the driver has persisted the turn's authoritative batch, so an exhausted
+/// stream means the session file is already complete. Single consumer —
+/// the submitting WS session is the reader. Dropping the stream early (a
+/// disconnected client) never disturbs the turn: the driver task keeps
+/// running to completion and persists what the turn produced.
+pub struct TurnStream {
+    rx: mpsc::Receiver<Event>,
 }
 
-/// Why a submit did not produce a turn (contract 162): a busy slot is a
-/// transport-level answer (the busy frame), a turn failure is a real
-/// execution error (the error frame) — the two never collapse into one
-/// class.
+impl TurnStream {
+    /// Receives the next event. `None` ends the turn's stream (delivery
+    /// complete, persistence settled).
+    pub async fn next(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+}
+
+impl std::fmt::Debug for TurnStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnStream").finish_non_exhaustive()
+    }
+}
+
+/// Why a submit was rejected (contract 162 classes, review-fixed): a busy
+/// slot is a transport-level answer (the busy frame); an invalid submission
+/// never started a turn (the protocol-class frame). A TURN FAILURE is not a
+/// rejection class here: a failed turn streams its classified `error`
+/// events and closes with `turn_completed`, like any other turn (162 review
+/// fix — the former collapsed `turn_failed` class is gone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitError {
     /// Another turn is in flight; the canonical busy-frame text rides
     /// along.
     Busy(String),
-    /// The turn ran and failed; the driver's error text rides along.
-    Turn(String),
+    /// The submission was rejected before any turn ran (empty prompt) —
+    /// a protocol-class rejection, never a failed turn.
+    Invalid(String),
 }
 
 impl SubmitError {
-    /// The frame error kind for this outcome (`busy` vs `turn_failed`).
+    /// The frame error kind for this outcome (`busy` vs `invalid_prompt`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Busy(_) => "busy",
-            Self::Turn(_) => "turn_failed",
+            Self::Invalid(_) => "invalid_prompt",
         }
     }
 
@@ -73,7 +88,7 @@ impl SubmitError {
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            Self::Busy(message) | Self::Turn(message) => message,
+            Self::Busy(message) | Self::Invalid(message) => message,
         }
     }
 }
@@ -82,11 +97,21 @@ impl SubmitError {
 /// scenario and the frame text cannot drift.
 pub const BUSY_MESSAGE: &str = "a turn is already in flight; try again after it completes";
 
+/// The canonical invalid-prompt text (162 review fix): one source for the
+/// rejection the empty-prompt submit produces.
+pub const INVALID_PROMPT_MESSAGE: &str =
+    "the prompt text is empty; send a non-empty user_input text";
+
 /// Single-flight guard over the one in-flight turn (contract 162): an
 /// atomic Acquire/Release flag claimed by compare-exchange. A second
 /// connection's claim fails at once (the immediate busy frame) instead of
 /// queueing a second turn behind the first — the harness is serial by
 /// design, and a queued turn would answer with stale context later.
+///
+/// Shared behind an `Arc` so the winning claim's lease is a fully OWNED
+/// value: it moves into the spawned turn task and frees the slot exactly
+/// when that task (turn + persistence) has ended — no borrowed guard can
+/// dangle across the spawn, and no unsafe is needed.
 #[derive(Debug, Default)]
 pub struct TurnGuard {
     in_flight: std::sync::atomic::AtomicBool,
@@ -97,39 +122,45 @@ impl TurnGuard {
     /// flag flips to `true`; released when the lease drops); `None` means a
     /// turn is in flight — the failing exchange value carries no
     /// information beyond occupancy, so it is dropped explicitly.
-    fn try_acquire(&self) -> Option<TurnGuardLease<'_>> {
-        match self
-            .in_flight
+    fn try_acquire(self: &Arc<Self>) -> Option<TurnGuardLease> {
+        self.in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Some(TurnGuardLease { guard: self }),
-            Err(_current_value) => None,
-        }
+            .ok()?;
+        Some(TurnGuardLease {
+            guard: Arc::clone(self),
+        })
+    }
+
+    /// Whether the slot is currently held (the test observation face for
+    /// the serialization scenario).
+    #[must_use]
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst)
     }
 }
 
-/// RAII lease over the single in-flight slot; release on drop so a
-/// panicking or early-returning turn cannot wedge the driver busy forever.
-struct TurnGuardLease<'a> {
-    guard: &'a TurnGuard,
+/// RAII lease over the single in-flight slot: release on drop, so the slot
+/// frees exactly when the turn task (turn + persistence) ends — a panicking
+/// or early-returning task cannot wedge the driver busy forever.
+#[derive(Debug)]
+pub(super) struct TurnGuardLease {
+    guard: Arc<TurnGuard>,
 }
 
-impl Drop for TurnGuardLease<'_> {
+impl Drop for TurnGuardLease {
     fn drop(&mut self) {
-        self.guard
-            .in_flight
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.guard.in_flight.store(false, Ordering::Release);
     }
 }
 
 /// The shared runner the WS sessions drive (contract 162): the guard lives
 /// OUTSIDE the driver mutex so a second session gets its busy answer without
-/// ever contending for the driver — only the guard winner reaches the mutex,
-/// and it holds it across the whole awaited turn. The mutex is the async one
-/// (a `std` guard must never cross an await).
+/// ever contending for the driver — only the guard winner reaches the
+/// driver, and the winner's lease moves into the turn task for the stream's
+/// whole duration.
 #[derive(Debug)]
 pub struct ServeRunner {
-    guard: TurnGuard,
+    guard: Arc<TurnGuard>,
     driver: tokio::sync::Mutex<Box<dyn ServeDriver>>,
 }
 
@@ -138,44 +169,70 @@ impl ServeRunner {
     #[must_use]
     pub fn new(driver: Box<dyn ServeDriver>) -> Self {
         Self {
-            guard: TurnGuard::default(),
+            guard: Arc::new(TurnGuard::default()),
             driver: tokio::sync::Mutex::new(driver),
         }
     }
 
-    /// Claims the slot and drives one turn. `Err(SubmitError::Busy)` when a
-    /// turn is already in flight — the caller answers the busy frame; the
-    /// in-flight turn is never disturbed. `Err(SubmitError::Turn)` when the
-    /// turn ran and failed (terminal events already persisted by the
-    /// driver).
-    pub async fn try_submit(&self, text: &str) -> Result<Vec<Event>, SubmitError> {
-        let _lease = self
-            .guard
-            .try_acquire()
-            .ok_or_else(|| SubmitError::Busy(BUSY_MESSAGE.to_owned()))?;
-        let mut driver = self.driver.lock().await;
-        driver.submit(text).await.map_err(SubmitError::Turn)
+    /// Claims the slot and opens one turn stream.
+    /// `Err(SubmitError::Busy)` when a turn is already in flight — the
+    /// caller answers the busy frame; the in-flight turn is never
+    /// disturbed. `Err(SubmitError::Invalid)` when the submission was
+    /// rejected before any turn ran; the slot is released at once.
+    pub fn try_submit<'a>(&'a self, text: &'a str) -> DriverFuture<'a> {
+        Box::pin(async move {
+            if text.trim().is_empty() {
+                return Err(SubmitError::Invalid(INVALID_PROMPT_MESSAGE.to_owned()));
+            }
+            let lease = self
+                .guard
+                .try_acquire()
+                .ok_or_else(|| SubmitError::Busy(BUSY_MESSAGE.to_owned()))?;
+            let mut driver = self.driver.lock().await;
+            let mut lease = TurnLease { inner: Some(lease) };
+            match driver.submit(&mut lease, text).await {
+                // The lease now lives inside the spawned turn task (the
+                // driver moved it there); the slot frees when that task ends.
+                Ok(stream) => Ok(stream),
+                Err(error) => {
+                    drop(lease);
+                    Err(error)
+                }
+            }
+        })
     }
 
     /// Whether a turn currently holds the single-flight slot (the test
-    /// observation face for the serialization scenario).
+    /// observation face for the serialization scenario; the lease lives
+    /// inside the turn task, so this reads `true` for the whole turn +
+    /// persistence window).
     #[must_use]
     pub fn is_in_flight(&self) -> bool {
-        self.guard
-            .in_flight
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.guard.is_in_flight()
     }
+}
+
+/// The single-flight lease passed through the driver face: the winner's
+/// proof of occupancy, so the driver can move it into its turn task and the
+/// slot frees exactly when the turn (and its persistence) ends. Callers
+/// never construct one — it comes from [`ServeRunner::try_submit`]'s claim.
+#[derive(Debug)]
+pub struct TurnLease {
+    pub(super) inner: Option<TurnGuardLease>,
 }
 
 /// The real execution harness (contract 162): wraps the SDK harness and the
 /// rollout store this serve process owns. The session is created at
 /// construction (assembly time, where the CLI surfaces a failure as a
 /// startup error) and every turn appends to it, so a reconnect keeps
-/// appending to the same session file.
+/// appending to the same session file. The recaller (162 review fix, F1)
+/// rides the SAME memory assembly the CLI entries build; when present,
+/// every completed turn is observed exactly like `shadow run` observes one.
 pub struct ServeHarness {
-    harness: shadow_sdk::AgentHarness,
+    harness: Arc<tokio::sync::Mutex<shadow_sdk::AgentHarness>>,
     store: Arc<SessionStore>,
     session_id: String,
+    recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
 }
 
 impl std::fmt::Debug for ServeHarness {
@@ -189,7 +246,10 @@ impl std::fmt::Debug for ServeHarness {
 impl ServeHarness {
     /// Builds the harness over the assembled SDK harness and creates the
     /// rollout session (the store root decides where the JSONL lands — the
-    /// CLI passes the project store, tests pass a temporary one).
+    /// CLI passes the project store, tests pass a temporary one). The
+    /// recaller is `None` for driver-level scenarios that do not assemble
+    /// memory (the transport fixtures); the CLI assembly passes the one its
+    /// prompt-layer closure resolved.
     ///
     /// # Errors
     ///
@@ -197,12 +257,14 @@ impl ServeHarness {
     pub fn new(
         harness: shadow_sdk::AgentHarness,
         store: Arc<SessionStore>,
+        recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     ) -> Result<Self, String> {
         let session_id = store.create(harness.model()).map_err(|e| e.to_string())?;
         Ok(Self {
-            harness,
+            harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
             session_id,
+            recaller,
         })
     }
 
@@ -211,58 +273,175 @@ impl ServeHarness {
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
+}
 
-    /// Appends one event, folding storage errors into the turn error text
-    /// (persistence is part of the submit contract, not a silent side
-    /// channel).
-    fn persist(&self, events: &[Event]) -> Result<(), String> {
-        self.store
-            .append_batch(&self.session_id, events)
-            .map_err(|e| e.to_string())
+/// Persists one turn's batch, logging (never silently swallowing) a storage
+/// failure — the CLI's append warning is the same downgrade shape: the turn
+/// still ran, the session file just stays short.
+fn persist_logged(store: &SessionStore, session_id: &str, batch: &[Event], failed_turn: bool) {
+    if let Err(e) = store.append_batch(session_id, batch) {
+        tracing::warn!(
+            name: "serve.driver.persist_failed",
+            error_message = %e,
+            session_id = %session_id,
+            failed_turn = failed_turn,
+            "turn events could not be persisted"
+        );
     }
 }
 
 impl ServeDriver for ServeHarness {
-    fn submit<'a>(&'a mut self, text: &'a str) -> DriverFuture<'a> {
+    fn submit<'a>(&'a mut self, lease: &'a mut TurnLease, text: &'a str) -> DriverFuture<'a> {
         Box::pin(async move {
+            // Serialize harness access across submits: the prompt must be
+            // injected before the turn task takes the harness over. The
+            // single-flight lease already guarantees one submit at a time,
+            // so this lock is contention-free in the honest path.
+            let mut guard = self.harness.lock().await;
             // The prompt event rides the same turn id the turn produces
             // (contract 076 single entry), so the persisted prompt and the
             // turn events read as one turn in the session file.
-            let prompt_event = self
-                .harness
+            let prompt_event = guard
                 .submit_prompt(text)
-                .map_err(|e| e.to_string())?;
-            self.persist(std::slice::from_ref(&prompt_event))?;
-            match self.harness.start().await {
-                Ok(events) => {
-                    self.persist(&events)?;
-                    let mut stream = Vec::with_capacity(events.len() + 1);
-                    stream.push(prompt_event);
-                    stream.extend(events);
-                    Ok(stream)
+                .map_err(|e| SubmitError::Invalid(e.to_string()))?;
+            // Subscribe BEFORE `start` so no event can race the
+            // subscription (F5: the live bus feeds the stream DURING the
+            // turn).
+            let mut live = guard.subscribe();
+            let harness = Arc::clone(&self.harness);
+            let store = Arc::clone(&self.store);
+            let recaller = self.recaller.clone();
+            let session_id = self.session_id.clone();
+            let (tx, rx) = mpsc::channel::<Event>(64);
+            let prompt_for_persist = prompt_event.clone();
+            // Take the lease out of the passthrough: it moves into the turn
+            // task below and keeps the slot held for turn + persistence.
+            let owned_lease = lease
+                .inner
+                .take()
+                .expect("the runner always passes a live lease into submit");
+            tokio::spawn(async move {
+                // The lease stays alive until this task ends: the slot is
+                // held for the whole turn + persistence window, and frees
+                // even if the task panics (RAII).
+                let _lease = owned_lease;
+                // Prompt frame first (contract 076 ordering: the client's
+                // stream matches the persisted file's head).
+                if tx.send(prompt_event).await.is_err() {
+                    // The submitting client is gone; keep the turn running
+                    // for persistence — a disconnected remote still gets its
+                    // session file completed.
                 }
-                Err(error) => {
-                    // Persist the failed turn's terminal events so a resume
-                    // does not replay a dangling unanswered prompt (the same
-                    // shape the CLI's persist_terminal_events covers), then
-                    // surface the error text.
-                    let terminal = self.harness.last_events().to_vec();
-                    if !terminal.is_empty()
-                        && let Err(e) = self.persist(&terminal)
-                    {
-                        tracing::warn!(
-                            name: "serve.driver.terminal_persist_failed",
-                            error_message = %e,
-                            "failed turn terminal events could not be persisted"
-                        );
+                // Drive the turn and forward its events concurrently: the
+                // loop selects the live bus (biased — forwarding latency
+                // first) against turn completion.
+                let mut drive = Box::pin(async {
+                    let mut turn_guard = harness.lock().await;
+                    turn_guard.start().await
+                });
+                let outcome = loop {
+                    tokio::select! {
+                        biased;
+                        delivery = live.recv() => match delivery {
+                            Ok(event) => {
+                                let _ = tx.send(event).await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                // A slow client fell behind the ring: surface
+                                // the gap instead of skipping in silence —
+                                // the session file keeps the full stream.
+                                let _ = tx
+                                    .send(Event {
+                                        seq: 0,
+                                        ts: chrono::Utc::now(),
+                                        turn_id: "stream".to_owned(),
+                                        kind: shadow_protocol::EventKind::Error {
+                                            kind: "stream_lagged".to_owned(),
+                                            message: format!(
+                                                "the stream fell {skipped} events behind; \
+                                                 the session file keeps the full stream"
+                                            ),
+                                        },
+                                    })
+                                    .await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                break None;
+                            }
+                        },
+                        result = &mut drive => {
+                            // The turn ended; drain whatever the bus still
+                            // holds so the stream tail is never truncated
+                            // behind the completion arm.
+                            while let Ok(event) = live.try_recv() {
+                                let _ = tx.send(event).await;
+                            }
+                            break Some(result);
+                        }
                     }
-                    Err(error.to_string())
+                };
+                match outcome {
+                    Some(Ok(events)) => {
+                        // Authoritative persistence: the turn's own batch,
+                        // prompt included — never the forwarding side (a
+                        // lagged stream must not shorten the session file).
+                        let mut batch = Vec::with_capacity(events.len() + 1);
+                        batch.push(prompt_for_persist);
+                        batch.extend(events);
+                        persist_logged(&store, &session_id, &batch, false);
+                        // Contract 160 observation parity: a completed turn
+                        // feeds the auto-memory observer exactly like the
+                        // CLI entry does.
+                        if let Some(recaller) = &recaller {
+                            let turn_guard = harness.lock().await;
+                            recaller.observe(turn_guard.agent_ref(), &batch).await;
+                        }
+                    }
+                    Some(Err(_failure)) => {
+                        // A failed turn's classified terminal events (the
+                        // in-stream `error` with its timeout / provider /
+                        // interrupted class, plus `turn_completed` naming
+                        // the same class) were already forwarded and are
+                        // what the store records — the wire and the file
+                        // share one vocabulary (M1). Persist prompt + the
+                        // retained terminal batch so a resume never replays
+                        // a dangling unanswered prompt (contract 048).
+                        let terminal = harness.lock().await.last_events().to_vec();
+                        let mut batch = Vec::with_capacity(terminal.len() + 1);
+                        batch.push(prompt_for_persist);
+                        batch.extend(terminal);
+                        persist_logged(&store, &session_id, &batch, true);
+                    }
+                    // The harness was dropped mid-turn (process shutdown):
+                    // nothing to persist beyond the prompt already sent.
+                    None => {}
                 }
-            }
+                // Drop the sender LAST so an exhausted stream implies the
+                // persistence settle above already happened (the reader's
+                // `None` is the "session file complete" signal).
+                drop(tx);
+            });
+            Ok(TurnStream { rx })
         })
     }
+}
 
-    fn last_events(&self) -> Vec<Event> {
-        self.harness.last_events().to_vec()
-    }
+/// The execution driver face (contract 162).
+///
+/// `shadow-server` defines the face and consumes it from the WS session
+/// loop; the concrete harness lives behind this trait so the transport
+/// crate's state holds the face, never assembly decisions (the transport
+/// drives, it does not assemble). One driver owns one conversation: the
+/// rollout session is created at construction and every turn appends to it.
+pub trait ServeDriver: Send + std::fmt::Debug {
+    /// Submits the user prompt and opens the turn's LIVE stream, moving the
+    /// single-flight lease into the turn task. The stream starts with the
+    /// prompt's `UserPrompt` event (contract 076: same turn id the turn
+    /// produces) followed by the turn's events as they are produced; it
+    /// closes after the driver has persisted everything the turn produced.
+    ///
+    /// `Err` carries a rejection (`busy` / `invalid_prompt`) — never a turn
+    /// failure: a failed turn streams its classified `error` events and its
+    /// `turn_completed` boundary like any other turn ends.
+    fn submit<'a>(&'a mut self, lease: &'a mut TurnLease, text: &'a str) -> DriverFuture<'a>;
 }

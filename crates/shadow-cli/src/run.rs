@@ -2610,11 +2610,24 @@ mod tests {
             has_terminal,
             "the failed turn left a terminal event, not a dangling prompt"
         );
-        // The prompt is followed by a terminal event (no dangling tail).
+        // The prompt is followed by a terminal event (no dangling tail): the
+        // classified error event, then the TurnCompleted boundary that
+        // closes every turn (shadow-162 review fix — the boundary is part of
+        // the retained failure batch too).
         let last = loaded.events.last().expect("at least one event");
         assert!(
-            matches!(&last.kind, EventKind::Error { .. }),
-            "the session ends with a terminal event, not a dangling prompt"
+            matches!(&last.kind, EventKind::TurnCompleted { .. }),
+            "the session ends with the turn boundary, not a dangling prompt"
+        );
+        assert!(
+            loaded.events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::TurnCompleted {
+                    failure: Some(_),
+                    ..
+                }
+            )),
+            "the boundary names the failure class"
         );
     }
 

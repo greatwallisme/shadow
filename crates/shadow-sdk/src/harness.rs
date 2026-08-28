@@ -67,6 +67,27 @@ impl AgentHarness {
         }
     }
 
+    /// Adopts an embedder-assembled loop (shadow-162 review fix, the F1
+    /// layer gap): an embedder that owns prompt-layer decisions — project
+    /// instructions, memory, skills, the recaller wiring — builds the loop
+    /// through the same core assembly point the CLI entries use, applies its
+    /// layers, and hands it here. This constructor runs NO prompt assembly of
+    /// its own: whatever system prompt the embedder set is frozen as-is (the
+    /// embedder's layer decisions ride inside its closure where the CLI's
+    /// single-source helpers are callable — they are crate-private to
+    /// shadow-cli and cannot run inside shadow-sdk). The harness holds the
+    /// WIRED context the loop already carries (contract 118: `context()`
+    /// reports the execution context, never a pre-wiring one).
+    #[must_use]
+    pub fn from_assembled(agent: AgentLoop) -> Self {
+        let context = Arc::clone(agent.tool_context());
+        Self {
+            agent,
+            context,
+            cancelled: false,
+        }
+    }
+
     /// The shared tool context.
     #[must_use]
     pub fn context(&self) -> &ToolContext {
@@ -207,6 +228,28 @@ impl AgentHarness {
         self.agent
             .submit_prompt(text)
             .map_err(|e| SdkError::Operation(e.to_string()))
+    }
+
+    /// Subscribes to the live event bus (shadow-162 review fix, the F5
+    /// streaming gap): every event the next turn produces is delivered here
+    /// while the turn is still running, so a transport host can push frames
+    /// incrementally instead of waiting for `start` to resolve the whole
+    /// batch. The core receiver semantics apply: a receiver that lags past
+    /// the ring resyncs to the newest event (`RecvError::Lagged`) and a
+    /// `Closed` return means the loop was dropped.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.agent.subscribe()
+    }
+
+    /// The wrapped agent loop (shadow-162 review fix): the read-only view a
+    /// host with cross-cutting observers needs — the memory recaller
+    /// (contract 160) reads the loop's conversation state to observe one
+    /// completed turn. Read-only: mutation stays inside the SDK control
+    /// plane.
+    #[must_use]
+    pub fn agent_ref(&self) -> &AgentLoop {
+        &self.agent
     }
 
     /// True when a cancel has been issued and not cleared.

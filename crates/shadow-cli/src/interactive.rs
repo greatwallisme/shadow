@@ -3481,7 +3481,11 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, context);
         drop(agent.subscribe());
         let events = agent.run_turn().await.expect("turn completes");
-        assert_eq!(events.len(), 2, "TurnStarted + TextDelta despite closure");
+        // TurnStarted + TextDelta + the TurnCompleted boundary (shadow-162
+        // review fix: every turn ends with the terminal marker even when the
+        // live bus has no receivers — send failures are non-fatal, contract
+        // 149).
+        assert_eq!(events.len(), 3, "TurnStarted + TextDelta + TurnCompleted");
     }
 
     #[test]

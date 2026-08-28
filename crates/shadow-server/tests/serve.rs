@@ -73,7 +73,7 @@ impl Fixture {
         );
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
         let serve_harness =
-            ServeHarness::new(harness, Arc::clone(&store)).expect("rollout session creates");
+            ServeHarness::new(harness, Arc::clone(&store), None).expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
@@ -149,10 +149,11 @@ async fn send_input(
 }
 
 /// Drives one turn to its terminal frame and returns every frame seen.
-/// The terminal judgement is the EVENT count, not a specific frame type:
-/// a scripted provider emits no Usage chunk, so the last event of a plain
-/// turn is its text_delta. Counting also survives provider-dependent
-/// stream shapes (tool phases, permission frames).
+/// The terminal judgement is the `turn_completed` boundary event (protocol
+/// single source, shadow-162 review fix): a narrating turn emits text before
+/// tool phases, so frame-shape guessing (`text_delta` is terminal) under-reads
+/// multi-phase streams — the boundary event closes every turn, success or
+/// failure alike.
 async fn drive_turn(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -160,20 +161,7 @@ async fn drive_turn(
     text: &str,
 ) -> Vec<serde_json::Value> {
     send_input(ws, text).await;
-    let mut frames = Vec::new();
-    loop {
-        let value = next_json(ws)
-            .await
-            .expect("turn produces its frames before the stream ends");
-        let is_terminal = value["type"].as_str() == Some("text_delta");
-        frames.push(value);
-        if is_terminal {
-            return frames;
-        }
-        // Safety bound: a real turn produces bounded frames; a stuck loop
-        // means the wiring regressed, so fail loudly instead of hanging.
-        assert!(frames.len() < 64, "turn frame bound exceeded (hang guard)");
-    }
+    read_to_turn_completed(ws).await
 }
 
 /// Reads an already-started turn to its terminal frame (the read side of
@@ -183,16 +171,27 @@ async fn drive_turn_streamed(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Vec<serde_json::Value> {
+    read_to_turn_completed(ws).await
+}
+
+/// Reads frames until the turn's `turn_completed` boundary arrives.
+async fn read_to_turn_completed(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Vec<serde_json::Value> {
     let mut frames = Vec::new();
     loop {
         let value = next_json(ws)
             .await
             .expect("turn produces its frames before the stream ends");
-        let is_terminal = value["type"].as_str() == Some("text_delta");
+        let is_terminal = value["type"].as_str() == Some("turn_completed");
         frames.push(value);
         if is_terminal {
             return frames;
         }
+        // Safety bound: a real turn produces bounded frames; a stuck loop
+        // means the wiring regressed, so fail loudly instead of hanging.
         assert!(frames.len() < 64, "turn frame bound exceeded (hang guard)");
     }
 }
@@ -252,14 +251,15 @@ async fn test_serve_ws_message_drives_real_turn() {
     send_input(&mut ws, "hello stream").await;
 
     // The scripted provider emits no Usage chunk, so this fixture's real
-    // stream is exactly: user_prompt, turn_started, text_delta (the usage
-    // frame rides only turns whose provider reports usage — the persistence
-    // scenario pins the frame/event symmetry instead).
+    // stream is exactly: user_prompt, turn_started, text_delta,
+    // turn_completed (the usage numbers ride the boundary event's `usage`
+    // payload only when the provider reported them — contract 150).
     let mut saw_user_prompt = false;
     let mut saw_turn_started = false;
     let mut saw_text_delta = false;
+    let mut saw_completed = false;
     let mut last_seq = 0_u64;
-    for _ in 0..3 {
+    for _ in 0..4 {
         let value = next_json(&mut ws).await.expect("frame arrives");
         // Browser contract (029): the discriminator lives at the frame top
         // level AND the payload nests under `kind`.
@@ -269,10 +269,11 @@ async fn test_serve_ws_message_drives_real_turn() {
         let seq = value["seq"].as_u64().expect("seq");
         assert!(seq > last_seq, "session seq strictly increases");
         last_seq = seq;
-        match top {
+        let known = match top {
             "user_prompt" => {
                 assert_eq!(value["kind"]["text"], "hello stream");
                 saw_user_prompt = true;
+                true
             }
             "turn_started" => {
                 // The provider truth: the scripted fixture's identity, not
@@ -280,17 +281,35 @@ async fn test_serve_ws_message_drives_real_turn() {
                 assert_eq!(value["kind"]["provider"], "fixture");
                 assert_eq!(value["kind"]["model"], "serve-fixture");
                 saw_turn_started = true;
+                true
             }
             "text_delta" => {
                 assert_eq!(value["kind"]["text"], "hi from model");
                 saw_text_delta = true;
+                true
             }
-            other => panic!("unexpected frame {other} in the scripted stream"),
-        }
+            "turn_completed" => {
+                // A successful plain turn: no failure class, no usage (the
+                // scripted provider never reported one).
+                assert_eq!(
+                    value["kind"]["failure"].as_str(),
+                    None,
+                    "a successful turn carries no failure class"
+                );
+                saw_completed = true;
+                true
+            }
+            _ => false,
+        };
+        assert!(known, "unexpected frame {top} in the scripted stream");
     }
     assert!(saw_user_prompt, "prompt event reaches the client");
     assert!(saw_turn_started, "real turn lifecycle reaches the client");
     assert!(saw_text_delta, "scripted text reaches the client");
+    assert!(
+        saw_completed,
+        "every turn closes with the turn_completed boundary"
+    );
     let _ = ws.close(None).await;
 }
 
@@ -345,8 +364,9 @@ async fn test_serve_tool_call_executes_and_streams_result() {
                 );
                 saw_tool_result = true;
             }
-            "text_delta" if value["kind"]["text"] == "manifest read done" => {
-                // The scripted follow-up turn closed the conversation.
+            "turn_completed" => {
+                // The turn closed with its boundary event (the same
+                // judgement every driver scenario uses).
                 break;
             }
             _ => {}
@@ -392,7 +412,8 @@ async fn test_serve_ask_tool_denied_with_reason_frame() {
                     value["kind"]
                 );
             }
-            "text_delta" if value["kind"]["text"] == "after denial" => {
+            "turn_completed" => {
+                // The turn closed with its boundary event after the denial.
                 break;
             }
             _ => {}
@@ -524,7 +545,8 @@ async fn test_serve_concurrent_request_busy_frame() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, Arc::clone(&store)).expect("session creates");
+    let serve_harness =
+        ServeHarness::new(harness, Arc::clone(&store), None).expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -598,7 +620,7 @@ async fn test_serve_try_submit_serializes() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, store).expect("session creates");
+    let serve_harness = ServeHarness::new(harness, store, None).expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let r1 = Arc::clone(&runner);
@@ -662,6 +684,264 @@ async fn test_serve_try_submit_serializes() {
     );
 }
 
+// --- Contract 162 review fixes: streaming + boundary + classified failures ---
+
+#[tokio::test]
+async fn test_serve_frames_stream_during_turn() {
+    // Streaming (F5): the client receives frames WHILE the turn is still
+    // running — a provider parked after its first chunk must not delay the
+    // already-produced prompt frame past the park.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(
+        ScriptedProvider::new(
+            "serve-fixture",
+            vec![vec![ProviderChunk::Text {
+                text: "slow answer".to_owned(),
+            }]],
+        )
+        .with_hold_after_first(Arc::clone(&hold)),
+    );
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None).expect("creates");
+    let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = state_with(configured("stream"), runner);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+
+    let mut ws = connect(addr, "stream").await;
+    send_input(&mut ws, "stream me").await;
+    // The prompt frame must arrive while the provider is parked (the turn
+    // cannot finish before the hold releases — anything after this read is
+    // proof of mid-turn delivery).
+    let first = next_json(&mut ws)
+        .await
+        .expect("the first frame arrives during the park window");
+    assert_eq!(
+        first["type"], "user_prompt",
+        "the prompt frame streams before the turn ends: {first}"
+    );
+    // Release the hold and drain the rest to keep the connection tidy.
+    hold.notify_one();
+    drive_turn_streamed(&mut ws).await;
+    let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn test_serve_turn_completed_terminal_frame() {
+    // Boundary (M4): a narrating turn (text BEFORE the tool call, the shape
+    // that used to under-read as terminal on its first text_delta) closes
+    // with exactly one turn_completed frame carrying no failure class.
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![
+            ProviderChunk::Text {
+                text: "checking the manifest".to_owned(),
+            },
+            ProviderChunk::ToolCall {
+                call_id: "call-m4".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "Cargo.toml" }),
+            },
+        ],
+        vec![ProviderChunk::Text {
+            text: "manifest summary".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("m4").await;
+    let mut ws = connect(addr, "m4").await;
+    let frames = drive_turn(&mut ws, "read and summarize").await;
+    let _ = ws.close(None).await;
+
+    let completions: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| f["type"].as_str() == Some("turn_completed"))
+        .collect();
+    assert_eq!(
+        completions.len(),
+        1,
+        "exactly one boundary frame closes the turn: {}",
+        frames.len()
+    );
+    assert!(
+        completions[0]["kind"]["failure"].as_str().is_none(),
+        "a successful turn carries no failure class: {}",
+        completions[0]
+    );
+    // The narration delta that used to terminate the helper early arrived
+    // well before the boundary, and the tool frames were not skipped.
+    let narration_at = frames
+        .iter()
+        .position(|f| f["type"].as_str() == Some("text_delta"))
+        .expect("narration delta streamed");
+    let completed_at = frames
+        .iter()
+        .position(|f| f["type"].as_str() == Some("turn_completed"))
+        .expect("boundary streamed");
+    assert!(
+        narration_at < completed_at,
+        "the narration delta is not the terminal judgement"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["type"].as_str() == Some("tool_result")),
+        "the mid-turn tool frames were read, not skipped"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_failed_turn_classified_error_stream() {
+    // Classified failure (M1): a failed turn streams its classified `error`
+    // event and the `turn_completed{failure}` boundary — no collapsed
+    // `turn_failed` submission frame — and the store records the SAME batch
+    // the wire carried.
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::failing(
+        "serve-fixture",
+        "upstream exploded",
+    ));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None).expect("creates");
+    let session_id = serve_harness.session_id().to_owned();
+    let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = state_with(configured("failcls"), runner);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+
+    let mut ws = connect(addr, "failcls").await;
+    let frames = drive_turn(&mut ws, "explode please").await;
+    let _ = ws.close(None).await;
+
+    let error_frame = frames
+        .iter()
+        .find(|f| f["type"].as_str() == Some("error"))
+        .expect("the classified error event reaches the client");
+    assert_eq!(
+        error_frame["kind"]["kind"], "provider",
+        "the classification comes from the core single source: {error_frame}"
+    );
+    let completed = frames
+        .iter()
+        .find(|f| f["type"].as_str() == Some("turn_completed"))
+        .expect("the failed turn still closes with its boundary");
+    assert_eq!(
+        completed["kind"]["failure"].as_str(),
+        Some("provider"),
+        "the boundary names the same class the error event carried: {completed}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f["kind"]["kind"].as_str() == Some("turn_failed")),
+        "no collapsed turn_failed submission frame exists: {frames:?}"
+    );
+    // The wire and the file share one vocabulary: the store's batch matches
+    // the delivered frames (prompt + error + boundary at minimum).
+    let loaded = store.load(&session_id).expect("session loads");
+    let wire_kinds: Vec<&str> = frames.iter().filter_map(|f| f["type"].as_str()).collect();
+    let disk_kinds: Vec<&str> = loaded
+        .events
+        .iter()
+        .map(|e| match &e.kind {
+            shadow_protocol::EventKind::UserPrompt { .. } => "user_prompt",
+            shadow_protocol::EventKind::TurnStarted { .. } => "turn_started",
+            shadow_protocol::EventKind::TextDelta { .. } => "text_delta",
+            shadow_protocol::EventKind::TurnUsage { .. } => "turn_usage",
+            shadow_protocol::EventKind::Error { .. } => "error",
+            shadow_protocol::EventKind::TurnCompleted { .. } => "turn_completed",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        wire_kinds, disk_kinds,
+        "the persisted batch is exactly what the client received"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_empty_prompt_invalid_frame() {
+    // Protocol-class rejection (M5): an empty prompt is rejected before any
+    // turn runs — the frame names `invalid_prompt`, no `turn_failed` class
+    // exists, and the slot reopens at once (a following turn drives).
+    let fixture = Arc::new(Fixture::with_turns(vec![vec![ProviderChunk::Text {
+        text: "first real answer".to_owned(),
+    }]]));
+    let session_id = fixture.session_id.clone();
+    let addr = fixture.spawn("empty").await;
+    let mut ws = connect(addr, "empty").await;
+
+    send_input(&mut ws, "").await;
+    let rejected = next_json(&mut ws).await.expect("rejection frame arrives");
+    assert_eq!(
+        rejected["type"], "error",
+        "an error frame answers: {rejected}"
+    );
+    assert_eq!(
+        rejected["kind"]["kind"], "invalid_prompt",
+        "the class names the protocol rejection: {rejected}"
+    );
+    assert!(
+        !rejected["kind"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("turn"),
+        "no phantom failed-turn wording: {rejected}"
+    );
+
+    // The slot reopened: the next real submission drives.
+    let frames = drive_turn(&mut ws, "real question").await;
+    let _ = ws.close(None).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["kind"]["text"].as_str() == Some("first real answer")),
+        "the submission after the rejection drives normally"
+    );
+    // Nothing was persisted for the empty submission (no phantom turn).
+    let loaded = fixture.store.load(&session_id).expect("session loads");
+    let prompts: Vec<&str> = loaded
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            shadow_protocol::EventKind::UserPrompt { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["real question"],
+        "only the real submission reached the session file: {prompts:?}"
+    );
+}
+
 // --- Contract 162 Rule: closure-guards ---
 
 #[test]
@@ -699,6 +979,39 @@ fn test_harness_has_server_consumer_structural() {
     assert!(
         manifest.contains("shadow-sdk"),
         "shadow-server declares the sdk dependency"
+    );
+}
+
+#[test]
+fn test_serve_assembly_applies_prompt_layers_structural() {
+    // F1 layer-gap exclusion mechanized (contract 162 review fix): the CLI
+    // serve assembly MUST run the same memory-aware prompt assembly the
+    // other entries run, and MUST build the turn-end recaller, BEFORE the
+    // ServeHarness adopts the loop — an empty-layer baseline for serve is
+    // the same wiring-fragmentation shape P-01/P-02 took.
+    let serve_source = std::fs::read_to_string("../../crates/shadow-cli/src/serve.rs")
+        .expect("cli serve assembly readable");
+    let layers_at = serve_source
+        .find("apply_memory_instructions(&mut agent")
+        .expect("the memory-aware assembly runs on the loop");
+    let recaller_at = serve_source
+        .find("MemoryRecaller::new(")
+        .expect("the recaller is built from the same resolution");
+    let harness_at = serve_source
+        .find("ServeHarness::new(")
+        .expect("the harness adoption is the assembly tail");
+    assert!(
+        layers_at < harness_at && recaller_at < harness_at,
+        "prompt layers and the recaller precede the harness adoption"
+    );
+    assert!(
+        serve_source.contains("from_assembled("),
+        "the loop is adopted whole (no second empty-layer compose)"
+    );
+    // The collapsed submission class stays banned from the assembly side.
+    assert!(
+        !serve_source.contains("turn_failed"),
+        "the collapsed turn_failed class is gone (M1)"
     );
 }
 
@@ -786,9 +1099,10 @@ async fn test_ws_reconnect_seq_continues() {
 
     let mut ws1 = connect(addr, "recon").await;
     send_input(&mut ws1, "one").await;
-    // The scripted turn emits exactly three frames; consume them all.
+    // The scripted turn emits exactly four frames (prompt / started /
+    // delta / turn_completed); consume them all.
     let mut conn1_seqs = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let seq = next_seq(&mut ws1).await.expect("frame on connection 1");
         conn1_seqs.push(seq);
     }
@@ -822,10 +1136,10 @@ async fn test_ws_error_frame_session_seq() {
     let addr = fixture.spawn("errseq").await;
     let mut ws = connect(addr, "errseq").await;
     send_input(&mut ws, "before error").await;
-    // The scripted turn emits exactly three frames (prompt / started /
-    // delta); consume them before triggering the error path.
+    // The scripted turn emits exactly four frames (prompt / started /
+    // delta / turn_completed); consume them before the error path.
     let mut last_normal = 0;
-    for _ in 0..3 {
+    for _ in 0..4 {
         let seq = next_seq(&mut ws).await.expect("normal frame");
         assert!(seq > last_normal, "frames arrive in session order");
         last_normal = seq;
@@ -886,8 +1200,9 @@ async fn test_ws_single_connection_seq_monotonic() {
     let mut last = 0_u64;
     for turn in 1..=2 {
         send_input(&mut ws, &format!("turn {turn}")).await;
-        // Three frames per scripted turn (prompt / started / delta).
-        for _ in 0..3 {
+        // Four frames per scripted turn (prompt / started / delta /
+        // turn_completed).
+        for _ in 0..4 {
             let seq = next_seq(&mut ws).await.expect("frame");
             assert!(seq > last, "seq must strictly increase: {seq} <= {last}");
             last = seq;

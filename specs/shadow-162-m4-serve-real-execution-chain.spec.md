@@ -21,36 +21,55 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
 
 ## 已定决策
 
-- 执行体：ServeState 持有 driver 面 shadow_server::ServeDriver（对象安全 trait，
-  `submit`/`try_submit` 两法），shadow-server 内置 ServeHarness——包装
-  shadow_sdk::AgentHarness::new_with_limits（128 先例：SDK 是嵌入面，CLI 是
-  首个嵌入者，server 是第二个）；装配（provider/registry/权限门/沙箱/MCP/
-  compose 提示词）由 CLI serve.rs 经 crate::run 单源 helper 完成后注入，
-  shadow-server 自身零装配决策
+- 执行体：ServeState 持有 driver 面 shadow_server::ServeDriver（对象安全
+  trait，`submit` 一法），shadow-server 内置 ServeHarness——包装
+  shadow_sdk::AgentHarness（128 先例：SDK 是嵌入面，CLI 是首个嵌入者，
+  server 是第二个）；装配（provider/registry/权限门/沙箱/MCP/全层 compose
+  提示词/MemoryRecaller）由 CLI serve.rs 经 crate::run 单源 helper 完成后
+  注入，shadow-server 自身零装配决策
 <!-- lint-ack: decision-coverage — 由真实执行链与工具编排两场景覆盖 -->；
-  SDK 装配面为此补两个既有 CLI 同名同义的只读透传访问器：
-  AgentHarness::model（provider.model() 单源）与 submit_prompt（core 076 单条
-  注入+UserPrompt 事件返回），纯新增零既有语义变更
+  SDK 装配面为此补既有 CLI 同名同义的只读透传访问器：AgentHarness::model
+  （provider.model() 单源）、submit_prompt（core 076 单条注入+UserPrompt
+  事件返回）、subscribe（live bus 订阅透传）、agent_ref（只读 agent 视图，
+  recaller observe 用）与 from_assembled 构造器（收编嵌入者装配好的 loop，
+  自身零提示词装配——嵌入者的层决策在其装配闭包内经 CLI 单源 helper 完成，
+  纯新增零既有语义变更）
 - 消息路径：WS ClientMessage 到达 → 鉴权校验（auth/ 既有 token 面不动）→
-  submit_prompt 注入 + driver.submit 驱动回合 → 事件逐条经 next_seq 重排后
-  映射为既有 ServerFrame 推送（事件流 seq 属 loop，帧 seq 属会话计数器，
-  落盘时 rollout store 再单源盖章——三层各自单调，非互相重编号）→ 回合终局
-  TurnUsage 帧含 usage（真实 provider 回报，非估算）；echo 形 turn_events
-  整体删除
+  submit_prompt 注入 + driver.submit 驱动回合 → 事件在回合进行中逐条经
+  next_seq 重排后映射为既有 ServerFrame 推送（162 评审修订：流式非批处理，
+  live bus 订阅先于回合启动；事件流 seq 属 loop，帧 seq 属会话计数器，
+  落盘时 rollout store 再单源盖章——三层各自单调，非互相重编号）→ 每回合
+  以 protocol 单源 `turn_completed` 终局事件收尾（成功或失败恒发）；该事件
+  自带 usage 摘要（provider 回报时）与分类 failure kind，`turn_usage` 帧
+  仅 provider 回报时出现、永不参与终局判定；echo 形 turn_events 整体删除
+- [162 评审修订] 提示词全层装配（F1 断层修复）：serve 装配必须与 run/rpc/
+  interactive 同源同序——wire loop 后经 `apply_memory_instructions`（160
+  单源）渲染 AGENTS.md 链、`[project] instructions`、memory 层与 skills
+  清单进 composed prompt，并构建同源 MemoryRecaller（160 观察者：回合完成
+  即 observe）；空层基线（SDK 默认 compose）对 serve 是装配断层，禁止
+- [162 评审修订] 错误词汇单面（M1 修复）：失败回合的分类 `error` 事件
+  （timeout/provider/interrupted/empty，core classify_loop_error 单源）
+  经事件流上送客户端并落盘——线面与盘面共享同一词汇；提交面禁止塌缩类
+  `turn_failed`：SubmitError 仅 Busy（传输面忙应答）与 Invalid（空文本
+  协议拒绝，invalid_prompt 类）两类，回合失败不是提交错误
 - 审批语义：serve 无交互审批 UI——装配面 permission_model(no_approve=false,
   mode) 默认 ask 下 ask 类调用走 153 headless 臂即时 Deny（context.approval
   恒 None，ParkedGate 形挂起不存在），绝不静默放行；PermissionDenied 事件
   即拒绝原因帧
 <!-- lint-ack: decision-coverage — 由 ask 拒绝场景覆盖 -->
 - 会话持久化：每连接一个 rollout 会话（ServeHarness::new 内 store.create，
-  以 driver.model() 盖头），prompt 事件 append + 回合事件 append_batch 落盘
-  （155 投影单点自动生效）；断线后会话文件保留可 resume（持久层能力既有，
-  serve 侧不再新建通道；同进程重连共享同一 ServeState 即同一会话延续）
-- 并发模型：单 harness 串行驱动（同一时刻至多一回合在飞），并发请求返回忙帧；
-  不做多代理并发面。忙判定 = driver.try_submit 的互斥自旋（原子 Acquire/Release
-  标志 + spawn 侧 yield-now 让步，tokio Mutex 跨 await 长持不可行）：
-  无在飞回合时自旋必胜、回合在飞时 Acquire 失败立即忙帧返回，两次忙请求
-  与一次胜出+一次忙的交错组合由测试钉住
+  以 driver.model() 盖头），prompt 事件 + 回合权威批次 append_batch 落盘
+  （先落盘后关流：流耗尽即盘面完整；155 投影单点自动生效）；断线后会话
+  文件保留可 resume（持久层能力既有，serve 侧不再新建通道；同进程重连
+  共享同一 ServeState 即同一会话延续；客户端断开不打断回合——回合任务
+  继续跑到完成并落盘）
+- 并发模型：单 harness 串行驱动（同一时刻至多一回合在飞），并发请求返回
+  忙帧；不做多代理并发面。忙判定 = runner 的原子 Acquire/Release 标志 +
+  compare_exchange 单次抢占，胜者 lease 为 owned `Arc` 形态随回合任务
+  移交（RAII 释放：panic/早退不 wedge busy，槽恰在回合+落盘结束后释放；
+  忙判定不经 driver 锁——第二连接拿忙应答零竞争）；162 评审修正：实现
+  持 tokio Mutex 跨整回合 await（yield-now 让步不存在，初版 spec 该句
+  失实），忙判定正确性由 guard 外置保证而非锁让步
 - 配置零新增键：监听地址/token/审计全部沿用既有键族（由鉴权门保持场景与
   wire 协议禁令共同钉住）
 <!-- lint-ack: decision-coverage — 排除性声明 -->
@@ -64,24 +83,35 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
 - crates/shadow-cli/src/serve.rs（真实驱动装配入口：ServeState 在此以结构体
   字面量构造，driver 字段装配必然落点；装配 helper 复用 crate::run 单源，
   run.rs 本体零改动）
+- [162 评审修订] crates/shadow-protocol/src/event.rs（turn_completed 单源
+  扩展，174 事件扩展同构先例）、crates/shadow-core/src/agent/mod.rs
+  （TurnCompleted 生产点 + classify_loop_error 单源 + last_turn_usage
+  捕获）、crates/shadow-tui/src/render/mod.rs（事件收敛臂）
 - Cargo.toml
 
 ### 禁止做
 - 不改 WS 握手/鉴权/ServerFrame wire 协议形状（031 快照面）
 - 不删除 auth 门或为 echo 保留任何旁路（transport-echo 字面量被守卫禁绝）
 - 不在 serve 路径绕过 compose 系统提示词装配
+- [162 评审修订] 不在 serve 装配回退空层基线：apply_memory_instructions 与
+  MemoryRecaller 缺席即装配断层（F1 形态禁绝）
+- [162 评审修订] 不引入塌缩错误类：回合失败不得以 turn_failed 提交错误帧
+  替代流内分类 error 事件（M1 形态禁绝）；空文本不得报回合失败
 - 不做 serve 侧交互审批 UI（ask 一律拒绝，留待后续合约）
 - 装配 helper 不得复制：provider/registry/权限门/沙箱/MCP 解析只准经
   crate::run 既有单源函数，禁止在 serve.rs 自建第二套装配（CLAUDE.md M4
   接线教训）
-- SDK 表面零破坏：harness.rs 仅新增只读访问器，禁止改 start/inject/cancel/
-  steer 既有签名与语义（034 契约冻结面）
+- SDK 表面零破坏：harness.rs 仅新增只读访问器与 from_assembled 构造器，
+  禁止改 start/inject/cancel/steer 既有签名与语义（034 契约冻结面）
 
 ## 排除范围
 
 - WebUI 页面功能扩展（资源托管不变）
 - 多会话并发与连接池
 - serve 侧 MCP/hooks 管理（163 面）
+- [162 评审修订] serve 侧 exit-drain 与 dream 面卡：serve 进程长驻无退出
+  边界，recaller 的 drain/auto_dream_on_exit 臂不接线（160 的退出面卡是
+  CLI 一次性进程语义）
 
 ## 完成条件
 
@@ -93,8 +123,8 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
     过滤: test_serve_ws_message_drives_real_turn
     层级: 集成
   当 本地 mock provider 下经 WebSocket 发送一条用户消息
-  那么 收到的帧序列为真实回合产物：TurnStarted 后跟文本增量与终局 usage 帧，
-  内容与 mock 脚本一致而非输入回显
+  那么 收到的帧序列为真实回合产物：TurnStarted 后跟文本增量与 turn_completed
+  终局帧，内容与 mock 脚本一致而非输入回显
 
 场景: 工具调用经真实编排
   测试:
@@ -139,6 +169,44 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
   那么 恰一连接胜出驱动，其余收到忙判定；回合结束后判定复位
   并且 在飞回合持续期间（真实驱动内部挂起窗口）重复请求持续忙
 
+场景: 流式推送先于回合完成
+  测试:
+    过滤: test_serve_frames_stream_during_turn
+    层级: 集成
+  当 provider 脚本在首 chunk 后挂起（hold 窗口）
+  那么 客户端在挂起期间已收到首帧（流式非批处理——F5 断层禁绝）
+
+场景: 回合终局判定不依赖帧形
+  测试:
+    过滤: test_serve_turn_completed_terminal_frame
+    层级: 集成
+  当 回合含 narration 文本加工具调用多阶段流
+  那么 每回合恰一条 turn_completed 帧且为该回合法线终局（M4 首帧误判禁绝）
+
+场景: 失败回合分类词汇一致
+  测试:
+    过滤: test_serve_failed_turn_classified_error_stream
+    层级: 集成
+  当 provider 脚本整回合失败
+  那么 客户端收到分类 error 帧（provider 类）与 turn_completed{failure}
+  帧、盘面落同批事件——线面=盘面同一词汇，无 turn_failed 塌缩帧（M1 禁绝）
+
+场景: 空文本提交被协议类拒绝
+  测试:
+    过滤: test_serve_empty_prompt_invalid_frame
+    层级: 集成
+  当 客户端发送空 text 的 user_input
+  那么 收到 invalid_prompt 类错误帧且不启动回合、不占忙槽（M5 塌缩禁绝）
+
+场景: serve 装配含全层提示词（critical）
+  标签: critical
+  测试:
+    过滤: test_serve_assembly_applies_prompt_layers_structural
+    层级: 守卫
+  假设 shadow-cli serve.rs 生产段源码
+  当 扫描 apply_memory_instructions 与 MemoryRecaller::new 装配调用
+  那么 两调用存在且先于 ServeHarness 构造（F1 空层断层禁绝——结构守卫）
+
 ### Rule: closure-guards — 暗坑排除守卫
 
 场景: echo 形态删除结构守卫（critical）
@@ -171,3 +239,5 @@ WebSocket 消息驱动真实回合并把事件流按既有 ServerFrame 协议回
 - serve 侧交互审批 UI 与多客户端广播
 - WebUI 前端改造
 - 横向扩容与连接池
+- serve 侧 exit-drain 与 dream 面卡（160 退出面卡为 CLI 一次性进程语义，
+  serve 进程长驻无退出边界）

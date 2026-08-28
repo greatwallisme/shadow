@@ -183,6 +183,36 @@ pub enum EventKind {
         /// The injected reminder body (the full `<system-reminder>` form).
         content: String,
     },
+    /// A turn reached its terminal state (shadow-162 review fix): emitted
+    /// once at the very end of every turn the agent loop completes —
+    /// successful or failed — as the wire-visible turn boundary. Streaming
+    /// consumers (the serve transport, future remote surfaces) key their
+    /// end-of-turn judgement on this event instead of guessing from frame
+    /// shapes (`text_delta` is not terminal: a narrating turn emits text
+    /// before tool phases). `usage` rides along when the provider reported
+    /// usage this turn, so consumers that surface token flow need no
+    /// separate terminal-frame hunt; `failure` carries the classified
+    /// error kind of a failed turn (`timeout` / `provider` /
+    /// `interrupted`), `None` for a successful one.
+    TurnCompleted {
+        /// The provider's usage report when one arrived this turn.
+        usage: Option<TurnUsageReport>,
+        /// The classified error kind when the turn failed.
+        failure: Option<String>,
+    },
+}
+
+/// The provider's terminal usage counts for one turn (shadow-162 review
+/// fix): the payload mirror of [`EventKind::TurnUsage`] carried on
+/// [`EventKind::TurnCompleted`] so the terminal event is self-contained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsageReport {
+    /// Prompt tokens served from the provider cache.
+    pub prompt_cache_hit_tokens: u64,
+    /// Prompt tokens not served from the provider cache.
+    pub prompt_cache_miss_tokens: u64,
+    /// Completion (output) token count.
+    pub completion_tokens: u64,
 }
 
 impl EventKind {
@@ -211,6 +241,7 @@ impl EventKind {
             Self::LazyInstructionInjected { .. } => "lazy_instruction_injected",
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
             Self::TodoReminderInjected { .. } => "todo_reminder_injected",
+            Self::TurnCompleted { .. } => "turn_completed",
         }
     }
 

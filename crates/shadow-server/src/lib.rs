@@ -180,10 +180,6 @@ pub enum ClientMessage {
     UserInput { text: String },
 }
 
-/// The frame error kind for a busy rejection (contract 162): a second
-/// request arriving while a turn is in flight is answered, never queued.
-pub const BUSY_ERROR_KIND: &str = "busy";
-
 /// Server-to-client frame: one session event per frame.
 ///
 /// The event serializes with its `kind` object nested (the protocol
@@ -208,12 +204,15 @@ const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// Drives one authenticated WS connection.
 ///
-/// Protocol (bidirectional, streaming-friendly):
+/// Protocol (bidirectional, streaming):
 /// - client sends `{"type":"user_input","text":...}` frames,
-/// - server submits through the shared runner (contract 162) and answers
-///   with the REAL turn's event stream — the prompt's `user_prompt` event,
-///   the streamed `text_delta` events, tool frames and the terminal
-///   `turn_usage` — one [`Event`] per frame.
+/// - server submits through the shared runner (contract 162) and forwards
+///   the REAL turn's event stream as it is produced — the prompt's
+///   `user_prompt` event, the streamed `text_delta` events, tool frames,
+///   and the terminal `turn_completed` boundary that closes every turn.
+///   `turn_usage` rides only turns whose provider reported usage (contract
+///   150): it is never part of the terminal judgement — a client keys
+///   end-of-turn on `turn_completed` alone. One [`Event`] per frame.
 ///
 /// Invalid frames (non-JSON, wrong shape, non-text) close the connection
 /// with an `error` event entering the stream first (contract 029
@@ -252,9 +251,13 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
                         match state.driver.try_submit(&text).await {
-                            Ok(events) => {
-                                for event in events {
+                            Ok(mut stream) => {
+                                while let Some(event) = stream.next().await {
                                     if !send_event(&mut socket, renumber(event, &state)).await {
+                                        // The client is gone; the turn task
+                                        // keeps running and persists the
+                                        // full batch — dropping the stream
+                                        // never disturbs the turn.
                                         return;
                                     }
                                 }
