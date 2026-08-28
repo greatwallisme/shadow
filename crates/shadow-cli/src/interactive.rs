@@ -242,6 +242,11 @@ async fn build_agent(
     let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;
+    // Contract 164: custom agent definitions bridge into `task` spawn specs
+    // before the runtime is wired (same assembly-time discovery as `run`).
+    let (custom_specs, agent_warnings) =
+        crate::run::discover_agent_specs(&cwd, crate::run::global_agents_dir());
+    crate::run::report_agent_spec_warnings(&agent_warnings);
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
     let mode = config
         .as_ref()
@@ -251,7 +256,7 @@ async fn build_agent(
     // session build instead of silently degrading to no-web.
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
     let context = crate::run::gated_context(
-        cwd,
+        cwd.clone(),
         no_approve,
         mode,
         rules,
@@ -266,6 +271,10 @@ async fn build_agent(
     // Contract 161: declared MCP servers connect here (same order and
     // degradation semantics as `run` / rpc).
     crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // Contract 164: user Lua tool scripts register last (the double-gated
+    // experimental channel), same failure semantics as `run` / rpc.
+    let flags = crate::run::flag_state_from(config.as_ref())?;
+    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)?;
     let registry = Arc::new(registry);
     // The dialog approval gate (contract 153): interactive sessions get the
     // ask-suspension path; run/rpc/serve keep the headless default (deny).
@@ -278,12 +287,14 @@ async fn build_agent(
         config.as_ref(),
     )?;
     let boundary = crate::run::child_boundary_from(&limits);
-    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-        Arc::clone(&provider),
-        Arc::clone(&registry),
-        &Arc::new(context),
-        boundary,
-    );
+    let (mut agent, wired_context) =
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
+            Arc::clone(&provider),
+            Arc::clone(&registry),
+            &Arc::new(context),
+            boundary,
+            custom_specs,
+        );
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).

@@ -22,20 +22,35 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 
 ## 已定决策
 
-- flags 复活定案：FlagState 经 shadow-config [flags] 键族装配（布尔键，如
-  experimental_lua），CLI 启动期构建单例传入 registry 构建助手；无配置时
-  全部默认关闭——flags 是运行时开关载体，不再保留任何零消费状态
-<!-- lint-ack: observable-decision-coverage — 由 lua 门控两场景覆盖 -->
-- lua 接线：[lua] enabled=true 且 flags.experimental_lua=true 双条件满足时，
-  启动期加载 crate 根 stdlib/ 与用户目录工具脚本 → register_lua_tools 注入；
-  LuaSandbox 沿用 032 沙箱路由（SandboxTier 既有分级）；脚本语法错误逐条
-  启动警告并跳过该工具，不阻断会话
-- agents 接线：AgentLoader::load() 于装配期发现全局与项目 .shadow/agents/
-  目录定义，产出 AgentRegistry；TaskTool 子代理 spec 解析链接入该 registry
-  （内建 spec 优先、同名 agent 定义启动警告并忽略）；frontmatter 校验错误
-  单条警告跳过
-- 命名冲突规则：内建工具名与 lua 工具名冲突时 lua 侧拒绝注册留痕；agent
-  同名同理——内建永远优先
+- flags 复活定案：FlagState 经 shadow-config [flags] 表装配——表内每个布尔
+  键对应 FlagRegistry::builtin() 目录中同名旗标的运行时覆写；目录本身以
+  experimental_lua 为首个生产消费旗标（其余内建旗标维持 024 既有语义）；
+  CLI 启动期经 flag_state_from(config) 构建单例传入接线助手；未声明键与
+  非布尔值分类报错（exit 2），[flags] 表整体缺席时零开销空态；flags 键不
+  入安全键白名单（实验开关非凭证，项目层可开）
+- lua 接线：[lua] enabled=true 且 experimental_lua=true 双条件满足时，启动
+  期装配 register_user_tools(registry, dir, tier, limits)——每个 `*.lua`
+  工具脚本在其自身所在目录为 root 的独立 SandboxTier 沙箱内 exec，注册表
+  经 take_registrations → register_lua_tools 注入（077 extension 守卫天然
+  拒绝内建撞名并留痕）；脚本语法/注册错误逐条启动警告并跳过该脚本，不
+  阻断会话；任一双条件不满足时不构建解释器不扫目录（零开销红线）
+- agents 接线：discover_agent_specs(cwd, global_dir) 于装配期发现全局
+  ~/.config/shadow/agents/ 与项目 .shadow/agents/ 两层
+  （AgentPriority::User > Project），产出 SubagentSpec 清单——
+  AgentDefinition → SubagentSpec 桥面（含 name/tools→allowed_tools/
+  disallowedTools→disallowed_tools/permissionMode/effort/maxTurns/
+  mcpServers→required_mcp_servers 字段映射）落 shadow-core
+  （spec_from_agent_definition + merge_agent_specs 单一碰撞点，core 增
+  shadow-agents 依赖，依赖方向 agents→core 自下而上合法）；内建 spec
+  （general-purpose）同名优先、自定义定义被忽略并启动警告；frontmatter
+  校验错误单条警告跳过、合法者照常注册；agents 面无独立开关（默认常开，
+  与 171 技能清单同语义）
+- 命名冲突规则：内建工具名与 lua 工具名冲突时 077 守卫拒绝注册留痕（skipped
+  清单警告）；agent 同名内建优先（上一条）；内建永远优先
+- 信任门控（同 159/171 语义族）：[lua] enabled 键本身非安全键（项目层可
+  声明），但脚本位于项目树且属可执行内容——不受信项目的 .shadow/lua/ 永不
+  加载（与 AGENTS.md 链同一门）；agents 定义 md 同理（AgentLoader 既有语
+  义，无额外门）
 - 测试夹具：临时目录写最小合法 lua 工具脚本与 agent 定义 md，全链集成
 
 ## 边界
@@ -43,12 +58,20 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 ### 允许修改
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-cli/src/serve.rs
+- crates/shadow-cli/src/lib.rs
+- crates/shadow-cli/Cargo.toml
+- crates/shadow-cli/tests/invariant_guards.rs
 - crates/shadow-core/src/tooling/mod.rs
 - crates/shadow-core/src/subagent/**
+- crates/shadow-core/Cargo.toml
 - crates/shadow-config/src/lib.rs
 - crates/shadow-flags/src/**
-- crates/shadow-lua/src/tool.rs
+- crates/shadow-flags/Cargo.toml
+- crates/shadow-lua/src/**
 - crates/shadow-agents/src/**
+- crates/shadow-agents/Cargo.toml
 - shadow.toml.example
 
 ### 禁止做
@@ -56,6 +79,8 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 - 不改 TaskTool 既有内建 spec 行为（additive：registry 叠加）
 - flags 键不得进入安全键白名单（非凭证面，项目层可开实验开关）
 - 未启用时 lua/agents 面零开销（不加载解释器、不扫目录）
+- 不得向 ToolRegistry.register 主通道注册扩展工具（扩展工具只经
+  register_extension 通道，077 撞名守卫必须保持执法）
 
 ## 排除范围
 
@@ -87,7 +112,9 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
     过滤: test_flag_state_has_production_consumer_structural
     层级: 守卫
   当 扫描 FlagState 外部生产引用
-  那么 cli 生产段存在装配消费点（P-06 排除机械化）
+  那么 cli 生产段存在装配消费点（P-06 排除机械化）；
+    ZERO_CALLER_ALLOWLIST 不新增 164 豁免条目（三库全有真实生产调用者，
+    豁免清单零改动即证明）
 
 ### Rule: agents-registry — 自定义代理接入
 

@@ -860,10 +860,11 @@ fn guard_runtime_capabilities_single_shared_point() {
         "core defines the shared assembly function"
     );
     // shadow-148: the real body lives in the _with_boundary variant (the
-    // bare-name form is a delegating wrapper) — slice THAT for the wiring
-    // assertions.
+    // bare-name form is a delegating wrapper); contract 164 moved the body
+    // one link further, into the _with_boundary_and_specs variant — slice
+    // THAT for the wiring assertions.
     let helper = core
-        .split("pub fn wire_runtime_capabilities_with_boundary")
+        .split("pub fn wire_runtime_capabilities_with_boundary_and_specs")
         .nth(1)
         .unwrap_or("")
         .split("\n}\n")

@@ -8,7 +8,7 @@ use shadow_core::tools::{
 };
 
 use crate::register::RegisteredTool;
-use crate::sandbox::{LuaSandbox, SandboxError};
+use crate::sandbox::{LuaSandbox, SandboxError, SandboxLimits, SandboxTier};
 
 /// A tool backed by a Lua function registered through `shadow.register_tool`.
 ///
@@ -106,4 +106,75 @@ fn lua_tool_error(tool: &str, error: &SandboxError) -> ToolError {
         tool: tool.to_owned(),
         message: error.to_string(),
     }
+}
+
+/// Loads every `*.lua` tool script in `dir` and registers its declared tools
+/// into `registry` (contract 164). Each script runs in its OWN sandbox rooted
+/// at the script's own directory — one script's registrations (and its file /
+/// process reach through the stdlib) can never observe another's — at the
+/// caller-chosen [`SandboxTier`]. A script that fails to build, execute or
+/// produce a readable registration is skipped with a diagnostic naming the
+/// file; the remaining scripts and the session are unaffected.
+///
+/// Returns per-script diagnostics (empty when every script loaded cleanly);
+/// the caller surfaces them as startup warnings.
+pub fn register_user_tools(
+    registry: &mut ToolRegistry,
+    dir: &std::path::Path,
+    tier: SandboxTier,
+    limits: &SandboxLimits,
+) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut scripts = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "lua"))
+        .collect::<Vec<_>>();
+    scripts.sort();
+    let mut warnings = Vec::new();
+    for script in scripts {
+        let root = script.parent().map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
+        let sandbox = match LuaSandbox::new(tier, root, limits.clone()) {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                warnings.push(format!(
+                    "{}: sandbox build failed: {error}",
+                    script.display()
+                ));
+                continue;
+            }
+        };
+        let Ok(source) = std::fs::read_to_string(&script) else {
+            warnings.push(format!(
+                "{}: script is not readable UTF-8",
+                script.display()
+            ));
+            continue;
+        };
+        if let Err(error) = sandbox.exec(&source) {
+            warnings.push(format!("{}: {error}", script.display()));
+            continue;
+        }
+        let tools = sandbox.take_registrations().tools;
+        if tools.is_empty() {
+            warnings.push(format!(
+                "{}: no tool registered (scripts must call shadow.register_tool)",
+                script.display()
+            ));
+            continue;
+        }
+        let skipped = register_lua_tools(registry, &Arc::new(sandbox), tools);
+        for name in skipped {
+            warnings.push(format!(
+                "{}: tool `{name}` not registered (a built-in tool owns that name)",
+                script.display()
+            ));
+        }
+    }
+    warnings
 }

@@ -30,6 +30,15 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }
 shadow-core = { path = "../shadow-core" }
+# Feature-flag runtime state: `[flags]` config feeds FlagState at startup
+# (contract 164), gating the experimental Lua tool channel.
+shadow-flags = { path = "../shadow-flags" }
+# User Lua tool scripts: `.shadow/lua/*.lua` register tools into the session
+# registry (contract 164), each script in its own sandbox.
+shadow-lua = { path = "../shadow-lua" }
+# Custom agent definitions: `.shadow/agents/*.md` bridge into `task` spawn
+# specs (contract 164).
+shadow-agents = { path = "../shadow-agents" }
 shadow-provider = { path = "../shadow-provider" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-protocol = { path = "../shadow-protocol" }

@@ -92,6 +92,12 @@ impl FlagRegistry {
                     "Emit per-delta text events to the TUI",
                     true,
                 ),
+                FlagDefinition::new(
+                    "experimental_lua",
+                    "Load user Lua tool scripts at startup (contract 164)",
+                    false,
+                )
+                .expiring(expiry_date()),
             ],
         }
     }
@@ -150,6 +156,21 @@ impl FlagState {
             values: Arc::new(RwLock::new(BTreeMap::new())),
             changes: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// The built-in catalogue with `overrides` applied as the initial runtime
+    /// value of the same-named flags (contract 164: the `[flags]` config
+    /// table feeds this at startup). Overrides outside the catalogue are
+    /// rejected by the config parser first, so a miss here is a catalogue
+    /// roll-off and must not fail the session build.
+    #[must_use]
+    pub fn from_overrides(overrides: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let state = Self::new(Arc::new(FlagRegistry::builtin()));
+        let now = Utc::now();
+        for (name, value) in overrides {
+            let _ = state.set(&name, value, now);
+        }
+        state
     }
 
     /// The effective value of `name`: the runtime value, or the default when
@@ -441,5 +462,18 @@ mod tests {
             text.contains("beta-window") && text.contains("on"),
             "the command clock sees the flip: {text}"
         );
+    }
+
+    #[test]
+    fn test_from_overrides_seeds_runtime_values() {
+        // Contract 164: the `[flags]` config table seeds the initial runtime
+        // value of same-named catalogue flags; the rest keep their defaults.
+        let state = FlagState::from_overrides([("experimental_lua".to_owned(), true)]);
+        assert!(state.is_enabled("experimental_lua"));
+        assert!(!state.is_enabled("beta-parallel-orchestrator"));
+        // A catalogue miss is a no-op, never an error (the config gate
+        // rejects unknown names before they reach the state).
+        let state = FlagState::from_overrides([("rolled-off".to_owned(), true)]);
+        assert!(!state.is_enabled("rolled-off"));
     }
 }

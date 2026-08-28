@@ -25,6 +25,9 @@ shadow-execpolicy = { path = "../shadow-execpolicy" }
 # are validated through `HookEvent::from_str` (contract 163), never a copied
 # name list.
 shadow-hooks = { path = "../shadow-hooks" }
+# The flag-catalogue single source: `[flags]` keys are validated against
+# `FlagRegistry::builtin` (contract 164), never a copied name list.
+shadow-flags = { path = "../shadow-flags" }
 
 [dev-dependencies]
 # Test-only: verifies the config display guard and the audit export path share

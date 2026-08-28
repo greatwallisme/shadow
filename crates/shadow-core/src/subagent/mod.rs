@@ -41,6 +41,11 @@ pub enum SubagentError {
 pub struct SubagentSpec {
     /// The agent name the parent requested.
     pub name: String,
+    /// What this agent is for (contract 164: carried from a custom agent
+    /// definition's `description`; the built-in default spec leaves it
+    /// empty). Observability metadata — the `task` tool's wire definition
+    /// is unchanged.
+    pub description: String,
     /// Tools the child may call; empty means the parent's registry unchanged.
     pub allowed_tools: Vec<String>,
     /// Tools the child may never call (applied after `allowed_tools`).
@@ -61,6 +66,7 @@ impl SubagentSpec {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            description: String::new(),
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             permission_mode: "ask".to_owned(),
@@ -416,7 +422,7 @@ impl SubagentRuntime {
                     // Soft completion TERMINATES the delegation (the break
                     // shadow-148 restored): driving the finished child
                     // through the remaining max_turns re-sends a history
-                    // whose tail is this turn's injected failure placeholder
+                    // whose tail is this turn's injected failure marker
                     // and lets a late text flip the parent-visible product.
                     break;
                 }
@@ -654,6 +660,50 @@ pub fn result_message(capped: &str) -> ChatMessage {
 /// production; richer custom-agent registration stays with contract 018.
 pub const DEFAULT_SUBAGENT_NAME: &str = "general-purpose";
 
+/// Bridges one custom agent definition (contract 018) into a spawnable
+/// [`SubagentSpec`] (contract 164): the runtime view of the layered
+/// registry. Field mapping — `tools` → `allowed_tools`,
+/// `disallowedTools` → `disallowed_tools`, `permissionMode` →
+/// `permission_mode`, `effort` → `effort`, `maxTurns` → `max_turns`,
+/// `mcpServers` → `required_mcp_servers`, `description` carried for
+/// observability.
+#[must_use]
+pub fn spec_from_agent_definition(definition: &shadow_agents::AgentDefinition) -> SubagentSpec {
+    SubagentSpec {
+        name: definition.name.clone(),
+        description: definition.description.clone(),
+        allowed_tools: definition.tools.clone(),
+        disallowed_tools: definition.disallowed_tools.clone(),
+        permission_mode: definition.permission_mode().to_owned(),
+        effort: definition.effort.clone(),
+        required_mcp_servers: definition.mcp_servers.clone(),
+        max_turns: definition.max_turns,
+    }
+}
+
+/// Merges custom agent definitions from `registry` into `specs` (contract
+/// 164): a definition whose name collides with `reserved` (the built-in
+/// spec set) is skipped with a diagnostic — the built-in always wins; every
+/// other definition appends a bridged spec. Returns the skipped names.
+#[must_use]
+pub fn merge_agent_specs(
+    specs: &mut Vec<SubagentSpec>,
+    registry: &shadow_agents::AgentRegistry,
+    reserved: &[&str],
+) -> Vec<String> {
+    let mut skipped = Vec::new();
+    for name in registry.names() {
+        if reserved.contains(&name) {
+            skipped.push(name.to_owned());
+            continue;
+        }
+        if let Some(definition) = registry.get(name) {
+            specs.push(spec_from_agent_definition(definition));
+        }
+    }
+    skipped
+}
+
 /// Builds the production subagent runtime for the CLI (contract 101): a
 /// `SubagentRuntime` over the parent's provider and registry, with a single
 /// permissive `general-purpose` default spec registered. The runtime builds
@@ -687,6 +737,27 @@ pub fn cli_runtime_with_boundary(
 ) -> TaskRunner {
     let runtime = SubagentRuntime::new(provider, registry, base_context)
         .with_specs(vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)])
+        .with_child_boundary(boundary);
+    TaskRunner::new(Arc::new(runtime))
+}
+
+/// [`cli_runtime_with_boundary`] with custom agent specs appended (contract
+/// 164). Collision handling is NOT repeated here: callers pre-filter through
+/// [`merge_agent_specs`] (the single collision point), so `custom_specs`
+/// carries no built-in name by construction. The built-in `general-purpose`
+/// default stays FIRST in the spec table.
+#[must_use]
+pub fn cli_runtime_with_boundary_and_specs(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    base_context: Arc<ToolContext>,
+    boundary: ChildBoundary,
+    custom_specs: Vec<SubagentSpec>,
+) -> TaskRunner {
+    let mut specs = vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)];
+    specs.extend(custom_specs);
+    let runtime = SubagentRuntime::new(provider, registry, base_context)
+        .with_specs(specs)
         .with_child_boundary(boundary);
     TaskRunner::new(Arc::new(runtime))
 }
@@ -728,15 +799,37 @@ pub fn wire_runtime_capabilities_with_boundary(
     context: &Arc<ToolContext>,
     boundary: ChildBoundary,
 ) -> (AgentLoop, Arc<ToolContext>) {
+    wire_runtime_capabilities_with_boundary_and_specs(
+        provider,
+        registry,
+        context,
+        boundary,
+        Vec::new(),
+    )
+}
+
+/// [`wire_runtime_capabilities_with_boundary`] with custom agent specs
+/// appended after the built-in default (contract 164). Callers pre-filter
+/// through [`merge_agent_specs`] (the single collision point); the specs
+/// here carry no built-in name by construction.
+#[must_use]
+pub fn wire_runtime_capabilities_with_boundary_and_specs(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    context: &Arc<ToolContext>,
+    boundary: ChildBoundary,
+    custom_specs: Vec<SubagentSpec>,
+) -> (AgentLoop, Arc<ToolContext>) {
     let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
     base.permission.clone_from(&context.permission);
     base.sandbox.clone_from(&context.sandbox);
     base.timeout = context.timeout;
-    let runner = cli_runtime_with_boundary(
+    let runner = cli_runtime_with_boundary_and_specs(
         Arc::clone(&provider),
         Arc::clone(&registry),
         Arc::new(base),
         boundary,
+        custom_specs,
     );
     let mut shared = (**context).clone();
     shared.subagent = Some(Arc::new(runner));

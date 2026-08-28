@@ -42,6 +42,10 @@ shadow-config = { path = "../shadow-config" }
 shadow-memory = { path = "../shadow-memory" }
 shadow-frontmatter = { path = "../shadow-frontmatter" }
 shadow-instructions = { path = "../shadow-instructions" }
+# The custom-agent discovery single source: `task` spawnable specs are
+# bridged from `AgentRegistry` definitions (contract 164), never a copied
+# parser.
+shadow-agents = { path = "../shadow-agents" }
 
 [lints]
 workspace = true

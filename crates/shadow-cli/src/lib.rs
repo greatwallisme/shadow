@@ -511,6 +511,31 @@ enabled = false
 # [hooks.user_prompt_submit.http]
 # url = "https://audit.example/prompt"
 # method = "POST"
+
+# ---- 实验开关（合约 164：布尔键，键名必须在内建旗标目录里）----
+# 写 true 把对应实验功能打开（不写即默认值，全部默认关）。目录可用
+# `shadow` 会话内 `/experimental` 命令查看；当前只有 experimental_lua 一个
+# 消费者：与 [lua] enabled 一起双闸控制用户 Lua 工具脚本加载。
+# [flags]
+# experimental_lua = true
+
+# ---- 用户 Lua 工具脚本（合约 164：双闸实验通道）----
+# enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
+# .shadow/lua/ 下每个 *.lua 脚本：脚本在以脚本所在目录为根的沙箱里执行，
+# 经 shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具会进会话
+# 工具表（与内建工具同名会被拒绝并警告，内建永远优先）。任一脚本报错只
+# 警告并跳过该脚本，不影响会话；enabled = false 或目录不存在时零开销。
+# 注意：脚本是可执行内容，写在这里的项目配置只在项目受信时生效（同
+# AGENTS.md 的信任门控）。
+# [lua]
+# enabled = true
+
+# ---- 自定义子代理（合约 164：默认常开，无开关）----
+# 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
+# ~/.config/shadow/agents/，项目同名优先），frontmatter 里 name 与
+# description 必填，可选 tools / disallowedTools / permissionMode / effort /
+# maxTurns / mcpServers。之后模型的 task 工具就能按 name 派发这个子代理；
+# 与内建 general-purpose 同名的定义被忽略并启动警告（内建永远优先）。
 "#;
 
 /// Prints the effective redacted configuration, or with `--init` writes the

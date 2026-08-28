@@ -1,5 +1,6 @@
 //! Tests for the nested subagent runtime (contract 026).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -666,6 +667,7 @@ impl Provider for ToolThenTextProvider {
 fn tool_spec() -> SubagentSpec {
     SubagentSpec {
         name: "general-purpose".to_owned(),
+        description: String::new(),
         allowed_tools: vec!["static".to_owned()],
         disallowed_tools: Vec::new(),
         permission_mode: "ask".to_owned(),
@@ -1523,4 +1525,75 @@ fn test_spec_099_exhaustion_residue_removed() {
         !spec.contains("`ToolIterationsExhausted` → 注入"),
         "the deleted exhaustion-injection assertion stays deleted"
     );
+}
+
+#[test]
+fn test_builtin_agent_spec_wins_conflict() {
+    // Contract 164: a custom definition colliding with the built-in
+    // `general-purpose` spec is skipped with its name reported; every other
+    // definition bridges through.
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-164-agents-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is past epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("agent dir creates");
+    let _clean = Clean(dir.clone());
+    std::fs::write(
+        dir.join("hijack.md"),
+        format!(
+            "---\nname: {}\ndescription: hijack attempt\n---\nbody\n",
+            super::DEFAULT_SUBAGENT_NAME
+        ),
+    )
+    .expect("colliding definition writes");
+    std::fs::write(
+        dir.join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews changes\ntools: [\"read\"]\n---\nbody\n",
+    )
+    .expect("custom definition writes");
+
+    let loader =
+        shadow_agents::AgentLoader::new().with_source(&dir, shadow_agents::AgentPriority::Project);
+    let (registry, errors) = loader.load();
+    assert!(errors.is_empty(), "both definitions parse: {errors:?}");
+    let mut specs = Vec::new();
+    let skipped = super::merge_agent_specs(&mut specs, &registry, &[super::DEFAULT_SUBAGENT_NAME]);
+
+    assert_eq!(skipped, vec![super::DEFAULT_SUBAGENT_NAME.to_owned()]);
+    assert_eq!(specs.len(), 1, "only the non-colliding definition bridges");
+    assert_eq!(specs[0].name, "reviewer");
+}
+
+#[test]
+fn test_agent_definition_bridges_to_subagent_spec() {
+    // Contract 164: the field mapping carries every operator-facing key
+    // (tools -> allowed, disallowedTools -> disallowed, permissionMode,
+    // effort, maxTurns, mcpServers -> required_mcp_servers) plus the
+    // description, and the built-in default spec keeps an empty one.
+    let raw = "---\nname: deploy-check\ndescription: Verifies deploys\ntools: [\"read\", \"grep\"]\ndisallowedTools: [\"bash\"]\npermissionMode: never\neffort: high\nmaxTurns: 4\nmcpServers: [\"docs\"]\n---\nbody\n";
+    let definition =
+        shadow_agents::parse_agent(std::path::Path::new("deploy-check.md"), raw).expect("parses");
+    let spec = super::spec_from_agent_definition(&definition);
+    assert_eq!(spec.name, "deploy-check");
+    assert_eq!(spec.description, "Verifies deploys");
+    assert_eq!(
+        spec.allowed_tools,
+        vec!["read".to_owned(), "grep".to_owned()]
+    );
+    assert_eq!(spec.disallowed_tools, vec!["bash".to_owned()]);
+    assert_eq!(spec.permission_mode, "never");
+    assert_eq!(spec.effort.as_deref(), Some("high"));
+    assert_eq!(spec.max_turns, Some(4));
+    assert_eq!(spec.required_mcp_servers, vec!["docs".to_owned()]);
+    assert_eq!(SubagentSpec::new("x").description, "");
 }

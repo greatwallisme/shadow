@@ -104,6 +104,12 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     let mut registry = shadow_core::tooling::builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;
+    // Contract 164: custom agent definitions bridge into `task` spawn specs
+    // before the runtime is wired (same assembly-time discovery as the other
+    // entries; `cwd` is cloned into the context below, so it stays live).
+    let (custom_specs, agent_warnings) =
+        crate::run::discover_agent_specs(&cwd, crate::run::global_agents_dir());
+    crate::run::report_agent_spec_warnings(&agent_warnings);
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
     let mode = config
         .as_ref()
@@ -122,6 +128,10 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     );
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // Contract 164: user Lua tool scripts register last (the double-gated
+    // experimental channel), same failure semantics as `run` / rpc.
+    let flags = crate::run::flag_state_from(config.as_ref())?;
+    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)?;
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent
@@ -135,12 +145,14 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // interactive drive): layers are applied to it directly below, then the
     // SDK harness adopts it (`from_assembled` runs no prompt assembly of its
     // own, so the embedder's layers survive verbatim — F1 review fix).
-    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-        Arc::clone(&provider),
-        Arc::clone(&registry),
-        &Arc::new(context),
-        boundary,
-    );
+    let (mut agent, wired_context) =
+        shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
+            Arc::clone(&provider),
+            Arc::clone(&registry),
+            &Arc::new(context),
+            boundary,
+            custom_specs,
+        );
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).

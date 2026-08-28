@@ -1658,6 +1658,61 @@ fn resolve_mcp_connect_timeout(name: &str, value: &toml::Value) -> Result<u64, S
     }
 }
 
+// --- Feature flags & Lua extension switch (contract 164) --------------------
+
+/// Resolves the `[flags]` section into runtime overrides for the built-in
+/// flag catalogue (contract 164). Each boolean key sets the same-named
+/// catalogue flag's initial runtime value; nothing declared means every
+/// flag keeps its compiled-in default.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key when a `[flags]` entry is
+/// not a boolean or names no flag in the built-in catalogue.
+pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>, String> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let Some(flags) = config.get_table("flags") else {
+        return Ok(Vec::new());
+    };
+    let mut overrides = Vec::with_capacity(flags.len());
+    for (name, value) in flags {
+        let Some(enabled) = value.as_bool() else {
+            return Err(format!(
+                "flags.{name}: the value must be a boolean (true or false)"
+            ));
+        };
+        if shadow_flags::FlagRegistry::builtin().get(name).is_none() {
+            return Err(format!(
+                "flags.{name}: unknown feature flag (see `/experimental` for the catalogue)"
+            ));
+        }
+        overrides.push((name.to_owned(), enabled));
+    }
+    Ok(overrides)
+}
+
+/// The single read of the `[lua] enabled` switch (contract 164): a boolean
+/// (or boolean-string) value, `false` when absent. Lua tool scripts are an
+/// executable-content face, so the switch lives behind the same trust gate
+/// as every other project-supplied executable declaration.
+///
+/// # Errors
+///
+/// Returns a diagnostic when the value is present but not boolean-shaped.
+pub fn lua_enabled_from_config(config: Option<&Config>) -> Result<bool, String> {
+    let Some(config) = config else {
+        return Ok(false);
+    };
+    match config.get("lua.enabled") {
+        None | Some(toml::Value::Boolean(_)) => Ok(config.get_bool("lua.enabled").unwrap_or(false)),
+        Some(other) => Err(format!(
+            "lua.enabled: the value must be a boolean (found {other})"
+        )),
+    }
+}
+
 // --- Lifecycle hooks (contract 163) ----------------------------------------
 
 /// The default per-hook execution timeout (contract 163): generous enough
@@ -3457,5 +3512,62 @@ mod tests {
                 "error names key {key} and the rule: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_flags_from_config_overrides_and_rejects_unknown() {
+        // Contract 164: every boolean `[flags]` key resolves to a catalogue
+        // override; a non-boolean value or an unknown flag name is a
+        // classified startup error naming the key — never a silent default.
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[flags]\nexperimental_lua = true\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let overrides = super::flags_from_config(Some(&config)).expect("resolves");
+        assert_eq!(overrides, vec![("experimental_lua".to_owned(), true)]);
+
+        let config = loader_with(BTreeMap::new()).load().expect("loads");
+        assert!(
+            super::flags_from_config(Some(&config))
+                .expect("resolves")
+                .is_empty()
+        );
+        assert!(super::flags_from_config(None).expect("resolves").is_empty());
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[flags]\nnosuchflag = true\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::flags_from_config(Some(&config)).expect_err("unknown flag fails");
+        assert!(error.contains("flags.nosuchflag"), "{error}");
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[flags]\nexperimental_lua = \"yes\"\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::flags_from_config(Some(&config)).expect_err("non-boolean fails");
+        assert!(error.contains("must be a boolean"), "{error}");
+    }
+
+    #[test]
+    fn test_lua_enabled_from_config_boolean_only() {
+        // Contract 164: the `[lua] enabled` read is `false` when absent and
+        // a classified error when present but not boolean-shaped.
+        let config = loader_with(BTreeMap::new()).load().expect("loads");
+        assert!(!super::lua_enabled_from_config(Some(&config)).expect("absent is false"));
+        assert!(!super::lua_enabled_from_config(None).expect("no config is false"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[lua]\nenabled = true\n").expect("toml"))
+            .load()
+            .expect("loads");
+        assert!(super::lua_enabled_from_config(Some(&config)).expect("resolves"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[lua]\nenabled = 1\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::lua_enabled_from_config(Some(&config)).expect_err("non-boolean fails");
+        assert!(error.contains("lua.enabled"), "{error}");
     }
 }

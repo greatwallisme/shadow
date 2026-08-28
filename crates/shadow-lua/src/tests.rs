@@ -369,3 +369,96 @@ fn test_extension_registration_uses_guard() {
         );
     }
 }
+
+#[test]
+fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
+    // Contract 164 integration: a directory of user scripts — one valid,
+    // one syntactically broken, one registering nothing — loads the valid
+    // tool into the registry, and each broken script is skipped with a
+    // diagnostic naming the file. The valid tool is callable end-to-end.
+    let (root, _guard) = temp_root();
+    std::fs::write(
+        root.join("good.lua"),
+        r#"shadow.register_tool(
+    "greet_user",
+    "Greets a user",
+    { type = "object", properties = { name = { type = "string" } } },
+    function(args) return "hello " .. args.name end
+)
+"#,
+    )
+    .expect("good script writes");
+    std::fs::write(root.join("broken.lua"), "this is not lua (((\n").expect("writes");
+    std::fs::write(root.join("empty.lua"), "-- registers nothing\n").expect("writes");
+
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+
+    assert_eq!(
+        registry.len(),
+        before + 1,
+        "exactly the valid tool registered"
+    );
+    let tool = registry
+        .get("greet_user")
+        .expect("the script tool registered");
+    assert_eq!(tool.definition().description, "Greets a user");
+    // End-to-end call: the script product flows back as tool output.
+    let ctx = ToolContext::new(root.clone(), root.clone());
+    let output = futures::executor::block_on(tool.run(&ctx, json!({"name": "sam"})))
+        .expect("the script tool runs");
+    assert_eq!(output.text_for_test(), "hello sam");
+
+    // Both failure shapes are skipped with the file named.
+    assert_eq!(
+        warnings.len(),
+        2,
+        "broken and empty scripts each warn: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("broken.lua")),
+        "the broken script is named: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("empty.lua")),
+        "the empty script is named: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_lua_tool_absent_when_flag_off_no_directory_scan() {
+    // Contract 164 zero-cost arm: `register_user_tools` on an ABSENT
+    // directory registers nothing and returns no diagnostics — the caller's
+    // double gate (config + flag) means an unenabled session never builds a
+    // VM or scans a directory at all.
+    let (root, _guard) = temp_root();
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let missing = root.join("no-such-lua-dir");
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &missing,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert_eq!(registry.len(), before);
+    assert!(warnings.is_empty());
+}
+
+/// Reads the ok-text of a tool output (test-side helper; the production
+/// render lives with the orchestrator).
+trait OutputText {
+    fn text_for_test(&self) -> String;
+}
+
+impl OutputText for shadow_core::tools::ToolOutput {
+    fn text_for_test(&self) -> String {
+        self.text.clone()
+    }
+}
