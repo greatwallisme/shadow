@@ -73,6 +73,16 @@ impl McpServerConfig {
         }
     }
 
+    /// Sets the extra stdio child-process environment variables (contract
+    /// 161): the stdio constructor defaults them to empty, so the wiring
+    /// face attaches the resolved declaration's variables through this
+    /// builder.
+    #[must_use]
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
+    }
+
     /// Marks the server as untrusted (content sanitized before model context).
     #[must_use]
     pub fn untrusted(mut self) -> Self {

@@ -1018,6 +1018,14 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
 /// pipeline, differing only in the predicate (the security-key whitelist on
 /// the dotted path). The TOML tree is converted to JSON for the walk and back,
 /// keeping the caller's tree type intact.
+///
+/// Array elements ride the walk with the enclosing key's path (contract 041),
+/// so a credential spelled as a VALUE — `mcp.servers.<name>.env =
+/// ["API_TOKEN=..."]`, contract 161 — never matches the leaf-name predicate
+/// by key. This pass closes that face at the display boundary: every
+/// `"KEY=VALUE"` string element whose variable name hits the shared
+/// `SENSITIVE_KEYS` source is redacted whole, before any display surface
+/// (`config` / `Debug` / `Display`, contract 052/080) can print it.
 #[must_use]
 fn redact_security(table: &Table) -> Table {
     let json = serde_json::to_value(table)
@@ -1025,7 +1033,43 @@ fn redact_security(table: &Table) -> Table {
     let redacted = shadow_protocol::redact_tree(&json, &|path| {
         is_security_key(&path.split('.').collect::<Vec<_>>())
     });
+    let redacted = redact_env_array_credentials(redacted);
     serde_json::from_value(redacted).unwrap_or_default()
+}
+
+/// Walks the redacted tree and replaces every string element of a
+/// `KEY=VALUE`-shaped array whose variable name is a sensitive leaf
+/// (`shadow_protocol::SENSITIVE_KEYS`, single source) with [`REDACTED`].
+/// Elements are values, so their variable names never ride the dotted-path
+/// predicate; this is the display-side counterpart, keyed on the value
+/// shape rather than the key path.
+fn redact_env_array_credentials(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    serde_json::Value::String(element) => {
+                        let name = element.split('=').next().unwrap_or_default();
+                        if shadow_protocol::SENSITIVE_KEYS
+                            .contains(&name.to_ascii_lowercase().as_str())
+                        {
+                            serde_json::Value::String(shadow_protocol::REDACTED.to_owned())
+                        } else {
+                            serde_json::Value::String(element)
+                        }
+                    }
+                    other => redact_env_array_credentials(other),
+                })
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, redact_env_array_credentials(value)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// The default global configuration file path for the current platform.
@@ -1459,11 +1503,13 @@ fn resolve_mcp_declaration(
     name: &str,
     value: &toml::Value,
 ) -> Result<McpServerDeclaration, String> {
-    let key_command = format!("mcp.servers.{name}.command");
     let key_url = format!("mcp.servers.{name}.url");
     let Some(table) = value.as_table() else {
+        // The violation is the section itself, not any form key inside it:
+        // name the section (a scalar `[mcp.servers.demo] = 3` declares no
+        // `command`, so pointing there would misdirect the operator).
         return Err(format!(
-            "{key_command}: the `[mcp.servers.{name}]` section must be a table"
+            "mcp.servers.{name}: the section must be a table, got `{value}`"
         ));
     };
     let command = table.get("command");
@@ -1486,6 +1532,18 @@ fn resolve_mcp_declaration(
                 return Err(format!(
                     "{key_url} must use http://, https:// or sse:// scheme, got `{url}`"
                 ));
+            }
+            // A remote section carrying stdio-form keys is the same
+            // mixed-form mistake as `command` + `url`: silently dropping
+            // them would read as "the remote server got my env/args" (the
+            // contract-161 review's silent-ignore finding).
+            for stray in ["command", "args", "env"] {
+                if table.contains_key(stray) {
+                    return Err(format!(
+                        "mcp.servers.{name}: `{stray}` belongs to the stdio form; \
+                         a `url` section declares the remote form only"
+                    ));
+                }
             }
             Ok(McpServerDeclaration::Remote {
                 url: url.to_owned(),
@@ -2769,9 +2827,11 @@ mod tests {
         // (`mcp.servers.<name>.env`) still rides the security-key whitelist
         // for structure: the whole `env` array survives or is stripped as a
         // unit. The 047 lowercasing never touches array elements, so a
-        // credential pair spelled `API_TOKEN=...` keeps its case — the
-        // redaction of such secrets is the server process's environment,
-        // which never re-enters the merged config display.
+        // credential pair spelled `API_TOKEN=...` keeps its case — the child
+        // process receives the variable verbatim. Redaction of credential-
+        // shaped elements is the display boundary's job (see the redaction
+        // test below), never a merge-time rewrite: the resolved declaration
+        // keeps the value whole.
         let config = mcp_config(
             "[mcp.servers.demo]\ncommand = \"x\"\nenv = [\"NODE_OPTIONS=--x\", \"TOKEN=secret\"]\n",
         );
@@ -2784,18 +2844,97 @@ mod tests {
             Some("--x"),
             "the element case survives the 047 normalization"
         );
+        assert_eq!(
+            env.get("TOKEN").map(String::as_str),
+            Some("secret"),
+            "the resolved value stays whole for the child process"
+        );
+    }
+
+    #[test]
+    fn test_mcp_env_credentials_redacted_in_display() {
+        // Contract 161 review fix: array ELEMENTS are values, so a
+        // credential spelled `TOKEN=secret` never matches the dotted-path
+        // predicate and would otherwise reach `shadow config` /
+        // `Debug`/`Display` (contract 052/080) in cleartext. The display
+        // pass redacts the whole element when its variable name hits the
+        // shared SENSITIVE_KEYS source, leaves non-sensitive elements
+        // untouched, and leaves the resolved declaration untouched.
+        let config = mcp_config(
+            "[mcp.servers.demo]\ncommand = \"x\"\n\
+             env = [\"TOKEN=secret-value\", \"NODE_ENV=production\", \"AUTH_TOKEN=sk-live\"]\n",
+        );
+        let servers = super::mcp_servers_from_config(Some(&config)).expect("resolves");
+        let super::McpServerDeclaration::Stdio { env, .. } = &servers[0].declaration else {
+            panic!("stdio form expected");
+        };
+        assert_eq!(
+            env.get("TOKEN").map(String::as_str),
+            Some("secret-value"),
+            "the declaration itself is never redacted"
+        );
+        let redacted = config.redacted_json();
+        let rendered = serde_json::to_string(&redacted).expect("serializes");
+        assert!(
+            !rendered.contains("secret-value") && !rendered.contains("sk-live"),
+            "credential values never reach the display: {rendered}"
+        );
+        assert!(
+            rendered.contains(shadow_protocol::REDACTED),
+            "credential elements are replaced by the redaction marker"
+        );
+        assert!(
+            rendered.contains("NODE_ENV=production"),
+            "non-sensitive elements survive the display pass: {rendered}"
+        );
+        // The match is the shared leaf-name equality, nothing broader: an
+        // element whose name merely CONTAINS a sensitive word (`API_TOKEN`
+        // vs the list's `token`) is not the list's business — the audit
+        // pipeline treats it identically, so display cannot over-match.
+        let config =
+            mcp_config("[mcp.servers.demo]\ncommand = \"x\"\nenv = [\"API_TOKEN=sk-live\"]\n");
+        let rendered = serde_json::to_string(&config.redacted_json()).expect("serializes");
+        assert!(
+            rendered.contains("API_TOKEN=sk-live"),
+            "names outside the shared list are not over-matched: {rendered}"
+        );
     }
 
     #[test]
     fn test_mcp_servers_section_not_a_table_rejects() {
         // `mcp.servers.demo` holding a scalar is a classified error, not a
-        // silent skip.
+        // silent skip; the diagnostic names the SECTION (the violation is
+        // the section itself, not a form key that does not exist).
         let config = mcp_config("[mcp.servers]\ndemo = 3\n");
         let error = super::mcp_servers_from_config(Some(&config)).expect_err("scalar rejects");
         assert!(
-            error.contains("demo") && error.contains("table"),
-            "error classifies the non-table section: {error}"
+            error.contains("mcp.servers.demo")
+                && error.contains("table")
+                && !error.contains(".command"),
+            "error names the section without inventing a form key: {error}"
         );
+        // A remote section carrying stdio-form keys is the mixed-form
+        // mistake again: a classified error, never a silent drop (the
+        // operator would read the section as if the remote server received
+        // the env/args). A stray `command` hits the both-forms arm (it
+        // names `command` and `url`); `args`/`env` hit the stdio-clash arm.
+        let config = mcp_config("[mcp.servers.r]\nurl = \"http://h/mcp\"\ncommand = \"x\"\n");
+        let error =
+            super::mcp_servers_from_config(Some(&config)).expect_err("command stray rejects");
+        assert!(
+            error.contains("mcp.servers.r") && error.contains("command") && error.contains("url"),
+            "the both-forms arm classifies the command stray: {error}"
+        );
+        for stray in ["args = [\"-y\"]", "env = [\"A=b\"]"] {
+            let src = format!("[mcp.servers.r]\nurl = \"http://h/mcp\"\n{stray}\n");
+            let config = mcp_config(&src);
+            let error = super::mcp_servers_from_config(Some(&config))
+                .expect_err("remote section with stdio key rejects");
+            assert!(
+                error.contains("mcp.servers.r") && error.contains("stdio"),
+                "error names the server and the form clash: {error}"
+            );
+        }
     }
 
     #[test]

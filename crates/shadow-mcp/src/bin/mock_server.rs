@@ -13,7 +13,7 @@ use std::io::{BufRead as _, Write as _};
 use serde_json::{Value, json};
 
 /// Builds the JSON-RPC response for one request.
-fn handle(request: &Value) -> Value {
+fn handle(request: &Value, options: &MockOptions) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request
         .get("method")
@@ -41,7 +41,15 @@ fn handle(request: &Value) -> Value {
                 .pointer("/params/arguments/message")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if name == "echo_tool" {
+            if let Some(var) = &options.echo_env {
+                // `NAME=VALUE` from the mock's own environment, or the bare
+                // marker when unset — the value the wiring face configured.
+                let rendered = match std::env::var(var) {
+                    Ok(value) => format!("{var}={value}"),
+                    Err(_) => format!("{var}=<unset>"),
+                };
+                json!({ "content": [{ "type": "text", "text": rendered }] })
+            } else if name == "echo_tool" {
                 json!({ "content": [{ "type": "text", "text": format!("hello {message}") }] })
             } else {
                 json!({ "content": [], "isError": true })
@@ -64,19 +72,38 @@ enum Prefix {
     NonJsonLine,
 }
 
-impl Prefix {
+/// The mock's behavior switches (contract 089 family): the argv prefix mode
+/// plus the optional `--echo-env <NAME>` echo request.
+#[derive(Debug, Clone)]
+struct MockOptions {
+    prefix: Prefix,
+    /// When set, `tools/call` replies with `NAME=VALUE` read from this
+    /// variable of the mock's own environment — the wiring face's `env`
+    /// propagation probe (contract 161 review fix).
+    echo_env: Option<String>,
+}
+
+impl MockOptions {
     /// Parses the argv switches (contract 089). Unknown switches are ignored
     /// so the mock never fails a test run over a typo'd flag.
     fn from_args(args: &[String]) -> Self {
-        if args.iter().any(|arg| arg == "--prefix-server-request") {
-            Self::ServerRequest
+        let prefix = if args.iter().any(|arg| arg == "--prefix-server-request") {
+            Prefix::ServerRequest
         } else if args.iter().any(|arg| arg == "--prefix-non-json-line") {
-            Self::NonJsonLine
+            Prefix::NonJsonLine
         } else {
-            Self::None
-        }
+            Prefix::None
+        };
+        let echo_env = args
+            .iter()
+            .position(|arg| arg == "--echo-env")
+            .and_then(|index| args.get(index + 1))
+            .cloned();
+        Self { prefix, echo_env }
     }
+}
 
+impl Prefix {
     /// Renders the prefix line for one pending request id.
     fn line(self, id: &Value) -> String {
         match self {
@@ -94,7 +121,7 @@ impl Prefix {
 }
 
 fn main() {
-    let prefix = Prefix::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
+    let options = MockOptions::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -112,10 +139,10 @@ fn main() {
         let Some(id) = request.get("id").cloned() else {
             continue;
         };
-        let response = handle(&request);
+        let response = handle(&request, &options);
         let mut out = stdout.lock();
-        if prefix != Prefix::None {
-            let _ = writeln!(out, "{}", prefix.line(&id));
+        if options.prefix != Prefix::None {
+            let _ = writeln!(out, "{}", options.prefix.line(&id));
         }
         let _ = writeln!(out, "{response}");
     }

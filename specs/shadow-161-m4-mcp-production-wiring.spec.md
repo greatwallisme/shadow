@@ -51,6 +51,22 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
   等 SENSITIVE_KEYS 单源）随既有 SecurityKeyPolicy 在项目层自动剥离并记
   violation（数组整体存续、元素键名不参与分类——数组元素是值）；command/
   args/url 非安全键，项目层可声明
+- [161 评审修订] env 传播闭环：McpServerDeclaration 解析出的 env 必须抵达
+  stdio 子进程——to_server_config 的 stdio 臂经 McpServerConfig::with_env
+  携带全部变量，禁止在装配面截留（首版实测断点：声明解析全绿而子进程零变
+  量）；以 mock --echo-env 回显子进程自身环境实证传播
+- [161 评审修订] 展示面脱敏：数组元素是值，SENSITIVE_KEYS 叶名谓词按点路径
+  匹配不到 "KEY=VALUE" 形元素，凭证明文会直达 shadow config / Debug /
+  Display（052/080 三面共用 redact_security）——展示边界增加值形态二次过：
+  数组字符串元素按 `KEY=` 前缀取变量名，命中 SENSITIVE_KEYS 单源（全词相等，
+  不做包含匹配防过度）整个元素替换为 REDACTED 标记；解析产物（喂子进程的
+  值）永不脱敏
+- [161 评审修订] 混形零静默：remote 形段出现 stdio 专属键（args/env）与
+  command+url 混写同类，分类错误点名 server；非表 section 的错误消息点名
+  section 本身（mcp.servers.<name>），不虚构不存在的 form 键
+- [161 评审修订] 警告面完备：077 名字冲突被跳过的工具（register_mcp_tools
+  返回的跳过清单）不得静默——每个被跳过工具计入一条 protocol 类警告列名；
+  警告错误类取 McpError::kind() 单源映射，不自建第二套分类
 - 测试纪律：stdio 形以仓库自带 shadow-mcp-mock 演示二进制为真实子进程夹具，
   remote 形以本地 TcpListener mock 回放握手与工具响应；CI 零外网
 
@@ -72,6 +88,10 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
 - 不自建第二套 MCP 工具命名或审批通道（走既有注册函数与 PermissionGate）
 - 未声明的 server 不得发起任何连接（无扫描自动发现）
 - 不做 OAuth/resource 提示等 roadmap 面
+- env 声明不得在装配面截留：to_server_config 后子进程环境必须含全部声明
+  变量（161 评审修订的传播红线）
+- 脱敏只发生在展示边界（redact_security 面）：禁止在解析/装配链上改写
+  env 值（子进程拿到的是原文）
 
 ## 排除范围
 
@@ -99,6 +119,30 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
   当 分别构造 command 形 / url 形 / 两类混写形
   那么 前两者解析为对应传输目标，混写形返回分类错误
 
+场景: env 抵达子进程（critical）
+  标签: critical
+  测试:
+    过滤: test_mcp_stdio_env_reaches_child_process
+    层级: 集成
+  假设 stdio server 声明 env 数组且 mock 以 --echo-env 回显自身环境
+  当 装配后通过注册表调用该工具
+  那么 工具输出含声明的 NAME=VALUE 对（传播断点=161 评审排除的 P-01 同形态）
+
+场景: 名字冲突跳过留警告
+  测试:
+    过滤: test_mcp_name_collision_surfaces_warning
+    层级: 集成
+  当 server 广播与在册工具同名的工具（077 守卫拒替换）
+  那么 注册表保持在册工具不动、装配返回一条 protocol 类警告列名被跳过工具
+
+场景: 展示面凭证脱敏
+  测试:
+    过滤: test_mcp_env_credentials_redacted_in_display
+    层级: 单元
+  当 env 数组携带 SENSITIVE_KEYS 全词命中的 KEY=VALUE 元素且用户查看生效配置
+  那么 展示输出中该元素整体替换为 redaction 标记、非敏感元素原样、
+  解析产物（子进程取值）不脱敏、清单外名字（含敏感词但非全词）不过度匹配
+
 场景: 单 server 失败降级
   测试:
     过滤: test_mcp_single_server_failure_degrades
@@ -113,6 +157,14 @@ PRD §6.2 扩展生态整体缺失**。本合约把 MCP 客户端接入生产装
     层级: 单元
   当 无任何 [mcp.servers] 配置时组装
   那么 零连接零注册且注册表与现状逐字节一致
+
+场景: 形态诊断精确点名
+  测试:
+    过滤: test_mcp_servers_section_not_a_table_rejects
+    层级: 单元
+  当 section 为标量 / remote 形段携带 args 或 env 键 / remote 形段携带 command 键
+  那么 三者均为分类错误：标量错误点名 section 不虚构 form 键、
+  args/env 错误点名 server 与 stdio 形冲突、command 错误点名 command 与 url 两形
 
 ### Rule: call-path — 调用与安全分级
 

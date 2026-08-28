@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::client::{McpClient, McpServerConfig, TransportKind};
+use crate::error::McpErrorKind;
 use crate::tool::register_mcp_tools;
 use shadow_core::tools::ToolRegistry;
 
@@ -100,7 +101,12 @@ impl McpWiringServer {
     /// populated.
     pub fn to_server_config(&self) -> Result<McpServerConfig, String> {
         let config = if let Some(argv) = &self.argv {
-            McpServerConfig::stdio(self.name.clone(), argv.clone())
+            // The declared `env` rides the stdio branch: dropping it here
+            // would strand the resolved variables in the wiring face — the
+            // child would spawn without its configured credentials (the
+            // contract-161 review found exactly that break; this pass is
+            // the single point the declaration meets the transport).
+            McpServerConfig::stdio(self.name.clone(), argv.clone()).with_env(self.env.clone())
         } else {
             let url = self
                 .url
@@ -113,7 +119,12 @@ impl McpWiringServer {
             };
             // An `sse://` scheme is the shadow config dialect for the SSE
             // transport; the wire endpoint itself speaks http(s), so the
-            // scheme is rewritten for the transport dial.
+            // scheme is rewritten for the transport dial. `sse://` implies
+            // plaintext the same way the wire scheme does — an `sse://host`
+            // endpoint stays `http://host` so the operator's port-scheme
+            // pairing survives the dialect rewrite; TLS endpoints are
+            // declared `https://` (streamable HTTP) or
+            // `sse://host:<tls-port>` per the operator's endpoint docs.
             let url = url.replacen("sse://", "http://", 1);
             McpServerConfig::http(self.name.clone(), kind, url)
         };
@@ -133,7 +144,10 @@ impl McpWiringServer {
 /// after the built-ins (registration order 内建 → 扩展 → MCP, contract 012).
 /// Servers are processed in declaration order; a server that fails to
 /// connect, complete the handshake, or enumerate its tools produces one
-/// warning in the returned list and is skipped — never an abort.
+/// warning in the returned list and is skipped — never an abort. A tool the
+/// registration guard skipped by name collision (contract 077) also rides a
+/// warning: the handshake succeeded, so a silent skip here would read as a
+/// fully-wired server.
 ///
 /// Returns the per-server warnings (empty when every server wired).
 pub async fn wire_mcp_servers(
@@ -143,18 +157,27 @@ pub async fn wire_mcp_servers(
     let mut warnings = Vec::new();
     for server in servers {
         match wire_one_server(registry, server).await {
-            Ok(()) => {}
+            Ok(skipped) if skipped.is_empty() => {}
+            Ok(skipped) => warnings.push(McpWiringWarning {
+                server: server.name.clone(),
+                kind: "protocol",
+                message: format!(
+                    "tool(s) skipped by name collision (contract 077): {}",
+                    skipped.join(", ")
+                ),
+            }),
             Err(warning) => warnings.push(warning),
         }
     }
     warnings
 }
 
-/// Connects and registers one server; `Err` is the warning record.
+/// Connects and registers one server; `Ok` carries the names the extension
+/// guard skipped, `Err` is the warning record.
 async fn wire_one_server(
     registry: &mut ToolRegistry,
     server: &McpWiringServer,
-) -> Result<(), McpWiringWarning> {
+) -> Result<Vec<String>, McpWiringWarning> {
     let warn = |kind, message| McpWiringWarning {
         server: server.name.clone(),
         kind,
@@ -178,46 +201,48 @@ async fn wire_one_server(
                 ));
             }
         };
-    register_mcp_tools(
+    Ok(register_mcp_tools(
         registry,
         &server.name,
         &Arc::new(Mutex::new(client)),
         tools,
         server.trusted,
-    );
-    Ok(())
+    ))
 }
 
 /// Dials, handshakes and enumerates one server over a single connection.
-/// `Err` pairs the error with its coarse class for the warning record.
+/// `Err` pairs the error with the warning class string of its coarse
+/// classification (contract 012's `McpErrorKind`, single source).
 async fn handshake(
     config: &McpServerConfig,
 ) -> Result<(McpClient, Vec<crate::McpToolInfo>), (crate::McpError, &'static str)> {
-    let mut client = McpClient::connect(config).await.map_err(|e| {
-        let kind = McpErrorKindCompat::of(&e);
-        (e, kind)
-    })?;
-    client.initialize().await.map_err(|e| {
-        let kind = McpErrorKindCompat::of(&e);
-        (e, kind)
-    })?;
-    let tools = client.list_tools().await.map_err(|e| {
-        let kind = McpErrorKindCompat::of(&e);
-        (e, kind)
-    })?;
-    Ok((client, tools))
-}
-
-/// The coarse error class of an [`crate::McpError`], as surfaced in wiring
-/// warnings.
-struct McpErrorKindCompat;
-
-impl McpErrorKindCompat {
-    fn of(error: &crate::McpError) -> &'static str {
-        match error {
-            crate::McpError::Transport { .. } => "transport",
-            crate::McpError::Protocol { .. } => "protocol",
-            crate::McpError::Handshake { .. } => "handshake",
+    // The classification is read from the borrowed error before the error
+    // moves into the pair: class-of borrows, the tuple returns by value,
+    // so no Clone bound is required on the error enum.
+    fn class_of(error: &crate::McpError) -> &'static str {
+        match error.kind() {
+            McpErrorKind::Transport => "transport",
+            McpErrorKind::Protocol => "protocol",
+            McpErrorKind::Handshake => "handshake",
         }
     }
+    let mut client = match McpClient::connect(config).await {
+        Ok(client) => client,
+        Err(error) => {
+            let class = class_of(&error);
+            return Err((error, class));
+        }
+    };
+    if let Err(error) = client.initialize().await {
+        let class = class_of(&error);
+        return Err((error, class));
+    }
+    let tools = match client.list_tools().await {
+        Ok(tools) => tools,
+        Err(error) => {
+            let class = class_of(&error);
+            return Err((error, class));
+        }
+    };
+    Ok((client, tools))
 }

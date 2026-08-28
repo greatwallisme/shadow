@@ -710,9 +710,10 @@ pub(crate) fn resolve_web_search(
 
 /// Resolves the `[mcp.servers]` section into wiring servers (contract 161):
 /// the single conversion face over `shadow-config`'s resolver. `Err` is a
-/// startup FAILURE naming the offending server (the same contract-048
-/// discipline as `resolve_web_search` — a misdeclared server must not
-/// silently degrade to a no-MCP session).
+/// classified diagnostic naming the offending server; unlike
+/// [`resolve_web_search`] (whose caller FAILS the startup), the MCP caller
+/// reports it and degrades — a misdeclared server costs that server's tools
+/// only, never the session (contract 161 decision: degradation, not abort).
 pub(crate) fn resolve_mcp_servers(
     config: Option<&shadow_config::Config>,
 ) -> Result<Vec<shadow_mcp::McpWiringServer>, String> {
@@ -2642,10 +2643,10 @@ mod tests {
     /// A project-layer config declaring one stdio server whose command
     /// cannot spawn. `command` is not a security key, so the project layer
     /// may declare it (contract 161 decision: server declarations ride the
-    /// project config; only the `env` credential leaves are stripped).
+    /// project config; only the `env` credential leaves are stripped). The
+    /// guarded temp dir (contract 040) keeps the fixture self-cleaning.
     fn mcp_config_with_dead_server() -> shadow_config::Config {
-        let dir = std::env::temp_dir().join(format!("shadow-cli-mcp-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let (dir, _guard) = temp_dir();
         std::fs::write(
             dir.join("shadow.toml"),
             "[mcp.servers.dead]\ncommand = \"/nonexistent/shadow-mcp-dead-cmd\"\n",

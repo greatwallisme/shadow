@@ -142,6 +142,99 @@ async fn test_mcp_stdio_server_tools_registered() {
     );
 }
 
+/// Rule: config-wiring — the declared `env` reaches the spawned child. The
+/// mock runs with `--echo-env WIRE_ENV_PROBE` and answers `tools/call` with
+/// `WIRE_ENV_PROBE=<value>` read from its own process environment, so the
+/// tool output names the value the wiring face configured — the exact break
+/// the contract-161 review caught (the declaration's env stranded in the
+/// wiring face, the child spawned without it).
+#[tokio::test]
+async fn test_mcp_stdio_env_reaches_child_process() {
+    let mut registry = builtin_registry();
+    let server = McpWiringServer::stdio(
+        "env-probe",
+        vec![
+            mock_exe(),
+            "--echo-env".to_owned(),
+            "WIRE_ENV_PROBE".to_owned(),
+        ],
+        vec![("WIRE_ENV_PROBE".to_owned(), "wired-value".to_owned())],
+        true,
+        Duration::from_secs(10),
+    );
+    let warnings = wire_mcp_servers(&mut registry, &[server]).await;
+    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+    let tool = registry.get("echo_tool").expect("registered");
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let output = tool
+        .run(&context, json!({ "message": "ignored" }))
+        .await
+        .expect("call succeeds");
+    assert_eq!(
+        output.text, "WIRE_ENV_PROBE=wired-value",
+        "the child process received the declared env value: {:?}",
+        output.text
+    );
+}
+
+/// Rule: config-wiring — a tool the registration guard skips by name
+/// collision (contract 077; the mock's `echo_tool` colliding with a
+/// pre-registered incumbent) surfaces as a wiring warning naming the
+/// skipped tool, not a silent count shortfall on a "successful" server.
+#[tokio::test]
+async fn test_mcp_name_collision_surfaces_warning() {
+    let mut registry = builtin_registry();
+    // Pre-register an incumbent under the mock's advertised name so every
+    // tool of this server loses the contract-077 guard comparison.
+    registry.register(std::sync::Arc::new(IncumbentTool));
+    let before = registry.len();
+    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    assert_eq!(warnings.len(), 1, "one collision warning: {warnings:?}");
+    assert_eq!(warnings[0].server, "mock");
+    assert_eq!(warnings[0].kind, "protocol");
+    assert!(
+        warnings[0].message.contains("echo_tool") && warnings[0].message.contains("collision"),
+        "the warning names the skipped tool: {}",
+        warnings[0].message
+    );
+    assert_eq!(
+        registry.len(),
+        before,
+        "the incumbent keeps its slot; nothing replaced"
+    );
+}
+
+/// A minimal incumbent tool occupying `echo_tool`'s name for the collision
+/// test (same shape as the contract-077 registry tests).
+#[derive(Debug)]
+struct IncumbentTool;
+
+impl shadow_core::tools::Tool for IncumbentTool {
+    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
+        static DEFINITION: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEFINITION.get_or_init(|| shadow_core::tools::ToolDefinition {
+            name: "echo_tool".to_owned(),
+            description: "incumbent".to_owned(),
+            input_schema: json!({ "type": "object" }),
+            is_concurrency_safe: false,
+            interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+            external_output: false,
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+    > {
+        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("incumbent".to_owned())) })
+    }
+}
+
 /// Rule: orphan-closure — `register_mcp_tools` and `McpClient` have real
 /// production call sites (the P-01 exclusion standard, mechanized): the
 /// wiring face is a production caller in a non-test file of this crate.
