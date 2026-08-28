@@ -128,6 +128,32 @@ impl HookCommand {
             Self::Agent { .. } => "agent",
         }
     }
+
+    /// Builds the `command` form from a shell STRING (contract 163 config
+    /// key family): the configured value is one shell command line, run
+    /// through the platform shell. The raw `Command(argv)` form is unchanged
+    /// — this is the config-facing spelling of it, single-sourced here so
+    /// the platform branch lives in exactly one place.
+    #[must_use]
+    pub fn shell(command_line: &str) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Command(vec![
+                "cmd".to_owned(),
+                "/C".to_owned(),
+                command_line.to_owned(),
+            ])
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = command_line;
+            Self::Command(vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                command_line.to_owned(),
+            ])
+        }
+    }
 }
 
 /// An outbound HTTP hook request.

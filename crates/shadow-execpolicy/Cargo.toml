@@ -19,6 +19,10 @@ thiserror = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+# The hook-event vocabulary single source: the `hooks.<event>.command`
+# security family parses event names through `HookEvent::from_str` (contract
+# 163), never a copied name list.
+shadow-hooks = { path = "../shadow-hooks" }
 
 [lints]
 workspace = true

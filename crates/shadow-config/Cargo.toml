@@ -21,6 +21,10 @@ notify = { workspace = true }
 shadow-skills = { path = "../shadow-skills" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+# The hook-event vocabulary single source: `[hooks.<event>]` section names
+# are validated through `HookEvent::from_str` (contract 163), never a copied
+# name list.
+shadow-hooks = { path = "../shadow-hooks" }
 
 [dev-dependencies]
 # Test-only: verifies the config display guard and the audit export path share

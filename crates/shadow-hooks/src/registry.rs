@@ -30,6 +30,10 @@ pub struct HookSpec {
     pub allowed_env_vars: Vec<String>,
     /// True when the hook came from a managed/policy source.
     pub managed: bool,
+    /// The operator-facing name carried into diagnostics and denial reasons
+    /// (contract 163). Empty for hooks built without a label; config-assembled
+    /// hooks set it to their config path (e.g. `hooks.pre_tool_use`).
+    pub label: String,
 }
 
 impl HookSpec {
@@ -48,7 +52,15 @@ impl HookSpec {
             on_timeout: TimeoutPolicy::Pass,
             allowed_env_vars: Vec::new(),
             managed: false,
+            label: String::new(),
         }
+    }
+
+    /// Names the hook in diagnostics and denial reasons (contract 163).
+    #[must_use]
+    pub fn labeled(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
     }
 
     /// Binds the hook to a tool / command matcher.

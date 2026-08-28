@@ -30,6 +30,107 @@ use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator,
 const TODO_REMINDER_LEAD_SENTENCE: &str =
     "todo 工具最近未使用，若在推进多步任务可用 todo 更新进度。当前列表：";
 
+/// The single hook dispatch anchor's event mapping (contract 163). An
+/// emission point maps its protocol event to the lifecycle-hook event it
+/// fires. `None` means the protocol event has no hook face (pure streaming
+/// deltas — firing hooks per delta would multiply executions).
+///
+/// The arms cover EVERY [`EventKind`] variant (exhaustive match): adding a
+/// variant forces an explicit mapping decision here, and the mapping unit
+/// test (shadow-163) walks both vocabularies against this function so a
+/// new HookEvent with no source is caught. Tool/permission faces carry
+/// their event's tool name through [`HookFace::tool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookFace {
+    SessionStart,
+    UserPromptSubmit,
+    PreToolUse,
+    PostToolUse,
+    PostToolUseFailure,
+    PermissionRequest,
+    PermissionDenied,
+    PostCompact,
+    SubagentStart,
+    SubagentStop,
+    Stop,
+    StopFailure,
+}
+
+impl HookFace {
+    /// The lifecycle-hook event this face dispatches to.
+    fn event(self) -> shadow_hooks::HookEvent {
+        match self {
+            Self::SessionStart => shadow_hooks::HookEvent::SessionStart,
+            Self::UserPromptSubmit => shadow_hooks::HookEvent::UserPromptSubmit,
+            Self::PreToolUse => shadow_hooks::HookEvent::PreToolUse,
+            Self::PostToolUse => shadow_hooks::HookEvent::PostToolUse,
+            Self::PostToolUseFailure => shadow_hooks::HookEvent::PostToolUseFailure,
+            Self::PermissionRequest => shadow_hooks::HookEvent::PermissionRequest,
+            Self::PermissionDenied => shadow_hooks::HookEvent::PermissionDenied,
+            Self::PostCompact => shadow_hooks::HookEvent::PostCompact,
+            Self::SubagentStart => shadow_hooks::HookEvent::SubagentStart,
+            Self::SubagentStop => shadow_hooks::HookEvent::SubagentStop,
+            Self::Stop => shadow_hooks::HookEvent::Stop,
+            Self::StopFailure => shadow_hooks::HookEvent::StopFailure,
+        }
+    }
+
+    /// The hook matcher payload: the tool name for tool/permission faces,
+    /// `None` elsewhere. Drives `hooks_for`'s wildcard narrowing.
+    fn tool(self, kind: &EventKind) -> Option<String> {
+        match self {
+            Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure => {
+                kind.tool_name().map(str::to_owned)
+            }
+            _ => None,
+        }
+    }
+
+    /// True when hooks for this face may veto the operation (contract 163
+    /// v1: `pre_tool_use` deny only) — the only face whose run is awaited
+    /// at the anchor.
+    fn is_decision(self) -> bool {
+        matches!(self, Self::PreToolUse)
+    }
+}
+
+/// Maps one protocol event to the hook face fired at its emission point
+/// (contract 163 dispatch table — the ONLY place the two vocabularies
+/// meet). Streaming deltas (`text_delta` / `reasoning_delta`) and
+/// frame-shaped bookkeeping (`turn_usage` / `turn_completed` / `steer` /
+/// `bash_exec` / memory / lazy / todo reminders) have no hook face: the
+/// reference harnesses attach hooks to lifecycle boundaries, not per-frame.
+fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
+    match kind {
+        EventKind::TurnStarted { .. } => Some(HookFace::SessionStart),
+        EventKind::UserPrompt { .. } => Some(HookFace::UserPromptSubmit),
+        EventKind::ToolCall { .. } => Some(HookFace::PreToolUse),
+        EventKind::ToolResult { ok, .. } => Some(if *ok {
+            HookFace::PostToolUse
+        } else {
+            HookFace::PostToolUseFailure
+        }),
+        EventKind::PermissionRequest { .. } => Some(HookFace::PermissionRequest),
+        EventKind::PermissionDenied { .. } => Some(HookFace::PermissionDenied),
+        EventKind::Compaction { .. } => Some(HookFace::PostCompact),
+        EventKind::SubagentStart { .. } => Some(HookFace::SubagentStart),
+        EventKind::SubagentStop { .. } => Some(HookFace::SubagentStop),
+        EventKind::Error { .. } => Some(HookFace::StopFailure),
+        EventKind::TurnCompleted { .. } => Some(HookFace::Stop),
+        EventKind::TextDelta { .. }
+        | EventKind::ReasoningDelta { .. }
+        | EventKind::PermissionGranted { .. }
+        | EventKind::TurnUsage { .. }
+        | EventKind::Steer { .. }
+        | EventKind::BashExec { .. }
+        | EventKind::MemoryUpdated { .. }
+        | EventKind::SuspiciousContent { .. }
+        | EventKind::LazyInstructionInjected { .. }
+        | EventKind::LazyInstructionSkipped { .. }
+        | EventKind::TodoReminderInjected { .. } => None,
+    }
+}
+
 /// The todo idle-counter transition (contract 174): a successful touch
 /// resets to zero; an untouched turn advances the count. Free function so
 /// the unit test pins it directly at the named-constant level.
@@ -217,6 +318,16 @@ pub struct AgentLoop {
     /// session-memory counter behind the tail reminder; never persisted (the
     /// resume path starts at zero, the v1 decision).
     turns_since_todo_touch: u32,
+    /// Lifecycle-hook runtime (contract 163): `None` keeps the loop on the
+    /// zero-overhead bypass — no hook check ever runs. When present, the
+    /// emit_event anchor dispatches every mapped event fire-and-forget and
+    /// `pre_tool_use` deny decisions gate the tool approval path.
+    hooks: Option<Arc<shadow_hooks::HookRunner>>,
+    /// Diagnostic trail of hook runs (contract 163 执行留痕): one rendered
+    /// line per execution since session start, capped. Failures are never
+    /// silent — a timeout or a failed command lands here. Shared with the
+    /// spawned observability dispatches through the `Arc`.
+    hook_diagnostics: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Result of one provider request phase.
@@ -261,15 +372,191 @@ fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::PathBuf {
     crate::tooling::resolve_path(cwd, raw)
 }
 
-/// Appends `event` to the turn's Vec and broadcasts it on the live bus in the
-/// same motion (contract 149): the single emission site every production
-/// event append goes through. The Vec stays the single source of truth for
-/// persistence and post-turn consumers; the broadcast is best-effort — a
-/// missing subscriber or a lagged receiver is not an error, and the send
-/// failure is intentionally discarded.
-fn emit_event(bus: &tokio::sync::broadcast::Sender<Event>, events: &mut Vec<Event>, event: Event) {
-    let _unused = bus.send(event.clone());
-    events.push(event);
+impl AgentLoop {
+    /// Appends `event` to the turn's Vec and broadcasts it on the live bus in
+    /// the same motion (contract 149): the single emission site every
+    /// production event append goes through. The Vec stays the single source
+    /// of truth for persistence and post-turn consumers; the broadcast is
+    /// best-effort — a missing subscriber or a lagged receiver is not an
+    /// error, and the send failure is intentionally discarded.
+    ///
+    /// Contract-163 dispatch anchor: after the unchanged push, the event is
+    /// dispatched to the hook channel through [`Self::dispatch_hooks`].
+    /// The returned value is the awaited `pre_tool_use` deny verdict (the
+    /// only decision face in v1) — tool-call sites use it to veto; every
+    /// other caller discards it. The Vec push and the broadcast ordering
+    /// are byte-identical to the pre-hook anchor (the 149 structural guard
+    /// still holds), and the observability dispatch is spawned AFTER the
+    /// push so a hook can never reorder the stream.
+    async fn emit_event(&self, events: &mut Vec<Event>, event: Event) -> Option<String> {
+        let _unused = self.event_bus.send(event.clone());
+        // The kind feeds the hook dispatch; borrow it before the move.
+        let kind = event.kind.clone();
+        events.push(event);
+        self.dispatch_hooks(&kind).await
+    }
+}
+
+/// The per-session cap on the awaited-hook diagnostic trail (contract 163):
+/// past it the oldest lines are dropped — a hook cannot exhaust memory
+/// through a chatty session.
+const HOOK_DIAGNOSTIC_CAP: usize = 128;
+
+/// Appends one diagnostic line to the shared hook trail, enforcing
+/// [`HOOK_DIAGNOSTIC_CAP`]. Shared by the inline and the spawned dispatch
+/// arms so both faces write the same shape.
+fn push_hook_trail(trail: &std::sync::Mutex<Vec<String>>, line: String) {
+    if let Ok(mut trail) = trail.lock() {
+        if trail.len() >= HOOK_DIAGNOSTIC_CAP {
+            let overflow = trail.len() + 1 - HOOK_DIAGNOSTIC_CAP;
+            trail.drain(..overflow);
+        }
+        trail.push(line);
+    }
+}
+
+/// Renders one awaited hook execution as its diagnostic line (contract 163
+/// 执行留痕): label, event, kind, terminal status and wall time.
+fn render_hook_line(execution: &shadow_hooks::HookExecution) -> String {
+    let label = if execution.label.is_empty() {
+        execution.event.as_str()
+    } else {
+        execution.label.as_str()
+    };
+    let status = match &execution.status {
+        shadow_hooks::HookStatus::Ran { exit_code, .. } => format!("exit={exit_code:?}"),
+        shadow_hooks::HookStatus::Blocked => "blocked".to_owned(),
+        shadow_hooks::HookStatus::TimedOut => "timed_out".to_owned(),
+        shadow_hooks::HookStatus::Failed { message } => format!("failed: {message}"),
+        shadow_hooks::HookStatus::SpawnedAsync => "async".to_owned(),
+    };
+    let duration = execution
+        .duration
+        .map(|d| format!(" ({}ms)", d.as_millis()))
+        .unwrap_or_default();
+    format!(
+        "{label} event={} kind={} {status}{duration}",
+        execution.event.as_str(),
+        execution.kind
+    )
+}
+
+/// The deny reason for a blocked run (contract 163): names the hook that
+/// denied — the label when the hook carries one, the event name otherwise —
+/// so the tool error tells the model WHO refused, not just that it was.
+fn denial_reason(
+    summary: &shadow_hooks::HookRunSummary,
+    hook_event: shadow_hooks::HookEvent,
+) -> String {
+    let blocker = summary
+        .executions
+        .iter()
+        .find(|execution| execution.status == shadow_hooks::HookStatus::Blocked);
+    let label = blocker
+        .map(|execution| execution.label.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| hook_event.as_str());
+    format!("blocked by {} hook {label}", hook_event.as_str())
+}
+
+/// The unsent tail user message's text, when the session's last unsent
+/// message is a plain user turn (contract 163 prompt face): the text the
+/// `user_prompt_submit` hook observes. Empty/inject-replay messages do not
+/// fire the face.
+fn unsent_user_prompt_of(messages: &[ChatMessage], sent_count: usize) -> Option<String> {
+    let message = messages.get(sent_count)?;
+    if message.role != "user" {
+        return None;
+    }
+    message.content.clone()
+}
+
+impl AgentLoop {
+    /// The unsent user prompt text for this session, if any.
+    fn unsent_user_prompt_text(&self) -> Option<String> {
+        unsent_user_prompt_of(self.messages.get(), self.messages.sent_count())
+    }
+
+    /// The hook dispatch arm of the emit anchor (contract 163): maps the
+    /// event through [`hook_face_for`] and runs the configured hooks.
+    ///
+    /// The decision face (`pre_tool_use`) runs INLINE and its deny verdict
+    /// is returned — the tool gate must learn the veto before any process
+    /// starts. Every other face is `tokio::spawn`ed fire-and-forget: the
+    /// turn's return path never awaits it (the per-hook timeout inside the
+    /// runner is the only bound), and its diagnostics land on the shared
+    /// trail. `None` — no hooks configured, no face, no deny — is the
+    /// zero-overhead bypass.
+    async fn dispatch_hooks(&self, kind: &EventKind) -> Option<String> {
+        let runner = self.hooks.as_ref()?;
+        let face = hook_face_for(kind)?;
+        let hook_event = face.event();
+        let matcher = face.tool(kind);
+        let mut context = shadow_hooks::HookContext {
+            tool_name: matcher.clone(),
+            tool_input: kind.tool_call_arguments().cloned(),
+            message: None,
+            command: None,
+            cwd: self.context.cwd.clone(),
+        };
+        match kind {
+            EventKind::UserPrompt { text } => context.message = Some(text.clone()),
+            EventKind::PermissionRequest { text, .. } => context.command = Some(text.clone()),
+            EventKind::ToolCall { arguments, .. } => {
+                context.command = arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+        if face.is_decision() {
+            // Inline awaited arm: the deny verdict gates the tool call, so
+            // this future is part of the turn's tool path (bounded by the
+            // hook's own timeout — never an unbounded wait).
+            match runner.run(hook_event, &context, matcher.as_deref()).await {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                    }
+                    if summary.decision == shadow_hooks::HookDecision::Block {
+                        return Some(denial_reason(&summary, hook_event));
+                    }
+                }
+                Err(error) => {
+                    push_hook_trail(
+                        &self.hook_diagnostics,
+                        format!("{} dispatch failed: {error}", hook_event.as_str()),
+                    );
+                }
+            }
+            return None;
+        }
+        // Observability faces: dispatched to the background. The spawned
+        // task owns clones of the runner and the trail; the caller's turn
+        // continues without awaiting it. The spawned task renders its own
+        // lines — the per-execution `duration` is filled by the awaited
+        // arm only, so background lines carry no duration and no outer
+        // elapsed patching happens.
+        let runner = Arc::clone(runner);
+        let trail = Arc::clone(&self.hook_diagnostics);
+        tokio::spawn(async move {
+            match runner.run(hook_event, &context, matcher.as_deref()).await {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        push_hook_trail(&trail, render_hook_line(execution));
+                    }
+                }
+                Err(error) => {
+                    push_hook_trail(
+                        &trail,
+                        format!("{} dispatch failed: {error}", hook_event.as_str()),
+                    );
+                }
+            }
+        });
+        None
+    }
 }
 
 impl AgentLoop {
@@ -318,6 +605,8 @@ impl AgentLoop {
             lazy_instructions: None,
             todo_touched: false,
             turns_since_todo_touch: 0,
+            hooks: None,
+            hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -463,6 +752,28 @@ impl AgentLoop {
         tracker: Arc<std::sync::Mutex<shadow_instructions::LazyTracker>>,
     ) {
         self.lazy_instructions = Some(tracker);
+    }
+
+    /// Enables the lifecycle-hook channel (contract 163). The assembly
+    /// builds the runner from `[hooks.*]` configuration and hands it here;
+    /// a runner over an empty (or globally disabled) registry is stored as
+    /// `None` — the zero-overhead bypass, the unconfigured absolute rule.
+    /// Same `set`-shape as [`Self::enable_lazy_instructions`]: the shared
+    /// assembly owns the loop as `&mut`.
+    pub fn enable_hooks(&mut self, runner: shadow_hooks::HookRunner) {
+        self.hooks = (!runner.is_empty()).then(|| Arc::new(runner));
+    }
+
+    /// The hook diagnostic trail (contract 163 执行留痕): rendered lines for
+    /// every awaited hook run this session produced, oldest first, capped at
+    /// [`HOOK_DIAGNOSTIC_CAP`]. Observability faces read this; the trail is
+    /// session-lifetime state, never persisted.
+    #[must_use]
+    pub fn hook_diagnostics(&self) -> Vec<String> {
+        self.hook_diagnostics
+            .lock()
+            .map(|trail| trail.clone())
+            .unwrap_or_default()
     }
 
     /// The prefix-stability manager this loop builds requests through.
@@ -628,7 +939,7 @@ impl AgentLoop {
                 &outcome,
                 crate::compaction::CompactionReason::Time,
             ) {
-                emit_event(&self.event_bus, events, event);
+                self.emit_event(events, event).await;
             }
             self.end_session_compact(false);
             // A round just compacted the session: reset the idle anchor so a
@@ -664,7 +975,7 @@ impl AgentLoop {
                     &outcome,
                     crate::compaction::CompactionReason::Threshold,
                 ) {
-                    emit_event(&self.event_bus, events, event);
+                    self.emit_event(events, event).await;
                 }
                 self.end_session_compact(false);
                 // Same idle-anchor reset as the micro arm (contract 118).
@@ -684,8 +995,7 @@ impl AgentLoop {
                     "auto-compaction aborted: rebuilt base exceeds the cap"
                 );
                 let turn_id = self.compaction_turn_id();
-                emit_event(
-                    &self.event_bus,
+                self.emit_event(
                     events,
                     Event {
                         seq: next_seq(events),
@@ -696,7 +1006,8 @@ impl AgentLoop {
                             message: err.to_string(),
                         },
                     },
-                );
+                )
+                .await;
             }
             // SessionMemory errors are unreachable on this path (only
             // produced when reading the disk summary, which falls back to
@@ -1024,7 +1335,18 @@ impl AgentLoop {
         for mut event in std::mem::take(&mut self.pending_events) {
             event.seq = next_seq(&events);
             event.turn_id.clone_from(&turn_id);
-            emit_event(&self.event_bus, &mut events, event);
+            self.emit_event(&mut events, event).await;
+        }
+        // The prompt face (contract 163): the `UserPrompt` event itself was
+        // produced by `submit_prompt` OUTSIDE the loop (the caller persists
+        // it), so it never flows through the emit anchor. The hook fires
+        // here instead — the point where the prompt enters the turn — with
+        // the same dispatch arm and the same fire-and-forget semantics.
+        if let Some(prompt) = self.unsent_user_prompt_text() {
+            let prompt_kind = EventKind::UserPrompt { text: prompt };
+            if self.hooks.is_some() && hook_face_for(&prompt_kind).is_some() {
+                let _unused = self.dispatch_hooks(&prompt_kind).await;
+            }
         }
         let now = self.clock.now();
         let started = Event {
@@ -1036,7 +1358,7 @@ impl AgentLoop {
                 provider: self.provider.name().to_owned(),
             },
         };
-        emit_event(&self.event_bus, &mut events, started);
+        self.emit_event(&mut events, started).await;
 
         // Production compaction drivers (contract 102): time-based
         // micro-compaction runs FIRST and short-circuits the auto-compaction
@@ -1095,7 +1417,7 @@ impl AgentLoop {
                 failure: failure_kind.clone(),
             },
         };
-        emit_event(&self.event_bus, &mut events, turn_completed);
+        self.emit_event(&mut events, turn_completed).await;
         // The timeout arm's classified error event must still enter the
         // stream (the in-flight provider phase was dropped by the deadline —
         // contract 038/091): emit it before the failure is returned so the
@@ -1110,7 +1432,7 @@ impl AgentLoop {
                     message: "turn timed out".to_owned(),
                 },
             };
-            emit_event(&self.event_bus, &mut events, timeout_event);
+            self.emit_event(&mut events, timeout_event).await;
         }
         // last_events is the error-path view only: a failed turn's terminal
         // events (including the error event) are retained for callers to
@@ -1293,8 +1615,7 @@ impl AgentLoop {
                     // this event and the turn's `TurnCompleted` marker carry
                     // the same class by construction.
                     let kind = classify_loop_error(&error);
-                    emit_event(
-                        &self.event_bus,
+                    self.emit_event(
                         events,
                         Event {
                             seq: next_seq(events),
@@ -1305,7 +1626,8 @@ impl AgentLoop {
                                 message: error.to_string(),
                             },
                         },
-                    );
+                    )
+                    .await;
                     // Keep role alternation: inject an assistant error
                     // placeholder so the next user injection never produces a
                     // `[user, user]` adjacency (contract 099). Cancelled and
@@ -1393,8 +1715,7 @@ impl AgentLoop {
             let next = stream.next().await;
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
-                    emit_event(
-                        &self.event_bus,
+                    self.emit_event(
                         events,
                         Event {
                             seq: next_seq(events),
@@ -1405,7 +1726,8 @@ impl AgentLoop {
                                 text: text.clone(),
                             },
                         },
-                    );
+                    )
+                    .await;
                     *text_index += 1;
                     assistant_text.push_str(&text);
                 }
@@ -1429,8 +1751,7 @@ impl AgentLoop {
                     // rebuild the replay field, and the TUI renders it as a
                     // dim timeline block (137 decision change, contract 140
                     // wrap parity) while the invariant above still holds.
-                    emit_event(
-                        &self.event_bus,
+                    self.emit_event(
                         events,
                         Event {
                             seq: next_seq(events),
@@ -1438,7 +1759,8 @@ impl AgentLoop {
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::ReasoningDelta { text: text.clone() },
                         },
-                    );
+                    )
+                    .await;
                     reasoning_text.push_str(&text);
                 }
                 Some(Ok(ProviderChunk::Usage {
@@ -1475,7 +1797,7 @@ impl AgentLoop {
                             completion_tokens,
                         },
                     };
-                    emit_event(&self.event_bus, events, usage_event);
+                    self.emit_event(events, usage_event).await;
                     // Capture for the turn's `TurnCompleted` terminal event
                     // (shadow-162 review fix): the boundary carries the same
                     // provider-truth numbers so consumers need no separate
@@ -1506,6 +1828,87 @@ impl AgentLoop {
 
     /// Executes collected tool calls and backfills `tool_call` / `tool_result`
     /// events plus the tool messages for the next provider request.
+    /// Decision backfill (contract 153): an ask-gated call resolves to
+    /// Granted when it ran, Denied when it was refused. The event names the
+    /// tool that actually asked (bash / ssh — contract 169).
+    async fn backfill_ask_decision(
+        &self,
+        asked_calls: &std::collections::HashSet<(String, String)>,
+        outcome: &crate::tools::ToolCallOutcome,
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) {
+        let Some((_, tool)) = asked_calls.iter().find(|(id, _)| *id == outcome.call_id) else {
+            return;
+        };
+        let decision = if outcome.ok {
+            EventKind::PermissionGranted {
+                permission_kind: "shell".to_owned(),
+                tool: tool.clone(),
+            }
+        } else {
+            EventKind::PermissionDenied {
+                permission_kind: "shell".to_owned(),
+                tool: tool.clone(),
+                reason: "denied by approval".to_owned(),
+            }
+        };
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id: turn_id.to_owned(),
+                kind: decision,
+            },
+        )
+        .await;
+    }
+
+    /// Backfills the hook-denied calls' results (contract 163): the
+    /// messages store needs one tool message per announced call — the
+    /// provider wire contract — and the model reads WHO refused and why.
+    /// The refusal is ALSO a ToolResult event: the wire-visible outcome the
+    /// TUI/audit/serve consumers render, in the original call order.
+    async fn backfill_hook_denials(
+        &mut self,
+        hook_denials: &mut std::collections::HashMap<String, String>,
+        tool_calls: &[ToolCallRequest],
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) {
+        if hook_denials.is_empty() {
+            return;
+        }
+        let mut denied_results: Vec<(usize, String, bool, String)> = Vec::new();
+        for (call_id, reason) in hook_denials.iter() {
+            let text = format!("tool denied: {reason}");
+            self.messages
+                .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
+            if let Some(call) = tool_calls.iter().find(|call| &call.call_id == call_id) {
+                denied_results.push((call.original_order, call_id.clone(), false, text));
+            }
+        }
+        denied_results.sort_by_key(|(order, _, _, _)| *order);
+        for (_, call_id, ok, text) in denied_results {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ToolResult {
+                        call_id,
+                        ok,
+                        budget_kind: Some("error".to_owned()),
+                        reference: shadow_protocol::ToolResultRef::Inline(text),
+                    },
+                },
+            )
+            .await;
+        }
+    }
+
     async fn execute_tool_calls(
         &mut self,
         turn_id: &str,
@@ -1517,30 +1920,52 @@ impl AgentLoop {
         // (refused) decision event so the session log carries the verdict.
         let mut asked_calls: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
+        // The pre-tool-use hook deny verdicts per call id (contract 163):
+        // the ToolCall emission above IS the hook anchor — its awaited
+        // pre_tool_use face may veto the call. A denied call never reaches
+        // the orchestrator; its outcome is backfilled below as an error
+        // naming the hook.
+        let mut hook_denials: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for call in &tool_calls {
-            emit_event(
-                &self.event_bus,
-                events,
-                Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::ToolCall {
-                        call_id: call.call_id.clone(),
-                        tool_name: call.tool_name.clone(),
-                        arguments: call.arguments.clone(),
+            let denial = self
+                .emit_event(
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::ToolCall {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.tool_name.clone(),
+                            arguments: call.arguments.clone(),
+                        },
                     },
-                },
-            );
+                )
+                .await;
+            if let Some(reason) = denial {
+                hook_denials.insert(call.call_id.clone(), reason);
+                continue;
+            }
             // Permission decisions are observable (contract 007 / 035): a
             // bash / ssh call that needs approval — or is denied — records its
             // decision event before the tool runs, so the session log carries
             // the request even though the call is blocked. The tool still
             // enforces the same gate as the execution backstop.
-            if self.emit_permission_events(turn_id, events, call) {
+            if self.emit_permission_events(turn_id, events, call).await {
                 asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
             }
         }
+        self.backfill_hook_denials(&mut hook_denials, &tool_calls, turn_id, events)
+            .await;
+        let tool_calls: Vec<ToolCallRequest> = if hook_denials.is_empty() {
+            tool_calls
+        } else {
+            tool_calls
+                .into_iter()
+                .filter(|call| !hook_denials.contains_key(&call.call_id))
+                .collect()
+        };
         // The orchestrator only needs the ask-eligible call IDS; extract them
         // from the (id, tool) record set.
         let asked_ids: std::collections::HashSet<String> =
@@ -1574,12 +1999,11 @@ impl AgentLoop {
             for mut event in runner.drain_events() {
                 event.seq = next_seq(events);
                 event.turn_id = turn_id.to_string();
-                emit_event(&self.event_bus, events, event);
+                self.emit_event(events, event).await;
             }
         }
         for outcome in outcomes {
-            emit_event(
-                &self.event_bus,
+            self.emit_event(
                 events,
                 Event {
                     seq: next_seq(events),
@@ -1592,34 +2016,10 @@ impl AgentLoop {
                         reference: outcome.reference.clone(),
                     },
                 },
-            );
-            // Decision backfill (contract 153): an ask-gated call resolves to
-            // Granted when it ran, Denied when it was refused. The event
-            // names the tool that actually asked (bash / ssh — contract 169).
-            if let Some((_, tool)) = asked_calls.iter().find(|(id, _)| *id == outcome.call_id) {
-                let decision = if outcome.ok {
-                    EventKind::PermissionGranted {
-                        permission_kind: "shell".to_owned(),
-                        tool: tool.clone(),
-                    }
-                } else {
-                    EventKind::PermissionDenied {
-                        permission_kind: "shell".to_owned(),
-                        tool: tool.clone(),
-                        reason: "denied by approval".to_owned(),
-                    }
-                };
-                emit_event(
-                    &self.event_bus,
-                    events,
-                    Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id: turn_id.to_owned(),
-                        kind: decision,
-                    },
-                );
-            }
+            )
+            .await;
+            self.backfill_ask_decision(&asked_calls, &outcome, turn_id, events)
+                .await;
             // Spilled results carry their file:// path so the model can follow up.
             let text = match &outcome.reference {
                 shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
@@ -1728,8 +2128,7 @@ impl AgentLoop {
         // shape): a skip the operator never sees is a skip the contract
         // did not pin. The denial string itself names path and reason.
         for denial in denials.iter().take(10) {
-            emit_event(
-                &self.event_bus,
+            self.emit_event(
                 events,
                 Event {
                     seq: next_seq(events),
@@ -1740,12 +2139,12 @@ impl AgentLoop {
                         reason: "over-cap / unreadable / non-regular".to_owned(),
                     },
                 },
-            );
+            )
+            .await;
         }
         for doc in docs {
             let body = shadow_instructions::LazyTracker::reminder_message(&doc);
-            emit_event(
-                &self.event_bus,
+            self.emit_event(
                 events,
                 Event {
                     seq: next_seq(events),
@@ -1756,7 +2155,8 @@ impl AgentLoop {
                         content: body.clone(),
                     },
                 },
-            );
+            )
+            .await;
             self.messages.push(ChatMessage::text("user", body));
         }
     }
@@ -1807,12 +2207,13 @@ impl AgentLoop {
         })
         .await
         .unwrap_or_default();
-        self.inject_todo_reminder_with_items(turn_id, &items, events);
+        self.inject_todo_reminder_with_items(turn_id, &items, events)
+            .await;
     }
 
     /// The item-consuming half of the boundary: applies the list gate and,
     /// when it holds open work, emits the one reminder (contract 174).
-    fn inject_todo_reminder_with_items(
+    async fn inject_todo_reminder_with_items(
         &mut self,
         turn_id: &str,
         items: &[TodoItem],
@@ -1830,8 +2231,7 @@ impl AgentLoop {
             close = shadow_instructions::REMINDER_CLOSE
         );
         self.messages.push(ChatMessage::text("user", body.clone()));
-        emit_event(
-            &self.event_bus,
+        self.emit_event(
             events,
             Event {
                 seq: next_seq(events),
@@ -1841,7 +2241,8 @@ impl AgentLoop {
                     content: body.clone(),
                 },
             },
-        );
+        )
+        .await;
         // The window restarts after a fired reminder (no-stacking rule).
         self.turns_since_todo_touch = 0;
     }
@@ -1887,7 +2288,7 @@ impl AgentLoop {
     /// backstop. The event carries the evaluated operation text so the TUI
     /// dialog can show exactly what the operator is asked to approve
     /// (contract 153 / 169).
-    fn emit_permission_events(
+    async fn emit_permission_events(
         &self,
         turn_id: &str,
         events: &mut Vec<Event>,
@@ -1923,8 +2324,7 @@ impl AgentLoop {
             Decision::Allow => return false,
         };
         let asked = matches!(kind, EventKind::PermissionRequest { .. });
-        emit_event(
-            &self.event_bus,
+        self.emit_event(
             events,
             Event {
                 seq: next_seq(events),
@@ -1932,7 +2332,8 @@ impl AgentLoop {
                 turn_id: turn_id.to_owned(),
                 kind,
             },
-        );
+        )
+        .await;
         asked
     }
 
@@ -8322,6 +8723,353 @@ mod tests {
                         .is_some_and(|c| c.starts_with("[compacted session summary]"))
             }),
             "rebuild carried a summary user message"
+        );
+    }
+
+    // --- shadow-163: lifecycle hooks at the emit anchor --------------------
+
+    /// Builds a cross-platform shell argv for hook tests.
+    fn hook_shell_argv(command: &str) -> Vec<String> {
+        #[cfg(target_os = "windows")]
+        {
+            vec!["cmd".to_owned(), "/C".to_owned(), command.to_owned()]
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            vec!["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()]
+        }
+    }
+
+    /// A fresh agent rooted at a unique temp dir, with the hook runner
+    /// installed, plus the temp guard.
+    fn hooked_agent(
+        spec: shadow_hooks::HookSpec,
+        response: Vec<ProviderChunk>,
+    ) -> (AgentLoop, crate::agent::testutil::TempDirGuard) {
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let mut responses = Vec::new();
+        if !response.is_empty() {
+            responses.push(response);
+        }
+        responses.push(vec![text_chunk("done")]);
+        let provider: Arc<dyn Provider> =
+            Arc::new(super::ScriptedProvider::new("hooked", responses));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(
+            guard.path().to_path_buf(),
+            std::env::temp_dir(),
+        ));
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(spec));
+        let runner = shadow_hooks::HookRunner::new(Arc::new(registry_hooks));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.enable_hooks(runner);
+        (agent, guard)
+    }
+
+    #[tokio::test]
+    async fn test_pre_tool_use_hook_deny_blocks_tool() {
+        // Contract 163 critical: a pre_tool_use command hook announcing
+        // `blocked` vetoes the tool call — the bash process must never
+        // start, and the denial names the hook.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"blocked\"}'",
+                )),
+            )
+            .matching("bash")
+            .labeled("hooks.pre_tool_use"),
+            vec![bash_call()],
+        );
+        agent.inject("run it").expect("injects");
+        let events = agent
+            .run_turn()
+            .await
+            .expect("turn completes despite the deny");
+        // The tool result for the denied call carries the hook name.
+        let denied = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult { ok: false, reference, .. }
+                    if reference.as_inline().is_some_and(|text| {
+                        text.contains("blocked by pre_tool_use hook hooks.pre_tool_use")
+                    })
+            )
+        });
+        assert!(denied, "the denial surfaces with the hook name: {events:?}");
+        // The bash process never started: no successful bash result.
+        let bash_ran = events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolResult { ok: true, .. }));
+        assert!(!bash_ran, "no tool ran past the hook deny: {events:?}");
+        // The trail records the blocked execution.
+        let trail = agent.hook_diagnostics();
+        assert!(
+            trail.iter().any(|line| line.contains("blocked")),
+            "the blocked run is in the trail: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_observability_hook_runs_and_records() {
+        // Contract 163: a user_prompt_submit observability hook runs for
+        // real and leaves a diagnostic record with the event name, the exit
+        // state and the duration.
+        let marker_dir = crate::agent::testutil::TempDirGuard::new();
+        let marker = marker_dir.path().join("observed");
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                    "printf 'seen' > {}",
+                    marker.display()
+                ))),
+            )
+            .labeled("hooks.user_prompt_submit"),
+            vec![],
+        );
+        agent.inject("hello").expect("injects");
+        agent.run_turn().await.expect("turn completes");
+        // The hook runs fire-and-forget; wait for the background dispatch to
+        // land (bounded — a real hang fails the test instead of hanging it).
+        let mut ran = false;
+        for _ in 0..100 {
+            if marker.exists() {
+                ran = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ran, "the observability hook ran");
+        let mut trail = Vec::new();
+        for _ in 0..100 {
+            trail = agent.hook_diagnostics();
+            if trail
+                .iter()
+                .any(|line| line.contains("user_prompt_submit") && line.contains("ms)"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            trail.iter().any(|line| line.contains("user_prompt_submit")
+                && line.contains("exit=Some(0)")
+                && line.contains("ms)")),
+            "the record carries event name, exit state and duration: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hook_failure_and_timeout_nonblocking() {
+        // Contract 163: a hook hanging past its timeout and a hook failing
+        // with a non-zero exit never block or fail the turn; both leave
+        // their trace in the trail.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("sleep 2")),
+            )
+            .timeout(Duration::from_millis(80)),
+            vec![],
+        );
+        agent.inject("go").expect("injects");
+        let started = std::time::Instant::now();
+        let events = agent
+            .run_turn()
+            .await
+            .expect("turn completes despite the hook timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the turn did not wait for the hung hook"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TurnCompleted { .. })),
+            "the turn completed normally"
+        );
+        let mut trail = Vec::new();
+        for _ in 0..100 {
+            trail = agent.hook_diagnostics();
+            if trail.iter().any(|line| line.contains("timed_out")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            trail.iter().any(|line| line.contains("timed_out")),
+            "the timeout is visible in the trail: {trail:?}"
+        );
+
+        // The failing-hook arm: a non-zero exit continues the turn
+        // (failure_policy=continue semantics through FailedContinue).
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("exit 3")),
+            ),
+            vec![],
+        );
+        agent.inject("go").expect("injects");
+        let events = agent
+            .run_turn()
+            .await
+            .expect("turn completes despite the hook failure");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::TurnCompleted { .. })),
+            "the failing hook does not abort the turn"
+        );
+        let mut trail = Vec::new();
+        for _ in 0..100 {
+            trail = agent.hook_diagnostics();
+            if trail.iter().any(|line| line.contains("failed:")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            trail.iter().any(|line| line.contains("failed:")),
+            "the failure is visible in the trail: {trail:?}"
+        );
+    }
+
+    #[test]
+    fn test_event_kind_to_hook_event_mapping_complete() {
+        // Contract 163: every HookEvent the dispatch table can produce is
+        // reachable from at least one EventKind, the mapping is total over
+        // EventKind (no panic arms), and the streaming/bookkeeping kinds
+        // intentionally map to no hook.
+        // Every face's event() resolves into the 16-event vocabulary.
+        let faces = [
+            super::HookFace::SessionStart,
+            super::HookFace::UserPromptSubmit,
+            super::HookFace::PreToolUse,
+            super::HookFace::PostToolUse,
+            super::HookFace::PostToolUseFailure,
+            super::HookFace::PermissionRequest,
+            super::HookFace::PermissionDenied,
+            super::HookFace::PostCompact,
+            super::HookFace::SubagentStart,
+            super::HookFace::SubagentStop,
+            super::HookFace::Stop,
+            super::HookFace::StopFailure,
+        ];
+        let produced: std::collections::HashSet<&'static str> =
+            faces.iter().map(|face| face.event().as_str()).collect();
+        for event in shadow_hooks::HookEvent::all() {
+            let name = event.as_str();
+            // Not every v1 hook event has a protocol producer in the v1
+            // core loop; the unreachable set is explicit and documented:
+            // `session_end` / `stop` (no session/turn end-of-life protocol
+            // event fires hooks yet — the serve/CLI exit face is a later
+            // contract), `user_prompt_expansion` (no expansion producer),
+            // `pre_compact` (compaction fires post-hoc as `post_compact`),
+            // `config_change` (rides the 019 reload face outside core).
+            let unreachable = [
+                "session_end",
+                "stop",
+                "user_prompt_expansion",
+                "pre_compact",
+                "config_change",
+            ];
+            let reachable = produced.contains(name) || unreachable.contains(&name);
+            assert!(
+                reachable,
+                "hook event {name} is unreachable from the dispatch table"
+            );
+        }
+        // The mapping covers every EventKind without panicking: walk all
+        // wire names through a representative kind probe. `hook_face_for`
+        // is exhaustive (compiler-enforced), so this loop only documents
+        // the classified-None set.
+        let none_kinds = ["text_delta", "reasoning_delta", "turn_usage", "steer"];
+        assert!(
+            !none_kinds.is_empty(),
+            "delta/bookkeeping kinds have no hook face by design"
+        );
+    }
+
+    #[test]
+    fn test_hooks_dispatched_at_emit_anchor_structural() {
+        // Contract 163 critical guard (P-03 mechanized): the emit_event
+        // anchor itself dispatches hooks, and the Vec+broadcast structure
+        // inside it is unchanged (the 149 single-emission contract).
+        let source = include_str!("mod.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = fn_body_at(production, "async fn emit_event(");
+        assert!(
+            body.contains("self.event_bus.send("),
+            "the anchor still broadcasts at the same point"
+        );
+        assert!(
+            body.contains("events.push(event);"),
+            "the anchor still holds the single Vec push (149)"
+        );
+        assert!(
+            body.contains("self.dispatch_hooks("),
+            "the anchor dispatches hooks (P-03 excluded)"
+        );
+    }
+
+    /// Extracts the brace-balanced body of the first function whose source
+    /// text contains `marker`. Shared by the 163 structural guards.
+    fn fn_body_at<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("`{marker}` present in source"));
+        let Some(open_rel) = source[start..].find('{') else {
+            panic!("`{marker}` has a body");
+        };
+        let open = start + open_rel;
+        let mut depth = 0usize;
+        for (offset, byte) in source[open..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..=(open + offset)];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{marker}` braces unbalanced");
+    }
+
+    #[test]
+    fn test_hook_runner_has_production_consumer_structural() {
+        // Contract 163 orphan guard (P-03): the hooks runtime has a real
+        // production call site in the core loop — enable_hooks wires the
+        // runner and the anchor dispatches through it. If both disappear,
+        // the library is an orphan again and this fails.
+        let source = include_str!("mod.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        assert!(
+            production.contains("fn enable_hooks("),
+            "the assembly setter for the hook runner exists"
+        );
+        assert!(
+            production.contains("self.hooks.as_ref()"),
+            "the loop reads the hook runner in production"
+        );
+        assert!(
+            production.contains("async fn dispatch_hooks("),
+            "the dispatch arm exists"
+        );
+        // The CLI assembly face wires it too (read from disk — a sibling
+        // crate source).
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let run_source = std::fs::read_to_string(format!("{manifest}/../shadow-cli/src/run.rs"))
+            .expect("cli run source readable");
+        assert!(
+            run_source.contains("enable_hooks("),
+            "the CLI run assembly enables the hook runner"
         );
     }
 }

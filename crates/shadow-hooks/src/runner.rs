@@ -108,6 +108,13 @@ pub struct HookExecution {
     pub matcher: Option<String>,
     /// How the hook ended.
     pub status: HookStatus,
+    /// The operator-facing name (contract 163): the config path when the hook
+    /// was assembled from configuration, empty otherwise.
+    pub label: String,
+    /// The wall-clock time the hook body took, when it was awaited inline
+    /// (`Sync` mode). Background dispatches carry `None` — their latency
+    /// never enters the turn, so there is nothing to record at the anchor.
+    pub duration: Option<std::time::Duration>,
 }
 
 impl HookExecution {
@@ -119,6 +126,8 @@ impl HookExecution {
             kind: hook.spec.command.kind(),
             matcher: hook.spec.matcher.clone(),
             status,
+            label: hook.spec.label.clone(),
+            duration: None,
         }
     }
 }
@@ -262,6 +271,14 @@ impl HookRunner {
         self
     }
 
+    /// True when no hooks are registered (contract 163 zero-overhead bypass):
+    /// a host consults this once per assembly instead of touching the runner
+    /// on every event.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty() || self.registry.is_disabled()
+    }
+
     /// Runs every hook registered for `event`. `matcher` narrows tool- and
     /// command-scoped events.
     ///
@@ -339,6 +356,7 @@ impl HookRunner {
     ) -> Result<HookExecution, HookError> {
         hook.mark_run();
         let spec = &hook.spec;
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             spec.timeout,
             run_command_kind(
@@ -352,6 +370,7 @@ impl HookRunner {
             ),
         )
         .await;
+        let duration = Some(started.elapsed());
         let status = match result {
             Ok(Ok((code, stdout, stderr))) => interpret(event, code, stdout, &stderr),
             Ok(Err(error)) => HookStatus::Failed {
@@ -359,7 +378,9 @@ impl HookRunner {
             },
             Err(_) => HookStatus::TimedOut,
         };
-        Ok(HookExecution::new(hook, event, status))
+        let mut execution = HookExecution::new(hook, event, status);
+        execution.duration = duration;
+        Ok(execution)
     }
 
     /// Dispatches an async hook to the background. The hook never blocks the

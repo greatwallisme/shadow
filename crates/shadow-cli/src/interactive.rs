@@ -286,6 +286,8 @@ async fn build_agent(
             boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
+    // Contract 163: the lifecycle-hook channel rides the shared assembly.
+    crate::run::apply_hooks(&mut agent, config.as_ref())?;
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed

@@ -226,6 +226,13 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "reconstruct_for_guards",
         "072 guard-suite re-entry into the production reconstruction path",
     ),
+    // --- Contract-163 observability read accessor: the diagnostic trail is
+    // read by hosts/observability surfaces (and the 163 guard suite); the
+    // core loop only WRITES it, so no production call site exists yet.
+    (
+        "hook_diagnostics",
+        "163 hook-trail read accessor for hosts and the guard suite",
+    ),
 ];
 
 /// All allowlisted names, for O(1) membership.
@@ -763,7 +770,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        35,
+        36,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

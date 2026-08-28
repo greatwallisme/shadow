@@ -1,6 +1,7 @@
 //! One-shot headless mode (contract 009): `shadow run "<prompt>" [--json]`.
 
 use std::process::ExitCode;
+use std::str::FromStr as _;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -850,6 +851,95 @@ pub(crate) fn apply_session_limits(
     }
 }
 
+/// Builds the lifecycle-hook runner from the `[hooks.*]` configuration
+/// (contract 163) and enables it on the loop — the SINGLE assembly point
+/// every CLI entry (run / interactive / rpc / serve) shares. A
+/// resolution error (mixed forms, bad timeout, unknown event) fails the
+/// startup — a misconfigured hook must never be silently dropped; an
+/// empty `[hooks]` section stores `None` in the loop (the zero-overhead
+/// bypass).
+///
+/// # Errors
+///
+/// Returns the first hook-section diagnostic (naming the event and the
+/// offending key).
+pub(crate) fn apply_hooks(
+    agent: &mut shadow_core::agent::AgentLoop,
+    config: Option<&shadow_config::Config>,
+) -> Result<(), String> {
+    let entries = shadow_config::hooks_from_config(config)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut registry = shadow_hooks::HookRegistry::new();
+    for entry in entries {
+        registry.add(shadow_hooks::Hook::new(hook_from_entry(&entry)));
+    }
+    agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry)));
+    Ok(())
+}
+
+/// Converts one resolved hook configuration into its registry spec
+/// (contract 163). The config `command` / `prompt` shell STRING goes
+/// through `HookCommand::shell` (the platform branch lives there, in one
+/// place); the other forms map field-for-field.
+fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
+    let command = match &entry.command {
+        shadow_config::HookCommandDeclaration::Shell(line) => {
+            shadow_hooks::HookCommand::shell(line)
+        }
+        shadow_config::HookCommandDeclaration::Prompt(line) => {
+            shadow_hooks::HookCommand::Prompt(hook_shell_argv(line))
+        }
+        shadow_config::HookCommandDeclaration::Http {
+            url,
+            method,
+            headers,
+        } => shadow_hooks::HookCommand::Http(shadow_hooks::HttpHook {
+            url: url.clone(),
+            method: method.clone().unwrap_or_else(|| "GET".to_owned()),
+            headers: headers.clone(),
+            body: None,
+        }),
+        shadow_config::HookCommandDeclaration::Agent { name, prompt } => {
+            shadow_hooks::HookCommand::Agent {
+                name: name.clone(),
+                prompt: prompt.clone(),
+            }
+        }
+    };
+    let failure = match entry.failure_policy {
+        shadow_config::HookFailurePolicy::Continue => shadow_hooks::FailurePolicy::FailedContinue,
+        shadow_config::HookFailurePolicy::Block => shadow_hooks::FailurePolicy::FailedAbort,
+    };
+    let event = shadow_hooks::HookEvent::from_str(&entry.event)
+        .unwrap_or(shadow_hooks::HookEvent::ConfigChange);
+    let mut spec = shadow_hooks::HookSpec::new(event, command)
+        .timeout(std::time::Duration::from_millis(entry.timeout_ms))
+        .failure(failure)
+        .labeled(format!("hooks.{}", entry.event));
+    if let Some(matcher) = &entry.matcher {
+        spec = spec.matching(matcher.clone());
+    }
+    spec
+}
+
+/// Builds a cross-platform shell argv (contract 163 config `prompt` form).
+fn hook_shell_argv(command_line: &str) -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        vec!["cmd".to_owned(), "/C".to_owned(), command_line.to_owned()]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            command_line.to_owned(),
+        ]
+    }
+}
+
 /// Converts the shared resolved limits into the boundary set every child
 /// loop inherits (shadow-148): one mapping, defined once next to the
 /// assembly glue so no entry point re-derives it field by field.
@@ -1549,6 +1639,12 @@ pub async fn run(
             child_boundary_from(&limits),
         );
     agent = apply_session_limits(agent, &limits);
+    // Contract 163: resolve the hook section and enable the channel on the
+    // shared assembly (a misconfigured hook fails the startup here, the
+    // same contract-048 discipline the provider credentials apply).
+    if let Err(e) = apply_hooks(&mut agent, config.as_ref()) {
+        return fail(json, &e, 2);
+    }
     // Contract 160: resolve the memory store once (invalid `[memory]` keys
     // fail the run here — a zero cadence is a classified startup error, never
     // a silent default), render the index layer over it, and let the same

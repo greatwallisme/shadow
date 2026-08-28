@@ -33,6 +33,9 @@ libc = "0.2"
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-provider = { path = "../shadow-provider" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+# The lifecycle-hook runtime (contract 163): dispatched at the emit_event
+# anchor, deny decisions gate tool approval.
+shadow-hooks = { path = "../shadow-hooks" }
 shadow-sanitize = { path = "../shadow-sanitize" }
 shadow-ssh = { path = "../shadow-ssh" }
 shadow-config = { path = "../shadow-config" }

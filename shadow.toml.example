@@ -179,3 +179,35 @@ enabled = false
 # url = "http://127.0.0.1:8080/mcp"
 # trusted = false
 # connect_timeout_secs = 10
+
+# ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
+# 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上；事件名取 16 事件
+# 词汇表（session_start / session_end / user_prompt_submit / user_prompt_expansion
+# / pre_tool_use / post_tool_use / post_tool_use_failure / permission_request
+# / permission_denied / pre_compact / post_compact / subagent_start /
+# subagent_stop / stop / stop_failure / config_change）。
+# 命令形态四选一（同一段配多个形态是启动错误）：
+#   command = "<shell 命令行>"        —— 经平台 shell 执行；上下文 JSON 写入 stdin
+#   [hooks.<event>.http]              —— 发一个 HTTP 请求
+#   url = "https://audit.example/hook"
+#   method = "POST"                   # 可选，默认 GET
+#   [hooks.<event>.http.headers]      # 可选
+#   Authorization = "Bearer xxx"
+#   prompt = "<shell 命令行>"         —— stdout 即展开后的 prompt
+#   [hooks.<event>.agent]             —— 派生一个命名子代理
+#   name = "reviewer"
+#   prompt = "检查这次改动"
+# 可选键：matcher = "bash*"（工具/命令通配，只对工具类事件生效）；
+#         timeout_ms = 5000（默认 5000，严格正整数）；
+#         failure_policy = "continue"（默认）或 "block"（钩子失败即否决操作）
+# 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 时该工具调用被拒绝，
+#       拒绝原因含钩子名；其余事件只执行与留痕，不产生否决。
+# 安全：hooks.<event>.command 属安全键（可注入任意 shell），项目层 shadow.toml
+#       不可设置——只能写在全局配置或受信 .shadow.local 层；其余键项目层可配。
+# [hooks.pre_tool_use]
+# command = "python3 ~/.shadow/hooks/guard.py"
+# matcher = "bash*"
+# timeout_ms = 3000
+# [hooks.user_prompt_submit.http]
+# url = "https://audit.example/prompt"
+# method = "POST"

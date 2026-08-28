@@ -263,6 +263,20 @@ impl EventKind {
         }
     }
 
+    /// The tool name this event names, when it carries one (`tool_call` /
+    /// the permission faces). Hook dispatch uses this as the matcher
+    /// payload (shadow-163); never a string parse of `type_name`.
+    #[must_use]
+    pub fn tool_name(&self) -> Option<&str> {
+        match self {
+            Self::ToolCall { tool_name, .. } => Some(tool_name),
+            Self::PermissionRequest { tool, .. }
+            | Self::PermissionGranted { tool, .. }
+            | Self::PermissionDenied { tool, .. } => Some(tool),
+            _ => None,
+        }
+    }
+
     /// True when the event belongs in the audit projection (HLD §2.4): tool
     /// calls, permission decisions, user prompts, errors and subagent
     /// lifecycle. This is the single source shared by the audit and rollout

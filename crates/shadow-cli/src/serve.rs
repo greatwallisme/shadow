@@ -143,6 +143,8 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
             boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
+    // Contract 163: the lifecycle-hook channel rides the shared assembly.
+    crate::run::apply_hooks(&mut agent, config.as_ref())?;
     // The ONE memory-aware assembly (contract 160, the same call the CLI
     // entries make): renders the AGENTS.md chain, `[project] instructions`,
     // the memory index layer and the skills listing into the composed system

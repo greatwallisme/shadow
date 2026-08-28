@@ -45,6 +45,8 @@ shadow-memory = { path = "../shadow-memory" }
 chrono = { workspace = true }
 shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
+# The lifecycle-hook runtime the CLI assembly enables on the loop (contract 163).
+shadow-hooks = { path = "../shadow-hooks" }
 shadow-sandbox = { path = "../shadow-sandbox" }
 shadow-server = { path = "../shadow-server" }
 # Contract 162: serve assembles the real execution driver through the SDK

@@ -94,6 +94,11 @@ pub async fn run(no_approve: bool) -> ExitCode {
             boundary,
         );
     agent = crate::run::apply_session_limits(agent, &limits);
+    // Contract 163: the lifecycle-hook channel rides the shared assembly.
+    if let Err(e) = crate::run::apply_hooks(&mut agent, config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return ExitCode::from(2);
+    }
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
