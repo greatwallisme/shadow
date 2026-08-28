@@ -135,16 +135,16 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // interactive drive): layers are applied to it directly below, then the
     // SDK harness adopts it (`from_assembled` runs no prompt assembly of its
     // own, so the embedder's layers survive verbatim — F1 review fix).
-    let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            &Arc::new(context),
-            boundary,
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        &Arc::new(context),
+        boundary,
+    );
     agent = crate::run::apply_session_limits(agent, &limits);
-    // Contract 163: the lifecycle-hook channel rides the shared assembly.
-    crate::run::apply_hooks(&mut agent, config.as_ref())?;
+    // Contract 163: the lifecycle-hook channel rides the shared assembly;
+    // the wired context feeds the agent-hook bridge (163 review fix F2).
+    crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
     // The ONE memory-aware assembly (contract 160, the same call the CLI
     // entries make): renders the AGENTS.md chain, `[project] instructions`,
     // the memory index layer and the skills listing into the composed system

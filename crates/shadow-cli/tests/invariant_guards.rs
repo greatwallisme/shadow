@@ -798,6 +798,7 @@ fn event(seq: u64, turn_id: &str, kind: Kind) -> Event {
             Kind::Result { id } => EventKind::ToolResult {
                 call_id: id.to_owned(),
                 ok: true,
+                tool_name: Some("bash".to_owned()),
                 budget_kind: Some("inline".to_owned()),
                 reference: shadow_protocol::ToolResultRef::Inline("ok".to_owned()),
             },

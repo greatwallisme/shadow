@@ -278,16 +278,16 @@ async fn build_agent(
         config.as_ref(),
     )?;
     let boundary = crate::run::child_boundary_from(&limits);
-    let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            &Arc::new(context),
-            boundary,
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        &Arc::new(context),
+        boundary,
+    );
     agent = crate::run::apply_session_limits(agent, &limits);
-    // Contract 163: the lifecycle-hook channel rides the shared assembly.
-    crate::run::apply_hooks(&mut agent, config.as_ref())?;
+    // Contract 163: the lifecycle-hook channel rides the shared assembly;
+    // the wired context feeds the agent-hook bridge (163 review fix F2).
+    crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed

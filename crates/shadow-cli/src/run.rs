@@ -852,12 +852,16 @@ pub(crate) fn apply_session_limits(
 }
 
 /// Builds the lifecycle-hook runner from the `[hooks.*]` configuration
-/// (contract 163) and enables it on the loop — the SINGLE assembly point
-/// every CLI entry (run / interactive / rpc / serve) shares. A
-/// resolution error (mixed forms, bad timeout, unknown event) fails the
-/// startup — a misconfigured hook must never be silently dropped; an
-/// empty `[hooks]` section stores `None` in the loop (the zero-overhead
-/// bypass).
+/// (contract 163, 163 review fix F2) and enables it on the loop — the
+/// SINGLE assembly point every CLI entry (run / interactive / rpc / serve)
+/// shares. `wired_context` is the context the loop runs with (the assembly
+/// return whose `subagent` slot the runner fills): its subagent runtime is
+/// bridged into the hook runner so an `[hooks.<event>.agent]` section is a
+/// runnable form, not a startup-accepted configuration that always fails
+/// at dispatch. A resolution error (mixed forms, bad timeout, unknown
+/// event) fails the startup — a misconfigured hook must never be silently
+/// dropped; an empty `[hooks]` section stores `None` in the loop (the
+/// zero-overhead bypass).
 ///
 /// # Errors
 ///
@@ -865,6 +869,7 @@ pub(crate) fn apply_session_limits(
 /// offending key).
 pub(crate) fn apply_hooks(
     agent: &mut shadow_core::agent::AgentLoop,
+    wired_context: &std::sync::Arc<shadow_core::tools::ToolContext>,
     config: Option<&shadow_config::Config>,
 ) -> Result<(), String> {
     let entries = shadow_config::hooks_from_config(config)?;
@@ -875,21 +880,67 @@ pub(crate) fn apply_hooks(
     for entry in entries {
         registry.add(shadow_hooks::Hook::new(hook_from_entry(&entry)));
     }
-    agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry)));
+    let mut runner = shadow_hooks::HookRunner::new(Arc::new(registry));
+    if let Some(subagent) = wired_context.subagent.clone() {
+        runner = runner.with_agent_runner(Arc::new(HookSubagentBridge { subagent }));
+    }
+    agent.enable_hooks(runner);
     Ok(())
 }
 
+/// Bridges the production subagent runtime into the hook runner's
+/// [`shadow_hooks::AgentHookRunner`] slot (contract 163 review fix F2):
+/// an `agent` hook spawn runs through the SAME `SubagentRunner` the `task`
+/// tool uses, so the form is production-runnable and its lifecycle events
+/// flow through the runner's own event sink.
+#[derive(Debug)]
+struct HookSubagentBridge {
+    subagent: Arc<dyn shadow_core::tools::SubagentRunner>,
+}
+
+impl shadow_hooks::AgentHookRunner for HookSubagentBridge {
+    fn spawn(&self, name: &str, prompt: &str) -> Result<String, String> {
+        // The hook runner is sync-facing; the subagent runner is async.
+        // Bridge with a current-thread block on a fresh single-thread
+        // runtime — a hook spawn must not assume an ambient tokio context,
+        // and blocking the calling task for a bounded subagent run is the
+        // documented contract-013 sync `agent` form semantics.
+        let subagent = Arc::clone(&self.subagent);
+        let name = name.to_owned();
+        let prompt = prompt.to_owned();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("hook agent runtime: {e}"))?
+                .block_on(async move {
+                    let payload = serde_json::json!({ "agent": name, "prompt": prompt });
+                    subagent
+                        .run(&payload.to_string())
+                        .await
+                        .map(|id| {
+                            let _ = id;
+                            name.clone()
+                        })
+                        .map_err(|e| e.to_string())
+                })
+        })
+    }
+}
+
 /// Converts one resolved hook configuration into its registry spec
-/// (contract 163). The config `command` / `prompt` shell STRING goes
-/// through `HookCommand::shell` (the platform branch lives there, in one
-/// place); the other forms map field-for-field.
+/// (contract 163, 163 review fix F1/F8). Both shell STRING forms
+/// (`command` / `prompt`) go through `HookCommand::shell` — the platform
+/// branch lives there in exactly one place (F10: the former local
+/// `hook_shell_argv` copy deleted). `on_timeout` maps the config knob to
+/// the hooks-library timeout policy (F8).
 fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
     let command = match &entry.command {
         shadow_config::HookCommandDeclaration::Shell(line) => {
             shadow_hooks::HookCommand::shell(line)
         }
         shadow_config::HookCommandDeclaration::Prompt(line) => {
-            shadow_hooks::HookCommand::Prompt(hook_shell_argv(line))
+            shadow_hooks::HookCommand::Prompt(shadow_hooks::HookCommand::shell_argv(line))
         }
         shadow_config::HookCommandDeclaration::Http {
             url,
@@ -912,32 +963,25 @@ fn hook_from_entry(entry: &shadow_config::HookEntry) -> shadow_hooks::HookSpec {
         shadow_config::HookFailurePolicy::Continue => shadow_hooks::FailurePolicy::FailedContinue,
         shadow_config::HookFailurePolicy::Block => shadow_hooks::FailurePolicy::FailedAbort,
     };
-    let event = shadow_hooks::HookEvent::from_str(&entry.event)
-        .unwrap_or(shadow_hooks::HookEvent::ConfigChange);
+    let on_timeout = match entry.on_timeout {
+        shadow_config::HookTimeoutPolicy::Pass => shadow_hooks::TimeoutPolicy::Pass,
+        shadow_config::HookTimeoutPolicy::Block => shadow_hooks::TimeoutPolicy::Block,
+    };
+    // The event name was validated at resolution time; carrying the parse
+    // across crates would need a typed HookEntry, so a divergence (version
+    // skew) is a classified startup error here, never a silent re-label.
+    let Ok(event) = shadow_hooks::HookEvent::from_str(&entry.event) else {
+        unreachable!("hooks_from_config validated the event name");
+    };
     let mut spec = shadow_hooks::HookSpec::new(event, command)
         .timeout(std::time::Duration::from_millis(entry.timeout_ms))
         .failure(failure)
+        .on_timeout(on_timeout)
         .labeled(format!("hooks.{}", entry.event));
     if let Some(matcher) = &entry.matcher {
         spec = spec.matching(matcher.clone());
     }
     spec
-}
-
-/// Builds a cross-platform shell argv (contract 163 config `prompt` form).
-fn hook_shell_argv(command_line: &str) -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        vec!["cmd".to_owned(), "/C".to_owned(), command_line.to_owned()]
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        vec![
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            command_line.to_owned(),
-        ]
-    }
 }
 
 /// Converts the shared resolved limits into the boundary set every child
@@ -1631,18 +1675,18 @@ pub async fn run(
         Ok(limits) => limits,
         Err(e) => return fail(json, &e, 2),
     };
-    let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            Arc::clone(&provider),
-            registry,
-            &Arc::new(context),
-            child_boundary_from(&limits),
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+        Arc::clone(&provider),
+        registry,
+        &Arc::new(context),
+        child_boundary_from(&limits),
+    );
     agent = apply_session_limits(agent, &limits);
     // Contract 163: resolve the hook section and enable the channel on the
     // shared assembly (a misconfigured hook fails the startup here, the
-    // same contract-048 discipline the provider credentials apply).
-    if let Err(e) = apply_hooks(&mut agent, config.as_ref()) {
+    // same contract-048 discipline the provider credentials apply). The
+    // wired context feeds the agent-hook bridge (163 review fix F2).
+    if let Err(e) = apply_hooks(&mut agent, &wired_context, config.as_ref()) {
         return fail(json, &e, 2);
     }
     // Contract 160: resolve the memory store once (invalid `[memory]` keys
@@ -2164,6 +2208,7 @@ mod tests {
                 EventKind::ToolResult {
                     call_id: "call-1".to_owned(),
                     ok: true,
+                    tool_name: Some("read".to_owned()),
                     budget_kind: None,
                     reference: ToolResultRef::Inline("ok".to_owned()),
                 },
@@ -2921,6 +2966,7 @@ mod tests {
                     EventKind::ToolResult {
                         call_id: "c1".to_owned(),
                         ok: true,
+                        tool_name: Some("read".to_owned()),
                         budget_kind: Some("inline".to_owned()),
                         reference: ToolResultRef::Inline("file content".to_owned()),
                     },
@@ -3081,6 +3127,7 @@ mod tests {
             EventKind::ToolResult {
                 call_id: call_id.to_owned(),
                 ok: true,
+                tool_name: Some("read".to_owned()),
                 budget_kind: Some("inline".to_owned()),
                 reference: ToolResultRef::Inline("ok".to_owned()),
             },

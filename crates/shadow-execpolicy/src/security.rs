@@ -23,11 +23,13 @@ pub enum SecurityKey {
     /// inject arbitrary shell into the bash tool (contract 033 injection
     /// surface), so only global/env/trusted-local layers may set it.
     BashCommandPrefix,
-    /// A lifecycle-hook `command` shell line `hooks.<event>.command`
-    /// (contract 163): operator-executed shell code fired at turn events.
-    /// The same RCE surface as [`SecurityKey::BashCommandPrefix`] — a
-    /// project layer must never inject shell that the host itself runs —
-    /// so only global/env/trusted-local layers may set it.
+    /// A lifecycle-hook executable shell line `hooks.<event>.command` and
+    /// `hooks.<event>.prompt` (contract 163, 163 review fix): BOTH compile
+    /// to the same platform-shell invocation (`/bin/sh -c` / `cmd /C`) the
+    /// host itself runs at turn events — the same RCE surface as
+    /// [`SecurityKey::BashCommandPrefix`]. The family is classified by
+    /// EXECUTION SURFACE, not by key spelling: only global/env/trusted-local
+    /// layers may set either form.
     HookCommand,
     /// A leaf whose name is a universally sensitive credential word
     /// (`shadow_protocol::SENSITIVE_KEYS`, shared with audit/rollout/ssh
@@ -67,16 +69,21 @@ impl SecurityKeyPolicy {
         if k == "tools.bash.command_prefix" {
             return Some(SecurityKey::BashCommandPrefix);
         }
-        // The hooks command family (contract 163): `hooks.<event>.command`
-        // with `<event>` over the full 16-event vocabulary — parsed through
+        // The hooks executable-shell family (contract 163, 163 review fix):
+        // `hooks.<event>.command` AND `hooks.<event>.prompt` — both compile
+        // to the same platform-shell invocation, so both are RCE surfaces
+        // classified together (class-level discipline, contract 129
+        // precedent). `<event>` spans the full 16-event vocabulary through
         // the single source `shadow_hooks::HookEvent`, never a copied name
         // list, so a new event joins the family without a second edit.
-        if let Some(event) = k
-            .strip_prefix("hooks.")
-            .and_then(|rest| rest.strip_suffix(".command"))
-            && shadow_hooks::HookEvent::from_str(event).is_ok()
-        {
-            return Some(SecurityKey::HookCommand);
+        if let Some(event) = k.strip_prefix("hooks.") {
+            for suffix in [".command", ".prompt"] {
+                if let Some(event) = event.strip_suffix(suffix)
+                    && shadow_hooks::HookEvent::from_str(event).is_ok()
+                {
+                    return Some(SecurityKey::HookCommand);
+                }
+            }
         }
         if k.starts_with("telemetry.") {
             return Some(SecurityKey::Telemetry);
@@ -197,28 +204,32 @@ mod tests {
 
     #[test]
     fn test_hooks_command_family_is_security_key() {
-        // Contract 163: a hook `command` is shell code the HOST runs at turn
-        // events — the same RCE surface as the bash prefix. Every event in
-        // the vocabulary is classified through the single source, and the
+        // Contract 163 (163 review fix): BOTH `command` and `prompt` hook
+        // forms are shell code the HOST runs at turn events — the same RCE
+        // surface as the bash prefix, so the family is classified by
+        // execution surface with two members. Every event in the vocabulary
+        // is classified through the single source for BOTH forms, and the
         // neighbouring observability keys (url / timeout_ms /
-        // failure_policy) stay project-overridable: only the shell line is
-        // the injection surface.
+        // failure_policy / on_timeout) stay project-overridable.
         for event in shadow_hooks::HookEvent::all() {
-            let key = format!("hooks.{}.command", event.as_str());
-            assert_eq!(
-                SecurityKeyPolicy::classify(&key),
-                Some(SecurityKey::HookCommand),
-                "{key} must be classified as security-sensitive"
-            );
-            assert!(
-                !SecurityKeyPolicy::project_can_override(&key),
-                "a project layer must not set {key}"
-            );
+            for form in ["command", "prompt"] {
+                let key = format!("hooks.{}.{form}", event.as_str());
+                assert_eq!(
+                    SecurityKeyPolicy::classify(&key),
+                    Some(SecurityKey::HookCommand),
+                    "{key} must be classified as security-sensitive"
+                );
+                assert!(
+                    !SecurityKeyPolicy::project_can_override(&key),
+                    "a project layer must not set {key}"
+                );
+            }
         }
         for key in [
             "hooks.pre_tool_use.url",
             "hooks.pre_tool_use.timeout_ms",
             "hooks.pre_tool_use.failure_policy",
+            "hooks.pre_tool_use.on_timeout",
             "hooks.pre_tool_use.matcher",
         ] {
             assert!(
@@ -230,6 +241,9 @@ mod tests {
         // parser rejects it separately; classify must not widen).
         assert!(!SecurityKeyPolicy::is_security_sensitive(
             "hooks.not_an_event.command"
+        ));
+        assert!(!SecurityKeyPolicy::is_security_sensitive(
+            "hooks.not_an_event.prompt"
         ));
     }
 

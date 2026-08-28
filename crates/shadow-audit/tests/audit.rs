@@ -248,6 +248,7 @@ fn test_audit_rollout_projection_same_set() {
         EventKind::ToolResult {
             call_id: "c".into(),
             ok: true,
+            tool_name: Some("read".into()),
             budget_kind: Some("inline".into()),
             reference: shadow_protocol::ToolResultRef::Inline("x".into()),
         },
@@ -301,6 +302,7 @@ fn test_audit_rollout_projection_same_set() {
         !EventKind::ToolResult {
             call_id: "c".into(),
             ok: true,
+            tool_name: Some("read".into()),
             budget_kind: None,
             reference: shadow_protocol::ToolResultRef::Inline("x".into()),
         }

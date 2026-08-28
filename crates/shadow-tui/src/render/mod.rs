@@ -1757,6 +1757,7 @@ fn preview_scene_tool() -> Model {
         kind: EventKind::ToolResult {
             call_id: "call_1".to_owned(),
             ok: true,
+            tool_name: Some("bash".to_owned()),
             budget_kind: None,
             reference: ToolResultRef::Inline(" M crates/shadow-tui/src/render/mod.rs\n".to_owned()),
         },

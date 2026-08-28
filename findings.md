@@ -272,3 +272,4 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 
 161 MCP 接线 → 162 server 真实执行链 → 163 hooks 触发点 → 164 lua+agents
 扩展面 → 165 audit 入口（含定夺项）。154~160 七合约继续按序实现。
+155合约是不是还没有实现？？？？

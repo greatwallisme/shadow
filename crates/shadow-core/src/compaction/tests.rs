@@ -930,6 +930,7 @@ fn test_file_state_rebuilt_from_session_events() {
             kind: shadow_protocol::EventKind::ToolResult {
                 call_id: "c1".to_owned(),
                 ok: true,
+                tool_name: Some("read".to_owned()),
                 budget_kind: Some("spilled".to_owned()),
                 reference: shadow_protocol::ToolResultRef::Spilled {
                     path: "/tmp/notes.md".to_owned(),
@@ -943,6 +944,7 @@ fn test_file_state_rebuilt_from_session_events() {
             kind: shadow_protocol::EventKind::ToolResult {
                 call_id: "c2".to_owned(),
                 ok: true,
+                tool_name: Some("read".to_owned()),
                 budget_kind: Some("inline".to_owned()),
                 reference: shadow_protocol::ToolResultRef::Inline("text".to_owned()),
             },
@@ -954,6 +956,7 @@ fn test_file_state_rebuilt_from_session_events() {
             kind: shadow_protocol::EventKind::ToolResult {
                 call_id: "c3".to_owned(),
                 ok: true,
+                tool_name: Some("read".to_owned()),
                 budget_kind: Some("spilled".to_owned()),
                 reference: shadow_protocol::ToolResultRef::Spilled {
                     path: "/tmp/notes.md".to_owned(),
@@ -982,6 +985,7 @@ fn test_file_state_from_events_dedup_deterministic() {
         kind: shadow_protocol::EventKind::ToolResult {
             call_id: "c".to_owned(),
             ok: true,
+            tool_name: Some("read".to_owned()),
             budget_kind: Some("spilled".to_owned()),
             reference: shadow_protocol::ToolResultRef::Spilled {
                 path: path.to_owned(),
@@ -1012,6 +1016,7 @@ fn test_file_state_from_events_caps_read_paths() {
         kind: shadow_protocol::EventKind::ToolResult {
             call_id: "c".to_owned(),
             ok: true,
+            tool_name: Some("read".to_owned()),
             budget_kind: Some("spilled".to_owned()),
             reference: shadow_protocol::ToolResultRef::Spilled { path },
         },

@@ -86,16 +86,16 @@ pub async fn run(no_approve: bool) -> ExitCode {
         }
     };
     let boundary = crate::run::child_boundary_from(&limits);
-    let (mut agent, _wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            &Arc::new(context),
-            boundary,
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        &Arc::new(context),
+        boundary,
+    );
     agent = crate::run::apply_session_limits(agent, &limits);
-    // Contract 163: the lifecycle-hook channel rides the shared assembly.
-    if let Err(e) = crate::run::apply_hooks(&mut agent, config.as_ref()) {
+    // Contract 163: the lifecycle-hook channel rides the shared assembly;
+    // the wired context feeds the agent-hook bridge (163 review fix F2).
+    if let Err(e) = crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref()) {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }

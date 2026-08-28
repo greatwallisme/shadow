@@ -197,13 +197,18 @@ enabled = false
 #   [hooks.<event>.agent]             —— 派生一个命名子代理
 #   name = "reviewer"
 #   prompt = "检查这次改动"
-# 可选键：matcher = "bash*"（工具/命令通配，只对工具类事件生效）；
+# 可选键：matcher = "bash*"（工具/命令通配，只对携带工具名的事件生效：
+#         pre_tool_use / post_tool_use / post_tool_use_failure /
+#         permission_request / permission_denied）；
 #         timeout_ms = 5000（默认 5000，严格正整数）；
-#         failure_policy = "continue"（默认）或 "block"（钩子失败即否决操作）
-# 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 时该工具调用被拒绝，
-#       拒绝原因含钩子名；其余事件只执行与留痕，不产生否决。
-# 安全：hooks.<event>.command 属安全键（可注入任意 shell），项目层 shadow.toml
-#       不可设置——只能写在全局配置或受信 .shadow.local 层；其余键项目层可配。
+#         failure_policy = "continue"（默认）或 "block"（钩子失败即否决操作）；
+#         on_timeout = "pass"（默认）或 "block"（钩子超时即否决操作）
+# 决策：pre_tool_use 钩子输出 {"decision":"blocked"} 否决该工具调用，
+#       输出 {"decision":"rewrite","input":{...}} 以改写后的参数执行该调用，
+#       拒绝/改写原因含钩子名；其余事件只执行与留痕，不产生否决。
+# 安全：hooks.<event>.command 与 hooks.<event>.prompt 同为宿主执行的 shell
+#       行（同走平台 shell），都属安全键，项目层 shadow.toml 不可设置——只能
+#       写在全局配置或受信 .shadow.local 层；其余键项目层可配。
 # [hooks.pre_tool_use]
 # command = "python3 ~/.shadow/hooks/guard.py"
 # matcher = "bash*"

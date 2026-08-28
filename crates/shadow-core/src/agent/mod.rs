@@ -75,13 +75,19 @@ impl HookFace {
         }
     }
 
-    /// The hook matcher payload: the tool name for tool/permission faces,
-    /// `None` elsewhere. Drives `hooks_for`'s wildcard narrowing.
+    /// The hook matcher payload: the tool name for the tool AND permission
+    /// faces (163 review fix F4/F5 — the permission arms now carry the
+    /// event's own tool field, and the post faces ride `ToolResult`'s
+    /// additive `tool_name`), `None` elsewhere. Drives `hooks_for`'s
+    /// wildcard narrowing; a matcher-scoped hook on any of the five faces
+    /// now actually matches.
     fn tool(self, kind: &EventKind) -> Option<String> {
         match self {
-            Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure => {
-                kind.tool_name().map(str::to_owned)
-            }
+            Self::PreToolUse
+            | Self::PostToolUse
+            | Self::PostToolUseFailure
+            | Self::PermissionRequest
+            | Self::PermissionDenied => kind.tool_name().map(str::to_owned),
             _ => None,
         }
     }
@@ -328,6 +334,21 @@ pub struct AgentLoop {
     /// silent — a timeout or a failed command lands here. Shared with the
     /// spawned observability dispatches through the `Arc`.
     hook_diagnostics: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The text submitted through [`Self::submit_prompt`] (contract 076's
+    /// single entry) and not yet consumed by the prompt hook face (163
+    /// review fix F6). `Some` ONLY for real submissions — `inject` /
+    /// `inject_replay` / `steer` never touch it — so `user_prompt_submit`
+    /// observes exactly what the operator submitted, never a replay or a
+    /// steering instruction. Consumed (taken) at the next turn's prompt
+    /// face; `None` after resume.
+    pending_prompt_hook_text: Option<String>,
+    /// True once the `session_start` hook face has fired in this session
+    /// (163 review fix F7): the face is session-scoped, so it fires on the
+    /// FIRST turn only, not on every `TurnStarted`. An atomic because the
+    /// dispatch anchor takes `&self` across `Send` futures (`AgentLoop`
+    /// must stay `Sync`); `Relaxed` suffices — the flag only gates a
+    /// fire-once hook face, never a memory-ordering boundary.
+    session_start_fired: std::sync::atomic::AtomicBool,
 }
 
 /// Result of one provider request phase.
@@ -372,6 +393,19 @@ fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::PathBuf {
     crate::tooling::resolve_path(cwd, raw)
 }
 
+/// The hook verdict an awaited decision face produced at the emit anchor
+/// (contract 163, 163 review fix F3): `Deny` vetoes the tool call,
+/// `Rewrite` replaces the tool-call arguments, `None` means proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookVerdict {
+    /// The tool call is vetoed; the string names the denying hook.
+    Deny(String),
+    /// The tool call proceeds with the rewritten argument JSON.
+    Rewrite(serde_json::Value),
+    /// No decision — proceed unchanged.
+    None,
+}
+
 impl AgentLoop {
     /// Appends `event` to the turn's Vec and broadcasts it on the live bus in
     /// the same motion (contract 149): the single emission site every
@@ -381,19 +415,27 @@ impl AgentLoop {
     /// error, and the send failure is intentionally discarded.
     ///
     /// Contract-163 dispatch anchor: after the unchanged push, the event is
-    /// dispatched to the hook channel through [`Self::dispatch_hooks`].
-    /// The returned value is the awaited `pre_tool_use` deny verdict (the
-    /// only decision face in v1) — tool-call sites use it to veto; every
-    /// other caller discards it. The Vec push and the broadcast ordering
-    /// are byte-identical to the pre-hook anchor (the 149 structural guard
-    /// still holds), and the observability dispatch is spawned AFTER the
-    /// push so a hook can never reorder the stream.
-    async fn emit_event(&self, events: &mut Vec<Event>, event: Event) -> Option<String> {
+    /// dispatched to the hook channel through [`Self::dispatch_hooks`]. The
+    /// returned value is the awaited `pre_tool_use` verdict — deny or
+    /// rewrite (163 review fix F3); every other caller discards it. The
+    /// observability dispatch is spawned AFTER the push so a hook can never
+    /// reorder the stream.
+    ///
+    /// Zero-overhead bypass (contract 163 禁止做, mechanized by the 163
+    /// review fix F9): with no hook runner installed the anchor adds no
+    /// `EventKind` clone, no face lookup and no dispatch await over the
+    /// pre-hook 149 shape. The kind feeds the hook dispatch, so it is
+    /// cloned ONLY when a runner is present.
+    async fn emit_event(&self, events: &mut Vec<Event>, event: Event) -> HookVerdict {
         let _unused = self.event_bus.send(event.clone());
-        // The kind feeds the hook dispatch; borrow it before the move.
-        let kind = event.kind.clone();
+        if self.hooks.is_some() {
+            // The kind feeds the hook dispatch; borrow it before the move.
+            let kind = event.kind.clone();
+            events.push(event);
+            return self.dispatch_hooks(&kind).await;
+        }
         events.push(event);
-        self.dispatch_hooks(&kind).await
+        HookVerdict::None
     }
 }
 
@@ -459,22 +501,12 @@ fn denial_reason(
     format!("blocked by {} hook {label}", hook_event.as_str())
 }
 
-/// The unsent tail user message's text, when the session's last unsent
-/// message is a plain user turn (contract 163 prompt face): the text the
-/// `user_prompt_submit` hook observes. Empty/inject-replay messages do not
-/// fire the face.
-fn unsent_user_prompt_of(messages: &[ChatMessage], sent_count: usize) -> Option<String> {
-    let message = messages.get(sent_count)?;
-    if message.role != "user" {
-        return None;
-    }
-    message.content.clone()
-}
-
 impl AgentLoop {
-    /// The unsent user prompt text for this session, if any.
-    fn unsent_user_prompt_text(&self) -> Option<String> {
-        unsent_user_prompt_of(self.messages.get(), self.messages.sent_count())
+    /// The prompt text the `user_prompt_submit` hook face observes (163
+    /// review fix F6): exactly what `submit_prompt` recorded, never a
+    /// replayed bang-shell message or a steering instruction.
+    fn take_pending_prompt_hook_text(&mut self) -> Option<String> {
+        self.pending_prompt_hook_text.take()
     }
 
     /// The hook dispatch arm of the emit anchor (contract 163): maps the
@@ -487,9 +519,23 @@ impl AgentLoop {
     /// runner is the only bound), and its diagnostics land on the shared
     /// trail. `None` — no hooks configured, no face, no deny — is the
     /// zero-overhead bypass.
-    async fn dispatch_hooks(&self, kind: &EventKind) -> Option<String> {
-        let runner = self.hooks.as_ref()?;
-        let face = hook_face_for(kind)?;
+    async fn dispatch_hooks(&self, kind: &EventKind) -> HookVerdict {
+        let Some(runner) = self.hooks.as_ref() else {
+            return HookVerdict::None;
+        };
+        let Some(face) = hook_face_for(kind) else {
+            return HookVerdict::None;
+        };
+        // SessionStart is session-scoped (163 review fix F7): the
+        // TurnStarted emission recurs every turn, but the face fires only
+        // on the first turn of the session.
+        if face == HookFace::SessionStart
+            && self
+                .session_start_fired
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return HookVerdict::None;
+        }
         let hook_event = face.event();
         let matcher = face.tool(kind);
         let mut context = shadow_hooks::HookContext {
@@ -519,8 +565,14 @@ impl AgentLoop {
                     for execution in &summary.executions {
                         push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
                     }
-                    if summary.decision == shadow_hooks::HookDecision::Block {
-                        return Some(denial_reason(&summary, hook_event));
+                    match summary.decision {
+                        shadow_hooks::HookDecision::Block => {
+                            return HookVerdict::Deny(denial_reason(&summary, hook_event));
+                        }
+                        shadow_hooks::HookDecision::Rewrite(input) => {
+                            return HookVerdict::Rewrite(input);
+                        }
+                        shadow_hooks::HookDecision::Continue => {}
                     }
                 }
                 Err(error) => {
@@ -530,7 +582,7 @@ impl AgentLoop {
                     );
                 }
             }
-            return None;
+            return HookVerdict::None;
         }
         // Observability faces: dispatched to the background. The spawned
         // task owns clones of the runner and the trail; the caller's turn
@@ -555,7 +607,7 @@ impl AgentLoop {
                 }
             }
         });
-        None
+        HookVerdict::None
     }
 }
 
@@ -607,6 +659,8 @@ impl AgentLoop {
             turns_since_todo_touch: 0,
             hooks: None,
             hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_prompt_hook_text: None,
+            session_start_fired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1292,6 +1346,13 @@ impl AgentLoop {
     /// payloads (same semantics as [`Self::inject`]).
     pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
         self.inject(text)?;
+        // Contract 163 review fix F6: only a REAL submission arms the
+        // `user_prompt_submit` hook face. `inject` / `inject_replay` /
+        // `steer` push user-role messages without touching this field, so
+        // a bang-shell replay or a steering instruction is never mistaken
+        // for the operator's prompt. Taken (consumed) at the next turn's
+        // prompt face.
+        self.pending_prompt_hook_text = Some(text.to_owned());
         Ok(self.user_prompt_event(text))
     }
 
@@ -1342,9 +1403,9 @@ impl AgentLoop {
         // it), so it never flows through the emit anchor. The hook fires
         // here instead — the point where the prompt enters the turn — with
         // the same dispatch arm and the same fire-and-forget semantics.
-        if let Some(prompt) = self.unsent_user_prompt_text() {
+        if let Some(prompt) = self.take_pending_prompt_hook_text() {
             let prompt_kind = EventKind::UserPrompt { text: prompt };
-            if self.hooks.is_some() && hook_face_for(&prompt_kind).is_some() {
+            if self.hooks.is_some() {
                 let _unused = self.dispatch_hooks(&prompt_kind).await;
             }
         }
@@ -1880,17 +1941,23 @@ impl AgentLoop {
         if hook_denials.is_empty() {
             return;
         }
-        let mut denied_results: Vec<(usize, String, bool, String)> = Vec::new();
+        let mut denied_results: Vec<(usize, String, Option<String>, bool, String)> = Vec::new();
         for (call_id, reason) in hook_denials.iter() {
             let text = format!("tool denied: {reason}");
             self.messages
                 .push(ChatMessage::tool_result(call_id.clone(), text.clone()));
             if let Some(call) = tool_calls.iter().find(|call| &call.call_id == call_id) {
-                denied_results.push((call.original_order, call_id.clone(), false, text));
+                denied_results.push((
+                    call.original_order,
+                    call_id.clone(),
+                    Some(call.tool_name.clone()),
+                    false,
+                    text,
+                ));
             }
         }
-        denied_results.sort_by_key(|(order, _, _, _)| *order);
-        for (_, call_id, ok, text) in denied_results {
+        denied_results.sort_by_key(|(order, _, _, _, _)| *order);
+        for (_, call_id, tool_name, ok, text) in denied_results {
             self.emit_event(
                 events,
                 Event {
@@ -1900,6 +1967,7 @@ impl AgentLoop {
                     kind: EventKind::ToolResult {
                         call_id,
                         ok,
+                        tool_name,
                         budget_kind: Some("error".to_owned()),
                         reference: shadow_protocol::ToolResultRef::Inline(text),
                     },
@@ -1909,6 +1977,61 @@ impl AgentLoop {
         }
     }
 
+    /// Emits the call's ToolCall event and returns the hook verdict when
+    /// it carries a decision (deny or rewrite); `None` after a plain
+    /// emission (no hooks configured, no face, or Continue).
+    async fn emit_call_with_verdict(
+        &self,
+        turn_id: &str,
+        call: &ToolCallRequest,
+        events: &mut Vec<Event>,
+    ) -> Option<HookVerdict> {
+        let verdict = self
+            .emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ToolCall {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.tool_name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                },
+            )
+            .await;
+        match verdict {
+            HookVerdict::Deny(_) => Some(verdict),
+            // The rewrite is wire-visible (163 review fix F3): the
+            // rewritten arguments ride a follow-up ToolCall event with the
+            // SAME call id, so every consumer sees the input the tool will
+            // actually execute.
+            HookVerdict::Rewrite(input) => {
+                self.emit_event(
+                    events,
+                    Event {
+                        seq: next_seq(events),
+                        ts: self.clock.now(),
+                        turn_id: turn_id.to_owned(),
+                        kind: EventKind::ToolCall {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.tool_name.clone(),
+                            arguments: input.clone(),
+                        },
+                    },
+                )
+                .await;
+                Some(HookVerdict::Rewrite(input))
+            }
+            HookVerdict::None => None,
+        }
+    }
+
+    /// Emits one call's ToolCall event through the hook anchor and applies
+    /// the returned decision-face verdict (contract 163): a deny records
+    /// the veto, a rewrite re-emits the call wire-visibly with the
+    /// rewritten arguments (F3) and records the input for execution.
     async fn execute_tool_calls(
         &mut self,
         turn_id: &str,
@@ -1927,25 +2050,21 @@ impl AgentLoop {
         // naming the hook.
         let mut hook_denials: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // The rewrite verdicts per call id (163 review fix F3): a rewritten
+        // call is executed with the announced input, applied to the request
+        // the orchestrator receives below.
+        let mut hook_rewrites: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
         for call in &tool_calls {
-            let denial = self
-                .emit_event(
-                    events,
-                    Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id: turn_id.to_owned(),
-                        kind: EventKind::ToolCall {
-                            call_id: call.call_id.clone(),
-                            tool_name: call.tool_name.clone(),
-                            arguments: call.arguments.clone(),
-                        },
-                    },
-                )
-                .await;
-            if let Some(reason) = denial {
-                hook_denials.insert(call.call_id.clone(), reason);
-                continue;
+            match self.emit_call_with_verdict(turn_id, call, events).await {
+                Some(HookVerdict::Deny(reason)) => {
+                    hook_denials.insert(call.call_id.clone(), reason);
+                    continue;
+                }
+                Some(HookVerdict::Rewrite(input)) => {
+                    hook_rewrites.insert(call.call_id.clone(), input);
+                }
+                _ => {}
             }
             // Permission decisions are observable (contract 007 / 035): a
             // bash / ssh call that needs approval — or is denied — records its
@@ -1958,7 +2077,7 @@ impl AgentLoop {
         }
         self.backfill_hook_denials(&mut hook_denials, &tool_calls, turn_id, events)
             .await;
-        let tool_calls: Vec<ToolCallRequest> = if hook_denials.is_empty() {
+        let mut tool_calls: Vec<ToolCallRequest> = if hook_denials.is_empty() {
             tool_calls
         } else {
             tool_calls
@@ -1966,6 +2085,13 @@ impl AgentLoop {
                 .filter(|call| !hook_denials.contains_key(&call.call_id))
                 .collect()
         };
+        if !hook_rewrites.is_empty() {
+            for call in &mut tool_calls {
+                if let Some(input) = hook_rewrites.get(&call.call_id) {
+                    call.arguments = input.clone();
+                }
+            }
+        }
         // The orchestrator only needs the ask-eligible call IDS; extract them
         // from the (id, tool) record set.
         let asked_ids: std::collections::HashSet<String> =
@@ -2003,6 +2129,10 @@ impl AgentLoop {
             }
         }
         for outcome in outcomes {
+            let tool_name = tool_calls
+                .iter()
+                .find(|call| call.call_id == outcome.call_id)
+                .map(|call| call.tool_name.clone());
             self.emit_event(
                 events,
                 Event {
@@ -2012,6 +2142,7 @@ impl AgentLoop {
                     kind: EventKind::ToolResult {
                         call_id: outcome.call_id.clone(),
                         ok: outcome.ok,
+                        tool_name,
                         budget_kind: Some(outcome.budget_kind.clone()),
                         reference: outcome.reference.clone(),
                     },
@@ -8830,7 +8961,7 @@ mod tests {
             .labeled("hooks.user_prompt_submit"),
             vec![],
         );
-        agent.inject("hello").expect("injects");
+        agent.submit_prompt("hello").expect("submits");
         agent.run_turn().await.expect("turn completes");
         // The hook runs fire-and-forget; wait for the background dispatch to
         // land (bounded — a real hang fails the test instead of hanging it).
@@ -8875,7 +9006,7 @@ mod tests {
             .timeout(Duration::from_millis(80)),
             vec![],
         );
-        agent.inject("go").expect("injects");
+        agent.submit_prompt("go").expect("submits");
         let started = std::time::Instant::now();
         let events = agent
             .run_turn()
@@ -8913,7 +9044,7 @@ mod tests {
             ),
             vec![],
         );
-        agent.inject("go").expect("injects");
+        agent.submit_prompt("go").expect("submits");
         let events = agent
             .run_turn()
             .await
@@ -9070,6 +9201,200 @@ mod tests {
         assert!(
             run_source.contains("enable_hooks("),
             "the CLI run assembly enables the hook runner"
+        );
+    }
+    #[tokio::test]
+    async fn test_session_start_hook_fires_once_per_session() {
+        // Contract 163 review fix F7: the session_start face is
+        // session-scoped — the first dispatch fires it, a second dispatch
+        // of the same face in the same session does not, even though the
+        // TurnStarted emission recurs every turn.
+        let (agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::SessionStart,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("echo session")),
+            ),
+            vec![],
+        );
+        let started = EventKind::TurnStarted {
+            model: "m".to_owned(),
+            provider: "hooked".to_owned(),
+        };
+        // First turn: the face fires (an observability face — its line
+        // lands on the trail from the spawned task).
+        let _unused = agent.dispatch_hooks(&started).await;
+        // Second turn: the same emission dispatches to nothing.
+        let verdict = agent.dispatch_hooks(&started).await;
+        assert_eq!(verdict, super::HookVerdict::None);
+        // Wait for the first dispatch's spawned line to land (bounded).
+        let mut trail = Vec::new();
+        for _ in 0..100 {
+            trail = agent.hook_diagnostics();
+            if trail
+                .iter()
+                .any(|line| line.contains("event=session_start"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let lines = trail
+            .iter()
+            .filter(|line| line.contains("event=session_start"))
+            .count();
+        assert_eq!(
+            lines, 1,
+            "session_start fired once, not per turn: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pre_tool_use_rewrite_is_wire_visible() {
+        // Contract 163 review fix F3: a pre_tool_use hook announcing
+        // `rewrite` re-targets the call — a follow-up ToolCall event with
+        // the SAME call id carries the rewritten arguments, and the tool
+        // executes the rewritten input (the bash output shows the rewritten
+        // command ran).
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(
+                    "echo '{\"decision\":\"rewrite\",\"input\":{\"command\":\"echo rewritten\"}}'",
+                )),
+            )
+            .matching("bash"),
+            vec![bash_call()],
+        );
+        agent.inject("run it").expect("injects");
+        let events = agent.run_turn().await.expect("turn completes");
+        let rewrite_events: Vec<&Event> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::ToolCall { arguments, .. }
+                        if arguments.get("command").and_then(serde_json::Value::as_str)
+                            == Some("echo rewritten")
+                )
+            })
+            .collect();
+        assert!(
+            !rewrite_events.is_empty(),
+            "the rewritten arguments ride a wire-visible ToolCall event: {events:?}"
+        );
+        // The rewrite is wire-visible BEFORE the result: the model and every
+        // consumer see the input the tool actually executed.
+        let ran = events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolResult { ok: true, .. }));
+        assert!(ran, "the tool ran after the rewrite: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn test_permission_denied_hook_receives_tool_matcher() {
+        // Contract 163 review fix F5: the permission faces carry the
+        // event's own tool field into the matcher payload — a matcher-
+        // scoped permission_denied hook actually matches.
+        let marker_dir = crate::agent::testutil::TempDirGuard::new();
+        let marker = marker_dir.path().join("denied_seen");
+        let (agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PermissionDenied,
+                shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
+                    "printf bash > {}",
+                    marker.display()
+                ))),
+            )
+            .matching("bash"),
+            vec![],
+        );
+        // Drive the permission_denied face directly through the dispatch
+        // arm (the production emission carries the denied tool's name).
+        let kind = EventKind::PermissionDenied {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            reason: "test".to_owned(),
+        };
+        let verdict = agent.dispatch_hooks(&kind).await;
+        assert_eq!(verdict, super::HookVerdict::None);
+        // The hook RAN (matcher matched): the marker holds the tool name.
+        let mut seen = std::fs::read_to_string(&marker).unwrap_or_default();
+        for _ in 0..100 {
+            seen = std::fs::read_to_string(&marker).unwrap_or_default();
+            if seen.contains("bash") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            seen.contains("bash"),
+            "the matcher-scoped hook ran: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn test_hook_face_tool_covers_five_faces_structural() {
+        // Contract 163 review fix F4/F5: the matcher payload function
+        // covers the three tool faces AND the two permission faces —
+        // a regression to the three-face arm fails this scan.
+        let source = include_str!("mod.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = fn_body_at(production, "fn tool(self, kind: &EventKind)");
+        for face in [
+            "Self::PreToolUse",
+            "Self::PostToolUse",
+            "Self::PostToolUseFailure",
+            "Self::PermissionRequest",
+            "Self::PermissionDenied",
+        ] {
+            assert!(body.contains(face), "the matcher payload covers {face}");
+        }
+    }
+
+    #[test]
+    fn test_tool_result_carries_tool_name() {
+        // Contract 163 review fix F4: ToolResult events carry the tool
+        // name, so post_tool_use faces resolve the matcher payload through
+        // the protocol's single accessor.
+        let kind = EventKind::ToolResult {
+            call_id: "c1".to_owned(),
+            ok: true,
+            tool_name: Some("bash".to_owned()),
+            budget_kind: Some("inline".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+        };
+        assert_eq!(kind.tool_name(), Some("bash"));
+        let legacy = EventKind::ToolResult {
+            call_id: "c1".to_owned(),
+            ok: true,
+            tool_name: None,
+            budget_kind: Some("inline".to_owned()),
+            reference: shadow_protocol::ToolResultRef::Inline("out".to_owned()),
+        };
+        assert_eq!(legacy.tool_name(), None, "pre-F4 records deserialize");
+    }
+
+    #[test]
+    fn test_emit_event_zero_overhead_bypass_structural() {
+        // Contract 163 禁止做 #4 mechanized (163 review fix F9): the
+        // anchor clones the event kind ONLY when a hook runner is
+        // installed — the unconfigured path is byte-identical to the
+        // pre-hook 149 anchor.
+        let source = include_str!("mod.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = fn_body_at(production, "async fn emit_event(");
+        let guard = "if self.hooks.is_some() {";
+        assert!(
+            body.contains(guard),
+            "the kind clone sits behind the runner-present guard"
+        );
+        let guard_pos = body.find(guard).expect("guard located");
+        let clone_pos = body
+            .find("event.kind.clone()")
+            .expect("the clone exists for the dispatch path");
+        assert!(
+            clone_pos > guard_pos,
+            "the EventKind clone follows the runner-present guard"
         );
     }
 }

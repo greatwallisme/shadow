@@ -55,6 +55,13 @@ pub enum EventKind {
     ToolResult {
         call_id: String,
         ok: bool,
+        /// The tool that produced this result (contract 163 review fix F4):
+        /// the matcher payload for the `post_tool_use` /
+        /// `post_tool_use_failure` hook faces and the identity hook
+        /// context carries. `None` on session files written before this
+        /// field existed — additive, so older records deserialize.
+        #[serde(default)]
+        tool_name: Option<String>,
         /// Budget disposition: `inline` or `spilled` (result exceeded the
         /// single-result budget and was written to disk).
         budget_kind: Option<String>,
@@ -264,12 +271,14 @@ impl EventKind {
     }
 
     /// The tool name this event names, when it carries one (`tool_call` /
-    /// the permission faces). Hook dispatch uses this as the matcher
-    /// payload (shadow-163); never a string parse of `type_name`.
+    /// `tool_result` / the permission faces). Hook dispatch uses this as
+    /// the matcher payload (shadow-163; the `tool_result` arm is the
+    /// 163 review fix F4); never a string parse of `type_name`.
     #[must_use]
     pub fn tool_name(&self) -> Option<&str> {
         match self {
             Self::ToolCall { tool_name, .. } => Some(tool_name),
+            Self::ToolResult { tool_name, .. } => tool_name.as_deref(),
             Self::PermissionRequest { tool, .. }
             | Self::PermissionGranted { tool, .. }
             | Self::PermissionDenied { tool, .. } => Some(tool),

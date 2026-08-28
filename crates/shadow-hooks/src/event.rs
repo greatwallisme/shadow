@@ -136,22 +136,26 @@ impl HookCommand {
     /// the platform branch lives in exactly one place.
     #[must_use]
     pub fn shell(command_line: &str) -> Self {
+        Self::Command(Self::shell_argv(command_line))
+    }
+
+    /// Builds the platform-shell ARGV for a shell STRING (contract 163
+    /// review fix F10): the single source BOTH executable forms build on —
+    /// `Command(shell_argv(line))` and `Prompt(shell_argv(line))` — so the
+    /// platform branch cannot drift between the two config forms.
+    #[must_use]
+    pub fn shell_argv(command_line: &str) -> Vec<String> {
         #[cfg(target_os = "windows")]
         {
-            Self::Command(vec![
-                "cmd".to_owned(),
-                "/C".to_owned(),
-                command_line.to_owned(),
-            ])
+            vec!["cmd".to_owned(), "/C".to_owned(), command_line.to_owned()]
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = command_line;
-            Self::Command(vec![
+            vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
                 command_line.to_owned(),
-            ])
+            ]
         }
     }
 }
