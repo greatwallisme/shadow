@@ -47,6 +47,9 @@ shadow-tui = { path = "../shadow-tui" }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 shadow-sandbox = { path = "../shadow-sandbox" }
 shadow-server = { path = "../shadow-server" }
+# Contract 162: serve assembles the real execution driver through the SDK
+# harness surface (the second embedder after the CLI itself).
+shadow-sdk = { path = "../shadow-sdk" }
 shadow-webui = { path = "../shadow-webui" }
 shadow-contract = { path = "../shadow-contract" }
 shadow-skills = { path = "../shadow-skills" }

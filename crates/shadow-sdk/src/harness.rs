@@ -177,6 +177,38 @@ impl AgentHarness {
         self.agent.context_manager().system_prompt()
     }
 
+    /// The provider's model identifier (shadow-162): the read-only passthrough
+    /// the CLI stamps session headers with (`AgentLoop::model`, the single
+    /// source), surfaced so the server driver can create the rollout session
+    /// without reaching through the loop.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        self.agent.model()
+    }
+
+    /// The failed turn's terminal events (shadow-162): the error-path view
+    /// the CLI persists via `last_events` before reporting a failure, so a
+    /// resume never replays a dangling unanswered prompt.
+    #[must_use]
+    pub fn last_events(&self) -> &[Event] {
+        self.agent.last_events()
+    }
+
+    /// The single prompt-submission entry (contract 076): injects `text` and
+    /// returns the `UserPrompt` event that records it, tagged with the same
+    /// turn id the next `start` produces (shadow-162). A persisting caller
+    /// appends the returned event to its session store — the loop never
+    /// touches persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation error when the prompt cannot be injected.
+    pub fn submit_prompt(&mut self, text: &str) -> Result<Event, SdkError> {
+        self.agent
+            .submit_prompt(text)
+            .map_err(|e| SdkError::Operation(e.to_string()))
+    }
+
     /// True when a cancel has been issued and not cleared.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {

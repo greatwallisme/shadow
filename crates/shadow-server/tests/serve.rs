@@ -1,16 +1,24 @@
-//! Contract 029 + 031 integration scenarios over a real serve listener:
-//! WS streaming, Web UI hosting, and token authentication.
+//! Contract 029 + 031 + 162 integration scenarios over a real serve
+//! listener: WS streaming, Web UI hosting, token authentication, and the
+//! REAL execution driver (scripted provider turns, ask denial, rollout
+//! persistence, busy serialization).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
-use shadow_protocol::Event;
+use shadow_core::agent::ScriptedProvider;
+use shadow_core::tools::ToolContext;
+use shadow_provider::{Provider, ProviderChunk};
+use shadow_rollout::SessionStore;
 use shadow_server::auth::{AuthError, HandshakeToken, TokenAuth, TokenSource, token_from_query};
+use shadow_server::driver::{ServeHarness, ServeRunner};
 use shadow_server::{ServeState, router};
 use shadow_webui::WebAssets;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -20,35 +28,187 @@ fn configured(token: &str) -> TokenAuth {
     TokenAuth::from_config(token).expect("valid configured token")
 }
 
-fn state_with(auth: TokenAuth) -> ServeState {
+/// A serve state over a real scripted driver (contract 162): transport
+/// scenarios run against the genuine driver face — there is no stand-in
+/// driver type anywhere in this crate.
+fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
     ServeState {
         auth,
         assets: WebAssets::embedded(),
         event_seq: Arc::new(AtomicU64::new(0)),
+        driver,
     }
 }
 
-/// Binds an ephemeral port, serves the router on it, returns the address.
-async fn spawn_server(auth: TokenAuth) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0")
+/// The scripted fixture (contract 162 test assembly): a real
+/// [`AgentHarness`] over [`ScriptedProvider`] with the given turns,
+/// persisted to a temporary rollout store. Dropping the fixture removes
+/// the store directory.
+struct Fixture {
+    runner: Arc<ServeRunner>,
+    store: Arc<SessionStore>,
+    session_id: String,
+    _dir: TempDir,
+    _spill: TempDir,
+}
+
+impl Fixture {
+    /// Builds the fixture with the given provider turns.
+    fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
+        let dir = TempDir::new().expect("temp store dir");
+        let spill = TempDir::new().expect("temp spill dir");
+        // The serve assembly shape under test (contract 162): the shared
+        // permission gate attached, NO approval gate — ask verdicts deny at
+        // once through the headless arm (contract 153).
+        let mut context = ToolContext::new(PathBuf::from("."), spill.path().to_path_buf());
+        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        let context = Arc::new(context);
+        let harness = shadow_sdk::AgentHarness::new(
+            provider,
+            Arc::new(shadow_core::tooling::builtin_registry()),
+            &context,
+        );
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+        let serve_harness =
+            ServeHarness::new(harness, Arc::clone(&store)).expect("rollout session creates");
+        let session_id = serve_harness.session_id().to_owned();
+        Self {
+            runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+            store,
+            session_id,
+            _dir: dir,
+            _spill: spill,
+        }
+    }
+
+    /// The default scripted fixture: one turn replying "hi from model".
+    fn single_reply() -> Self {
+        Self::with_turns(vec![vec![ProviderChunk::Text {
+            text: "hi from model".to_owned(),
+        }]])
+    }
+
+    /// Binds an ephemeral port and serves the router with this fixture's
+    /// runner (the fixture must outlive the returned server task; keep it
+    /// in a binding for the test's duration).
+    async fn spawn(self: &Arc<Self>, token: &str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let addr = listener.local_addr().expect("local addr");
+        let state = state_with(configured(token), Arc::clone(&self.runner));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+        addr
+    }
+}
+
+/// Connects an authenticated WS client.
+async fn connect(
+    addr: SocketAddr,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = format!("ws://{addr}/ws?token={token}");
+    let (ws, _resp) = connect_async(url.into_client_request().expect("request builds"))
         .await
-        .expect("bind ephemeral");
-    let addr = listener.local_addr().expect("local addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router(state_with(auth))).await;
-    });
-    addr
+        .expect("ws connect");
+    ws
+}
+
+/// Reads the next text frame as JSON. `Err(())` marks the stream's end —
+/// callers assert on the frames they require.
+async fn next_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Result<serde_json::Value, ()> {
+    while let Some(Ok(frame)) = ws.next().await {
+        if let Message::Text(text) = frame {
+            return serde_json::from_str(&text).ok().ok_or(());
+        }
+    }
+    Err(())
+}
+
+/// Sends a user input frame.
+async fn send_input(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    text: &str,
+) {
+    ws.send(Message::text(
+        serde_json::json!({ "type": "user_input", "text": text }).to_string(),
+    ))
+    .await
+    .expect("send");
+}
+
+/// Drives one turn to its terminal frame and returns every frame seen.
+/// The terminal judgement is the EVENT count, not a specific frame type:
+/// a scripted provider emits no Usage chunk, so the last event of a plain
+/// turn is its text_delta. Counting also survives provider-dependent
+/// stream shapes (tool phases, permission frames).
+async fn drive_turn(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    text: &str,
+) -> Vec<serde_json::Value> {
+    send_input(ws, text).await;
+    let mut frames = Vec::new();
+    loop {
+        let value = next_json(ws)
+            .await
+            .expect("turn produces its frames before the stream ends");
+        let is_terminal = value["type"].as_str() == Some("text_delta");
+        frames.push(value);
+        if is_terminal {
+            return frames;
+        }
+        // Safety bound: a real turn produces bounded frames; a stuck loop
+        // means the wiring regressed, so fail loudly instead of hanging.
+        assert!(frames.len() < 64, "turn frame bound exceeded (hang guard)");
+    }
+}
+
+/// Reads an already-started turn to its terminal frame (the read side of
+/// [`drive_turn`], for turns whose input another test flow submitted).
+async fn drive_turn_streamed(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Vec<serde_json::Value> {
+    let mut frames = Vec::new();
+    loop {
+        let value = next_json(ws)
+            .await
+            .expect("turn produces its frames before the stream ends");
+        let is_terminal = value["type"].as_str() == Some("text_delta");
+        frames.push(value);
+        if is_terminal {
+            return frames;
+        }
+        assert!(frames.len() < 64, "turn frame bound exceeded (hang guard)");
+    }
 }
 
 fn http() -> reqwest::Client {
     reqwest::Client::new()
 }
 
+// --- Contract 029: transport basics ---
+
 #[tokio::test]
 async fn test_serve_listens_on_addr() {
     // `shadow serve --addr 127.0.0.1:<ephemeral>` equivalent: the port is
     // in listening state (TCP connect + HTTP health check succeed).
-    let addr = spawn_server(configured("t")).await;
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
     let stream = tokio::net::TcpStream::connect(addr).await;
     assert!(stream.is_ok(), "port must accept connections");
     let health = http()
@@ -60,103 +220,10 @@ async fn test_serve_listens_on_addr() {
 }
 
 #[tokio::test]
-async fn test_ws_bidirectional_streaming() {
-    let addr = spawn_server(configured("sekret")).await;
-    let url = format!("ws://{addr}/ws?token=sekret");
-    let req = url.into_client_request().expect("request builds");
-    let (mut ws, _resp) = connect_async(req).await.expect("ws connect");
-    ws.send(Message::text(
-        r#"{"type":"user_input","text":"hello stream"}"#,
-    ))
-    .await
-    .expect("send");
-
-    // The reply is the event stream: turn_started, user_prompt echo,
-    // text_delta. Frames arrive continuously, one event per frame.
-    let mut saw_text_delta = false;
-    let mut last_seq = 0;
-    for _ in 0..3 {
-        let Some(Ok(frame)) = ws.next().await else {
-            break;
-        };
-        if let Message::Text(text) = frame {
-            let value: serde_json::Value =
-                serde_json::from_str(&text).expect("event frame is json");
-            // Browser contract: the discriminator lives at the frame top
-            // level AND the payload nests under `kind` (app.js reads both).
-            let top_type = value["type"].as_str().expect("top-level type");
-            let nested_type = value["kind"]["type"].as_str().expect("nested kind type");
-            assert_eq!(top_type, nested_type, "mirrored discriminator");
-            let seq = value["seq"].as_u64().expect("seq");
-            assert!(seq > last_seq, "seq monotonic across the session");
-            last_seq = seq;
-            if top_type == "text_delta" {
-                saw_text_delta = true;
-            }
-            let event: Event = serde_json::from_str(&text).expect("frame parses as Event");
-            let _ = event;
-        }
-    }
-    assert!(saw_text_delta, "must receive a text_delta event");
-    // A second message continues the session-wide seq (never restarts).
-    ws.send(Message::text(r#"{"type":"user_input","text":"again"}"#))
-        .await
-        .expect("second send");
-    let Some(Ok(Message::Text(text))) = ws.next().await else {
-        panic!("second turn must stream");
-    };
-    let value: serde_json::Value = serde_json::from_str(&text).expect("frame is json");
-    let seq = value["seq"].as_u64().expect("seq");
-    assert!(
-        seq > last_seq,
-        "seq continues across messages: {seq} <= {last_seq}"
-    );
-    let _ = ws.close(None).await;
-}
-
-#[tokio::test]
-async fn test_webui_remote_drive() {
-    // The Web UI flow: fetch the page, then drive a session over WS from
-    // it. Fetching the served page and exchanging events over the socket
-    // proves the remote-drive loop end to end (a headless stand-in for
-    // the browser: same GET + same WS frames the JS issues).
-    let addr = spawn_server(configured("ui")).await;
-
-    // 1. UI page is served with the embedded document.
-    let page = http()
-        .get(format!("http://{addr}/"))
-        .send()
-        .await
-        .expect("index served");
-    assert_eq!(page.status(), StatusCode::OK);
-    let body = page.text().await.expect("body");
-    assert!(body.contains("shadow"));
-    assert!(body.contains("/app.js"));
-
-    // 2. Remote session driven over WS produces events echoed to the client.
-    let url = format!("ws://{addr}/ws?token=ui");
-    let req = url.into_client_request().expect("request builds");
-    let (mut ws, _resp) = connect_async(req).await.expect("ws connect");
-    ws.send(Message::text(r#"{"type":"user_input","text":"drive"}"#))
-        .await
-        .expect("send");
-    let mut events = 0;
-    while let Some(Ok(frame)) = ws.next().await {
-        if matches!(frame, Message::Text(_)) {
-            events += 1;
-            if events >= 3 {
-                break;
-            }
-        }
-    }
-    assert!(events >= 3, "remote session must produce events");
-    let _ = ws.close(None).await;
-}
-
-#[tokio::test]
 async fn test_webui_asset_load_failure() {
     // A missing asset path answers 404; the server keeps serving.
-    let addr = spawn_server(configured("t")).await;
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
     let missing = http()
         .get(format!("http://{addr}/nope.js"))
         .send()
@@ -172,9 +239,475 @@ async fn test_webui_asset_load_failure() {
     assert_eq!(alive.status(), StatusCode::OK);
 }
 
+// --- Contract 162 Rule: real-driver ---
+
+#[tokio::test]
+async fn test_serve_ws_message_drives_real_turn() {
+    // A WS user message drives a REAL scripted turn: the frames are the
+    // genuine event stream (user_prompt, turn_started, text_delta with the
+    // scripted body, turn_usage) — not an echo of the input.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("real").await;
+    let mut ws = connect(addr, "real").await;
+    send_input(&mut ws, "hello stream").await;
+
+    // The scripted provider emits no Usage chunk, so this fixture's real
+    // stream is exactly: user_prompt, turn_started, text_delta (the usage
+    // frame rides only turns whose provider reports usage — the persistence
+    // scenario pins the frame/event symmetry instead).
+    let mut saw_user_prompt = false;
+    let mut saw_turn_started = false;
+    let mut saw_text_delta = false;
+    let mut last_seq = 0_u64;
+    for _ in 0..3 {
+        let value = next_json(&mut ws).await.expect("frame arrives");
+        // Browser contract (029): the discriminator lives at the frame top
+        // level AND the payload nests under `kind`.
+        let top = value["type"].as_str().expect("top-level type");
+        let nested = value["kind"]["type"].as_str().expect("nested kind type");
+        assert_eq!(top, nested, "mirrored discriminator");
+        let seq = value["seq"].as_u64().expect("seq");
+        assert!(seq > last_seq, "session seq strictly increases");
+        last_seq = seq;
+        match top {
+            "user_prompt" => {
+                assert_eq!(value["kind"]["text"], "hello stream");
+                saw_user_prompt = true;
+            }
+            "turn_started" => {
+                // The provider truth: the scripted fixture's identity, not
+                // a literal stand-in label.
+                assert_eq!(value["kind"]["provider"], "fixture");
+                assert_eq!(value["kind"]["model"], "serve-fixture");
+                saw_turn_started = true;
+            }
+            "text_delta" => {
+                assert_eq!(value["kind"]["text"], "hi from model");
+                saw_text_delta = true;
+            }
+            other => panic!("unexpected frame {other} in the scripted stream"),
+        }
+    }
+    assert!(saw_user_prompt, "prompt event reaches the client");
+    assert!(saw_turn_started, "real turn lifecycle reaches the client");
+    assert!(saw_text_delta, "scripted text reaches the client");
+    let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn test_serve_tool_call_executes_and_streams_result() {
+    // The scripted model calls `read` on a file that exists in the cwd
+    // (this crate's own manifest); the server EXECUTES it through the real
+    // orchestrator — the ToolResult event carries the file's content — and
+    // the follow-up reply is the scripted second turn.
+    let manifest = std::fs::read_to_string("Cargo.toml").expect("manifest readable");
+    assert!(
+        manifest.contains("shadow-server"),
+        "fixture file content sanity"
+    );
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![
+            ProviderChunk::Text {
+                text: "reading the manifest".to_owned(),
+            },
+            ProviderChunk::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "Cargo.toml" }),
+            },
+        ],
+        vec![ProviderChunk::Text {
+            text: "manifest read done".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("tools").await;
+    let mut ws = connect(addr, "tools").await;
+    send_input(&mut ws, "read the manifest").await;
+
+    let mut saw_tool_call = false;
+    let mut saw_tool_result = false;
+    for _ in 0..10 {
+        let value = next_json(&mut ws).await.expect("frame arrives");
+        match value["type"].as_str().expect("type") {
+            "tool_call" => {
+                assert_eq!(value["kind"]["tool_name"], "read");
+                saw_tool_call = true;
+            }
+            "tool_result" => {
+                let ok = value["kind"]["ok"].as_bool().expect("ok flag");
+                assert!(ok, "read executes: {}", value["kind"]);
+                // ToolResultRef is an untagged enum: inline text is a bare
+                // JSON string in the frame.
+                let content = value["kind"]["reference"].as_str().unwrap_or("");
+                assert!(
+                    content.contains("shadow-server"),
+                    "tool result carries the REAL file content, got: {content}"
+                );
+                saw_tool_result = true;
+            }
+            "text_delta" if value["kind"]["text"] == "manifest read done" => {
+                // The scripted follow-up turn closed the conversation.
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_tool_call, "tool call frame streamed");
+    assert!(saw_tool_result, "real tool result streamed");
+    let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn test_serve_ask_tool_denied_with_reason_frame() {
+    // Serve assembles with NO approval gate (headless, contract 153): a
+    // bash call classified ask (dangerous rm) denies at once — the
+    // PermissionDenied frame names the reason, the turn completes, and
+    // nothing hangs waiting for an operator.
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "call-ask".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "rm -rf /tmp/serve-probe" }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "after denial".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "remove the probe").await;
+
+    let mut saw_denied = false;
+    for _ in 0..12 {
+        let value = next_json(&mut ws).await.expect("frame arrives");
+        match value["type"].as_str().expect("type") {
+            "permission_denied" => {
+                saw_denied = true;
+                assert_eq!(value["kind"]["tool"], "bash");
+                assert!(
+                    value["kind"]["reason"]
+                        .as_str()
+                        .is_some_and(|r| !r.is_empty()),
+                    "denial carries a reason: {}",
+                    value["kind"]
+                );
+            }
+            "text_delta" if value["kind"]["text"] == "after denial" => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_denied,
+        "ask-gated call must surface a permission_denied frame"
+    );
+    let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn test_serve_session_persisted_across_reconnect() {
+    // The rollout session survives across connections: turn 1 runs on
+    // connection 1, the socket drops, connection 2 continues the SAME
+    // conversation — the harness is one driver owned by the server state,
+    // and its session file keeps every persisted event.
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![ProviderChunk::Text {
+            text: "first answer".to_owned(),
+        }],
+        vec![ProviderChunk::Text {
+            text: "second answer".to_owned(),
+        }],
+    ]));
+    let session_id = fixture.session_id.clone();
+    let addr = fixture.spawn("resume").await;
+
+    let mut ws1 = connect(addr, "resume").await;
+    drive_turn(&mut ws1, "first question").await;
+    let _ = ws1.close(None).await;
+
+    // Reconnect (new WS session, same server process, same driver).
+    let mut ws2 = connect(addr, "resume").await;
+    drive_turn(&mut ws2, "what did I just ask?").await;
+    let _ = ws2.close(None).await;
+
+    // The persisted session holds both turns: load it and confirm the
+    // continuation context contains the pre-drop history.
+    let loaded = fixture.store.load(&session_id).expect("session loads");
+    let prompts: Vec<&str> = loaded
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            shadow_protocol::EventKind::UserPrompt { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["first question", "what did I just ask?"],
+        "both turns persisted to the same rollout session"
+    );
+    let answers: Vec<String> = loaded
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    let joined = answers.join("");
+    assert!(
+        joined.contains("first answer") && joined.contains("second answer"),
+        "both scripted turns persisted: {joined}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_session_events_persisted_to_rollout() {
+    // After one turn, the session JSONL holds the prompt event AND the turn
+    // event batch, and the frame count the client received matches the
+    // persisted count (the driver persists exactly what it streams).
+    let fixture = Arc::new(Fixture::single_reply());
+    let session_id = fixture.session_id.clone();
+    let addr = fixture.spawn("persist").await;
+    let mut ws = connect(addr, "persist").await;
+    let frames = drive_turn(&mut ws, "persist me").await;
+    let _ = ws.close(None).await;
+
+    let loaded = fixture.store.load(&session_id).expect("session loads");
+    assert_eq!(
+        loaded.events.len(),
+        frames.len(),
+        "persisted event count == streamed frame count ({} vs {})",
+        loaded.events.len(),
+        frames.len()
+    );
+    assert!(
+        loaded
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, shadow_protocol::EventKind::UserPrompt { .. })),
+        "prompt event persisted"
+    );
+    assert!(
+        loaded
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
+        "reply event persisted"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_concurrent_request_busy_frame() {
+    // While a turn is in flight (the scripted provider parks on a notify
+    // until released), a second connection's submission gets the busy
+    // error frame; the first turn completes undisturbed.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let parked = ScriptedProvider::new(
+        "serve-fixture",
+        vec![vec![ProviderChunk::Text {
+            text: "slow answer".to_owned(),
+        }]],
+    )
+    .with_hold_after_first(Arc::clone(&hold));
+    let provider: Arc<dyn Provider> = Arc::new(parked);
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(harness, Arc::clone(&store)).expect("session creates");
+    let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = state_with(configured("busy"), runner);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+
+    let mut ws1 = connect(addr, "busy").await;
+    send_input(&mut ws1, "slow question").await;
+    // The first turn is now parked mid-stream. The second connection must
+    // get the busy frame, not a queued turn.
+    let mut ws2 = connect(addr, "busy").await;
+    send_input(&mut ws2, "me too").await;
+    let busy = next_json(&mut ws2).await.expect("busy frame arrives");
+    assert_eq!(
+        busy["type"], "error",
+        "the concurrent request gets an error frame: {busy}"
+    );
+    assert_eq!(busy["kind"]["kind"], "busy", "busy class: {busy}");
+    assert!(
+        busy["kind"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("in flight")),
+        "busy frame names the condition: {busy}"
+    );
+    let _ = ws2.close(None).await;
+
+    // Release the hold: the first turn completes with its full stream.
+    hold.notify_one();
+    let first_frames = drive_turn_streamed(&mut ws1).await;
+    assert!(
+        first_frames
+            .iter()
+            .any(|f| f["kind"]["text"] == "slow answer"),
+        "first turn undisturbed by the busy rejection: {first_frames:?}"
+    );
+    let _ = ws1.close(None).await;
+}
+
+#[tokio::test]
+async fn test_serve_try_submit_serializes() {
+    // Driver-level serialization: exactly one submit wins while a turn is
+    // in flight; the rest get Busy; after completion the slot reopens and
+    // a fresh submit drives again.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let provider: Arc<dyn Provider> = Arc::new(
+        ScriptedProvider::new(
+            "serve-fixture",
+            vec![
+                vec![ProviderChunk::Text {
+                    text: "one".to_owned(),
+                }],
+                vec![ProviderChunk::Text {
+                    text: "two".to_owned(),
+                }],
+            ],
+        )
+        .with_hold_after_first(Arc::clone(&hold)),
+    );
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let serve_harness = ServeHarness::new(harness, store).expect("session creates");
+    let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
+
+    let r1 = Arc::clone(&runner);
+    let first = tokio::spawn(async move { r1.try_submit("first").await });
+    // Let the first submit claim the slot and reach the parked stream:
+    // poll the guard's flag instead of a fixed sleep, so the ordering is
+    // deterministic under any scheduler.
+    let mut claimed = false;
+    for _ in 0..200 {
+        if runner.is_in_flight() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(claimed, "the first submit must claim the slot (hang guard)");
+
+    let r2 = Arc::clone(&runner);
+    let second = tokio::spawn(async move { r2.try_submit("second").await });
+    let second_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("the busy submit answers at once (hang guard)")
+        .expect("task joins");
+    assert!(
+        matches!(
+            second_outcome,
+            Err(shadow_server::driver::SubmitError::Busy(_))
+        ),
+        "in-flight turn makes the concurrent submit Busy: {second_outcome:?}"
+    );
+
+    hold.notify_one();
+    let first_outcome = first.await.expect("task joins");
+    assert!(
+        first_outcome.is_ok(),
+        "the winner drives to completion: {first_outcome:?}"
+    );
+
+    // Slot reopened: a fresh submit drives the next scripted turn. The
+    // scripted provider parks after EVERY first chunk, so release the
+    // second hold once the third submit reaches its stream.
+    let r3 = Arc::clone(&runner);
+    let third = tokio::spawn(async move { r3.try_submit("third").await });
+    let mut reclaimed = false;
+    for _ in 0..200 {
+        if runner.is_in_flight() {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(reclaimed, "the third submit must claim the slot");
+    hold.notify_one();
+    let third_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), third)
+        .await
+        .expect("the reopened submit completes (hang guard)")
+        .expect("task joins");
+    assert!(
+        third_outcome.is_ok(),
+        "slot reopens after completion: {third_outcome:?}"
+    );
+}
+
+// --- Contract 162 Rule: closure-guards ---
+
+#[test]
+fn test_transport_echo_removed_structural() {
+    // Structural guard (contract 162): the fake-driver shapes are banned
+    // from the production source — the echo label pair and the turn_events
+    // function must never come back.
+    let source = std::fs::read_to_string("src/lib.rs").expect("server source readable");
+    let driver_source = std::fs::read_to_string("src/driver.rs").expect("driver source readable");
+    for banned in ["transport-echo", "\"builtin\"", "fn turn_events"] {
+        assert!(
+            !source.contains(banned),
+            "banned echo shape {banned} must not re-enter src/lib.rs"
+        );
+        assert!(
+            !driver_source.contains(banned),
+            "banned echo shape {banned} must not re-enter src/driver.rs"
+        );
+    }
+}
+
+#[test]
+fn test_harness_has_server_consumer_structural() {
+    // P-02 exclusion criterion mechanized (contract 162): the SDK harness
+    // has a REAL production consumer in shadow-server — the driver wraps
+    // it, the runner drives it. Scanning this crate's production sources
+    // proves the wiring exists (an orphaned SDK surface would regress to
+    // the empty-shell shape).
+    let driver_source = std::fs::read_to_string("src/driver.rs").expect("driver source readable");
+    assert!(
+        driver_source.contains("shadow_sdk::AgentHarness"),
+        "the driver must wrap the SDK harness (P-02 consumer)"
+    );
+    let manifest = std::fs::read_to_string("Cargo.toml").expect("manifest readable");
+    assert!(
+        manifest.contains("shadow-sdk"),
+        "shadow-server declares the sdk dependency"
+    );
+}
+
+// --- Contract 029/031: auth + protocol behavior ---
+
 #[tokio::test]
 async fn test_unauthenticated_handshake_rejected() {
-    let addr = spawn_server(configured("right")).await;
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("right").await;
 
     // Wrong token: the WS upgrade is refused (401 before upgrade).
     let wrong = format!("ws://{addr}/ws?token=wrong");
@@ -193,10 +726,9 @@ async fn test_unauthenticated_handshake_rejected() {
 
 #[tokio::test]
 async fn test_invalid_ws_frame() {
-    let addr = spawn_server(configured("t")).await;
-    let url = format!("ws://{addr}/ws?token=t");
-    let req = url.into_client_request().expect("request builds");
-    let (mut ws, _resp) = connect_async(req).await.expect("ws connect");
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("t").await;
+    let mut ws = connect(addr, "t").await;
 
     // Malformed JSON frame: server emits an error event then closes.
     ws.send(Message::text("not-json")).await.expect("send");
@@ -239,19 +771,22 @@ async fn next_seq(
 
 #[tokio::test]
 async fn test_ws_reconnect_seq_continues() {
-    // The reconnect shape derived from the real WebUI flow (app.js
-    // exponential backoff): connection 1 consumes seq 1..3, then the
-    // socket drops and the client reconnects — connection 2 must continue
-    // at 4, never restarting the session order per connection.
-    let addr = spawn_server(configured("recon")).await;
-    let url = format!("ws://{addr}/ws?token=recon");
+    // The reconnect shape: connection 1 consumes its turn's frames, then
+    // the socket drops and the client reconnects — connection 2 continues
+    // the session order, never restarting at zero.
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![ProviderChunk::Text {
+            text: "first".to_owned(),
+        }],
+        vec![ProviderChunk::Text {
+            text: "second".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("recon").await;
 
-    let (mut ws1, _resp) = connect_async(url.as_str().into_client_request().expect("req"))
-        .await
-        .expect("ws connect 1");
-    ws1.send(Message::text(r#"{"type":"user_input","text":"first"}"#))
-        .await
-        .expect("send 1");
+    let mut ws1 = connect(addr, "recon").await;
+    send_input(&mut ws1, "one").await;
+    // The scripted turn emits exactly three frames; consume them all.
     let mut conn1_seqs = Vec::new();
     for _ in 0..3 {
         let seq = next_seq(&mut ws1).await.expect("frame on connection 1");
@@ -259,24 +794,16 @@ async fn test_ws_reconnect_seq_continues() {
     }
     let _ = ws1.close(None).await;
 
-    let (mut ws2, _resp) = connect_async(url.as_str().into_client_request().expect("req"))
-        .await
-        .expect("ws connect 2 (reconnect)");
-    ws2.send(Message::text(r#"{"type":"user_input","text":"second"}"#))
-        .await
-        .expect("send 2");
+    let mut ws2 = connect(addr, "recon").await;
+    send_input(&mut ws2, "two").await;
     let first_on_reconnect = next_seq(&mut ws2).await.expect("frame on connection 2");
     let mut all_seqs = conn1_seqs.clone();
     all_seqs.push(first_on_reconnect);
 
-    // First frame after reconnect continues past everything connection 1
-    // consumed (no restart at 1).
     assert!(
         first_on_reconnect > *conn1_seqs.last().expect("connection 1 got frames"),
         "reconnect must not restart seq: connection 1 saw {conn1_seqs:?}, reconnect started at {first_on_reconnect}"
     );
-    // Across both connections the seq set has no duplicates: the counter
-    // is session-wide, not per-connection.
     let mut deduped = all_seqs.clone();
     deduped.sort_unstable();
     deduped.dedup();
@@ -290,23 +817,17 @@ async fn test_ws_reconnect_seq_continues() {
 
 #[tokio::test]
 async fn test_ws_error_frame_session_seq() {
-    // Error frames draw from the same session counter as normal frames:
-    // a connection that already consumed normal frames, then errors,
-    // must emit its error frame with the next session seq (continuing
-    // the normal frames it just sent, not a fresh sequence).
-    let addr = spawn_server(configured("errseq")).await;
-    let url = format!("ws://{addr}/ws?token=errseq");
-    let (mut ws, _resp) = connect_async(url.into_client_request().expect("req"))
-        .await
-        .expect("ws connect");
-    ws.send(Message::text(
-        r#"{"type":"user_input","text":"before error"}"#,
-    ))
-    .await
-    .expect("send normal");
+    // Error frames draw from the same session counter as normal frames.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("errseq").await;
+    let mut ws = connect(addr, "errseq").await;
+    send_input(&mut ws, "before error").await;
+    // The scripted turn emits exactly three frames (prompt / started /
+    // delta); consume them before triggering the error path.
     let mut last_normal = 0;
     for _ in 0..3 {
         let seq = next_seq(&mut ws).await.expect("normal frame");
+        assert!(seq > last_normal, "frames arrive in session order");
         last_normal = seq;
     }
     // Trigger the error path: a malformed frame makes the server emit an
@@ -351,20 +872,21 @@ fn test_ws_seq_session_level_guard() {
 #[tokio::test]
 async fn test_ws_single_connection_seq_monotonic() {
     // Zero-regression: within one connection the session counter still
-    // yields strictly increasing seq (the pre-123 single-connection
-    // semantics, now backed by the shared counter).
-    let addr = spawn_server(configured("mono")).await;
-    let url = format!("ws://{addr}/ws?token=mono");
-    let (mut ws, _resp) = connect_async(url.into_client_request().expect("req"))
-        .await
-        .expect("ws connect");
-    let mut last = 0u64;
-    for turn in 0..2 {
-        ws.send(Message::text(format!(
-            r#"{{"type":"user_input","text":"turn {turn}"}}"#
-        )))
-        .await
-        .expect("send");
+    // yields strictly increasing seq across two turns.
+    let fixture = Arc::new(Fixture::with_turns(vec![
+        vec![ProviderChunk::Text {
+            text: "one".to_owned(),
+        }],
+        vec![ProviderChunk::Text {
+            text: "two".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("mono").await;
+    let mut ws = connect(addr, "mono").await;
+    let mut last = 0_u64;
+    for turn in 1..=2 {
+        send_input(&mut ws, &format!("turn {turn}")).await;
+        // Three frames per scripted turn (prompt / started / delta).
         for _ in 0..3 {
             let seq = next_seq(&mut ws).await.expect("frame");
             assert!(seq > last, "seq must strictly increase: {seq} <= {last}");

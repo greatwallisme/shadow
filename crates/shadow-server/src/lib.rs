@@ -6,10 +6,17 @@
 //! - `GET /ws?token=...` — authenticated bidirectional event stream.
 //!
 //! The server is a transport only: it forwards typed
-//! [`shadow_protocol::Event`]s between remote clients and the session
-//! driver; no business decisions live here (contract 029 boundary).
+//! [`shadow_protocol::Event`]s between remote clients and the execution
+//! driver; no business decisions live here (contract 029 boundary). The
+//! driver face ([`driver::ServeDriver`], contract 162) is where the real
+//! agent turn runs — the transport maps its event stream to wire frames
+//! and adds exactly one decision of its own: busy or drive. The
+//! historical fake-reply path (a literal-labeled echo of the user's own
+//! input) was removed by contract 162 and is guarded against revival by
+//! the structural scanner in this crate's tests.
 
 pub mod auth;
+pub mod driver;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,9 +33,14 @@ use shadow_protocol::Event;
 use shadow_webui::WebAssets;
 
 use crate::auth::{TokenAuth, token_from_query};
+use crate::driver::ServeRunner;
 
 /// Shared server state.
-#[derive(Debug, Clone)]
+///
+/// `Clone` is manual because the driver is shared by connection: every WS
+/// session drives the SAME runner (one conversation, one serial turn slot)
+/// while `TokenAuth` / `WebAssets` clone by value.
+#[derive(Debug)]
 pub struct ServeState {
     /// Token authentication for WS handshakes.
     pub auth: TokenAuth,
@@ -39,6 +51,21 @@ pub struct ServeState {
     /// continues the session order instead of restarting at zero (contract
     /// 123: `seq` belongs to the session, not to any one connection).
     pub event_seq: Arc<AtomicU64>,
+    /// The real execution runner (contract 162): every connection submits
+    /// through it; a turn in flight turns concurrent submissions into busy
+    /// frames.
+    pub driver: Arc<ServeRunner>,
+}
+
+impl Clone for ServeState {
+    fn clone(&self) -> Self {
+        Self {
+            auth: self.auth.clone(),
+            assets: self.assets.clone(),
+            event_seq: Arc::clone(&self.event_seq),
+            driver: Arc::clone(&self.driver),
+        }
+    }
 }
 
 impl ServeState {
@@ -153,6 +180,10 @@ pub enum ClientMessage {
     UserInput { text: String },
 }
 
+/// The frame error kind for a busy rejection (contract 162): a second
+/// request arriving while a turn is in flight is answered, never queued.
+pub const BUSY_ERROR_KIND: &str = "busy";
+
 /// Server-to-client frame: one session event per frame.
 ///
 /// The event serializes with its `kind` object nested (the protocol
@@ -179,17 +210,22 @@ const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 ///
 /// Protocol (bidirectional, streaming-friendly):
 /// - client sends `{"type":"user_input","text":...}` frames,
-/// - server answers with the session's `user_prompt` echo followed by the
-///   streamed `text_delta` events, then `turn_started` bookkeeping — every
-///   frame is one serialized [`Event`].
+/// - server submits through the shared runner (contract 162) and answers
+///   with the REAL turn's event stream — the prompt's `user_prompt` event,
+///   the streamed `text_delta` events, tool frames and the terminal
+///   `turn_usage` — one [`Event`] per frame.
 ///
 /// Invalid frames (non-JSON, wrong shape, non-text) close the connection
 /// with an `error` event entering the stream first (contract 029
-/// `invalid ws frame`); the server keeps serving other connections.
+/// `invalid ws frame`); the server keeps serving other connections. A
+/// submission arriving while another turn is in flight gets a `busy`
+/// error frame; the in-flight turn is never disturbed (contract 162).
 ///
 /// `seq` is never local to this function: every frame draws from the
 /// session-wide counter in [`ServeState`] so reconnects continue the
-/// session order (contract 123).
+/// session order (contract 123). The events' own `seq` (the loop-internal
+/// order) is renumbered to the session counter at the frame boundary —
+/// the persisted session file keeps the store's authoritative stamping.
 async fn ws_session(mut socket: WebSocket, state: ServeState) {
     loop {
         let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, socket.recv()).await {
@@ -215,10 +251,25 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                 let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
-                        let events = turn_events(&state, &text);
-                        for event in events {
-                            if !send_event(&mut socket, event).await {
-                                return;
+                        match state.driver.try_submit(&text).await {
+                            Ok(events) => {
+                                for event in events {
+                                    if !send_event(&mut socket, renumber(event, &state)).await {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(submit_error) => {
+                                if !emit_error(
+                                    &mut socket,
+                                    &state,
+                                    submit_error.kind(),
+                                    submit_error.message(),
+                                )
+                                .await
+                                {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -249,6 +300,14 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
     }
 }
 
+/// Renumbers one turn event's `seq` onto the session-wide counter (contract
+/// 123): the wire frame order is the session order, the loop-internal seq
+/// numbering never leaks onto the transport.
+fn renumber(mut event: Event, state: &ServeState) -> Event {
+    event.seq = state.next_seq();
+    event
+}
+
 /// Sends one event as a frame. The single send path every emitted frame
 /// flows through — serialization failure is dropped loudly (silent loss
 /// would violate the "every session event reaches the client" contract),
@@ -269,8 +328,9 @@ async fn send_event(socket: &mut WebSocket, event: Event) -> bool {
 
 /// Emits an `error` event frame on the socket, drawing `seq` from the
 /// session-wide counter (error frames share the session order with normal
-/// frames — contract 123 single-source seq).
-async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, message: &str) {
+/// frames — contract 123 single-source seq). Returns `false` when the
+/// socket is gone so the caller stops driving the connection.
+async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, message: &str) -> bool {
     let event = Event {
         seq: state.next_seq(),
         ts: chrono::Utc::now(),
@@ -280,7 +340,7 @@ async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, mess
             message: message.to_owned(),
         },
     };
-    let _ = send_event(socket, event).await;
+    send_event(socket, event).await
 }
 
 impl From<Event> for ServerFrame {
@@ -288,49 +348,4 @@ impl From<Event> for ServerFrame {
         let type_name = event.kind.type_name().to_owned();
         Self { event, type_name }
     }
-}
-
-/// Builds the streamed reply events for one user message.
-///
-/// In the v1 transport the server emits the turn lifecycle in protocol
-/// order — `turn_started` first, then the user-prompt echo and the text
-/// deltas — with `seq` allocated from the session-wide counter in
-/// [`ServeState`]. The reply is a transport-layer echo produced by the
-/// builtin provider; the full agent loop wiring belongs to the SDK session
-/// driver, which MUST build its tool context with the shared permission
-/// gate and sandbox routing (`shadow_sdk::gated_context` /
-/// `ToolContext::with_sandbox`, contract 032) before driving turns through
-/// this transport.
-fn turn_events(state: &ServeState, text: &str) -> Vec<Event> {
-    let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
-    let now = chrono::Utc::now();
-    let next = || state.next_seq();
-    vec![
-        Event {
-            seq: next(),
-            ts: now,
-            turn_id: turn_id.clone(),
-            kind: shadow_protocol::EventKind::TurnStarted {
-                model: "transport-echo".to_owned(),
-                provider: "builtin".to_owned(),
-            },
-        },
-        Event {
-            seq: next(),
-            ts: now,
-            turn_id: turn_id.clone(),
-            kind: shadow_protocol::EventKind::UserPrompt {
-                text: text.to_owned(),
-            },
-        },
-        Event {
-            seq: next(),
-            ts: now,
-            turn_id: turn_id.clone(),
-            kind: shadow_protocol::EventKind::TextDelta {
-                index: 0,
-                text: text.to_owned(),
-            },
-        },
-    ]
 }

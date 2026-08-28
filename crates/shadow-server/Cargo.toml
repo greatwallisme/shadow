@@ -20,6 +20,11 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
+# Contract 162: the real execution driver — the SDK harness surface (128
+# embedder precedent) plus the rollout session store the driver persists
+# turns through.
+shadow-sdk = { path = "../shadow-sdk" }
+shadow-rollout = { path = "../shadow-rollout" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-webui = { path = "../shadow-webui" }
 chrono = { workspace = true, features = ["serde"] }
@@ -29,6 +34,12 @@ futures = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 tempfile = "3"
 tokio-tungstenite = "0.30.0"
+# Contract 162 integration scenarios drive REAL turns: the scripted
+# provider lives in core, the chunk types in provider, and the serve
+# permission shape rides the execpolicy model.
+shadow-core = { path = "../shadow-core" }
+shadow-provider = { path = "../shadow-provider" }
+shadow-execpolicy = { path = "../shadow-execpolicy" }
 
 [lints]
 workspace = true
