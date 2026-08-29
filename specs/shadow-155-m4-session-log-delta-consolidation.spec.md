@@ -39,11 +39,12 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 - 落盘单点：`Store::append_batch` 入口对整批调用 consolidate_deltas 后再
   落盘（run / interactive / rpc / serve / subagent child 全部持久化路径经
   此一点自动覆盖，无需逐调用点包裹）；`append` 单事件路径透传不变
-- 版本 bump：CURRENT_SESSION_VERSION 4→5（protocol lib.rs）；migration 的
-  session_migrations 注册 v5 additive 步、versioning 注册表同步登记并钉
-  字面量 5（134-136 教训：勿随 CURRENT 常量走）；contract 快照字面量随迁；
-  新写入端落 v5 头，旧读取端遇 v5 以 VersionTooNew 明确拒绝，新读取端读
-  v3/v4 旧文件零迁移直过
+- 版本 bump：CURRENT_SESSION_VERSION 5→6（protocol lib.rs；起草时写 4→5，
+  但 169 已占 v5——permission_request text 字段，实现按实际占用顺延）；migration 的
+  session_migrations 注册 v6 additive 步、versioning 注册表同步登记并钉
+  字面量 6（134-136 教训：勿随 CURRENT 常量走）；contract 断言字面量随迁；
+  新写入端落 v6 头，旧读取端遇 v6 以 VersionTooNew 明确拒绝，新读取端读
+  v5 及更早旧文件零迁移直过
 <!-- lint-ack: observable-decision-coverage — 由版本登记场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
@@ -260,9 +261,9 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 场景: 新种类 roundtrip 与版本登记（critical）
   标签: critical
   测试:
-    过滤: test_session_version5_registration_and_roundtrip
+    过滤: test_session_version6_registration_and_roundtrip
     层级: 单元
   当 读取版本常量、migration 注册表与新种类 serde 形态
-  那么 CURRENT_SESSION_VERSION 为 5、session_migrations 含 v5 additive 步、
-  versioning 注册表钉字面量 5、两类事件以 snake_case 种类名 roundtrip，
-  且合成 v6 头以 VersionTooNew 拒绝（保护语义非静默跳过）
+  那么 CURRENT_SESSION_VERSION 为 6、session_migrations 含 v6 additive 步、
+  versioning 注册表钉字面量 6、两类事件以 snake_case 种类名 roundtrip，
+  且合成 v7 头以 VersionTooNew 拒绝（保护语义非静默跳过）

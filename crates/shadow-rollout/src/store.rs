@@ -300,6 +300,14 @@ impl SessionStore {
         if events.is_empty() {
             return Ok(());
         }
+        // The persistence projection (contract 155): contiguous delta runs
+        // merge into whole-block events here — the single point every
+        // persistence path (run / interactive / rpc / serve / subagent
+        // child) funnels through, so a session file records one line per
+        // reasoning or assistant block. The live broadcast stream is
+        // untouched; the single-event `append` path passes through
+        // unchanged (prompt / terminal events are never deltas).
+        let consolidated = shadow_protocol::consolidate_deltas(events);
         let path = self.session_path(session_id)?;
         let _lock = lock_file(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
@@ -313,7 +321,7 @@ impl SessionStore {
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
         let start_seq = inherited + own_events + 1;
         let mut lines = String::new();
-        for (index, event) in events.iter().enumerate() {
+        for (index, event) in consolidated.iter().enumerate() {
             let mut appended = event.clone();
             appended.seq = start_seq + index as u64;
             lines.push_str(&serde_json::to_string(&appended).expect("event serializes"));
@@ -343,7 +351,7 @@ impl SessionStore {
         if let Ok(mut counts) = self.counts.write() {
             counts.insert(
                 session_id.to_owned(),
-                (own_events + events.len() as u64, stamp),
+                (own_events + consolidated.len() as u64, stamp),
             );
         }
         Ok(())
@@ -1306,7 +1314,28 @@ mod tests {
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
-        let batch: Vec<Event> = (0..3).map(|i| event(i + 1, &format!("b{i}"))).collect();
+        // Adjacent same-index text deltas merge at the persistence
+        // boundary (contract 155), so the seq probe uses kinds the
+        // projection passes through: a prompt, a delta, and a usage row.
+        let usage = Event {
+            seq: 3,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 1,
+                completion_tokens: 1,
+            },
+        };
+        let prompt = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: "go".to_owned(),
+            },
+        };
+        let batch: Vec<Event> = vec![prompt, event(2, "b"), usage];
         store.append_batch(&id, &batch).expect("batch appends");
         let loaded = store.resume(&id).expect("resumes");
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
@@ -1898,6 +1927,105 @@ mod tests {
         assert!(
             exported.contains("ls -la"),
             "benign command preserved: {exported}"
+        );
+    }
+    #[test]
+    fn test_append_batch_persists_consolidated_events() {
+        // The persistence projection lands at append_batch (contract 155):
+        // six deltas (three reasoning + three same-branch text) read back
+        // as exactly two whole-block events, and the session file holds
+        // exactly two data lines.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let reasoning = |seq: u64, text: &str| Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::ReasoningDelta {
+                text: text.to_owned(),
+            },
+        };
+        let text = |seq: u64, chunk: &str| Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TextDelta {
+                index: 0,
+                text: chunk.to_owned(),
+            },
+        };
+        let batch = vec![
+            reasoning(1, "think "),
+            reasoning(2, "more"),
+            reasoning(3, "..."),
+            text(4, "你好"),
+            text(5, "，"),
+            text(6, "世界"),
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 2, "two whole-block events");
+        assert_eq!(
+            loaded.events[0].kind,
+            EventKind::ReasoningText {
+                text: "think more...".to_owned()
+            }
+        );
+        assert_eq!(
+            loaded.events[1].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "你好，世界".to_owned()
+            }
+        );
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session file reads");
+        let data_lines = raw.lines().count() - 1; // header
+        assert_eq!(data_lines, 2, "exactly two data lines: {raw}");
+    }
+
+    #[test]
+    fn test_consolidated_events_seq_continuous() {
+        // The merged batch still gets contiguous seqs from the store's
+        // existing reassignment mechanism (contract 155).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch: Vec<Event> = (0..4)
+            .map(|i| Event {
+                seq: i + 1,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::ReasoningDelta {
+                    text: "w".to_owned(),
+                },
+            })
+            .collect();
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 1, "one merged line");
+        assert_eq!(loaded.events[0].seq, 1, "first line takes the first seq");
+        // A follow-up single event continues without a gap.
+        store
+            .append_batch(&id, &[event(1, "tail")])
+            .expect("tail appends");
+        let loaded = store.resume(&id).expect("resumes");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "continuous numbering across batches");
+    }
+
+    #[test]
+    fn test_store_append_path_consolidates_structural() {
+        // Structural guard (contract 155): the append_batch production body
+        // calls consolidate_deltas — no persistence path can bypass the
+        // projection.
+        let src = std::fs::read_to_string("src/store.rs").expect("store source reads");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let body = prod.split("pub fn append_batch").nth(1).unwrap_or_default();
+        assert!(
+            body.contains("consolidate_deltas"),
+            "append_batch must run the persistence projection"
         );
     }
 }

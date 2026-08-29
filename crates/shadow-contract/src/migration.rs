@@ -75,6 +75,22 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             automatic: "header unchanged; permission_request events gain an additive text field"
                 .to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 6,
+                surface: Surface::Session,
+                description:
+                    "event vocabulary gains reasoning_text + assistant_text (contract 155)"
+                        .to_owned(),
+            },
+            // v5 -> v6 is additive on EVENT lines only: the two whole-block
+            // kinds appear in files written through the persistence
+            // projection (`consolidate_deltas` at the append boundary); the
+            // HEADER is untouched and v5-and-older files read as-is.
+            automatic:
+                "header unchanged; event lines gain additive reasoning_text/assistant_text kinds"
+                    .to_owned(),
+        },
     ]
 }
 

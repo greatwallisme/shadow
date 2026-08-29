@@ -472,7 +472,10 @@ async fn test_serve_session_persisted_across_reconnect() {
         .events
         .iter()
         .filter_map(|e| match &e.kind {
-            shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.clone()),
+            // Dual-form (contract 155): the store persists whole-block
+            // lines; older sessions may still carry delta lines.
+            shadow_protocol::EventKind::TextDelta { text, .. }
+            | shadow_protocol::EventKind::AssistantText { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -510,11 +513,27 @@ async fn test_serve_session_events_persisted_to_rollout() {
             .any(|e| matches!(e.kind, shadow_protocol::EventKind::UserPrompt { .. })),
         "prompt event persisted"
     );
+    // Dual-form (contract 155): the store persists the projected
+    // whole-block line, so the persisted count equals the projected frame
+    // count (frames stay delta-shaped on the wire) and the reply rides
+    // either form. The wire frames are JSON values; parse them through the
+    // typed Event to run the same projection the store ran.
+    let typed_frames: Vec<shadow_protocol::Event> = frames
+        .iter()
+        .filter_map(|frame| serde_json::from_value(frame.clone()).ok())
+        .collect();
+    assert_eq!(
+        loaded.events.len(),
+        shadow_protocol::consolidate_deltas(&typed_frames).len(),
+        "persisted event count == projected frame count ({} frames)",
+        frames.len()
+    );
     assert!(
-        loaded
-            .events
-            .iter()
-            .any(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
+        loaded.events.iter().any(|e| matches!(
+            e.kind,
+            shadow_protocol::EventKind::TextDelta { .. }
+                | shadow_protocol::EventKind::AssistantText { .. }
+        )),
         "reply event persisted"
     );
 }

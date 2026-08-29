@@ -23,7 +23,9 @@ DeepSeek 专有字段 `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` 且�
 - 事件面：`EventKind::TurnUsage` 新增（字段 prompt_cache_hit_tokens /
   prompt_cache_miss_tokens / completion_tokens，均 u64），Usage chunk 记录处
   同点发射——149 已建立的「Vec 压入与广播同点」纪律自然携带该事件；新增
-  事件种类随会话 schema 版本 bump（CURRENT_SESSION_VERSION 3→4，137
+  事件种类随会话 schema 版本 bump（起草时 3→4；live 版本此后顺延至 6——
+  169 占 v5、155 占 v6，本合约的 turn_usage 断言按 live 常量走（core
+  test_versioning_registers_turn_usage_event 断言 CURRENT_SESSION_VERSION=6），137
   reasoning 先例同构）：新写入端落 v4 头，旧读取端遇 v4 文件以
   VersionTooNew 明确拒绝（版本机制的保护语义，非静默跳过），新读取端读
   v3 旧文件零迁移直过；versioning 首登记钉新字面量（134-136 教训：勿随
@@ -90,8 +92,10 @@ DeepSeek 专有字段 `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` 且�
   测试: test_versioning_registers_turn_usage_event
   层级: 单元
   当 读取会话 schema 版本常量与 TurnUsage serde 序列化形态
-  那么 CURRENT_SESSION_VERSION 为 4 且 TurnUsage 以 snake_case 事件种类
-  roundtrip（v4 头由新写入端产生，旧读取端以 VersionTooNew 拒绝）
+  那么 TurnUsage 以 snake_case 事件种类 roundtrip 且 core 侧版本断言与
+  live 常量一致（起草时 v4；此后 169 占 v5、155 占 v6，现断言
+  CURRENT_SESSION_VERSION=6——v6 头由新写入端产生，旧读取端以
+  VersionTooNew 拒绝）
 
 ### Rule: gateway-fallback — 输入侧零值根因修复
 

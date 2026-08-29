@@ -125,6 +125,8 @@ fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         EventKind::TurnCompleted { .. } => Some(HookFace::Stop),
         EventKind::TextDelta { .. }
         | EventKind::ReasoningDelta { .. }
+        | EventKind::ReasoningText { .. }
+        | EventKind::AssistantText { .. }
         | EventKind::PermissionGranted { .. }
         | EventKind::TurnUsage { .. }
         | EventKind::Steer { .. }
@@ -7857,9 +7859,10 @@ mod tests {
     #[test]
     fn test_versioning_registers_permission_granted() {
         // PermissionGranted rides the v4 additive set (contract 153); the
-        // live version has since moved to v5 (permission_request text,
-        // contract 169).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 5);
+        // live version has since moved to v6 (permission_request text at
+        // v5 / contract 169, whole-block persistence kinds at v6 /
+        // contract 155).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 6);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -7900,9 +7903,10 @@ mod tests {
     #[test]
     fn test_versioning_registers_turn_usage_event() {
         // The turn_usage kind registered at v4 (contract 150); the live
-        // version has since moved to v5 (permission_request text, contract
-        // 169). The kind roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 5);
+        // version has since moved to v6 (permission_request text at v5 /
+        // contract 169, whole-block persistence kinds at v6 / contract
+        // 155). The kind roundtrips through serde snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 6);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -9395,6 +9399,36 @@ mod tests {
         assert!(
             clone_pos > guard_pos,
             "the EventKind clone follows the runner-present guard"
+        );
+    }
+}
+
+#[cfg(test)]
+mod contract_155_guards {
+    // Contract 155: the live stream keeps its delta forms — the merge
+    // happens only at the store's persistence boundary. A "simplify" that
+    // makes the loop emit whole-block events would silently break the
+    // 149 live-bus consumers, so the construction sites are pinned here.
+    #[test]
+    fn test_agent_live_stream_still_emits_deltas_structural() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent/mod.rs");
+        let src = std::fs::read_to_string(source).expect("agent source reads");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(
+            prod.contains("EventKind::TextDelta {"),
+            "TextDelta construction site must remain in the production turn driver"
+        );
+        assert!(
+            prod.contains("EventKind::ReasoningDelta {"),
+            "ReasoningDelta construction site must remain in the production turn driver"
+        );
+        // Construction sites carry payload field names (text: / index:);
+        // the hook-face consumption arm matches with `..` and is a legal
+        // consumer, so the guard pins the construction shapes only.
+        assert!(
+            !prod.contains("EventKind::ReasoningText { text")
+                && !prod.contains("EventKind::AssistantText { index"),
+            "the live loop must not construct the whole-block persistence forms"
         );
     }
 }

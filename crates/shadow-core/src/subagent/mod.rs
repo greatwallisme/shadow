@@ -518,6 +518,7 @@ impl ResultBudget {
         for event in events {
             match &mut event.kind {
                 EventKind::TextDelta { text, .. }
+                | EventKind::AssistantText { text, .. }
                 | EventKind::ToolResult {
                     reference: ToolResultRef::Inline(text),
                     ..

@@ -45,6 +45,19 @@ pub enum EventKind {
     /// the TUI as a dim timeline block (2026-08-21 decision change). Never
     /// merged into the visible assistant text stream.
     ReasoningDelta { text: String },
+    /// One complete chain-of-thought block, given whole in one event
+    /// (contract 155): the persisted projection of a contiguous
+    /// `ReasoningDelta` run. Produced only by
+    /// [`consolidate_deltas`](crate::consolidate_deltas) at the
+    /// persistence boundary and read back on replay; the live stream keeps
+    /// emitting the delta form. Rendering and reconstruction must treat
+    /// one `ReasoningText` as equivalent to its delta run.
+    ReasoningText { text: String },
+    /// One complete assistant text block for a branch, given whole in one
+    /// event (contract 155): the persisted projection of a contiguous
+    /// same-index `TextDelta` run. Same single-source provenance and
+    /// dual-form equivalence as [`EventKind::ReasoningText`].
+    AssistantText { index: u32, text: String },
     /// The model requested a tool invocation.
     ToolCall {
         call_id: String,
@@ -230,6 +243,8 @@ impl EventKind {
             Self::TurnStarted { .. } => "turn_started",
             Self::TextDelta { .. } => "text_delta",
             Self::ReasoningDelta { .. } => "reasoning_delta",
+            Self::ReasoningText { .. } => "reasoning_text",
+            Self::AssistantText { .. } => "assistant_text",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::PermissionRequest { .. } => "permission_request",
@@ -344,6 +359,473 @@ impl ToolResultRef {
         match self {
             Self::Inline(text) => Some(text),
             Self::Spilled { .. } => None,
+        }
+    }
+}
+
+/// Merges contiguous same-kind delta runs into whole-block events
+/// (contract 155): the persistence projection applied at the
+/// [`shadow_rollout`](../shadow_rollout) append boundary so a session file
+/// records one line per reasoning or assistant block instead of one line
+/// per streaming fragment.
+///
+/// Rules (single source, shared by every persistence path):
+/// - strictly adjacent `ReasoningDelta`s merge into one
+///   [`EventKind::ReasoningText`]; strictly adjacent same-`index`
+///   `TextDelta`s merge into one [`EventKind::AssistantText`]
+///   (concatenation preserves order, no separators);
+/// - any other event — including a kind change or an `index` change —
+///   cuts the run;
+/// - the merged event takes the run's FIRST event's `ts` and `turn_id`;
+///   `seq` is left for the store's existing reassignment mechanism;
+/// - an empty-text delta still participates in its run (it merges into
+///   the neighbor's text as nothing) but a run of only empty deltas
+///   collapses to no event, so empty deltas never materialize a line;
+/// - already-consolidated forms pass through untouched, which makes the
+///   projection idempotent.
+#[must_use]
+pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
+    #[derive(Clone, Copy)]
+    enum Pending {
+        Reasoning,
+        Text { index: u32 },
+    }
+    /// Flushes the open run (if any) into `out` as one whole-block event.
+    /// Runs whose joined text is empty emit nothing.
+    fn flush(out: &mut Vec<Event>, pending: &mut Option<(Pending, Event, String)>) {
+        if let Some((kind, head, text)) = pending.take()
+            && !text.is_empty()
+        {
+            out.push(Event {
+                seq: head.seq,
+                ts: head.ts,
+                turn_id: head.turn_id,
+                kind: match kind {
+                    Pending::Reasoning => EventKind::ReasoningText { text },
+                    Pending::Text { index } => EventKind::AssistantText { index, text },
+                },
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(events.len());
+    // The open run's accumulation state: its kind (+ branch index for
+    // text), its first event's envelope (ts / turn_id), and the joined
+    // text. `None` means no run is open.
+    let mut pending: Option<(Pending, Event, String)> = None;
+    for event in events {
+        match &event.kind {
+            EventKind::ReasoningDelta { text } => {
+                // Append to the open run when it continues; otherwise
+                // flush the (cut) run and open this delta as the new
+                // head. Taking and rebuilding keeps the head envelope
+                // borrow-free.
+                let open = if matches!(pending, Some((Pending::Reasoning, _, _))) {
+                    pending.take()
+                } else {
+                    None
+                };
+                if let Some((kind, head, mut joined)) = open {
+                    joined.push_str(text);
+                    pending = Some((kind, head, joined));
+                } else {
+                    flush(&mut out, &mut pending);
+                    pending = Some((Pending::Reasoning, event.clone(), text.clone()));
+                }
+            }
+            EventKind::TextDelta { index, text } => {
+                let open = if matches!(
+                    pending,
+                    Some((Pending::Text { index: open }, _, _)) if open == *index
+                ) {
+                    pending.take()
+                } else {
+                    None
+                };
+                if let Some((kind, head, mut joined)) = open {
+                    joined.push_str(text);
+                    pending = Some((kind, head, joined));
+                } else {
+                    flush(&mut out, &mut pending);
+                    pending = Some((Pending::Text { index: *index }, event.clone(), text.clone()));
+                }
+            }
+            _ => {
+                flush(&mut out, &mut pending);
+                out.push(event.clone());
+            }
+        }
+    }
+    flush(&mut out, &mut pending);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: u64, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts: chrono::DateTime::from_timestamp(
+                1_700_000_000 + i64::try_from(seq).unwrap_or(i64::MAX),
+                0,
+            )
+            .unwrap_or_default(),
+            turn_id: "turn-1".to_owned(),
+            kind,
+        }
+    }
+
+    fn kinds(events: &[Event]) -> Vec<&'static str> {
+        events.iter().map(|e| e.kind.type_name()).collect()
+    }
+
+    #[test]
+    fn test_consolidate_reasoning_deltas_single_line() {
+        // Three contiguous reasoning fragments collapse to one
+        // whole-block line with order-preserving concatenation
+        // (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::ReasoningDelta {
+                    text: "The".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::ReasoningDelta {
+                    text: " user".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::ReasoningDelta {
+                    text: " asks".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["reasoning_text"]);
+        assert_eq!(
+            out[0].kind,
+            EventKind::ReasoningText {
+                text: "The user asks".to_owned()
+            }
+        );
+        // Envelope comes from the run's FIRST event.
+        assert_eq!(out[0].seq, 1);
+        assert_eq!(out[0].turn_id, "turn-1");
+    }
+
+    #[test]
+    fn test_consolidate_text_deltas_single_line() {
+        // Same-branch text fragments collapse to one assistant_text line
+        // carrying the branch index (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "你好".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "，".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "世界".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["assistant_text"]);
+        assert_eq!(
+            out[0].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "你好，世界".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_consolidate_tool_call_breaks_run() {
+        // Any non-delta event cuts the run: the two text fragments stay
+        // on their own lines around the tool call (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                3,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "b".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(
+            kinds(&out),
+            vec!["assistant_text", "tool_call", "assistant_text"]
+        );
+        assert_eq!(
+            out[0].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "a".to_owned()
+            }
+        );
+        assert_eq!(
+            out[2].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "b".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_consolidate_index_change_breaks_run() {
+        // A branch-index change is a kind change for the run: each
+        // fragment keeps its own index and text (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "b".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["assistant_text", "assistant_text"]);
+        assert_eq!(
+            out[0].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "a".to_owned()
+            }
+        );
+        assert_eq!(
+            out[1].kind,
+            EventKind::AssistantText {
+                index: 1,
+                text: "b".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_consolidate_single_delta_passthrough_shape() {
+        // A lone reasoning delta still becomes the whole-block form —
+        // the projection is shape-stable for any run length (contract 155).
+        let batch = [event(
+            1,
+            EventKind::ReasoningDelta {
+                text: "x".to_owned(),
+            },
+        )];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["reasoning_text"]);
+        assert_eq!(
+            out[0].kind,
+            EventKind::ReasoningText {
+                text: "x".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_consolidate_non_delta_batch_untouched() {
+        // A batch with no deltas passes through event-for-event; no empty
+        // merged line appears (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                2,
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn test_consolidate_preserves_turn_usage_line() {
+        // The provider-truth usage row rides the projection untouched —
+        // one line, same three counts (contracts 150/155).
+        let usage = EventKind::TurnUsage {
+            prompt_cache_hit_tokens: 7,
+            prompt_cache_miss_tokens: 3,
+            completion_tokens: 5,
+        };
+        let batch = [
+            event(
+                1,
+                EventKind::ReasoningDelta {
+                    text: "t".to_owned(),
+                },
+            ),
+            event(2, usage.clone()),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["reasoning_text", "turn_usage"]);
+        assert_eq!(out[1].kind, usage);
+    }
+
+    #[test]
+    fn test_consolidate_scales_thousand_deltas_to_single_line() {
+        // One thousand same-source reasoning fragments collapse to ONE
+        // line — the user's 12,920-delta session shape converges from
+        // O(delta) lines to O(block) lines (contract 155).
+        let batch: Vec<Event> = (0..1000)
+            .map(|i| {
+                event(
+                    u64::try_from(i).unwrap_or(u64::MAX) + 1,
+                    EventKind::ReasoningDelta {
+                        text: "w".to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let out = consolidate_deltas(&batch);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].kind,
+            EventKind::ReasoningText {
+                text: "w".repeat(1000)
+            }
+        );
+    }
+
+    #[test]
+    fn test_consolidate_idempotent() {
+        // Feeding the projection its own output changes nothing — the
+        // whole-block forms are not re-merged and no duplication appears
+        // (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::ReasoningDelta {
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::ReasoningDelta {
+                    text: "b".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "c".to_owned(),
+                },
+            ),
+            event(
+                4,
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+        ];
+        let once = consolidate_deltas(&batch);
+        let twice = consolidate_deltas(&once);
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn test_consolidated_jsonl_physical_line_shape() {
+        // The merged event serializes to one JSON line: seq/ts/turn_id
+        // envelope + kind object, snake_case tag, whole text, and no bare
+        // newline inside the line (contract 155).
+        let batch = [
+            event(
+                1,
+                EventKind::ReasoningDelta {
+                    text: "第一段".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::ReasoningDelta {
+                    text: " second".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        let line = serde_json::to_string(&out[0]).unwrap_or_default();
+        assert!(line.starts_with(r#"{"seq":1,"ts":"#), "seq first: {line}");
+        assert!(line.contains(r#""turn_id":"turn-1""#));
+        assert!(line.contains(r#""kind":{"type":"reasoning_text""#));
+        assert!(line.contains("第一段 second"));
+        assert!(!line.contains('\n'), "one physical line, no bare newline");
+    }
+
+    #[test]
+    fn test_session_version6_registration_and_roundtrip() {
+        // v6 pins the version constant; both whole-block kinds roundtrip
+        // through serde snake_case tagging. The migration registry lives
+        // in shadow-contract (checked there — protocol has no internal
+        // dependencies); a future v7 header is refused with
+        // VersionTooNew by the existing migrate_header gate.
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 6);
+        for kind in [
+            EventKind::ReasoningText {
+                text: "thought".to_owned(),
+            },
+            EventKind::AssistantText {
+                index: 0,
+                text: "reply".to_owned(),
+            },
+        ] {
+            let event = event(1, kind.clone());
+            let json = serde_json::to_string(&event).unwrap_or_default();
+            let tag = event.kind.type_name();
+            assert!(json.contains(&format!(r#""type":"{tag}""#)), "{json}");
+            let back: Event = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("roundtrip failed for {tag}: {e}"));
+            assert_eq!(back.kind, kind);
         }
     }
 }

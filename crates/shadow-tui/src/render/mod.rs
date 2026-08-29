@@ -1212,16 +1212,27 @@ impl Model {
     /// (contract 050).
     /// Any non-reasoning event closes the open reasoning block so the
     /// next chain-of-thought phase starts a fresh one (contract 137).
+    /// The whole-block replay form counts as reasoning too (contract 155):
+    /// it streams into the same open block.
     fn close_reasoning_block(&mut self, event: &Event) {
-        if !matches!(event.kind, EventKind::ReasoningDelta { .. })
-            && let Some(TimelineBlock::Reasoning { closed, .. }) = self.blocks.back_mut()
+        if !matches!(
+            event.kind,
+            EventKind::ReasoningDelta { .. } | EventKind::ReasoningText { .. }
+        ) && let Some(TimelineBlock::Reasoning { closed, .. }) = self.blocks.back_mut()
         {
             *closed = true;
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the total event-kind fold: one arm per vocabulary entry keeps the projection exhaustive and compiler-checked; splitting it would scatter the 010 reducer contract"
+    )]
     pub fn apply(&mut self, event: Event) {
-        if !matches!(event.kind, EventKind::TextDelta { .. }) {
+        if !matches!(
+            event.kind,
+            EventKind::TextDelta { .. } | EventKind::AssistantText { .. }
+        ) {
             self.flush_text();
         }
         self.close_reasoning_block(&event);
@@ -1234,7 +1245,18 @@ impl Model {
                 // Buffer and apply in index order (contract 050).
                 self.pending_text.push((index, text));
             }
-            EventKind::ReasoningDelta { text } => self.apply_reasoning_delta(&text),
+            // Whole-block replay form (contract 155): rides the same
+            // index-ordered buffer so an interleaved replay of deltas and
+            // whole blocks lands in the model's emission order.
+            EventKind::AssistantText { index, text } => {
+                self.pending_text.push((index, text));
+            }
+            // The whole-block replay form (contract 155) folds through the
+            // same delta path, so it renders identically to the delta run
+            // it replaced.
+            EventKind::ReasoningDelta { text } | EventKind::ReasoningText { text } => {
+                self.apply_reasoning_delta(&text);
+            }
             EventKind::TurnUsage {
                 prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens,
@@ -4975,6 +4997,49 @@ mod tests {
             tool_cards_of(&model)[0].arg_lines(),
             args_before.as_slice(),
             "card lines unchanged"
+        );
+    }
+    #[test]
+    fn test_tui_replay_consolidated_equals_delta_stream() {
+        // Contract 155: applying three ReasoningDelta events and applying
+        // the one equal-text ReasoningText whole-block event must render
+        // the exact same timeline rows (the same holds for the assistant
+        // text pair). Only the event form differs; the dim block and the
+        // markdown body are form-invariant.
+        let mut delta_model = Model::new();
+        delta_model.apply(reasoning_delta("think "));
+        delta_model.apply(reasoning_delta("more"));
+        delta_model.apply(reasoning_delta("..."));
+        delta_model.flush_text();
+        let mut whole_model = Model::new();
+        whole_model.apply(event(
+            2,
+            r#"{"type":"reasoning_text","text":"think more..."}"#,
+        ));
+        whole_model.flush_text();
+        assert_eq!(
+            render_lines(&mut delta_model, 60, 20),
+            render_lines(&mut whole_model, 60, 20),
+            "reasoning replay is form-invariant"
+        );
+
+        let mut delta_model = Model::new();
+        delta_model.apply(event(2, r#"{"type":"text_delta","index":0,"text":"你好"}"#));
+        delta_model.apply(event(
+            3,
+            r#"{"type":"text_delta","index":0,"text":"，世界"}"#,
+        ));
+        delta_model.flush_text();
+        let mut whole_model = Model::new();
+        whole_model.apply(event(
+            2,
+            r#"{"type":"assistant_text","index":0,"text":"你好，世界"}"#,
+        ));
+        whole_model.flush_text();
+        assert_eq!(
+            render_lines(&mut delta_model, 60, 20),
+            render_lines(&mut whole_model, 60, 20),
+            "assistant replay is form-invariant"
         );
     }
 }

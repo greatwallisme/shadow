@@ -3064,9 +3064,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistence_uses_returned_events_exactly() {
-        // Persistence input is the run_turn() return value verbatim: the
-        // batch the store receives equals the returned list, independent of
-        // how much the live arm consumed (contract 149).
+        // Persistence input is the run_turn() return value: the store
+        // persists that exact event content, independent of how much the
+        // live arm consumed (contract 149). Since contract 155 the store's
+        // append boundary projects contiguous same-branch deltas into
+        // whole-block events, so the persisted list equals the projection
+        // of the returned list — content-complete, never re-ordered, never
+        // dropped — while the returned list itself keeps the live delta
+        // forms.
         let (mut agent, notify) = live_turn_agent();
         let store = shadow_rollout::SessionStore::new(std::env::temp_dir().join(".shadow-149"));
         let id = store.create("deepseek-v4-flash").expect("creates");
@@ -3084,9 +3089,10 @@ mod tests {
         let events = run.await.expect("turn completes");
         store.append_batch(&id, &events).expect("persists");
         let loaded = store.resume(&id).expect("resumes");
+        let projected = shadow_protocol::consolidate_deltas(&events);
         assert_eq!(
-            loaded.events, events,
-            "persisted batch equals the returned list exactly"
+            loaded.events, projected,
+            "persisted batch equals the projected returned list exactly"
         );
     }
 

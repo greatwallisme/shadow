@@ -473,10 +473,12 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
     };
     for event in events {
         match &event.kind {
-            EventKind::ReasoningDelta { text } => {
-                // Chain-of-thought deltas accumulate into the pending
-                // assistant segment (contract 137) so the rebuilt tool-call
-                // message carries the replay field the live loop attached.
+            // Chain-of-thought accumulates into the pending assistant
+            // segment (contract 137) so the rebuilt tool-call message
+            // carries the replay field the live loop attached; the
+            // whole-block form (contract 155) is the same accumulation in
+            // one event.
+            EventKind::ReasoningDelta { text } | EventKind::ReasoningText { text } => {
                 state.reasoning.push_str(text);
             }
             EventKind::UserPrompt { text } => {
@@ -531,7 +533,11 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 *excluded,
                 *timed_out,
             ),
-            EventKind::TextDelta { text, .. } if !text.is_empty() => {
+            // The whole-block form (contract 155) is the delta run's
+            // accumulation in one event; empty text never marks a segment.
+            EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. }
+                if !text.is_empty() =>
+            {
                 state.assistant_text.push_str(text);
                 state.has_assistant = true;
             }
@@ -743,7 +749,9 @@ fn assistant_text(events: &[Event]) -> String {
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::TextDelta { text, .. } => Some(text.clone()),
+            EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. } => {
+                Some(text.clone())
+            }
             _ => None,
         })
         .collect()
@@ -5789,5 +5797,319 @@ mod tests {
     fn run_rs_source_local() -> String {
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/run.rs"))
             .expect("run.rs source readable")
+    }
+    #[test]
+    fn test_reconstruct_mixed_delta_and_consolidated() {
+        // Dual-form reconstruction (contract 155): a v6 file interleaves
+        // whole-block lines with any residual delta lines; the rebuild
+        // accumulates both into exactly one assistant text and one
+        // reasoning payload — no duplication, no loss.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ReasoningText {
+                    text: "think ".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "more".to_owned(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::AssistantText {
+                    index: 0,
+                    text: "你好".to_owned(),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "，世界".to_owned(),
+                },
+            ),
+            event(
+                6,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                7,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: None,
+                    budget_kind: None,
+                    reference: ToolResultRef::Inline("out".to_owned()),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        // user + the assistant tool-call segment + the tool result.
+        assert_eq!(messages.len(), 3, "user + assistant + tool result");
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("你好，世界"),
+            "assistant text accumulates both forms once"
+        );
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("think more"),
+            "reasoning accumulates both forms once (tool-call segment carries the replay field, contract 136/137)"
+        );
+    }
+
+    #[test]
+    fn test_resume_v4_delta_file_reconstructs_messages() {
+        // Old delta-only files must keep resuming unchanged (contract 155
+        // dual-form compat): a hand-built v5-header delta file rebuilds one
+        // assistant text and one reasoning payload from the fragments.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "hi".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "b".to_owned(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "one".to_owned(),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: " two".to_owned(),
+                },
+            ),
+            event(
+                6,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                7,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: None,
+                    budget_kind: None,
+                    reference: ToolResultRef::Inline("out".to_owned()),
+                },
+            ),
+        ];
+        store.append_batch(&id, &batch).expect("persists");
+        let loaded = store.resume(&id).expect("resumes");
+        let messages = reconstruct_messages(&loaded.events);
+        assert_eq!(messages.len(), 3, "user + assistant + tool result");
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("one two"),
+            "assistant text joins the delta run"
+        );
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("ab"),
+            "reasoning joins the delta run (tool-call segment carries the replay field, contract 136/137)"
+        );
+    }
+
+    /// One reasoning line total, a usage row present, no delta kinds
+    /// (the asset's own shape invariants).
+    fn asset_kinds_check(kinds: &[String]) -> bool {
+        kinds
+            .iter()
+            .filter(|k| k.as_str() == "reasoning_text")
+            .count()
+            == 1
+            && kinds.iter().any(|k| k.as_str() == "turn_usage")
+            && !kinds.iter().any(|k| k.as_str() == "reasoning_delta")
+            && !kinds.iter().any(|k| k.as_str() == "text_delta")
+    }
+
+    /// The scripted one-turn batch driving the asset-shape test: prompt,
+    /// turn start, a two-fragment reasoning run, a text branch, an
+    /// adjacent tool pair, the usage row, then the final text branch
+    /// (contract 155).
+    fn record_sample_batch() -> Vec<Event> {
+        vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "q".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::TurnStarted {
+                    model: "m".to_owned(),
+                    provider: "fixture".to_owned(),
+                },
+            ),
+            event(
+                3,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "r1".to_owned(),
+                },
+            ),
+            event(
+                4,
+                "turn-1",
+                EventKind::ReasoningDelta {
+                    text: "r2".to_owned(),
+                },
+            ),
+            event(
+                5,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a1".to_owned(),
+                },
+            ),
+            event(
+                6,
+                "turn-1",
+                EventKind::ToolCall {
+                    call_id: "c1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            ),
+            event(
+                7,
+                "turn-1",
+                EventKind::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    tool_name: None,
+                    budget_kind: None,
+                    reference: ToolResultRef::Inline("out".to_owned()),
+                },
+            ),
+            event(
+                8,
+                "turn-1",
+                EventKind::TurnUsage {
+                    prompt_cache_hit_tokens: 7,
+                    prompt_cache_miss_tokens: 3,
+                    completion_tokens: 5,
+                },
+            ),
+            event(
+                9,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "final".to_owned(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_session_file_matches_record_sample_asset() {
+        // The scripted-session kind sequence must match the contract-155
+        // record-sample asset shape for shape: one reasoning line, per-branch
+        // assistant lines, adjacent tool pairs, the usage row at the turn
+        // tail (contract 155).
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = record_sample_batch();
+        store.append_batch(&id, &batch).expect("persists");
+        let loaded = store.resume(&id).expect("resumes");
+        let kinds: Vec<&str> = loaded.events.iter().map(|e| e.kind.type_name()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user_prompt",
+                "turn_started",
+                "reasoning_text",
+                "assistant_text",
+                "tool_call",
+                "tool_result",
+                "turn_usage",
+                "assistant_text",
+            ],
+            "kind sequence matches the record-sample asset shape"
+        );
+        // The asset's shape invariants, checked directly: the usage row
+        // rides the turn tail and the tool pair stays adjacent.
+        let asset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/assets/shadow-155-session-record-sample.jsonl");
+        let asset = std::fs::read_to_string(asset_path).expect("asset reads");
+        let asset_kinds: Vec<String> = asset
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                value
+                    .pointer("/kind/type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            asset_kinds.first().map(String::as_str),
+            Some("user_prompt"),
+            "asset starts with the prompt row"
+        );
+        assert!(
+            asset_kinds_check(&asset_kinds),
+            "asset keeps one reasoning line and a turn-tail usage row"
+        );
     }
 }

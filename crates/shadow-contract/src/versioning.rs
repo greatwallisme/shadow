@@ -228,6 +228,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive field on permission_request only — header identity, no data migration",
     )
     .expect("shipped session v5 migration registers");
+    // The v5→v6 session extension really shipped (contract 155): the event
+    // vocabulary gains `reasoning_text` and `assistant_text` — the
+    // whole-block persistence projection of contiguous delta runs. Additive
+    // events only — header identity, no data migration (older files keep
+    // their delta lines and read as-is).
+    log.register(
+        BreakingChange {
+            version: 6,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains reasoning_text + assistant_text (whole-block persistence)"
+                    .to_owned(),
+        },
+        "session: additive event kinds only — header identity, no data migration",
+    )
+    .expect("shipped session v6 migration registers");
     log
 }
 

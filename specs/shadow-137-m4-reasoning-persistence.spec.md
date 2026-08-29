@@ -46,6 +46,9 @@ estimate: 1d
   行文本、由估算与绘制共享）
 - **存活不变量**：思维链永不并入 `model.text` 归档或 `Assistant.source`（可见文本流零污染）；
   audit 投影 / webui / server 对 `reasoning_delta` 的既有忽略或透传行为原样不动
+  （155 修订注：会话落盘面自此把相邻 reasoning_delta 段投影为单行
+  `reasoning_text`（见 shadow-155 持久化投影），live 事件流与重建语义
+  不变——137 的重建/回放断言在新旧两形态下均成立）
 - **文档同步**：`shadow-protocol/src/event.rs` 该变体 doc 注释与 `docs/protocol/protocol.md`
   事件表表述同步改写（wire 形状零变化）
 <!-- lint-ack: decision-coverage — 文档表述同步为注释级变更，无行为可测；wire 零变化由 wire 回放重建场景侧面钉死 -->
