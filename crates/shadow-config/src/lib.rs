@@ -1658,6 +1658,35 @@ fn resolve_mcp_connect_timeout(name: &str, value: &toml::Value) -> Result<u64, S
     }
 }
 
+// --- Serve audit switch (contract 165) ---------------------------------------
+
+/// The single read of the `[serve] audit_enabled` switch (contract 165):
+/// `true` when absent — remote access is the classic audit-compliance
+/// scenario, so the default writes the audit trail and the operator opts
+/// OUT. `serve.*` is not a security key (the switch only gates an
+/// observability write, never execution semantics), so a project layer may
+/// configure it; a boolean-string value follows the crate-wide `parse_bool`
+/// convention.
+///
+/// # Errors
+///
+/// Returns a diagnostic when the value is present but not boolean-shaped.
+pub fn serve_audit_enabled_from_config(config: Option<&Config>) -> Result<bool, String> {
+    let Some(config) = config else {
+        return Ok(true);
+    };
+    match config.get("serve.audit_enabled") {
+        None => Ok(true),
+        Some(toml::Value::Boolean(enabled)) => Ok(*enabled),
+        Some(toml::Value::String(text)) => parse_bool(text).ok_or_else(|| {
+            "serve.audit_enabled: the value must be a boolean (true or false)".to_owned()
+        }),
+        Some(other) => Err(format!(
+            "serve.audit_enabled: the value must be a boolean (found {other})"
+        )),
+    }
+}
+
 // --- Feature flags & Lua extension switch (contract 164) --------------------
 
 /// Resolves the `[flags]` section into runtime overrides for the built-in

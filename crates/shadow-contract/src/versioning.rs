@@ -164,6 +164,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "cli: additive flag only — no data migration; existing invocations unaffected",
     )
     .expect("shipped cli migration registers");
+    // The v2→v3 CLI surface extension really shipped (contract 165): the
+    // command set gains `audit` (session audit export, `--out` flag).
+    // Additive command only — no data migration.
+    log.register(
+        BreakingChange {
+            version: 3,
+            surface: Surface::Cli,
+            description: "`audit` command added (session audit export with --out)".to_owned(),
+        },
+        "cli: additive command only — no data migration; existing invocations unaffected",
+    )
+    .expect("shipped cli v3 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

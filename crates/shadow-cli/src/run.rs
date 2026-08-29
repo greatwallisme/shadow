@@ -282,6 +282,75 @@ pub(crate) fn session_store() -> shadow_rollout::SessionStore {
     shadow_rollout::SessionStore::new(root)
 }
 
+/// Resolves the serve audit base directory in ONE pass (contract 165): the
+/// `[serve] audit_enabled` switch (default on — remote access is the
+/// audit-compliance scenario) and the SAME platform-global directory the
+/// memory store resolves against. `None` disables the trail: the switch
+/// resolved off, or no global base exists (a warning, never a startup
+/// failure — audit is an observability face, not a dependency).
+pub(crate) fn resolve_serve_audit_base(
+    config: Option<&shadow_config::Config>,
+) -> Option<std::path::PathBuf> {
+    match shadow_config::serve_audit_enabled_from_config(config) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(diagnostic) => {
+            crate::err_out(format!("shadow: {diagnostic}"));
+            return None;
+        }
+    }
+    let base = shadow_instructions::InstructionLoader::platform_global_dir();
+    if base.is_none() {
+        crate::err_out("shadow: warning: no global config directory; serve audit trail disabled");
+    }
+    base
+}
+
+/// Builds one audit export line for a stored session (contract 165, export
+/// entry point): header line first, then every audited event projected
+/// through `shadow_audit::project` — the SAME projection the serve entry
+/// point appends with, so the two file shapes cannot drift. Returns `Err`
+/// when the session does not exist (the message lists the available
+/// sessions so a typo is diagnosable, and the caller writes no file).
+pub(crate) fn audit_export_lines(session_id: &str) -> Result<String, String> {
+    let store = session_store();
+    let loaded = store.load(session_id).map_err(|e| match e {
+        shadow_rollout::SessionError::NotFound { .. } => {
+            format!(
+                "session {session_id} not found; available sessions: {}",
+                available_session_ids(&store)
+            )
+        }
+        other => other.to_string(),
+    })?;
+    let mut out = shadow_audit::AuditLog::header_line(session_id, chrono::Utc::now());
+    for record in loaded.events.iter().filter_map(shadow_audit::project) {
+        let line = serde_json::to_string(&record)
+            .map_err(|e| format!("audit record serialize failed: {e}"))?;
+        out.push('\n');
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
+/// The session ids present in the store, sorted (the diagnostic face for a
+/// missing-session export). A missing or unreadable sessions directory
+/// yields an empty list — the error still names the requested id.
+fn available_session_ids(store: &shadow_rollout::SessionStore) -> String {
+    let mut ids = std::fs::read_dir(store.sessions_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_suffix(".jsonl").map(ToOwned::to_owned)
+        })
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.join(", ")
+}
+
 /// A session loaded by the seeding path: the events read from disk ride along
 /// so callers that also render the history reuse the SAME read instead of
 /// resuming the session a second time (contract 070).

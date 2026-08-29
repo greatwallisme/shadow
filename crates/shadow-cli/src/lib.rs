@@ -69,6 +69,14 @@ pub enum Command {
     Doctor,
     /// Reload configuration from disk.
     Reload,
+    /// Export a stored session's sanitized audit projection (contract 165).
+    Audit {
+        /// The session id to export.
+        session_id: String,
+        /// Write the audit file here instead of the default directory.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 /// Writes a data line to stdout.
@@ -127,6 +135,13 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 return ExitCode::from(2);
             }
             reload_cmd()
+        }
+        Some(Command::Audit { session_id, out }) => {
+            if cli.resume.is_some() || cli.no_approve {
+                err_out("shadow: --resume / --no-approve are not supported in audit mode");
+                return ExitCode::from(2);
+            }
+            audit_cmd(&session_id, out)
         }
     }
 }
@@ -534,6 +549,16 @@ enabled = false
 # [lua]
 # enabled = true
 
+# ---- 远程服务审计（合约 165）----
+# shadow serve 每个回合结束、会话文件落盘后，把同批事件经同一套脱敏投影
+# 追加到审计文件 <全局目录>/projects/<项目名>/audit/<会话id>.jsonl（全局
+# 目录即第 3 层配置所在的 ~/.config/shadow）。写失败只在日志警告一次，
+# 不影响回合和远程响应。audit_enabled 不写默认开（远程访问是最需要审计留
+# 痕的场景）；设 false 关闭后审计目录零写入。此开关只控制留痕写入，不是
+# 安全键，项目层可配。
+# [serve]
+# audit_enabled = false
+
 # ---- 自定义子代理（合约 164：默认常开，无开关）----
 # 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
 # ~/.config/shadow/agents/；同名时全局层胜出——与 018 优先级序一致，项目
@@ -562,6 +587,60 @@ fn config_cmd(init: bool) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Exports a stored session's sanitized audit projection (contract 165):
+/// writes the header + projected records to `--out` (never overwriting an
+/// existing file) or to the default audit directory next to the session
+/// store. A missing session is a classified error listing the available
+/// ids; a write failure is a classified error and no partial file remains.
+fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode {
+    let target =
+        out_path.unwrap_or_else(|| default_audit_export_path().join(format!("{session_id}.jsonl")));
+    if target.exists() {
+        err_out(format!(
+            "shadow: {} already exists; refusing to overwrite",
+            target.display()
+        ));
+        return ExitCode::from(2);
+    }
+    let lines = match crate::run::audit_export_lines(session_id) {
+        Ok(lines) => lines,
+        Err(e) => {
+            err_out(format!("shadow: audit export failed: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(parent) = target.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        err_out(format!(
+            "shadow: failed to create {}: {e}",
+            parent.display()
+        ));
+        return ExitCode::from(2);
+    }
+    match std::fs::write(&target, &lines) {
+        Ok(()) => {
+            out(target.display().to_string());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            // No partial file survives a failed export.
+            let _ = std::fs::remove_file(&target);
+            err_out(format!("shadow: failed to write {}: {e}", target.display()));
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The default audit export directory (contract 165): inside the project
+/// store — `<cwd>/.shadow/audit/` — so an export without `--out` lands
+/// beside the sessions it projects, never in the operator's face. The
+/// caller appends `<session_id>.jsonl`.
+fn default_audit_export_path() -> std::path::PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    cwd.join(".shadow").join("audit")
 }
 
 /// Writes [`SAMPLE_CONFIG`] to `<cwd>/shadow.toml` (contract 134). An

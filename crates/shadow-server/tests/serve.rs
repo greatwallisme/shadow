@@ -72,8 +72,8 @@ impl Fixture {
             &context,
         );
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-        let serve_harness =
-            ServeHarness::new(harness, Arc::clone(&store), None).expect("rollout session creates");
+        let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None, None)
+            .expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
@@ -546,7 +546,7 @@ async fn test_serve_concurrent_request_busy_frame() {
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
     let serve_harness =
-        ServeHarness::new(harness, Arc::clone(&store), None).expect("session creates");
+        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -620,7 +620,7 @@ async fn test_serve_try_submit_serializes() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, store, None).expect("session creates");
+    let serve_harness = ServeHarness::new(harness, store, None, None).expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let r1 = Arc::clone(&runner);
@@ -713,7 +713,8 @@ async fn test_serve_frames_stream_during_turn() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None).expect("creates");
+    let serve_harness =
+        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -825,7 +826,8 @@ async fn test_serve_failed_turn_classified_error_stream() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None).expect("creates");
+    let serve_harness =
+        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("creates");
     let session_id = serve_harness.session_id().to_owned();
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
@@ -1263,4 +1265,311 @@ fn test_missing_token_rejected() {
     assert_eq!(literal, HandshakeToken(Some("100%".to_owned())));
     let truncated = token_from_query("token=%E4%B8");
     assert_eq!(truncated, HandshakeToken(Some("\u{FFFD}".to_owned())));
+}
+
+// --- Contract 165: the serve audit entry point ---
+
+/// A fixture variant with the audit face enabled (contract 165): the audit
+/// base is a dedicated temp directory so the test reads exactly the file
+/// the turn appended.
+struct AuditFixture {
+    runner: Arc<ServeRunner>,
+    store: Arc<SessionStore>,
+    session_id: String,
+    audit_dir: TempDir,
+    _dir: TempDir,
+    _spill: TempDir,
+}
+
+impl AuditFixture {
+    fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-audit", turns));
+        let dir = TempDir::new().expect("temp store dir");
+        let spill = TempDir::new().expect("temp spill dir");
+        let audit_dir = TempDir::new().expect("temp audit base");
+        let mut context = ToolContext::new(PathBuf::from("."), spill.path().to_path_buf());
+        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        let context = Arc::new(context);
+        let harness = shadow_sdk::AgentHarness::new(
+            provider,
+            Arc::new(shadow_core::tooling::builtin_registry()),
+            &context,
+        );
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+        let serve_harness =
+            ServeHarness::new(harness, Arc::clone(&store), None, Some(audit_dir.path()))
+                .expect("session creates");
+        let session_id = serve_harness.session_id().to_owned();
+        Self {
+            runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+            store,
+            session_id,
+            audit_dir,
+            _dir: dir,
+            _spill: spill,
+        }
+    }
+
+    /// The audit file this fixture's session appends to (contract 165 path
+    /// shape: `<base>/projects/<sanitized>/audit/<session_id>.jsonl`). The
+    /// project root is the process cwd — the same value `ServeHarness::new`
+    /// resolves, so this is exactly the path the driver writes.
+    fn audit_path(&self) -> PathBuf {
+        shadow_server::driver::audit_log_path(
+            self.audit_dir.path(),
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            &self.session_id,
+        )
+    }
+
+    /// Binds an ephemeral port and serves the router with this fixture's
+    /// runner (same shape the main fixture uses).
+    async fn spawn(self: &Arc<Self>, token: &str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let addr = listener.local_addr().expect("local addr");
+        let state = state_with(configured(token), Arc::clone(&self.runner));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+        addr
+    }
+}
+
+#[tokio::test]
+async fn test_serve_turn_appends_audit_records() {
+    // One turn with a tool call whose arguments carry a credential-shaped
+    // key: the audit file gains the header + the audited events, and the
+    // credential value is the redaction marker, never the original text
+    // (the same projection the export face rides).
+    let fixture = Arc::new(AuditFixture::with_turns(vec![
+        vec![ProviderChunk::ToolCall {
+            call_id: "audit-call".to_owned(),
+            tool_name: "read".to_owned(),
+            arguments: serde_json::json!({ "path": "Cargo.toml", "api_key": "sk-secret-audit" }),
+        }],
+        vec![ProviderChunk::Text {
+            text: "turn done".to_owned(),
+        }],
+    ]));
+    let addr = fixture.spawn("audit").await;
+    let mut ws = connect(addr, "audit").await;
+    drive_turn(&mut ws, "run an audited turn").await;
+    let _ = ws.close(None).await;
+
+    let audit_path = fixture.audit_path();
+    let content = std::fs::read_to_string(&audit_path)
+        .unwrap_or_else(|e| panic!("audit file readable at {}: {e}", audit_path.display()));
+    let mut lines = content.lines();
+    let header = lines.next().expect("header line");
+    assert!(
+        header.contains("\"format\":\"shadow-audit\"")
+            && header.contains("\"version\":1")
+            && header.contains(&format!("\"session_id\":\"{}\"", fixture.session_id)),
+        "header line carries format/version/session: {header}"
+    );
+    assert!(
+        header.contains("\"generated_at\":\""),
+        "header carries the generation stamp: {header}"
+    );
+    let records: Vec<serde_json::Value> = lines
+        .map(|line| serde_json::from_str(line).expect("record line parses"))
+        .collect();
+    assert!(
+        records.iter().any(|r| r["kind"] == "tool_call"),
+        "the tool call is audited: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "tool_call")
+            .all(|r| r["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("<redacted>"))),
+        "the tool_call summary carries the redacted argument shape"
+    );
+    assert!(
+        !content.contains("sk-secret-audit"),
+        "the credential value never reaches the audit file: {content}"
+    );
+    assert!(
+        content.contains("<redacted>"),
+        "the credential shape is the redaction marker"
+    );
+    // The audit file holds the same audited kinds in the same order as the
+    // session file's projection (the seq vocabulary differs by design: the
+    // store stamps its own authoritative session order at persist time,
+    // while the audit record carries the in-turn event seq — the projection
+    // promise is kind + order, not a shared counter).
+    let session = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    let session_kinds: Vec<String> = session
+        .events
+        .iter()
+        .filter(|e| shadow_audit::is_audit_event(&e.kind))
+        .map(|e| e.kind.type_name().to_owned())
+        .collect();
+    let audit_kinds: Vec<String> = records
+        .iter()
+        .filter_map(|r| r["kind"].as_str())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        session_kinds, audit_kinds,
+        "audit order == session projection order"
+    );
+}
+
+#[tokio::test]
+async fn test_audit_write_failure_warns_only() {
+    // The audit file's parent is replaced by a regular file, so every
+    // append fails at the OS level: the turn still completes, the session
+    // still persists, and the WS client still sees the full stream — an
+    // audit outage never costs the session anything (contract 031/165).
+    let fixture = Arc::new(AuditFixture::with_turns(vec![vec![ProviderChunk::Text {
+        text: "still answered".to_owned(),
+    }]]));
+    // Pre-create a FILE where the audit directory would be created (same
+    // resolution the harness makes: cwd as the project root).
+    let audit_file = fixture.audit_path();
+    let blocker_parent = audit_file.parent().expect("audit parent");
+    std::fs::create_dir_all(blocker_parent.parent().expect("projects root"))
+        .expect("projects root creates");
+    std::fs::write(blocker_parent, "not a directory").expect("blocker file writes");
+
+    let addr = fixture.spawn("audit-fail").await;
+    let mut ws = connect(addr, "audit-fail").await;
+    let frames = drive_turn(&mut ws, "audit fails, session must not").await;
+    let _ = ws.close(None).await;
+
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    assert_eq!(
+        loaded.events.len(),
+        frames.len(),
+        "the full turn persisted despite the audit failure"
+    );
+    assert!(
+        frames.iter().any(|v| v["type"] == "text_delta"),
+        "the client stream is complete despite the audit failure"
+    );
+}
+
+#[tokio::test]
+async fn test_audit_disabled_zero_files() {
+    // audit_base = None (the audit_enabled=false shape): the turn runs and
+    // persists, but no audit directory or file is created anywhere under
+    // the would-be audit base.
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+        "serve-audit-off",
+        vec![vec![ProviderChunk::Text {
+            text: "unaudited answer".to_owned(),
+        }]],
+    ));
+    let dir = TempDir::new().expect("temp store dir");
+    let spill = TempDir::new().expect("temp spill dir");
+    let audit_dir = TempDir::new().expect("temp audit base");
+    let context = Arc::new(ToolContext::new(
+        PathBuf::from("."),
+        spill.path().to_path_buf(),
+    ));
+    let harness = shadow_sdk::AgentHarness::new(
+        provider,
+        Arc::new(shadow_core::tooling::builtin_registry()),
+        &context,
+    );
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    // None = the switch resolved off: the base is never touched.
+    let serve_harness =
+        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("session creates");
+    let session_id = serve_harness.session_id().to_owned();
+    let fixture = Arc::new(AuditFixture {
+        runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+        store: Arc::clone(&store),
+        session_id,
+        audit_dir,
+        _dir: dir,
+        _spill: spill,
+    });
+    let addr = fixture.spawn("audit-off").await;
+    let mut ws = connect(addr, "audit-off").await;
+    drive_turn(&mut ws, "no audit please").await;
+    let _ = ws.close(None).await;
+
+    // The turn ran and persisted normally.
+    let loaded = fixture
+        .store
+        .load(&fixture.session_id)
+        .expect("session loads");
+    assert!(!loaded.events.is_empty(), "the turn persisted");
+    // Zero audit files anywhere under the would-be base.
+    let audit_root = fixture.audit_dir.path().join("projects");
+    assert!(
+        !audit_root.exists(),
+        "the audit base stays untouched when the face is disabled"
+    );
+}
+
+/// Rule: closure-guards — the audit projection has a REAL production caller
+/// in this crate (the driver appends through `shadow_audit::project` and
+/// writes through `AuditLog::append`), the P-07 exclusion mechanized.
+#[test]
+fn test_audit_log_has_production_consumer_structural() {
+    let driver = format!("{}/src/driver.rs", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&driver).expect("driver source readable");
+    let production = source
+        .split("\n#[cfg(test)]\n")
+        .next()
+        .unwrap_or(&source)
+        .to_owned();
+    assert!(
+        production.contains("filter_map(shadow_audit::project)"),
+        "the driver projects turn events through the audit crate's projection"
+    );
+    assert!(
+        production.contains(".append(&record)"),
+        "the driver appends through AuditLog, no second writer shape"
+    );
+    assert!(
+        production.contains("AuditLog::header_line("),
+        "the header line comes from the audit crate's single constructor"
+    );
+}
+
+/// Rule: closure-guards — both entry points build the file's first line
+/// from `AuditLog::header_line` and both project through
+/// `shadow_audit::project`: no second projection implementation anywhere
+/// (the double-entry single-source guard).
+#[test]
+fn test_two_entries_share_single_projection_structural() {
+    let driver = format!("{}/src/driver.rs", env!("CARGO_MANIFEST_DIR"));
+    let driver_source = std::fs::read_to_string(&driver).expect("driver readable");
+    let run = format!("{}/../shadow-cli/src/run.rs", env!("CARGO_MANIFEST_DIR"));
+    let run_source = std::fs::read_to_string(&run).expect("run.rs readable");
+    for (name, source) in [("driver.rs", &driver_source), ("run.rs", &run_source)] {
+        let production = source
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .unwrap_or(source)
+            .to_owned();
+        assert!(
+            production.contains("shadow_audit::project"),
+            "{name} projects through shadow_audit::project (single source)"
+        );
+        assert!(
+            production.contains("AuditLog::header_line("),
+            "{name} takes the header line from the audit crate's constructor"
+        );
+        assert!(
+            !production.contains("SENSITIVE_KEYS"),
+            "{name} carries no local sensitive-key list (redaction stays in shadow-protocol)"
+        );
+    }
 }

@@ -31,9 +31,9 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v2 (contract 134): `config` gains `--init`; kept in lockstep with
-        // `shadow_contract::cli_surface`.
-        snapshot_version: 2,
+        // v3 (contract 165): the command set gains `audit`; kept in
+        // lockstep with `shadow_contract::cli_surface`.
+        snapshot_version: 3,
         global_flags,
         commands,
     }

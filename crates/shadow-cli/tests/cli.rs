@@ -7,7 +7,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use shadow_protocol::{Event, EventKind};
+use shadow_protocol::{
+    CURRENT_SESSION_VERSION, Event, EventKind, SessionFormat, SessionHeader, SessionVersion,
+};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_shadow")
@@ -795,4 +797,192 @@ fn test_reload_recovers_after_unreadable() {
         stdout.contains("1 added"),
         "the restored skill diffs as added (baseline was never polluted): {stdout}"
     );
+}
+
+// --- Contract 165: the `shadow audit` export entry point ---
+
+/// Seeds one stored session with a tool call whose arguments carry a
+/// credential-shaped key plus a user prompt (the export fixture). The file
+/// is written through the real store (the CLI resolves its own store from
+/// the cwd, so the fixture only creates the file the store would).
+fn seed_session(dir: &Path, session_id: &str) {
+    // The store always mints a UUID on create; a deterministic id keeps the
+    // export assertions exact, so the fixture writes the session file
+    // directly in the store's own shape (header line + stamped events).
+    let sessions = dir.join(".shadow/sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir creates");
+    let header = SessionHeader {
+        format: SessionFormat::default(),
+        version: SessionVersion(CURRENT_SESSION_VERSION),
+        session_id: session_id.to_owned(),
+        created_at: chrono::Utc::now(),
+        parent_id: None,
+        model: "deepseek-v4-flash".to_owned(),
+    };
+    let events = [
+        Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: "audited question".to_owned(),
+            },
+        },
+        Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::ToolCall {
+                call_id: "call-1".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "run deploy", "api_key": "sk-seed-secret" }),
+            },
+        },
+    ];
+    let mut lines = serde_json::to_string(&header).expect("header serializes");
+    for event in &events {
+        lines.push('\n');
+        lines.push_str(&serde_json::to_string(event).expect("event serializes"));
+    }
+    std::fs::write(sessions.join(format!("{session_id}.jsonl")), lines)
+        .expect("session file writes");
+}
+
+#[test]
+fn test_audit_export_command_writes_file() {
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "seeded-session");
+    let out_path = dir.join("exported-audit.jsonl");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "seeded-session", "--out"])
+        .arg(&out_path)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        output.status.success(),
+        "export succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = std::fs::read_to_string(&out_path).expect("audit file written");
+    let mut lines = content.lines();
+    let header = lines.next().expect("header line");
+    assert!(
+        header.contains("\"format\":\"shadow-audit\"")
+            && header.contains("\"version\":1")
+            && header.contains("\"session_id\":\"seeded-session\"")
+            && header.contains("\"generated_at\":\""),
+        "the header line is complete: {header}"
+    );
+    let records: Vec<serde_json::Value> = lines
+        .map(|line| serde_json::from_str(line).expect("record parses"))
+        .collect();
+    assert_eq!(records.len(), 2, "prompt + tool call audited: {records:?}");
+    assert_eq!(records[0]["kind"], "user_prompt");
+    assert_eq!(records[1]["kind"], "tool_call");
+    let summary = records[1]["summary"].as_str().expect("summary");
+    assert!(
+        !content.contains("sk-seed-secret"),
+        "the credential never reaches the export: {content}"
+    );
+    assert!(
+        summary.contains("<redacted>"),
+        "the credential shape is the redaction marker: {summary}"
+    );
+}
+
+#[test]
+fn test_audit_export_file_output_shape() {
+    // With --out the file lands exactly there; without it the export falls
+    // to the default audit directory inside the project store. Both carry
+    // the header line.
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "seeded-two");
+    let explicit = dir.join("chosen-name.jsonl");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "seeded-two", "--out"])
+        .arg(&explicit)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(output.status.success(), "explicit export succeeds");
+    let content = std::fs::read_to_string(&explicit).expect("explicit file written");
+    assert!(
+        content.starts_with("{\"format\":\"shadow-audit\""),
+        "the explicit export opens with the header line"
+    );
+
+    let (dir2, _guard2) = temp_root();
+    seed_session(&dir2, "seeded-default");
+    let output = Command::new(binary())
+        .current_dir(&dir2)
+        .args(["audit", "seeded-default"])
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        output.status.success(),
+        "default export succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let default_path = dir2.join(".shadow/audit/seeded-default.jsonl");
+    assert!(
+        default_path.is_file(),
+        "the default export lands in .shadow/audit at {}",
+        default_path.display()
+    );
+    let content = std::fs::read_to_string(&default_path).expect("default export readable");
+    assert!(
+        content.starts_with("{\"format\":\"shadow-audit\""),
+        "the default export opens with the header line"
+    );
+}
+
+#[test]
+fn test_audit_export_missing_session_classified() {
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "the-real-one");
+    let out_path = dir.join("should-not-exist.jsonl");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "no-such-session", "--out"])
+        .arg(&out_path)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        !output.status.success(),
+        "a missing session is a classified error"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("no-such-session"),
+        "the error names the requested id: {stderr}"
+    );
+    assert!(
+        stderr.contains("the-real-one"),
+        "the error lists the available sessions: {stderr}"
+    );
+    assert!(
+        !out_path.exists(),
+        "no empty file is left behind by the failed export"
+    );
+}
+
+#[test]
+fn test_audit_export_refuses_overwrite() {
+    let (dir, _guard) = temp_root();
+    seed_session(&dir, "overwrite-target");
+    let out_path = dir.join("existing.jsonl");
+    std::fs::write(&out_path, "precious bytes").expect("target pre-exists");
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["audit", "overwrite-target", "--out"])
+        .arg(&out_path)
+        .output()
+        .expect("shadow audit spawns");
+    assert!(
+        !output.status.success(),
+        "an existing file is never overwritten"
+    );
+    let content = std::fs::read_to_string(&out_path).expect("file survives");
+    assert_eq!(content, "precious bytes", "the existing file is untouched");
 }

@@ -17,10 +17,12 @@
 //! streams its classified `error` event and its `turn_completed` boundary —
 //! timeout / provider / interrupted — exactly what the store records).
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use shadow_audit::AuditLog;
 use shadow_protocol::Event;
 use shadow_rollout::SessionStore;
 use tokio::sync::mpsc;
@@ -233,6 +235,26 @@ pub struct ServeHarness {
     store: Arc<SessionStore>,
     session_id: String,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+    audit: Option<AuditLog>,
+}
+
+/// Builds one serve session's audit file path (contract 165): the base is
+/// the platform-global directory the instruction chain and the memory store
+/// resolve against, and the project root is sanitized by the SAME
+/// `shadow_memory` function — the audit file lands at
+/// `<base>/projects/<sanitized>/audit/<session_id>.jsonl`, one coordinate
+/// system with the memory store. Pure so tests can pin the shape.
+#[must_use]
+pub fn audit_log_path(
+    audit_base: &std::path::Path,
+    project_root: &std::path::Path,
+    session_id: &str,
+) -> PathBuf {
+    audit_base
+        .join("projects")
+        .join(shadow_memory::sanitize_root(project_root))
+        .join("audit")
+        .join(format!("{session_id}.jsonl"))
 }
 
 impl std::fmt::Debug for ServeHarness {
@@ -251,6 +273,13 @@ impl ServeHarness {
     /// memory (the transport fixtures); the CLI assembly passes the one its
     /// prompt-layer closure resolved.
     ///
+    /// `audit_base` is the directory the audit trail nests under
+    /// (contract 165: `<base>/projects/<sanitized>/audit/<session>.jsonl`,
+    /// the same coordinate system the memory store resolves). `None`
+    /// disables the audit face — the `[serve] audit_enabled` switch resolved
+    /// `false`, or no global base exists; either way the session runs
+    /// without it, audit is an observability face never a dependency.
+    ///
     /// # Errors
     ///
     /// Returns the storage error when the session file cannot be written.
@@ -258,13 +287,22 @@ impl ServeHarness {
         harness: shadow_sdk::AgentHarness,
         store: Arc<SessionStore>,
         recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+        audit_base: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         let session_id = store.create(harness.model()).map_err(|e| e.to_string())?;
+        let audit = audit_base.map(|base| {
+            AuditLog::new(audit_log_path(
+                base,
+                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                &session_id,
+            ))
+        });
         Ok(Self {
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
             store,
             session_id,
             recaller,
+            audit,
         })
     }
 
@@ -290,6 +328,43 @@ fn persist_logged(store: &SessionStore, session_id: &str, batch: &[Event], faile
     }
 }
 
+/// Appends one turn's audit projection right after its session batch landed
+/// (contract 165, serve entry point). The audit file is a PROJECTION of the
+/// session file: it is written synchronously at the same point, in the same
+/// event order, so a reader can never see the two disagree. A write failure
+/// warns and moves on — the turn already ran and the session already
+/// persisted (contract 031 discipline: audit never blocks the session).
+/// The first append writes the header line through
+/// [`AuditLog::header_line`], the one constructor both entry points share.
+fn append_audit_logged(audit: &AuditLog, session_id: &str, batch: &[Event]) {
+    // Header line on first use: a missing or zero-length file has not been
+    // written by this or a previous serve process yet.
+    let needs_header = audit.path().metadata().map_or(true, |m| m.len() == 0);
+    if needs_header {
+        let header = AuditLog::header_line(session_id, chrono::Utc::now());
+        if let shadow_audit::AppendOutcome::Failed(e) = audit.append_raw(&header) {
+            warn_audit_failure(session_id, &e);
+        }
+    }
+    for record in batch.iter().filter_map(shadow_audit::project) {
+        if let shadow_audit::AppendOutcome::Failed(e) = audit.append(&record) {
+            warn_audit_failure(session_id, &e);
+            return;
+        }
+    }
+}
+
+/// The single warning the audit face may emit per failure: one line naming
+/// session and cause, never a panic and never a session interruption.
+fn warn_audit_failure(session_id: &str, error: &str) {
+    tracing::warn!(
+        name: "serve.driver.audit_append_failed",
+        session_id = %session_id,
+        error_message = %error,
+        "audit record could not be appended; the session is unaffected"
+    );
+}
+
 impl ServeDriver for ServeHarness {
     fn submit<'a>(&'a mut self, lease: &'a mut TurnLease, text: &'a str) -> DriverFuture<'a> {
         Box::pin(async move {
@@ -311,6 +386,7 @@ impl ServeDriver for ServeHarness {
             let harness = Arc::clone(&self.harness);
             let store = Arc::clone(&self.store);
             let recaller = self.recaller.clone();
+            let audit = self.audit.clone();
             let session_id = self.session_id.clone();
             let (tx, rx) = mpsc::channel::<Event>(64);
             let prompt_for_persist = prompt_event.clone();
@@ -389,6 +465,9 @@ impl ServeDriver for ServeHarness {
                         batch.push(prompt_for_persist);
                         batch.extend(events);
                         persist_logged(&store, &session_id, &batch, false);
+                        if let Some(audit) = &audit {
+                            append_audit_logged(audit, &session_id, &batch);
+                        }
                         // Contract 160 observation parity: a completed turn
                         // feeds the auto-memory observer exactly like the
                         // CLI entry does.
@@ -411,6 +490,9 @@ impl ServeDriver for ServeHarness {
                         batch.push(prompt_for_persist);
                         batch.extend(terminal);
                         persist_logged(&store, &session_id, &batch, true);
+                        if let Some(audit) = &audit {
+                            append_audit_logged(audit, &session_id, &batch);
+                        }
                     }
                     // The harness was dropped mid-turn (process shutdown):
                     // nothing to persist beyond the prompt already sent.

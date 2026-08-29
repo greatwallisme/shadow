@@ -27,8 +27,18 @@ axum = { workspace = true, features = ["ws"] }
 shadow-sdk = { path = "../shadow-sdk" }
 shadow-rollout = { path = "../shadow-rollout" }
 shadow-core = { path = "../shadow-core" }
+# Contract 165: the audit base path resolves against the SAME platform-global
+# directory the instruction chain uses (`InstructionLoader::platform_global_dir`).
+shadow-instructions = { path = "../shadow-instructions" }
 shadow-protocol = { path = "../shadow-protocol" }
 shadow-webui = { path = "../shadow-webui" }
+# Contract 165: the serve entry point appends sanitized audit records after
+# every persisted turn batch — the audit crate owns the projection, this
+# crate only feeds it (no second redaction surface lives here).
+shadow-audit = { path = "../shadow-audit" }
+# Contract 165: the audit base path reuses the SAME platform-global base and
+# project-root sanitization the memory store resolves against.
+shadow-memory = { path = "../shadow-memory" }
 chrono = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]

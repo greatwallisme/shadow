@@ -348,14 +348,20 @@ fn yaml_continuation_end(bytes: &[u8], nl: usize) -> usize {
 /// Audit failures never propagate to the caller: [`AuditLog::append`]
 /// logs the failure (tracing) and returns an `error` event suitable for
 /// the session stream, so the main session continues.
-#[derive(Debug)]
+///
+/// `Clone` shares the lazily opened append handle behind an `Arc` (contract
+/// 165: the serve harness clones the log into each turn task — one open
+/// file, many turn tasks, no per-task reopen).
+#[derive(Clone, Debug)]
 pub struct AuditLog {
     path: PathBuf,
     /// Lazily opened persistent append handle: one open per log lifetime
     /// instead of one per record (the audit path runs at tool-call rate).
     /// The interior Option is armed on first append; on failure the handle
-    /// is dropped so the next append retries a fresh open.
-    handle: std::sync::Mutex<Option<std::fs::File>>,
+    /// is dropped so the next append retries a fresh open. Clones share one
+    /// handle through the `Arc` (a fresh open per clone would interleave
+    /// buffers and corrupt line order).
+    handle: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
 }
 
 /// Outcome of appending a record.
@@ -368,13 +374,36 @@ pub enum AppendOutcome {
 }
 
 impl AuditLog {
+    /// The audit file format label (contract 165): one source so the writer
+    /// face and any reader-side validation cannot drift on the magic string.
+    pub const FORMAT: &str = "shadow-audit";
+
+    /// The audit file format version (contract 165): bumped only when the
+    /// header line or record shape changes incompatibly.
+    pub const VERSION: u32 = 1;
+
     /// Creates an audit log writing to `path`.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            handle: std::sync::Mutex::new(None),
+            handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// The audit file's first line (contract 165 single source): format,
+    /// version, session id and the RFC 3339 generation stamp. Both production
+    /// entry points — the serve auto-append and `shadow audit` export — call
+    /// this one constructor, so the two file shapes cannot drift.
+    #[must_use]
+    pub fn header_line(session_id: &str, generated_at: chrono::DateTime<chrono::Utc>) -> String {
+        format!(
+            "{{\"format\":\"{}\",\"version\":{},\"session_id\":\"{}\",\"generated_at\":\"{}\"}}",
+            Self::FORMAT,
+            Self::VERSION,
+            session_id,
+            generated_at.to_rfc3339()
+        )
     }
 
     /// The audit file path.
@@ -388,6 +417,7 @@ impl AuditLog {
     ///
     /// On I/O failure the outcome carries the error event text for the
     /// session stream instead of propagating an error.
+    #[must_use = "the outcome carries the failure diagnostic; dropping it hides an audit outage"]
     pub fn append(&self, record: &AuditRecord) -> AppendOutcome {
         let line = serde_json::to_string(record).unwrap_or_else(|_| {
             // Serialization of a flat record cannot fail in practice; fall
@@ -397,7 +427,15 @@ impl AuditLog {
                 record.seq, record.turn_id
             )
         });
-        match self.write_line(&line) {
+        self.append_raw(&line)
+    }
+
+    /// Appends one pre-serialized line (contract 165: the header line from
+    /// [`AuditLog::header_line`] rides the same write path as records, with
+    /// the same never-propagate failure semantics).
+    #[must_use = "the outcome carries the failure diagnostic; dropping it hides an audit outage"]
+    pub fn append_raw(&self, line: &str) -> AppendOutcome {
+        match self.write_line(line) {
             Ok(()) => AppendOutcome::Written,
             Err(e) => {
                 tracing::warn!(

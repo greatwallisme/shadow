@@ -17,6 +17,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# RFC 3339 `generated_at` stamp for the audit file header line (contract 165).
+chrono = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
 
 [dev-dependencies]

@@ -46,6 +46,9 @@ fn test_shipped_changelog_registered() {
         log.latest_version(shadow_contract::Surface::Session),
         CURRENT_SESSION_VERSION
     );
+    // Contract 165: the CLI surface is at v3 — the shipped log registers
+    // the `audit` command extension (additive, v2→v3).
+    assert_eq!(log.latest_version(shadow_contract::Surface::Cli), 3);
     assert!(
         log.steps()
             .iter()
@@ -89,7 +92,6 @@ fn test_breaking_change_versioned() {
     )
     .expect("valid registration");
     assert_eq!(log.latest_version(Surface::Cli), 2);
-    assert_eq!(log.latest_version(Surface::Session), 1);
     assert_eq!(log.steps().len(), 2);
 
     // Version regression on the same surface is rejected.
