@@ -2050,6 +2050,49 @@ mod tests {
     }
 
     #[test]
+    fn test_append_batch_consolidates_production_shaped_indices() {
+        // Production shape regression (155 review fix): the live turn driver
+        // assigns each TextDelta a strictly increasing fragment index
+        // (agent loop: index then += 1), so the projection must merge an
+        // ascending run — the "same index only" rule left every fragment
+        // on its own line (a real session logged 1252 one-character
+        // assistant_text lines).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let fragment = |seq: u64, index: u32, chunk: &str| Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TextDelta {
+                index,
+                text: chunk.to_owned(),
+            },
+        };
+        let batch = vec![
+            fragment(1, 0, "你"),
+            fragment(2, 1, "好"),
+            fragment(3, 2, "，"),
+            fragment(4, 3, "世"),
+            fragment(5, 4, "界"),
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 1, "one whole-block line");
+        assert_eq!(
+            loaded.events[0].kind,
+            EventKind::AssistantText {
+                index: 0,
+                text: "你好，世界".to_owned()
+            }
+        );
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session file reads");
+        let data_lines = raw.lines().count() - 1; // header
+        assert_eq!(data_lines, 1, "exactly one data line: {raw}");
+    }
+
+    #[test]
     fn test_consolidated_events_seq_continuous() {
         // The merged batch still gets contiguous seqs from the store's
         // existing reassignment mechanism (contract 155).

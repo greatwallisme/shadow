@@ -273,5 +273,21 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 161 MCP 接线 → 162 server 真实执行链 → 163 hooks 触发点 → 164 lua+agents
 扩展面 → 165 audit 入口（含定夺项）。154~160 七合约继续按序实现。
 
-- crates/shadow-core/src/memory/mod.rs中 prompt竟然是加载合约中的prompt附件 EXTRACT_PROMPT_TEMPLATE: &str = include_str!("../../../../specs/assets/shadow-160-extract-prompt.md")， 你重新在crates/shadow-core/src/memory或crates/shadow-core/src/prompt中新建一个文件会累死你吗，你这个SB
-- shadow的相关prompt管理不好，东一坨西一处，根本没有集中管理，后续根本不好升级、维护、迭代
+## TUI界面 
+- allow bash (command) 弹出窗口和与用户交互设计非常不合理，人机工效很差，非常难用，你根本没有仔细参考codex/claude code/pi的实现
+- allow bash (command) 弹出窗口 还是有些时候接受不到用户的 y、n或esc输入，而有的时候不知道是识别的之前输入的相关内容还是本身逻辑又问题
+- allow bash (command) 这块问题很多，你要仔细检查，
+- tui顶端显示运行时间的单位一直为s，非常不合理，应该以这种形式呈现：*s-> *m *s -> *h *m *s
+- 状态栏 ctx一直显示为0%
+- 状态栏 也没有缓存命中信息，查询seesoion日志中prompt_cache_hit_tokens一直为0，这个明显不正常！！！
+
+## seesion 日志
+- f6923c2f3b734c6813726b07520bf57ded64fa52 这次修改后现在shadow的思考内容都不"实时"记录了（以日志.shadow/sessions/01a04d96-d754-7763-b313-48c0fd97db7d.jsonl为例）, 不知道你是怎么修改和测试通过的？？？
+
+
+## dream和rember命令保存内容的输出位置在哪里
+
+## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
+
+
+

@@ -418,13 +418,18 @@ impl ToolResultRef {
 ///
 /// Rules (single source, shared by every persistence path):
 /// - strictly adjacent `ReasoningDelta`s merge into one
-///   [`EventKind::ReasoningText`]; strictly adjacent same-`index`
-///   `TextDelta`s merge into one [`EventKind::AssistantText`]
-///   (concatenation preserves order, no separators);
+///   [`EventKind::ReasoningText`]; strictly adjacent `TextDelta`s merge
+///   into one [`EventKind::AssistantText`] when they continue the same
+///   fragment sequence — same `index` as the run head OR the head's
+///   `index + 1` (the live turn driver numbers fragments strictly
+///   increasingly, so an ascending run is one assistant block; a same
+///   `index` run is the original same-branch form). Any other `index`
+///   (a regression or a jump) cuts the run (concatenation preserves
+///   order, no separators);
 /// - any other event — including a kind change or an `index` change —
 ///   cuts the run;
-/// - the merged event takes the run's FIRST event's `ts` and `turn_id`;
-///   `seq` is left for the store's existing reassignment mechanism;
+/// - the merged event takes the run's FIRST event's `ts`, `turn_id` and
+///   `index`;
 /// - an empty-text delta still participates in its run (it merges into
 ///   the neighbor's text as nothing) but a run of only empty deltas
 ///   collapses to no event, so empty deltas never materialize a line;
@@ -435,10 +440,19 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
     #[derive(Clone, Copy)]
     enum Pending {
         Reasoning,
-        Text { index: u32 },
+        /// `head` is the run's FIRST fragment index (the merged block
+        /// reports it); `tail` is the latest fragment index (continuation
+        /// compares against it).
+        Text {
+            head: u32,
+            tail: u32,
+        },
     }
     /// Flushes the open run (if any) into `out` as one whole-block event.
-    /// Runs whose joined text is empty emit nothing.
+    /// Runs whose joined text is empty emit nothing. A text run reports the
+    /// FIRST fragment's index: the envelope tuple carries (run head index,
+    /// tail index) so continuation compares the tail while the block keeps
+    /// the head.
     fn flush(out: &mut Vec<Event>, pending: &mut Option<(Pending, Event, String)>) {
         if let Some((kind, head, text)) = pending.take()
             && !text.is_empty()
@@ -449,7 +463,7 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 turn_id: head.turn_id,
                 kind: match kind {
                     Pending::Reasoning => EventKind::ReasoningText { text },
-                    Pending::Text { index } => EventKind::AssistantText { index, text },
+                    Pending::Text { head, .. } => EventKind::AssistantText { index: head, text },
                 },
             });
         }
@@ -480,20 +494,44 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 }
             }
             EventKind::TextDelta { index, text } => {
-                let open = if matches!(
-                    pending,
-                    Some((Pending::Text { index: open }, _, _)) if open == *index
-                ) {
+                // The run continues when the fragment index repeats the
+                // TAIL's (same-branch form) or is exactly the next fragment
+                // after the tail (the live driver's strictly increasing
+                // production numbering). Anything else — a regression or a
+                // jump — cuts the run. The comparison rides the TAIL, not
+                // the head: comparing against the frozen head index would
+                // split a 0→1→2→3 ascending stream into adjacent pairs
+                // (the 155 review regression this closes). The merged
+                // event still reports the run's FIRST index.
+                let open = if let Some((Pending::Text { tail, .. }, _, _)) = pending
+                    && (tail == *index || tail.checked_add(1) == Some(*index))
+                {
                     pending.take()
                 } else {
                     None
                 };
-                if let Some((kind, head, mut joined)) = open {
+                if let Some((Pending::Text { head: first, .. }, head_event, mut joined)) = open {
                     joined.push_str(text);
-                    pending = Some((kind, head, joined));
+                    // Advance only the tail; the run's first index and the
+                    // head envelope survive for the flush.
+                    pending = Some((
+                        Pending::Text {
+                            head: first,
+                            tail: *index,
+                        },
+                        head_event,
+                        joined,
+                    ));
                 } else {
                     flush(&mut out, &mut pending);
-                    pending = Some((Pending::Text { index: *index }, event.clone(), text.clone()));
+                    pending = Some((
+                        Pending::Text {
+                            head: *index,
+                            tail: *index,
+                        },
+                        event.clone(),
+                        text.clone(),
+                    ));
                 }
             }
             _ => {
@@ -705,8 +743,11 @@ mod tests {
 
     #[test]
     fn test_consolidate_index_change_breaks_run() {
-        // A branch-index change is a kind change for the run: each
-        // fragment keeps its own index and text (contract 155).
+        // An index that neither repeats the head nor continues the
+        // fragment sequence cuts the run: each piece keeps its own index
+        // and text (contract 155). The ascending 0→1 pair is production
+        // shape (the live driver numbers fragments increasingly) and
+        // merges; a regression (2→1) or a jump (0→5) does not.
         let batch = [
             event(
                 1,
@@ -724,21 +765,50 @@ mod tests {
             ),
         ];
         let out = consolidate_deltas(&batch);
-        assert_eq!(kinds(&out), vec!["assistant_text", "assistant_text"]);
+        assert_eq!(kinds(&out), vec!["assistant_text"]);
         assert_eq!(
             out[0].kind,
             EventKind::AssistantText {
                 index: 0,
-                text: "a".to_owned()
+                text: "ab".to_owned()
             }
         );
-        assert_eq!(
-            out[1].kind,
-            EventKind::AssistantText {
-                index: 1,
-                text: "b".to_owned()
-            }
-        );
+        let batch = [
+            event(
+                1,
+                EventKind::TextDelta {
+                    index: 2,
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::TextDelta {
+                    index: 1,
+                    text: "b".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["assistant_text", "assistant_text"]);
+        let batch = [
+            event(
+                1,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::TextDelta {
+                    index: 5,
+                    text: "b".to_owned(),
+                },
+            ),
+        ];
+        let out = consolidate_deltas(&batch);
+        assert_eq!(kinds(&out), vec!["assistant_text", "assistant_text"]);
     }
 
     #[test]

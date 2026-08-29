@@ -3089,7 +3089,14 @@ mod tests {
         let events = run.await.expect("turn completes");
         store.append_batch(&id, &events).expect("persists");
         let loaded = store.resume(&id).expect("resumes");
-        let projected = shadow_protocol::consolidate_deltas(&events);
+        // The projection keeps each run's FIRST delta seq (documented: seq is
+        // left for the store's reassignment mechanism), so the expected list
+        // is the projection with the store's contiguous renumbering applied —
+        // content-complete, never re-ordered, never dropped.
+        let mut projected = shadow_protocol::consolidate_deltas(&events);
+        for (position, event) in projected.iter_mut().enumerate() {
+            event.seq = position as u64 + 1;
+        }
         assert_eq!(
             loaded.events, projected,
             "persisted batch equals the projected returned list exactly"
