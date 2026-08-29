@@ -43,11 +43,12 @@ use crate::tools::{PermissionGate, SandboxGate, ToolContext, ToolRegistry};
 /// rule, pinned by the structural guard).
 pub use shadow_config::MemorySettings;
 
-/// The extraction prompt template compiled in from the tracked asset
-/// (byte-identical copy of `specs/assets/shadow-160-extract-prompt.md`; the
-/// asset/copy equality guard pins the two together).
-pub const EXTRACT_PROMPT_TEMPLATE: &str =
-    include_str!("../../../../specs/assets/shadow-160-extract-prompt.md");
+/// The extraction prompt template compiled in from the crate-internal
+/// markdown asset (byte-identical copy of the reviewed finalization asset
+/// `specs/assets/shadow-160-extract-prompt.md`; the asset/copy equality
+/// guard pins the two together — the same two-copy discipline the 158
+/// baseline uses).
+pub const EXTRACT_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/memory-extract.md");
 
 /// The three template markers the assembler fills: the analysis-window
 /// message count, the absolute store directory, and the topic manifest.
@@ -55,11 +56,9 @@ const MARKER_N: &str = "{{N}}";
 const MARKER_MEMORY_DIR: &str = "{{MEMORY_DIR}}";
 const MARKER_MANIFEST: &str = "{{MANIFEST}}";
 
-/// First-line header of the `<memory>` layer: the absolute store directory
-/// the index's relative links resolve against (the read tool resolves
-/// relative paths against the project cwd — without this line the links are
-/// unreachable).
-const MEMORY_DIR_HEADER: &str = "Memory directory: ";
+// The `<memory>` layer directory header now lives in the prompt texts
+// single source (contract 160).
+use crate::prompt::texts::MEMORY_DIR_HEADER;
 
 /// Renders the `<memory>` prompt layer from the store (contract 160): first
 /// line the absolute store directory, then the `MEMORY.md` index verbatim —

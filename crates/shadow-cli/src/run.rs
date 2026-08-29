@@ -5176,8 +5176,10 @@ mod tests {
         );
         let prompt = agent.context_manager().system_prompt().expect("prompt set");
         assert!(
-            prompt.contains("<available_skills>\n- alpha: Alpha skill for testing\n- beta: Beta skill for testing\n"),
-            "both skills listed in discovery order: {prompt}"
+            prompt.contains(
+                "<available_skills>\nThe following skills provide specialized instructions for specific tasks.\n- alpha: Alpha skill for testing\n- beta: Beta skill for testing\n"
+            ),
+            "intro line then both skills listed in discovery order: {prompt}"
         );
         let skills_pos = prompt.find("<available_skills>").expect("skills marker");
         let memory_pos = prompt.find("MEMORY-INDEX-LINE").expect("memory layer");

@@ -37,8 +37,11 @@ todo.json 平滑迁移、并以尾部追加通道实现回合级提醒（与 172
 <!-- lint-ack: observable-decision-coverage — 由旧格式迁移场景覆盖 -->
 - 提醒机制（CC 同构移植）：回合边界检查——todo 列表非空（含至少一条
   非 completed）且距上次 todo 工具触达超过 `TODO_REMINDER_AFTER_TURNS = 3`
-  个回合时，对话尾部追加一条 user 位系统提醒消息：首句「todo 工具最近
-  未使用，若在推进多步任务可用 todo 更新进度」+ 当前列表渲染（每条
+  个回合时，对话尾部追加一条 user 位系统提醒消息：CC messages.ts:3750
+  原文提醒首句（工具名适配 shadow 的 todo 工具）「The todo tool hasn't
+  been used recently. If you're working on tasks that would benefit from
+  tracking progress, consider using the todo tool to track progress. ...」
+  + CC messages.ts:3752 原文列表引导句 + 当前列表渲染（每条
   `- [status] content`）；触达计数在任何 todo 动作后归零；提醒每回合
   至多一条
 <!-- lint-ack: observable-decision-coverage — 由提醒触发与抑制场景覆盖 -->

@@ -573,10 +573,14 @@ async fn test_memory_index_injected_into_system_prompt() {
 
 #[test]
 fn test_extract_prompt_asset_matches_compiled_structural() {
-    // Asset guard: the tracked extraction prompt and the compiled copy are
+    // Asset guard (the 158 two-copy discipline): the reviewed finalization
+    // asset in specs/assets and the crate-internal compiled copy are
     // byte-identical, and the asset carries all three template markers
     // (assembly fills N / MEMORY_DIR / MANIFEST — a drifted asset would
-    // silently ship unfilled or missing slots).
+    // silently ship unfilled or missing slots). The comparison is routed
+    // through the compiled constant — comparing the spec asset against the
+    // crate file directly would re-read the very file include_str! compiled
+    // in and degenerate into a tautology.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let asset_path = manifest_dir.join("../../specs/assets/shadow-160-extract-prompt.md");
     let Ok(asset) = std::fs::read_to_string(&asset_path) else {

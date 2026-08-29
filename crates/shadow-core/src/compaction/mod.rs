@@ -56,13 +56,10 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// message beyond which stale turn tails are dropped.
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
 
-/// The leading sentence a rebuilt summary message opens with (contract 173):
-/// the claude-code `prompt.ts` / codex `summary_prefix.md` same-shape lead,
-/// localized. It sits between the `[compacted session summary]` marker line
-/// and the summary body so the model knows the conversation continues from a
-/// compacted earlier part instead of reading an orphan user text.
-pub const SUMMARY_LEAD_SENTENCE: &str =
-    "本会话延续自先前因上下文耗尽而压缩的对话，以下摘要覆盖先前部分：";
+// The summary lead sentence now lives in the prompt texts single source
+// (contract 173); re-exported below so existing consumers keep the symbol.
+
+pub use crate::prompt::texts::SUMMARY_LEAD_SENTENCE;
 
 /// Errors surfaced by the compaction runtime.
 #[derive(Debug, Error)]
@@ -602,7 +599,7 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 fn summary_message(summary: &str) -> ChatMessage {
     ChatMessage::text(
         "user",
-        format!("[compacted session summary]\n{SUMMARY_LEAD_SENTENCE}{summary}"),
+        format!("[compacted session summary]\n{SUMMARY_LEAD_SENTENCE}\n\n{summary}"),
     )
 }
 

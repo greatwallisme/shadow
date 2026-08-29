@@ -111,8 +111,9 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 
 ### 允许修改
 - crates/shadow-core/src/**
-- crates/shadow-core/src/prompt/baseline.md 与 specs/assets/shadow-158-baseline.md
-  （两份须字节一致，守卫场景钉死）
+- crates/shadow-core/src/prompt/assets/baseline.md 与 specs/assets/shadow-158-baseline.md
+  （两份须字节一致，守卫场景钉死；crate 副本集中置于 prompt/assets/，
+  与 160 抽取提示词副本同目录——prompt 资产集中管理）
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/interactive.rs（仅装配时序相关行；时序守卫扫描对象）

@@ -1572,7 +1572,7 @@ fn test_previous_summary_excluded_from_keep_region() {
     // one, duplicating up to a full SUMMARY_CAP of stale content.
     let prior_summary = ChatMessage::text(
         "user",
-        "[compacted session summary]\n本会话延续自先前因上下文耗尽而压缩的对话，以下摘要覆盖先前部分：old body",
+        "[compacted session summary]\nThis session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nold body",
     );
     let recent = ChatMessage::text("user", "recent question after the last compaction");
     let store = vec![

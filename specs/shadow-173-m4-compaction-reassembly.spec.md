@@ -24,9 +24,11 @@ prompt-mechanisms-comparison.md §3/§5 取证）：①shadow 压缩摘要落在
 
 - 摘要角色定案：`[compacted session summary]` 从 system 消息改为 user
   消息（rebuild 输出首个 role=user）；引导语前缀移植两家同型语义——
-  摘要正文前带一句「本会话延续自先前因上下文耗尽而压缩的对话，以下摘要
-  覆盖先前部分」（CC prompt.ts:345 / codex summary_prefix.md 同构中文化），
-  后随既有摘要正文；消息首行保留 `[compacted session summary]` 标记以维持
+  摘要正文前带 CC 原文引导语「This session is being continued from a
+  previous conversation that ran out of context. The summary below covers
+  the earlier portion of the conversation.」（CC prompt.ts:345 逐字引用，
+  codex summary_prefix.md 同位对应；模型可见文案统一英文承载），空行
+  分隔后随既有摘要正文；消息首行保留 `[compacted session summary]` 标记以维持
   审计/测试可识别面；`[file state]` 消息维持 system 角色不变但落位重建输出
   首条 leading 位（内部记账非对话内容，且必须留在 leading system 连续段内——
   anthropic map_messages 只映射 leading system 进 system blocks）
@@ -138,8 +140,8 @@ Contents of <path>:` 开头且 `</system-reminder>` 结尾的消息才排除，
     过滤: test_compact_summary_leading_sentence
     层级: 单元
   当 检查摘要消息正文
-  那么 标记行 `[compacted session summary]` 之后紧跟引导语「本会话延续自
-  先前因上下文耗尽而压缩的对话」（两家参考同构语义中文化）、摘要正文随后
+  那么 标记行 `[compacted session summary]` 之后紧跟 CC 原文引导语「This
+  session is being continued from a previous conversation」、摘要正文随后
 
 场景: file state 维持 system 位
   测试:

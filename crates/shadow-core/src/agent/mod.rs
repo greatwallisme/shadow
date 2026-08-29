@@ -21,14 +21,13 @@ use thiserror::Error;
 
 use crate::context::{ContextManager, MessageStore};
 use crate::diagnostics::{CacheDiagnostics, PrefixFingerprint, TurnUsage};
+use crate::prompt::texts::TODO_REMINDER_LEAD_SENTENCE;
 use crate::tooling::TodoItem;
 use crate::tooling::TodoTool;
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
 
-/// The reminder's first sentence (contract 174): names WHY the list reappears,
-/// so the model reads the tail message as a nudge, not user content.
-const TODO_REMINDER_LEAD_SENTENCE: &str =
-    "todo 工具最近未使用，若在推进多步任务可用 todo 更新进度。当前列表：";
+// The reminder's lead sentence (contract 174) lives in the prompt texts
+// single source; imported above.
 
 /// The single hook dispatch anchor's event mapping (contract 163). An
 /// emission point maps its protocol event to the lifecycle-hook event it
@@ -1543,8 +1542,10 @@ impl AgentLoop {
     /// text message re-establishing role alternation when a prune leaves two
     /// user turns adjacent. Plain text (no tool calls) so every adapter
     /// serializes it as a legal assistant turn — the same shape contract 099
-    /// uses for its failure message.
-    const ALTERNATION_GAP_FILLER: &str = "[assistant] (interrupted turn)";
+    /// uses for its failure message. The wording carries codex's
+    /// `TurnAborted::INTERRUPTED_GUIDANCE` semantics (turn_aborted.rs:9) so
+    /// the model reads real context, not an opaque label.
+    const ALTERNATION_GAP_FILLER: &str = "(The previous turn was interrupted on purpose; its tool calls may have partially executed.)";
 
     /// Re-establishes role alternation after the orphan prune (contract 112):
     /// a timeout-dropped tool segment can leave the store ending
@@ -2356,10 +2357,11 @@ impl AgentLoop {
             return;
         }
         let body = format!(
-            "{open}{heading}{lead}\n{list}{close}",
+            "{open}{heading}{lead}\n\n{list_lead_in}\n\n{list}{close}",
             open = shadow_instructions::REMINDER_OPEN,
             heading = "todo:\n\n",
             lead = TODO_REMINDER_LEAD_SENTENCE,
+            list_lead_in = crate::prompt::texts::TODO_LIST_LEAD_IN,
             list = TodoTool::render_list(items),
             close = shadow_instructions::REMINDER_CLOSE
         );
@@ -5780,7 +5782,7 @@ mod tests {
             reminders[0]
                 .content
                 .as_deref()
-                .is_some_and(|c| c.contains("todo 工具最近未使用")),
+                .is_some_and(|c| c.contains("The todo tool hasn't been used recently")),
             "the lead sentence names why the list reappears (contract 174)"
         );
         assert_eq!(reminders[0].role, "user", "tail channel rides user role");

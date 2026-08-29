@@ -1,0 +1,279 @@
+//! Single source for the fixed model-facing text snippets scattered across
+//! shadow-core (the centralization contract: every constant prompt fragment
+//! that enters the model context lives HERE, not next to its consumer).
+//!
+//! Two asset classes live under `prompt/`:
+//!
+//! - `assets/*.md` — the two full markdown prompts (the 158 baseline and
+//!   the 160 memory-extraction template), each a byte-identical crate
+//!   copy of its reviewed specs/assets finalization asset, pinned by the
+//!   asset/copy equality guards.
+//! - this module — the short inline snippets (lead sentences, guidance
+//!   lines, headers, truncation notes) previously defined ad hoc in
+//!   `agent`, `compaction`, `memory`, and `prompt/mod` itself.
+//!
+//! Byte stability is the rule: moving a snippet here changes WHERE it is
+//! defined, never WHAT it says — each consumer's spec pins the text, and
+//! the guard tests match the literals.
+//!
+//! The `<system-reminder>` wrapper is deliberately NOT here: it already
+//! has a correct cross-crate single source in `shadow-instructions`
+//! (a layer BELOW core — re-exporting it here would add a forwarding
+//! seam, not remove one).
+
+/// The task-list reminder's lead sentence (contract 174): the claude-code
+/// `messages.ts:3750` reminder-attachment wording verbatim (the tool name
+/// adapted to shadow's task-list tool), naming WHY the list reappears so
+/// the model reads the tail message as a nudge, not user content.
+pub const TODO_REMINDER_LEAD_SENTENCE: &str = "The todo tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the todo tool to track progress. Also consider cleaning up the todo list if it has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - please ignore if not applicable. Make sure that you NEVER mention this reminder to the user";
+
+/// The lead-in naming the list that follows the task-list reminder
+/// (contract 174): the claude-code `messages.ts:3752` wording verbatim
+/// (the tool name adapted), bridging the reminder sentence and the
+/// rendered entries.
+pub const TODO_LIST_LEAD_IN: &str = "Here are the existing contents of your todo list:";
+
+/// The leading sentence a rebuilt summary message opens with (contract
+/// 173): the claude-code `prompt.ts:345` compaction summary lead verbatim
+/// (the codex `summary_prefix.md` same-shape counterpart). It sits between
+/// the `[compacted session summary]` marker line and the summary body so
+/// the model knows the conversation continues from a compacted earlier
+/// part instead of reading an orphan user text.
+pub const SUMMARY_LEAD_SENTENCE: &str = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
+
+/// First-line header of the `<memory>` layer (contract 160): the absolute
+/// store directory the index's relative links resolve against (the read
+/// tool resolves relative paths against the project cwd — without this
+/// line the links are unreachable).
+pub const MEMORY_DIR_HEADER: &str = "Memory directory: ";
+
+/// The intro sentence opening the skills layer (contract 171): pi's
+/// `skills.ts:341` header line verbatim, so the model reads the listing as
+/// a capability catalogue rather than unexplained lines.
+pub const SKILLS_LAYER_INTRO: &str =
+    "The following skills provide specialized instructions for specific tasks.";
+
+/// The note appended when the skill listing is cut at the cap.
+pub const SKILL_LISTING_TRUNCATION_NOTE: &str = "[skills listing truncated]";
+
+/// Consumption guidance line 1: how the model loads a matching skill
+/// (pi's wording, skills.ts:342).
+pub const SKILL_GUIDANCE_READ: &str =
+    "Use the read tool to load a skill's SKILL.md when the task matches its description.";
+
+/// Consumption guidance line 2: how paths referenced inside a SKILL.md
+/// resolve (pi's wording, skills.ts:343).
+pub const SKILL_GUIDANCE_PATHS: &str = "Resolve relative paths inside a SKILL.md against the skill's directory (the parent directory of SKILL.md) and use that absolute path in tool commands.";
+
+/// The guidance appended to the agents listing (contract 164 review fix
+/// F1): the claude-code `AgentTool/prompt.ts` dispatch wording, adapted to
+/// shadow's tool name and envelope (the request shape stays the spec's
+/// three-source-same `{"agent": ..., "prompt": ...}` form).
+pub const AGENTS_GUIDANCE_INVOKE: &str = "When using the task tool, specify the agent parameter to select which agent to use: {\"agent\": \"<name>\", \"prompt\": \"<the task>\"}. If omitted, the general-purpose agent is used.";
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// File-level exemptions: files whose CJK literals are NOT model-visible
+    /// prompt text. Every entry carries its reason (the 072 allowlist
+    /// discipline — the exemption list is audited and size-pinned by its
+    /// own guard below).
+    const CJK_EXEMPT_FILES: &[(&str, &str)] = &[
+        // The generated shadow.toml sample: operator-facing config docs
+        // (comments inside the raw string), never sent to the model.
+        (
+            "shadow-cli/src/lib.rs",
+            "SAMPLE_CONFIG operator config-doc comments, not model-visible",
+        ),
+        // Contract-131 one-shot human-review preview scenes (terminal ASCII
+        // frames rendered by TestBackend; preview_report has no production
+        // caller and nothing there reaches the model context).
+        (
+            "shadow-tui/src/render/mod.rs",
+            "131 human-review preview scenes, not model-visible",
+        ),
+    ];
+
+    /// True when the byte contains a CJK Unified Ideograph (U+4E00..=U+9FFF).
+    /// Char-level scan on the UTF-8 text via `chars()` — no byte-range
+    /// heuristics that misfire on multi-byte sequences.
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    /// Production (non-test) source of one crate: every `.rs` under `src/`
+    /// EXCEPT whole-file test modules (`tests.rs` — the workspace's
+    /// `#[cfg(test)] mod tests;` convention), truncated at its first
+    /// line-level `#[cfg(test)]`.
+    fn production_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                production_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                if path.file_name().is_some_and(|n| n == "tests.rs") {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let production = source
+                    .split("\n#[cfg(test)]")
+                    .next()
+                    .unwrap_or(&source)
+                    .to_owned();
+                out.push((path, production));
+            }
+        }
+    }
+
+    /// The single string-literal extraction: one line, inside double quotes,
+    /// not a comment. A line containing CJK anywhere else (identifier-shaped
+    /// doc prose in tests is excluded by the production split; comments are
+    /// filtered here) is not a prompt-text hit.
+    fn cjk_string_literals(production: &str) -> Vec<String> {
+        let mut hits = Vec::new();
+        for line in production.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            // Extract every double-quoted span on the line; CJK inside one
+            // is a model-visible CJK literal.
+            let bytes: Vec<char> = trimmed.chars().collect();
+            let mut in_string = false;
+            let mut current = String::new();
+            for ch in bytes {
+                match ch {
+                    '"' => {
+                        if in_string && has_cjk(&current) {
+                            hits.push(current.clone());
+                        }
+                        in_string = !in_string;
+                        current.clear();
+                    }
+                    _ => {
+                        if in_string {
+                            current.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn test_no_cjk_in_model_visible_text_structural() {
+        // Structural guard (user's hard rule: model-visible prompt text is
+        // English-only): no CJK inside any double-quoted string literal in
+        // production sources across the workspace. Exempted files are the
+        // audited entries of CJK_EXEMPT_FILES (operator docs / human-review
+        // scenes — surfaces that never reach the model context).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+        let Some(root) = root else {
+            panic!("workspace root resolvable from shadow-core manifest");
+        };
+        let mut violations: Vec<String> = Vec::new();
+        let Ok(crates_dir) = std::fs::read_dir(root.join("crates")) else {
+            panic!("crates dir readable");
+        };
+        for crate_dir in crates_dir.flatten() {
+            let src = crate_dir.path().join("src");
+            if !src.is_dir() {
+                continue;
+            }
+            let mut sources = Vec::new();
+            production_sources(&src, &mut sources);
+            for (path, production) in sources {
+                let relative = path
+                    .strip_prefix(root.join("crates"))
+                    .map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
+                if CJK_EXEMPT_FILES
+                    .iter()
+                    .any(|(exempt, _)| relative == *exempt)
+                {
+                    continue;
+                }
+                for hit in cjk_string_literals(&production) {
+                    violations.push(format!("{}: {hit}", path.display()));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "CJK found in model-visible production string literals:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_cjk_exempt_files_still_exist_and_pin_count() {
+        // Self-guard: every exemption points at a real file (a stale entry
+        // silently widens the guard's blind spot), every entry carries a
+        // real reason, and the count is pinned so a silent addition trips a
+        // visible change (the 072 allowlist discipline).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+        let Some(root) = root else {
+            panic!("workspace root resolvable");
+        };
+        for (exempt, reason) in CJK_EXEMPT_FILES {
+            assert!(
+                root.join("crates").join(exempt).exists(),
+                "exempt file {exempt} exists"
+            );
+            assert!(
+                reason.len() > 20,
+                "exemption {exempt} carries an explicit reason"
+            );
+        }
+        assert_eq!(
+            CJK_EXEMPT_FILES.len(),
+            2,
+            "exemption count changed — update this pin together with the new entry's reason"
+        );
+    }
+
+    #[test]
+    fn test_cjk_guard_detects_violations() {
+        // The guard has teeth: a synthetic CJK string literal is flagged,
+        // a plain literal passes, and a CJK COMMENT is not a hit (comments
+        // are skipped — the rule binds model-visible text, not prose).
+        assert!(
+            !cjk_string_literals("const X: &str = \"中文提示词\";").is_empty(),
+            "a CJK string literal is flagged"
+        );
+        assert!(
+            cjk_string_literals("const X: &str = \"plain\";").is_empty(),
+            "plain literals pass"
+        );
+        assert!(
+            cjk_string_literals("// 中文注释不出模型").is_empty(),
+            "comments are not model-visible text"
+        );
+    }
+
+    #[test]
+    fn test_texts_are_english_only() {
+        // Every constant in this module is English-only model-facing text.
+        use super::*;
+        for (name, text) in [
+            ("TODO_REMINDER_LEAD_SENTENCE", TODO_REMINDER_LEAD_SENTENCE),
+            ("SUMMARY_LEAD_SENTENCE", SUMMARY_LEAD_SENTENCE),
+            ("MEMORY_DIR_HEADER", MEMORY_DIR_HEADER),
+            (
+                "SKILL_LISTING_TRUNCATION_NOTE",
+                SKILL_LISTING_TRUNCATION_NOTE,
+            ),
+            ("SKILL_GUIDANCE_READ", SKILL_GUIDANCE_READ),
+            ("SKILL_GUIDANCE_PATHS", SKILL_GUIDANCE_PATHS),
+            ("AGENTS_GUIDANCE_INVOKE", AGENTS_GUIDANCE_INVOKE),
+        ] {
+            assert!(!has_cjk(text), "{name} is English-only");
+        }
+    }
+}

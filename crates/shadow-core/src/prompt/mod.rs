@@ -33,10 +33,14 @@
 
 use chrono::NaiveDate;
 
+/// Single source for the fixed model-facing text snippets centralized from
+/// across shadow-core (consumers import from `prompt::texts`).
+pub mod texts;
+
 /// The compiled-in baseline markdown (byte-identical copy of
 /// `specs/assets/shadow-158-baseline.md`; the asset/compiled-copy equality
 /// guard pins the two together).
-const BASELINE_MD: &str = include_str!("baseline.md");
+const BASELINE_MD: &str = include_str!("assets/baseline.md");
 
 /// The standalone `{{TOOLS}}` marker line the baseline's tools section uses.
 const TOOLS_MARKER: &str = "{{TOOLS}}";
@@ -54,22 +58,12 @@ const ELLIPSIS: &str = "…";
 /// budget, sized once instead of scaled per window in v1 (contract 171).
 const MAX_SKILL_LISTING_LINES: usize = 50;
 
-/// The note appended when the skill listing is cut at the cap.
-const SKILL_LISTING_TRUNCATION_NOTE: &str = "[skills listing truncated]";
-
-/// Consumption guidance line 1: how the model loads a matching skill
-/// (pi's wording, skills.ts:342).
-const SKILL_GUIDANCE_READ: &str =
-    "Use the read tool to load a skill's SKILL.md when the task matches its description.";
-
-/// Consumption guidance line 2: how paths referenced inside a SKILL.md
-/// resolve (pi's wording, skills.ts:343).
-const SKILL_GUIDANCE_PATHS: &str = "Resolve relative paths inside a SKILL.md against the skill's directory (the parent directory of SKILL.md) and use that absolute path in tool commands.";
-
-/// The task-invocation guidance appended to the agents listing (contract
-/// 164 review fix F1): names the tool and the exact request shape, so the
-/// model can dispatch a listed agent without guessing the envelope.
-const AGENTS_GUIDANCE_INVOKE: &str = "Dispatch one of these agents with the task tool, passing {\"agent\": \"<name>\", \"prompt\": \"<the task>\"} as the prompt argument.";
+// The truncation note and the skills/agents guidance lines now live in the
+// texts single source (contracts 171/164); imported from there.
+use texts::{
+    AGENTS_GUIDANCE_INVOKE, SKILL_GUIDANCE_PATHS, SKILL_GUIDANCE_READ,
+    SKILL_LISTING_TRUNCATION_NOTE, SKILLS_LAYER_INTRO,
+};
 
 /// Which baseline text the composer expands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +315,8 @@ pub fn skill_listing_layer(skills: &[(&str, &str)]) -> String {
         return String::new();
     }
     let mut out = String::new();
+    out.push_str(SKILLS_LAYER_INTRO);
+    out.push('\n');
     for (name, description) in &skills[..skills.len().min(MAX_SKILL_LISTING_LINES)] {
         out.push_str("- ");
         out.push_str(&neutralize_angle_brackets(name));
@@ -890,7 +886,7 @@ mod tests {
         // contract's five-part structure requires.
         let module_source = include_str!("mod.rs");
         assert!(
-            module_source.contains("include_str!(\"baseline.md\")"),
+            module_source.contains("include_str!(\"assets/baseline.md\")"),
             "baseline loads via include_str! of the markdown asset"
         );
         let baseline = baseline_text();
