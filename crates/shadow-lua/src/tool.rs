@@ -109,12 +109,23 @@ fn lua_tool_error(tool: &str, error: &SandboxError) -> ToolError {
 }
 
 /// Loads every `*.lua` tool script in `dir` and registers its declared tools
-/// into `registry` (contract 164). Each script runs in its OWN sandbox rooted
-/// at the script's own directory — one script's registrations (and its file /
-/// process reach through the stdlib) can never observe another's — at the
-/// caller-chosen [`SandboxTier`]. A script that fails to build, execute or
-/// produce a readable registration is skipped with a diagnostic naming the
-/// file; the remaining scripts and the session are unaffected.
+/// into `registry` (contract 164). Each script runs in its OWN VM (one
+/// sandbox per script, so registrations never collide) rooted at the shared
+/// script directory, at the caller-chosen [`SandboxTier`]. The directory is
+/// a TRUSTED-PROJECT face (the caller gates on project trust), so scripts
+/// share one filesystem root: any script can read or rewrite its siblings
+/// through `shadow.fs` — same trust tier as the directory itself, the same
+/// assumption an AGENTS.md chain makes. A script that fails to build,
+/// execute or produce a readable registration is skipped with a diagnostic
+/// naming the file; the remaining scripts and the session are unaffected.
+///
+/// `shadow.terminal.write` is diverted into a host-side buffer (contract
+/// 164 review fix F3): script text never reaches the process stdout, which
+/// may be a protocol face or a TUI screen; collected text is surfaced as a
+/// per-script diagnostic instead. Hooks and slash commands a script
+/// registers are stored by the sandbox but have no consumer in the tools
+/// channel — their presence is named in a diagnostic (review fix F9), never
+/// silently dropped.
 ///
 /// Returns per-script diagnostics (empty when every script loaded cleanly);
 /// the caller surfaces them as startup warnings.
@@ -139,7 +150,12 @@ pub fn register_user_tools(
             || std::path::PathBuf::from("."),
             std::path::Path::to_path_buf,
         );
-        let sandbox = match LuaSandbox::new(tier, root, limits.clone()) {
+        let sandbox = match LuaSandbox::with_terminal_sink(
+            tier,
+            root,
+            limits.clone(),
+            crate::sandbox::TerminalSink::Collected,
+        ) {
             Ok(sandbox) => sandbox,
             Err(error) => {
                 warnings.push(format!(
@@ -160,7 +176,28 @@ pub fn register_user_tools(
             warnings.push(format!("{}: {error}", script.display()));
             continue;
         }
-        let tools = sandbox.take_registrations().tools;
+        // Terminal writes during load are surfaced as diagnostics, never raw
+        // stdout bytes (contract 164 review fix F3 — the session stdout may
+        // be a protocol face or a TUI alternate screen).
+        let terminal_text = sandbox.take_terminal_text();
+        if !terminal_text.is_empty() {
+            warnings.push(format!(
+                "{}: script wrote to shadow.terminal during load: {}",
+                script.display(),
+                terminal_text.trim_end()
+            ));
+        }
+        let registrations = sandbox.take_registrations();
+        if !registrations.hooks.is_empty() || !registrations.commands.is_empty() {
+            warnings.push(format!(
+                "{}: {} hook(s) and {} command(s) registered but ignored — the tools channel \
+                 consumes shadow.register_tool only",
+                script.display(),
+                registrations.hooks.len(),
+                registrations.commands.len()
+            ));
+        }
+        let tools = registrations.tools;
         if tools.is_empty() {
             warnings.push(format!(
                 "{}: no tool registered (scripts must call shadow.register_tool)",

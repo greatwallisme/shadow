@@ -158,6 +158,7 @@ impl AgentHarness {
             project_context: "",
             memory: "",
             skills: "",
+            agents: "",
             cwd: &cwd,
             date: agent.context_manager().current_date().date_naive(),
         };

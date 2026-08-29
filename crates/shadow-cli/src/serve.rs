@@ -107,8 +107,13 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as the other
     // entries; `cwd` is cloned into the context below, so it stays live).
-    let (custom_specs, agent_warnings) =
-        crate::run::discover_agent_specs(&cwd, crate::run::global_agents_dir());
+    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
+        &cwd,
+        crate::run::global_agents_dir(),
+        config
+            .as_ref()
+            .is_some_and(shadow_config::Config::project_trusted),
+    );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     let sandbox = crate::sandbox_gate(config.as_ref()).await?;
     let mode = config
@@ -131,7 +136,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;
-    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)?;
+    crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await?;
     let registry = Arc::new(registry);
     // Limits resolve BEFORE wiring: the boundary set travels into the
     // subagent runtime at construction, so children inherit what the parent

@@ -66,6 +66,11 @@ const SKILL_GUIDANCE_READ: &str =
 /// resolve (pi's wording, skills.ts:343).
 const SKILL_GUIDANCE_PATHS: &str = "Resolve relative paths inside a SKILL.md against the skill's directory (the parent directory of SKILL.md) and use that absolute path in tool commands.";
 
+/// The task-invocation guidance appended to the agents listing (contract
+/// 164 review fix F1): names the tool and the exact request shape, so the
+/// model can dispatch a listed agent without guessing the envelope.
+const AGENTS_GUIDANCE_INVOKE: &str = "Dispatch one of these agents with the task tool, passing {\"agent\": \"<name>\", \"prompt\": \"<the task>\"} as the prompt argument.";
+
 /// Which baseline text the composer expands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineSource {
@@ -101,6 +106,10 @@ pub struct PromptLayers<'a> {
     pub memory: &'a str,
     /// The skills listing injection (contract 171's reserved parameter).
     pub skills: &'a str,
+    /// The agents listing injection (contract 164 review fix F1's reserved
+    /// parameter): the spawnable subagent catalogue. Empty when no custom
+    /// agents exist — the built-in default needs no advertisement.
+    pub agents: &'a str,
     /// The session's working directory (environment tail line 1).
     pub cwd: &'a str,
     /// The session-frozen date (environment tail line 2). Date granularity
@@ -181,11 +190,12 @@ pub fn compose_system_prompt(
 
     // Content layers in fixed order; each empty layer is omitted together
     // with its markers.
-    let marked: [(&str, &str); 4] = [
+    let marked: [(&str, &str); 5] = [
         ("user-instructions", layers.user_instructions),
         ("project-context", layers.project_context),
         ("memory", layers.memory),
         ("available_skills", layers.skills),
+        ("available_agents", layers.agents),
     ];
     for (tag, content) in marked {
         if content.is_empty() {
@@ -329,6 +339,37 @@ pub fn skill_listing_layer(skills: &[(&str, &str)]) -> String {
     out
 }
 
+/// Renders the agents listing layer (contract 164 review fix F1): one
+/// `- {name}: {description}` line per spawnable subagent, followed by the
+/// task-invocation guidance line. An empty input yields an empty layer —
+/// with no custom agents the built-in default needs no advertisement.
+/// The caller passes pre-resolved `(name, description)` pairs (discovery
+/// and collision filtering live with the CLI assembly); the renderer stays
+/// dependency-free like the rest of the composer and never assembles a
+/// tag-looking sequence (the same fullwidth neutralization as the skills
+/// layer).
+#[must_use]
+pub fn agents_listing_layer(agents: &[(&str, &str)]) -> String {
+    if agents.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (name, description) in &agents[..agents.len().min(MAX_SKILL_LISTING_LINES)] {
+        out.push_str("- ");
+        out.push_str(&neutralize_angle_brackets(name));
+        out.push_str(": ");
+        out.push_str(&neutralize_angle_brackets(description));
+        out.push('\n');
+    }
+    if agents.len() > MAX_SKILL_LISTING_LINES {
+        out.push_str(SKILL_LISTING_TRUNCATION_NOTE);
+        out.push('\n');
+    }
+    out.push_str(AGENTS_GUIDANCE_INVOKE);
+    out.push('\n');
+    out
+}
+
 /// Replaces ASCII angle brackets with their fullwidth lookalikes so
 /// listing text can never assemble a tag-looking sequence inside the
 /// prompt. Only these two characters are rewritten; everything else rides
@@ -352,6 +393,7 @@ mod tests {
             project_context: "",
             memory: "",
             skills: "",
+            agents: "",
             cwd: "/tmp/proj",
             date: NaiveDate::from_ymd_opt(2026, 8, 26).expect("valid date"),
         }
@@ -710,6 +752,47 @@ mod tests {
             !prompt.contains(SKILL_GUIDANCE_READ),
             "no orphan guidance lines"
         );
+    }
+
+    #[test]
+    fn test_agents_listing_layer_lists_specs_with_guidance() {
+        // Contract 164 review fix F1: the agents listing renders one line per
+        // spawnable agent plus the task-invocation guidance; empty input
+        // yields an empty layer; angle brackets are neutralized.
+        let layer = super::agents_listing_layer(&[
+            ("deploy-check", "Verifies deploys"),
+            ("evil<script>", "with tags"),
+        ]);
+        assert!(
+            layer.contains("- deploy-check: Verifies deploys"),
+            "{layer}"
+        );
+        assert!(layer.contains("- evil＜script＞: with tags"), "{layer}");
+        assert!(
+            layer.contains("task tool") && layer.contains("\"agent\""),
+            "guidance names the dispatch envelope: {layer}"
+        );
+        assert_eq!(super::agents_listing_layer(&[]), "");
+    }
+
+    #[test]
+    fn test_compose_includes_available_agents_layer() {
+        // F1: the composed prompt carries the agents layer between the
+        // skills layer and the environment tail, omitted when empty.
+        let mut layers = test_layers();
+        layers.agents = "default: the general agent\n";
+        let tools = test_tools();
+        let prompt =
+            compose_system_prompt(BaselineSource::Bundled, &layers, &tools).expect("composes");
+        assert!(
+            prompt.contains("<available_agents>\ndefault: the general agent\n"),
+            "{prompt}"
+        );
+        let mut empty = test_layers();
+        empty.agents = "";
+        let bare =
+            compose_system_prompt(BaselineSource::Bundled, &empty, &tools).expect("composes");
+        assert!(!bare.contains("available_agents"), "{bare}");
     }
 
     #[test]

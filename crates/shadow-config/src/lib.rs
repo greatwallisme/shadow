@@ -1663,12 +1663,15 @@ fn resolve_mcp_connect_timeout(name: &str, value: &toml::Value) -> Result<u64, S
 /// Resolves the `[flags]` section into runtime overrides for the built-in
 /// flag catalogue (contract 164). Each boolean key sets the same-named
 /// catalogue flag's initial runtime value; nothing declared means every
-/// flag keeps its compiled-in default.
+/// flag keeps its compiled-in default. Boolean-STRING values are accepted
+/// through the crate-wide `parse_bool` convention (the same discipline
+/// `validate_types` applies to `sandbox.enabled`).
 ///
 /// # Errors
 ///
 /// Returns a diagnostic naming the offending key when a `[flags]` entry is
-/// not a boolean or names no flag in the built-in catalogue.
+/// not boolean-shaped or names no flag in the built-in catalogue (the
+/// catalogue is also printed verbatim by `shadow config`).
 pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>, String> {
     let Some(config) = config else {
         return Ok(Vec::new());
@@ -1678,14 +1681,24 @@ pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>,
     };
     let mut overrides = Vec::with_capacity(flags.len());
     for (name, value) in flags {
-        let Some(enabled) = value.as_bool() else {
-            return Err(format!(
-                "flags.{name}: the value must be a boolean (true or false)"
-            ));
+        let enabled = match value {
+            toml::Value::Boolean(enabled) => *enabled,
+            toml::Value::String(text) => parse_bool(text).ok_or_else(|| {
+                format!("flags.{name}: the value must be a boolean (true or false)")
+            })?,
+            _ => {
+                return Err(format!(
+                    "flags.{name}: the value must be a boolean (true or false)"
+                ));
+            }
         };
         if shadow_flags::FlagRegistry::builtin().get(name).is_none() {
+            let catalogue = shadow_flags::FlagRegistry::builtin()
+                .names()
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "flags.{name}: unknown feature flag (see `/experimental` for the catalogue)"
+                "flags.{name}: unknown feature flag (the built-in catalogue is: {catalogue})"
             ));
         }
         overrides.push((name.to_owned(), enabled));
@@ -1694,9 +1707,10 @@ pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>,
 }
 
 /// The single read of the `[lua] enabled` switch (contract 164): a boolean
-/// (or boolean-string) value, `false` when absent. Lua tool scripts are an
-/// executable-content face, so the switch lives behind the same trust gate
-/// as every other project-supplied executable declaration.
+/// (or boolean-string, the crate-wide `parse_bool` convention) value,
+/// `false` when absent. Lua tool scripts are an executable-content face, so
+/// the switch lives behind the same trust gate as every other
+/// project-supplied executable declaration.
 ///
 /// # Errors
 ///
@@ -1706,7 +1720,10 @@ pub fn lua_enabled_from_config(config: Option<&Config>) -> Result<bool, String> 
         return Ok(false);
     };
     match config.get("lua.enabled") {
-        None | Some(toml::Value::Boolean(_)) => Ok(config.get_bool("lua.enabled").unwrap_or(false)),
+        None => Ok(false),
+        Some(toml::Value::Boolean(enabled)) => Ok(*enabled),
+        Some(toml::Value::String(text)) => parse_bool(text)
+            .ok_or_else(|| "lua.enabled: the value must be a boolean (true or false)".to_owned()),
         Some(other) => Err(format!(
             "lua.enabled: the value must be a boolean (found {other})"
         )),
@@ -3539,10 +3556,23 @@ mod tests {
             .load()
             .expect("loads");
         let error = super::flags_from_config(Some(&config)).expect_err("unknown flag fails");
-        assert!(error.contains("flags.nosuchflag"), "{error}");
+        assert!(
+            error.contains("flags.nosuchflag") && error.contains("experimental_lua"),
+            "the error names the key AND the catalogue (164 review fix F7): {error}"
+        );
 
+        // Boolean STRINGS ride the crate-wide parse_bool convention (164
+        // review fix F5): "yes" parses to true; a non-boolean shape still
+        // fails with the key named.
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[flags]\nexperimental_lua = \"yes\"\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let overrides = super::flags_from_config(Some(&config)).expect("string boolean parses");
+        assert_eq!(overrides, vec![("experimental_lua".to_owned(), true)]);
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[flags]\nexperimental_lua = 3\n").expect("toml"))
             .load()
             .expect("loads");
         let error = super::flags_from_config(Some(&config)).expect_err("non-boolean fails");
@@ -3562,6 +3592,22 @@ mod tests {
             .load()
             .expect("loads");
         assert!(super::lua_enabled_from_config(Some(&config)).expect("resolves"));
+
+        // Boolean STRINGS ride the crate-wide parse_bool convention (164
+        // review fix F5): "true" parses; a non-boolean-string shape fails
+        // with the key named.
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[lua]\nenabled = \"true\"\n").expect("toml"))
+            .load()
+            .expect("loads");
+        assert!(super::lua_enabled_from_config(Some(&config)).expect("string parses"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[lua]\nenabled = \"maybe\"\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::lua_enabled_from_config(Some(&config)).expect_err("bad string fails");
+        assert!(error.contains("lua.enabled"), "{error}");
 
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[lua]\nenabled = 1\n").expect("toml"))

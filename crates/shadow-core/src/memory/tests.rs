@@ -547,6 +547,7 @@ async fn test_memory_index_injected_into_system_prompt() {
             project_context: "",
             memory: &layer,
             skills: "",
+            agents: "",
             cwd: "/w",
             date: chrono::NaiveDate::from_ymd_opt(2026, 8, 27).expect("date"),
         },

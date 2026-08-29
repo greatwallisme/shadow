@@ -162,15 +162,30 @@ impl FlagState {
     /// value of the same-named flags (contract 164: the `[flags]` config
     /// table feeds this at startup). Overrides outside the catalogue are
     /// rejected by the config parser first, so a miss here is a catalogue
-    /// roll-off and must not fail the session build.
-    #[must_use]
-    pub fn from_overrides(overrides: impl IntoIterator<Item = (String, bool)>) -> Self {
+    /// roll-off and must not fail the session build. A seed the catalogue
+    /// refuses (an EXPIRED flag — `set` errors while `is_enabled` quietly
+    /// reports the default) is returned as a diagnostic: the caller surfaces
+    /// it instead of letting the declared value silently do nothing
+    /// (contract 164 review fix F12).
+    pub fn from_overrides_report(
+        overrides: impl IntoIterator<Item = (String, bool)>,
+    ) -> (Self, Vec<String>) {
         let state = Self::new(Arc::new(FlagRegistry::builtin()));
         let now = Utc::now();
+        let mut warnings = Vec::new();
         for (name, value) in overrides {
-            let _ = state.set(&name, value, now);
+            if let Err(error) = state.set(&name, value, now) {
+                warnings.push(format!("flags.{name}: override ignored: {error}"));
+            }
         }
-        state
+        (state, warnings)
+    }
+
+    /// [`Self::from_overrides_report`] discarding the diagnostics — the
+    /// shape for callers with no warning surface.
+    #[must_use]
+    pub fn from_overrides(overrides: impl IntoIterator<Item = (String, bool)>) -> Self {
+        Self::from_overrides_report(overrides).0
     }
 
     /// The effective value of `name`: the runtime value, or the default when
@@ -462,6 +477,22 @@ mod tests {
             text.contains("beta-window") && text.contains("on"),
             "the command clock sees the flip: {text}"
         );
+    }
+
+    #[test]
+    fn test_from_overrides_report_names_refused_seeds() {
+        // Contract 164 review fix F12: a seed the catalogue refuses comes
+        // back as a named diagnostic instead of a silent no-op. (An EXPIRED
+        // catalogue entry produces the same set -> Err -> warning plumbing
+        // through FlagError::ExpiredFlag; this test pins the report shape.)
+        let (state, warnings) =
+            FlagState::from_overrides_report([("definitely-not-a-flag".to_owned(), true)]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("definitely-not-a-flag"),
+            "{warnings:?}"
+        );
+        assert!(!state.is_enabled("definitely-not-a-flag"));
     }
 
     #[test]

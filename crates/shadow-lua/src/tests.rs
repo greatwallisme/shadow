@@ -432,6 +432,42 @@ fn test_lua_tool_registered_via_flags_and_config_and_invalid_rejected() {
 }
 
 #[test]
+fn test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected() {
+    // Contract 164 review fixes F3+F9: a script that registers hooks and
+    // commands (no consumer in the tools channel) gets a NAMED diagnostic;
+    // shadow.terminal.write during load is collected into the diagnostics,
+    // never written to the process stdout.
+    let (root, _guard) = temp_root();
+    std::fs::write(
+        root.join("chatty.lua"),
+        r#"shadow.register_tool("tool_a", "a tool", {}, function() return "x" end)
+shadow.register_hook("user_prompt_submit", function() return "h" end)
+shadow.register_command("greet", function() return "c" end)
+shadow.terminal.write("load banner")
+"#,
+    )
+    .expect("script writes");
+    let mut registry = ToolRegistry::new();
+    let before = registry.len();
+    let warnings = crate::register_user_tools(
+        &mut registry,
+        &root,
+        SandboxTier::Project,
+        &SandboxLimits::default(),
+    );
+    assert_eq!(registry.len(), before + 1, "the tool registers");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("1 hook(s) and 1 command(s) registered but ignored"),
+        "the ignored registrations are named: {warnings:?}"
+    );
+    assert!(
+        joined.contains("load banner"),
+        "the terminal write is collected as a diagnostic: {warnings:?}"
+    );
+}
+
+#[test]
 fn test_lua_tool_absent_when_flag_off_no_directory_scan() {
     // Contract 164 zero-cost arm: `register_user_tools` on an ABSENT
     // directory registers nothing and returns no diagnostics — the caller's

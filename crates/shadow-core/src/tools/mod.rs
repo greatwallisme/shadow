@@ -198,6 +198,14 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     fn drain_events(&self) -> Vec<shadow_protocol::Event> {
         Vec::new()
     }
+
+    /// The spawnable spec catalogue as `(name, description)` pairs (contract
+    /// 164 review fix F1): the model-visible listing's single source — the
+    /// prompt layer renders exactly the set the runtime can dispatch. Runners
+    /// without a spec table return empty.
+    fn spec_pairs(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// The remote SSH target the `ssh` tool connects to (contract 121):

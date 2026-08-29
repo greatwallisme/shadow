@@ -189,6 +189,15 @@ impl SubagentRuntime {
         &self.specs
     }
 
+    /// [`SubagentRunner::spec_pairs`] — the dispatchable catalogue in
+    /// registration order (built-in default head first).
+    fn spec_pairs_impl(&self) -> Vec<(String, String)> {
+        self.specs
+            .iter()
+            .map(|spec| (spec.name.clone(), spec.description.clone()))
+            .collect()
+    }
+
     /// Resolves a spec by name.
     #[must_use]
     pub fn spec(&self, name: &str) -> Option<&SubagentSpec> {
@@ -588,6 +597,12 @@ impl SubagentRunner for TaskRunner {
     /// session event stream.
     fn drain_events(&self) -> Vec<Event> {
         self.take_events()
+    }
+
+    /// The model-visible spec catalogue (contract 164 review fix F1) — the
+    /// same table `run` dispatches against.
+    fn spec_pairs(&self) -> Vec<(String, String)> {
+        self.runtime.spec_pairs_impl()
     }
 
     fn run(

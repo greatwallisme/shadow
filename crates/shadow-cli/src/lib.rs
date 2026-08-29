@@ -513,29 +513,35 @@ enabled = false
 # method = "POST"
 
 # ---- 实验开关（合约 164：布尔键，键名必须在内建旗标目录里）----
-# 写 true 把对应实验功能打开（不写即默认值，全部默认关）。目录可用
-# `shadow` 会话内 `/experimental` 命令查看；当前只有 experimental_lua 一个
-# 消费者：与 [lua] enabled 一起双闸控制用户 Lua 工具脚本加载。
+# 写 true 把对应实验功能打开（不写即默认值，全部默认关；也接受 "true" 这类
+# 布尔字符串）。内建目录：experimental_lua（写错键名会在启动报错并列出全
+# 部可用名）。当前只有 experimental_lua 一个消费者：与 [lua] enabled 一起
+# 双闸控制用户 Lua 工具脚本加载。
 # [flags]
 # experimental_lua = true
 
 # ---- 用户 Lua 工具脚本（合约 164：双闸实验通道）----
 # enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
-# .shadow/lua/ 下每个 *.lua 脚本：脚本在以脚本所在目录为根的沙箱里执行，
-# 经 shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具会进会话
-# 工具表（与内建工具同名会被拒绝并警告，内建永远优先）。任一脚本报错只
-# 警告并跳过该脚本，不影响会话；enabled = false 或目录不存在时零开销。
-# 注意：脚本是可执行内容，写在这里的项目配置只在项目受信时生效（同
-# AGENTS.md 的信任门控）。
+# .shadow/lua/ 下每个 *.lua 脚本：每个脚本在自己独立的 Lua 虚拟机里执行，
+# 沙箱根是 .shadow/lua/ 目录本身（同一目录下的脚本共享这个根，与项目内
+# 其他受信文件同级——脚本可以读写同目录的其他脚本）。经
+# shadow.register_tool("名字", "描述", 参数表, 函数) 声明的工具会进会话
+# 工具表（与内建工具同名会被拒绝并警告，内建永远优先）；脚本里的
+# shadow.terminal.write 输出会被收集成启动诊断，不会写进终端或协议流。
+# 任一脚本报错只警告并跳过该脚本，不影响会话；enabled = false 或目录不
+# 存在时零开销。注意：脚本是可执行内容，只在项目受信时生效（同 AGENTS.md
+# 的信任门控；不受信时会给出跳过警告与 SHADOW_TRUST_PROJECT=1 提示）。
 # [lua]
 # enabled = true
 
 # ---- 自定义子代理（合约 164：默认常开，无开关）----
 # 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
-# ~/.config/shadow/agents/，项目同名优先），frontmatter 里 name 与
-# description 必填，可选 tools / disallowedTools / permissionMode / effort /
-# maxTurns / mcpServers。之后模型的 task 工具就能按 name 派发这个子代理；
-# 与内建 general-purpose 同名的定义被忽略并启动警告（内建永远优先）。
+# ~/.config/shadow/agents/；同名时全局层胜出——与 018 优先级序一致，项目
+# 定义不会覆盖全局），frontmatter 里 name 与 description 必填，可选 tools
+# / disallowedTools / permissionMode / effort / maxTurns / mcpServers。合法
+# 的自定义代理会进系统提示词的 <available_agents> 清单，模型的 task 工具
+# 按 name 派发；与内建 general-purpose 同名的定义被忽略并启动警告（内建
+# 永远优先）。项目目录只在项目受信时读取（同 AGENTS.md 的信任门控）。
 "#;
 
 /// Prints the effective redacted configuration, or with `--init` writes the

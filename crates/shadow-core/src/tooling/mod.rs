@@ -1947,8 +1947,8 @@ impl Tool for TaskTool {
         DEF.get_or_init(|| {
             def(
                 "task",
-                "Run a nested subagent turn with a prompt.",
-                serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string" } }, "required": ["prompt"] }),
+                "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent.",
+                serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." } }, "required": ["prompt"] }),
                 false,
                 false,
             )
@@ -1962,11 +1962,21 @@ impl Tool for TaskTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let prompt = arg(&args, "prompt")?;
+            // A top-level {"agent": ...} argument (contract 164 review fix
+            // F1) names the agent without the JSON-in-prompt envelope; it
+            // wins over any envelope inside the prompt string. The runner
+            // resolves it against the same spec table the listing renders.
+            let named_agent = args
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let payload = named_agent
+                .map(|agent| serde_json::json!({ "agent": agent, "prompt": prompt }).to_string());
             let runner = ctx
                 .subagent
                 .as_ref()
                 .ok_or(ToolError::SubagentUnavailable)?;
-            let result = runner.run(prompt).await?;
+            let result = runner.run(payload.as_deref().unwrap_or(prompt)).await?;
             Ok(ToolOutput::ok(result))
         })
     }

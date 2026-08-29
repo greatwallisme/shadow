@@ -22,35 +22,71 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 
 ## 已定决策
 
-- flags 复活定案：FlagState 经 shadow-config [flags] 表装配——表内每个布尔
-  键对应 FlagRegistry::builtin() 目录中同名旗标的运行时覆写；目录本身以
+- flags 复活定案：FlagState 经 shadow-config [flags] 表装配——表内每个布
+  尔键（或布尔字符串，crate 级 parse_bool 约定）对应
+  FlagRegistry::builtin() 目录中同名旗标的运行时覆写；目录本身以
   experimental_lua 为首个生产消费旗标（其余内建旗标维持 024 既有语义）；
   CLI 启动期经 flag_state_from(config) 构建单例传入接线助手；未声明键与
-  非布尔值分类报错（exit 2），[flags] 表整体缺席时零开销空态；flags 键不
-  入安全键白名单（实验开关非凭证，项目层可开）
+  非布尔形状分类报错（exit 2，报错列出全部可用旗标名而非指向不存在的
+  命令）；[flags] 表整体缺席时零开销空态；flags 键不入安全键白名单（实验
+  开关非凭证，项目层可开）
+- [164 评审修订] 过期旗标覆写面：目录拒绝的覆写种子返回具名诊断——
+  flags_from_config 只验目录成员，FlagState::from_overrides_report 把目录
+  拒绝的种子（如过期旗标的 ExpiredFlag）作为诊断返回、由
+  flag_state_from 上 stderr——声明的值永不静默失效（F12）
+<!-- lint-ack: decision-coverage — 场景「过期旗标覆写具名诊断（目录拒绝的种子不静默）」即本决策验证，matcher 未识别破折号跨行标题 -->
+
+- [164 评审修订] 脚本装载阻塞面：register_user_tools 装载是阻塞工作
+  （每脚本一 VM + 沙箱 watchdog），经 tokio::spawn_blocking 执行——
+  wire_lua_into_registry 把 registry 整体 move 进任务、随警告移回，move
+  即独占证明；阻塞不钉 runtime worker（052 纪律，F10）
+- [164 评审修订] 脚本 terminal 通道：register_user_tools 构建沙箱用
+  TerminalSink::Collected——shadow.terminal.write 文本收集为逐脚本诊断、
+  永不写进程 stdout（stdout 可能是 rpc JSON-RPC 协议面/run --json 输出/
+  TUI 交替屏，F3；016 tier 矩阵不变、Stdout sink 保留给交互嵌入者）；
+  脚本注册的 hooks/commands 在 tools 通道无消费者，出现即具名诊断（F9）
 - lua 接线：[lua] enabled=true 且 experimental_lua=true 双条件满足时，启动
   期装配 register_user_tools(registry, dir, tier, limits)——每个 `*.lua`
-  工具脚本在其自身所在目录为 root 的独立 SandboxTier 沙箱内 exec，注册表
-  经 take_registrations → register_lua_tools 注入（077 extension 守卫天然
-  拒绝内建撞名并留痕）；脚本语法/注册错误逐条启动警告并跳过该脚本，不
-  阻断会话；任一双条件不满足时不构建解释器不扫目录（零开销红线）
-- agents 接线：discover_agent_specs(cwd, global_dir) 于装配期发现全局
-  ~/.config/shadow/agents/ 与项目 .shadow/agents/ 两层
-  （AgentPriority::User > Project），产出 SubagentSpec 清单——
-  AgentDefinition → SubagentSpec 桥面（含 name/tools→allowed_tools/
-  disallowedTools→disallowed_tools/permissionMode/effort/maxTurns/
-  mcpServers→required_mcp_servers 字段映射）落 shadow-core
-  （spec_from_agent_definition + merge_agent_specs 单一碰撞点，core 增
-  shadow-agents 依赖，依赖方向 agents→core 自下而上合法）；内建 spec
-  （general-purpose）同名优先、自定义定义被忽略并启动警告；frontmatter
-  校验错误单条警告跳过、合法者照常注册；agents 面无独立开关（默认常开，
-  与 171 技能清单同语义）
+  工具脚本在自己的独立 VM 内 exec（沙箱根=共享脚本目录；同目录脚本共享
+  该根，与项目内其他受信文件同级），注册表经 take_registrations →
+  register_lua_tools 注入（077 extension 守卫天然拒绝内建撞名并留痕）；
+  脚本语法/注册错误逐条启动警告并跳过该脚本，不阻断会话；任一双条件不
+  满足时不构建解释器不扫目录（零开销红线）
+- [164 评审修订] 信任门具名拒绝：不受信项目双闸全开时门拒绝以 stderr 警
+  告呈现并提示 SHADOW_TRUST_PROJECT=1——门拒绝从不静默（F6）；信任读法用
+  is_some_and（None config = 未建立信任，与指令链同向，F11）
+<!-- lint-ack: output-mode-coverage — stderr 呈现由信任门警告与脚本诊断类场景钉行为，警告文本断言在集成测试内 -->
+
+- agents 接线：discover_agent_specs(cwd, global_dir, trusted) 于装配期发
+  现全局 ~/.config/shadow/agents/ 与项目 .shadow/agents/ 两层，产出
+  SubagentSpec 清单——AgentDefinition → SubagentSpec 桥面（含
+  name/tools→allowed_tools/disallowedTools→disallowed_tools/permissionMode
+  /effort/maxTurns/mcpServers→required_mcp_servers 字段映射）落
+  shadow-core（spec_from_agent_definition + merge_agent_specs 单一碰撞
+  点，core 增 shadow-agents 依赖，依赖方向 agents→core 自下而上合法）；
+  内建 spec（general-purpose）同名优先、自定义定义被忽略并启动警告；
+  frontmatter 校验错误单条警告跳过、合法者照常注册；agents 面无独立开关
+  （默认常开）
+- [164 评审修订] agents 信任门（F2）：项目 .shadow/agents/ 仅受信项目读
+  取（trusted=false 跳过该源），全局层恒读——定义配置子代理权限门控
+  （permissionMode/tools），属项目层本不得设置的行为面，与 159/171 信任
+  族同构
+- [164 评审修订] 跨层层序（F4）：全局层以 AgentPriority::User(4)、项目层
+  以 Project(3) 挂载，AgentRegistry 按 rank 比较判胜——同名时全局定义静
+  默胜出（与 018 优先级序 built-in > plugin > user > project 一致；文档
+  与样例已按此修正）
+- [164 评审修订] 模型可见清单（F1）：agents_listing_layer 渲染
+  <available_agents> 层（compose 第五标记层，171 同构+50 行帽+尖括号中性
+  化），内容读自 SubagentRunner::spec_pairs()（=runtime 实际可派发表，单
+  一真源；SubagentSpec.description 为其载荷）；task 工具描述与 schema
+  prompt 参数说明均写明 {"agent": name, "prompt": ...} 请求形态，顶层
+  {"agent": ...} 参数经 TaskTool 转 envelope——清单、schema、派发三面同
+  源可达
 - 命名冲突规则：内建工具名与 lua 工具名冲突时 077 守卫拒绝注册留痕（skipped
   清单警告）；agent 同名内建优先（上一条）；内建永远优先
 - 信任门控（同 159/171 语义族）：[lua] enabled 键本身非安全键（项目层可
   声明），但脚本位于项目树且属可执行内容——不受信项目的 .shadow/lua/ 永不
-  加载（与 AGENTS.md 链同一门）；agents 定义 md 同理（AgentLoader 既有语
-  义，无额外门）
+  加载（与 AGENTS.md 链同一门）；agents 项目层同理（见上条评审修订）
 - 测试夹具：临时目录写最小合法 lua 工具脚本与 agent 定义 md，全链集成
 
 ## 边界
@@ -64,7 +100,11 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 - crates/shadow-cli/Cargo.toml
 - crates/shadow-cli/tests/invariant_guards.rs
 - crates/shadow-core/src/tooling/mod.rs
+- crates/shadow-core/src/prompt/mod.rs
+- crates/shadow-core/src/tools/mod.rs
+- crates/shadow-core/src/memory/tests.rs
 - crates/shadow-core/src/subagent/**
+- crates/shadow-sdk/src/harness.rs
 - crates/shadow-core/Cargo.toml
 - crates/shadow-config/src/lib.rs
 - crates/shadow-flags/src/**
@@ -81,6 +121,11 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 - 未启用时 lua/agents 面零开销（不加载解释器、不扫目录）
 - 不得向 ToolRegistry.register 主通道注册扩展工具（扩展工具只经
   register_extension 通道，077 撞名守卫必须保持执法）
+- 脚本通道不得写进程 stdout（shadow.terminal.write 经 Collected sink 收
+  集为诊断——stdout 是协议/TUI 面，F3 红线）
+- 接线完整性红线：清单、schema、派发三面必须同源可达——提示词层渲染的
+  spec 集必须等于 runtime 可派发集（spec_pairs 单源），禁止出现装配进了
+  runtime 但模型不可达的 spec（F1 形态禁绝）
 
 ## 排除范围
 
@@ -147,6 +192,53 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
     层级: 集成
   当 目录混含合法与缺字段定义
   那么 合法者照常注册、非法者警告点名文件路径
+
+### Rule: agents-visibility — 模型可见面（评审修订）
+
+场景: agents 清单层渲染 spec 集含派发指引（critical）
+  标签: critical
+  测试:
+    过滤: test_agents_listing_layer_lists_specs_with_guidance
+    层级: 单元
+  当 待展示清单含若干名称与描述条目
+  那么 渲染逐行清单+task 派发指引+尖括号中性化；空清单输出空层
+
+场景: 组合提示词携带 available_agents 层
+  测试:
+    过滤: test_compose_includes_available_agents_layer
+    层级: 单元
+  当 agents 层非空
+  那么 <available_agents> 标记层出现在组合输出；空层整段缺席
+
+场景: 清单读自 runtime 单一真源（critical）
+  标签: critical
+  测试:
+    过滤: test_agent_listing_layer_renders_runtime_specs
+    层级: 集成
+  当 以带 description 的自定义 spec 装配 loop
+  那么 清单层同时含内建与自定义条目及派发指引（=可派发表）
+
+场景: 不受信项目 agents 定义零加载
+  测试:
+    过滤: test_untrusted_project_agent_definitions_not_loaded
+    层级: 集成
+  当 trusted=false 发现 specs
+  那么 项目层贡献零 spec；trusted=true 同目录定义照常桥接
+
+场景: 过期旗标覆写具名诊断（目录拒绝的种子不静默）
+  测试:
+    过滤: test_from_overrides_report_names_refused_seeds
+    层级: 单元
+  当 目录拒绝的覆写种子（未知名/过期旗标）进入构建
+  那么 构建成功且返回具名诊断、该旗标保持默认值
+
+场景: 脚本 hooks/commands 注册具名诊断与 terminal 收集，装载是阻塞工作经阻塞池
+  测试:
+    过滤: test_lua_hooks_and_commands_registration_surfaced_and_terminal_collected
+    层级: 集成
+  当 装载声明了 hook 与 command、且装载期产生 terminal 写出的脚本
+  那么 register_user_tools 注册被存即弃但诊断点名数量；terminal 文本进
+    诊断不进 stdout（装载工作经阻塞池执行，不钉 runtime worker）
 
 ### Rule: closure-guards — 暗坑排除守卫
 

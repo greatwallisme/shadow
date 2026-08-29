@@ -37,8 +37,13 @@ pub async fn run(no_approve: bool) -> ExitCode {
     };
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (same assembly-time discovery as `run`).
-    let (custom_specs, agent_warnings) =
-        crate::run::discover_agent_specs(&cwd, crate::run::global_agents_dir());
+    let (custom_specs, agent_warnings) = crate::run::discover_agent_specs(
+        &cwd,
+        crate::run::global_agents_dir(),
+        config
+            .as_ref()
+            .is_some_and(shadow_config::Config::project_trusted),
+    );
     crate::run::report_agent_spec_warnings(&agent_warnings);
     // Same permission gate and sandbox routing as `run` (contract 032: one
     // shared pipeline): the shared factory in `run` assembles the context
@@ -88,7 +93,8 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd)
+    if let Err(e) =
+        crate::run::wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await
     {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);

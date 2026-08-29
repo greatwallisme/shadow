@@ -93,6 +93,22 @@ pub struct LuaSandbox {
     /// to every-instruction mode to defeat pcall-based timeout evasion.
     escalated: Arc<AtomicBool>,
     registrations: Arc<Mutex<Registrations>>,
+    /// Host-side buffer for [`TerminalSink::Collected`] writes.
+    terminal_text: Arc<Mutex<String>>,
+}
+
+/// Where `shadow.terminal.write` sends its text (contract 164 review fix
+/// F3): the process stdout (the interactive bridge) or a host-side buffer
+/// (protocol/TUI sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalSink {
+    /// Writes go to the process stdout (the historical 016 behavior).
+    #[default]
+    Stdout,
+    /// Writes are buffered host-side; the host drains them through
+    /// [`LuaSandbox::take_terminal_text`] and surfaces them as session
+    /// diagnostics instead of raw stdout bytes.
+    Collected,
 }
 
 /// A running watchdog: its join handle and the cancel flag that stops it early.
@@ -110,12 +126,43 @@ impl LuaSandbox {
         root: impl Into<PathBuf>,
         limits: SandboxLimits,
     ) -> Result<Self, SandboxError> {
+        Self::with_terminal_sink(tier, root, limits, TerminalSink::Stdout)
+    }
+
+    /// [`LuaSandbox::new`] with the `shadow.terminal.write` destination
+    /// selected (contract 164 review fix F3). [`TerminalSink::Stdout`] is
+    /// the historical interactive-session bridge; [`TerminalSink::Collected`]
+    /// keeps the module present but diverts every write into a host-side
+    /// buffer instead of the process stdout — the right shape whenever the
+    /// sandbox runs inside a session whose stdout is a protocol face
+    /// (`shadow rpc` responses, `run --json`) or a TUI alternate screen,
+    /// where raw bytes on stdout corrupt the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Lua VM cannot be built or the whitelist entry
+    /// point cannot be installed.
+    pub fn with_terminal_sink(
+        tier: SandboxTier,
+        root: impl Into<PathBuf>,
+        limits: SandboxLimits,
+        sink: TerminalSink,
+    ) -> Result<Self, SandboxError> {
         let lua = Lua::new();
         let root: PathBuf = root.into();
+        let terminal_text = Arc::new(Mutex::new(String::new()));
         let registrations = Arc::new(Mutex::new(Registrations::default()));
         let deadline = Arc::new(AtomicBool::new(false));
         let escalated = Arc::new(AtomicBool::new(false));
-        install_shadow(&lua, tier, &root, &registrations, &limits)?;
+        install_shadow_with_sink(
+            &lua,
+            tier,
+            &root,
+            &registrations,
+            &limits,
+            sink,
+            &terminal_text,
+        )?;
         if limits.memory_bytes > 0 {
             lua.set_memory_limit(limits.memory_bytes)?;
         }
@@ -128,7 +175,22 @@ impl LuaSandbox {
             deadline,
             escalated,
             registrations,
+            terminal_text,
         })
+    }
+
+    /// Drains the text collected from `shadow.terminal.write` when the
+    /// sandbox was built with [`TerminalSink::Collected`] (empty for the
+    /// stdout sink).
+    #[must_use]
+    pub fn take_terminal_text(&self) -> String {
+        std::mem::take(
+            &mut self
+                .terminal_text
+                .lock()
+                .map_err(std::sync::PoisonError::into_inner)
+                .expect("terminal text lock"),
+        )
     }
 
     /// The trust tier this sandbox was built for.
@@ -308,12 +370,14 @@ impl LuaSandbox {
 }
 
 /// Installs the `shadow.*` whitelist entry point and the tier-gated modules.
-fn install_shadow(
+fn install_shadow_with_sink(
     lua: &Lua,
     tier: SandboxTier,
     root: &Path,
     registrations: &Arc<Mutex<Registrations>>,
     limits: &SandboxLimits,
+    sink: TerminalSink,
+    terminal_text: &Arc<Mutex<String>>,
 ) -> Result<(), SandboxError> {
     let globals = lua.globals();
     // Hide the system channels: scripts must go through `shadow.*`. `print` is
@@ -325,6 +389,27 @@ fn install_shadow(
     }
     let shadow = lua.create_table()?;
     crate::stdlib::install_shadow_modules(lua, tier, root, &shadow, limits)?;
+    // Rebind the terminal bridge to the caller-chosen sink AFTER the stdlib
+    // install (contract 164 review fix F3): the collected sink keeps the
+    // module present (the 016 tier matrix is unchanged) but never lets
+    // script text reach the process stdout.
+    if sink == TerminalSink::Collected {
+        let terminal = lua.create_table()?;
+        let buffer = Arc::clone(terminal_text);
+        terminal.set(
+            "write",
+            lua.create_function(move |_lua, text: String| {
+                let mut guard = buffer
+                    .lock()
+                    .map_err(std::sync::PoisonError::into_inner)
+                    .map_err(|e| mlua::Error::external(e.to_string()))?;
+                guard.push_str(&text);
+                guard.push('\n');
+                Ok(())
+            })?,
+        )?;
+        shadow.set("terminal", terminal)?;
+    }
     install_registrars(lua, &shadow, registrations)?;
     globals.set("shadow", shadow)?;
     Ok(())

@@ -272,4 +272,8 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 
 161 MCP 接线 → 162 server 真实执行链 → 163 hooks 触发点 → 164 lua+agents
 扩展面 → 165 audit 入口（含定夺项）。154~160 七合约继续按序实现。
-155合约是不是还没有实现？？？？
+
+
+- 155合约是不是还没有实现？？？？
+- crates/shadow-core/src/memory/mod.rs中 prompt竟然是加载合约中的prompt附件 EXTRACT_PROMPT_TEMPLATE: &str = include_str!("../../../../specs/assets/shadow-160-extract-prompt.md")， 你重新在crates/shadow-core/src/memory或crates/shadow-core/src/prompt中新建一个文件会累死你吗，你这个SB
+- shadow的相关prompt管理不好，东一坨西一处，根本没有集中管理，后续根本不好升级、维护、迭代

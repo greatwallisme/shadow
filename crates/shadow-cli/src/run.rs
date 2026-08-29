@@ -883,9 +883,14 @@ pub(crate) fn flag_state_from(
     config: Option<&shadow_config::Config>,
 ) -> Result<std::sync::Arc<shadow_flags::FlagState>, String> {
     let overrides = shadow_config::flags_from_config(config)?;
-    Ok(std::sync::Arc::new(
-        shadow_flags::FlagState::from_overrides(overrides),
-    ))
+    let (state, warnings) = shadow_flags::FlagState::from_overrides_report(overrides);
+    for warning in warnings {
+        // An expired flag's override is admitted by the config gate and
+        // refused by the catalogue: surface it, never let a declared value
+        // silently do nothing (contract 164 review fix F12).
+        crate::err_out(format!("shadow: warning: {warning}"));
+    }
+    Ok(std::sync::Arc::new(state))
 }
 
 /// Registers user Lua tool scripts (contract 164): BOTH `[lua] enabled=true`
@@ -894,7 +899,7 @@ pub(crate) fn flag_state_from(
 /// from `.shadow/lua/` under the cwd, each in its own sandbox rooted at the
 /// script's directory, at the project tier. A config error fails the session
 /// build; a per-script failure warns and skips that script only.
-pub(crate) fn wire_lua_into_registry(
+pub(crate) async fn wire_lua_into_registry(
     registry: &mut shadow_core::tools::ToolRegistry,
     flags: &shadow_flags::FlagState,
     config: Option<&shadow_config::Config>,
@@ -908,44 +913,80 @@ pub(crate) fn wire_lua_into_registry(
     // in the PROJECT tree, and a script is executable content — an
     // untrusted project's `.shadow/lua/` is never loaded, exactly like its
     // instruction chain. The config switch itself stays layer-free (not a
-    // security key); the gate covers where the scripts come from.
-    let trusted = config.is_none_or(shadow_config::Config::project_trusted);
+    // security key); the gate covers where the scripts come from. `None`
+    // config counts as UNTRUSTED (`is_some_and`, the same direction the
+    // instructions gate reads — no config means no established trust).
+    // A tripped gate is a NAMED degradation (164 review fix F6): the
+    // operator set both switches and deserves the remedy hint, not a
+    // silent skip.
+    let trusted = config.is_some_and(shadow_config::Config::project_trusted);
     if !trusted {
+        crate::err_out(
+            "shadow: warning: lua tool scripts skipped — this project is untrusted; \
+             set SHADOW_TRUST_PROJECT=1 to load .shadow/lua/"
+                .to_owned(),
+        );
         return Ok(());
     }
     let dir = cwd.join(".shadow").join("lua");
     if !dir.is_dir() {
         return Ok(());
     }
-    let warnings = shadow_lua::register_user_tools(
-        registry,
-        &dir,
-        shadow_lua::SandboxTier::Project,
-        &shadow_lua::SandboxLimits::default(),
-    );
+    // Script loading builds one VM per script and runs each chunk under the
+    // sandbox watchdog — blocking work that must not pin a runtime worker
+    // (contract 052 discipline; 164 review fix F10). `ToolRegistry` is not
+    // `Clone`, so the registry is MOVED into the blocking task and returned
+    // with the warnings; the move is the borrow checker's proof of exclusive
+    // access.
+    let owned_registry = std::mem::take(registry);
+    let warnings = tokio::task::spawn_blocking(move || {
+        let mut registry = owned_registry;
+        let warnings = shadow_lua::register_user_tools(
+            &mut registry,
+            &dir,
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+        );
+        (registry, warnings)
+    })
+    .await
+    .map_err(|e| format!("lua tool loading task failed: {e}"))?;
+    *registry = warnings.0;
+    let warnings = warnings.1;
     for warning in warnings {
         crate::err_out(format!("shadow: warning: lua tool script: {warning}"));
     }
     Ok(())
 }
 
-/// Discovers custom agent definitions (contract 164: the global layer first,
-/// then the project's `.shadow/agents/`, so the project definition wins a
-/// name conflict between the two) and bridges them into `task` spawn specs
-/// for the assembly. The built-in `general-purpose` spec is reserved — a
-/// colliding definition is skipped with a startup warning; a parse failure
-/// warns and skips that file only. Agent discovery is always on (no gate):
-/// the same standing semantics as the skills listing layer.
+/// Discovers custom agent definitions (contract 164 review fixes F2+F4) and
+/// bridges them into `task` spawn specs for the assembly. Two gates ride
+/// the 159/171 trust-family semantics EXACTLY: the global
+/// `~/.config/shadow/agents/` tier is the operator's own domain and loads
+/// regardless of project trust; the project `.shadow/agents/` tier loads
+/// ONLY for trusted projects (`trusted=false` skips the source entirely —
+/// a definition configures child permission gating, which the project layer
+/// is otherwise forbidden to set). Precedence follows contract 018's
+/// library semantics: `User` outranks `Project`, so the GLOBAL definition
+/// wins a cross-layer name conflict silently shadowing the project one
+/// (the same direction as the AGENTS.md chain). The built-in
+/// `general-purpose` spec is reserved — a colliding definition is skipped
+/// with a startup warning; a parse failure warns and skips that file only.
 pub(crate) fn discover_agent_specs(
     cwd: &std::path::Path,
     global_dir: Option<std::path::PathBuf>,
+    trusted: bool,
 ) -> (Vec<shadow_core::subagent::SubagentSpec>, Vec<String>) {
-    let project_dir = cwd.join(".shadow").join("agents");
     let mut loader = shadow_agents::AgentLoader::new();
     if let Some(global) = global_dir {
         loader = loader.with_source(global, shadow_agents::AgentPriority::User);
     }
-    loader = loader.with_source(project_dir, shadow_agents::AgentPriority::Project);
+    if trusted {
+        loader = loader.with_source(
+            cwd.join(".shadow").join("agents"),
+            shadow_agents::AgentPriority::Project,
+        );
+    }
     let (registry, errors) = loader.load();
     let reserved = [shadow_core::subagent::DEFAULT_SUBAGENT_NAME];
     let mut specs = Vec::new();
@@ -1567,6 +1608,7 @@ fn compose_session_prompt(
     project_context: &str,
     memory: &str,
     skills: &str,
+    agents: &str,
 ) -> String {
     // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
     // grep tool's path handling), never to an empty tail line — the model
@@ -1582,6 +1624,7 @@ fn compose_session_prompt(
         project_context,
         memory,
         skills,
+        agents,
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
     };
@@ -1630,8 +1673,36 @@ pub(crate) fn apply_project_instructions_with_globals(
     for warning in &skill_warnings {
         err_out(warning);
     }
-    let prompt = compose_session_prompt(agent, &joined, &project_context, memory_layer, &skills);
+    let agents = agents_listing_layer(agent);
+    let prompt = compose_session_prompt(
+        agent,
+        &joined,
+        &project_context,
+        memory_layer,
+        &skills,
+        &agents,
+    );
     agent.set_system_prompt(prompt);
+}
+
+/// Renders the agents listing layer (contract 164 review fix F1): the
+/// spawnable subagent catalogue read off the loop's OWN runtime — the
+/// built-in default first (the runtime's spec table head), then every
+/// bridged custom agent with its carried description. One source of truth:
+/// whatever `wire_runtime_capabilities_with_boundary_and_specs` installed
+/// is exactly what the model is shown, so a listing entry can never
+/// reference a spec the task tool would reject.
+fn agents_listing_layer(agent: &AgentLoop) -> String {
+    let pairs = agent
+        .tool_context()
+        .subagent
+        .as_ref()
+        .map_or_else(Vec::new, |runner| runner.spec_pairs());
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, description)| (name.as_str(), description.as_str()))
+        .collect();
+    shadow_core::prompt::agents_listing_layer(&refs)
 }
 
 /// Renders the skills listing layer for one assembly (contract 171): the
@@ -1739,9 +1810,14 @@ pub async fn run(
             return fail(json, &e, 2);
         }
     };
+    let trusted = config
+        .as_ref()
+        .is_some_and(shadow_config::Config::project_trusted);
     // Contract 164: custom agent definitions bridge into `task` spawn specs
     // before the runtime is wired (assembly-time discovery, no re-scan).
-    let (custom_specs, agent_warnings) = discover_agent_specs(&cwd, global_agents_dir());
+    // The trust flag reads the SAME gate the instructions chain rides
+    // (164 review fix F2 — a tripped gate contributes no project tier).
+    let (custom_specs, agent_warnings) = discover_agent_specs(&cwd, global_agents_dir(), trusted);
     report_agent_spec_warnings(&agent_warnings);
     let sandbox = match sandbox_or_exit(config.as_ref(), json).await {
         Ok(sandbox) => sandbox,
@@ -1779,7 +1855,7 @@ pub async fn run(
         Ok(flags) => flags,
         Err(e) => return fail(json, &e, 2),
     };
-    if let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd) {
+    if let Err(e) = wire_lua_into_registry(&mut registry, &flags, config.as_ref(), &cwd).await {
         return fail(json, &e, 2);
     }
     let registry = Arc::new(registry);
@@ -4861,7 +4937,7 @@ mod tests {
 
         let layer = super::project_context_layer_or_warn(&dir, Some(dir.join("global")), true);
         assert!(layer.contains("v2 chain guidance"), "{layer}");
-        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "", "");
+        let rebuilt = super::compose_session_prompt(&agent, "", &layer, "", "", "");
         assert!(
             !rebuilt.contains("v1 chain guidance") && rebuilt.contains("v2 chain guidance"),
             "recomposition carries only the new content"
@@ -5336,8 +5412,8 @@ mod tests {
             .expect("config loads")
     }
 
-    #[test]
-    fn test_lua_tool_absent_when_flag_off() {
+    #[tokio::test]
+    async fn test_lua_tool_absent_when_flag_off() {
         // Contract 164 critical: with the flag off (or `[lua]` off) the
         // registry gains ZERO tools — the scripts directory is never even
         // read. Both single-gate shapes and the no-config shape are pinned.
@@ -5355,7 +5431,9 @@ mod tests {
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
         let mut registry = shadow_core::tooling::builtin_registry();
         let before = registry.len();
-        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir).expect("no-op");
+        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
+            .await
+            .expect("no-op");
         assert_eq!(registry.len(), before, "flag off -> zero lua tools");
 
         // Flag on, [lua] disabled: still nothing.
@@ -5364,12 +5442,14 @@ mod tests {
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
         let mut registry = shadow_core::tooling::builtin_registry();
         let before = registry.len();
-        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir).expect("no-op");
+        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
+            .await
+            .expect("no-op");
         assert_eq!(registry.len(), before, "[lua] disabled -> zero lua tools");
     }
 
-    #[test]
-    fn test_lua_tool_registered_via_flags_and_config() {
+    #[tokio::test]
+    async fn test_lua_tool_registered_via_flags_and_config() {
         // Contract 164 critical: both gates on + a trusted project + a valid
         // script -> the script tool is in the registry and callable, and the
         // untrusted shape registers nothing.
@@ -5397,7 +5477,9 @@ mod tests {
         let flags = flag_state_from(Some(&config)).expect("flags resolve");
         let mut registry = shadow_core::tooling::builtin_registry();
         let before = registry.len();
-        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir).expect("loads");
+        wire_lua_into_registry(&mut registry, &flags, Some(&config), &dir)
+            .await
+            .expect("loads");
         assert_eq!(registry.len(), before + 1, "the script tool registers");
         let tool = registry.get("session_greeter").expect("present by name");
         assert_eq!(tool.definition().description, "Greets from a script");
@@ -5414,11 +5496,73 @@ mod tests {
         let flags = flag_state_from(Some(&untrusted)).expect("flags resolve");
         let mut registry = shadow_core::tooling::builtin_registry();
         let before = registry.len();
-        wire_lua_into_registry(&mut registry, &flags, Some(&untrusted), &dir).expect("no-op");
+        wire_lua_into_registry(&mut registry, &flags, Some(&untrusted), &dir)
+            .await
+            .expect("no-op");
         assert_eq!(
             registry.len(),
             before,
             "untrusted project -> zero lua tools"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_agent_definitions_not_loaded() {
+        // Contract 164 review fix F2: an untrusted project's
+        // `.shadow/agents/` is never read (the global tier still is — the
+        // operator's own domain). The trusted run loads the same definition.
+        let (dir, _guard) = temp_dir();
+        let agents_dir = dir.join(".shadow").join("agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir creates");
+        std::fs::write(
+            agents_dir.join("local.md"),
+            "---\nname: local-only\ndescription: From the project\n---\n\n",
+        )
+        .expect("definition writes");
+        let (specs, _) = discover_agent_specs(&dir, None, false);
+        assert!(
+            !specs.iter().any(|spec| spec.name == "local-only"),
+            "untrusted project definitions are not bridged: {specs:?}"
+        );
+        let (specs, _) = discover_agent_specs(&dir, None, true);
+        assert!(
+            specs.iter().any(|spec| spec.name == "local-only"),
+            "trusted project definitions bridge: {specs:?}"
+        );
+    }
+
+    #[test]
+    fn test_agent_listing_layer_renders_runtime_specs() {
+        // Contract 164 review fix F1: the model-visible listing is built off
+        // the loop's own runtime spec table — description included.
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(shadow_core::agent::ScriptedProvider::new("m", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let (agent, _wired) =
+            shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
+                provider,
+                registry,
+                &context,
+                shadow_core::subagent::ChildBoundary::default(),
+                vec![shadow_core::subagent::SubagentSpec {
+                    name: "deploy-check".to_owned(),
+                    description: "Verifies deploys".to_owned(),
+                    ..shadow_core::subagent::SubagentSpec::new("general-purpose")
+                }],
+            );
+        let layer = super::agents_listing_layer(&agent);
+        assert!(
+            layer.contains("- deploy-check: Verifies deploys"),
+            "custom agent listed with description: {layer}"
+        );
+        assert!(
+            layer.contains("general-purpose"),
+            "built-in listed too: {layer}"
+        );
+        assert!(
+            layer.contains("task tool"),
+            "dispatch guidance present: {layer}"
         );
     }
 
@@ -5438,7 +5582,7 @@ mod tests {
         std::fs::write(agents_dir.join("broken.md"), "no frontmatter here\n")
             .expect("broken definition writes");
 
-        let (specs, warnings) = discover_agent_specs(&dir, None);
+        let (specs, warnings) = discover_agent_specs(&dir, None, true);
         let spec = specs
             .iter()
             .find(|spec| spec.name == "deploy-check")
@@ -5468,7 +5612,7 @@ mod tests {
             "---\ndescription: x\n---\n\n",
         )
         .expect("writes");
-        let (specs, warnings) = discover_agent_specs(&dir, None);
+        let (specs, warnings) = discover_agent_specs(&dir, None, true);
         assert!(specs.is_empty(), "nothing registers: {specs:?}");
         assert!(
             warnings.iter().any(|w| w.contains("missing-name.md")),
