@@ -472,15 +472,22 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         resolved: resolved_call_ids(events),
     };
     for event in events {
+        // Dual-form streamed payloads (contract 155) extract through the
+        // protocol's single accessors: chain-of-thought in either form
+        // accumulates into the pending assistant segment (contract 137) so
+        // the rebuilt tool-call message carries the replay field the live
+        // loop attached, and assistant text in either form marks the
+        // segment (empty text never does).
+        if let Some(text) = event.kind.streamed_reasoning() {
+            state.reasoning.push_str(text);
+            continue;
+        }
+        if let Some(text) = event.kind.streamed_text().filter(|text| !text.is_empty()) {
+            state.assistant_text.push_str(text);
+            state.has_assistant = true;
+            continue;
+        }
         match &event.kind {
-            // Chain-of-thought accumulates into the pending assistant
-            // segment (contract 137) so the rebuilt tool-call message
-            // carries the replay field the live loop attached; the
-            // whole-block form (contract 155) is the same accumulation in
-            // one event.
-            EventKind::ReasoningDelta { text } | EventKind::ReasoningText { text } => {
-                state.reasoning.push_str(text);
-            }
             EventKind::UserPrompt { text } => {
                 state.flush_pending_assistant();
                 state
@@ -533,14 +540,6 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 *excluded,
                 *timed_out,
             ),
-            // The whole-block form (contract 155) is the delta run's
-            // accumulation in one event; empty text never marks a segment.
-            EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. }
-                if !text.is_empty() =>
-            {
-                state.assistant_text.push_str(text);
-                state.has_assistant = true;
-            }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -748,12 +747,7 @@ pub(crate) fn turn_number(turn_id: &str) -> usize {
 fn assistant_text(events: &[Event]) -> String {
     events
         .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::TextDelta { text, .. } | EventKind::AssistantText { text, .. } => {
-                Some(text.clone())
-            }
-            _ => None,
-        })
+        .filter_map(|e| e.kind.streamed_text().map(str::to_owned))
         .collect()
 }
 
@@ -5881,13 +5875,24 @@ mod tests {
     }
 
     #[test]
-    fn test_resume_v4_delta_file_reconstructs_messages() {
+    fn test_resume_old_header_delta_file_reconstructs_messages() {
         // Old delta-only files must keep resuming unchanged (contract 155
-        // dual-form compat): a hand-built v5-header delta file rebuilds one
-        // assistant text and one reasoning payload from the fragments.
+        // dual-form compat): a REAL pre-v6 header (downgraded in place, the
+        // shape an older binary wrote) with delta-only lines rebuilds one
+        // assistant text and one reasoning payload from the fragments —
+        // zero migration, zero whole-block kinds required.
         let (dir, _guard) = temp_dir();
         let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
+        // Downgrade the header to v5 in place: the pre-v6 resume case.
+        let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&session_path).expect("session reads");
+        let downgraded = raw.replacen("\"version\":6", "\"version\":5", 1);
+        assert_ne!(
+            downgraded, raw,
+            "header version literal found and downgraded"
+        );
+        std::fs::write(&session_path, downgraded).expect("downgraded header writes");
         let batch = vec![
             event(
                 1,
@@ -6091,6 +6096,37 @@ mod tests {
         let asset_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/assets/shadow-155-session-record-sample.jsonl");
         let asset = std::fs::read_to_string(asset_path).expect("asset reads");
+        // The asset's HEADER is part of the field-by-field sample (review
+        // fix): its version must equal the live constant, and the scripted
+        // session the test just wrote must carry the same header version —
+        // a bumped constant with a stale asset can no longer drift past
+        // this guard.
+        let asset_header: serde_json::Value =
+            serde_json::from_str(asset.lines().next().unwrap_or_default())
+                .expect("asset header parses");
+        assert_eq!(
+            asset_header
+                .get("version")
+                .and_then(serde_json::Value::as_u64),
+            Some(u64::from(shadow_protocol::CURRENT_SESSION_VERSION)),
+            "asset header version equals CURRENT_SESSION_VERSION"
+        );
+        let written_path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let written_header: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(&written_path)
+                .expect("session file reads")
+                .lines()
+                .next()
+                .unwrap_or_default(),
+        )
+        .expect("written header parses");
+        assert_eq!(
+            written_header
+                .get("version")
+                .and_then(serde_json::Value::as_u64),
+            Some(u64::from(shadow_protocol::CURRENT_SESSION_VERSION)),
+            "written session header matches the asset's version"
+        );
         let asset_kinds: Vec<String> = asset
             .lines()
             .skip(1)

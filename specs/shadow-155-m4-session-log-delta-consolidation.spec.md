@@ -45,6 +45,15 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   字面量 6（134-136 教训：勿随 CURRENT 常量走）；contract 断言字面量随迁；
   新写入端落 v6 头，旧读取端遇 v6 以 VersionTooNew 明确拒绝，新读取端读
   v5 及更早旧文件零迁移直过
+<!-- lint-ack: observable-decision-coverage — 由版本登记与旧头降级两场景覆盖 -->
+- 版本感知投影（评审修复）：consolidate_deltas_for_version(events, header_version)
+  为投影单源——头 ≥6 落 whole-block 形态；头 <6（旧会话 resume 后追加）把
+  合并段等价降级为单条完整文本 delta 行（ReasoningText→ReasoningDelta、
+  AssistantText→TextDelta），同一旧词汇表内保 O(块) 行数收敛、头不重写
+  （append-only 纪律不破）；新二进制永不向旧头文件写旧 schema 未定义的
+  行——VersionTooNew 保护承诺对所有被新二进制写过/续写过的文件保持真，
+  旧二进制不会在版本门放行后撞 Corrupt。词汇-版本门知识单源
+  EventKind::min_session_version（whole-block 两种类 =6，其余 =1）
 <!-- lint-ack: observable-decision-coverage — 由版本登记场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
@@ -59,9 +68,11 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   assistant_text/tool_call/tool_result/turn_usage/assistant_text 各一行），
   实现后的脚本化会话落盘结果必须与该形态逐 kind 一致；token 明细行
   （hit/miss/completion 三真值）位于每回合尾部，人眼可直接读
-- 受影响既有断言随语义机械更新（099 先例）：core 「deltas persist verbatim」
-  测试改为断言合并形态；spec 137 的逐 delta 持久化表述、spec 150 的
-  CURRENT_SESSION_VERSION=4 断言原地修订
+- 受影响既有断言随语义机械更新（099 先例；评审修复修订：合并断言的落点是
+  store 落盘边界——live 返回流按 149/137 契约保持逐 delta 断言不变，合并
+  形态由 store 侧 test_append_batch_persists_consolidated_events 家族断言）；
+  spec 137 的逐 delta 持久化表述、spec 150 的 CURRENT_SESSION_VERSION=4
+  断言原地修订
 
 ## 边界
 
@@ -193,6 +204,23 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   当 扫描 append_batch 函数体
   那么 存在对 consolidate_deltas 的调用（绕过投影的直接落盘形态不存在）
 
+场景: 旧头文件续写不产生新种类行（critical）
+  标签: critical
+  测试:
+    过滤: test_append_batch_to_old_header_keeps_old_vocabulary
+    层级: 单元
+  假设 头 version:5 的既有会话文件与一批相邻 delta 事件
+  当 append_batch 追加该批
+  那么 落盘行只含旧词汇（无 reasoning_text/assistant_text）且每合并段恰一条
+  完整文本 delta 行（O(块) 收敛保持、read 侧重建载荷等价、头原样不重写）
+
+场景: 词汇-版本门单源
+  测试:
+    过滤: test_min_session_version_pins_vocabulary_gates
+    层级: 单元
+  当 读取各事件种类的 min_session_version
+  那么 whole-block 两种类为 6、delta 两种类为 1（投影降级判定的知识单源）
+
 场景: live 流保持 delta 形态守卫
   测试:
     过滤: test_agent_live_stream_still_emits_deltas_structural
@@ -207,7 +235,7 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 场景: 旧 delta 文件恢复不回归（critical）
   标签: critical
   测试:
-    过滤: test_resume_v4_delta_file_reconstructs_messages
+    过滤: test_resume_old_header_delta_file_reconstructs_messages
     层级: 集成
   假设 手工构造 v4 头 + 逐 delta 事件的会话文件
   当 resume 读取并重建消息

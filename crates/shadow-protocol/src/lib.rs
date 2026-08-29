@@ -19,6 +19,7 @@ pub mod session;
 
 pub use event::{
     Event, EventKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport, consolidate_deltas,
+    consolidate_deltas_for_version,
 };
 pub use hashing::fnv1a;
 pub use redact::{REDACTED, redact_tree};

@@ -381,11 +381,13 @@ impl SubagentRuntime {
                     }
                     budget.cap_events(&mut turn_events);
                     // The final text is the accumulated (already-capped)
-                    // TextDelta payload — the bytes were charged exactly once
-                    // when the events were capped above, so deriving the final
-                    // text here does NOT spend the budget again.
+                    // streamed assistant text — the bytes were charged
+                    // exactly once when the events were capped above, so
+                    // deriving the final text here does NOT spend the budget
+                    // again. The dual-form accessor (contract 155) keeps the
+                    // derivation valid whichever form the stream carries.
                     for event in &turn_events {
-                        if let EventKind::TextDelta { text, .. } = &event.kind {
+                        if let Some(text) = event.kind.streamed_text() {
                             capped_final_text.push_str(text);
                         }
                     }
@@ -516,10 +518,15 @@ impl ResultBudget {
     /// tool-call argument or error message cannot bypass the budget).
     fn cap_events(&mut self, events: &mut [Event]) {
         for event in events {
+            // Streamed assistant text extracts through the protocol's
+            // dual-form accessor (contract 155), so both the delta and the
+            // whole-block forms are capped by one arm.
+            if let Some(text) = event.kind.streamed_text_mut() {
+                self.take(text);
+                continue;
+            }
             match &mut event.kind {
-                EventKind::TextDelta { text, .. }
-                | EventKind::AssistantText { text, .. }
-                | EventKind::ToolResult {
+                EventKind::ToolResult {
                     reference: ToolResultRef::Inline(text),
                     ..
                 } => self.take(text),

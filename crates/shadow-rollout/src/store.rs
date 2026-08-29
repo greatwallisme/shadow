@@ -307,12 +307,22 @@ impl SessionStore {
         // reasoning or assistant block. The live broadcast stream is
         // untouched; the single-event `append` path passes through
         // unchanged (prompt / terminal events are never deltas).
-        let consolidated = shadow_protocol::consolidate_deltas(events);
+        //
+        // The projection is version-aware (contract 155 review fix): the
+        // whole-block kinds are v6 vocabulary, so a batch destined for an
+        // older-header file (resume-and-append on a pre-v6 session) is
+        // written as one complete-text DELTA line per run instead — the
+        // same line-count win inside the old vocabulary. A new binary can
+        // therefore never leave a pre-v6 file holding lines that file's
+        // schema never defined (which would surface as Corrupt, not
+        // VersionTooNew, on an older reader).
         let path = self.session_path(session_id)?;
         let _lock = lock_file(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
+        let consolidated =
+            shadow_protocol::consolidate_deltas_for_version(events, Self::header_version(&path)?);
         ensure_newline_terminated(&path).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
@@ -555,28 +565,30 @@ impl SessionStore {
             return Ok(*value);
         }
         let path = self.session_path(session_id)?;
-        let file = fs::File::open(&path).map_err(|source| SessionError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let mut reader = BufReader::new(file);
-        let mut first = String::new();
-        reader
-            .read_line(&mut first)
-            .map_err(|source| SessionError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let value: Value =
-            serde_json::from_str(first.trim_end()).map_err(|e| SessionError::Corrupt {
-                path: path.clone(),
-                detail: format!("invalid header: {e}"),
-            })?;
+        let value = read_header_json(&path)?;
         let fork = value.get("fork_point").and_then(Value::as_u64);
         if let Ok(mut cache) = self.fork_points.write() {
             cache.insert(session_id.to_owned(), fork);
         }
         Ok(fork)
+    }
+
+    /// Reads the session file's header schema version, so the persistence
+    /// projection can match the vocabulary the FILE already speaks instead
+    /// of blindly writing the current one (contract 155 review fix). A
+    /// missing file (fresh session) reads as the current version; a
+    /// header without a readable version migrates to current on read
+    /// anyway, so defaulting there changes nothing observable.
+    fn header_version(path: &Path) -> Result<u32, SessionError> {
+        if !path.exists() {
+            return Ok(CURRENT_SESSION_VERSION);
+        }
+        let value = read_header_json(path)?;
+        let version = value
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        Ok(u32::try_from(version).unwrap_or(u32::MAX))
     }
 
     /// Exports the audit projection of a session with sensitive fields redacted
@@ -651,6 +663,29 @@ fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
 /// Parses a header JSON line into a [`SessionHeader`].
 fn parse_header(line: &str) -> Result<SessionHeader, String> {
     serde_json::from_str(line).map_err(|e| format!("invalid header: {e}"))
+}
+
+/// Reads and parses ONLY the first line of a session file (the header),
+/// as a raw JSON value — the shared first-line read behind the fork-point
+/// and header-version probes, so neither walks the whole JSONL
+/// (contract 046 single-first-line discipline).
+fn read_header_json(path: &Path) -> Result<Value, SessionError> {
+    let file = fs::File::open(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut first = String::new();
+    reader
+        .read_line(&mut first)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    serde_json::from_str(first.trim_end()).map_err(|e| SessionError::Corrupt {
+        path: path.to_path_buf(),
+        detail: format!("invalid header: {e}"),
+    })
 }
 
 /// Counts the number of already-written event lines in a session file.
@@ -2013,6 +2048,110 @@ mod tests {
         let loaded = store.resume(&id).expect("resumes");
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2], "continuous numbering across batches");
+    }
+
+    #[test]
+    fn test_append_batch_to_old_header_keeps_old_vocabulary() {
+        // Version-aware projection (contract 155 review fix): a batch
+        // appended to a pre-v6 session file keeps the file's own
+        // vocabulary — each merged run lands as ONE complete-text delta
+        // line, never a v6-only kind. An older binary reading the extended
+        // file therefore sees only kinds its schema defined (VersionTooNew
+        // protection stays truthful; no Corrupt-on-unknown-line).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        // Downgrade the header to v5 in place: the pre-v6 resume case
+        // (the store itself never rewrites the header on append).
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session reads");
+        let downgraded = raw.replacen(
+            &format!("\"version\":{session_v6}", session_v6 = 6),
+            "\"version\":5",
+            1,
+        );
+        assert_ne!(
+            downgraded, raw,
+            "header version literal found and downgraded"
+        );
+        std::fs::write(&path, downgraded).expect("downgraded header writes");
+        let batch: Vec<Event> = vec![
+            Event {
+                seq: 1,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::ReasoningDelta {
+                    text: "think ".to_owned(),
+                },
+            },
+            Event {
+                seq: 2,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::ReasoningDelta {
+                    text: "more".to_owned(),
+                },
+            },
+            Event {
+                seq: 3,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::TextDelta {
+                    index: 0,
+                    text: "你好".to_owned(),
+                },
+            },
+            Event {
+                seq: 4,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::TextDelta {
+                    index: 0,
+                    text: "，世界".to_owned(),
+                },
+            },
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let raw = std::fs::read_to_string(&path).expect("session reads");
+        assert!(!raw.contains("reasoning_text"), "no v6 kind in a v5 file");
+        assert!(!raw.contains("assistant_text"), "no v6 kind in a v5 file");
+        // The line-count win survives the downgrade: one complete-text
+        // delta line per run, not one line per fragment.
+        let data_lines = raw.lines().count() - 1; // header
+        assert_eq!(data_lines, 2, "one merged line per run: {raw}");
+        // The read side rebuilds the identical payloads from the delta
+        // forms (dual-form equivalence).
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(
+            loaded.events[0].kind,
+            EventKind::ReasoningDelta {
+                text: "think more".to_owned()
+            }
+        );
+        assert_eq!(
+            loaded.events[1].kind,
+            EventKind::TextDelta {
+                index: 0,
+                text: "你好，世界".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_header_version_probe_reads_first_line_only_shape() {
+        // A v6 header keeps the whole-block forms; the probe defaults a
+        // missing file to the current version so a fresh session's first
+        // batch is never downgraded.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        assert_eq!(SessionStore::header_version(&path).expect("reads"), 6);
+        let missing = store.sessions_dir().join("no-such.jsonl");
+        assert_eq!(
+            SessionStore::header_version(&missing).expect("reads"),
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
     }
 
     #[test]

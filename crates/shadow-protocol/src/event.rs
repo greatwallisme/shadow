@@ -276,6 +276,53 @@ impl EventKind {
         }
     }
 
+    /// The streamed assistant text, in EITHER streaming form: the live
+    /// [`EventKind::TextDelta`] or the persisted whole-block
+    /// [`EventKind::AssistantText`] (contract 155). The single dual-form
+    /// extraction source — consumers must not re-enumerate the pair by
+    /// hand, or a future text-bearing kind silently drops text.
+    #[must_use]
+    pub fn streamed_text(&self) -> Option<&str> {
+        match self {
+            Self::TextDelta { text, .. } | Self::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The mutable streamed assistant text, in either streaming form
+    /// (the mutable face of [`EventKind::streamed_text`], for payload
+    /// rewriting such as the subagent result budget).
+    pub fn streamed_text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::TextDelta { text, .. } | Self::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The streamed chain-of-thought text, in EITHER streaming form: the
+    /// live [`EventKind::ReasoningDelta`] or the persisted whole-block
+    /// [`EventKind::ReasoningText`] (contract 155).
+    #[must_use]
+    pub fn streamed_reasoning(&self) -> Option<&str> {
+        match self {
+            Self::ReasoningDelta { text, .. } | Self::ReasoningText { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The minimum session schema version whose event vocabulary includes
+    /// this kind (contract 155): the whole-block persistence kinds exist
+    /// only from v6 on, everything else has been in the vocabulary since
+    /// the first versioned file. The store consults this before writing a
+    /// kind into a file whose header predates it.
+    #[must_use]
+    pub fn min_session_version(&self) -> u32 {
+        match self {
+            Self::ReasoningText { .. } | Self::AssistantText { .. } => 6,
+            _ => 1,
+        }
+    }
+
     /// The tool-call arguments, when this is a [`EventKind::ToolCall`].
     #[must_use]
     pub fn tool_call_arguments(&self) -> Option<&serde_json::Value> {
@@ -457,6 +504,57 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
     }
     flush(&mut out, &mut pending);
     out
+}
+
+/// The persistence projection of [`consolidate_deltas`] for one session
+/// file (contract 155): merges contiguous delta runs AND keeps the
+/// written vocabulary compatible with the file's header version.
+///
+/// When `header_version` knows the whole-block kinds (>= 6) this is
+/// exactly `consolidate_deltas`. When it does not (an older session being
+/// appended to by a newer binary), each whole-block run is written as ONE
+/// complete-text delta line of the OLD vocabulary instead — the same
+/// O(block) line-count win, zero v6-only kinds in a pre-v6 file, so an
+/// older binary reading the file never hits a `Corrupt` parse error on a
+/// line its schema never defined (the VersionTooNew protection promise
+/// stays truthful for every file a new binary writes or extends).
+///
+/// Inputs that are already whole-block events pass through unchanged when
+/// the header knows them; a pre-v6 header downgrades them to the
+/// equivalent delta form. The function is idempotent for a fixed
+/// `header_version`.
+#[must_use]
+pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> Vec<Event> {
+    let merged = consolidate_deltas(events);
+    let whole_block_version = EventKind::ReasoningText {
+        text: String::new(),
+    }
+    .min_session_version();
+    if header_version >= whole_block_version {
+        return merged;
+    }
+    merged
+        .into_iter()
+        .map(|event| {
+            let Event {
+                seq,
+                ts,
+                turn_id,
+                kind,
+            } = event;
+            let kind = match kind {
+                EventKind::ReasoningText { text } => EventKind::ReasoningDelta { text },
+                EventKind::AssistantText { index, text } => EventKind::TextDelta { index, text },
+                other => other,
+            };
+            Event {
+                seq,
+                ts,
+                turn_id,
+                kind,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -800,6 +898,106 @@ mod tests {
         assert!(line.contains(r#""kind":{"type":"reasoning_text""#));
         assert!(line.contains("第一段 second"));
         assert!(!line.contains('\n'), "one physical line, no bare newline");
+    }
+
+    #[test]
+    fn test_consolidate_for_version_keeps_old_vocabulary() {
+        // Version-aware projection (contract 155 review fix): a pre-v6
+        // header downgrades the whole-block forms to one complete-text
+        // delta line each — same merge, old vocabulary — while a v6
+        // header keeps them. Nothing else changes shape.
+        let batch = [
+            event(
+                1,
+                EventKind::ReasoningDelta {
+                    text: "a".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::ReasoningDelta {
+                    text: "b".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "c".to_owned(),
+                },
+            ),
+            event(
+                4,
+                EventKind::TurnUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 2,
+                    completion_tokens: 3,
+                },
+            ),
+        ];
+        let v6 = consolidate_deltas_for_version(&batch, 6);
+        assert_eq!(
+            kinds(&v6),
+            vec!["reasoning_text", "assistant_text", "turn_usage"]
+        );
+        let v5 = consolidate_deltas_for_version(&batch, 5);
+        assert_eq!(
+            kinds(&v5),
+            vec!["reasoning_delta", "text_delta", "turn_usage"]
+        );
+        assert_eq!(
+            v5[0].kind,
+            EventKind::ReasoningDelta {
+                text: "ab".to_owned()
+            }
+        );
+        assert_eq!(
+            v5[1].kind,
+            EventKind::TextDelta {
+                index: 0,
+                text: "c".to_owned()
+            }
+        );
+        // The head envelope survives the downgrade (first event of the
+        // run), and idempotence holds for a fixed header version.
+        assert_eq!(v5[0].seq, 1);
+        assert_eq!(consolidate_deltas_for_version(&v5, 5), v5);
+    }
+
+    #[test]
+    fn test_min_session_version_pins_vocabulary_gates() {
+        // The whole-block kinds are v6 vocabulary; everything else has
+        // been present since the first versioned file (contract 155).
+        assert_eq!(
+            EventKind::ReasoningText {
+                text: String::new()
+            }
+            .min_session_version(),
+            6
+        );
+        assert_eq!(
+            EventKind::AssistantText {
+                index: 0,
+                text: String::new()
+            }
+            .min_session_version(),
+            6
+        );
+        assert_eq!(
+            EventKind::ReasoningDelta {
+                text: String::new()
+            }
+            .min_session_version(),
+            1
+        );
+        assert_eq!(
+            EventKind::TextDelta {
+                index: 0,
+                text: String::new()
+            }
+            .min_session_version(),
+            1
+        );
     }
 
     #[test]
