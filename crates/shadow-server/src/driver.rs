@@ -278,7 +278,10 @@ impl ServeHarness {
     /// the same coordinate system the memory store resolves). `None`
     /// disables the audit face — the `[serve] audit_enabled` switch resolved
     /// `false`, or no global base exists; either way the session runs
-    /// without it, audit is an observability face never a dependency.
+    /// without it, audit is an observability face never a dependency. The
+    /// project root for the audit path is passed, not re-resolved (review
+    /// fix: the caller already resolved it into the tool context — one cwd
+    /// per session, structurally impossible to diverge).
     ///
     /// # Errors
     ///
@@ -288,14 +291,14 @@ impl ServeHarness {
         store: Arc<SessionStore>,
         recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
         audit_base: Option<&std::path::Path>,
+        project_root: &std::path::Path,
     ) -> Result<Self, String> {
         let session_id = store.create(harness.model()).map_err(|e| e.to_string())?;
         let audit = audit_base.map(|base| {
-            AuditLog::new(audit_log_path(
-                base,
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                &session_id,
-            ))
+            let path = audit_log_path(base, project_root, &session_id);
+            let mut log = AuditLog::with_header(&session_id, chrono::Utc::now());
+            log.set_path(path);
+            log
         });
         Ok(Self {
             harness: Arc::new(tokio::sync::Mutex::new(harness)),
@@ -333,33 +336,29 @@ fn persist_logged(store: &SessionStore, session_id: &str, batch: &[Event], faile
 /// session file: it is written synchronously at the same point, in the same
 /// event order, so a reader can never see the two disagree. A write failure
 /// warns and moves on — the turn already ran and the session already
-/// persisted (contract 031 discipline: audit never blocks the session).
-/// The first append writes the header line through
-/// [`AuditLog::header_line`], the one constructor both entry points share.
+/// persisted (contract 031 discipline: audit never blocks the session). The
+/// header line is owned by the log itself (`AuditLog::with_header`, review
+/// fix: no per-turn metadata probe, and a removed file regains its header).
 fn append_audit_logged(audit: &AuditLog, session_id: &str, batch: &[Event]) {
-    // Header line on first use: a missing or zero-length file has not been
-    // written by this or a previous serve process yet.
-    let needs_header = audit.path().metadata().map_or(true, |m| m.len() == 0);
-    if needs_header {
-        let header = AuditLog::header_line(session_id, chrono::Utc::now());
-        if let shadow_audit::AppendOutcome::Failed(e) = audit.append_raw(&header) {
-            warn_audit_failure(session_id, &e);
-        }
-    }
-    for record in batch.iter().filter_map(shadow_audit::project) {
+    // Every audited event is attempted even after one fails (review fix):
+    // a failing disk must not silently shorten the projection by more than
+    // the one warning already reports — the file may recover mid-batch, and
+    // each attempt is a separate chance to land the record.
+    for (index, record) in batch.iter().filter_map(shadow_audit::project).enumerate() {
         if let shadow_audit::AppendOutcome::Failed(e) = audit.append(&record) {
-            warn_audit_failure(session_id, &e);
-            return;
+            warn_audit_failure(session_id, &e, index);
         }
     }
 }
 
-/// The single warning the audit face may emit per failure: one line naming
-/// session and cause, never a panic and never a session interruption.
-fn warn_audit_failure(session_id: &str, error: &str) {
+/// The warning the audit face emits per record failure: one line naming
+/// session, the failed record's batch index and the cause, never a panic and
+/// never a session interruption.
+fn warn_audit_failure(session_id: &str, error: &str, batch_index: usize) {
     tracing::warn!(
         name: "serve.driver.audit_append_failed",
         session_id = %session_id,
+        batch_index = batch_index,
         error_message = %error,
         "audit record could not be appended; the session is unaffected"
     );

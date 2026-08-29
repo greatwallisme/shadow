@@ -285,70 +285,61 @@ pub(crate) fn session_store() -> shadow_rollout::SessionStore {
 /// Resolves the serve audit base directory in ONE pass (contract 165): the
 /// `[serve] audit_enabled` switch (default on — remote access is the
 /// audit-compliance scenario) and the SAME platform-global directory the
-/// memory store resolves against. `None` disables the trail: the switch
-/// resolved off, or no global base exists (a warning, never a startup
-/// failure — audit is an observability face, not a dependency).
+/// memory store resolves against. `Err` is a classified startup failure
+/// (review fix, contract 139 discipline): a mistyped switch value must fail
+/// the serve assembly, never silently downgrade the default-on compliance
+/// face. `Ok(None)` disables the trail: the switch resolved off, or no
+/// global base exists (a warning, never a startup failure — audit is an
+/// observability face, not a dependency).
 pub(crate) fn resolve_serve_audit_base(
     config: Option<&shadow_config::Config>,
-) -> Option<std::path::PathBuf> {
+) -> Result<Option<std::path::PathBuf>, String> {
     match shadow_config::serve_audit_enabled_from_config(config) {
         Ok(true) => {}
-        Ok(false) => return None,
-        Err(diagnostic) => {
-            crate::err_out(format!("shadow: {diagnostic}"));
-            return None;
-        }
+        Ok(false) => return Ok(None),
+        Err(diagnostic) => return Err(diagnostic),
     }
     let base = shadow_instructions::InstructionLoader::platform_global_dir();
     if base.is_none() {
         crate::err_out("shadow: warning: no global config directory; serve audit trail disabled");
     }
-    base
+    Ok(base)
 }
 
-/// Builds one audit export line for a stored session (contract 165, export
-/// entry point): header line first, then every audited event projected
-/// through `shadow_audit::project` — the SAME projection the serve entry
-/// point appends with, so the two file shapes cannot drift. Returns `Err`
-/// when the session does not exist (the message lists the available
-/// sessions so a typo is diagnosable, and the caller writes no file).
-pub(crate) fn audit_export_lines(session_id: &str) -> Result<String, String> {
+/// Builds one audit export for a stored session (contract 165, export
+/// entry point): the bytes come from `shadow_audit::AuditLog::export_bytes`
+/// with the single-source header line first (review fix: one line-assembly
+/// face in the audit crate, every line newline-terminated — the same byte
+/// shape the serve entry's `writeln!` produces). Returns `Err` when the
+/// session does not exist (the message lists the available sessions so a
+/// typo is diagnosable, and the caller writes no file).
+pub(crate) fn audit_export_bytes(session_id: &str) -> Result<Vec<u8>, String> {
     let store = session_store();
     let loaded = store.load(session_id).map_err(|e| match e {
         shadow_rollout::SessionError::NotFound { .. } => {
             format!(
                 "session {session_id} not found; available sessions: {}",
-                available_session_ids(&store)
+                store.session_ids().join(", ")
             )
         }
         other => other.to_string(),
     })?;
-    let mut out = shadow_audit::AuditLog::header_line(session_id, chrono::Utc::now());
-    for record in loaded.events.iter().filter_map(shadow_audit::project) {
-        let line = serde_json::to_string(&record)
-            .map_err(|e| format!("audit record serialize failed: {e}"))?;
-        out.push('\n');
-        out.push_str(&line);
-    }
-    Ok(out)
+    let mut bytes =
+        shadow_audit::AuditLog::header_line(session_id, chrono::Utc::now()).into_bytes();
+    bytes.push(b'\n');
+    bytes.extend(
+        shadow_audit::AuditLog::export_bytes(&loaded.events)
+            .map_err(|e| format!("audit record serialize failed: {e}"))?,
+    );
+    Ok(bytes)
 }
 
-/// The session ids present in the store, sorted (the diagnostic face for a
-/// missing-session export). A missing or unreadable sessions directory
-/// yields an empty list — the error still names the requested id.
-fn available_session_ids(store: &shadow_rollout::SessionStore) -> String {
-    let mut ids = std::fs::read_dir(store.sessions_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.strip_suffix(".jsonl").map(ToOwned::to_owned)
-        })
-        .collect::<Vec<_>>();
-    ids.sort();
-    ids.join(", ")
+/// The default audit export file for a stored session (contract 165 review
+/// fix): `<cwd>/.shadow/audit/` next to the session store — derived from
+/// the SAME store root resolution `session_store` owns, never re-derived.
+/// The caller appends `<session_id>.jsonl`.
+pub(crate) fn default_audit_export_dir() -> std::path::PathBuf {
+    session_store().root().join("audit")
 }
 
 /// A session loaded by the seeding path: the events read from disk ride along

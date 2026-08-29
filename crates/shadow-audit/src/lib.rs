@@ -13,6 +13,9 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+
 use serde_json::Value;
 use shadow_protocol::{Event, EventKind};
 
@@ -343,25 +346,40 @@ fn yaml_continuation_end(bytes: &[u8], nl: usize) -> usize {
     }
 }
 
+/// The shared write state one [`AuditLog`] family (original + clones) keeps:
+/// the lazily opened append handle and the pending header line. Clones share
+/// one state through the `Arc` — a fresh open per clone would interleave
+/// buffers and corrupt line order, and a per-clone header would rewrite the
+/// header line once per clone.
+#[derive(Debug, Default)]
+struct SharedState {
+    /// Lazily opened persistent append handle: one open per log lifetime
+    /// instead of one per record (the audit path runs at tool-call rate).
+    /// The interior Option is armed on first append; on failure the handle
+    /// is dropped so the next append retries a fresh open.
+    handle: Option<std::fs::File>,
+    /// Whether the CURRENT file (the one `handle` points at) has its header
+    /// line yet. Reset whenever the handle is dropped or found unlinked, so
+    /// a reopened file regains its header (contract 165 review fix).
+    header_written: bool,
+    /// The single-source header line, pre-armed by [`AuditLog::with_header`]
+    /// (contract 165 review fix). `None` for a plain `AuditLog::new` log.
+    header: Option<String>,
+}
+
 /// The audit writer: appends sanitized records to an audit JSONL file.
 ///
 /// Audit failures never propagate to the caller: [`AuditLog::append`]
 /// logs the failure (tracing) and returns an `error` event suitable for
 /// the session stream, so the main session continues.
 ///
-/// `Clone` shares the lazily opened append handle behind an `Arc` (contract
-/// 165: the serve harness clones the log into each turn task — one open
-/// file, many turn tasks, no per-task reopen).
+/// `Clone` shares the append state behind an `Arc` (contract 165: the serve
+/// harness clones the log into each turn task — one open file, many turn
+/// tasks, no per-task reopen).
 #[derive(Clone, Debug)]
 pub struct AuditLog {
     path: PathBuf,
-    /// Lazily opened persistent append handle: one open per log lifetime
-    /// instead of one per record (the audit path runs at tool-call rate).
-    /// The interior Option is armed on first append; on failure the handle
-    /// is dropped so the next append retries a fresh open. Clones share one
-    /// handle through the `Arc` (a fresh open per clone would interleave
-    /// buffers and corrupt line order).
-    handle: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    state: std::sync::Arc<std::sync::Mutex<SharedState>>,
 }
 
 /// Outcome of appending a record.
@@ -387,8 +405,29 @@ impl AuditLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            state: std::sync::Arc::new(std::sync::Mutex::new(SharedState::default())),
         }
+    }
+
+    /// Creates an audit log with the single-source header line pre-armed
+    /// (contract 165 review fix): the log owns the header decision instead of
+    /// every consumer re-deriving it, so the serve entry's per-turn header
+    /// probe cannot drift from the export entry's unconditional header.
+    #[must_use]
+    pub fn with_header(session_id: &str, generated_at: chrono::DateTime<chrono::Utc>) -> Self {
+        let log = Self::new(PathBuf::new());
+        if let Ok(mut state) = log.state.lock() {
+            state.header = Some(Self::header_line(session_id, generated_at));
+        }
+        log
+    }
+
+    /// Binds the target file path (the `with_header` constructor flow: the
+    /// header is keyed by session id, the path is derived from it after —
+    /// one builder-style step so the serve assembly needs no second
+    /// constructor carrying both).
+    pub fn set_path(&mut self, path: impl Into<PathBuf>) {
+        self.path = path.into();
     }
 
     /// The audit file's first line (contract 165 single source): format,
@@ -450,26 +489,60 @@ impl AuditLog {
     }
 
     fn write_line(&self, line: &str) -> std::io::Result<()> {
-        // Fast path: the persistent handle is already armed.
-        if let Ok(mut guard) = self.handle.lock()
-            && let Some(file) = guard.as_mut()
-        {
-            return writeln!(file, "{line}");
+        // The whole write (header-if-needed + the line) runs under one lock:
+        // clones share the state, so no interleaving can split a header from
+        // its first record. The header is flushed before the first line of
+        // the CURRENT file — the "needed" check happens INSIDE write_once
+        // after the reopen decision, so a file removed mid-session regains
+        // its header (contract 165 review fix).
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|poisoned| std::io::Error::other(poisoned.to_string()))?;
+        self.write_once(&mut state, line)
+    }
+
+    /// One writeln against the current handle state: fast path on the armed
+    /// handle, slow path opening the file (private 0700/0600, contract 046
+    /// review fix) and arming the handle for the log's lifetime. A file
+    /// (re)opened here receives the pre-armed header first, so the header
+    /// always precedes the first record of the current file.
+    fn write_once(&self, state: &mut SharedState, line: &str) -> std::io::Result<()> {
+        if let Some(file) = state.handle.as_mut() {
+            // An externally removed (unlinked) file keeps the open handle
+            // writing into a detached inode: the write "succeeds" while the
+            // data vanishes with the file (review fix). Detect it through
+            // the link count and fall through to the slow path, which
+            // reopens (and thereby recreates) the file.
+            #[cfg(unix)]
+            {
+                if file.metadata().is_ok_and(|m| m.nlink() == 0) {
+                    state.handle = None;
+                    state.header_written = false;
+                } else {
+                    return writeln!(file, "{line}");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return writeln!(file, "{line}");
+            }
         }
-        // Slow path (first append or retry after failure): open once and
-        // keep the handle for the log's lifetime.
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        let result = writeln!(&file, "{line}");
-        if result.is_ok()
-            && let Ok(mut guard) = self.handle.lock()
+        let mut file = open_audit_file(&self.path)?;
+        let mut result = Ok(());
+        if !state.header_written
+            && let Some(header) = state.header.clone()
         {
-            *guard = Some(file);
+            result = writeln!(file, "{header}");
+            if result.is_ok() {
+                state.header_written = true;
+            }
+        }
+        if result.is_ok() {
+            result = writeln!(file, "{line}");
+        }
+        if result.is_ok() {
+            state.handle = Some(file);
         }
         result
     }
@@ -488,6 +561,29 @@ impl AuditLog {
             .collect::<Result<Vec<_>, _>>()
             .map(|lines| lines.join("\n"))
     }
+
+    /// Builds the full export file bytes for a stored session's events
+    /// (contract 165 review fix: the single line-assembly face). The header
+    /// line comes first and EVERY line is newline-terminated — the same
+    /// byte shape the serve entry's `writeln!` produces, so the two entry
+    /// points' files compare equal for the same projection (a missing
+    /// trailing newline reads as a torn tail, the rollout store's own
+    /// `ensure_newline_terminated` contract).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuditError::Serialize`] when a record cannot be serialized.
+    pub fn export_bytes(events: &[Event]) -> Result<Vec<u8>, AuditError> {
+        let records = events.iter().filter_map(project).collect::<Vec<_>>();
+        let mut bytes = Vec::new();
+        for record in &records {
+            let line =
+                serde_json::to_string(record).map_err(|e| AuditError::Serialize(e.to_string()))?;
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
 }
 
 /// Audit error type.
@@ -499,4 +595,40 @@ pub enum AuditError {
     /// Reading or writing the audit file failed.
     #[error("audit io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Opens (or creates) the audit file append-only. On unix the parent
+/// directory is created private (0700) and the file 0600 — the audit
+/// payload class matches the session store's privacy discipline (contract
+/// 046 review fix: the audit face must not be more readable than the data
+/// face it projects).
+#[cfg(unix)]
+fn open_audit_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Non-unix variant: umask governs both the directory and the file.
+#[cfg(not(unix))]
+fn open_audit_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
 }

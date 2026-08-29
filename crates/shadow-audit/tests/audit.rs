@@ -570,3 +570,94 @@ fn test_audit_projects_bash_exec() {
     let record = project(&timed_out).expect("times out projects");
     assert!(record.summary.contains("timeout"), "{}", record.summary);
 }
+
+#[test]
+fn test_with_header_writes_header_before_first_record() {
+    // Contract 165 review fix: the log owns the header (with_header), the
+    // write path flushes it before the first line, and every line is
+    // newline-terminated — the same byte shape both entry points produce.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("audit").join("trail.jsonl");
+    let mut log = AuditLog::with_header("sess-h", Utc::now());
+    log.set_path(&path);
+    let record = shadow_audit::AuditRecord {
+        seq: 1,
+        kind: "tool_call".to_owned(),
+        turn_id: "t-1".to_owned(),
+        summary: "tool_call bash: {}".to_owned(),
+    };
+    assert_eq!(log.append(&record), AppendOutcome::Written);
+    let content = std::fs::read_to_string(&path).expect("audit written");
+    let mut lines = content.lines();
+    let header = lines.next().expect("header first");
+    assert!(
+        header.contains("\"format\":\"shadow-audit\"")
+            && header.contains("\"session_id\":\"sess-h\""),
+        "the pre-armed header lands first: {header}"
+    );
+    assert_eq!(
+        lines.next().expect("record after header"),
+        content.lines().nth(1).expect("record line")
+    );
+    assert!(
+        content.ends_with('\n'),
+        "every line is newline-terminated (the serve writeln! shape)"
+    );
+    // No duplicate header on a second append.
+    assert_eq!(log.append(&record), AppendOutcome::Written);
+    let content = std::fs::read_to_string(&path).expect("audit rereadable");
+    assert_eq!(
+        content.matches("\"format\":\"shadow-audit\"").count(),
+        1,
+        "the header is written exactly once"
+    );
+}
+
+#[test]
+fn test_header_re_armed_after_external_removal() {
+    // Contract 165 review fix: when the audit file is removed mid-session
+    // (log rotation), the slow path re-opens the file and the still-pending
+    // header regains its first line — records never land in an unlinked
+    // inode without a header.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("audit").join("trail.jsonl");
+    let mut log = AuditLog::with_header("sess-r", Utc::now());
+    log.set_path(&path);
+    let record = shadow_audit::AuditRecord {
+        seq: 1,
+        kind: "tool_call".to_owned(),
+        turn_id: "t-1".to_owned(),
+        summary: "tool_call bash: {}".to_owned(),
+    };
+    assert_eq!(log.append(&record), AppendOutcome::Written);
+    std::fs::remove_file(&path).expect("external removal");
+    assert_eq!(log.append(&record), AppendOutcome::Written);
+    let content = std::fs::read_to_string(&path).expect("recreated file readable");
+    let mut lines = content.lines();
+    let header = lines.next().expect("header regained first");
+    assert!(
+        header.contains("\"format\":\"shadow-audit\""),
+        "the recreated file opens with the header line: {header}"
+    );
+    assert!(lines.next().is_some(), "the record follows");
+}
+
+#[test]
+fn test_export_bytes_newline_terminated() {
+    // Contract 165 review fix: the export line-assembly lives in the audit
+    // crate and every line is newline-terminated, matching the serve
+    // entry's writeln! shape byte for byte.
+    let events = vec![event(
+        1,
+        EventKind::UserPrompt {
+            text: "q".to_owned(),
+        },
+    )];
+    let bytes = AuditLog::export_bytes(&events).expect("export bytes");
+    let text = String::from_utf8(bytes).expect("utf8");
+    assert!(
+        text.ends_with('\n'),
+        "the export ends with a newline terminator: {text:?}"
+    );
+    assert_eq!(text.lines().count(), 1);
+}

@@ -189,10 +189,13 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // Contract 165: the serve audit trail rides the same assembly. The
     // single-source resolution (switch read + platform-global base) lives
     // in run.rs's shared helper, the same place the memory base resolves.
-    // `None` disables the trail: the switch resolved off, or no global base
-    // exists (a warning, never a startup failure — audit is an
-    // observability face).
-    let audit_base = crate::run::resolve_serve_audit_base(config.as_ref());
-    let serve_harness = ServeHarness::new(harness, store, recaller, audit_base.as_deref())?;
+    // A mistyped switch value is a classified startup failure (review fix,
+    // contract 139 discipline); `Ok(None)` disables the trail: the switch
+    // resolved off, or no global base exists (a warning, never a startup
+    // failure — audit is an observability face). The project root is the
+    // cwd already resolved for the assembly (review fix: one cwd per
+    // session, passed structurally instead of re-resolved in the driver).
+    let audit_base = crate::run::resolve_serve_audit_base(config.as_ref())?;
+    let serve_harness = ServeHarness::new(harness, store, recaller, audit_base.as_deref(), &cwd)?;
     Ok(ServeRunner::new(Box::new(serve_harness)))
 }

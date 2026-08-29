@@ -4,7 +4,7 @@
 //! persistence, busy serialization).
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -43,18 +43,27 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
 /// The scripted fixture (contract 162 test assembly): a real
 /// [`AgentHarness`] over [`ScriptedProvider`] with the given turns,
 /// persisted to a temporary rollout store. Dropping the fixture removes
-/// the store directory.
+/// the store directory. `audit` carries the dedicated audit base when the
+/// contract 165 scenarios need one — one assembly, parameterized (review
+/// fix: no second fixture type to keep in lockstep).
 struct Fixture {
     runner: Arc<ServeRunner>,
     store: Arc<SessionStore>,
     session_id: String,
+    /// The project root the audit path resolved against (exposed so the
+    /// audit scenarios compute the exact file the driver writes).
+    project_root: std::path::PathBuf,
     _dir: TempDir,
     _spill: TempDir,
 }
 
 impl Fixture {
-    /// Builds the fixture with the given provider turns.
-    fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
+    /// Builds the fixture with the given provider turns; `audit_base` arms
+    /// the serve audit face against a dedicated temp directory.
+    fn with_turns_and_audit(
+        turns: Vec<Vec<ProviderChunk>>,
+        audit_base: Option<&std::path::Path>,
+    ) -> Self {
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
         let dir = TempDir::new().expect("temp store dir");
         let spill = TempDir::new().expect("temp spill dir");
@@ -72,16 +81,27 @@ impl Fixture {
             &context,
         );
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-        let serve_harness = ServeHarness::new(harness, Arc::clone(&store), None, None)
-            .expect("rollout session creates");
+        // The audit project root is a dedicated subdir of the store temp
+        // dir (NOT the process cwd): each fixture's audit file lands inside
+        // its own sandbox, no test writes outside its temp root.
+        let project_root = dir.path().join("proj");
+        let serve_harness =
+            ServeHarness::new(harness, Arc::clone(&store), None, audit_base, &project_root)
+                .expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
             store,
             session_id,
+            project_root,
             _dir: dir,
             _spill: spill,
         }
+    }
+
+    /// Builds the fixture with the given provider turns.
+    fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
+        Self::with_turns_and_audit(turns, None)
     }
 
     /// The default scripted fixture: one turn replying "hi from model".
@@ -564,8 +584,14 @@ async fn test_serve_concurrent_request_busy_frame() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness =
-        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("session creates");
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        None,
+        &dir.path().join("proj"),
+    )
+    .expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -639,7 +665,8 @@ async fn test_serve_try_submit_serializes() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, store, None, None).expect("session creates");
+    let serve_harness = ServeHarness::new(harness, store, None, None, &dir.path().join("proj"))
+        .expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let r1 = Arc::clone(&runner);
@@ -732,8 +759,14 @@ async fn test_serve_frames_stream_during_turn() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness =
-        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("creates");
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        None,
+        &dir.path().join("proj"),
+    )
+    .expect("creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -845,8 +878,14 @@ async fn test_serve_failed_turn_classified_error_stream() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness =
-        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("creates");
+    let serve_harness = ServeHarness::new(
+        harness,
+        Arc::clone(&store),
+        None,
+        None,
+        &dir.path().join("proj"),
+    )
+    .expect("creates");
     let session_id = serve_harness.session_id().to_owned();
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
@@ -1288,74 +1327,22 @@ fn test_missing_token_rejected() {
 
 // --- Contract 165: the serve audit entry point ---
 
-/// A fixture variant with the audit face enabled (contract 165): the audit
-/// base is a dedicated temp directory so the test reads exactly the file
-/// the turn appended.
-struct AuditFixture {
-    runner: Arc<ServeRunner>,
-    store: Arc<SessionStore>,
-    session_id: String,
-    audit_dir: TempDir,
-    _dir: TempDir,
-    _spill: TempDir,
+/// Builds the audit-enabled fixture (contract 165): one assembly with the
+/// audit base armed — the same [`Fixture`] the transport scenarios use, no
+/// second fixture type to keep in lockstep (review fix).
+fn audit_fixture(turns: Vec<Vec<ProviderChunk>>) -> (Arc<Fixture>, TempDir) {
+    let audit_base = TempDir::new().expect("temp audit base");
+    let fixture = Arc::new(Fixture::with_turns_and_audit(
+        turns,
+        Some(audit_base.path()),
+    ));
+    (fixture, audit_base)
 }
 
-impl AuditFixture {
-    fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
-        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-audit", turns));
-        let dir = TempDir::new().expect("temp store dir");
-        let spill = TempDir::new().expect("temp spill dir");
-        let audit_dir = TempDir::new().expect("temp audit base");
-        let mut context = ToolContext::new(PathBuf::from("."), spill.path().to_path_buf());
-        context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
-            shadow_execpolicy::PermissionModel::default(),
-        )));
-        let context = Arc::new(context);
-        let harness = shadow_sdk::AgentHarness::new(
-            provider,
-            Arc::new(shadow_core::tooling::builtin_registry()),
-            &context,
-        );
-        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-        let serve_harness =
-            ServeHarness::new(harness, Arc::clone(&store), None, Some(audit_dir.path()))
-                .expect("session creates");
-        let session_id = serve_harness.session_id().to_owned();
-        Self {
-            runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
-            store,
-            session_id,
-            audit_dir,
-            _dir: dir,
-            _spill: spill,
-        }
-    }
-
-    /// The audit file this fixture's session appends to (contract 165 path
-    /// shape: `<base>/projects/<sanitized>/audit/<session_id>.jsonl`). The
-    /// project root is the process cwd — the same value `ServeHarness::new`
-    /// resolves, so this is exactly the path the driver writes.
-    fn audit_path(&self) -> PathBuf {
-        shadow_server::driver::audit_log_path(
-            self.audit_dir.path(),
-            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            &self.session_id,
-        )
-    }
-
-    /// Binds an ephemeral port and serves the router with this fixture's
-    /// runner (same shape the main fixture uses).
-    async fn spawn(self: &Arc<Self>, token: &str) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral");
-        let addr = listener.local_addr().expect("local addr");
-        let state = state_with(configured(token), Arc::clone(&self.runner));
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router(state)).await;
-        });
-        addr
-    }
+/// The audit file a fixture's session appends to (contract 165 path shape:
+/// `<base>/projects/<sanitized>/audit/<session_id>.jsonl`).
+fn audit_file_path(audit_base: &std::path::Path, project_root: &Path, session_id: &str) -> PathBuf {
+    shadow_server::driver::audit_log_path(audit_base, project_root, session_id)
 }
 
 #[tokio::test]
@@ -1364,7 +1351,7 @@ async fn test_serve_turn_appends_audit_records() {
     // key: the audit file gains the header + the audited events, and the
     // credential value is the redaction marker, never the original text
     // (the same projection the export face rides).
-    let fixture = Arc::new(AuditFixture::with_turns(vec![
+    let (fixture, audit_base) = audit_fixture(vec![
         vec![ProviderChunk::ToolCall {
             call_id: "audit-call".to_owned(),
             tool_name: "read".to_owned(),
@@ -1373,13 +1360,17 @@ async fn test_serve_turn_appends_audit_records() {
         vec![ProviderChunk::Text {
             text: "turn done".to_owned(),
         }],
-    ]));
+    ]);
     let addr = fixture.spawn("audit").await;
     let mut ws = connect(addr, "audit").await;
     drive_turn(&mut ws, "run an audited turn").await;
     let _ = ws.close(None).await;
 
-    let audit_path = fixture.audit_path();
+    let audit_path = audit_file_path(
+        audit_base.path(),
+        &fixture.project_root,
+        &fixture.session_id,
+    );
     let content = std::fs::read_to_string(&audit_path)
         .unwrap_or_else(|e| panic!("audit file readable at {}: {e}", audit_path.display()));
     let mut lines = content.lines();
@@ -1450,12 +1441,16 @@ async fn test_audit_write_failure_warns_only() {
     // append fails at the OS level: the turn still completes, the session
     // still persists, and the WS client still sees the full stream — an
     // audit outage never costs the session anything (contract 031/165).
-    let fixture = Arc::new(AuditFixture::with_turns(vec![vec![ProviderChunk::Text {
+    let (fixture, audit_base) = audit_fixture(vec![vec![ProviderChunk::Text {
         text: "still answered".to_owned(),
-    }]]));
+    }]]);
     // Pre-create a FILE where the audit directory would be created (same
-    // resolution the harness makes: cwd as the project root).
-    let audit_file = fixture.audit_path();
+    // resolution the harness makes: the fixture's project root).
+    let audit_file = audit_file_path(
+        audit_base.path(),
+        &fixture.project_root,
+        &fixture.session_id,
+    );
     let blocker_parent = audit_file.parent().expect("audit parent");
     std::fs::create_dir_all(blocker_parent.parent().expect("projects root"))
         .expect("projects root creates");
@@ -1486,37 +1481,13 @@ async fn test_audit_disabled_zero_files() {
     // audit_base = None (the audit_enabled=false shape): the turn runs and
     // persists, but no audit directory or file is created anywhere under
     // the would-be audit base.
-    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
-        "serve-audit-off",
+    let audit_dir = TempDir::new().expect("temp audit base");
+    let fixture = Arc::new(Fixture::with_turns_and_audit(
         vec![vec![ProviderChunk::Text {
             text: "unaudited answer".to_owned(),
         }]],
+        None,
     ));
-    let dir = TempDir::new().expect("temp store dir");
-    let spill = TempDir::new().expect("temp spill dir");
-    let audit_dir = TempDir::new().expect("temp audit base");
-    let context = Arc::new(ToolContext::new(
-        PathBuf::from("."),
-        spill.path().to_path_buf(),
-    ));
-    let harness = shadow_sdk::AgentHarness::new(
-        provider,
-        Arc::new(shadow_core::tooling::builtin_registry()),
-        &context,
-    );
-    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    // None = the switch resolved off: the base is never touched.
-    let serve_harness =
-        ServeHarness::new(harness, Arc::clone(&store), None, None).expect("session creates");
-    let session_id = serve_harness.session_id().to_owned();
-    let fixture = Arc::new(AuditFixture {
-        runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
-        store: Arc::clone(&store),
-        session_id,
-        audit_dir,
-        _dir: dir,
-        _spill: spill,
-    });
     let addr = fixture.spawn("audit-off").await;
     let mut ws = connect(addr, "audit-off").await;
     drive_turn(&mut ws, "no audit please").await;
@@ -1528,8 +1499,10 @@ async fn test_audit_disabled_zero_files() {
         .load(&fixture.session_id)
         .expect("session loads");
     assert!(!loaded.events.is_empty(), "the turn persisted");
-    // Zero audit files anywhere under the would-be base.
-    let audit_root = fixture.audit_dir.path().join("projects");
+    // Zero audit files anywhere under the would-be base (the dedicated
+    // audit temp dir this test owns — untouched because the base resolved
+    // to None).
+    let audit_root = audit_dir.path().join("projects");
     assert!(
         !audit_root.exists(),
         "the audit base stays untouched when the face is disabled"
@@ -1538,7 +1511,9 @@ async fn test_audit_disabled_zero_files() {
 
 /// Rule: closure-guards — the audit projection has a REAL production caller
 /// in this crate (the driver appends through `shadow_audit::project` and
-/// writes through `AuditLog::append`), the P-07 exclusion mechanized.
+/// writes through `AuditLog::append`), the P-07 exclusion mechanized. The
+/// header line comes from `AuditLog::with_header` — the log owns it, the
+/// driver carries no per-turn header probe (review fix).
 #[test]
 fn test_audit_log_has_production_consumer_structural() {
     let driver = format!("{}/src/driver.rs", env!("CARGO_MANIFEST_DIR"));
@@ -1557,37 +1532,51 @@ fn test_audit_log_has_production_consumer_structural() {
         "the driver appends through AuditLog, no second writer shape"
     );
     assert!(
-        production.contains("AuditLog::header_line("),
-        "the header line comes from the audit crate's single constructor"
+        production.contains("AuditLog::with_header("),
+        "the header line is owned by the audit crate's log constructor"
+    );
+    assert!(
+        !production.contains("needs_header"),
+        "no driver-side header probe: the log itself re-arms the header"
     );
 }
 
-/// Rule: closure-guards — both entry points build the file's first line
-/// from `AuditLog::header_line` and both project through
-/// `shadow_audit::project`: no second projection implementation anywhere
-/// (the double-entry single-source guard).
+/// Rule: closure-guards — both entry points consume the audit crate's
+/// public surface and neither carries a second projection: the driver
+/// projects through `shadow_audit::project`, the export command rides
+/// `AuditLog::export_bytes` (the projection lives INSIDE the audit crate —
+/// an even tighter single source), and both take the header line from the
+/// audit crate's constructor.
 #[test]
 fn test_two_entries_share_single_projection_structural() {
     let driver = format!("{}/src/driver.rs", env!("CARGO_MANIFEST_DIR"));
     let driver_source = std::fs::read_to_string(&driver).expect("driver readable");
     let run = format!("{}/../shadow-cli/src/run.rs", env!("CARGO_MANIFEST_DIR"));
     let run_source = std::fs::read_to_string(&run).expect("run.rs readable");
-    for (name, source) in [("driver.rs", &driver_source), ("run.rs", &run_source)] {
-        let production = source
+    let production = |source: &str| {
+        source
             .split("\n#[cfg(test)]\n")
             .next()
             .unwrap_or(source)
-            .to_owned();
+            .to_owned()
+    };
+    let driver_prod = production(&driver_source);
+    assert!(
+        driver_prod.contains("shadow_audit::project"),
+        "driver.rs projects through shadow_audit::project (single source)"
+    );
+    let run_prod = production(&run_source);
+    assert!(
+        run_prod.contains("AuditLog::export_bytes("),
+        "run.rs assembles export lines through AuditLog::export_bytes (single source inside the audit crate)"
+    );
+    for (name, prod) in [("driver.rs", &driver_prod), ("run.rs", &run_prod)] {
         assert!(
-            production.contains("shadow_audit::project"),
-            "{name} projects through shadow_audit::project (single source)"
-        );
-        assert!(
-            production.contains("AuditLog::header_line("),
+            prod.contains("AuditLog::with_header(") || prod.contains("AuditLog::header_line("),
             "{name} takes the header line from the audit crate's constructor"
         );
         assert!(
-            !production.contains("SENSITIVE_KEYS"),
+            !prod.contains("SENSITIVE_KEYS"),
             "{name} carries no local sensitive-key list (redaction stays in shadow-protocol)"
         );
     }

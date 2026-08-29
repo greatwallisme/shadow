@@ -3348,7 +3348,6 @@ dependencies = [
  "shadow-audit",
  "shadow-core",
  "shadow-execpolicy",
- "shadow-instructions",
  "shadow-memory",
  "shadow-protocol",
  "shadow-provider",

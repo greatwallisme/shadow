@@ -115,10 +115,39 @@ impl SessionStore {
         }
     }
 
+    /// The `<project>/.shadow` store root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The `<project>/.shadow/sessions` directory.
     #[must_use]
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
+    }
+
+    /// The session ids present in the store, sorted (contract 165 review
+    /// fix: the store owns session enumeration — one list face for every
+    /// consumer, instead of per-caller suffix filters that drift). A missing
+    /// or unreadable sessions directory yields an empty list.
+    #[must_use]
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids = std::fs::read_dir(self.sessions_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                if !entry.file_type().ok().is_some_and(|t| t.is_file()) {
+                    return None;
+                }
+                let os_name = entry.file_name();
+                let name = os_name.to_string_lossy().into_owned();
+                name.strip_suffix(".jsonl").map(ToOwned::to_owned)
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
     }
 
     /// Creates the sessions directory with private (0700) permissions, so the

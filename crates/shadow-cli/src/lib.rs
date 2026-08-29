@@ -91,9 +91,42 @@ pub fn err_out(line: impl std::fmt::Display) {
     let _ = writeln!(stderr, "{line}");
 }
 
+/// Rejects the global trust-overriding flags on the commands that cannot
+/// honor them (contract 032 / 048 review fix F17: ONE guard function — the
+/// per-command copy-paste blocks had already drifted, rpc rejecting only
+/// `--resume`). Returns the classified exit code when a flag must be
+/// refused. `mode` names the command in the diagnostic.
+fn reject_unsupported_flags(
+    resume: Option<&str>,
+    no_approve: bool,
+    mode: &str,
+    flags: &[&str],
+) -> Option<ExitCode> {
+    let refused: Vec<&str> = flags
+        .iter()
+        .copied()
+        .filter(|flag| match *flag {
+            "--resume" => resume.is_some(),
+            "--no-approve" => no_approve,
+            _ => false,
+        })
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    err_out(format!(
+        "shadow: {} {} not supported in {mode} mode",
+        refused.join(" / "),
+        if refused.len() == 1 { "is" } else { "are" }
+    ));
+    Some(ExitCode::from(2))
+}
+
 /// Dispatches one parsed invocation. The binary `main` delegates here so
 /// integration tests can drive the same dispatch path.
 pub async fn dispatch(cli: Cli) -> ExitCode {
+    // The commands that honor neither global trust flag.
+    const NO_FLAGS: &[&str] = &["--resume", "--no-approve"];
     match cli.command {
         None => interactive::run(cli.resume, cli.no_approve).await,
         Some(Command::Run {
@@ -102,44 +135,55 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             fixture,
         }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve).await,
         Some(Command::Rpc) => {
-            if cli.resume.is_some() {
-                err_out("shadow: --resume is not supported in rpc mode");
-                return ExitCode::from(2);
+            // rpc accepts --no-approve (the one-shot trust override rides
+            // the stdio session); only --resume is refused (contract 048).
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                "rpc",
+                &["--resume"],
+            ) {
+                return code;
             }
             rpc::run(cli.no_approve).await
         }
         Some(Command::Serve { addr }) => {
-            if cli.resume.is_some() || cli.no_approve {
-                err_out("shadow: --resume / --no-approve are not supported in serve mode");
-                return ExitCode::from(2);
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "serve", NO_FLAGS)
+            {
+                return code;
             }
             serve::run(addr).await
         }
         Some(Command::Config { init }) => {
-            if cli.resume.is_some() || cli.no_approve {
-                err_out("shadow: --resume / --no-approve are not supported in config mode");
-                return ExitCode::from(2);
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "config", NO_FLAGS)
+            {
+                return code;
             }
             config_cmd(init)
         }
         Some(Command::Doctor) => {
-            if cli.resume.is_some() || cli.no_approve {
-                err_out("shadow: --resume / --no-approve are not supported in doctor mode");
-                return ExitCode::from(2);
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "doctor", NO_FLAGS)
+            {
+                return code;
             }
             doctor_cmd()
         }
         Some(Command::Reload) => {
-            if cli.resume.is_some() || cli.no_approve {
-                err_out("shadow: --resume / --no-approve are not supported in reload mode");
-                return ExitCode::from(2);
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "reload", NO_FLAGS)
+            {
+                return code;
             }
             reload_cmd()
         }
         Some(Command::Audit { session_id, out }) => {
-            if cli.resume.is_some() || cli.no_approve {
-                err_out("shadow: --resume / --no-approve are not supported in audit mode");
-                return ExitCode::from(2);
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "audit", NO_FLAGS)
+            {
+                return code;
             }
             audit_cmd(&session_id, out)
         }
@@ -554,8 +598,9 @@ enabled = false
 # 追加到审计文件 <全局目录>/projects/<项目名>/audit/<会话id>.jsonl（全局
 # 目录即第 3 层配置所在的 ~/.config/shadow）。写失败只在日志警告一次，
 # 不影响回合和远程响应。audit_enabled 不写默认开（远程访问是最需要审计留
-# 痕的场景）；设 false 关闭后审计目录零写入。此开关只控制留痕写入，不是
-# 安全键，项目层可配。
+# 痕的场景）；写错值（非布尔）会在启动时分类报错，不会静默关掉审计；
+# 设 false 关闭后审计目录零写入。此开关只控制留痕写入，不是安全键，
+# 项目层可配。
 # [serve]
 # audit_enabled = false
 
@@ -593,25 +638,30 @@ fn config_cmd(init: bool) -> ExitCode {
 /// writes the header + projected records to `--out` (never overwriting an
 /// existing file) or to the default audit directory next to the session
 /// store. A missing session is a classified error listing the available
-/// ids; a write failure is a classified error and no partial file remains.
+/// ids; a write failure is a classified error. The existence guard uses
+/// `symlink_metadata` (contract 139 review fix, the same discipline
+/// `config --init` holds): a dangling symlink counts as existing, so the
+/// write never follows a link to an arbitrary target.
 fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode {
-    let target =
-        out_path.unwrap_or_else(|| default_audit_export_path().join(format!("{session_id}.jsonl")));
-    if target.exists() {
+    let target = out_path.unwrap_or_else(|| {
+        crate::run::default_audit_export_dir().join(format!("{session_id}.jsonl"))
+    });
+    if std::fs::symlink_metadata(&target).is_ok() {
         err_out(format!(
             "shadow: {} already exists; refusing to overwrite",
             target.display()
         ));
         return ExitCode::from(2);
     }
-    let lines = match crate::run::audit_export_lines(session_id) {
-        Ok(lines) => lines,
+    let bytes = match crate::run::audit_export_bytes(session_id) {
+        Ok(bytes) => bytes,
         Err(e) => {
             err_out(format!("shadow: audit export failed: {e}"));
             return ExitCode::from(2);
         }
     };
     if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
         err_out(format!(
@@ -620,27 +670,27 @@ fn audit_cmd(session_id: &str, out_path: Option<std::path::PathBuf>) -> ExitCode
         ));
         return ExitCode::from(2);
     }
-    match std::fs::write(&target, &lines) {
+    match std::fs::write(&target, &bytes) {
         Ok(()) => {
             out(target.display().to_string());
             ExitCode::SUCCESS
         }
         Err(e) => {
-            // No partial file survives a failed export.
-            let _ = std::fs::remove_file(&target);
+            // No partial file survives a failed export; a failing cleanup
+            // is itself reported (review fix) — the doc promise is only
+            // kept when the operator hears about the leftover.
+            if let Err(cleanup) = std::fs::remove_file(&target)
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                err_out(format!(
+                    "shadow: failed to remove the partial file {}: {cleanup}",
+                    target.display()
+                ));
+            }
             err_out(format!("shadow: failed to write {}: {e}", target.display()));
             ExitCode::from(2)
         }
     }
-}
-
-/// The default audit export directory (contract 165): inside the project
-/// store — `<cwd>/.shadow/audit/` — so an export without `--out` lands
-/// beside the sessions it projects, never in the operator's face. The
-/// caller appends `<session_id>.jsonl`.
-fn default_audit_export_path() -> std::path::PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    cwd.join(".shadow").join("audit")
 }
 
 /// Writes [`SAMPLE_CONFIG`] to `<cwd>/shadow.toml` (contract 134). An
