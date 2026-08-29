@@ -55,6 +55,25 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   旧二进制不会在版本门放行后撞 Corrupt。词汇-版本门知识单源
   EventKind::min_session_version（whole-block 两种类 =6，其余 =1）
 <!-- lint-ack: observable-decision-coverage — 由版本登记场景覆盖 -->
+- TextDelta 续接语义（用户回归修复 2026-08-30）：live 回合驱动给每个文本
+  碎片赋严格递增的 index（agent/mod.rs 构造点 index 后置 +1，回合全局
+  碎片序号），并非「块 id」——合并续接判定骑在已合并段「尾部」index 上
+  （新碎片 index 等于尾部 index=同分支形、等于尾部 index+1=生产递增形；
+  回退或跳跃即乱序/跨块跳变切断；u32 溢出 checked_add 防回绕误合），合并
+  块仍报告段首 index 与段首 envelope。比对若骑段首 index，递增流
+  0→1→2→3 会被切成两两成段（评审追加修复闭环的回归形态）。生产形状
+  （递增 index 流）必须合并为单行：实测会话 1252 条单字符 assistant_text
+  碎片即「仅同 index」规则在生产流上恒空转的回归
+<!-- lint-ack: observable-decision-coverage — 由生产形状合并场景覆盖 -->
+- 回合内增量刷盘（用户回归修复 2026-08-30）：interactive 回合循环在回合
+  进行中按节流窗（500ms）把 live 总线已收到的事件增量 append_batch 落盘
+  （LiveTurnFlusher：seq 游标 + pending 缓冲，live 臂逐事件 push、ticker
+  臂节流 flush）；完成/失败/挂断/输入流死臂以返回列表（149 单源）过滤
+  seq>游标 的尾部补齐落盘，成功后推进游标。终态不变量：文件全部数据行
+  seq 全局唯一且无缺口、投影内容与一次整批落盘等价（仅窗口边界处一个块
+  切成相邻多行，读取面按 index 排序/拼接兼容）。崩溃/挂断的丢失窗口从
+  「整回合」缩小为「节流窗内未刷部分」
+<!-- lint-ack: observable-decision-coverage — 由中途刷盘与尾部去重两场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
   （reconstruct_messages）、cli interactive.rs（resume 种子路径）、core
@@ -99,8 +118,9 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   形态——双形态处理必须成对出现在同一变更
 - 不物理重写既有会话文件（迁移只做读取兼容登记，历史文件原样保留）
 - 不引入 JSONL 行以外的编码或压缩形态
-- 不为「回合中途崩溃丢当回合增量」恢复逐 delta 落盘——该窗口语义与现状一致，
-  合并投影不改变崩溃面
+- 不为「回合中途崩溃丢当回合增量」恢复逐 delta 落盘——增量刷盘仍以节流窗
+  （500ms）为粒度经 append_batch 投影合并落盘，窗口内未刷部分丢失语义
+  维持；禁止绕过 append_batch 直写文件或绕过合并投影逐 delta 落盘
 - 不动 audit redaction 投影面（新种类经既有 catch-all 通道，不在 sanitize
   自建清单）
 
@@ -149,12 +169,22 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   测试:
     过滤: test_consolidate_index_change_breaks_run
     层级: 单元
-  假设 批次按序含以下事件:
-    | 顺序 | 事件种类  | index | 文本 |
-    | 1    | TextDelta | 0     | a    |
-    | 2    | TextDelta | 1     | b    |
-  当 consolidate_deltas 合并该批次
-  那么 输出两行且各自保留原 index 与原文本
+  假设 批次按序含 TextDelta(index=2,text=a) 与 TextDelta(index=1,text=b)，
+  另批含 TextDelta(index=0,text=a) 与 TextDelta(index=5,text=b)
+  当 consolidate_deltas 分别合并两批
+  那么 回退批与跳跃批各输出两行且各自保留原 index 与原文本
+  （index 回退或跳变切断；递增 0→1 为生产形状不切断）
+
+场景: 生产形状递增 index 流合并为单行（critical）
+  标签: critical
+  测试:
+    过滤: test_append_batch_consolidates_production_shaped_indices
+    层级: 集成
+  假设 live 回合驱动发出的五条文本碎片 index 严格递增（0..=4）、文本为
+  「你」「好」「，」「世」「界」
+  当 append_batch 落盘该批次
+  那么 会话文件恰一条 assistant_text 数据行（index=0、text=你好，世界）——
+  生产形状回归钉（实测 1252 条单字符碎片回归的复现与修复断言）
 
 场景: 单条 delta 退化为单行
   测试:
@@ -295,3 +325,26 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   那么 CURRENT_SESSION_VERSION 为 6、session_migrations 含 v6 additive 步、
   versioning 注册表钉字面量 6、两类事件以 snake_case 种类名 roundtrip，
   且合成 v7 头以 VersionTooNew 拒绝（保护语义非静默跳过）
+
+### Rule: midturn-flush — 回合内增量刷盘
+
+场景: 挂起流窗口内磁盘已有数据行（critical）
+  标签: critical
+  测试:
+    过滤: test_midturn_flush_lands_during_parked_stream
+    层级: 集成
+  假设 provider 流在首个 delta 后挂起（with_hold_after_first）、live 总线
+  已交付该 delta 且节流窗已过
+  当 LiveTurnFlusher 执行回合中刷盘
+  那么 会话文件在回合结束前已含该 delta 的合并行（中途可 tail）；
+  释放挂起完成回合后尾部补齐，全部数据行 seq 唯一无缺口、投影文本与
+  返回列表一致（streaming tail）
+
+场景: 尾部补齐跳过已落盘前缀
+  测试:
+    过滤: test_flusher_tail_skips_already_landed_prefix
+    层级: 单元
+  假设 中途窗口已落 seq 1..=2、返回列表覆盖 seq 1..=4
+  当 flush_tail 以游标过滤后落盘
+  那么 仅 seq 3..=4 落盘（四碎片终态两行、无重复行）；对全落盘列表
+  再次 flush_tail 为无操作（游标推进后幂等）

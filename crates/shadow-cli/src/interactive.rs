@@ -666,17 +666,127 @@ pub(crate) fn persist_user_prompt(
 /// the prompt already written for it gets a matching terminal event, so a
 /// resume does not replay a dangling unanswered prompt — the same semantics
 /// `run`'s `persist_terminal_events` applies.
+///
+/// Since contract 155's mid-turn flush the failed-turn tail continues from
+/// the live flusher's cursor: only events the flusher never landed are
+/// written here, so a mid-turn window that already persisted part of the
+/// turn is not re-persisted as duplicates.
 pub(crate) fn persist_failed_turn(
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
     agent: &AgentLoop,
+    cursor: u64,
 ) {
-    if let Some(sid) = session_id
-        && let Err(e) = store.append_batch(sid, agent.last_events())
-    {
-        err_out(format!(
-            "shadow: warning: failed to persist terminal events: {e}"
-        ));
+    if let Some(sid) = session_id {
+        let tail: Vec<shadow_protocol::Event> = agent
+            .last_events()
+            .iter()
+            .filter(|event| event.seq > cursor)
+            .cloned()
+            .collect();
+        if let Err(e) = store.append_batch(sid, &tail) {
+            err_out(format!(
+                "shadow: warning: failed to persist terminal events: {e}"
+            ));
+        }
+    }
+}
+
+/// Mid-turn streaming persistence (contract 155): the interactive turn loop
+/// lands the events it has already received on disk while the turn is still
+/// running, so a crash or terminal hangup mid-turn loses at most the
+/// throttle window — not the whole turn — and `tail -f` on the session file
+/// shows blocks as they stream.
+///
+/// The live bus arm pushes every event it receives; the ticker arm flushes
+/// on a throttle window. A `Lagged` receiver drops events, so the flushed
+/// prefix is whatever actually arrived (the completion arm's tail flush
+/// lands everything past the cursor from the returned list, contract 149's
+/// single source). The store re-numbers every batch, so multiple
+/// incremental batches and one whole-turn batch produce the same projected
+/// content (contract 155).
+#[derive(Debug)]
+struct LiveTurnFlusher {
+    /// Events received from the live bus, not yet landed on disk.
+    pending: Vec<shadow_protocol::Event>,
+    /// Highest seq successfully landed (0 = nothing landed yet).
+    cursor: u64,
+    /// When the last successful flush happened (for the throttle window).
+    last_flush: std::time::Instant,
+    /// The throttle window between disk flushes.
+    interval: std::time::Duration,
+}
+
+impl LiveTurnFlusher {
+    /// A flusher with the given throttle window.
+    fn new(interval: std::time::Duration) -> Self {
+        Self {
+            pending: Vec::new(),
+            cursor: 0,
+            last_flush: std::time::Instant::now(),
+            interval,
+        }
+    }
+
+    /// Records one live-bus event as received (the live arm calls this next
+    /// to `model.apply`).
+    fn push(&mut self, event: shadow_protocol::Event) {
+        self.pending.push(event);
+    }
+
+    /// True when unlanded events exist and the throttle window has elapsed.
+    fn due(&self, now: std::time::Instant) -> bool {
+        !self.pending.is_empty() && now.duration_since(self.last_flush) >= self.interval
+    }
+
+    /// Lands every pending event in one batch. On failure the cursor does
+    /// not advance and the pending list is kept: the completion arm's tail
+    /// flush retries the same content from the returned list (the store
+    /// numbers batches itself, so a retry cannot duplicate lines).
+    fn flush(&mut self, store: &shadow_rollout::SessionStore, session_id: &str) {
+        if self.pending.is_empty() {
+            return;
+        }
+        match store.append_batch(session_id, &self.pending) {
+            Ok(()) => {
+                self.cursor = self.pending.last().map_or(self.cursor, |event| event.seq);
+                self.pending.clear();
+                self.last_flush = std::time::Instant::now();
+            }
+            Err(e) => {
+                err_out(format!("shadow: warning: failed to flush turn events: {e}"));
+            }
+        }
+    }
+
+    /// Lands the part of a completed turn's returned list the live flusher
+    /// never landed (`seq > cursor`) — the single completion-side
+    /// persistence point for successful, failed and hung-up turns alike.
+    /// The returned list is contract 149's single source: whatever the live
+    /// arm missed (a Lagged gap, the final racing events) lands here.
+    fn flush_tail(
+        &mut self,
+        store: &shadow_rollout::SessionStore,
+        session_id: Option<&str>,
+        events: &[shadow_protocol::Event],
+    ) {
+        let Some(sid) = session_id else { return };
+        let tail: Vec<shadow_protocol::Event> = events
+            .iter()
+            .filter(|event| event.seq > self.cursor)
+            .cloned()
+            .collect();
+        if tail.is_empty() {
+            return;
+        }
+        match store.append_batch(sid, &tail) {
+            Ok(()) => {
+                self.cursor = tail.last().map_or(self.cursor, |event| event.seq);
+            }
+            Err(e) => {
+                err_out(format!("shadow: warning: failed to persist turn: {e}"));
+            }
+        }
     }
 }
 
@@ -1393,6 +1503,9 @@ async fn event_loop(
                 // A fresh turn must not inherit queued decisions from a
                 // cancelled/dead predecessor (contract 153).
                 approval_gate.reset();
+                // Mid-turn streaming persistence (contract 155): per-turn
+                // cursor, so no state leaks across turns.
+                let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
                 let mut run = Box::pin(agent.run_turn());
                 model.activity = Activity {
                     running: true,
@@ -1417,10 +1530,18 @@ async fn event_loop(
                             model.approval = None;
                             let events = match result {
                                 Ok(events) => {
-                                    if let (Some(store), Some(sid)) = (&store, &session_id)
-                                        && let Err(e) = store.append_batch(sid, &events)
-                                    {
-                                        err_out(format!("shadow: warning: failed to persist turn: {e}"));
+                                    // Completion-side persistence (contracts
+                                    // 149 + 155): the returned list is the
+                                    // single source; the tail beyond the live
+                                    // flusher's cursor lands here — whatever a
+                                    // mid-turn window already wrote is not
+                                    // duplicated.
+                                    if let Some(store) = &store {
+                                        flusher.flush_tail(
+                                            store,
+                                            session_id.as_deref(),
+                                            &events,
+                                        );
                                     }
                                     // Contract 160: a successful turn feeds the
                                     // auto-memory observer (fire-and-forget —
@@ -1439,7 +1560,12 @@ async fn event_loop(
                                     // and a resume stays well-formed (contract
                                     // 065).
                                     if let Some(store) = &store {
-                                        persist_failed_turn(store, session_id.as_deref(), agent);
+                                        persist_failed_turn(
+                                            store,
+                                            session_id.as_deref(),
+                                            agent,
+                                            flusher.cursor,
+                                        );
                                     }
                                     let events = agent.last_events().to_vec();
                                     err_out(format!("shadow: turn failed: {e}"));
@@ -1470,12 +1596,34 @@ async fn event_loop(
                             agent.reset();
                             break;
                         }
-                        _ = shutdown_rx.changed() => return Ok(()),
+                        _ = shutdown_rx.changed() => {
+                            // Terminal hangup mid-turn (contract 145): drop
+                            // the run borrow, then land whatever the turn
+                            // already produced — the hangup must not eat
+                            // the streamed blocks (contract 155).
+                            drop(run);
+                            if let Some(store) = &store {
+                                flusher.flush_tail(
+                                    store,
+                                    session_id.as_deref(),
+                                    agent.last_events(),
+                                );
+                            }
+                            return Ok(());
+                        }
                         _ = ticker.tick() => {
                             model.activity = model
                                 .activity
                                 .advance(turn_started.elapsed().as_secs());
                             terminal.draw(|frame| renderer.draw(frame, model))?;
+                            // Throttled mid-turn flush (contract 155): the
+                            // session file grows in whole-block lines while
+                            // the turn streams.
+                            if let (Some(store), Some(sid)) = (&store, &session_id)
+                                && flusher.due(std::time::Instant::now())
+                            {
+                                flusher.flush(store, sid);
+                            }
                         }
                         // The live bus arm (contract 149): apply each event as
                         // it is produced. A Lagged receiver skips to the newest
@@ -1496,11 +1644,28 @@ async fn event_loop(
                                 ) {
                                     model.activity.streaming = true;
                                 }
+                                // Same point as the render apply: the event
+                                // becomes eligible for the next throttled
+                                // flush (contract 155).
+                                flusher.push(event.clone());
                                 model.apply(event);
                             }
                         }
                         event = rx.recv() => {
-                            let Some(event) = event else { return Ok(()) };
+                            let Some(event) = event else {
+                                // Input stream dead mid-turn (contract 145):
+                                // land whatever the turn already produced
+                                // before leaving (contract 155).
+                                drop(run);
+                                if let Some(store) = &store {
+                                    flusher.flush_tail(
+                                        store,
+                                        session_id.as_deref(),
+                                        agent.last_events(),
+                                    );
+                                }
+                                return Ok(());
+                            };
                             // Dialog keys first (contract 153): the dialog
                             // lives mid-turn, so THIS loop owns the decision.
                             // Routing off the gate's in-flight state too — not
@@ -2935,7 +3100,7 @@ mod tests {
         let prompt_event = agent.submit_prompt("go").expect("submits");
         super::persist_user_prompt(&store, Some(&id), &prompt_event);
         agent.run_turn().await.expect_err("turn fails");
-        super::persist_failed_turn(&store, Some(&id), &agent);
+        super::persist_failed_turn(&store, Some(&id), &agent, 0);
         let loaded = store.resume(&id).expect("resumes");
         assert!(
             loaded.events.iter().any(|e| matches!(
@@ -2947,6 +3112,132 @@ mod tests {
     }
 
     // --- Contract 149: live event consumption in the turn loop ---
+
+    #[tokio::test]
+    async fn test_midturn_flush_lands_during_parked_stream() {
+        // Mid-turn streaming persistence (contract 155): while the provider
+        // stream is parked mid-turn, the events the live bus already
+        // delivered are on disk — the session file grows during the turn,
+        // not only at its completion. The completion tail then lands the
+        // rest with globally unique, gap-free seqs (contract 149 single
+        // source: the returned list).
+        let guard = TempDirGuard::new("midturnflush");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let (mut agent, notify) = live_turn_agent();
+        let prompt_event = agent.submit_prompt("go").expect("submits");
+        super::persist_user_prompt(&store, Some(&id), &prompt_event);
+        let mut turn_rx = agent.subscribe();
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let mut run = Box::pin(agent.run_turn());
+        // Consume the live stream until the parked provider holds the tail:
+        // the first delta lands, the stream parks with the tail undelivered.
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    event = turn_rx.recv() => {
+                        let event = event.expect("receiver open");
+                        flusher.push(event.clone());
+                        if matches!(
+                            event.kind,
+                            shadow_protocol::EventKind::TextDelta { .. }
+                        ) {
+                            return;
+                        }
+                    }
+                    _ = &mut run => panic!("turn settled while the stream was parked"),
+                }
+            }
+        })
+        .await;
+        assert!(parked.is_ok(), "a delta arrived before the park");
+        // The throttle window has elapsed (zero interval): the mid-turn
+        // flush lands what the turn produced so far.
+        flusher.flush(&store, &id);
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session reads mid-turn");
+        let data_lines = raw.lines().count() - 1; // header
+        assert!(
+            data_lines > 1,
+            "mid-turn lines are on disk during the park: {raw}"
+        );
+        assert!(
+            raw.contains("streaming"),
+            "the parked stream's first delta text is persisted: {raw}"
+        );
+        // Release the park and finish the turn through the completion arm.
+        notify.notify_one();
+        let events = run.await.expect("turn completes");
+        flusher.flush_tail(&store, Some(&id), &events);
+        let loaded = store.resume(&id).expect("resumes");
+        let mut seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        let total = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(
+            seqs.len(),
+            total,
+            "every landed line carries a unique seq (no duplicate persistence)"
+        );
+        assert_eq!(
+            seqs.last().copied().unwrap_or(0),
+            u64::try_from(total).unwrap_or(0),
+            "seqs are gap-free 1..=N across prompt, mid-turn and tail batches"
+        );
+        let text: String = loaded
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                shadow_protocol::EventKind::AssistantText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "streaming tail", "projected text equals the turn's");
+    }
+
+    #[tokio::test]
+    async fn test_flusher_tail_skips_already_landed_prefix() {
+        // The completion arm's tail predicate (contract 155): only events
+        // past the live cursor land — a prefix the mid-turn window already
+        // persisted is not written twice, and an empty tail writes nothing.
+        let guard = TempDirGuard::new("flushtail");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64, text: &str| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: text.to_owned(),
+            },
+        };
+        // Mid-turn window landed seq 1..=2.
+        flusher.push(event(1, "a"));
+        flusher.push(event(2, "b"));
+        flusher.flush(&store, &id);
+        assert_eq!(flusher.cursor, 2);
+        // The returned list covers 1..=4; only 3..=4 may land now.
+        let events = vec![event(1, "a"), event(2, "b"), event(3, "c"), event(4, "d")];
+        flusher.flush_tail(&store, Some(&id), &events);
+        let loaded = store.resume(&id).expect("resumes");
+        let text: String = loaded
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                shadow_protocol::EventKind::AssistantText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "abcd", "each fragment landed exactly once");
+        let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "two whole-block lines for four fragments");
+        // An all-landed tail is a no-op.
+        flusher.flush_tail(&store, Some(&id), &events);
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 2, "no duplicate lines on re-flush");
+    }
 
     fn live_turn_agent() -> (AgentLoop, std::sync::Arc<tokio::sync::Notify>) {
         let notify = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -4304,7 +4595,7 @@ mod tests {
         let prompt_event = failing.submit_prompt("failing prompt").expect("submits");
         super::persist_user_prompt(&store, Some(&child), &prompt_event);
         failing.run_turn().await.expect_err("turn fails");
-        super::persist_failed_turn(&store, Some(&child), failing);
+        super::persist_failed_turn(&store, Some(&child), failing, 0);
         // The parent is byte-identical.
         let parent_after = session_bytes(&store, &parent);
         assert_eq!(parent_bytes, parent_after, "parent file untouched");
