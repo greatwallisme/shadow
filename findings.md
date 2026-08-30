@@ -6,40 +6,6 @@
 - **permissions.mode 洞**：运行时唯一被消费的 auto-approve 开关 `permissions.mode` 不在安全键白名单；`permissions.automode` 是零消费死键；`with_project_trust` 零生产调用者 → 不可信项目可配置全局免审批。
 - **execpolicy 首 token 元字符绕过**：SAFE_PATTERNS 只匹首动词无尾锚 → `echo hi; rm -rf /`、`git status\nrm -rf /`、`ls -la | sudo dd`、`find . -delete`、`git diff --output=` 全 Allow。
 
-## TUI界面设计人机效果非常差
-- 思考内容与工具执行被分割成上下两部分，与codex/pi/claaude code等的布局完全不同，根本无法反应真正的思考、执行工具的顺序，我严重怀疑你是随便设计的这个TUI界面，你根本不懂人机工效，这个界面简直是难用无比，是我见过的最难用的界面
-- 思考内容没有流式输出，与codex/pi/claaude code等的效果完全不同，要等思考结束后才会显示思考内容
-- 工具执行没有显示结果，与codex/pi/claaude code等的效果完全不同，claude code会根据工具输出的内容量大全部渲染显示或部分显示
-- 状态栏中输入token处的数值一直为0，根本没有正确显示，输出token的数值也变化不及时，应该与其它内容同步流式变化，显示输入和输出token的数值是绝对大小还是以k为为单位的？
-- prompt用拼音输入法输入中文单词时，只会显示第一个字，等下一次输入结束后或者向左移动光标，上一次输入的单词中剩余的字才会在输入栏显示出来
-- 输入栏中在已输入内容中无法移动输入光标
-- ask模式下，需要用户许可进行相关操作（Permission ask requested）时根本看不到该过程，只有最后失败的结果
-- 信息冗余：在TUI顶部和状态栏都显示当前的模型，只需要保留一处，建议保留状态栏中的模型信息，TUI顶部的
-- 状态栏 ctx 数值一直显示为0%, 你要仔细检查是否有问题
-
-## session记录相关问题
-- 以.shadow/sessions/01a02e4e-12dc-7fd2-9a09-9f0d56524567.jsonl和.shadow/sessions/01a02e4d-7e16-7fb3-92ae-b981d8c0a5dc.jsonl为例，一次思考内容需要为一行，现在是每次收到的delta内容都被保存成一行，这导致seesion 日志中行数会达到一个天文数字
-- 保存内容的颗粒度不够，需要再重新仔细设计，其中有一项可以做的内容就是每项的token消耗情况（输入、输出、命中缓存的token数目），其它的类似项目你要仔细思考，要是session日志具备能保留详细的信息，但也要有很好的可读性
-
-# 相关工具
-- web_search和web_fetech还没有实现
-- grep会依赖系统的grep，最好内置ripgrep，这与就可以无需依赖系统环境
-
-## 记忆和system_prompt
-- 用户级，项目级，模块级的AGENTS.md是否能自动加载
-- 通过autodream自动保存的项目的记忆文件如何加载消费
-- shadow根本没有有内置默认的各种prompt，没有精细的prompt，agent根本无法可靠工作, 你有没有仔细参考学习pi/codex/claude code的prompt
-
-## TUI界面新问题
-- tui界面无法渲染Markdown表格
-- ask模式下有些时候还是无法弹出Permission ask requested窗口，有的时候可以弹出，还是不稳定
-- ask模式下弹出Permission ask requested窗口后按下y无反应，如果连续按多次，后续Permission ask requested可能会接收之前重复多次按的y，你要确认有没有这个问题
-- 为什么ask模式下Permission ask requested有超时设定，这个设计很不合理，如果开发者没有注意到，就会超时导致执行失败，你认真看过claude code/codex/pi的相关机制吗，还是你闭门造车编的
-- 状态栏 cache的单位是什么，有没有像input, output, ctx那样有较高的可读性
-
-## 连续运行稳定性
-- agent经常工作一段时间就无故停掉，用户提示继续才会继续运行，这其中肯定你内部判断停止的逻辑有问题，不要甩锅ask模式的问题，因为停止时根本没有向用户请示相关步骤，agent loop是一个非常细致的工作，你放着那么多成熟的案例不参考，给我写了这么粗糙垃圾的半成品
-
 
 ## 实现中的发现（实时记录）
 
@@ -273,22 +239,6 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 161 MCP 接线 → 162 server 真实执行链 → 163 hooks 触发点 → 164 lua+agents
 扩展面 → 165 audit 入口（含定夺项）。154~160 七合约继续按序实现。
 
-## TUI界面 
-- allow bash (command) 弹出窗口和与用户交互设计非常不合理，人机工效很差，非常难用，你根本没有仔细参考codex/claude code/pi的实现
-- allow bash (command) 弹出窗口 还是有些时候接受不到用户的 y、n或esc输入，而有的时候不知道是识别的之前输入的相关内容还是本身逻辑又问题
-- allow bash (command) 这块问题很多，你要仔细检查，
-- tui顶端显示运行时间的单位一直为s，非常不合理，应该以这种形式呈现：*s-> *m *s -> *h *m *s
-- 状态栏 ctx一直显示为0%
-- 状态栏 也没有缓存命中信息，查询seesoion日志中prompt_cache_hit_tokens一直为0，这个明显不正常！！！
-
-## seesion 日志
-- f6923c2f3b734c6813726b07520bf57ded64fa52 这次修改后现在shadow的思考内容都不"实时"记录了（以日志.shadow/sessions/01a04d96-d754-7763-b313-48c0fd97db7d.jsonl为例）, 不知道你是怎么修改和测试通过的？？？
-
-
-## dream和rember命令保存内容的输出位置在哪里
-
-## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
-
 
 ### 2026-08-30 排查结论（TUI界面节收尾批注：缓存命中 + 顶部运行时间）
 
@@ -321,3 +271,15 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 
 （验证：lifecycle --code . 150=11:11、131=31:31 全 pass 零 skip；workspace
 1708 passed 零失败；clippy --workspace 零警告；fmt 通过。）
+
+## ask模式仍旧不稳定
+- ask模式下获取许可的窗口弹出，识别字符输入大部分情况下能正常工作，但有时明明输入的是y或a，结果显示为相关命令的执行被拒绝，详见截图@shadow.png, 显示：Permission denied for bash (shell): deied by approval, 这是识别到用户输入的是“n”吗，我当时根本没有输入“n”或esc。难道要执行这个命令除了要获得用户许可外，还有其它的系统检查？？你现在已经重构了相关技术，别再找借口了，要排查处真正的原因！！！
+
+
+## TUI渲染内容仍然不完全 以 @shadow3.png 和 @shadow4.png 为例
+- 以.shadow/sessions/01a052dd-8df3-7643-a55b-4ec9d83896e1.jsonl这个日志为例，可以在日志中清晰的看到，明明shadow已经针对用户的问题回答完毕，但TUI界面（shadow3.png）上却只显示了部分内容，没有将shadow的回复内容完全显示，只显示至“## 我当前所处的项目”， 这样用户还以为是shadow突然中断了
+- 此外也能从截图中看到 TUI没有对markdown文本进行渲染显示，其中的等级标题都没有渲染，在之前的对话中输出的markdown表格也没有被渲染显示
+也不明白你之前的markdown渲染都开发的是什么狗屎玩意
+
+
+## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
