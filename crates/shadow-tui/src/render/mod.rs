@@ -978,11 +978,23 @@ pub fn activity_over_threshold(elapsed_secs: u64) -> bool {
     elapsed_secs > ACTIVITY_WARN_SECS
 }
 
-/// The elapsed-seconds label for the activity indicator (pure, contract
-/// 131: `12s`).
+/// The elapsed-seconds label for the activity indicator (pure, contract 131
+/// second-round revision): tiered duration — `<60s` renders bare seconds
+/// (`45s`), `<1h` renders minutes and seconds (`2m 5s`), `>=1h` renders all
+/// three segments (`1h 2m 3s`). Zero segments at a reached tier stay visible
+/// (`1m 0s`, `1h 0m 3s`).
 #[must_use]
 pub fn activity_label(elapsed_secs: u64) -> String {
-    format!("{elapsed_secs}s")
+    let hours = elapsed_secs / 3600;
+    let minutes = (elapsed_secs % 3600) / 60;
+    let seconds = elapsed_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// One-line readable tool argument summary (contract 131): the primary
@@ -4098,6 +4110,23 @@ mod tests {
         assert!(!super::activity_over_threshold(29));
         assert!(super::activity_over_threshold(31));
         assert_eq!(super::activity_label(12), "12s");
+    }
+
+    #[test]
+    fn test_activity_label_tiered_duration_format() {
+        // Contract 131 second-round revision: the duration label is tiered —
+        // bare seconds under a minute, m+s under an hour, h+m+s beyond — and
+        // zero segments at a reached tier stay visible.
+        for (elapsed, want) in [
+            (45, "45s"),
+            (59, "59s"),
+            (60, "1m 0s"),
+            (125, "2m 5s"),
+            (3600, "1h 0m 0s"),
+            (3723, "1h 2m 3s"),
+        ] {
+            assert_eq!(super::activity_label(elapsed), want);
+        }
     }
 
     #[test]

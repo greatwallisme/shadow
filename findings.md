@@ -290,4 +290,34 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 ## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
 
 
+### 2026-08-30 排查结论（TUI界面节收尾批注：缓存命中 + 顶部运行时间）
 
+1. **cache 命中恒 0 / prompt_cache_hit_tokens 恒 0 —— 根因实锤（usage 映射器不读网关命中字段）**
+   - 用户配置 `[provider.deepseek] base_url = ark.cn-beijing.volces.com`（火山方舟
+     OpenAI 兼容网关），usage 形状为 OpenAI 形态：命中报在
+     `prompt_tokens_details.cached_tokens`，无 DeepSeek 专有双字段。
+   - `deepseek_usage` 只读专有双字段，缺席即 hit=0 → session 日志三个实测会话
+     hit 全 0、miss 随上下文全额增长（5321→12199）；footer `hit N%` 永不出现
+     （稳态命中率无真值可算）。
+   - 探针实证（同 4771 token 前缀连发三次）：req1 cached=0、req2 cached=4096、
+     req3 cached=4608——网关缓存真实命中，shadow 侧全瞎。
+   - 修复（原地修订 150，零新建合约）：deepseek_usage 升三级优先级——①专有
+     双字段齐→直用；②读 `cached_tokens` 作 hit、`prompt_tokens-cached` 作
+     miss（saturating 防负）；③回退 miss=prompt_tokens。网关形状测试以探针
+     实测数值（4771/4096→hit=4096, miss=675）钉死。
+
+2. **顶部运行时间单位恒 s —— 未实现的分级格式，已补**
+   - `activity_label` 原实现仅 `format!("{elapsed_secs}s")` 一行，无分级。
+   - 修复（原地修订 131）：分级时长——`<60s → 45s`；`<1h → 2m 5s`（整分显
+     `1m 0s`）；`>=1h → 1h 2m 3s`（零值段不省略）。六值表驱动单测钉死。
+
+3. **ctx 恒 0% / input 恒 0 / output 不流式 —— 复核结论（无需动作）**
+   - ctx 0%：154 已根治（u128 千分位 + 0.1% 下限），08-29 会话（6113/967K）
+     按当前代码显 0.6%；若仍见 0% 需终端宽度与二进制版本信息。
+   - input 恒 0：150 一轮已修（miss=prompt_tokens 回退）；真恒 0 的只有 hit
+     （本节第 1 项，已修）。
+   - output 不流式：协议形态——SSE usage 帧只在流末发一次，TurnUsage 每回合
+     到达一次属正常；150 明文禁文本估算填充（provider truth only）。
+
+（验证：lifecycle --code . 150=11:11、131=31:31 全 pass 零 skip；workspace
+1708 passed 零失败；clippy --workspace 零警告；fmt 通过。）

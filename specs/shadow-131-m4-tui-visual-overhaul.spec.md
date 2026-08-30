@@ -42,7 +42,11 @@ TUI（pi、claude-code、codex）观感差距大。
   （按工具名提取：bash→command 参数、read/grep/glob→path、edit/write→path、ssh→action，fallback 单行
   JSON）+ 输出 `⎿` 缩进（dim）+ diff 双色保留。
 - **通知分级**：`·`(信息) / `⚠`(警告·黄) / `✖`(错误·红) / `ⓘ`(安全提示·青)。
-- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`◌ working / ● streaming` + 秒数）。
+- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`◌ working / ● streaming` + 时长）。
+  时长分级格式（2026-08-30 原地修订，用户 findings）：`<60s → Ns`；`<1h → Nm Ns`
+  （如 `2m 5s`，整分显 `2m 0s`）；`>=1h → Nh Nm Ns`（如 `1h 2m 3s`）——纯
+  `activity_label(elapsed_secs)` 函数职责，空格分隔、达到的档位各段恒显
+  （零值段不省略：`1h 0m 3s` 显三段）。
 - **footer**：左侧情境提示——空闲 `? for shortcuts`、运行 `⌃C to interrupt`、待退出 `press ^C again to exit`；
   右侧 stats（按宽降级）：`model·provider`(恒显) + `ctx {n}%`(必显, >70 黄 >90 红) + `cache {n}%` +
   `↑{in} ↓{out}` + `turn{N}` + `{mode}` + `{branch}`。
@@ -55,7 +59,8 @@ TUI（pi、claude-code、codex）观感差距大。
   `user_bg: Color`（用户消息底块）、`ok: Color`（工具成功 ✓）、`dim`（次要/快捷键提示，用 `Color::DarkGray`
   或等价）、`ctx_warn: Color` / `ctx_error: Color`（ctx% >70/>90 阈值色）；`Default` 保持真色/256 兼容色值。
 - **活动动画**：idle 100ms 重绘循环（仅 turn 进行中启用）；`activity_glyph(color_mode, tick, streaming)`
-  **纯函数**——TrueColor=亮度扫波、256/16=`●`↔`◦`600ms、None=静态 `•`；`activity_label(elapsed)` 纯函数、
+  **纯函数**——TrueColor=亮度扫波、256/16=`●`↔`◦`600ms、None=静态 `•`；`activity_label(elapsed_secs)`
+  纯函数、按 header 决策的分级时长格式输出（`45s` / `2m 5s` / `1h 2m 3s`）、
   elapsed > 默认工具期限(30s) 变黄（网络中断/卡死可感知，配既有 run/tool 期限兜底）。
 - **权限等待高亮**：`PermissionRequest` → activity=waiting（footer/输入区高亮「正在等待批准」，非阻塞）。
 - **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, 内容限宽居中) / 标准(80-119,
@@ -173,6 +178,12 @@ TUI（pi、claude-code、codex）观感差距大。
     层级: 单元
   当 elapsed 越过默认工具期限阈值(30s)
   那么 指示进入告警色（网络中断/卡死可感知的视觉信号）
+
+场景: 时长分级格式
+  测试: test_activity_label_tiered_duration_format
+  当 activity_label 分别格式化 45 / 59 / 60 / 125 / 3600 / 3723 秒
+  那么 输出 45s / 59s / 1m 0s / 2m 5s / 1h 0m 0s / 1h 2m 3s
+    （<60s 纯秒；<1h 分秒两段；>=1h 时分秒三段；零值段不省略）
 
 ### Rule: key-router — 键位路由为纯 reducer
 场景: 方向键滚动

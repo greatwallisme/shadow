@@ -18,6 +18,15 @@ DeepSeek 专有字段 `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` 且�
 估算、且只在回合完成臂累加。本合约把 token 统计改为「provider 真值、全链
 单源、流式期间实时可见」。
 
+2026-08-30 二轮 findings 原地修订：上轮 fallback 只修了输入侧恒 0
+（miss=`prompt_tokens`），hit 侧在网关形态下被钉死为 0——真实网关（火山方舟
+ark.cn-beijing.volces.com，OpenAI 兼容形状）以 `prompt_tokens_details.cached_tokens`
+报告缓存命中（同前缀探针实证：4771 token 前缀第 2/3 次请求 cached=4096/4608，
+DeepSeek 专有双字段缺席），而 deepseek 映射器不读该字段 → session 日志
+`prompt_cache_hit_tokens` 恒 0、footer `hit N%` 永不出现、稳态命中率失真
+（三个实测 session 全部 hit=0、miss 随上下文全额增长）。修订：网关形态
+回退升为三级优先级，补读 `cached_tokens`。
+
 ## 已定决策
 
 - 事件面：`EventKind::TurnUsage` 新增（字段 prompt_cache_hit_tokens /
@@ -33,8 +42,13 @@ DeepSeek 专有字段 `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` 且�
 <!-- lint-ack: observable-decision-coverage — 由 provider-usage-chain 规则场景覆盖 -->
 - provider 面：`ProviderChunk::Usage` 增 `completion_tokens: u64` 字段；
   deepseek_usage / openai_usage / anthropic usage_chunk 三适配器全部填充；
-  deepseek_usage 增 fallback——专有双字段缺席时 hit=0、miss=`prompt_tokens`
-  总量（OpenAI 兼容网关形状），两者都缺席维持全 0 并由测试钉死该边界
+  deepseek_usage 增 fallback——二轮修订升为三级优先级：
+  ①专有双字段（`prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`）同时
+  在场时直接采用（原生形状；任一缺席即进入下一级）；②读 OpenAI 形态
+  `prompt_tokens_details.cached_tokens` 作 hit、`prompt_tokens -
+  cached_tokens` 作 miss（网关形状，saturating 减防负）；③该字段也缺席
+  维持 hit=0、miss=`prompt_tokens` 总量（最小兼容形状），三级都缺席维持
+  全 0 并由测试钉死该边界
 <!-- lint-ack: decision-coverage — 由 gateway-fallback 规则场景覆盖 -->
 - 消费面：TUI Model 增 usage 累计态（经 TurnUsage 事件更新 tokens_in 为
   hit+miss 累计、tokens_out 为 completion_tokens 累计），`refresh_stats` 的
@@ -109,13 +123,26 @@ DeepSeek 专有字段 `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens` 且�
   当 deepseek_usage 解析该帧
   那么 hit=0、miss=2000、completion=500——tokens_in 不再恒 0
 
+场景: 网关 cached_tokens 命中真值（critical）
+  标签: critical
+  测试:
+    过滤: test_deepseek_usage_reads_gateway_cached_tokens
+    层级: 单元
+  假设 usage 帧含 prompt_tokens=4771 与
+    prompt_tokens_details.cached_tokens=4096（火山方舟网关真实形状，无 DeepSeek
+    专有双字段）
+  当 deepseek_usage 解析该帧
+  那么 hit=4096、miss=675、completion 为帧内真实输出计量——session 日志
+    prompt_cache_hit_tokens 与 footer hit N% 不再恒 0/缺席
+
 场景: DeepSeek 原生形状优先
   测试:
     过滤: test_deepseek_native_fields_take_precedence
     层级: 单元
-  假设 usage 帧同时含专有双字段（7/3）与 prompt_tokens
+  假设 usage 帧同时含专有双字段（7/3）与 prompt_tokens（及 OpenAI 形态
+    cached_tokens=999 干扰项）
   当 deepseek_usage 解析该帧
-  那么 hit=7、miss=3（专有字段优先，prompt_tokens 不参与）
+  那么 hit=7、miss=3（专有字段优先，prompt_tokens 与 cached_tokens 均不参与）
 
 场景: 双缺席边界维持零
   测试:

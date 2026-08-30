@@ -372,27 +372,42 @@ fn completion_of(usage: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// The DeepSeek usage mapper: the vendor reports cache hit/miss tokens
-/// directly on the usage object. Gateways that only speak the OpenAI shape
-/// (no DeepSeek-specific pair) fall back to hit=0, miss=`prompt_tokens`
-/// total, so the input side never reads as a permanent zero (contract 150).
+/// The DeepSeek usage mapper, three-tier priority (contract 150 second-round
+/// revision):
+/// 1. the vendor's own pair (`prompt_cache_hit_tokens` /
+///    `prompt_cache_miss_tokens`) when BOTH are present (native shape; either
+///    one absent falls through);
+/// 2. the OpenAI shape's `prompt_tokens_details.cached_tokens` as hit with
+///    `prompt_tokens - cached_tokens` as miss (gateway shape — e.g. Volcano
+///    Ark serves a deepseek model behind an OpenAI-compatible usage object
+///    that carries real cache hits this tier must surface);
+/// 3. hit=0, miss=`prompt_tokens` total (minimal-compat shape), so the input
+///    side never reads as a permanent zero.
 #[must_use]
 pub fn deepseek_usage(usage: &Value) -> (u64, u64, u64) {
-    let hit = usage
-        .get("prompt_cache_hit_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let miss = usage
+    let native_hit = usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64);
+    let native_miss = usage
         .get("prompt_cache_miss_tokens")
         .and_then(Value::as_u64);
-    let miss = match miss {
-        Some(value) => value,
-        None => usage
+    if let (Some(hit), Some(miss)) = (native_hit, native_miss) {
+        return (hit, miss, completion_of(usage));
+    }
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    if let Some(hit) = cached {
+        let total = usage
             .get("prompt_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(0),
-    };
-    (hit, miss, completion_of(usage))
+            .unwrap_or(0);
+        return (hit, total.saturating_sub(hit), completion_of(usage));
+    }
+    let miss = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (0, miss, completion_of(usage))
 }
 
 /// The OpenAI usage mapper: hit = `prompt_tokens_details.cached_tokens`,
@@ -495,18 +510,55 @@ mod tests {
 
     #[test]
     fn test_deepseek_usage_falls_back_to_prompt_tokens() {
-        // Contract 150: an OpenAI-shaped gateway response (no DeepSeek
-        // cache pair) maps miss to the prompt_tokens total so the input
-        // side never reads as a permanent zero.
+        // Contract 150 tier 3: an OpenAI-shaped gateway response with no
+        // DeepSeek cache pair AND no cached_tokens maps miss to the
+        // prompt_tokens total so the input side never reads as a permanent
+        // zero.
         let gateway = serde_json::json!({ "prompt_tokens": 2000, "completion_tokens": 500 });
         assert_eq!(deepseek_usage(&gateway), (0, 2000, 500));
     }
 
     #[test]
+    fn test_deepseek_usage_reads_gateway_cached_tokens() {
+        // Contract 150 second-round revision, tier 2: a gateway that serves
+        // a deepseek model behind the OpenAI usage shape reports real cache
+        // hits via prompt_tokens_details.cached_tokens (probe-verified shape
+        // from Volcano Ark: prompt_tokens=4771, cached=4096/4608 across
+        // repeat requests). The mapper must surface them — hit=0 here is
+        // the exact regression this tier exists to fix.
+        let gateway = serde_json::json!({
+            "prompt_tokens": 4771,
+            "prompt_tokens_details": { "cached_tokens": 4096 },
+            "completion_tokens": 260,
+        });
+        assert_eq!(deepseek_usage(&gateway), (4096, 675, 260));
+        // cached > prompt_tokens would underflow: saturating keeps miss at 0.
+        let overflow = serde_json::json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 150 },
+        });
+        assert_eq!(deepseek_usage(&overflow), (150, 0, 0));
+    }
+
+    #[test]
     fn test_deepseek_native_fields_take_precedence() {
-        // Native DeepSeek fields win when both shapes are present.
-        let native = serde_json::json!({ "prompt_cache_hit_tokens": 7, "prompt_cache_miss_tokens": 3, "prompt_tokens": 999 });
+        // Contract 150 tier 1: the native DeepSeek pair wins when present,
+        // even alongside a tempting OpenAI-shape cached_tokens.
+        let native = serde_json::json!({
+            "prompt_cache_hit_tokens": 7,
+            "prompt_cache_miss_tokens": 3,
+            "prompt_tokens": 999,
+            "prompt_tokens_details": { "cached_tokens": 999 },
+        });
         assert_eq!(deepseek_usage(&native), (7, 3, 0));
+        // A half-present native pair (hit only) falls through to the
+        // gateway tier — never a zero-locked hit from tier 3.
+        let half = serde_json::json!({
+            "prompt_cache_hit_tokens": 7,
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 40 },
+        });
+        assert_eq!(deepseek_usage(&half), (40, 60, 0));
     }
 
     #[test]
