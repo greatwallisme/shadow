@@ -1239,6 +1239,11 @@ impl Model {
             EventKind::TurnStarted { model, provider } => {
                 // The turn is reflected in the header; no notice needed.
                 self.turn = Some(TurnInfo { model, provider });
+                // The footer `turn N` counter (contract 131): one TurnStarted
+                // equals one consumed turn, folded like the header turn info —
+                // the idle footer never stays at `turn 0` again (the counter
+                // used to have a definition and a render site but no writer).
+                self.turn_count += 1;
             }
             EventKind::TextDelta { index, text } => {
                 // Buffer and apply in index order (contract 050).
@@ -1582,6 +1587,22 @@ impl Model {
         self.push_notice(Notice::info(message.into()));
     }
 
+    /// Pushes an operator-facing warning notice. Mid-session diagnostics that
+    /// used to bypass the TUI via stderr now surface on the timeline: raw
+    /// stderr writes into the alternate screen corrupt the ratatui grid
+    /// offset (the "input row vanishes / caret lands on the footer" class),
+    /// and a diff-based renderer never repaints what it believes is already
+    /// correct.
+    pub fn warn_notice(&mut self, message: impl Into<String>) {
+        self.push_notice(Notice::warn(message.into()));
+    }
+
+    /// Pushes an operator-facing error notice (same surface discipline as
+    /// [`Self::warn_notice`]).
+    pub fn error_notice(&mut self, message: impl Into<String>) {
+        self.push_notice(Notice::error(message.into()));
+    }
+
     fn push_notice(&mut self, notice: Notice) {
         self.blocks.push_back(TimelineBlock::Notice {
             level: notice.level,
@@ -1875,14 +1896,33 @@ impl Renderer {
                 .unwrap_or(0)
                 .clamp(1, MAX_INPUT_ROWS)
         };
-        let chrome = 2 + input_height + help_height + 1; // header + sep + input + help + footer
+        // The input band is bounded by horizontal rules above and below
+        // (contract 131 revision): the top rule separates the timeline from
+        // the editor, the bottom rule separates the editor from the footer
+        // stats band — the claude-code/codex shape. Both rules ride the
+        // input's presence: short terminals that drop the editor drop the
+        // rules too.
+        let input_rule = u16::from(input_height > 0);
+        let chrome = 2 + input_rule + input_height + input_rule + help_height + 1;
+        // header + sep + input top rule + input + input bottom rule + help + footer
         let content_height = area.height.saturating_sub(chrome).max(1);
 
-        let [header, sep, content, input, help, footer] = Layout::vertical([
+        let [
+            header,
+            sep,
+            content,
+            input_top_rule,
+            input,
+            input_bottom_rule,
+            help,
+            footer,
+        ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(content_height),
+            Constraint::Length(input_rule),
             Constraint::Length(input_height),
+            Constraint::Length(input_rule),
             Constraint::Length(help_height),
             Constraint::Length(1),
         ])
@@ -1908,11 +1948,23 @@ impl Renderer {
         );
         let paragraph = self.content_paragraph(model, content_area);
         frame.render_widget(paragraph, content);
+        // The input band rules render with the input's presence (contract 131
+        // revision): a full-width solid line above and below the editor.
+        if input_rule > 0 {
+            for rule_area in [input_top_rule, input_bottom_rule] {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::raw("─".repeat(area.width as usize)))),
+                    rule_area,
+                );
+            }
+        }
         // Editor suspension (contract 169 revision): while the approval view
         // is open the prompt editor and its caret are NOT drawn — the view
         // replaces the input band exclusively, so no second live focus can
         // accept (or swallow) typing. The prompt text itself is untouched and
-        // re-renders byte-identical once the view closes.
+        // re-renders byte-identical once the view closes. The rules stay: the
+        // band outline persists while the editor is replaced by the approval
+        // view.
         let editor_suspended = model.approval.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
@@ -2607,7 +2659,7 @@ mod tests {
 
     use super::{
         Activity, ApprovalDialog, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts,
-        caret_position, preview_ts, reasoning_row_texts,
+        caret_position, preview_ts, reasoning_row_texts, wrap_cells_prefix,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -2685,15 +2737,37 @@ mod tests {
     }
 
     #[test]
+    fn test_wrap_cells_cjk_and_ascii() {
+        // Contract 132 (the wrap splitter family): `wrap_cells_prefix` returns
+        // the first row within `budget` display cells — CJK glyphs count two
+        // cells and are never split mid-glyph, ASCII counts one, and a run of
+        // pure-ASCII text splits at exactly the budget boundary.
+        let mixed = "ab思c知";
+        // "ab思" = 1+1+2 = 4 cells; adding "c" would reach 5 > 4.
+        assert_eq!(wrap_cells_prefix(mixed, 4), "ab思");
+        // CJK never splits: a budget of 3 stops after "ab" (思 needs 2 and
+        // would overflow 3 by itself landing mid-glyph at 2+2=4 > 3).
+        assert_eq!(wrap_cells_prefix(mixed, 3), "ab");
+        // Whole-text-fits returns the text unchanged.
+        assert_eq!(wrap_cells_prefix(mixed, 8), mixed);
+        // ASCII splits at the exact budget boundary.
+        assert_eq!(wrap_cells_prefix("abcdefg", 5), "abcde");
+        // A degenerate zero budget: every ASCII glyph (width 1) exceeds it,
+        // the skip guard drops them from the view, and the walk returns the
+        // whole text — progress is preserved, no infinite loop.
+        assert_eq!(wrap_cells_prefix("abc", 0), "abc");
+    }
+
+    #[test]
     fn test_golden_frame_render() {
         // Contract 131 frame: one-line header (brand + model + provider), a
-        // separator, the markdown timeline (`• ` bullet), the input line and
-        // the stats footer (`? for shortcuts` hint + right-side stats).
+        // separator, the markdown timeline (`• ` bullet), the rule-bounded
+        // input band and the stats footer (`? for shortcuts` hint + stats).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
 
-        let lines = render_lines(&mut model, 40, 8);
+        let lines = render_lines(&mut model, 40, 10);
         assert_eq!(
             lines,
             [
@@ -2703,7 +2777,9 @@ mod tests {
                 "Second line.                            ",
                 "                                        ",
                 "                                        ",
+                "────────────────────────────────────────",
                 "❯                                       ",
+                "────────────────────────────────────────",
                 "? for shortcuts   deepseek·deepseek-chat",
             ]
         );
@@ -3171,8 +3247,8 @@ mod tests {
         );
         assert_eq!(
             prod.matches("Constraint::Length").count(),
-            6,
-            "six-area layout"
+            8,
+            "eight-area layout (input band rules included)"
         );
     }
 
@@ -4127,21 +4203,27 @@ mod tests {
         // bound read afterwards is measured at the rendered width (contract
         // 140 measures like-for-like).
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
-        let mut terminal = Terminal::new(TestBackend::new(60, 300)).expect("test terminal");
+        // The tall frame absorbs the input band rules (the bound's arithmetic
+        // `2 + estimated` counts header+separator only); 306 keeps the
+        // content rows past 300 as the revision adds two rule rows.
+        let mut terminal = Terminal::new(TestBackend::new(60, 306)).expect("test terminal");
         terminal
             .draw(|frame| renderer.draw(frame, &mut model))
             .expect("draw frame");
         let estimated = model.wrapped_height();
         let rows = buffer_lines(terminal.backend().buffer());
-        // Layout at 60x300: header row 0, separator row 1, content rows
-        // 2..297, then tools/input/footer. The estimated bound must name the
-        // last content row exactly: content on it, blank below it.
+        // Layout at 60x306: header row 0, separator row 1, content rows
+        // 2..302 (the bound's arithmetic counts header+separator only), then
+        // the rule-bounded input band and footer. The estimated bound must
+        // name the last content row exactly: content on it, blank below it.
         assert!(
             !rows[2 + estimated - 1].trim().is_empty(),
             "row at the estimated bound holds content: {:?}",
             rows[2 + estimated - 1]
         );
-        for (offset, row) in rows.iter().enumerate().take(297).skip(2 + estimated) {
+        // Stop before the input band's top rule (the first non-content row
+        // below the bound): the band and the footer are chrome, not timeline.
+        for (offset, row) in rows.iter().enumerate().take(302).skip(2 + estimated) {
             assert!(
                 row.trim().is_empty(),
                 "blank expected below the bound at row {offset}: {row:?}"
@@ -4374,6 +4456,59 @@ mod tests {
         assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
         assert!(footer.contains("ask"), "mode visible");
         assert!(footer.contains("main"), "branch visible");
+    }
+
+    #[test]
+    fn test_turn_count_folds_turn_started_events() {
+        // Contract 131 revision: the footer `turn N` counter folds one step
+        // per TurnStarted — it reads the same ordinal the session JSONL's
+        // `turn-N` ids produce, instead of freezing at `turn 0` (the counter
+        // used to have no writer at all).
+        let mut model = Model::new();
+        let footer_of = |model: &mut Model| {
+            let lines = render_lines(model, 120, 8);
+            lines.last().expect("footer row").to_owned()
+        };
+        assert!(footer_of(&mut model).contains("turn 0"), "idle starts at 0");
+        model.apply(turn_started());
+        assert!(footer_of(&mut model).contains("turn 1"), "first turn");
+        model.apply(turn_started());
+        assert!(
+            footer_of(&mut model).contains("turn 2"),
+            "each TurnStarted folds exactly one step"
+        );
+    }
+
+    #[test]
+    fn test_input_band_render_solid_rules() {
+        // Contract 131 revision: the input band is bounded by a solid
+        // horizontal rule above (timeline/editor separation) and below
+        // (editor/footer separation) — the claude-code/codex shape. Both
+        // rules span the full width; the caret row sits between them.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let lines = render_lines(&mut model, 40, 10);
+        let last = lines.len() - 1;
+        assert_eq!(
+            lines[last - 1],
+            "─".repeat(40),
+            "solid rule below the input row"
+        );
+        assert!(lines[last - 2].starts_with("❯"), "the editor row between");
+        assert_eq!(
+            lines[last - 3],
+            "─".repeat(40),
+            "solid rule above the input row"
+        );
+        assert!(
+            lines[last].starts_with("? for shortcuts"),
+            "footer stays the last row"
+        );
+        assert_eq!(
+            lines[1],
+            lines[last - 3],
+            "the input top rule matches the header separator shape"
+        );
     }
 
     // --- Contract 154: context percent precision ---
@@ -4832,7 +4967,7 @@ mod tests {
         // double-Ctrl-C exit, and the slash commands are all listed.
         let mut model = Model::new();
         model.help = true;
-        let lines = render_lines(&mut model, 60, 10);
+        let lines = render_lines(&mut model, 60, 12);
         let joined = lines.join("\n");
         for needle in ["↑/↓", "Ctrl+C", "/quit", "/exit", "?  close"] {
             assert!(joined.contains(needle), "help lists {needle}: {joined}");

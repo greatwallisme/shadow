@@ -402,7 +402,7 @@ async fn run_tui(
     if probe_keyboard_enhancement().await
         && let Err(e) = guard.enable_keyboard_enhancement()
     {
-        err_out(format!("shadow: warning: keyboard enhancement failed: {e}"));
+        model.warn_notice(format!("keyboard enhancement failed: {e}"));
     }
     // Signal handlers (SIGHUP / SIGINT / SIGTERM) flip a shutdown watch; the
     // loop breaks on it and the guard's Drop restores the terminal (contract
@@ -423,7 +423,10 @@ async fn run_tui(
         || {},
     ));
     let store = session_id.as_ref().map(|_| crate::run::session_store());
-    let skills = discover_skills();
+    let (skills, skill_errors) = discover_skills();
+    for error in skill_errors {
+        model.warn_notice(format!("skill skipped: {error}"));
+    }
     let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()));
     let result = event_loop(
         terminal,
@@ -673,11 +676,15 @@ pub(crate) fn persist_user_prompt(
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
     prompt_event: &shadow_protocol::Event,
+    notice: &mut Model,
 ) {
     if let Some(sid) = session_id
         && let Err(e) = store.append(sid, prompt_event)
     {
-        err_out(format!("shadow: warning: failed to persist prompt: {e}"));
+        // Timeline surface, not stderr: a raw write into the alternate screen
+        // corrupts the ratatui grid offset (the phantom-row class) and a
+        // diff-based renderer never repaints the damage.
+        notice.warn_notice(format!("persist failed: {e}"));
     }
 }
 
@@ -698,6 +705,7 @@ fn persist_turn_tail(
     session_id: Option<&str>,
     events: &[shadow_protocol::Event],
     cursor: u64,
+    notice: &mut Model,
 ) -> u64 {
     let Some(sid) = session_id else { return cursor };
     let tail: Vec<shadow_protocol::Event> = events
@@ -712,7 +720,10 @@ fn persist_turn_tail(
     match store.append_batch(sid, &tail) {
         Ok(()) => advanced,
         Err(e) => {
-            err_out(format!("shadow: warning: failed to persist turn tail: {e}"));
+            // Timeline surface, not stderr: a raw write into the alternate
+            // screen corrupts the ratatui grid offset (the phantom-row
+            // class) and a diff-based renderer never repaints the damage.
+            notice.warn_notice(format!("persist failed: {e}"));
             cursor
         }
     }
@@ -1556,7 +1567,7 @@ async fn event_loop(
                                 }
                                 model.flush_text();
                             }
-                            Err(e) => err_out(format!("shadow: {e}")),
+                            Err(e) => model.error_notice(e.clone()),
                         }
                         continue;
                     }
@@ -1643,7 +1654,7 @@ async fn event_loop(
                                             bash_exec_event(&turn_id, &command, excluded, &bang)
                                         }
                                         Ok(Err(spawn_error)) => {
-                                            err_out(format!("shadow: ! failed: {spawn_error}"));
+                                            model.error_notice(format!("! failed: {spawn_error}"));
                                             break;
                                         }
                                         // A join failure means the task died
@@ -1652,8 +1663,8 @@ async fn event_loop(
                                         // terminal event that never happened
                                         // (contract 141 review fix).
                                         Err(join_error) => {
-                                            err_out(format!(
-                                                "shadow: ! failed: task aborted: {join_error}"
+                                            model.error_notice(format!(
+                                                "! failed: task aborted: {join_error}"
                                             ));
                                             break;
                                         }
@@ -1671,15 +1682,15 @@ async fn event_loop(
                                             event_timed_out(&event),
                                         );
                                         if let Err(e) = agent.inject_replay(&replay) {
-                                            err_out(format!("shadow: warning: inject failed: {e}"));
+                                            model.warn_notice(format!("inject failed: {e}"));
                                         }
                                     }
                                     if let (Some(store), Some(sid)) = (&store, &session_id)
                                         && let Err(e) =
                                             store.append_batch(sid, std::slice::from_ref(&event))
                                     {
-                                        err_out(format!(
-                                            "shadow: warning: failed to persist command output: {e}"
+                                        model.warn_notice(format!(
+                                            "persist failed: {e}"
                                         ));
                                     }
                                     model.apply(event);
@@ -1745,14 +1756,14 @@ async fn event_loop(
                 let prompt_event = match agent.submit_prompt(&text) {
                     Ok(event) => event,
                     Err(e) => {
-                        err_out(format!("shadow: {e}"));
+                        model.error_notice(format!("{e}"));
                         continue;
                     }
                 };
                 // The prompt enters the session JSONL before the turn runs, so
                 // the audit projection carries the user's input (contract 065).
                 if let Some(store) = &store {
-                    persist_user_prompt(store, session_id.as_deref(), &prompt_event);
+                    persist_user_prompt(store, session_id.as_deref(), &prompt_event, model);
                 }
                 // Drive the turn in a nested scope: the run future borrows the
                 // agent mutably, and a cancel line interrupts it via the cloned
@@ -1836,6 +1847,7 @@ async fn event_loop(
                                             session_id.as_deref(),
                                             &events,
                                             flusher.cursor,
+                                            model,
                                         );
                                     }
                                     // Contract 160: a successful turn feeds the
@@ -1865,10 +1877,11 @@ async fn event_loop(
                                             session_id.as_deref(),
                                             agent.last_events(),
                                             flusher.cursor,
+                                            model,
                                         );
                                     }
                                     let events = agent.last_events().to_vec();
-                                    err_out(format!("shadow: turn failed: {e}"));
+                                    model.error_notice(format!("turn failed: {e}"));
                                     events
                                 }
                             };
@@ -1918,6 +1931,7 @@ async fn event_loop(
                                     session_id.as_deref(),
                                     &residue,
                                     0,
+                                    model,
                                 );
                             }
                             return Ok(());
@@ -2031,6 +2045,7 @@ async fn event_loop(
                                         session_id.as_deref(),
                                         &residue,
                                         0,
+                                        model,
                                     );
                                 }
                                 return Ok(());
@@ -2550,7 +2565,7 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
 /// Discovers invocable skills for the slash menu (contract 142): the project
 /// tree plus the global directory, gated by project trust like every other
 /// project-content surface. Parse errors are diagnostics, not fatal.
-fn discover_skills() -> Vec<shadow_skills::Skill> {
+fn discover_skills() -> (Vec<shadow_skills::Skill>, Vec<String>) {
     let config = crate::run::load_config().ok();
     let trusted = config
         .as_ref()
@@ -2562,10 +2577,10 @@ fn discover_skills() -> Vec<shadow_skills::Skill> {
         trusted,
     )
     .discover();
-    for error in errors {
-        err_out(format!("shadow: warning: skill skipped: {error}"));
-    }
-    skills
+    // The errors ride back to the caller: discovery runs INSIDE the alternate
+    // screen, so raw stderr here would corrupt the ratatui grid — the caller
+    // surfaces them as timeline notices instead.
+    (skills, errors)
 }
 
 /// The busy rejection for a second `!` while one is in flight (contract 141):
@@ -3114,8 +3129,8 @@ mod tests {
             "the negotiation must apply after the probe result"
         );
         assert!(
-            production.contains("shadow: warning: keyboard enhancement failed"),
-            "a failed negotiation degrades with a stderr notice, not a crash"
+            production.contains("keyboard enhancement failed"),
+            "a failed negotiation degrades with a timeline notice, not a crash"
         );
     }
 
@@ -3542,7 +3557,8 @@ mod tests {
         let id = store.create("deepseek-v4-flash").expect("creates");
         let mut agent = plain_agent();
         let prompt_event = agent.submit_prompt("帮我重构").expect("submits");
-        super::persist_user_prompt(&store, Some(&id), &prompt_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
         let events = agent.run_turn().await.expect("turn");
         store.append_batch(&id, &events).expect("persists");
         let loaded = store.resume(&id).expect("resumes");
@@ -3581,7 +3597,8 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, context);
         for text in ["first", "second"] {
             let prompt_event = agent.submit_prompt(text).expect("submits");
-            super::persist_user_prompt(&store, Some(&id), &prompt_event);
+            let mut notice = Model::default();
+            super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -3613,9 +3630,11 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let mut agent = AgentLoop::new(provider, registry, context);
         let prompt_event = agent.submit_prompt("go").expect("submits");
-        super::persist_user_prompt(&store, Some(&id), &prompt_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
         agent.run_turn().await.expect_err("turn fails");
-        let _ = super::persist_turn_tail(&store, Some(&id), agent.last_events(), 0);
+        let mut notice = Model::default();
+        let _ = super::persist_turn_tail(&store, Some(&id), agent.last_events(), 0, &mut notice);
         let loaded = store.resume(&id).expect("resumes");
         assert!(
             loaded.events.iter().any(|e| matches!(
@@ -3645,7 +3664,8 @@ mod tests {
         let id = store.create("deepseek-v4-flash").expect("creates");
         let (mut agent, notify) = live_turn_agent();
         let prompt_event = agent.submit_prompt("go").expect("submits");
-        super::persist_user_prompt(&store, Some(&id), &prompt_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
         let mut turn_rx = agent.subscribe();
         let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
         let mut run = Box::pin(agent.run_turn());
@@ -3737,7 +3757,8 @@ mod tests {
         // Release the park and finish the turn through the completion arm.
         notify.notify_one();
         let events = run.await.expect("turn completes");
-        flusher.cursor = super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor);
+        flusher.cursor =
+            super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor, &mut notice);
         let loaded = store.resume(&id).expect("resumes");
         let mut seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         let total = seqs.len();
@@ -3824,7 +3845,9 @@ mod tests {
             event(4, "c"),
             event(5, "d"),
         ];
-        let advanced = super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor);
+        let mut notice = Model::default();
+        let advanced =
+            super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor, &mut notice);
         assert_eq!(advanced, 5, "the cursor advances to the last landed seq");
         let loaded = store.resume(&id).expect("resumes");
         let text: String = loaded
@@ -3842,7 +3865,7 @@ mod tests {
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3], "three whole-block lines");
         // An all-landed tail is a no-op (cursor advanced past the list).
-        let again = super::persist_turn_tail(&store, Some(&id), &events, advanced);
+        let again = super::persist_turn_tail(&store, Some(&id), &events, advanced, &mut notice);
         assert_eq!(again, advanced, "an all-landed tail keeps the cursor");
         let loaded = store.resume(&id).expect("resumes");
         assert_eq!(loaded.events.len(), 3, "no duplicate lines on re-flush");
@@ -3913,7 +3936,9 @@ mod tests {
         let guard = TempDirGuard::new("gapheal");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
-        let advanced = super::persist_turn_tail(&store, Some(&id), &returned, flusher.cursor);
+        let mut notice = Model::default();
+        let advanced =
+            super::persist_turn_tail(&store, Some(&id), &returned, flusher.cursor, &mut notice);
         assert_eq!(advanced, 35, "the tail lands through the gap to the end");
         let loaded = store.resume(&id).expect("resumes");
         // The 29 post-cursor gap+tail deltas (7..=35) share one increasing
@@ -5267,7 +5292,8 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, context);
         for text in ["prompt one", "prompt two"] {
             let prompt_event = agent.submit_prompt(text).expect("submits");
-            super::persist_user_prompt(&store, Some(&id), &prompt_event);
+            let mut notice = Model::default();
+            super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -5305,7 +5331,8 @@ mod tests {
         let interactive_event = interactive_agent
             .submit_prompt("interactive prompt")
             .expect("submits");
-        super::persist_user_prompt(&store, Some(&id), &interactive_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(&store, Some(&id), &interactive_event, &mut notice);
         // Run-mode side (the run.rs path: submit_prompt then append).
         let mut run_agent = plain_agent();
         let run_event = run_agent.submit_prompt("run prompt").expect("submits");
@@ -5884,7 +5911,8 @@ mod tests {
         text: &str,
     ) {
         let prompt_event = agent.submit_prompt(text).expect("submits");
-        super::persist_user_prompt(store, Some(session_id), &prompt_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(store, Some(session_id), &prompt_event, &mut notice);
         let events = agent.run_turn().await.expect("turn");
         store.append_batch(session_id, &events).expect("persists");
     }
@@ -6000,9 +6028,11 @@ mod tests {
             agent
         };
         let prompt_event = failing.submit_prompt("failing prompt").expect("submits");
-        super::persist_user_prompt(&store, Some(&child), &prompt_event);
+        let mut notice = Model::default();
+        super::persist_user_prompt(&store, Some(&child), &prompt_event, &mut notice);
         failing.run_turn().await.expect_err("turn fails");
-        let _ = super::persist_turn_tail(&store, Some(&child), failing.last_events(), 0);
+        let _ =
+            super::persist_turn_tail(&store, Some(&child), failing.last_events(), 0, &mut notice);
         // The parent is byte-identical.
         let parent_after = session_bytes(&store, &parent);
         assert_eq!(parent_bytes, parent_after, "parent file untouched");
