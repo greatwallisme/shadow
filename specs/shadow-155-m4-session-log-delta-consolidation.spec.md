@@ -74,6 +74,25 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   切成相邻多行，读取面按 index 排序/拼接兼容）。崩溃/挂断的丢失窗口从
   「整回合」缩小为「节流窗内未刷部分」
 <!-- lint-ack: observable-decision-coverage — 由中途刷盘与尾部去重两场景覆盖 -->
+- 游标连续前缀规则（评审修复 2026-08-30）：事件 seq 是回合局部序（每回合
+  从 1 重启），游标只准跨「已落盘的连续前缀」推进——Lagged 接收端跳到
+  最新事件后，越隙事件（如 1..5 已落、31..35 到达） PARK 进 skipped 缓冲
+  而非并入 pending，游标停在 5 不跳到 35；完成臂尾部谓词 seq>游标 从返回
+  列表整批补齐 6..=35（间隙由单源自愈）。失败重试经 store 写边界配合
+  天然防重复（write_all 成功即推进计数）；一次中途刷盘失败即降级整回合
+  中途刷盘（degraded，无每 tick 重试风暴），完成臂尾部仍全量补齐。挂断/
+  输入流死臂的落盘源是 flusher 自身残留（pending+skipped 排序去重），
+  绝非 agent.last_events()——被 drop 的 future 到不了该字段赋值点，陈旧
+  列表会把上回合失败尾部重复落盘
+<!-- lint-ack: observable-decision-coverage — 由间隙驻留与残留排空两场景覆盖 -->
+- 刷盘执行面与完成优先（评审修复 2026-08-30）：节流刷盘经 FlushLane
+  （单槽 oneshot）派发至 spawn_blocking 阻塞任务执行 append_batch（fsync
+  不再驻留事件循环——渲染/按键/live 消费不再被慢盘拖停）；新批派发时在
+  途旧批 detach（其批交回 pending，落盘与否则由尾部谓词按游标裁决）。
+  回合 select 声明 biased; 且 run future 列首位——完成与挂断同轮就绪时
+  完成臂确定性胜出（随机选臂会把已完成回合的 Ok 列表丢在挂断臂地板上）
+<!-- lint-ack: observable-decision-coverage — 由结构守卫与 flush lane 两场景覆盖 -->
+<!-- lint-ack: observable-decision-coverage — 由中途刷盘与尾部去重两场景覆盖 -->
 - 双形态读取兼容：凡 match EventKind 的消费家族必须同时处理 delta 形态
   （旧会话文件）与合并形态（新会话文件）——家族全表：cli run.rs
   （reconstruct_messages）、cli interactive.rs（resume 种子路径）、core
@@ -121,6 +140,15 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 - 不为「回合中途崩溃丢当回合增量」恢复逐 delta 落盘——增量刷盘仍以节流窗
   （500ms）为粒度经 append_batch 投影合并落盘，窗口内未刷部分丢失语义
   维持；禁止绕过 append_batch 直写文件或绕过合并投影逐 delta 落盘
+- 游标禁止跨越未落盘间隙推进（防 Lagged 间隙被 seq>游标 谓词永久封死）；
+  挂断/输入流死臂禁止以 agent.last_events() 为落盘源（被 drop 的 future
+  从未到过其赋值点）；中途刷盘失败禁止无退避逐 tick 重试（一次失败即
+  degraded，完成臂尾部补齐）；fsync 禁止驻留事件循环（经 spawn_blocking
+  阻塞任务执行）；完成臂尾部落盘必须先 settle 在途刷盘结果再过滤（游标
+  反映真实盘面，防止尾部重写任务刚落的行）
+- append_batch 写边界（store 侧单源）：计数推进以 write_all 成功为准，
+  sync_all 失败容忍（best-effort 警告）——write 已落字节后 sync 报错时
+  返回 Err 且计数已推进，重试不会重复已写行（撕裂尾由 046 读取侧修剪兜底）
 - 不动 audit redaction 投影面（新种类经既有 catch-all 通道，不在 sanitize
   自建清单）
 
@@ -348,3 +376,72 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   当 flush_tail 以游标过滤后落盘
   那么 仅 seq 3..=4 落盘（四碎片终态两行、无重复行）；对全落盘列表
   再次 flush_tail 为无操作（游标推进后幂等）
+
+场景: Lagged 间隙驻留而非封死（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_gap_parks_instead_of_sealing
+    层级: 单元
+  假设 seq 1..=5 已落盘（游标=5）、接收端 lag 跨过 6..=30 后 31..=35 到达
+  当 后续事件 push 进 flusher 且完成臂以返回列表补尾
+  那么 越隙事件驻留 skipped（pending 不并入、游标停在 5 不跳 35）；
+  尾部谓词自返回列表整批落盘 6..=35（间隙自愈、投影合并为单行、
+  全 30 碎片内容完整）
+
+场景: 挂断臂排空残留而非终局视图
+  测试:
+    过滤: test_flusher_hangup_drains_residue_not_last_events
+    层级: 单元
+  假设 回合进行中挂断（drop(run)）、flusher 持 pending=[2,3] 与
+  skipped=[31]（last_events 为空或陈旧）
+  当 挂断臂执行残留排空
+  那么 落盘源是 pending+skipped 按 seq 排序去重（[2,3,31]）且排空
+  一次性完成（二次排空为空）；生产代码挂断臂内无 last_events() 调用
+
+场景: 失败降级与重试退避
+  测试:
+    过滤: test_flusher_failed_attempt_degrades_with_backoff
+    层级: 单元
+  假设 一次中途刷盘尝试失败（如 ENOSPC 窗口）
+  当 settle 提交失败结果
+  那么 该回合中途刷盘整体降级（due() 恒假、无逐 tick 重试风暴）、
+  失败批前插回 pending（在途期间新 push 的事件按 seq 序排其后）、
+  完成臂尾部仍自返回列表全量补齐
+
+场景: 完成优先结构守卫（critical）
+  标签: critical
+  测试:
+    过滤: test_turn_loop_struct_prefers_completion_over_shutdown
+    层级: 守卫
+  假设 crates/shadow-cli/src/interactive.rs 生产段回合循环源码
+  当 扫描回合 select 与挂断臂
+  那么 select 声明 biased; 且 run future 为首位分支（同轮就绪完成臂
+  确定性胜出）；挂断臂经 drain_residue() 排空且无 last_events() 调用
+
+场景: flush lane 单槽派发与在途 detach
+  测试:
+    过滤: test_flush_lane_detaches_and_reports
+    层级: 单元
+  假设 FlushLane 单槽（oneshot 完成口）与一条在途刷盘
+  当 派发第二条且首条完成口随后报告
+  那么 在途旧批被交回（未落盘）且新批占据 lane；完成口报告 (批,成败)
+  配对正确；发送端死亡（Closed）报告失败以触发重排队
+
+场景: 写边界计数推进结构守卫
+  测试:
+    过滤: test_store_write_boundary_advances_count_before_sync_structural
+    层级: 守卫
+  假设 crates/shadow-rollout/src/store.rs 生产段 append_batch 函数体
+  当 扫描 write_all / counts.insert / sync_all 的相对位置
+  那么 计数插入位于 write_all 之后、sync_all 容忍检查之前（write 已落
+  字节即推进，重试永不重复已写行）
+
+场景: 半截回合尾部重建良构
+  测试:
+    过滤: test_reconstruct_unterminated_turn_tail_is_well_formed
+    层级: 单元
+  假设 会话文件以 UserPrompt + TurnStarted + ToolCall + 流式文本结尾、
+  无终态事件（崩溃/挂断留下的半截回合形态）
+  当 resume 后 reconstruct_messages 重建消息
+  那么 重建为 [user, assistant(流式部分文本)] 两消息（角色交替合法）、
+  未解析 ToolCall 被 064 过滤清除、部分文本作为 assistant 自身内容重放

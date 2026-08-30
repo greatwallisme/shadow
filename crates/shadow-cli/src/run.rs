@@ -3534,6 +3534,47 @@ mod tests {
     }
 
     #[test]
+    fn test_reconstruct_unterminated_turn_tail_is_well_formed() {
+        // The mid-turn flush shape (contract 155 review fix): a crash or
+        // hangup mid-turn now leaves PARTIAL content on disk — user prompt,
+        // turn start and streamed text with NO terminal event. Reconstruct
+        // must keep the partial text as a trailing assistant message (the
+        // model continues what it actually streamed), keep role alternation
+        // legal, and drop a dangling unresolved tool call (contract 064's
+        // existing filter) — the same shape a failed turn produces, minus
+        // the terminal event.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "go".to_owned(),
+                },
+            ),
+            turn_started_event(2, "turn-1"),
+            tool_call_event(3, "turn-1", "c1"),
+            text_delta_event(4, "turn-1", "partial answer"),
+            // NO terminal event: the turn never completed.
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert_eq!(messages.len(), 2, "user prompt + one assistant message");
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("partial answer"),
+            "the streamed text replays as the assistant's own words"
+        );
+        assert!(
+            messages[1].tool_calls.is_none(),
+            "the unresolved call is cleared (contract 064)"
+        );
+        // Role alternation stays legal for the next prompt after a resume:
+        // [user, assistant] + next user = no adjacent same-role pair.
+        assert_ne!(messages[0].role, messages[1].role);
+    }
+
+    #[test]
     fn test_reconstruct_partial_batch_keeps_resolved_only() {
         // [ToolCall(a), ToolCall(b), ToolResult(a)]: only `a` enters the
         // assistant message; `b` is dropped at the segment end (contract 064).

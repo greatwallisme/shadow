@@ -377,8 +377,17 @@ impl SessionStore {
         // Write + fsync so a crash mid-append cannot leave a torn tail that
         // never reaches the disk; the read side trims any such tail anyway
         // (contract 046).
+        //
+        // Write boundary (contract 155 review fix): the COUNT advances on a
+        // successful write_all — the bytes are on disk from that point, so
+        // the next batch must never renumber from the pre-write count (a
+        // write-then-sync failure returning Err would otherwise make the
+        // caller's retry duplicate the already-written lines under fresh
+        // seqs). A sync failure after a successful write is tolerated: the
+        // lines reached the page cache, and the torn-tail trimer below
+        // already bounds what a power loss can corrupt. sync before write
+        // failure still returns Err with no count advance (nothing landed).
         file.write_all(lines.as_bytes())
-            .and_then(|()| file.sync_all())
             .map_err(|source| SessionError::Io {
                 path: path.clone(),
                 source,
@@ -391,6 +400,14 @@ impl SessionStore {
             counts.insert(
                 session_id.to_owned(),
                 (own_events + consolidated.len() as u64, stamp),
+            );
+        }
+        if let Err(source) = file.sync_all() {
+            // Best-effort durability warning: the lines are on disk for every
+            // reader; only a power loss in this window can lose them.
+            eprintln!(
+                "shadow: warning: session flush sync failed for {}: {source}",
+                path.display()
             );
         }
         Ok(())
@@ -2237,6 +2254,27 @@ mod tests {
         assert!(
             body.contains("consolidate_deltas"),
             "append_batch must run the persistence projection"
+        );
+    }
+
+    #[test]
+    fn test_store_write_boundary_advances_count_before_sync_structural() {
+        // Structural guard (contract 155 review fix): the count-cache insert
+        // must come AFTER a successful write_all but BEFORE the sync_all
+        // tolerance check — a write-then-sync failure must still advance the
+        // count, so a caller's retry can never duplicate already-written
+        // lines under fresh seqs.
+        let src = std::fs::read_to_string("src/store.rs").expect("store source reads");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let body = prod.split("pub fn append_batch").nth(1).unwrap_or_default();
+        let cut = body.find("fn export").map_or(body.len(), |pos| pos);
+        let body = &body[..cut];
+        let write_pos = body.find("write_all").expect("write_all present");
+        let count_pos = body.find("counts.insert").expect("count insert present");
+        let sync_pos = body.find("sync_all").expect("sync_all present");
+        assert!(
+            write_pos < count_pos && count_pos < sync_pos,
+            "the count advances after write_all and before the sync tolerance check — never only after a successful sync"
         );
     }
 }

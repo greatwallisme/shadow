@@ -662,32 +662,39 @@ pub(crate) fn persist_user_prompt(
     }
 }
 
-/// Persists the terminal events of a failed interactive turn (contract 065):
-/// the prompt already written for it gets a matching terminal event, so a
-/// resume does not replay a dangling unanswered prompt — the same semantics
-/// `run`'s `persist_terminal_events` applies.
+/// Persists the tail of a turn the live flusher never landed (contracts
+/// 065 + 149 + 155): `events` is the caller's single source — the returned
+/// list on a completed turn, or `last_events()` on a failed one — and only
+/// the events past the flusher's contiguous-prefix cursor are written, so a
+/// mid-turn window that already persisted part of the turn is not
+/// re-persisted as duplicates. The one shared tail predicate for the
+/// completion, failure, hangup and input-dead arms alike (155 review fix:
+/// one helper, not per-arm copies that drift).
 ///
-/// Since contract 155's mid-turn flush the failed-turn tail continues from
-/// the live flusher's cursor: only events the flusher never landed are
-/// written here, so a mid-turn window that already persisted part of the
-/// turn is not re-persisted as duplicates.
-pub(crate) fn persist_failed_turn(
+/// Returns the advanced cursor: the last landed seq on success, the input
+/// cursor when nothing was left to land (idempotent re-flush is a no-op) or
+/// the write failed (the events stay unlanded from the caller's view).
+fn persist_turn_tail(
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
-    agent: &AgentLoop,
+    events: &[shadow_protocol::Event],
     cursor: u64,
-) {
-    if let Some(sid) = session_id {
-        let tail: Vec<shadow_protocol::Event> = agent
-            .last_events()
-            .iter()
-            .filter(|event| event.seq > cursor)
-            .cloned()
-            .collect();
-        if let Err(e) = store.append_batch(sid, &tail) {
-            err_out(format!(
-                "shadow: warning: failed to persist terminal events: {e}"
-            ));
+) -> u64 {
+    let Some(sid) = session_id else { return cursor };
+    let tail: Vec<shadow_protocol::Event> = events
+        .iter()
+        .filter(|event| event.seq > cursor)
+        .cloned()
+        .collect();
+    if tail.is_empty() {
+        return cursor;
+    }
+    let advanced = tail.last().map_or(cursor, |event| event.seq);
+    match store.append_batch(sid, &tail) {
+        Ok(()) => advanced,
+        Err(e) => {
+            err_out(format!("shadow: warning: failed to persist turn tail: {e}"));
+            cursor
         }
     }
 }
@@ -698,23 +705,48 @@ pub(crate) fn persist_failed_turn(
 /// throttle window — not the whole turn — and `tail -f` on the session file
 /// shows blocks as they stream.
 ///
-/// The live bus arm pushes every event it receives; the ticker arm flushes
-/// on a throttle window. A `Lagged` receiver drops events, so the flushed
-/// prefix is whatever actually arrived (the completion arm's tail flush
-/// lands everything past the cursor from the returned list, contract 149's
-/// single source). The store re-numbers every batch, so multiple
-/// incremental batches and one whole-turn batch produce the same projected
-/// content (contract 155).
+/// THE CURSOR RULE (155 review fix): event seq is TURN-LOCAL (each turn
+/// restarts at 1), and the cursor only ever advances over a CONTIGUOUS
+/// prefix of what was received. A `Lagged` broadcast receiver loses events;
+/// when seq 31 arrives after 1..5 landed, the pending run [31, 32] is NOT a
+/// continuation of the landed prefix — flushing it would jump the cursor to
+/// 32 and permanently seal the 6..30 gap below it (no arm can ever write
+/// those seqs again: every tail predicate filters `seq > cursor`). So:
+/// `push` tracks the next CONTIGUOUS seq it may accept; a gap parks the
+/// event in `skipped` (parked, never landed mid-turn), the cursor stays at
+/// 5, and the completion arm's tail flush lands 6..=N whole from the
+/// returned list — contract 149's single source heals every gap by
+/// construction.
+///
+/// The flush runs OFF the event loop (a dedicated blocking task owns the
+/// fsync), so a slow disk never stalls rendering, keys or live-stream
+/// consumption.
 #[derive(Debug)]
 struct LiveTurnFlusher {
-    /// Events received from the live bus, not yet landed on disk.
+    /// The contiguous run of events (seq = next_seq, next_seq+1, ...) that
+    /// has not landed yet. Split at the head/tail boundary so a retry can
+    /// resubmit exactly the unlanded part without re-slicing.
     pending: Vec<shadow_protocol::Event>,
-    /// Highest seq successfully landed (0 = nothing landed yet).
+    /// The first seq in `pending` (0 when pending is empty). The next event
+    /// `push` accepts without breaking the run.
+    next_seq: u64,
+    /// Events parked by a Lagged gap: kept for the settle-time drain (they
+    /// carry seqs the contiguous rule refused mid-turn).
+    skipped: Vec<shadow_protocol::Event>,
+    /// Highest seq of the contiguous prefix that has LANDED (0 = nothing).
     cursor: u64,
-    /// When the last successful flush happened (for the throttle window).
+    /// When the last flush attempt happened (throttle window + failure
+    /// backoff anchor — 155 review fix: an attempt that FAILED also moves
+    /// this, so a persistent write error degrades to one retry per window
+    /// instead of a per-tick retry storm).
     last_flush: std::time::Instant,
-    /// The throttle window between disk flushes.
+    /// The throttle window between disk flush attempts.
     interval: std::time::Duration,
+    /// True after one mid-turn flush attempt failed: mid-turn persistence
+    /// degrades for the rest of the turn (the completion tail still lands
+    /// everything past the cursor from the returned list — the single
+    /// source heals the window).
+    degraded: bool,
 }
 
 impl LiveTurnFlusher {
@@ -722,70 +754,162 @@ impl LiveTurnFlusher {
     fn new(interval: std::time::Duration) -> Self {
         Self {
             pending: Vec::new(),
+            next_seq: 0,
+            skipped: Vec::new(),
             cursor: 0,
             last_flush: std::time::Instant::now(),
             interval,
+            degraded: false,
         }
     }
 
     /// Records one live-bus event as received (the live arm calls this next
-    /// to `model.apply`).
+    /// to `model.apply`). A seq gap (a Lagged receiver's signature) parks
+    /// the event in `skipped` instead of breaking the contiguous run.
     fn push(&mut self, event: shadow_protocol::Event) {
-        self.pending.push(event);
+        let seq = event.seq;
+        if self.next_seq == 0 || seq == self.next_seq {
+            self.pending.push(event);
+            // Seed from the event's own seq: turn-local seqs need not start
+            // at 1 in pending (a landed prefix may already exist).
+            self.next_seq = seq + 1;
+        } else {
+            self.skipped.push(event);
+        }
     }
 
-    /// True when unlanded events exist and the throttle window has elapsed.
+    /// True when unlanded events exist and the throttle window has elapsed
+    /// since the last attempt (successful or failed).
     fn due(&self, now: std::time::Instant) -> bool {
-        !self.pending.is_empty() && now.duration_since(self.last_flush) >= self.interval
+        !self.pending.is_empty()
+            && !self.degraded
+            && now.duration_since(self.last_flush) >= self.interval
     }
 
-    /// Lands every pending event in one batch. On failure the cursor does
-    /// not advance and the pending list is kept: the completion arm's tail
-    /// flush retries the same content from the returned list (the store
-    /// numbers batches itself, so a retry cannot duplicate lines).
-    fn flush(&mut self, store: &shadow_rollout::SessionStore, session_id: &str) {
-        if self.pending.is_empty() {
-            return;
-        }
-        match store.append_batch(session_id, &self.pending) {
-            Ok(()) => {
-                self.cursor = self.pending.last().map_or(self.cursor, |event| event.seq);
-                self.pending.clear();
-                self.last_flush = std::time::Instant::now();
-            }
-            Err(e) => {
-                err_out(format!("shadow: warning: failed to flush turn events: {e}"));
-            }
+    /// Takes the unlanded contiguous run for a flush attempt. The taken
+    /// batch is only committed (cursor advance + drop) after the attempt
+    /// reports success, so a failure keeps the events pending.
+    fn take_batch(&mut self) -> Vec<shadow_protocol::Event> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Puts a displaced batch (detached by the lane when a newer flush was
+    /// sent) back at the head of pending: the events were never reported
+    /// landed, and pending was already taken — the re-queued run re-forms
+    /// the contiguous prefix from the batch's own seqs.
+    fn requeue(&mut self, batch: Vec<shadow_protocol::Event>) {
+        let mut restored = batch;
+        let mut tail = std::mem::take(&mut self.pending);
+        restored.append(&mut tail);
+        self.pending = restored;
+        self.next_seq = self.pending.last().map_or(0, |event| event.seq + 1);
+    }
+
+    /// Commits a flush attempt's outcome: success advances the contiguous
+    /// cursor over the batch; failure PREPENDS the batch back onto pending
+    /// (events pushed while the batch was in flight sit behind it, in seq
+    /// order) and degrades mid-turn persistence for the rest of the turn
+    /// (one attempt per window was already made; the settle drain still
+    /// lands everything).
+    fn settle_attempt(&mut self, batch: Vec<shadow_protocol::Event>, ok: bool) {
+        self.last_flush = std::time::Instant::now();
+        if ok {
+            self.cursor = self.cursor.max(batch.last().map_or(0, |event| event.seq));
+        } else {
+            self.degraded = true;
+            let mut restored = batch;
+            let mut tail = std::mem::take(&mut self.pending);
+            restored.append(&mut tail);
+            self.pending = restored;
         }
     }
 
-    /// Lands the part of a completed turn's returned list the live flusher
-    /// never landed (`seq > cursor`) — the single completion-side
-    /// persistence point for successful, failed and hung-up turns alike.
-    /// The returned list is contract 149's single source: whatever the live
-    /// arm missed (a Lagged gap, the final racing events) lands here.
-    fn flush_tail(
+    /// True when any received event never landed (settling must run even
+    /// for turns that never complete).
+    fn has_residue(&self) -> bool {
+        !self.pending.is_empty() || !self.skipped.is_empty()
+    }
+
+    /// The events to hand the settle drain: everything received but never
+    /// landed, seq-ordered. The completion arm passes the returned list
+    /// instead (149's single source) — this drain is only for arms that
+    /// never see that list (hangup, input-dead, flush-task crash).
+    fn drain_residue(&mut self) -> Vec<shadow_protocol::Event> {
+        let mut residue = std::mem::take(&mut self.pending);
+        residue.append(&mut self.skipped);
+        residue.sort_unstable_by_key(|event| event.seq);
+        residue.dedup_by_key(|event| event.seq);
+        residue
+    }
+
+    /// Drains the off-loop flush lane's outcome and commits it (155 review
+    /// fix): a landed batch advances the contiguous cursor; a failed batch
+    /// parks back and degrades mid-turn persistence. Called before every
+    /// tail predicate so the cursor reflects the true disk state.
+    fn settle(&mut self, lane: &mut FlushLane) {
+        if let Some((batch, ok)) = lane.take_result() {
+            self.settle_attempt(batch, ok);
+        }
+    }
+}
+
+/// The lane between the event loop and the off-loop flush task (contract
+/// 155 review fix): at most one flush is in flight at a time, and sending a
+/// new batch DETACHES a still-running older one — its fsync may or may not
+/// land, and its batch is handed back unlanded for the caller to re-queue.
+/// Outcomes are drained with `try_recv` (no awaiting), so the event loop is
+/// never parked on a slow-disk fsync.
+struct FlushLane {
+    /// The batch currently in flight, kept so its outcome pairs with the
+    /// right events on settle.
+    sent: Vec<shadow_protocol::Event>,
+    /// The completion port of the in-flight flush; `None` when idle.
+    rx: Option<tokio::sync::oneshot::Receiver<bool>>,
+}
+
+impl FlushLane {
+    /// An empty lane (nothing in flight).
+    fn new() -> Self {
+        Self {
+            sent: Vec::new(),
+            rx: None,
+        }
+    }
+
+    /// Reserves the lane for one flush: the batch is recorded and its
+    /// completion port handed to the blocking task the caller spawns. A
+    /// still-running older flush is detached (abandoned): its recorded batch
+    /// is returned UNLANDED so the caller can put it back into pending.
+    fn send(
         &mut self,
-        store: &shadow_rollout::SessionStore,
-        session_id: Option<&str>,
-        events: &[shadow_protocol::Event],
+        batch: Vec<shadow_protocol::Event>,
+    ) -> (
+        tokio::sync::oneshot::Sender<bool>,
+        Option<Vec<shadow_protocol::Event>>,
     ) {
-        let Some(sid) = session_id else { return };
-        let tail: Vec<shadow_protocol::Event> = events
-            .iter()
-            .filter(|event| event.seq > self.cursor)
-            .cloned()
-            .collect();
-        if tail.is_empty() {
-            return;
-        }
-        match store.append_batch(sid, &tail) {
-            Ok(()) => {
-                self.cursor = tail.last().map_or(self.cursor, |event| event.seq);
+        let displaced = self.rx.take().map(|_| std::mem::take(&mut self.sent));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sent = batch;
+        self.rx = Some(rx);
+        (tx, displaced)
+    }
+
+    /// Takes the completed outcome (batch, ok) if the in-flight flush has
+    /// finished; `None` while it is still running or the lane is idle.
+    fn take_result(&mut self) -> Option<(Vec<shadow_protocol::Event>, bool)> {
+        let rx = self.rx.as_mut()?;
+        match rx.try_recv() {
+            Ok(ok) => {
+                self.rx = None;
+                Some((std::mem::take(&mut self.sent), ok))
             }
-            Err(e) => {
-                err_out(format!("shadow: warning: failed to persist turn: {e}"));
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                // The flush task died without reporting: treat as a failure
+                // so the batch parks back into pending.
+                self.rx = None;
+                Some((std::mem::take(&mut self.sent), false))
             }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
         }
     }
 }
@@ -1504,8 +1628,11 @@ async fn event_loop(
                 // cancelled/dead predecessor (contract 153).
                 approval_gate.reset();
                 // Mid-turn streaming persistence (contract 155): per-turn
-                // cursor, so no state leaks across turns.
+                // cursor, so no state leaks across turns. The flush lane
+                // carries each throttled batch to a blocking task, so the
+                // fsync never stalls this loop (155 review fix).
                 let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
+                let mut flush_lane = FlushLane::new();
                 let mut run = Box::pin(agent.run_turn());
                 model.activity = Activity {
                     running: true,
@@ -1517,6 +1644,15 @@ async fn event_loop(
                     model.prompt_caret = prompt.cursor();
                     terminal.draw(|frame| renderer.draw(frame, model))?;
                     tokio::select! {
+                        // Biased with the run future first (155 review fix):
+                        // when the turn completes in the same wake window as
+                        // the shutdown watch flipping (or any other arm going
+                        // ready), the completion arm wins deterministically —
+                        // a random pick could drop a completed turn's
+                        // Ok(events) list on the shutdown arm's floor. While
+                        // the run future is pending the poll falls through to
+                        // the other arms as usual, so bias adds no starvation.
+                        biased;
                         result = &mut run => {
                             // The future has completed: dropping it releases
                             // the mutable borrow so the agent can be reset.
@@ -1530,17 +1666,28 @@ async fn event_loop(
                             model.approval = None;
                             let events = match result {
                                 Ok(events) => {
+                                    // Settle the mid-turn flush task FIRST
+                                    // (155 review fix): the off-loop task may
+                                    // hold an in-flight batch that landed
+                                    // after the flusher snapshot was taken —
+                                    // settling advances the flusher's cursor
+                                    // to the true disk state before the tail
+                                    // predicate filters, so the tail never
+                                    // re-writes lines the task just wrote.
+                                    flusher.settle(&mut flush_lane);
                                     // Completion-side persistence (contracts
                                     // 149 + 155): the returned list is the
                                     // single source; the tail beyond the live
                                     // flusher's cursor lands here — whatever a
                                     // mid-turn window already wrote is not
-                                    // duplicated.
+                                    // duplicated, and any Lagged gap below the
+                                    // cursor is healed from this same list.
                                     if let Some(store) = &store {
-                                        flusher.flush_tail(
+                                        flusher.cursor = persist_turn_tail(
                                             store,
                                             session_id.as_deref(),
                                             &events,
+                                            flusher.cursor,
                                         );
                                     }
                                     // Contract 160: a successful turn feeds the
@@ -1560,10 +1707,15 @@ async fn event_loop(
                                     // and a resume stays well-formed (contract
                                     // 065).
                                     if let Some(store) = &store {
-                                        persist_failed_turn(
+                                        // The failed turn's retained view is
+                                        // the single source here; settle
+                                        // first so the tail predicate sees
+                                        // the flush task's true disk state.
+                                        flusher.settle(&mut flush_lane);
+                                        flusher.cursor = persist_turn_tail(
                                             store,
                                             session_id.as_deref(),
-                                            agent,
+                                            agent.last_events(),
                                             flusher.cursor,
                                         );
                                     }
@@ -1599,14 +1751,25 @@ async fn event_loop(
                         _ = shutdown_rx.changed() => {
                             // Terminal hangup mid-turn (contract 145): drop
                             // the run borrow, then land whatever the turn
-                            // already produced — the hangup must not eat
-                            // the streamed blocks (contract 155).
+                            // already STREAMED — the hangup must not eat the
+                            // streamed blocks (contract 155). The flush
+                            // source is the flusher's own residue (pending +
+                            // skipped), NEVER `agent.last_events()`: that
+                            // field is only assigned at a completed turn's
+                            // error tail, and a dropped future never reaches
+                            // it (155 review fix — a stale prior-failure list
+                            // here duplicated already-landed lines).
                             drop(run);
-                            if let Some(store) = &store {
-                                flusher.flush_tail(
+                            flusher.settle(&mut flush_lane);
+                            if let Some(store) = &store
+                                && flusher.has_residue()
+                            {
+                                let residue = flusher.drain_residue();
+                                flusher.cursor = persist_turn_tail(
                                     store,
                                     session_id.as_deref(),
-                                    agent.last_events(),
+                                    &residue,
+                                    0,
                                 );
                             }
                             return Ok(());
@@ -1618,11 +1781,31 @@ async fn event_loop(
                             terminal.draw(|frame| renderer.draw(frame, model))?;
                             // Throttled mid-turn flush (contract 155): the
                             // session file grows in whole-block lines while
-                            // the turn streams.
+                            // the turn streams. The fsync runs on the
+                            // dedicated blocking task — never on this loop
+                            // (155 review fix: a slow disk no longer stalls
+                            // rendering, keys or live consumption).
+                            flusher.settle(&mut flush_lane);
                             if let (Some(store), Some(sid)) = (&store, &session_id)
                                 && flusher.due(std::time::Instant::now())
                             {
-                                flusher.flush(store, sid);
+                                let batch = flusher.take_batch();
+                                let task_store = store.clone();
+                                let sid = sid.clone();
+                                let (tx, displaced) =
+                                    flush_lane.send(batch.clone());
+                                if let Some(unlanded) = displaced {
+                                    flusher.requeue(unlanded);
+                                }
+                                tokio::spawn(async move {
+                                    let result =
+                                        tokio::task::spawn_blocking(move || {
+                                            task_store.append_batch(&sid, &batch)
+                                        })
+                                        .await;
+                                    let ok = result.is_ok_and(|r| r.is_ok());
+                                    let _ = tx.send(ok);
+                                });
                             }
                         }
                         // The live bus arm (contract 149): apply each event as
@@ -1646,22 +1829,35 @@ async fn event_loop(
                                 }
                                 // Same point as the render apply: the event
                                 // becomes eligible for the next throttled
-                                // flush (contract 155).
-                                flusher.push(event.clone());
+                                // flush (contract 155). Gated on the store
+                                // existing: in the no-persistence degraded
+                                // mode nothing can ever land, so buffering
+                                // the whole turn would be pure waste (155
+                                // review fix).
+                                if store.is_some() {
+                                    flusher.push(event.clone());
+                                }
                                 model.apply(event);
                             }
                         }
                         event = rx.recv() => {
                             let Some(event) = event else {
                                 // Input stream dead mid-turn (contract 145):
-                                // land whatever the turn already produced
-                                // before leaving (contract 155).
+                                // land whatever the turn already streamed
+                                // before leaving (contract 155). Same source
+                                // rule as the hangup arm: the flusher's own
+                                // residue, never the completed-turn view.
                                 drop(run);
-                                if let Some(store) = &store {
-                                    flusher.flush_tail(
+                                flusher.settle(&mut flush_lane);
+                                if let Some(store) = &store
+                                    && flusher.has_residue()
+                                {
+                                    let residue = flusher.drain_residue();
+                                    flusher.cursor = persist_turn_tail(
                                         store,
                                         session_id.as_deref(),
-                                        agent.last_events(),
+                                        &residue,
+                                        0,
                                     );
                                 }
                                 return Ok(());
@@ -3100,7 +3296,7 @@ mod tests {
         let prompt_event = agent.submit_prompt("go").expect("submits");
         super::persist_user_prompt(&store, Some(&id), &prompt_event);
         agent.run_turn().await.expect_err("turn fails");
-        super::persist_failed_turn(&store, Some(&id), &agent, 0);
+        let _ = super::persist_turn_tail(&store, Some(&id), agent.last_events(), 0);
         let loaded = store.resume(&id).expect("resumes");
         assert!(
             loaded.events.iter().any(|e| matches!(
@@ -3152,8 +3348,34 @@ mod tests {
         .await;
         assert!(parked.is_ok(), "a delta arrived before the park");
         // The throttle window has elapsed (zero interval): the mid-turn
-        // flush lands what the turn produced so far.
-        flusher.flush(&store, &id);
+        // flush lands what the turn produced so far — via the off-loop lane
+        // (a blocking task owns the fsync, 155 review fix).
+        let mut lane = super::FlushLane::new();
+        let batch = flusher.take_batch();
+        let (tx, _displaced) = lane.send(batch.clone());
+        let task_store = store.clone();
+        let sid = id.clone();
+        tokio::spawn(async move {
+            let landed = tokio::task::spawn_blocking(move || task_store.append_batch(&sid, &batch))
+                .await
+                .is_ok_and(|result| result.is_ok());
+            let _ = tx.send(landed);
+        });
+        // The lane's outcome arrives asynchronously: settle in a poll loop
+        // until the batch commits (the production loop re-settles on every
+        // ticker tick the same way).
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                flusher.settle(&mut lane);
+                if flusher.pending.is_empty() && flusher.cursor > 0 {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(committed, "the mid-turn flush batch commits");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads mid-turn");
         let data_lines = raw.lines().count() - 1; // header
@@ -3168,7 +3390,7 @@ mod tests {
         // Release the park and finish the turn through the completion arm.
         notify.notify_one();
         let events = run.await.expect("turn completes");
-        flusher.flush_tail(&store, Some(&id), &events);
+        flusher.cursor = super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor);
         let loaded = store.resume(&id).expect("resumes");
         let mut seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         let total = seqs.len();
@@ -3213,14 +3435,19 @@ mod tests {
                 text: text.to_owned(),
             },
         };
-        // Mid-turn window landed seq 1..=2.
+        // Mid-turn window landed seq 1..=2 (a synchronous flush attempt —
+        // the lane is not needed for the predicate under test).
         flusher.push(event(1, "a"));
         flusher.push(event(2, "b"));
-        flusher.flush(&store, &id);
+        let batch = flusher.take_batch();
+        store.append_batch(&id, &batch).expect("lands");
+        flusher.settle_attempt(batch, true);
         assert_eq!(flusher.cursor, 2);
-        // The returned list covers 1..=4; only 3..=4 may land now.
+        // The returned list covers 1..=4; only 3..=4 may land now, and the
+        // returned cursor (4) makes a re-flush of the same list a no-op.
         let events = vec![event(1, "a"), event(2, "b"), event(3, "c"), event(4, "d")];
-        flusher.flush_tail(&store, Some(&id), &events);
+        let advanced = super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor);
+        assert_eq!(advanced, 4, "the cursor advances to the last landed seq");
         let loaded = store.resume(&id).expect("resumes");
         let text: String = loaded
             .events
@@ -3233,10 +3460,254 @@ mod tests {
         assert_eq!(text, "abcd", "each fragment landed exactly once");
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2], "two whole-block lines for four fragments");
-        // An all-landed tail is a no-op.
-        flusher.flush_tail(&store, Some(&id), &events);
+        // An all-landed tail is a no-op (cursor advanced past the list).
+        let again = super::persist_turn_tail(&store, Some(&id), &events, advanced);
+        assert_eq!(again, advanced, "an all-landed tail keeps the cursor");
         let loaded = store.resume(&id).expect("resumes");
         assert_eq!(loaded.events.len(), 2, "no duplicate lines on re-flush");
+    }
+
+    #[test]
+    fn test_flusher_gap_parks_instead_of_sealing() {
+        // The contiguous-prefix cursor rule (155 review fix): a seq gap (a
+        // Lagged receiver's signature) must park the out-of-sequence event
+        // in `skipped` and NOT advance the cursor over the gap — the
+        // completion tail then heals the gap whole from the returned list.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64, text: char| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: text.to_string(),
+            },
+        };
+        // 1..=5 arrive and land; the receiver then lags over 6..=30 and
+        // resumes at 31..=35.
+        for seq in 1..=5 {
+            flusher.push(event(seq, 'a'));
+        }
+        let batch = flusher.take_batch();
+        flusher.settle_attempt(batch, true);
+        assert_eq!(flusher.cursor, 5, "the contiguous prefix landed");
+        for seq in 31..=35 {
+            flusher.push(event(seq, 'b'));
+        }
+        assert!(
+            flusher.pending.is_empty(),
+            "the post-gap run is parked, not treated as a continuation"
+        );
+        assert_eq!(flusher.skipped.len(), 5, "the gap's events are parked");
+        // The completion tail (the returned list 1..=35) heals everything
+        // past the cursor: the gap 6..=30 included.
+        let returned: Vec<_> = (1..=35).map(|seq| event(seq, 'a')).collect();
+        let guard = TempDirGuard::new("gapheal");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let advanced = super::persist_turn_tail(&store, Some(&id), &returned, flusher.cursor);
+        assert_eq!(advanced, 35, "the tail lands through the gap to the end");
+        let loaded = store.resume(&id).expect("resumes");
+        // The 30 gap+tail deltas share one increasing index run, so the
+        // projection lands them as ONE whole-block line (contract 155) —
+        // the gap's content is fully present, not sealed away.
+        assert_eq!(
+            loaded.events.len(),
+            1,
+            "one consolidated line heals the gap"
+        );
+        assert!(
+            matches!(
+                &loaded.events[0].kind,
+                shadow_protocol::EventKind::AssistantText { text, .. }
+                    if text.len() == 30
+            ),
+            "the healed run carries all 30 fragments: {:?}",
+            loaded.events[0].kind
+        );
+    }
+
+    #[test]
+    fn test_flusher_hangup_drains_residue_not_last_events() {
+        // The hangup/input-dead arms' source rule (155 review fix): what
+        // lands is the flusher's own residue (pending + skipped, seq-sorted,
+        // deduped) — never `agent.last_events()`, which a dropped future
+        // never populated and a prior failure left stale.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64, text: &str| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: u32::try_from(seq - 1).unwrap_or(0),
+                text: text.to_owned(),
+            },
+        };
+        // 1 landed; 2..=3 pending; a gap parked 31; nothing else.
+        flusher.push(event(1, "a"));
+        let batch = flusher.take_batch();
+        flusher.settle_attempt(batch, true);
+        flusher.push(event(2, "b"));
+        flusher.push(event(3, "c"));
+        flusher.push(event(31, "z"));
+        assert!(flusher.has_residue());
+        let residue = flusher.drain_residue();
+        let seqs: Vec<u64> = residue.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            seqs,
+            vec![2, 3, 31],
+            "residue is seq-sorted pending+skipped"
+        );
+        // Draining is complete: a second drain is empty (no re-land).
+        assert!(!flusher.has_residue(), "the drain is one-shot");
+    }
+
+    #[test]
+    fn test_flusher_failed_attempt_degrades_with_backoff() {
+        // One failed mid-turn attempt degrades the whole turn's mid-turn
+        // flushing (no per-tick retry storm, 155 review fix): due() goes
+        // false and stays false, the failed batch stays pending, and the
+        // settle drain still hands it to the tail.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: 0,
+                text: "x".to_owned(),
+            },
+        };
+        flusher.push(event(1));
+        flusher.push(event(2));
+        let batch = flusher.take_batch();
+        flusher.settle_attempt(batch, false);
+        assert!(flusher.degraded, "the failure degrades mid-turn flushing");
+        assert_eq!(flusher.pending.len(), 2, "the batch parks back in pending");
+        assert!(
+            !flusher.due(std::time::Instant::now()),
+            "due() stays false after degradation — no retry storm"
+        );
+        // Events pushed while the batch was in flight sit behind it.
+        flusher.push(event(3));
+        assert_eq!(
+            flusher.pending.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the restored batch precedes the in-flight pushes"
+        );
+    }
+
+    #[test]
+    fn test_turn_loop_struct_prefers_completion_over_shutdown() {
+        // Structural guard (155 review fix): the turn loop's select must be
+        // `biased;` with the run future FIRST, so a turn completing in the
+        // same wake window as the shutdown watch deterministically takes
+        // the completion arm — a random pick could drop the Ok(events) list
+        // on the shutdown arm's floor. Also pins the hangup arm's source:
+        // the residue drain, not `agent.last_events()`.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source reads");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        let flusher_pos = production
+            .find("let mut flusher = LiveTurnFlusher::new")
+            .expect("the turn loop flusher exists");
+        let rest = &production[flusher_pos..];
+        let sel_pos = rest.find("tokio::select!").expect("the turn select exists");
+        let run_pos = rest[sel_pos..]
+            .find("result = &mut run")
+            .expect("the run branch exists")
+            + sel_pos;
+        let between = &rest[sel_pos + "tokio::select!".len()..run_pos];
+        assert!(
+            between.trim_end().ends_with("biased;"),
+            "the select must declare `biased;` immediately before the run branch — the completion arm deterministically wins same-wake races"
+        );
+        assert!(
+            !between[..between.len().saturating_sub("biased;".len())].contains("=>"),
+            "no other select branch may precede the run branch under bias"
+        );
+        // The hangup arm must drain the flusher's residue, never the
+        // completed-turn view.
+        let hangup = production
+            .find("_ = shutdown_rx.changed() => {")
+            .map(|pos| &production[pos..])
+            .and_then(|hangup_rest| {
+                hangup_rest
+                    .find("return Ok(())")
+                    .map(|end| &hangup_rest[..end])
+            })
+            .expect("the hangup arm exists");
+        assert!(
+            hangup.contains("drain_residue()"),
+            "the hangup arm persists the flusher's own residue"
+        );
+        // The CALL form, not a comment mention: no `agent.last_events()`
+        // expression inside the hangup arm (comments explaining the ban are
+        // expected to name it).
+        let hangup_code = hangup
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<String>();
+        assert!(
+            !hangup_code.contains("agent.last_events()") && !hangup_code.contains(".last_events()"),
+            "the hangup arm never calls the completed-turn view"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flush_lane_detaches_and_reports() {
+        // The off-loop flush lane (155 review fix): a completed flush
+        // reports (batch, true); a send while one is in flight detaches the
+        // older batch (handed back unlanded); a dropped sender reports
+        // failure so the caller re-queues.
+        let mut lane = super::FlushLane::new();
+        assert!(lane.take_result().is_none(), "idle lane has no outcome");
+        let first = vec![shadow_protocol::Event {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: 0,
+                text: "a".to_owned(),
+            },
+        }];
+        let (tx, displaced) = lane.send(first.clone());
+        assert!(displaced.is_none(), "the first send displaces nothing");
+        assert!(lane.take_result().is_none(), "the flush is still in flight");
+        // A second send detaches the first (unlanded) and takes the lane.
+        let (tx2, displaced) = lane.send(vec![shadow_protocol::Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index: 1,
+                text: "b".to_owned(),
+            },
+        }]);
+        let displaced = displaced.expect("the in-flight batch is displaced");
+        assert_eq!(
+            displaced.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1],
+            "the displaced batch is the first one"
+        );
+        drop(tx); // the detached flush's port dies silently
+        tx2.send(true).expect("reports");
+        let (batch, ok) = lane.take_result().expect("the second flush reports");
+        assert!(ok, "the reported outcome is the second flush's");
+        assert_eq!(
+            batch.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2],
+            "the outcome pairs with the second batch"
+        );
+        // A dropped sender (task died) reports failure.
+        let (tx3, _) = lane.send(vec![]);
+        drop(tx3);
+        let (batch, ok) = lane.take_result().expect("a closed port reports");
+        assert!(!ok, "a dead flush task reports failure");
+        assert!(batch.is_empty());
     }
 
     fn live_turn_agent() -> (AgentLoop, std::sync::Arc<tokio::sync::Notify>) {
@@ -4595,7 +5066,7 @@ mod tests {
         let prompt_event = failing.submit_prompt("failing prompt").expect("submits");
         super::persist_user_prompt(&store, Some(&child), &prompt_event);
         failing.run_turn().await.expect_err("turn fails");
-        super::persist_failed_turn(&store, Some(&child), failing, 0);
+        let _ = super::persist_turn_tail(&store, Some(&child), failing.last_events(), 0);
         // The parent is byte-identical.
         let parent_after = session_bytes(&store, &parent);
         assert_eq!(parent_bytes, parent_after, "parent file untouched");
