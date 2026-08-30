@@ -112,6 +112,13 @@ pub trait ApprovalGate: Send + Sync + std::fmt::Debug {
 pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     /// Evaluates a command through the execution policy.
     fn evaluate(&self, command: &str) -> PermissionVerdict;
+
+    /// Operator-initiated session allow (contract 169 revision): records the
+    /// evaluated command so the same prefix stops asking for the rest of the
+    /// session. The default is a no-op — gates without a session-allowlist
+    /// concept (the subagent restriction wrapper) simply ignore the request,
+    /// which keeps the interactive loop free of concrete-gate downcasts.
+    fn approve_for_session(&self, _command: &str) {}
 }
 
 /// [`PermissionGate`] backed by the shared execution-policy model.
@@ -146,6 +153,10 @@ impl PermissionGate for PolicyGate {
             Ok(model) => model.evaluate(command),
             Err(poisoned) => poisoned.into_inner().evaluate(command),
         }
+    }
+
+    fn approve_for_session(&self, command: &str) {
+        self.approve(command);
     }
 }
 

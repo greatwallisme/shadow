@@ -1134,9 +1134,14 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
         .expect("release posted");
     assert!(released.status().is_success());
 
-    // The dialog renders naming the tool.
-    let dialog = wait_for(&reader, "allow bash", Duration::from_secs(15));
-    assert!(dialog.contains("allow bash"), "dialog visible: {dialog:?}");
+    // The approval view renders (contract 169 revision): the option list is
+    // its unambiguous signature (the title lost the "allow" prefix when the
+    // view moved to the codex/CC bottom-pane shape).
+    let dialog = wait_for(&reader, "Yes, proceed", Duration::from_secs(15));
+    assert!(
+        dialog.contains("bash (command)"),
+        "dialog visible: {dialog:?}"
+    );
 
     // y decides: the gate unblocks, the command runs, the turn finishes,
     // and the TUI returns to idle (the hint flips back).
@@ -1183,8 +1188,8 @@ async fn test_pty_ask_dialog_n_denies() {
         .post(format!("http://127.0.0.1:{}/release", gateway.port))
         .send()
         .await;
-    let dialog = wait_for(&reader, "allow bash", Duration::from_secs(15));
-    assert!(dialog.contains("allow bash"));
+    let dialog = wait_for(&reader, "Yes, proceed", Duration::from_secs(15));
+    assert!(dialog.contains("bash (command)"));
     child
         .stdin
         .as_mut()

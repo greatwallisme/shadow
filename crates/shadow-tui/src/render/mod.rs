@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, ToolResultRef};
 use unicode_width::UnicodeWidthChar;
 
@@ -137,17 +137,6 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
     let visual_row = row.saturating_sub(usize::from(scroll));
     let y = input.y + u16::try_from(visual_row).unwrap_or(0).min(input.height - 1);
     Some(Position { x, y })
-}
-
-fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    Rect {
-        x,
-        y,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    }
 }
 
 pub fn caret_position(input: Rect, rows: &[Line<'_>]) -> Option<Position> {
@@ -903,9 +892,13 @@ pub struct Model {
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
     pub exit_pending: bool,
-    /// The open approval dialog (contract 153): set by an ask-gated
-    /// PermissionRequest, cleared by the decision events (Granted/Denied).
+    /// The open approval dialog (contract 153, 169 revision): set by the
+    /// CLI loop from the gate's park signal, cleared by the loop the moment
+    /// a decision is delivered — the audit events never touch it.
     pub approval: Option<ApprovalDialog>,
+    /// The highlighted option row of the open approval view (contract 169
+    /// revision): CLI-owned state injected for rendering, `0` = Yes.
+    pub approval_selected: usize,
     /// The open completion menu (contract 142): candidates and selection are
     /// injected by the interactive loop — the model carries display state
     /// only, matching stays pure in [`crate::complete`].
@@ -1047,6 +1040,7 @@ impl Model {
             help: false,
             exit_pending: false,
             approval: None,
+            approval_selected: 0,
             completion: None,
             turn_count: 0,
             pending_text: Vec::new(),
@@ -1162,17 +1156,10 @@ impl Model {
         )));
     }
 
-    /// Folds a PermissionRequest (contract 153): an ask verdict opens the
-    /// approval dialog carrying the evaluated operation text; every request
-    /// stays observable as a notice.
-    fn apply_permission_request(&mut self, kind: &str, tool: &str, decision: &str, text: &str) {
-        if decision == "ask" {
-            self.approval = Some(ApprovalDialog {
-                permission_kind: kind.to_owned(),
-                tool: tool.to_owned(),
-                text: text.to_owned(),
-            });
-        }
+    /// Folds a PermissionRequest (contract 153, 169 revision): the dialog is
+    /// owned by the gate park signal, NOT by this event — the event is audit
+    /// surface only (JSONL/hooks/serve) and folds to an observability notice.
+    fn apply_permission_request(&mut self, kind: &str, tool: &str, decision: &str) {
         self.push_notice(Notice::info(format!(
             "Permission {decision} requested for {tool} ({kind})"
         )));
@@ -1293,11 +1280,15 @@ impl Model {
                 permission_kind,
                 tool,
                 decision,
-                text,
-            } => self.apply_permission_request(&permission_kind, &tool, &decision, &text),
-            EventKind::PermissionGranted { .. } => {
-                // The verdict clears the dialog (contract 153).
-                self.approval = None;
+                ..
+            } => self.apply_permission_request(&permission_kind, &tool, &decision),
+            // Granted/Denied are audit-surface only (contract 169 revision):
+            // the dialog is closed by the loop the moment the decision was
+            // delivered — an event-driven clear here could kill the NEXT
+            // ask's freshly-parked dialog if the audit event lags. (Denied
+            // keeps its notice arm below.)
+            EventKind::PermissionGranted { .. } | EventKind::TodoReminderInjected { .. } => {
+                // Harness/audit surfaces with no render-side fold.
             }
             EventKind::PermissionDenied {
                 ref permission_kind,
@@ -1349,10 +1340,6 @@ impl Model {
             | EventKind::LazyInstructionSkipped { ref path, .. } => {
                 self.apply_lazy_instruction_notice(&event.kind, path);
             }
-            EventKind::TodoReminderInjected { .. } => {
-                // Harness-generated, already visible as conversation tail
-                // content: a notice would duplicate it (contract 174).
-            }
             EventKind::TurnCompleted { failure, .. } => {
                 self.apply_turn_completed(failure);
             }
@@ -1369,10 +1356,10 @@ impl Model {
         }
     }
 
-    /// Applies a denial verdict (contract 153): the dialog clears and the
-    /// denial stays visible as a warning notice.
+    /// Applies a denial verdict (contract 153, 169 revision): audit-surface
+    /// only — the dialog is loop-owned, so the denial stays visible as a
+    /// warning notice without touching dialog state.
     fn apply_permission_denied(&mut self, permission_kind: &str, tool: &str, reason: &str) {
-        self.approval = None;
         self.push_notice(Notice::warn(format!(
             "Permission denied for {tool} ({permission_kind}): {reason}"
         )));
@@ -1921,7 +1908,13 @@ impl Renderer {
         );
         let paragraph = self.content_paragraph(model, content_area);
         frame.render_widget(paragraph, content);
-        if input_height > 0 {
+        // Editor suspension (contract 169 revision): while the approval view
+        // is open the prompt editor and its caret are NOT drawn — the view
+        // replaces the input band exclusively, so no second live focus can
+        // accept (or swallow) typing. The prompt text itself is untouched and
+        // re-renders byte-identical once the view closes.
+        let editor_suspended = model.approval.is_some();
+        if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
             // the caret stays on the last visible row.
             let scroll = u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
@@ -1947,31 +1940,106 @@ impl Renderer {
             self.draw_completion_overlay(frame, state, input, area);
         }
         if let Some(dialog) = &model.approval {
-            self.draw_approval_overlay(frame, dialog, area);
+            self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
         }
     }
 
-    /// The approval dialog (contract 153): a centered box naming the
-    /// permission kind, tool and evaluated text with the y/n/Esc legend.
-    fn draw_approval_overlay(&self, frame: &mut Frame, dialog: &ApprovalDialog, area: Rect) {
-        let title = format!(" allow {} ({})? ", dialog.tool, dialog.permission_kind);
-        let rows = vec![
+    /// The approval view (contract 153, 169 revision): a bottom-pane MODE
+    /// REPLACEMENT in the codex/claude-code shape — it takes over the input
+    /// line's area (the editor is suspended while the view is open), keeps
+    /// the timeline fully visible (no Clear overlay over content), wraps the
+    /// evaluated command, and lists self-describing options with the
+    /// highlighted row marked. `selected` carries the highlight (0 = Yes).
+    fn draw_approval_overlay(
+        &self,
+        frame: &mut Frame,
+        dialog: &ApprovalDialog,
+        selected: usize,
+        area: Rect,
+    ) {
+        let title = format!(" {} ({}) ", dialog.tool, dialog.permission_kind);
+        // The command text is pre-split into display rows HERE (single wrap
+        // source: the same [`wrap_cells_prefix`] the input line uses, contract
+        // 152) for two reasons the renderer cannot do for us: ratatui drops
+        // `\n` graphemes inside a Span (so a multi-line bash command would
+        // render as one misleading concatenated blob), and an un-wrapped
+        // Paragraph truncates at the pane width (the command tail — the part
+        // the operator most needs to judge — would be invisible).
+        let text_width = area.width.saturating_sub(2).max(1) as usize;
+        let mut rows = vec![
             Line::from(self.span(format!("tool: {}", dialog.tool), Some(self.palette.accent))),
             Line::from(self.span(
                 format!("kind: {}", dialog.permission_kind),
                 Some(self.palette.dim),
             )),
-            Line::from(self.span(dialog.text.clone(), None)),
-            Line::from(self.span("y allow · n/Esc deny", Some(self.palette.dim))),
         ];
-        let height = u16::try_from(rows.len()).unwrap_or(4) + 2;
-        let width = area.width.saturating_sub(4).max(20);
-        let popup = centered_rect(width, height, area);
+        for logical in dialog
+            .text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+        {
+            let mut remaining = logical;
+            loop {
+                let chunk = wrap_cells_prefix(remaining, text_width);
+                if chunk.is_empty() {
+                    break;
+                }
+                rows.push(Line::from(self.span(chunk.to_owned(), None)));
+                remaining = &remaining[chunk.len()..];
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+        let options = [
+            ("Yes, proceed", "y"),
+            ("Yes, and don't ask again this session", "a"),
+            ("No, don't run it", "n"),
+        ];
+        for (index, (label, shortcut)) in options.iter().enumerate() {
+            let is_selected = index == selected;
+            let marker = if is_selected { "> " } else { "  " };
+            let mut spans = vec![
+                self.span(
+                    format!("{marker}{label}"),
+                    is_selected.then_some(self.palette.accent),
+                ),
+                self.span(format!("  ({shortcut})"), Some(self.palette.dim)),
+            ];
+            if is_selected {
+                let style = Style::new().bg(self.palette.user_bg);
+                for span in &mut spans {
+                    span.style = span.style.patch(style);
+                }
+            }
+            rows.push(Line::from(spans));
+        }
+        rows.push(Line::from(self.span(
+            "enter confirm · up/down select · y/a/n decide · esc deny · ctrl+c cancel request",
+            Some(self.palette.dim),
+        )));
+
+        // Bottom-pane replacement: the view floats at the pane's bottom edge
+        // sized to its content; the loop suspends the editor while the view is
+        // open. Height = content rows + ONE border row (only the top border is
+        // drawn — the pane's bottom edge IS the screen bottom, codex/CC
+        // shape); the v1 revision over-counted a phantom bottom border and its
+        // blank row erased the footer stats bar.
+        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
+        let y = area.y + area.height.saturating_sub(height);
+        let pane = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height,
+        };
         let block = Block::default()
-            .borders(Borders::ALL)
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Rounded)
             .title(self.span(title, Some(self.palette.accent)));
-        frame.render_widget(Clear, popup);
-        frame.render_widget(Paragraph::new(rows).block(block), popup);
+        frame.render_widget(Clear, pane);
+        frame.render_widget(Paragraph::new(rows).block(block), pane);
     }
 
     /// The completion menu overlay (contract 142): anchored just above the
@@ -2538,8 +2606,8 @@ mod tests {
     use shadow_protocol::Event;
 
     use super::{
-        Activity, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts, caret_position,
-        preview_ts, reasoning_row_texts,
+        Activity, ApprovalDialog, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts,
+        caret_position, preview_ts, reasoning_row_texts,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -3290,48 +3358,103 @@ mod tests {
     }
 
     #[test]
-    fn test_approval_dialog_visible_during_turn() {
-        // An ask PermissionRequest opens the dialog naming the tool, kind and
-        // the evaluated command text (contract 153 / 169); the turn is still
-        // running.
+    fn test_approval_view_renders_from_park_signal_injection() {
+        // Contract 169 revision: the audit event does NOT open the dialog —
+        // it folds to an observability notice only. The dialog is injected by
+        // the CLI loop from the gate's park signal; the view renders the
+        // command (wrapped by the pane) and the option list.
         let mut model = Model::new();
         model.activity.running = true;
         model.apply(permission_request_event("ask"));
-        assert!(model.approval.is_some(), "dialog open");
-        let dialog = model.approval.as_ref().expect("dialog");
-        assert_eq!(dialog.tool, "bash");
-        assert_eq!(dialog.permission_kind, "shell");
-        assert_eq!(dialog.text, "rm -rf /tmp/x", "dialog carries the command");
+        assert!(
+            model.approval.is_none(),
+            "the event no longer opens the dialog (park-driven now)"
+        );
+        let request_idx = {
+            let lines = render_lines(&mut model, 60, 20);
+            text_content(&lines)
+                .find("requested")
+                .expect("request notice")
+        };
+        // The loop injects from ApprovalSignal::Opened:
+        model.approval = Some(ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "rm -rf /tmp/x".to_owned(),
+        });
         let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
-        assert!(text.contains("allow bash"), "dialog renders: {text:?}");
+        assert!(
+            text.contains("bash (shell)"),
+            "view title renders: {text:?}"
+        );
         assert!(
             text.contains("rm -rf /tmp/x"),
             "command text renders: {text:?}"
         );
-        assert!(text.contains("y allow"), "legend renders");
+        assert!(text.contains("Yes, proceed"), "option list renders");
+        assert!(text.contains("enter confirm"), "key legend renders");
+        let notice_idx = text.find("requested").expect("notice still there");
+        assert_eq!(request_idx, notice_idx, "notice unchanged by injection");
     }
 
     #[test]
-    fn test_dialog_keys_resolve_gate() {
-        // y/n/Esc decide: the key arms in the interactive loop call
-        // resolve; the MODEL side clears on the verdict events (153). Here:
-        // verdict events clear the dialog whichever key decided it.
+    fn test_resume_replay_does_not_open_dialog() {
+        // Contract 169 revision, resume (失败路径): replaying an old session
+        // whose tail carries a PermissionRequest must NOT resurrect a dead
+        // dialog — model.approval stays None (the v1 event-driven open made
+        // resume leak pre-decisions through the stale dialog).
         let mut model = Model::new();
         model.apply(permission_request_event("ask"));
-        assert!(model.approval.is_some());
+        assert!(model.approval.is_none(), "replay never opens the dialog");
+    }
+
+    #[test]
+    fn test_approval_view_selection_highlight() {
+        // The highlighted row (CLI-injected) is marked and styled.
+        let mut model = Model::new();
+        model.approval = Some(ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "cmd".to_owned(),
+        });
+        model.approval_selected = 2;
+        let lines = render_lines(&mut model, 60, 20);
+        let text = text_content(&lines);
+        assert!(
+            text.contains("> No, don't run it"),
+            "row 3 highlighted: {text:?}"
+        );
+        assert!(text.contains("  Yes, proceed"), "row 1 unmarked");
+    }
+
+    #[test]
+    fn test_verdict_events_are_audit_only() {
+        // Contract 169 revision: Granted/Denied never touch the dialog — the
+        // loop closed it at decision time. An event arriving AFTER a new ask
+        // parked cannot kill the fresh dialog (the v1 event-driven clear).
+        let mut model = Model::new();
+        model.approval = Some(ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "second".to_owned(),
+        });
         model.apply(event(
             7,
             r#"{"type":"permission_granted","permission_kind":"shell","tool":"bash"}"#,
         ));
-        assert!(model.approval.is_none(), "granted clears");
-        model.apply(permission_request_event("ask"));
-        assert!(model.approval.is_some());
+        assert!(
+            model.approval.is_some(),
+            "a lagging Granted does not clear the fresh dialog"
+        );
         model.apply(event(
             8,
             r#"{"type":"permission_denied","permission_kind":"shell","tool":"bash","reason":"denied by approval"}"#,
         ));
-        assert!(model.approval.is_none(), "denied clears");
+        assert!(
+            model.approval.is_some(),
+            "a lagging Denied does not clear the fresh dialog"
+        );
     }
 
     #[test]
@@ -3352,17 +3475,17 @@ mod tests {
 
     #[test]
     fn test_dialog_text_sanitized() {
-        // The dialog presents the evaluated text as data (033 + 153/169): the
-        // event carries the command verbatim and the reducer folds it into
-        // the dialog; rendering keeps it a single text row. The singleline
-        // guarantee is enforced at the EVENT SOURCE (the core flattens
-        // control characters before emitting), so a well-formed event can
-        // never forge a multi-line approval display.
+        // The view presents the evaluated text as data (033 + 153/169): the
+        // loop injects the park-signal tuple verbatim and the pane wraps it —
+        // the singleline guarantee is enforced at the EVENT SOURCE (the core
+        // flattens control characters before emitting), so a well-formed
+        // signal can never forge a multi-line approval display.
         let mut model = Model::new();
-        model.apply(permission_request_event("ask"));
-        let dialog = model.approval.as_ref().expect("dialog");
-        assert_eq!(dialog.text, "rm -rf /tmp/x");
-        // The rendered dialog shows the text exactly once, on its own row.
+        model.approval = Some(ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "rm -rf /tmp/x".to_owned(),
+        });
         let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
         assert!(text.contains("rm -rf /tmp/x"), "command text renders");

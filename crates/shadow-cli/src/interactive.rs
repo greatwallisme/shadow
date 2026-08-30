@@ -23,43 +23,52 @@ use shadow_tui::render::{Activity, Model, Palette, Renderer};
 use crate::{err_out, out};
 
 /// Runs the interactive mode.
-/// The dialog-backed approval gate (contract 153): `approve` parks on a
-/// oneshot; the interactive loop's y/n/Esc key arms resolve through the
-/// sender side.
+/// The dialog-backed approval gate (contract 153, revised 2026-08-30): the
+/// dialog's source of truth is the PARK, not the event stream. `approve`
+/// opens a single slot and notifies the interactive loop over an unbounded
+/// mpsc in the same critical section; the loop renders the dialog from that
+/// signal and clears it the moment a decision is delivered. The
+/// PermissionRequest / Granted / Denied EVENTS stay on the wire for audit
+/// (JSONL, hooks, serve) but no longer drive the dialog.
 ///
-/// THE RACES THIS STRUCT EXISTS FOR:
-/// 1. "y 有时没反应" (2026-08-24): the dialog renders when the
-///    PermissionRequest EVENT reaches the TUI over the live bus, but the
-///    gate parks only when the orchestrator actually executes the tool — two
-///    independent paths. A keystroke landing between the two used to hit an
-///    EMPTY pending map and was silently dropped, wedging the turn forever.
-///    `pre_decided` (a single-slot decision) closes it: a decision arriving
-///    before its request is queued and handed to `approve` on arrival.
-/// 2. "重复 y 泄漏" (2026-08-25): a dialog stays open for a moment after a
-///    decision resolves its parked request (until PermissionGranted clears
-///    it). A second y in that window must be DROPPED, not queued — a stale
-///    queued Allow used to auto-approve the NEXT turn's first ask. The
-///    single-slot `pre_decided` plus a `just_resolved` latch make the gate
-///    idempotent per ask: at most one decision is ever in flight or queued.
+/// WHY A SINGLE SLOT: every ask-capable tool (bash / ssh / task) is
+/// `is_concurrency_safe = false`, and the orchestrator serializes
+/// state-changing calls behind a barrier — at most one ask can be parked at
+/// any instant (contract 169 revision). The v1 gate's three patch states
+/// (`pending` HashMap + `pre_decided` single-slot + `just_resolved` latch)
+/// existed to paper over event/park timing windows; with the park as the
+/// dialog source those windows cannot exist and the states are gone.
 #[derive(Debug)]
 struct DialogApprovalGate {
-    /// Requests awaiting a decision, keyed by kind|tool|text.
-    pending: std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            tokio::sync::oneshot::Sender<shadow_core::tools::Approval>,
-        >,
-    >,
-    /// One decision made while no request had parked yet: consumed by the
-    /// next `approve` call instead of being lost. Single-slot on purpose —
-    /// state-changing asks are serialized, so at most one decision can
-    /// legitimately precede its request; a second pre-park decision is a
-    /// duplicate and is dropped.
-    pre_decided: std::sync::Mutex<Option<shadow_core::tools::Approval>>,
-    /// True after a decision resolved a parked request and until the next
-    /// request parks: any further decision in that window is a duplicate for
-    /// an already-answered ask and is dropped.
-    just_resolved: std::sync::atomic::AtomicBool,
+    /// The parked ask awaiting a decision, if any. `None` = nothing to
+    /// decide (the dialog is closed too — the loop and this slot move
+    /// together).
+    slot: std::sync::Mutex<Option<ApprovalSlot>>,
+    /// park -> loop notification (dialog-open signal). Unbounded on purpose:
+    /// park/resolve happen at human cadence and `send` must not await --
+    /// `approve` polls inside an orchestrator JoinSet task.
+    notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>,
+}
+
+/// One parked ask: the decision channel plus the dialog payload (the same
+/// `(kind, tool, text)` tuple `approve` was called with -- identical to what
+/// `emit_permission_events` put on the audit event).
+#[derive(Debug)]
+struct ApprovalSlot {
+    sender: tokio::sync::oneshot::Sender<shadow_core::tools::Approval>,
+    /// The evaluated operation text, returned by `resolve` so the `a`
+    /// key's session-allow side effect targets exactly what was judged.
+    text: String,
+}
+
+/// The loop-directed signal: a new ask parked and the dialog must open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalSignal {
+    Opened {
+        permission_kind: String,
+        tool: String,
+        text: String,
+    },
 }
 
 impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
@@ -70,105 +79,103 @@ impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
         text: &'a str,
     ) -> futures::future::BoxFuture<'a, shadow_core::tools::Approval> {
         Box::pin(async move {
-            // A decision that arrived before this request gets it first
-            // (the race-closing half of contract 153).
-            if let Some(decision) = self.pre_decided.lock().expect("pre-decided lock").take() {
-                return decision;
-            }
-            self.just_resolved
-                .store(false, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.pending
-                .lock()
-                .expect("pending approvals lock")
-                .insert(format!("{permission_kind}|{tool}|{text}"), tx);
+            {
+                let mut slot = self.slot.lock().expect("approval slot lock");
+                // Defensive: the serial-barrier invariant means the slot is
+                // free. If a stale park somehow lingers (a dropped future's
+                // slot that was never resolved), replacing it denies the OLD
+                // ask -- its receiver observes Err -> Deny -- and this new
+                // ask proceeds normally.
+                if let Some(stale) = slot.replace(ApprovalSlot {
+                    sender: tx,
+                    text: text.to_owned(),
+                }) {
+                    let _unused = stale.sender.send(shadow_core::tools::Approval::Deny);
+                }
+            }
+            // Same critical section as the park, from the loop's viewpoint:
+            // the dialog MUST NOT open before the slot exists, and this send
+            // never blocks (unbounded channel).
+            let _unused = self.notify.send(ApprovalSignal::Opened {
+                permission_kind: permission_kind.to_owned(),
+                tool: tool.to_owned(),
+                text: text.to_owned(),
+            });
+            // A dropped sender (turn death) resolves Err -> Deny: the ask is
+            // refused when nobody can answer it anymore (pre-153 semantics).
             rx.await.unwrap_or(shadow_core::tools::Approval::Deny)
         })
     }
 }
 
 impl DialogApprovalGate {
-    /// Creates an empty gate (no pending requests, no pre-made decisions).
-    fn new() -> Self {
+    /// Creates an empty gate whose dialog-open signals land on `notify`.
+    fn new(notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>) -> Self {
         Self {
-            pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-            pre_decided: std::sync::Mutex::new(None),
-            just_resolved: std::sync::atomic::AtomicBool::new(false),
+            slot: std::sync::Mutex::new(None),
+            notify,
         }
     }
 
-    /// True while an ask is in flight (a parked request, or a queued
-    /// pre-park decision): the interactive loop uses this to route y/n/Esc
-    /// to the gate even before the dialog has rendered in the model.
-    fn has_inflight(&self) -> bool {
-        !self
-            .pending
-            .lock()
-            .expect("pending approvals lock")
-            .is_empty()
-            || self.pre_decided.lock().expect("pre-decided lock").is_some()
+    /// Delivers the operator's decision to the parked ask, if one is still
+    /// parked. Returns the resolved request's evaluated text (the same string
+    /// `approve` parked with) so the caller can apply decision side effects
+    /// (the `a` key's session-allow entry) against EXACTLY what was judged --
+    /// `None` when nothing was parked. The caller clears `model.approval` in
+    /// the same key-handling step -- dialog and slot move together, no second
+    /// source of truth.
+    fn resolve(&self, decision: shadow_core::tools::Approval) -> Option<String> {
+        let taken = self.slot.lock().expect("approval slot lock").take();
+        taken.map(|slot| {
+            let _unused = slot.sender.send(decision);
+            slot.text
+        })
     }
 
-    /// Clears queued decisions from a finished/cancelled turn so they can
-    /// never leak into the next one (a Deny meant for a dead ask must not
-    /// auto-refuse the next turn's first question).
-    fn reset(&self) {
-        *self.pre_decided.lock().expect("pre-decided lock") = None;
-        self.just_resolved
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+    /// Loop/test visibility into the slot (contract 169 revision): true when
+    /// nothing is parked. The loop's dialog state is the user-facing mirror
+    /// of this; tests use it to assert the dialog-slot synchronization.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "slot peek is exercised by the gate tests only")
+    )]
+    fn slot_is_empty(&self) -> bool {
+        self.slot.lock().expect("approval slot lock").is_none()
     }
 
-    /// Resolves EVERY pending request as Deny (contract 153 cancel path):
-    /// an interrupted turn must not leave parked approvals waiting, and the
-    /// NEXT not-yet-parked ask of this dying turn is denied via the queue.
-    fn resolve_all_deny(&self) {
-        let mut pending = self.pending.lock().expect("pending approvals lock");
-        for (_, tx) in pending.drain() {
-            let _unused = tx.send(shadow_core::tools::Approval::Deny);
-        }
-        drop(pending);
-        *self.pre_decided.lock().expect("pre-decided lock") =
-            Some(shadow_core::tools::Approval::Deny);
-        self.just_resolved
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+    /// Cancel path (contract 153): settles a parked ask as Deny. NO
+    /// pre-decision injection -- an ask that has emitted its event but not
+    /// yet parked is settled by the cancel-flag poll inside
+    /// `approve_or_cancelled` (<=50ms), which the 169 revision restored as
+    /// the sole owner of that window (the v1 injection made `has_inflight`
+    /// lie and ate keystrokes after Ctrl-C).
+    fn cancel_all_deny(&self) {
+        let _resolved_text = self.resolve(shadow_core::tools::Approval::Deny);
     }
 
-    fn resolve_any(&self, decision: shadow_core::tools::Approval) {
-        let mut pending = self.pending.lock().expect("pending approvals lock");
-        let key = pending.keys().next().cloned();
-        if let Some(key) = key
-            && let Some(tx) = pending.remove(&key)
-        {
-            let _unused = tx.send(decision);
-            drop(pending);
-            self.just_resolved
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        drop(pending);
-        // A decision landing after its ask was already resolved is a duplicate
-        // (the dialog lingers until PermissionGranted clears it): drop it.
-        if self.just_resolved.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        // No request has parked yet (the dialog rendered off the live-bus
-        // event before the orchestrator reached the gate): queue the decision
-        // instead of dropping it — but only if no other pre-park decision is
-        // already queued (a second is a duplicate).
-        let mut pre = self.pre_decided.lock().expect("pre-decided lock");
-        if pre.is_none() {
-            *pre = Some(decision);
-        }
+    /// Clears residue when a NEW turn starts (contract 153): drains any
+    /// late-arriving dialog-open signal left over from a dead turn so the
+    /// next turn cannot inherit a stale dialog. The slot itself is expected
+    /// to be empty already (a dropped future's receiver resolved to Deny);
+    /// defensively deny a leftover park too.
+    fn reset(&self, notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>) {
+        while notify_rx.try_recv().is_ok() {}
+        let _resolved_text = self.resolve(shadow_core::tools::Approval::Deny);
     }
 }
 
 pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     let mut session_id: Option<String> = None;
-    let approval_gate = Arc::new(DialogApprovalGate::new());
+    // The park-driven dialog channel (contract 169 revision): the gate sends
+    // Opened when an ask parks; the TUI loop receives and renders. Kept
+    // outside `build_agent` so the receiver belongs to the loop task alone.
+    let (notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    let approval_gate = Arc::new(DialogApprovalGate::new(notify_tx));
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode, recaller) = match build_agent(
+    let (agent, restored, mode, recaller, tool_context) = match build_agent(
         resume.as_deref(),
         no_approve,
         &mut session_id,
@@ -189,6 +196,8 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
                 context,
                 agent,
                 approval_gate,
+                notify_rx,
+                tool_context,
                 restored,
                 session_id,
                 &mode,
@@ -233,6 +242,7 @@ async fn build_agent(
         Vec<shadow_protocol::Event>,
         String,
         Option<shadow_core::memory::MemoryRecaller>,
+        std::sync::Arc<shadow_core::ToolContext>,
     ),
     String,
 > {
@@ -292,11 +302,12 @@ async fn build_agent(
         config.as_ref(),
     )?;
     let boundary = crate::run::child_boundary_from(&limits);
+    let context = Arc::new(context);
     let (mut agent, wired_context) =
         shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
             Arc::clone(&provider),
             Arc::clone(&registry),
-            &Arc::new(context),
+            &context,
             boundary,
             custom_specs,
         );
@@ -331,7 +342,7 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&loaded.events),
             summary_path.exists().then_some(summary_path),
         );
-        Ok((agent, loaded.events, mode.to_owned(), recaller))
+        Ok((agent, loaded.events, mode.to_owned(), recaller, context))
     } else {
         let store = crate::run::session_store();
         match store.create(&model) {
@@ -342,15 +353,21 @@ async fn build_agent(
                 ));
             }
         }
-        Ok((agent, Vec::new(), mode.to_owned(), recaller))
+        Ok((agent, Vec::new(), mode.to_owned(), recaller, context))
     }
 }
 
 /// The full-screen interactive loop.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "run_tui owns the session assembly result; splitting a facade struct would move state without reducing coupling"
+)]
 async fn run_tui(
     context: TermContext,
     mut agent: AgentLoop,
     approval_gate: Arc<DialogApprovalGate>,
+    notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    tool_context: std::sync::Arc<shadow_core::ToolContext>,
     restored: Vec<shadow_protocol::Event>,
     session_id: Option<String>,
     mode: &str,
@@ -414,6 +431,8 @@ async fn run_tui(
         &mut model,
         context.color_mode(),
         &approval_gate,
+        notify_rx,
+        &tool_context,
         shutdown_rx,
         hangup_tx,
         store,
@@ -1064,6 +1083,12 @@ enum IdleWake {
     Event(Result<Option<Event>, tokio::time::error::Elapsed>),
     /// The completion debounce deadline elapsed.
     Debounce,
+    /// A park-driven dialog signal arrived while idle (contract 169
+    /// revision): a late park whose turn died right after — the idle arm
+    /// consumes (drains) it so the stale signal can never linger into the
+    /// next turn. The payload is intentionally unused here: the idle loop
+    /// never renders a dialog (no turn owns the gate while idle).
+    Approval,
 }
 
 #[allow(
@@ -1080,6 +1105,8 @@ async fn event_loop(
     model: &mut Model,
     color: ColorMode,
     approval_gate: &DialogApprovalGate,
+    mut notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    tool_context: &shadow_core::ToolContext,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
     store: Option<shadow_rollout::SessionStore>,
@@ -1219,6 +1246,10 @@ async fn event_loop(
         Vec<crate::completion::ItemKind>,
     )> = None;
     let mut exec_counter: u64 = 0;
+    // The approval view's highlighted option row (contract 169 revision):
+    // moved by Up/Down, confirmed by Enter, reset every time the dialog
+    // opens so a fresh ask always highlights Yes.
+    let mut approval_selection = ApprovalSelection::default();
 
     loop {
         refresh_stats(agent, model, mode, branch);
@@ -1278,9 +1309,30 @@ async fn event_loop(
                 },
                 rx.recv(),
             ) => IdleWake::Event(recv),
+            // Late park while no turn runs (contract 169 revision): an ask
+            // parked in a turn that completed in the same wake window. The
+            // idle loop consumes the signal so a stale dialog never survives
+            // into the next turn; the slot is denied on the next turn's
+            // reset, and a still-live park resolves via its dropped-sender
+            // semantics when the turn future unwinds.
+            signal = notify_rx.recv() => {
+                // The gate's sender outlives the interactive session, so the
+                // channel never closes while this loop runs; a `None` would
+                // mean teardown, which the shutdown arm already owns.
+                signal.expect("gate sender outlives the interactive session");
+                IdleWake::Approval
+            }
         };
         let event = match idle {
             IdleWake::Debounce => {
+                continue;
+            }
+            IdleWake::Approval => {
+                // A dialog opened with no turn to answer it: clear any stale
+                // render state and wait for the next turn's reset (which
+                // drains the slot as Deny). Drawing nothing here keeps the
+                // idle frame unchanged.
+                model.approval = None;
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -1347,15 +1399,33 @@ async fn event_loop(
                 }
             }
         }
-        // An open approval dialog (or a parked ask the model has not rendered
-        // yet) owns the plain keys (contract 153 / 169). Routing off the gate's
-        // in-flight state — not just the rendered dialog — closes the "y lost
-        // before the dialog painted" race.
-        if let Some(decision) = approval_decision(
-            &event,
-            model.approval.is_some() || approval_gate.has_inflight(),
-        ) {
-            approval_gate.resolve_any(decision);
+        // An open approval view owns the keyboard exclusively (contract 153
+        // / 169 revision): the dialog exists exactly while an ask is parked,
+        // so `model.approval` is the single routing source. While the view is
+        // open it owns the keyboard EXCLUSIVELY (contract 169 revision: the
+        // rest of this loop is not reached at all) — unlisted keys are
+        // swallowed here, never leaked into the editor or any other handler.
+        if model.approval.is_some() {
+            if let Some(view_key) = approval_view_key(&event, true) {
+                match view_key {
+                    ApprovalKey::Navigate(down) => approval_selection.step(down),
+                    ApprovalKey::Confirm => {
+                        apply_approval_key(
+                            approval_gate,
+                            tool_context,
+                            model,
+                            approval_selection.confirmed(),
+                        );
+                    }
+                    ApprovalKey::CancelRequest => {
+                        let _resolved = approval_gate.resolve(shadow_core::tools::Approval::Deny);
+                        model.approval = None;
+                    }
+                    other => {
+                        apply_approval_key(approval_gate, tool_context, model, other);
+                    }
+                }
+            }
             continue;
         }
         // All key routing goes through the pure reducer (contract 131): the
@@ -1626,7 +1696,7 @@ async fn event_loop(
                 let mut live_seq: u64 = 0;
                 // A fresh turn must not inherit queued decisions from a
                 // cancelled/dead predecessor (contract 153).
-                approval_gate.reset();
+                approval_gate.reset(&mut notify_rx);
                 // Mid-turn streaming persistence (contract 155): per-turn
                 // cursor, so no state leaks across turns. The flush lane
                 // carries each throttled batch to a blocking task, so the
@@ -1774,6 +1844,30 @@ async fn event_loop(
                             }
                             return Ok(());
                         }
+                        // Park-driven dialog (contract 169 revision): an ask
+                        // parked on the shared gate — open the dialog from the
+                        // signal, not from the audit event stream. Biased
+                        // BEFORE the ticker/event arms so a parked ask's
+                        // dialog paints ahead of any delta backlog.
+                        signal = notify_rx.recv() => {
+                            match signal {
+                                Some(ApprovalSignal::Opened { permission_kind, tool, text }) => {
+                                    model.approval = Some(shadow_tui::render::ApprovalDialog {
+                                        permission_kind,
+                                        tool,
+                                        text,
+                                    });
+                                    approval_selection = ApprovalSelection::default();
+                                    model.activity.streaming = false;
+                                }
+                                None => {
+                                    // The gate's sender is gone (session
+                                    // teardown): nothing can park anymore.
+                                    // Keep the loop alive; the shutdown /
+                                    // completion arms remain the exits.
+                                }
+                            }
+                        }
                         _ = ticker.tick() => {
                             model.activity = model
                                 .activity
@@ -1862,26 +1956,58 @@ async fn event_loop(
                                 }
                                 return Ok(());
                             };
-                            // Dialog keys first (contract 153): the dialog
-                            // lives mid-turn, so THIS loop owns the decision.
-                            // Routing off the gate's in-flight state too — not
-                            // just the rendered dialog — closes the "y lost
-                            // before the dialog painted" race (contract 169).
-                            if let Some(decision) = approval_decision(
-                                &event,
-                                model.approval.is_some() || approval_gate.has_inflight(),
-                            ) {
-                                approval_gate.resolve_any(decision);
+                            // Dialog keys first (contract 153 / 169 revision):
+                            // the view owns the keyboard exclusively while
+                            // open — the router below is NOT reached (unlisted
+                            // keys are swallowed here: scroll/help/tool-toggle
+                            // must not act behind the view, and a modified
+                            // ctrl+c must not become a turn interrupt); a
+                            // decision closes the dialog in the same step — no
+                            // Granted-event wait.
+                            if model.approval.is_some() {
+                                if let Some(view_key) = approval_view_key(&event, true) {
+                                    match view_key {
+                                        ApprovalKey::Navigate(down) => {
+                                            approval_selection.step(down);
+                                        }
+                                        ApprovalKey::Confirm => {
+                                            apply_approval_key(
+                                                approval_gate,
+                                                tool_context,
+                                                model,
+                                                approval_selection.confirmed(),
+                                            );
+                                        }
+                                        ApprovalKey::CancelRequest => {
+                                            let _resolved = approval_gate
+                                                .resolve(shadow_core::tools::Approval::Deny);
+                                            model.approval = None;
+                                        }
+                                        other => {
+                                            apply_approval_key(
+                                                approval_gate,
+                                                tool_context,
+                                                model,
+                                                other,
+                                            );
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let action = key_router(&event, &mut router, true, prompt.text());
                             match action {
                                 UiAction::Interrupt => {
                                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    // A cancelled turn unwinds its parked asks
+                                    // A cancelled turn unwinds its parked ask
                                     // as Deny (contract 153) instead of
-                                    // hanging on an unresolved dialog.
-                                    approval_gate.resolve_all_deny();
+                                    // hanging on an unresolved dialog. No
+                                    // pre-decision injection: an ask that has
+                                    // not parked yet is settled by the
+                                    // cancel-flag poll (≤50ms, contract 169
+                                    // revision).
+                                    approval_gate.cancel_all_deny();
+                                    model.approval = None;
                                 }
                                 UiAction::Exit => return Ok(()),
                                 UiAction::Scroll(delta) => model.scroll_by(delta),
@@ -2046,12 +2172,86 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
     }
 }
 
-/// The approval decision a bare key carries while the dialog is open
-/// (contract 153): only Press-kind y / n / Esc decide; every other key —
-/// Ctrl-C included — is `None` and falls through to the ordinary router, so
-/// interrupt semantics stay intact. Pure and directly testable.
+/// Applies one approval-view decision (contract 169 revision): delivers it
+/// to the parked ask, closes the dialog in the SAME step, applies the
+/// session-allow side effect for the `a` key against exactly the judged
+/// text, and leaves the decision on the timeline as an immediate notice
+/// (operator-visible truth — not the later PermissionGranted/Denied audit
+/// event, which rides the JSONL after the tool finishes).
+fn apply_approval_key(
+    approval_gate: &DialogApprovalGate,
+    context: &shadow_core::ToolContext,
+    model: &mut Model,
+    key: ApprovalKey,
+) {
+    match key {
+        ApprovalKey::Allow | ApprovalKey::AllowSession | ApprovalKey::Deny => {
+            let decision = match key {
+                ApprovalKey::Deny => shadow_core::tools::Approval::Deny,
+                _ => shadow_core::tools::Approval::Allow,
+            };
+            let resolved_text = approval_gate.resolve(decision);
+            let session_allow = key == ApprovalKey::AllowSession;
+            if session_allow && let Some(text) = resolved_text.as_deref() {
+                context
+                    .permission
+                    .as_ref()
+                    .inspect(|gate| gate.approve_for_session(text));
+            }
+            if let Some(dialog) = model.approval.take() {
+                // Verdict marks are contract-literal (169 revision 决策留痕):
+                // `✔ approved: …` / `✔ approved (session): …` / `✘ denied: …`.
+                let verdict = match (decision, session_allow) {
+                    (shadow_core::tools::Approval::Allow, true) => {
+                        format!("✔ approved (session): {}", dialog.tool)
+                    }
+                    (shadow_core::tools::Approval::Allow, false) => {
+                        format!("✔ approved: {}", dialog.tool)
+                    }
+                    (shadow_core::tools::Approval::Deny, _) => {
+                        format!("✘ denied: {}", dialog.tool)
+                    }
+                };
+                model.info_notice(format!("{verdict} {}", dialog.text));
+            }
+        }
+        // Handled by the caller before reaching here; unreachable arms stay
+        // unrepresentable by construction (caller matches Navigate/Confirm
+        // first).
+        ApprovalKey::Confirm | ApprovalKey::CancelRequest | ApprovalKey::Navigate(_) => {}
+    }
+}
+
+/// One key's meaning inside the open approval view (contract 169 revision).
+/// The view owns the keyboard exclusively while it is open (mode exclusivity):
+/// decision keys carry their decision, `CancelRequest` retires only the ask,
+/// navigation moves the highlight, and EVERYTHING else is `None` — a key that
+/// is not part of the view is ignored outright, never leaked into the prompt
+/// editor (the v1 classification heuristic silently answered approvals with
+/// characters the operator was typing into the input line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalKey {
+    /// Allow this execution (`y`).
+    Allow,
+    /// Confirm the currently highlighted option with `Enter`.
+    Confirm,
+    /// Allow AND stop asking for this command for the session (`a`).
+    AllowSession,
+    /// Refuse this execution (`n`, or `Esc`, or `Enter` on the No option).
+    Deny,
+    /// Retire only this request (`Ctrl-C`): the turn keeps running.
+    CancelRequest,
+    /// Move the option highlight (`Up` / `Down`); carries the direction.
+    Navigate(bool),
+}
+
+/// Classifies one event against the open approval view (contract 169
+/// revision). Pure and directly testable. `dialog_open` gates everything:
+/// with the view closed (no parked ask — they move together) every key takes
+/// its ordinary route. Only Press-kind keys count — auto-repeat must not
+/// double-answer (contract 130 discipline).
 #[must_use]
-fn approval_decision(event: &Event, dialog_open: bool) -> Option<shadow_core::tools::Approval> {
+fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
     if !dialog_open {
         return None;
     }
@@ -2062,11 +2262,51 @@ fn approval_decision(event: &Event, dialog_open: bool) -> Option<shadow_core::to
         return None;
     }
     match (key.code, key.modifiers) {
-        (KeyCode::Char('y'), KeyModifiers::NONE) => Some(shadow_core::tools::Approval::Allow),
-        (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
-            Some(shadow_core::tools::Approval::Deny)
+        (KeyCode::Char('y'), KeyModifiers::NONE) => Some(ApprovalKey::Allow),
+        (KeyCode::Char('a'), KeyModifiers::NONE) => Some(ApprovalKey::AllowSession),
+        (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => Some(ApprovalKey::Deny),
+        (KeyCode::Enter, KeyModifiers::NONE) => Some(ApprovalKey::Confirm),
+        (KeyCode::Up, KeyModifiers::NONE) => Some(ApprovalKey::Navigate(false)),
+        (KeyCode::Down, KeyModifiers::NONE) => Some(ApprovalKey::Navigate(true)),
+        // Same modifier discipline as `is_ctrl_c` (.contains): a terminal
+        // reporting CONTROL|SHIFT (kitty protocol forwards ctrl+shift+c) must
+        // cancel the REQUEST here, not leak to the router as a turn interrupt.
+        (KeyCode::Char('c'), mods) if mods.contains(KeyModifiers::CONTROL) => {
+            Some(ApprovalKey::CancelRequest)
         }
         _ => None,
+    }
+}
+
+/// The approval-view selection state (contract 169 revision): which option
+/// row is highlighted. Lives in the loop, rendered by the view — kept as a
+/// tiny copy type so the reducer stays pure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ApprovalSelection {
+    /// 0 = Yes (default), 1 = session-allow, 2 = No.
+    row: usize,
+}
+
+impl ApprovalSelection {
+    /// The option count of the approval view.
+    const ROWS: usize = 3;
+
+    /// Moves the highlight, wrapping at both ends (codex Select behavior).
+    fn step(&mut self, down: bool) {
+        self.row = if down {
+            (self.row + 1) % Self::ROWS
+        } else {
+            (self.row + Self::ROWS - 1) % Self::ROWS
+        };
+    }
+
+    /// The decision the highlighted row carries when confirmed with `Enter`.
+    fn confirmed(self) -> ApprovalKey {
+        match self.row {
+            0 => ApprovalKey::Allow,
+            1 => ApprovalKey::AllowSession,
+            _ => ApprovalKey::Deny,
+        }
     }
 }
 
@@ -2458,9 +2698,10 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        BangResult, RouterState, SubmitOutcome, SubmitRoute, UiAction, bang_busy_rejection,
-        bash_exec_event, classify_submit, is_bang_cancel_key, is_ctrl_c, key_router, route_submit,
-        run_bang_command, start_bang_guard,
+        ApprovalKey, ApprovalSelection, BangResult, RouterState, SubmitOutcome, SubmitRoute,
+        UiAction, apply_approval_key, approval_view_key, bang_busy_rejection, bash_exec_event,
+        classify_submit, is_bang_cancel_key, is_ctrl_c, key_router, route_submit, run_bang_command,
+        start_bang_guard,
     };
 
     #[test]
@@ -3988,157 +4229,512 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_decision_before_park_is_queued_not_lost() {
-        // THE RACE (2026-08-24 field report "y 有时没反应"): the dialog
-        // renders off the live-bus event before the orchestrator parks the
-        // tool on the gate. A decision landing in that window MUST be
-        // queued and handed to approve on arrival — never dropped.
+    async fn test_park_emits_opened_signal_with_dialog_data() {
         use shadow_core::tools::ApprovalGate as _;
-        let gate = super::DialogApprovalGate::new();
-        // Decision arrives FIRST (no pending request yet).
-        gate.resolve_any(shadow_core::tools::Approval::Allow);
-        // The request parks AFTER; it must receive the queued decision
-        // immediately instead of waiting forever.
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            gate.approve("shell", "bash", "rm -rf /tmp/x"),
-        )
-        .await;
-        assert_eq!(
-            waited.expect("no hang"),
-            shadow_core::tools::Approval::Allow,
-            "pre-parked decision is delivered"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_decision_after_resolve_is_dropped() {
-        // THE LEAK (2026-08-25 field report "重复 y 泄漏"): a dialog lingers
-        // after its decision resolves the parked request (until
-        // PermissionGranted clears it). A second y in that window must be
-        // DROPPED — never queued — or the next turn's first ask would
-        // auto-approve off the stale Allow.
-        use shadow_core::tools::ApprovalGate as _;
-        let gate = std::sync::Arc::new(super::DialogApprovalGate::new());
-        // Park a request, resolve it, then press y again while the dialog
-        // still lingers.
+        // Contract 169 revision, "park 即弹": the park's critical section
+        // opens the slot AND signals the loop — the dialog data is exactly
+        // the approve() argument tuple, never an audit-event echo.
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
         let parked = {
             let gate = std::sync::Arc::clone(&gate);
-            tokio::spawn(async move { gate.approve("shell", "bash", "cmd").await })
+            tokio::spawn(async move { gate.approve("shell", "bash", "rm -rf /tmp/x").await })
         };
-        // Let the request park first.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        gate.resolve_any(shadow_core::tools::Approval::Allow);
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("signal arrives after park")
+            .expect("channel open");
+        assert_eq!(
+            signal,
+            super::ApprovalSignal::Opened {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "rm -rf /tmp/x".to_owned(),
+            },
+            "the park signal carries the approve() tuple verbatim"
+        );
+        gate.resolve(shadow_core::tools::Approval::Allow);
         assert_eq!(
             parked.await.expect("parked resolves"),
             shadow_core::tools::Approval::Allow
         );
-        // The duplicate y must be dropped: the next approve has no queued
-        // Allow and parks until the caller answers.
-        gate.resolve_any(shadow_core::tools::Approval::Allow);
-        assert!(
-            !gate.has_inflight(),
-            "the duplicate left no queued decision in flight"
-        );
-        let next = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            gate.approve("shell", "bash", "next"),
-        )
-        .await;
-        assert!(
-            next.is_err(),
-            "no stale Allow auto-approves the next ask: approve parks"
-        );
     }
 
     #[tokio::test]
-    async fn test_duplicate_decision_before_park_is_dropped() {
-        // Two y presses in the pre-park window are one decision, not two: the
-        // single-slot queue must not accumulate duplicates that would bleed
-        // into a later ask.
+    async fn test_decision_closes_dialog_same_frame() {
         use shadow_core::tools::ApprovalGate as _;
-        let gate = super::DialogApprovalGate::new();
-        gate.resolve_any(shadow_core::tools::Approval::Allow);
-        gate.resolve_any(shadow_core::tools::Approval::Allow);
-        let first = gate.approve("shell", "bash", "cmd").await;
+        // Contract 169 revision, "决策即关": resolve() delivers the decision
+        // and the loop clears model.approval in the same key-handling step;
+        // no PermissionGranted event is consulted anywhere in the path.
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "cmd").await })
+        };
+        let _signal = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("park signal")
+            .expect("channel open");
+        // Resolve returns the judged text (the a-key side effect's target).
+        let resolved = gate.resolve(shadow_core::tools::Approval::Allow);
+        assert_eq!(resolved.as_deref(), Some("cmd"), "judged text returned");
+        assert!(
+            gate.slot_is_empty(),
+            "the slot is empty right after resolve: the dialog closed with it"
+        );
         assert_eq!(
-            first,
-            shadow_core::tools::Approval::Allow,
-            "first ask allowed"
-        );
-        // The second duplicate was dropped: a fresh ask parks instead of
-        // inheriting an Allow.
-        assert!(!gate.has_inflight(), "duplicate left nothing queued");
-        let second = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            gate.approve("shell", "bash", "other"),
-        )
-        .await;
-        assert!(
-            second.is_err(),
-            "the duplicate did not auto-approve the next ask"
+            parked.await.expect("resolves"),
+            shadow_core::tools::Approval::Allow
         );
     }
 
     #[tokio::test]
-    async fn test_reset_clears_stale_pre_decisions() {
-        // A Deny queued for a cancelled/dead ask must never auto-refuse
-        // the NEXT turn's first question (contract 153).
-        use shadow_core::tools::ApprovalGate as _;
-        let gate = super::DialogApprovalGate::new();
-        gate.resolve_all_deny(); // cancel path queues a Deny
-        gate.reset(); // new turn submits
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            gate.approve("shell", "bash", "other"),
-        )
-        .await;
-        assert!(
-            waited.is_err(),
-            "stale pre-decision was cleared: approve must park for a live answer"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cancel_denies_next_unparked_ask() {
-        // Cancel with nothing parked: the queued Deny settles the next ask
-        // of this dying turn instantly (no wedge, contract 153).
-        use shadow_core::tools::ApprovalGate as _;
-        let gate = super::DialogApprovalGate::new();
-        gate.resolve_all_deny();
-        let got = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            gate.approve("shell", "bash", "late ask"),
-        )
-        .await;
-        assert_eq!(got.expect("no hang"), shadow_core::tools::Approval::Deny);
-    }
-
-    #[tokio::test]
-    async fn test_ctrl_c_interrupts_not_resolves() {
-        // Ctrl-C keeps its interrupt meaning while the dialog is open: the
-        // key never lands as an approval decision (contract 153). The
-        // dialog-open key filter only takes bare y/n/Esc presses.
-        let mut router = RouterState::default();
-        let ctrl_c = Event::Key(crossterm::event::KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        ));
-        match key_router(&ctrl_c, &mut router, true, "") {
-            UiAction::Interrupt => {}
-            other => panic!("ctrl-c stays interrupt, got {other:?}"),
+    async fn test_no_dialog_no_decision_routing() {
+        // Contract 169 revision: with the view closed, approval_view_key
+        // returns None for every key — y/n fall through to the prompt editor
+        // (the v1 pre-park routing window cannot exist: there is nothing to
+        // route into).
+        for code in [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Esc] {
+            let event = Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE));
+            assert!(
+                super::approval_view_key(&event, false).is_none(),
+                "no dialog = no approval routing for {code:?}"
+            );
         }
-        // A plain Esc in the router is a no-op (the dialog-open filter is
-        // what maps it to Deny before the router runs) — the invariant under
-        // test is that Ctrl-C never becomes a decision key.
+    }
+
+    #[tokio::test]
+    async fn test_second_ask_gets_fresh_dialog() {
+        use shadow_core::tools::ApprovalGate as _;
+        // Contract 169 revision: after ask1 is decided and closed, ask2 parks
+        // into an EMPTY slot and signals fresh — no pre-decision queue exists
+        // to leak ask1's verdict into ask2.
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let first = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "one").await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("first park")
+            .expect("channel open");
+        gate.resolve(shadow_core::tools::Approval::Allow);
+        assert_eq!(
+            first.await.expect("first resolves"),
+            shadow_core::tools::Approval::Allow
+        );
+        // ask2 parks: it must NOT inherit the Allow — it waits.
+        let mut second = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "two").await })
+        };
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("second park")
+            .expect("channel open");
+        assert_eq!(
+            signal,
+            super::ApprovalSignal::Opened {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "two".to_owned(),
+            }
+        );
+        let still_parked = tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
+            .await
+            .is_err();
+        assert!(still_parked, "ask2 is still parked: no stale auto-allow");
+        gate.resolve(shadow_core::tools::Approval::Deny);
+        second.await.expect("second resolves");
+    }
+
+    #[tokio::test]
+    async fn test_shared_gate_park_emits_signal() {
+        use shadow_core::tools::ApprovalGate as _;
+        // Contract 169 revision, subagent visibility: the gate neither knows
+        // nor cares which loop called approve() — a shared-gate park from any
+        // task emits the same signal (a subagent bash ask becomes visible).
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "from-subagent").await })
+        };
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("signal regardless of caller")
+            .expect("channel open");
+        assert_eq!(
+            signal,
+            super::ApprovalSignal::Opened {
+                permission_kind: "shell".to_owned(),
+                tool: "bash".to_owned(),
+                text: "from-subagent".to_owned(),
+            }
+        );
+        gate.resolve(shadow_core::tools::Approval::Allow);
+        parked.await.expect("resolves");
+    }
+
+    #[tokio::test]
+    async fn test_reset_drains_stale_signals() {
+        // Contract 169 revision: a park signal queued by a turn that died
+        // before the loop consumed it must not open a stale dialog in the
+        // NEXT turn — reset drains the channel (and defensively denies any
+        // leftover park).
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let signal_tx = notify_tx.clone();
+        let gate = super::DialogApprovalGate::new(notify_tx);
+        let _unused = signal_tx.send(super::ApprovalSignal::Opened {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "late".to_owned(),
+        });
+        gate.reset(&mut notify_rx);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), notify_rx.recv())
+                .await
+                .is_err(),
+            "the channel is drained: no stale signal survives reset"
+        );
+        assert!(gate.slot_is_empty(), "no park survives reset");
+    }
+
+    #[tokio::test]
+    async fn test_cancel_settles_and_closes_without_pre_decision() {
+        use shadow_core::tools::ApprovalGate as _;
+        // Contract 169 revision: cancel_all_deny settles a parked ask as Deny
+        // and injects NOTHING — no pre-decision exists in the gate to leak
+        // into a later ask (the v1 injection made post-cancel keys vanish).
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let parked = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "cmd").await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("park signal")
+            .expect("channel open");
+        gate.cancel_all_deny();
+        assert_eq!(
+            parked.await.expect("settles"),
+            shadow_core::tools::Approval::Deny,
+            "the parked ask settles as Deny"
+        );
+        assert!(gate.slot_is_empty(), "slot empty after cancel");
+        // A LATER ask parks and waits for a live answer (no injected Deny).
+        let next = {
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "next").await })
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), next)
+                .await
+                .is_err(),
+            "no injected pre-decision: the next ask parks for a live answer"
+        );
+    }
+
+    #[test]
+    fn test_first_keypress_decides_immediately() {
+        // Contract 169 revision, "one keypress decides": with the view open,
+        // the FIRST y/n/Esc/Enter classifies as a decision (no latch, no
+        // pre-decision queue, no repeat suppression) — and with it closed the
+        // same key classifies as None (the v1 pre-park window is structurally
+        // gone: open-or-not is the whole gate).
+        let y = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        ));
         let esc = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Esc,
             KeyModifiers::NONE,
         ));
-        assert_eq!(
-            key_router(&esc, &mut RouterState::default(), false, ""),
-            UiAction::None
+        let enter = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        assert!(matches!(
+            approval_view_key(&y, true),
+            Some(ApprovalKey::Allow)
+        ));
+        assert!(matches!(
+            approval_view_key(&esc, true),
+            Some(ApprovalKey::Deny)
+        ));
+        assert!(matches!(
+            approval_view_key(&enter, true),
+            Some(ApprovalKey::Confirm)
+        ));
+        assert!(
+            approval_view_key(&y, false).is_none(),
+            "closed = no routing"
         );
+    }
+
+    #[test]
+    fn test_plain_chars_ignored_while_approval_open() {
+        // Contract 169 revision, mode exclusivity: plain character keys while
+        // the view is open classify as None — they never reach the prompt
+        // editor, and 'y'/'n' inside typed text can never silently answer an
+        // approval (the v1 heuristic damage).
+        for ch in ['x', 'q', ' '].into_iter().chain(['y', 'n']) {
+            let typed = Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            ));
+            // 'y'/'n' ARE decision keys; every other char is ignored. The
+            // B5 regression was NON-decision chars falling through to the
+            // editor; assert the editor leak path is closed for them.
+            if ch == 'x' || ch == 'q' || ch == ' ' {
+                assert!(
+                    approval_view_key(&typed, true).is_none(),
+                    "plain char {ch} is ignored while the view is open"
+                );
+            }
+        }
+        // And a Paste event (bulk typed text) is likewise not a decision.
+        let paste = Event::Paste("yes please continue".to_owned());
+        assert!(approval_view_key(&paste, true).is_none());
+    }
+
+    #[test]
+    fn test_arrow_selection_and_enter_confirm() {
+        // Down twice then Enter: highlight lands on row 2 (No) and Enter
+        // carries that row's Deny. Wrap-at-ends matches codex Select.
+        let mut selection = ApprovalSelection::default();
+        selection.step(true);
+        selection.step(true);
+        assert_eq!(selection.row, 2, "two downs land on No");
+        assert!(matches!(selection.confirmed(), ApprovalKey::Deny));
+        selection.step(true);
+        assert_eq!(selection.row, 0, "down wraps to Yes");
+        selection.step(false);
+        assert_eq!(selection.row, 2, "up wraps to No");
+    }
+
+    #[test]
+    fn test_ctrl_c_cancels_request_not_turn() {
+        // Contract 169 revision: Ctrl-C with the view open classifies as
+        // CancelRequest — the decision points resolve the parked ask as Deny
+        // WITHOUT touching the cancel flag, so the turn keeps running (codex
+        // CancellationEvent::Handled shape).
+        let ctrl_c = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(matches!(
+            approval_view_key(&ctrl_c, true),
+            Some(ApprovalKey::CancelRequest)
+        ));
+        // The interrupt path is untouched when no dialog is open.
+        let mut router = RouterState::default();
+        match key_router(&ctrl_c, &mut router, true, "") {
+            UiAction::Interrupt => {}
+            other => panic!("ctrl-c stays interrupt without a dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_approval_view_replaces_input_mode_exclusive() {
+        // Contract 169 revision: while the view is open the editor is
+        // suspended (the loop routes keys to the view; plain chars classify
+        // as None and never mutate the prompt), and after the decision the
+        // prompt is byte-identical to what the operator had typed.
+        use shadow_tui::render::Model;
+        let mut model = Model::new();
+        model.prompt.clear();
+        model.prompt.push_str("half-typed prompt");
+        let before = model.prompt.clone();
+        model.approval = Some(shadow_tui::render::ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "cmd".to_owned(),
+        });
+        // A plain char while suspended: not a decision, not an editor insert.
+        let x = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        ));
+        assert!(approval_view_key(&x, true).is_none(), "ignored while open");
+        // Decide: the view closes; the prompt was never touched.
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = super::DialogApprovalGate::new(notify_tx);
+        let context =
+            std::sync::Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        apply_approval_key(&gate, &context, &mut model, ApprovalKey::Deny);
+        assert!(model.approval.is_none(), "view closed after decision");
+        assert_eq!(model.prompt, before, "prompt restored byte-identical");
+    }
+
+    #[tokio::test]
+    async fn test_session_allow_wires_policy_gate_approve() {
+        // Contract 169 revision: the 'a' key's session-allow side effect goes
+        // through PermissionGate::approve_for_session — after it, the same
+        // command evaluates Allow (the execpolicy session allowlist), and the
+        // default no-op trait method keeps non-policy gates inert.
+        use shadow_core::PermissionGate;
+        let model = shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
+        let gate = shadow_core::PolicyGate::new(model);
+        let before = gate.evaluate("cargo build");
+        assert_eq!(
+            before.decision,
+            shadow_execpolicy::Decision::Ask,
+            "unapproved command asks first"
+        );
+        gate.approve_for_session("cargo build");
+        let after = gate.evaluate("cargo build");
+        assert_eq!(
+            after.decision,
+            shadow_execpolicy::Decision::Allow,
+            "the session allowlist upgraded the same command"
+        );
+    }
+
+    #[test]
+    fn test_decision_notice_inserted_immediately() {
+        // Contract 169 revision: apply_approval_key leaves the decision on
+        // the timeline as a notice IN THE SAME STEP (the structure holds the
+        // approved tool + text; the codex-shape verdict line). Verified at
+        // the model surface: an Allow decision on an open dialog pushes an
+        // "approved:" notice without any event round-trip.
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = super::DialogApprovalGate::new(notify_tx);
+        let mut model = shadow_tui::render::Model::new();
+        model.approval = Some(shadow_tui::render::ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: "rm -rf /tmp/x".to_owned(),
+        });
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
+        assert!(model.approval.is_none(), "dialog closed with the decision");
+        let notices: Vec<String> = model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|m| m.contains("✔ approved: bash") && m.contains("rm -rf /tmp/x")),
+            "the decision notice landed immediately: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn test_turn_completion_clears_stale_dialog() {
+        // Contract 169 revision (failure path): the completion arm's
+        // `model.approval = None` is the last-resort cleanup for a dialog
+        // still open when the turn settles (a dropped future's park). The
+        // arm site is structurally pinned: the completion arm must contain
+        // the clear.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let arm = source
+            .split("result = &mut run => {")
+            .nth(1)
+            .expect("the completion arm exists");
+        let body = &arm[..arm.find("_ = shutdown_rx.changed()").expect("next arm")];
+        assert!(
+            body.contains("model.approval = None"),
+            "the completion arm clears a stale dialog"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_flag_settles_unparked_ask() {
+        // Contract 169 revision (failure path): an ask whose event was
+        // emitted but whose tool had not parked YET when cancel fired is
+        // settled by `approve_or_cancelled`'s cancel-flag poll (<=50ms) — the
+        // real path runs here: BashTool on an ask-policy gate, cancel set
+        // BEFORE the call, the park resolved as Deny within the poll window
+        // instead of hanging forever.
+        use shadow_core::tools::ToolRegistry;
+        use std::sync::atomic::AtomicBool;
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(super::DialogApprovalGate::new(notify_tx));
+        let cancelled = std::sync::Arc::new(AtomicBool::new(true));
+        let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        // The Ask verdict needs a permission gate (ask policy, default rules):
+        // without it the bash tool skips gating entirely and just runs.
+        context.permission = Some(std::sync::Arc::new(shadow_core::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::new(
+                shadow_execpolicy::ApprovalPolicy::Ask,
+                shadow_execpolicy::rules::RuleFile::default(),
+            ),
+        )));
+        context.approval =
+            Some(std::sync::Arc::clone(&gate)
+                as std::sync::Arc<dyn shadow_core::tools::ApprovalGate>);
+        context
+            .cancel
+            .set(std::sync::Arc::clone(&cancelled))
+            .expect("cancel flag unset");
+        // The REAL bash path: the registered BashTool evaluates its command
+        // Ask, parks via approve_or_cancelled, and must observe the flag
+        // already set — settled as Deny within the 1s scenario bound instead
+        // of hanging forever.
+        let registry = shadow_core::tooling::builtin_registry();
+        let bash = ToolRegistry::get(&registry, "bash").expect("bash registered");
+        let started = std::time::Instant::now();
+        // NB: the command must classify Unknown/Dangerous (-> Ask): a
+        // SAFE_PATTERNS verb like `echo` would be Allowed without parking.
+        let result = bash
+            .run(
+                &context,
+                serde_json::json!({ "command": "some-unknown-verb --flag" }),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the cancel-flag poll settled the ask within the scenario bound: {elapsed:?}"
+        );
+        let Err(ref err) = result else {
+            panic!("a cancelled ask fails the call, got ok: {result:?}");
+        };
+        assert!(
+            err.to_string().contains("denied by approval"),
+            "the failure is the approval denial, not an execution error: {err}"
+        );
+        // NB: the flag-poll settle path does NOT clear the gate slot — the
+        // abandoned park's sender stays until the NEXT park's slot.replace
+        // denies it (the defensive branch in approve()), or the next turn's
+        // reset() denies it. Assert the residue is exactly one stale park and
+        // that a fresh park still proceeds normally over it.
+        assert!(
+            !gate.slot_is_empty(),
+            "the abandoned park's sender lingers in the slot (documented residue)"
+        );
+        let mut fresh = {
+            use shadow_core::tools::ApprovalGate as _;
+            let gate = std::sync::Arc::clone(&gate);
+            tokio::spawn(async move { gate.approve("shell", "bash", "fresh").await })
+        };
+        // The fresh park replaces the stale slot; its own resolution requires
+        // a live answer (the stale Deny must NOT auto-answer it).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut fresh)
+                .await
+                .is_err(),
+            "the fresh park waits for a live answer over the residue"
+        );
+        gate.resolve(shadow_core::tools::Approval::Deny);
+        fresh.await.expect("fresh park resolves after live deny");
     }
 
     #[tokio::test]
