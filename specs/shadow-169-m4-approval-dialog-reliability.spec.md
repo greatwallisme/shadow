@@ -207,6 +207,13 @@ B9）cancel 注入的预决策使 has_inflight 假阳，cancel 后空闲窗口�
   假设 审批视图开且默认高亮第一项
   当 ↓ 两次后 Enter
   那么 高亮移到第三项且 Enter 裁决该项（n 拒绝）
+  并且 169 评审修复（2026-08-30 用户实测 finding）：高亮行唯一真源 =
+  Model.approval_selected（渲染源本身），两处决策点（空闲 + mid-turn）的
+  Navigate/Confirm 臂直接读写该字段，循环不得持有独立的 selection 副本
+  （副本会让内部行移动而窗格标记纹丝不动——用户实测 ↓↑ 无反应、Enter
+  裁决不可见行被识别为拒绝）；结构守卫
+  test_approval_highlight_lives_on_the_render_source 钉死无副本形态；
+  弹窗打开（Opened 通知臂）重置行号为 0（Yes）
 
 场景: 会话放行 a 键
   测试:

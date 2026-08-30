@@ -74,6 +74,23 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   切成相邻多行，读取面按 index 排序/拼接兼容）。崩溃/挂断的丢失窗口从
   「整回合」缩小为「节流窗内未刷部分」
 <!-- lint-ack: observable-decision-coverage — 由中途刷盘与尾部去重两场景覆盖 -->
+- 闭合批切分（155 二轮修订 2026-08-30，用户实测 finding：一段思考在
+  session 日志中切成多行相邻 reasoning_text/assistant_text；用户定夺
+  「一次思考一行」）：节流窗取批改为「闭合批」——take_batch 只取 pending
+  中到最后一个已闭合 run 边界（closed_run_prefix：延续规则与
+  consolidate_deltas 完全同构，reasoning 延续 reasoning、text 按
+  tail/tail+1 延续且 tail 逐碎片推进）为止的前缀；未闭合的流式块**无条件
+  驻留** pending（流多久都不切片），其闭合事件（tool_call/usage/类型切换）
+  到达后整块单行落盘。「块仅窗口边界切成相邻多行」的例外在构造上消失。
+  流式期间文件不增长的定案语义：开放块内没有任何「已完成的信息」可写
+  （CC/pi 同为消息粒度落盘），崩溃只丢未完成块（本来就不完整，无损）；
+  已闭合块仍在其闭合事件的一个节流窗内落盘，155b 崩溃保护对全部已完成
+  块成立。完成臂/挂断臂的补齐与残留排空语义不变（游标只覆盖已落盘 seq，
+  返回列表重投影单行闭合全部驻留）。中间形态记录：曾以 HOLD_WINDOWS=2
+  窗（≈1s）强制落盘块首保证可见性，被用户 11 秒长思考实测切 10 行证伪后
+  经定夺移除。端到端实证：跨两个窗口的思考段（1.2s 流式）落盘单行
+  （探针 reasoning_slow_gateway，旧行数 3 → 新行数 1）
+<!-- lint-ack: observable-decision-coverage — 由跨窗口块单行与闭合前驻留两场景覆盖 -->
 - 游标连续前缀规则（评审修复 2026-08-30）：事件 seq 是回合局部序（每回合
   从 1 重启），游标只准跨「已落盘的连续前缀」推进——Lagged 接收端跳到
   最新事件后，越隙事件（如 1..5 已落、31..35 到达） PARK 进 skipped 缓冲
@@ -356,7 +373,7 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
 
 ### Rule: midturn-flush — 回合内增量刷盘
 
-场景: 挂起流窗口内磁盘已有数据行（critical）
+场景: 挂起流窗口内磁盘已有闭合块（critical）
   标签: critical
   测试:
     过滤: test_midturn_flush_lands_during_parked_stream
@@ -364,7 +381,8 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   假设 provider 流在首个 delta 后挂起（with_hold_after_first）、live 总线
   已交付该 delta 且节流窗已过
   当 LiveTurnFlusher 执行回合中刷盘
-  那么 会话文件在回合结束前已含该 delta 的合并行（中途可 tail）；
+  那么 已闭合块（prompt、turn 头）回合结束前已在盘；开放的 text 块不
+  中途落盘为碎片行（155 修订：一次块一行，块内文件不增长）；
   释放挂起完成回合后尾部补齐，全部数据行 seq 唯一无缺口、投影文本与
   返回列表一致（streaming tail）
 
@@ -407,6 +425,25 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   那么 该回合中途刷盘整体降级（due() 恒假、无逐 tick 重试风暴）、
   失败批前插回 pending（在途期间新 push 的事件按 seq 序排其后）、
   完成臂尾部仍自返回列表全量补齐
+
+场景: 跨窗口思考块落盘单行（critical）
+  标签: critical
+  测试:
+    过滤: test_flusher_closed_batch_keeps_reasoning_block_whole_across_windows
+    层级: 单元
+  假设 一个 reasoning 块跨节流窗流式（窗口 1 内无闭合事件）
+  当 窗口 1 取批（块驻留）且窗口 2 前闭合事件到达
+  那么 窗口 1 取批为空（开放块驻留 pending）；闭合批携带整块与闭合事件、
+  投影为单行 reasoning_text（块不按窗口切片）
+
+场景: 开放块跨任意窗口驻留到闭合
+  测试:
+    过滤: test_flusher_open_run_holds_until_closing_event
+    层级: 单元
+  假设 一个 text 块持续流式
+  当 连续多个窗口检查（块未闭合）
+  那么 每次取批均为空（开放块无条件驻留、文件不增长）；闭合 usage 帧
+  到达后整块单行落盘（块 + closer 同批、投影恰一行 assistant_text）
 
 场景: 完成优先结构守卫（critical）
   标签: critical

@@ -768,6 +768,61 @@ struct LiveTurnFlusher {
     degraded: bool,
 }
 
+/// The index PAST the last closed-run boundary in `events` (the exclusive
+/// cut point of a flush batch), or `None` when the whole buffer is one open
+/// run with no closed boundary at all. A run CLOSES where the next event
+/// does not continue it: any non-delta event closes the open run (and is
+/// itself the boundary), and a run-type/index switch closes the run that
+/// precedes it. The continuation rules mirror
+/// `shadow_protocol::consolidate_deltas` exactly — reasoning continues
+/// reasoning, text continues text on the same or next fragment index — so
+/// the cut lands exactly where the batch projection would close a block,
+/// keeping multi-batch persistence equivalent to one whole-batch write.
+fn closed_run_prefix(events: &[shadow_protocol::Event]) -> Option<usize> {
+    use shadow_protocol::EventKind;
+    // The open run's continuation state, mirroring consolidate_deltas.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Open {
+        Reasoning,
+        Text { tail: u32 },
+    }
+    let mut open: Option<Open> = None;
+    let mut cut: Option<usize> = None;
+    for (position, event) in events.iter().enumerate() {
+        match &event.kind {
+            EventKind::ReasoningDelta { .. } => {
+                if open != Some(Open::Reasoning) {
+                    // A reasoning run opens here: whatever was open before
+                    // (or nothing) closed at the previous position.
+                    if position > 0 {
+                        cut = Some(position);
+                    }
+                    open = Some(Open::Reasoning);
+                }
+            }
+            EventKind::TextDelta { index, .. } => {
+                let continues = matches!(
+                    open,
+                    Some(Open::Text { tail }) if tail == *index || tail.checked_add(1) == Some(*index)
+                );
+                if !continues && position > 0 {
+                    cut = Some(position);
+                }
+                // The tail advances on EVERY fragment (the same-branch form
+                // repeats the tail), exactly like consolidate_deltas — a
+                // frozen tail would cut a 0→1→2→3 ascending stream.
+                open = Some(Open::Text { tail: *index });
+            }
+            _ => {
+                // Any other event closes the open run and joins the batch.
+                open = None;
+                cut = Some(position + 1);
+            }
+        }
+    }
+    cut
+}
+
 impl LiveTurnFlusher {
     /// A flusher with the given throttle window.
     fn new(interval: std::time::Duration) -> Self {
@@ -805,11 +860,33 @@ impl LiveTurnFlusher {
             && now.duration_since(self.last_flush) >= self.interval
     }
 
-    /// Takes the unlanded contiguous run for a flush attempt. The taken
-    /// batch is only committed (cursor advance + drop) after the attempt
-    /// reports success, so a failure keeps the events pending.
+    /// Takes the unlanded contiguous run for a flush attempt, cut at its
+    /// last CLOSED-run boundary (155 revision, user decision 2026-08-30):
+    /// a delta run that is still open (a chain-of-thought or an answer
+    /// still streaming) stays pending no matter how long the stream runs,
+    /// so every block lands as exactly ONE line when its closing event
+    /// arrives. An interim revision force-landed an open run after two
+    /// window checks to keep the file growing; the decision "one block, one
+    /// line" supersedes it — during an open block the file simply does not
+    /// grow (nothing is COMPLETE yet; Claude Code / pi persist at message
+    /// granularity the same way), and a crash loses only the unfinished
+    /// block. Completed blocks land within one throttle window of their
+    /// closing event, so the 155b crash protection (a long turn must not
+    /// leave its finished blocks unpersisted) still holds. The taken batch
+    /// is only committed (cursor advance + drop) after the attempt reports
+    /// success, so a failure keeps the events pending.
     fn take_batch(&mut self) -> Vec<shadow_protocol::Event> {
-        std::mem::take(&mut self.pending)
+        if let Some(cut) = closed_run_prefix(&self.pending) {
+            // A closed prefix exists: land through it and keep any open
+            // run's tail pending.
+            let rest = self.pending.split_off(cut);
+            std::mem::replace(&mut self.pending, rest)
+        } else {
+            // The whole pending buffer is one open run: hold it until its
+            // closing event arrives (the completion / hangup arms land the
+            // residue either way).
+            Vec::new()
+        }
     }
 
     /// Puts a displaced batch (detached by the lane when a newer flush was
@@ -1246,10 +1323,6 @@ async fn event_loop(
         Vec<crate::completion::ItemKind>,
     )> = None;
     let mut exec_counter: u64 = 0;
-    // The approval view's highlighted option row (contract 169 revision):
-    // moved by Up/Down, confirmed by Enter, reset every time the dialog
-    // opens so a fresh ask always highlights Yes.
-    let mut approval_selection = ApprovalSelection::default();
 
     loop {
         refresh_stats(agent, model, mode, branch);
@@ -1408,13 +1481,18 @@ async fn event_loop(
         if model.approval.is_some() {
             if let Some(view_key) = approval_view_key(&event, true) {
                 match view_key {
-                    ApprovalKey::Navigate(down) => approval_selection.step(down),
+                    ApprovalKey::Navigate(down) => {
+                        // The render source IS the selection state: the pane
+                        // must repaint the row this move produces, or Enter
+                        // later answers a row the operator never saw.
+                        model.approval_selected = approval_step(model.approval_selected, down);
+                    }
                     ApprovalKey::Confirm => {
                         apply_approval_key(
                             approval_gate,
                             tool_context,
                             model,
-                            approval_selection.confirmed(),
+                            approval_confirmed(model.approval_selected),
                         );
                     }
                     ApprovalKey::CancelRequest => {
@@ -1857,7 +1935,8 @@ async fn event_loop(
                                         tool,
                                         text,
                                     });
-                                    approval_selection = ApprovalSelection::default();
+                                    // A fresh ask always highlights Yes.
+                                    model.approval_selected = 0;
                                     model.activity.streaming = false;
                                 }
                                 None => {
@@ -1968,14 +2047,17 @@ async fn event_loop(
                                 if let Some(view_key) = approval_view_key(&event, true) {
                                     match view_key {
                                         ApprovalKey::Navigate(down) => {
-                                            approval_selection.step(down);
+                                            // Same render-source rule as the
+                                            // idle arm: move the model's row.
+                                            model.approval_selected =
+                                                approval_step(model.approval_selected, down);
                                         }
                                         ApprovalKey::Confirm => {
                                             apply_approval_key(
                                                 approval_gate,
                                                 tool_context,
                                                 model,
-                                                approval_selection.confirmed(),
+                                                approval_confirmed(model.approval_selected),
                                             );
                                         }
                                         ApprovalKey::CancelRequest => {
@@ -2278,35 +2360,31 @@ fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
     }
 }
 
-/// The approval-view selection state (contract 169 revision): which option
-/// row is highlighted. Lives in the loop, rendered by the view — kept as a
-/// tiny copy type so the reducer stays pure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ApprovalSelection {
-    /// 0 = Yes (default), 1 = session-allow, 2 = No.
-    row: usize,
+/// The option count of the approval view (contract 169 revision).
+const APPROVAL_ROWS: usize = 3;
+
+/// Moves the highlighted row, wrapping at both ends (codex Select behavior).
+/// The single selection state is `Model.approval_selected` — the render
+/// source itself — so the highlight the operator sees is exactly the row
+/// `Enter` confirms. A detached loop-local copy would move the internal
+/// selection invisibly while the pane's marker stayed on row 0 (the 169
+/// review finding: up/down looked dead and Enter answered an unseen row).
+#[must_use]
+fn approval_step(row: usize, down: bool) -> usize {
+    if down {
+        (row + 1) % APPROVAL_ROWS
+    } else {
+        (row + APPROVAL_ROWS - 1) % APPROVAL_ROWS
+    }
 }
 
-impl ApprovalSelection {
-    /// The option count of the approval view.
-    const ROWS: usize = 3;
-
-    /// Moves the highlight, wrapping at both ends (codex Select behavior).
-    fn step(&mut self, down: bool) {
-        self.row = if down {
-            (self.row + 1) % Self::ROWS
-        } else {
-            (self.row + Self::ROWS - 1) % Self::ROWS
-        };
-    }
-
-    /// The decision the highlighted row carries when confirmed with `Enter`.
-    fn confirmed(self) -> ApprovalKey {
-        match self.row {
-            0 => ApprovalKey::Allow,
-            1 => ApprovalKey::AllowSession,
-            _ => ApprovalKey::Deny,
-        }
+/// The decision the highlighted row carries when confirmed with `Enter`.
+#[must_use]
+fn approval_confirmed(row: usize) -> ApprovalKey {
+    match row {
+        0 => ApprovalKey::Allow,
+        1 => ApprovalKey::AllowSession,
+        _ => ApprovalKey::Deny,
     }
 }
 
@@ -2698,10 +2776,10 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, ApprovalSelection, BangResult, RouterState, SubmitOutcome, SubmitRoute,
-        UiAction, apply_approval_key, approval_view_key, bang_busy_rejection, bash_exec_event,
-        classify_submit, is_bang_cancel_key, is_ctrl_c, key_router, route_submit, run_bang_command,
-        start_bang_guard,
+        ApprovalKey, BangResult, RouterState, SubmitOutcome, SubmitRoute, UiAction,
+        apply_approval_key, approval_confirmed, approval_step, approval_view_key,
+        bang_busy_rejection, bash_exec_event, classify_submit, is_bang_cancel_key, is_ctrl_c,
+        key_router, route_submit, run_bang_command, start_bang_guard,
     };
 
     #[test]
@@ -3551,6 +3629,10 @@ mod tests {
     // --- Contract 149: live event consumption in the turn loop ---
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear script: park, closed-batch flush, lane settle, tail, resume checks"
+    )]
     async fn test_midturn_flush_lands_during_parked_stream() {
         // Mid-turn streaming persistence (contract 155): while the provider
         // stream is parked mid-turn, the events the live bus already
@@ -3590,9 +3672,30 @@ mod tests {
         assert!(parked.is_ok(), "a delta arrived before the park");
         // The throttle window has elapsed (zero interval): the mid-turn
         // flush lands what the turn produced so far — via the off-loop lane
-        // (a blocking task owns the fsync, 155 review fix).
+        // (a blocking task owns the fsync, 155 review fix). The buffered
+        // turn events open with CLOSED blocks (turn_started, reasoning) —
+        // the first check lands them. The streaming text delta is an OPEN
+        // run: per the decided shape (155 revision, 2026-08-30) it holds
+        // and later window checks land nothing; the completion tail is its
+        // single source.
         let mut lane = super::FlushLane::new();
         let batch = flusher.take_batch();
+        assert!(
+            !batch.is_empty(),
+            "closed blocks (turn header, reasoning) land on the first check"
+        );
+        assert!(
+            flusher
+                .pending
+                .iter()
+                .all(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
+            "only the open text run stays pending: {:?}",
+            flusher.pending
+        );
+        assert!(
+            flusher.take_batch().is_empty(),
+            "the open run holds — the file does not grow mid-block"
+        );
         let (tx, _displaced) = lane.send(batch.clone());
         let task_store = store.clone();
         let sid = id.clone();
@@ -3604,11 +3707,12 @@ mod tests {
         });
         // The lane's outcome arrives asynchronously: settle in a poll loop
         // until the batch commits (the production loop re-settles on every
-        // ticker tick the same way).
+        // ticker tick the same way). The open run stays pending, so the
+        // settle predicate watches the CURSOR only.
         let committed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 flusher.settle(&mut lane);
-                if flusher.pending.is_empty() && flusher.cursor > 0 {
+                if flusher.cursor > 0 {
                     return true;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3622,11 +3726,13 @@ mod tests {
         let data_lines = raw.lines().count() - 1; // header
         assert!(
             data_lines > 1,
-            "mid-turn lines are on disk during the park: {raw}"
+            "closed blocks (prompt, turn header) are on disk during the park: {raw}"
         );
+        // The open text run is NOT mid-turn persisted (155 revision: one
+        // block, one line — the file does not grow mid-block).
         assert!(
-            raw.contains("streaming"),
-            "the parked stream's first delta text is persisted: {raw}"
+            !raw.contains("streaming"),
+            "an open block never lands mid-turn as a fragment line: {raw}"
         );
         // Release the park and finish the turn through the completion arm.
         notify.notify_one();
@@ -3676,19 +3782,50 @@ mod tests {
                 text: text.to_owned(),
             },
         };
-        // Mid-turn window landed seq 1..=2 (a synchronous flush attempt —
-        // the lane is not needed for the predicate under test).
+        // Mid-turn window landed seq 1..=3 (a synchronous flush attempt —
+        // the lane is not needed for the predicate under test). The two
+        // deltas form one OPEN run: it holds until the closing usage frame
+        // arrives, then lands whole (155 revision: one block, one line).
         flusher.push(event(1, "a"));
         flusher.push(event(2, "b"));
+        assert!(flusher.take_batch().is_empty(), "the open run holds");
+        flusher.push(shadow_protocol::Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        });
         let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 3, "the closer lands the whole run");
         store.append_batch(&id, &batch).expect("lands");
         flusher.settle_attempt(batch, true);
-        assert_eq!(flusher.cursor, 2);
-        // The returned list covers 1..=4; only 3..=4 may land now, and the
-        // returned cursor (4) makes a re-flush of the same list a no-op.
-        let events = vec![event(1, "a"), event(2, "b"), event(3, "c"), event(4, "d")];
+        assert_eq!(flusher.cursor, 3);
+        // The returned list covers the same stream plus two further text
+        // fragments (seq 4..=5, one new index run); only those may land
+        // now, and the returned cursor (5) makes a re-flush a no-op.
+        let usage = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        };
+        let events = vec![
+            event(1, "a"),
+            event(2, "b"),
+            usage(3),
+            event(4, "c"),
+            event(5, "d"),
+        ];
         let advanced = super::persist_turn_tail(&store, Some(&id), &events, flusher.cursor);
-        assert_eq!(advanced, 4, "the cursor advances to the last landed seq");
+        assert_eq!(advanced, 5, "the cursor advances to the last landed seq");
         let loaded = store.resume(&id).expect("resumes");
         let text: String = loaded
             .events
@@ -3699,13 +3836,16 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "abcd", "each fragment landed exactly once");
+        // One line per block (renumbered contiguously by the store): the
+        // first run (a+b), the usage closer, the second run (c+d) — three
+        // data lines for five events.
         let seqs: Vec<u64> = loaded.events.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![1, 2], "two whole-block lines for four fragments");
+        assert_eq!(seqs, vec![1, 2, 3], "three whole-block lines");
         // An all-landed tail is a no-op (cursor advanced past the list).
         let again = super::persist_turn_tail(&store, Some(&id), &events, advanced);
         assert_eq!(again, advanced, "an all-landed tail keeps the cursor");
         let loaded = store.resume(&id).expect("resumes");
-        assert_eq!(loaded.events.len(), 2, "no duplicate lines on re-flush");
+        assert_eq!(loaded.events.len(), 3, "no duplicate lines on re-flush");
     }
 
     #[test]
@@ -3729,9 +3869,23 @@ mod tests {
         for seq in 1..=5 {
             flusher.push(event(seq, 'a'));
         }
+        // One open text run: held until its closing usage frame arrives,
+        // then landed whole (155 revision).
+        assert!(flusher.take_batch().is_empty(), "the open run holds");
+        flusher.push(shadow_protocol::Event {
+            seq: 6,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        });
         let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 6, "the closer lands the whole run");
         flusher.settle_attempt(batch, true);
-        assert_eq!(flusher.cursor, 5, "the contiguous prefix landed");
+        assert_eq!(flusher.cursor, 6, "the contiguous prefix landed");
         for seq in 31..=35 {
             flusher.push(event(seq, 'b'));
         }
@@ -3740,18 +3894,32 @@ mod tests {
             "the post-gap run is parked, not treated as a continuation"
         );
         assert_eq!(flusher.skipped.len(), 5, "the gap's events are parked");
-        // The completion tail (the returned list 1..=35) heals everything
-        // past the cursor: the gap 6..=30 included.
-        let returned: Vec<_> = (1..=35).map(|seq| event(seq, 'a')).collect();
+        // The completion tail (the returned stream 1..=35 with the seq-6
+        // usage closer) heals everything past the cursor: the gap 7..=30
+        // included. The mid-turn batch already landed 1..=6; the returned
+        // seq 1..=6 rides below the cursor's filter.
+        let usage = shadow_protocol::Event {
+            seq: 6,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        };
+        let mut returned: Vec<_> = (1..=35).map(|seq| event(seq, 'a')).collect();
+        returned.insert(5, usage);
         let guard = TempDirGuard::new("gapheal");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
         let advanced = super::persist_turn_tail(&store, Some(&id), &returned, flusher.cursor);
         assert_eq!(advanced, 35, "the tail lands through the gap to the end");
         let loaded = store.resume(&id).expect("resumes");
-        // The 30 gap+tail deltas share one increasing index run, so the
-        // projection lands them as ONE whole-block line (contract 155) —
-        // the gap's content is fully present, not sealed away.
+        // The 29 post-cursor gap+tail deltas (7..=35) share one increasing
+        // index run, so the projection lands them as ONE whole-block line
+        // (contract 155) — the gap's content is fully present, not sealed
+        // away.
         assert_eq!(
             loaded.events.len(),
             1,
@@ -3761,9 +3929,9 @@ mod tests {
             matches!(
                 &loaded.events[0].kind,
                 shadow_protocol::EventKind::AssistantText { text, .. }
-                    if text.len() == 30
+                    if text.len() == 29
             ),
-            "the healed run carries all 30 fragments: {:?}",
+            "the healed run carries all 29 post-cursor fragments: {:?}",
             loaded.events[0].kind
         );
     }
@@ -3784,9 +3952,23 @@ mod tests {
                 text: text.to_owned(),
             },
         };
-        // 1 landed; 2..=3 pending; a gap parked 31; nothing else.
+        // 1 landed; 2..=3 pending; a gap parked 31; nothing else. The
+        // single delta is an open run: it holds until the closing usage
+        // frame lands it (155 revision).
         flusher.push(event(1, "a"));
+        assert!(flusher.take_batch().is_empty(), "the open run holds");
+        flusher.push(shadow_protocol::Event {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        });
         let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 2, "the closer lands the run");
         flusher.settle_attempt(batch, true);
         flusher.push(event(2, "b"));
         flusher.push(event(3, "c"));
@@ -3801,6 +3983,108 @@ mod tests {
         );
         // Draining is complete: a second drain is empty (no re-land).
         assert!(!flusher.has_residue(), "the drain is one-shot");
+    }
+
+    #[test]
+    fn test_flusher_closed_batch_keeps_reasoning_block_whole_across_windows() {
+        // 155 revision (user finding 2026-08-30): a chain-of-thought block
+        // spanning throttle windows lands as ONE line — the open run stays
+        // pending until its closing event arrives, instead of every window
+        // slicing the block into per-window fragments (the shipped session
+        // showed one reasoning block as three adjacent lines).
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let reasoning = |seq: u64, text: &str| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::ReasoningDelta {
+                text: text.to_owned(),
+            },
+        };
+        let closed = |seq: u64| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::ToolCall {
+                call_id: "c1".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments: serde_json::Value::Null,
+            },
+        };
+        // Window 1: the reasoning block streams in, no closing event yet.
+        flusher.push(reasoning(1, "The user wants "));
+        flusher.push(reasoning(2, "to count lines"));
+        let batch = flusher.take_batch();
+        assert!(batch.is_empty(), "the open block holds across windows");
+        // Window 2: the closing tool call arrives before the hold bound —
+        // reasoning + closer land TOGETHER, so the store's projection sees
+        // the whole run at once and writes ONE line.
+        flusher.push(closed(3));
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 3, "the closed batch carries the whole run");
+        let consolidated = shadow_protocol::consolidate_deltas(&batch);
+        assert_eq!(
+            consolidated
+                .iter()
+                .filter(|e| matches!(e.kind, shadow_protocol::EventKind::ReasoningText { .. }))
+                .count(),
+            1,
+            "the block projects to ONE reasoning line, not window fragments"
+        );
+    }
+
+    #[test]
+    fn test_flusher_open_run_holds_until_closing_event() {
+        // The decided shape (155 revision, user decision 2026-08-30): an
+        // open block holds across ANY number of window checks — one block,
+        // one line — and lands whole (as a single projected line) the
+        // moment its closing event arrives. During the stream the file
+        // simply does not grow; a crash would lose only the unfinished
+        // block.
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
+        let event = |seq: u64, index: u32| shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TextDelta {
+                index,
+                text: "x".to_owned(),
+            },
+        };
+        for (seq, index) in (1u64..).zip(0u32..) {
+            if seq > 3 {
+                break;
+            }
+            flusher.push(event(seq, index));
+        }
+        // Window checks one after another: the open run NEVER force-lands.
+        assert!(flusher.take_batch().is_empty(), "window 1 holds");
+        assert!(flusher.take_batch().is_empty(), "window 2 still holds");
+        assert!(flusher.take_batch().is_empty(), "window N still holds");
+        assert_eq!(flusher.pending.len(), 3, "nothing left pending-buffers");
+        // The closing usage frame arrives: the whole block lands AT ONCE,
+        // and the store's projection sees one line.
+        flusher.push(shadow_protocol::Event {
+            seq: 4,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        });
+        let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 4, "block + closer land together");
+        let consolidated = shadow_protocol::consolidate_deltas(&batch);
+        assert_eq!(
+            consolidated
+                .iter()
+                .filter(|e| matches!(e.kind, shadow_protocol::EventKind::AssistantText { .. }))
+                .count(),
+            1,
+            "the block projects to ONE assistant line"
+        );
     }
 
     #[test]
@@ -3821,19 +4105,32 @@ mod tests {
         };
         flusher.push(event(1));
         flusher.push(event(2));
+        // The open run holds until the closing usage frame lands the batch
+        // (155 revision).
+        flusher.push(shadow_protocol::Event {
+            seq: 3,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        });
         let batch = flusher.take_batch();
+        assert_eq!(batch.len(), 3, "the closer lands the run");
         flusher.settle_attempt(batch, false);
         assert!(flusher.degraded, "the failure degrades mid-turn flushing");
-        assert_eq!(flusher.pending.len(), 2, "the batch parks back in pending");
+        assert_eq!(flusher.pending.len(), 3, "the batch parks back in pending");
         assert!(
             !flusher.due(std::time::Instant::now()),
             "due() stays false after degradation — no retry storm"
         );
         // Events pushed while the batch was in flight sit behind it.
-        flusher.push(event(3));
+        flusher.push(event(4));
         assert_eq!(
             flusher.pending.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![1, 2, 3],
+            vec![1, 2, 3, 4],
             "the restored batch precedes the in-flight pushes"
         );
     }
@@ -4505,15 +4802,58 @@ mod tests {
     fn test_arrow_selection_and_enter_confirm() {
         // Down twice then Enter: highlight lands on row 2 (No) and Enter
         // carries that row's Deny. Wrap-at-ends matches codex Select.
-        let mut selection = ApprovalSelection::default();
-        selection.step(true);
-        selection.step(true);
-        assert_eq!(selection.row, 2, "two downs land on No");
-        assert!(matches!(selection.confirmed(), ApprovalKey::Deny));
-        selection.step(true);
-        assert_eq!(selection.row, 0, "down wraps to Yes");
-        selection.step(false);
-        assert_eq!(selection.row, 2, "up wraps to No");
+        // 169 review fix: the row lives on the MODEL (the render source) —
+        // the loop's step feeds `model.approval_selected` directly, so the
+        // rows exercised here are exactly what the pane can show.
+        let mut row = 0usize;
+        row = approval_step(row, true);
+        row = approval_step(row, true);
+        assert_eq!(row, 2, "two downs land on No");
+        assert!(matches!(approval_confirmed(row), ApprovalKey::Deny));
+        row = approval_step(row, true);
+        assert_eq!(row, 0, "down wraps to Yes");
+        row = approval_step(row, false);
+        assert_eq!(row, 2, "up wraps to No");
+        assert!(matches!(approval_confirmed(row), ApprovalKey::Deny));
+    }
+
+    #[test]
+    fn test_approval_highlight_lives_on_the_render_source() {
+        // 169 review finding closure: the loop must not keep a detached
+        // selection copy. Structural guard — the production body moves ONLY
+        // `model.approval_selected`; a loop-local `approval_selection`
+        // binding would move the internal row invisibly while the pane's
+        // marker stayed on Yes (the shipped symptom: up/down looked dead
+        // and Enter answered an unseen row).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            std::fs::read_to_string(root.join("src/interactive.rs")).expect("source readable");
+        let production = source
+            .find("mod tests {")
+            .map_or(source.as_str(), |pos| &source[..pos]);
+        assert!(
+            !production.contains("approval_selection"),
+            "no detached selection state may exist: the render source model.approval_selected is the single row state"
+        );
+        let syncs = production
+            .matches("approval_step(model.approval_selected")
+            .count();
+        assert!(
+            syncs == 2,
+            "both decision points (idle + mid-turn) must move the render source, found {syncs}"
+        );
+        let confirms = production
+            .matches("approval_confirmed(model.approval_selected)")
+            .count();
+        assert!(
+            confirms == 2,
+            "both Confirm arms must read the render source, found {confirms}"
+        );
+        // A fresh ask resets the row so every dialog opens on Yes.
+        assert!(
+            production.contains("model.approval_selected = 0;"),
+            "dialog-open resets the highlight to Yes"
+        );
     }
 
     #[test]
