@@ -555,6 +555,13 @@ pub struct ToolCallOutcome {
     /// Inline text, or `file://` preview path when spilled.
     pub reference: shadow_protocol::ToolResultRef,
     pub budget_kind: String,
+    /// The call was refused by the permission approval gate (contract 153):
+    /// the tool failed with [`ToolError::PermissionRequired`] and never ran.
+    /// Structured — not inferred from `ok == false` — so an executed-but-
+    /// failed call (non-zero exit, timeout, tool error) is never
+    /// misreported as an approval denial when the ask decision is
+    /// backfilled.
+    pub refused_by_gate: bool,
     /// The character count of the result text, captured at materialize time.
     /// In-memory only — never serialized — so the aggregate budget meters a
     /// spilled result from memory instead of re-reading the spill file

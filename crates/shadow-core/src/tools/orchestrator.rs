@@ -102,6 +102,7 @@ impl ToolOrchestrator {
                         )),
                         budget_kind: "error".to_owned(),
                         result_chars: None,
+                        refused_by_gate: false,
                     });
                 }
                 Some(tool) => resolved.push((call, tool)),
@@ -220,6 +221,7 @@ fn panicked_outcome(call_id: String) -> ToolCallOutcome {
         reference: ToolResultRef::Inline("tool panicked".to_owned()),
         budget_kind: "error".to_owned(),
         result_chars: None,
+        refused_by_gate: false,
     }
 }
 
@@ -274,6 +276,7 @@ async fn run_one(
                 reference: ToolResultRef::Inline("tool timed out".to_owned()),
                 budget_kind: "error".to_owned(),
                 result_chars: None,
+                refused_by_gate: false,
             },
         }
     };
@@ -324,6 +327,7 @@ fn finish_outcome(
                         reference,
                         budget_kind,
                         result_chars: Some(result_chars),
+                        refused_by_gate: false,
                     }
                 }
                 Err(e) => ToolCallOutcome {
@@ -332,6 +336,7 @@ fn finish_outcome(
                     reference: ToolResultRef::Inline(format!("spill failed: {e}")),
                     budget_kind: "error".to_owned(),
                     result_chars: None,
+                    refused_by_gate: false,
                 },
             }
         }
@@ -349,6 +354,10 @@ fn finish_outcome(
             ToolCallOutcome {
                 call_id: call_id.to_owned(),
                 ok: false,
+                refused_by_gate: matches!(
+                    error,
+                    crate::tools::ToolError::PermissionRequired { .. }
+                ),
                 reference: ToolResultRef::Inline(text),
                 budget_kind: "error".to_owned(),
                 result_chars: None,
@@ -922,6 +931,7 @@ mod tests {
             reference,
             budget_kind: "spilled".to_owned(),
             result_chars: Some(text.chars().count()),
+            refused_by_gate: false,
         };
         // A 30K cap is under the ~50K spill: the carried count meters the
         // spill from memory (the encoded path no longer needs decoding) and
@@ -948,6 +958,7 @@ mod tests {
             reference: ToolResultRef::Inline(text.clone()),
             budget_kind: "inline".to_owned(),
             result_chars: Some(text.chars().count()),
+            refused_by_gate: false,
         };
         let reference = crate::tools::materialize_result_limited(&spill, "sp", &text, 99)
             .expect("spills at 99 chars");
@@ -958,6 +969,7 @@ mod tests {
             reference,
             budget_kind: "spilled".to_owned(),
             result_chars: Some(text.chars().count()),
+            refused_by_gate: false,
         };
         // 150 chars is under 100 (char meter) but over 300 bytes (byte meter):
         // neither may degrade on its own.
@@ -1422,6 +1434,7 @@ mod tests {
             reference,
             budget_kind: "spilled".to_owned(),
             result_chars: Some(big.chars().count()),
+            refused_by_gate: false,
         };
         // A 10K cap is far under the ~50K spill: the carried count meters the
         // spill even though its file is already gone (contract 068).

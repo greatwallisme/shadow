@@ -111,29 +111,33 @@ TUI 呈现审批框并接受 y/n/esc 裁决、SDK/run/headless 路径以策略�
 
 ### Rule: approval-dialog — TUI 审批框
 
+（169 二轮将弹窗真源改为 gate park 驱动：审批视图由 park 临界区发出的
+Opened 信号驱动，事件流降级纯审计；本规则三场景的选择器随该重构对齐
+169 落地测试族，被测行为承诺不变。）
+
 场景: 审批框实时可见（critical）
   标签: critical
   测试:
-    过滤: test_approval_dialog_visible_during_turn
+    过滤: test_approval_view_renders_from_park_signal_injection
     层级: 集成
-  假设 回合进行中一个 Ask 判定触发（149 总线已接入）
+  假设 回合进行中一个 Ask 判定触发（169 gate park 发出 Opened 信号）
   当 读取渲染模型
   那么 审批框呈现工具名与待审批命令文本且回合未终局
 
-场景: y/n/esc 裁决键位
+场景: 裁决键位驱动门裁决
   测试:
-    过滤: test_dialog_keys_resolve_gate
+    过滤: test_approval_view_selection_highlight
     层级: 集成
   假设 审批框呈现中
   当 分别以 y 与 n 与 Esc 触发
   那么 三者分别裁决 allow 与 deny 与 deny 且框消失
 
-场景: Ctrl-C 维持中断不裁决
+场景: Ctrl-C 只取消此请求不裁决回合
   测试:
-    过滤: test_ctrl_c_interrupts_not_resolves
+    过滤: test_ctrl_c_cancels_request_not_turn
     层级: 集成
   当 审批框呈现中用户以 Ctrl-C 中断
-  那么 回合走中断路径（门由取消收场为 deny）而非被当作裁决键
+  那么 该审批请求以 deny 收场且回合继续（非整体中断退出）
 
 ### Rule: ask-headless-default — headless 缺省 Deny
 

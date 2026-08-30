@@ -1893,8 +1893,14 @@ impl AgentLoop {
     /// Executes collected tool calls and backfills `tool_call` / `tool_result`
     /// events plus the tool messages for the next provider request.
     /// Decision backfill (contract 153): an ask-gated call resolves to
-    /// Granted when it ran, Denied when it was refused. The event names the
-    /// tool that actually asked (bash / ssh — contract 169).
+    /// Granted when it ran, Denied when it was refused. Refusal is the
+    /// structured `refused_by_gate` flag (the tool failed with
+    /// `PermissionRequired` and never ran) — an executed-but-failed call
+    /// (non-zero exit, timeout) stays Granted: its failure is already
+    /// recorded by the `tool_result` event with the real output, and a
+    /// false "denied by approval" here both mislabels the audit trail and
+    /// blames the operator for a command failure they approved (the field
+    /// report behind contract 169's follow-up).
     async fn backfill_ask_decision(
         &self,
         asked_calls: &std::collections::HashSet<(String, String)>,
@@ -1905,16 +1911,16 @@ impl AgentLoop {
         let Some((_, tool)) = asked_calls.iter().find(|(id, _)| *id == outcome.call_id) else {
             return;
         };
-        let decision = if outcome.ok {
-            EventKind::PermissionGranted {
-                permission_kind: "shell".to_owned(),
-                tool: tool.clone(),
-            }
-        } else {
+        let decision = if outcome.refused_by_gate {
             EventKind::PermissionDenied {
                 permission_kind: "shell".to_owned(),
                 tool: tool.clone(),
                 reason: "denied by approval".to_owned(),
+            }
+        } else {
+            EventKind::PermissionGranted {
+                permission_kind: "shell".to_owned(),
+                tool: tool.clone(),
             }
         };
         self.emit_event(
@@ -7881,6 +7887,126 @@ mod tests {
         );
         let back: Event = serde_json::from_str(&json).expect("roundtrips");
         assert_eq!(back.kind, event.kind);
+    }
+
+    /// Drives one ask-gated bash call through a full turn with an
+    /// operator-approving gate, returning (backfill decision kind, tool
+    /// result ok). The command text is per-case so each arm is independent.
+    async fn run_ask_backfill_case(
+        command: &'static str,
+    ) -> (Option<EventKind>, Option<bool>, Vec<Event>) {
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "c-bf".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": command }),
+                }],
+                vec![text_chunk("after")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Allow)));
+        let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
+        let events = loop_.run_turn().await.expect("turn completes");
+        let decision = events.iter().find_map(|e| match &e.kind {
+            EventKind::PermissionGranted { .. } | EventKind::PermissionDenied { .. } => {
+                Some(e.kind.clone())
+            }
+            _ => None,
+        });
+        let result_ok = events.iter().find_map(|e| match &e.kind {
+            EventKind::ToolResult { ok, .. } => Some(*ok),
+            _ => None,
+        });
+        (decision, result_ok, events)
+    }
+
+    #[tokio::test]
+    async fn test_ask_backfill_failure_is_never_an_approval_denial() {
+        // Contract 169 follow-up (the field report's "我明明按的是 y"):
+        // an APPROVED command that then fails (non-zero exit) must not be
+        // backfilled as "denied by approval". The old backfill inferred the
+        // operator's decision from `outcome.ok` — every executed-but-failed
+        // call forged a denial the operator never made. The failure stays
+        // recorded where it belongs: the tool_result event with the real
+        // output (ok == false).
+        let (decision, result_ok, _events) = run_ask_backfill_case("exit 3").await;
+        assert_eq!(
+            result_ok,
+            Some(false),
+            "the executed-but-failed call keeps its failure tool_result"
+        );
+        assert!(
+            matches!(decision, Some(EventKind::PermissionGranted { .. })),
+            "an approved-then-failed call backfills Granted, got {decision:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ask_backfill_real_deny_still_denied() {
+        // The genuine refusal arm: a gate that resolves Deny fails the tool
+        // with PermissionRequired (refused_by_gate == true) and the backfill
+        // still records PermissionDenied (contract 153 semantics kept).
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "c-bf".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "rm -rf /tmp/ask-deny-probe" }),
+                }],
+                vec![text_chunk("after")],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.permission = Some(Arc::new(crate::tools::PolicyGate::new(
+            shadow_execpolicy::PermissionModel::default(),
+        )));
+        context.approval = Some(Arc::new(FixedGate(crate::tools::Approval::Deny)));
+        let mut loop_ = AgentLoop::new(provider, registry, Arc::new(context));
+        let events = loop_.run_turn().await.expect("turn completes");
+        // The in-tool refusal emits its own denied event at the decision
+        // moment; the backfill must not double it, and must not flip it to
+        // granted either.
+        let denied = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::PermissionDenied { .. }))
+            .count();
+        assert_eq!(denied, 1, "exactly one denial for a refused ask");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionGranted { .. })),
+            "a refused ask never backfills Granted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ask_backfill_success_stays_granted() {
+        // The regression guard for the honest path: approve + success keeps
+        // Granted with no denial anywhere (contract 153 / 169).
+        let (decision, result_ok, events) =
+            run_ask_backfill_case("rm -rf /tmp/ask-bf-success-probe").await;
+        assert_eq!(result_ok, Some(true), "the approved command ran");
+        assert!(
+            matches!(decision, Some(EventKind::PermissionGranted { .. })),
+            "an approved successful call backfills Granted, got {decision:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::PermissionDenied { .. })),
+            "no denial event on the happy path"
+        );
     }
 
     #[tokio::test]
