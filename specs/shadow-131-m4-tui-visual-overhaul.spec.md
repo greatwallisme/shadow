@@ -63,7 +63,9 @@ TUI（pi、claude-code、codex）观感差距大。
   纯函数、按 header 决策的分级时长格式输出（`45s` / `2m 5s` / `1h 2m 3s`）、
   elapsed > 默认工具期限(30s) 变黄（网络中断/卡死可感知，配既有 run/tool 期限兜底）。
 - **权限等待高亮**：`PermissionRequest` → activity=waiting（footer/输入区高亮「正在等待批准」，非阻塞）。
-- **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, 内容限宽居中) / 标准(80-119,
+- **响应式（对齐 §6.8 终端矩阵 + codex footer 智能降级）**：宽度档位 宽(≥120, **内容区全宽渲染，不
+  限宽不居中**——2026-08-31 修订：原「内容限宽 100 居中」在 200+ 列终端两侧各空 ~55 列（shadow9.png），
+  codex/claude-code 亦无内容限宽先例；footer 档位降级不变) / 标准(80-119,
   全量) / 窄(40-79, 丢 cache→↓→branch, 保 ctx%+model+turn) / 极窄(<40, 仅 model·ctx%)；`CHROME_ROWS` 固定
   4 改按高度动态（极矮<8 隐藏工具区/输入区）；SIGWINCH 重排**不丢内容**（scroll 在新宽度 wrapped-height
   上重建 clamp、follow 姿态保持，071 缓存按(宽,高)失效已就绪）；0 宽/0 高不 panic。
@@ -266,6 +268,12 @@ TUI（pi、claude-code、codex）观感差距大。
   测试: test_render_all_widths_no_panic
   当 120/80/60/30/极窄各渲染含消息+工具+通知的 Model
   那么 全部不 panic 且每帧含 model 与 ctx%
+
+场景: 宽屏内容区全宽渲染
+  测试: test_render_wide_screen_full_width_content
+  当 在 ≥120 列（如 211 列）终端渲染含 markdown 消息的 Model
+  那么 内容行铺满整帧宽度（首列即内容起始列，无居中 inset 留白），折行按整帧宽计，
+      model.content_width == 帧宽（滚动界与渲染同一面积）
 
 ### Rule: resize-keep — SIGWINCH 重排不丢内容
 场景: 跨尺寸滚动保持

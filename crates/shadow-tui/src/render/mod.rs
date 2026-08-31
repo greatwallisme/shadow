@@ -1605,11 +1605,11 @@ pub struct Renderer {
     color_mode: ColorMode,
 }
 
-/// The wide-screen breakpoint: beyond it the content pane is width-capped
-/// and centered for comfortable reading (contract 131 responsive).
-const WIDE_BREAKPOINT: u16 = 120;
-/// The centered content width used on wide screens.
-const WIDE_CONTENT_WIDTH: u16 = 100;
+/// The content pane always renders full width — the earlier wide-screen
+/// cap-and-center design (120+ → 100 columns, centered) left viewport-wide
+/// blank gutters on 200+-column terminals (shadow9.png); no reference
+/// harness (codex / claude-code) caps content width either.
+///
 /// Standard breakpoint: full stats below it, progressive drops below 80/40.
 const STANDARD_BREAKPOINT: u16 = 80;
 const NARROW_BREAKPOINT: u16 = 40;
@@ -1806,10 +1806,6 @@ impl Renderer {
 
     /// Draws one frame: header, separator, timeline content, tool cards,
     /// input line, help overlay (when open) and the stats footer.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per frame region keeps the pane-dimension single-source (width/height handed to the model here) verifiable in one place; splitting draw would scatter the layout contract"
-    )]
     pub fn draw(&self, frame: &mut Frame, model: &mut Model) {
         let area = frame.area();
         // Flush buffered text deltas (in index order) before rendering so the
@@ -1817,18 +1813,14 @@ impl Renderer {
         model.flush_text();
         // The renderer owns the pane dimensions the scroll bound needs: the
         // wrapped scroll clamp and auto-follow depend on the real width/height
-        // (contract 052). WIDTH: the pane the content actually wraps in — the
-        // capped 100 on wide screens, the frame width otherwise. Measuring at
-        // the full frame on a wide screen undercounted the wrap rows and the
-        // answer tail fell below the fold again (the field screenshot's
-        // folded grid + missing tail). HEIGHT is patched below, once the
-        // layout knows the content pane's real rows (the same single-source
-        // discipline; the frame-height bug froze answers mid-way before).
-        model.content_width = if area.width >= WIDE_BREAKPOINT {
-            WIDE_CONTENT_WIDTH
-        } else {
-            area.width
-        };
+        // (contract 052). WIDTH: the content pane is the full frame width on
+        // every screen — the earlier wide-screen cap (100, centered) left
+        // viewport-wide blank gutters on 200+-column terminals (shadow9.png)
+        // and no reference harness (codex / claude-code) caps content width.
+        // HEIGHT is patched below, once the layout knows the content pane's
+        // real rows (the same single-source discipline; the frame-height bug
+        // froze answers mid-way before).
+        model.content_width = area.width;
 
         let help_height = if model.help {
             u16::try_from(HELP_ROWS.len()).unwrap_or(0)
@@ -1890,18 +1882,12 @@ impl Renderer {
         // layout's verdict, not the frame's (the fix for the undercounted
         // max_scroll above).
         model.content_height = content.height;
-        // Wide screens: cap and center the content width for comfortable
-        // reading (contract 131).
-        let content_area = if area.width >= WIDE_BREAKPOINT {
-            let inset = (area.width - WIDE_CONTENT_WIDTH) / 2;
-            ratatui::layout::Rect {
-                x: area.x + inset,
-                width: WIDE_CONTENT_WIDTH,
-                ..content
-            }
-        } else {
-            content
-        };
+        // The content pane is the full frame width everywhere: render, wrap
+        // measurement and the scroll bound all share this one area (the
+        // single-source discipline behind the blank-tail fixes). The earlier
+        // centered cap rendered into an inset rect — that inset is gone with
+        // the cap, so `content` is the one area again.
+        let content_area = content;
         // The bound is the render's own measurement, seeded every frame:
         // whatever the renderer would draw, the clamp counts — one source,
         // no per-arm estimator to drift (blank-tail defect class removed).
@@ -1916,13 +1902,9 @@ impl Renderer {
             sep,
         );
         let paragraph = self.content_paragraph(model, content_area);
-        // Render into the SAME inset area the wrap width was derived from:
-        // Paragraph takes its wrap width from the render rect, so rendering
-        // into the full `content` on wide screens wrapped at 133 while the
-        // scroll bound measured at 100 — the bound overshot ~25% and the
-        // view scrolled past the content end into blank rows (and the
-        // bottom-pane grid straddled the fold). One area, one width, both
-        // sides.
+        // Render into the SAME area the wrap width was derived from:
+        // Paragraph takes its wrap width from the render rect. One area, one
+        // width, both sides.
         frame.render_widget(paragraph, content_area);
         // The input band rules render with the input's presence (contract 131
         // revision): a full-width solid line above and below the editor.
@@ -4813,6 +4795,33 @@ mod tests {
             assert!(joined.contains("deepseek"), "model visible at {width} cols");
             assert!(joined.contains("ctx 50%"), "ctx% visible at {width} cols");
         }
+    }
+
+    #[test]
+    fn test_render_wide_screen_full_width_content() {
+        // Contract 131 (2026-08-31 revision): on a wide screen the content
+        // pane renders FULL frame width — no 100-column cap, no centering
+        // inset (the earlier cap left ~55 blank columns per side on a
+        // 211-column terminal, shadow9.png). A long wrapped line starts at
+        // column 0 and the scroll bound measures at the frame width.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        // One long line: at 140 columns it wraps; if a centering inset were
+        // still applied the first rendered column would be indented, not 0.
+        model.apply(text_delta(0, &"x".repeat(300)));
+        model.flush_text();
+        let lines = render_lines(&mut model, 140, 12);
+        let content_rows = &lines[2..lines.len() - 5.min(lines.len())];
+        let first_content = content_rows
+            .iter()
+            .find(|row| row.contains('x'))
+            .expect("content row renders");
+        assert!(
+            first_content.starts_with('x'),
+            "content starts at column 0 on a wide screen: {first_content:?}"
+        );
+        // The bound's width is the frame width (single-source measurement).
+        assert_eq!(model.content_width, 140);
     }
 
     #[test]

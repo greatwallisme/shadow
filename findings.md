@@ -460,10 +460,11 @@ zz_probe 保留为回归测试。）
 serde〕。待办中。）
 
 
-## TUI 
+## TUI
+- 不要跟一个坐井观天的癞蛤蟆一样 
 - 没有对代码进行渲染，显示效果奇差无比。详见 @shadow5.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
 - 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
-- 不要跟一个坐井观天的癞蛤蟆一样
+- 状态栏 ctx 信息更新不及时，目前都是在每一轮结束时才更新ctx信息
 
 ## shadow的相关配置、记忆文件位置不合理
 - 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
@@ -471,6 +472,10 @@ serde〕。待办中。）
 - <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
 - shadow的用户级AGENS.md需要在哪里配置？
 
+## shadow.toml 中permission配置
+配置`[permissions]\nmode = "allow"`后，不生效，仍旧会频繁向用户提出许可请求 
+
+## Tool中的Read工具是否支持读取图片，当配置的模型是多模态模型的模型时claude code和codex都可以通过read工具读取图片
 
 ### 2026-08-31 宽屏维补全（01a05644/shadow7.png：表格框线错乱 + 尾部仍截断）
 
@@ -519,3 +524,35 @@ capture-pane 抓取真实屏幕、循环注入 y 处理 ask；配合 stderr 临�
 （验证：tmux 实机 turn 全程——表格对齐、无空白带、answer tail 在视口；
 workspace 1735 passed 零失败；clippy 零警告；fmt 通过；lifecycle
 131=31:31、140=4:4、167=3:3 零 skip。临时插桩已移除。）
+
+
+### 2026-08-31 宽屏居中留白根治（shadow9.png：两侧各 ~55 列空白——131 宽屏设计原地修订）
+
+fdcc853 后用户在 **211 列超宽终端**复测：上轮症状已消，但内容区两侧大片
+空白，输入栏/状态栏通栏不受影响。根因=131 原设计「宽(≥120, 内容限宽
+100 居中)」在制定时对照 120–140 列终端（两侧仅 10~20 列）；211 列下
+inset=(211-100)/2≈55 列，固定 100 帽放大成视口级留白（shadow9.png）。
+核对参考实现：codex `usable_content_width` 只减前缀保留列、全文用满终
+端宽；claude-code 亦无内容限宽——限宽居中是 131 自创设计而非业界形态。
+
+- 处置（用户 AskUserQuestion 定夺：全宽渲染）：删除 WIDE_BREAKPOINT /
+  WIDE_CONTENT_WIDTH 两常量与 draw 的 inset 分支，content_area=content
+  单一面积；content_width==帧宽，测量/渲染/滚动界同面积纪律不变；footer
+  档位降级（STANDARD/NARROW 断点）不变。131 合约已定决策段+BDD 场景
+  原地修订（新增 test_render_wide_screen_full_width_content 场景）。
+- 附带：draw 缩短后 #[expect(too_many_lines)] 失效产生 unfulfilled
+  warning，按「不放宽只移除」处理（attribute 已不再需要）。
+- 方法论：worry=131 场景此前只在 ≤160 列探针验证过；「复现形状≠生产形
+  状」再次升级为「设计时终端尺寸≠用户实际终端尺寸」——宽屏类设计必须
+  在 200+ 列档位复验。
+- 附记（范围外独立缺陷，不混入本修复）：`test_hook_bare_name_resolves_
+  via_seeded_path` 在 workspace 全量并发跑时偶发 ETXTBSY（os error 26）
+  ——tests.rs:1004 临时目录按 PID 命名、write_dummy_hook 写后即 exec，
+  重负载下与前轮残留进程 exec 同一脚本路径碰撞（/tmp 遗留 Aug17/23 目录
+  即清理未达证据）；单独复跑 5 次全过。待后续以「写后 exec 改临时唯一文
+  件名」类级修复。
+
+（验证：tmux 实机 211x42 真会话 turn 全程——内容首列=0、长行折行
+204/211 格、无居中留白、answer tail 可见、hit 96% 正常收尾；workspace
+1736 passed 零失败；clippy --workspace --all-targets 零警告；fmt 通过；
+lifecycle --code . 131=32:32 零 skip。）
