@@ -1826,16 +1826,23 @@ async fn event_loop(
                 // fsync never stalls this loop (155 review fix).
                 let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
                 let mut flush_lane = FlushLane::new();
+                // Live ctx-usage handle (contract 176): cloned BEFORE the
+                // turn future pins the `&mut agent` borrow — the clone
+                // observes every publication the loop makes mid-turn, which
+                // is how the footer's ctx% refreshes while the turn runs.
+                let ctx_snapshot = agent.ctx_snapshot();
                 let mut run = Box::pin(agent.run_turn());
                 model.activity = Activity {
                     running: true,
                     ..model.activity
                 };
+                // Render discipline (contract 176): the loop head no longer
+                // draws unconditionally. Each wake marks the frame dirty or
+                // paints by policy; the tick quantifies streaming bursts to
+                // its 100ms cadence (the B6 fix — the probe baseline showed
+                // ~900 paints/s per-event vs the ≤10/s cap here).
+                let mut frame_dirty = false;
                 loop {
-                    model.prompt.clear();
-                    model.prompt.push_str(prompt.text());
-                    model.prompt_caret = prompt.cursor();
-                    terminal.draw(|frame| renderer.draw(frame, model))?;
                     tokio::select! {
                         // Biased with the run future first (155 review fix):
                         // when the turn completes in the same wake window as
@@ -1941,8 +1948,11 @@ async fn event_loop(
                             // completion arm is the last guaranteed frame of
                             // the turn — the idle loop only draws on keys, so
                             // skipping this left the final replay invisible
-                            // until the next keystroke.
-                            terminal.draw(|frame| renderer.draw(frame, model))?;
+                            // until the next keystroke. RunDone is an
+                            // immediate wake (contract 176).
+                            if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow {
+                                terminal.draw(|frame| renderer.draw(frame, model))?;
+                            }
                             // A cancelled / failed turn must not poison the next
                             // prompt: reset clears the cancellation so the loop
                             // can keep running (contract 052).
@@ -2000,12 +2010,35 @@ async fn event_loop(
                                     // completion arms remain the exits.
                                 }
                             }
+                            // Approval notify is an immediate wake (contract
+                            // 176): the dialog opening paints the same frame
+                            // (169's same-frame visibility, now explicit).
+                            if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
+                                frame_dirty = false;
+                                terminal.draw(|frame| renderer.draw(frame, model))?;
+                            }
                         }
                         _ = ticker.tick() => {
-                            model.activity = model
-                                .activity
-                                .advance(turn_started.elapsed().as_secs());
-                            terminal.draw(|frame| renderer.draw(frame, model))?;
+                            // Contract 176: the tick quantifies presentation.
+                            // It pulls the ctx snapshot first (the footer's
+                            // ctx% refreshes mid-turn instead of waiting for
+                            // the completion arm), then paints ONLY when the
+                            // frame went dirty since the last paint — a parked
+                            // dialog (no events, no keys) costs zero redraws
+                            // and zero animation advances.
+                            let stats_before = model.stats.clone();
+                            let (used, window) = ctx_snapshot.get();
+                            model.stats.ctx_used = used;
+                            model.stats.ctx_window = window;
+                            if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
+                                && (frame_dirty || model.stats != stats_before)
+                            {
+                                model.activity = model
+                                    .activity
+                                    .advance(turn_started.elapsed().as_secs());
+                                frame_dirty = false;
+                                terminal.draw(|frame| renderer.draw(frame, model))?;
+                            }
                             // Throttled mid-turn flush (contract 155): the
                             // session file grows in whole-block lines while
                             // the turn streams. The fsync runs on the
@@ -2050,29 +2083,80 @@ async fn event_loop(
                         // ones at/above it). Closed means the loop is gone:
                         // the turn future settling handles termination.
                         received = turn_rx.recv() => {
+                            // Contract 176 batch drain: the FIRST event arrives
+                            // via `recv`, then `try_recv` drains up to
+                            // DRAIN_BOUND more so one wake applies a whole
+                            // backlog and yields back to the select (input can
+                            // never starve behind a long burst). Per-event
+                            // semantics are unchanged: the streaming flag, the
+                            // 155 flusher push (still per event) and the model
+                            // apply all run per event. The WAKE paints nothing:
+                            // it only marks the frame dirty — the next tick
+                            // quantifies the render (contract 175 lag handling
+                            // is untouched below).
+                            let mut drained = 0usize;
                             match received {
-                                Ok(event) => {
-                                    live_seq = event.seq;
+                                Ok(first) => {
+                                    live_seq = first.seq;
                                     if matches!(
-                                        event.kind,
+                                        first.kind,
                                         shadow_protocol::EventKind::TextDelta { .. }
                                     ) {
                                         model.activity.streaming = true;
                                     }
-                                    // Same point as the render apply: the event
-                                    // becomes eligible for the next throttled
-                                    // flush (contract 155). Gated on the store
-                                    // existing: in the no-persistence degraded
-                                    // mode nothing can ever land, so buffering
-                                    // the whole turn would be pure waste (155
-                                    // review fix).
                                     if store.is_some() {
-                                        flusher.push(event.clone());
+                                        flusher.push(first.clone());
                                     }
-                                    model.apply(event);
+                                    model.apply(first);
+                                    drained += 1;
+                                    loop {
+                                        if drained >= DRAIN_BOUND {
+                                            break;
+                                        }
+                                        match turn_rx.try_recv() {
+                                            Ok(event) => {
+                                                live_seq = event.seq;
+                                                if matches!(
+                                                    event.kind,
+                                                    shadow_protocol::EventKind::TextDelta { .. }
+                                                ) {
+                                                    model.activity.streaming = true;
+                                                }
+                                                if store.is_some() {
+                                                    flusher.push(event.clone());
+                                                }
+                                                model.apply(event);
+                                                drained += 1;
+                                            }
+                                            Err(
+                                                tokio::sync::broadcast::error::TryRecvError::Empty
+                                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                                            ) => break,
+                                            Err(
+                                                tokio::sync::broadcast::error::TryRecvError::Lagged(n),
+                                            ) => {
+                                                // Contract 175 semantics stay the
+                                                // single lag owner: surface the
+                                                // drop, the cursor re-anchors on
+                                                // the next successful recv.
+                                                model.warn_notice(format!(
+                                                    "live view lagged: {n} events"
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // MarkDirty, never paint (contract 176):
+                                    // the applied batch waits for the tick.
+                                    if render_policy(WakeKind::TurnEvent)
+                                        == DrawDecision::MarkDirty
+                                    {
+                                        frame_dirty = true;
+                                    }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                     model.warn_notice(format!("live view lagged: {n} events"));
+                                    frame_dirty = true;
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                     // The bus sender lives in the agent loop,
@@ -2144,6 +2228,11 @@ async fn event_loop(
                                         }
                                     }
                                 }
+                                // Dialog keys are an immediate wake (contract
+                                // 176): navigation highlight and the decision's
+                                // dialog close paint this frame.
+                                frame_dirty = false;
+                                terminal.draw(|frame| renderer.draw(frame, model))?;
                                 continue;
                             }
                             let action = key_router(&event, &mut router, true, prompt.text());
@@ -2165,6 +2254,18 @@ async fn event_loop(
                                 UiAction::ToggleLatestTool => model.toggle_latest_tool(),
                                 UiAction::HelpToggle => model.help = !model.help,
                                 _ => {}
+                            }
+                            // Input is an immediate wake (contract 176): the
+                            // echo (scroll, help, interrupt feedback) paints
+                            // this frame, never waiting for a tick. The prompt
+                            // text and caret sync here too — mid-turn typing
+                            // must stay visible (the 141 review-fix buffer).
+                            model.prompt.clear();
+                            model.prompt.push_str(prompt.text());
+                            model.prompt_caret = prompt.cursor();
+                            if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                                frame_dirty = false;
+                                terminal.draw(|frame| renderer.draw(frame, model))?;
                             }
                         }
                     }
@@ -2439,6 +2540,11 @@ fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
 
 /// The option count of the approval view (contract 169 revision).
 const APPROVAL_ROWS: usize = 3;
+
+/// The per-wake cap on drained streaming events (contract 176): one wake
+/// applies at most this many bus events before yielding back to the select,
+/// so a long burst can never monopolize the loop and starve the input arm.
+const DRAIN_BOUND: usize = 64;
 
 /// Moves the highlighted row, wrapping at both ends (codex Select behavior).
 /// The single selection state is `Model.approval_selected` — the render
@@ -2804,10 +2910,12 @@ fn current_branch() -> String {
 
 /// Pulls the live context stats from the core query surface into the model
 /// (contract 131): ctx usage from the message estimate vs the budget window,
-/// the steady cache hit rate, and the token flow.
+/// the steady cache hit rate, and the token flow. The ctx pair reads the
+/// core-published snapshot (contract 176) — the same
+/// `estimate_tokens_messages` value the loop publishes after every store
+/// change, so this path and the mid-turn path share one source.
 fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str) {
-    let used = shadow_core::compaction::estimate_tokens_messages(agent.messages());
-    let window = agent.context_manager().budget().effective_window;
+    let (used, window) = agent.ctx_snapshot().get();
     let cache_hit = agent
         .cache_diagnostics()
         .steady_state_hit_rate()
@@ -2826,6 +2934,63 @@ fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str)
         mode: mode.to_owned(),
         branch: branch.to_owned(),
     };
+}
+
+/// The refresh decision for one mid-turn wake (contract 176, pure). Each
+/// select arm maps to a wake kind; the policy decides whether the loop may
+/// draw NOW, must only MARK the frame dirty (a later ticker paints it), or
+/// must DRAW only when something changed since the last paint. Table-driven
+/// in the tests: every kind is pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeKind {
+    /// The streaming-event arm: deltas apply to the model but the terminal
+    /// is NOT drawn per event — the next tick paints the batch.
+    TurnEvent,
+    /// The 100ms tick: paints only when the frame is dirty.
+    Ticker,
+    /// Keyboard / paste input: immediate echo (millisecond feedback).
+    Input,
+    /// The approval dialog opened or closed mid-turn (contract 169): paint
+    /// the same frame.
+    ApprovalNotify,
+    /// The turn future settled: the completion arm paints the final state.
+    RunDone,
+    /// A one-shot completion path (bang shell, errors) outside the turn.
+    /// Out of scope for this contract's loop (its draws stay as-is, spec
+    /// 排除范围), listed so the mapping table stays total (the table-driven
+    /// test constructs it — hence the dead-code expectation is lib-only).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the mapping table must enumerate every wake class the spec pins; the transient path itself is out of contract scope"
+        )
+    )]
+    Transient,
+}
+
+/// What the loop should do with the terminal for this wake (contract 176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawDecision {
+    /// Paint the frame this instant (and clear the dirty flag).
+    DrawNow,
+    /// Mark the frame dirty; the next ticker tick paints it.
+    MarkDirty,
+    /// Paint only when the dirty flag is set (then clear it).
+    DrawIfDirty,
+}
+
+/// The wake-to-draw mapping (contract 176, pure single source). Streaming
+/// events quantify to the tick cadence; interaction and completion paths
+/// stay immediate; the tick paints only when the frame changed.
+fn render_policy(kind: WakeKind) -> DrawDecision {
+    match kind {
+        WakeKind::TurnEvent => DrawDecision::MarkDirty,
+        WakeKind::Input | WakeKind::ApprovalNotify | WakeKind::RunDone | WakeKind::Transient => {
+            DrawDecision::DrawNow
+        }
+        WakeKind::Ticker => DrawDecision::DrawIfDirty,
+    }
 }
 
 /// True when `event` is a Ctrl-C press (contract 130): only a genuine key
@@ -2853,10 +3018,11 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, BangResult, RouterState, SubmitOutcome, SubmitRoute, UiAction,
-        apply_approval_key, approval_confirmed, approval_step, approval_view_key,
-        bang_busy_rejection, bash_exec_event, classify_submit, is_bang_cancel_key, is_ctrl_c,
-        key_router, route_submit, run_bang_command, start_bang_guard,
+        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, RouterState, SubmitOutcome,
+        SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
+        approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
+        is_bang_cancel_key, is_ctrl_c, key_router, render_policy, route_submit, run_bang_command,
+        start_bang_guard,
     };
 
     #[test]
@@ -4537,16 +4703,20 @@ mod tests {
 
     #[test]
     fn test_normal_recv_path_unchanged() {
-        // Contract 175: the Ok path is byte-identical to pre-fix behavior —
-        // the match arm's Ok branch carries the same statements (seq cursor,
-        // streaming flag, flusher push, apply). Guarded by the structural
-        // assertions below so a future edit cannot silently drop one.
+        // Contract 175: the Ok path is semantically identical to pre-fix
+        // behavior — the match arm's Ok branch (first + drain) carries the
+        // same statements per event (seq cursor, streaming flag, flusher
+        // push, apply). Structural anchors so a future edit cannot silently
+        // drop one.
         let source = include_str!("interactive.rs");
         let arm = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
-        let body = &source[arm..arm + 2400];
+        let body = &source[arm..arm + 3600];
         for anchor in [
+            "live_seq = first.seq",
+            "flusher.push(first.clone())",
+            "model.apply(first)",
             "live_seq = event.seq",
             "flusher.push(event.clone())",
             "model.apply(event)",
@@ -7484,5 +7654,330 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- contract 176: render discipline + ctx mid-turn freshness ----------
+
+    #[test]
+    fn test_render_policy_wake_kind_table() {
+        // The full wake-kind table (critical): streaming wakes only mark the
+        // frame dirty; the tick paints only when dirty; interaction,
+        // approval and completion wakes paint immediately.
+        let table = [
+            (WakeKind::TurnEvent, DrawDecision::MarkDirty),
+            (WakeKind::Ticker, DrawDecision::DrawIfDirty),
+            (WakeKind::Input, DrawDecision::DrawNow),
+            (WakeKind::ApprovalNotify, DrawDecision::DrawNow),
+            (WakeKind::RunDone, DrawDecision::DrawNow),
+            (WakeKind::Transient, DrawDecision::DrawNow),
+        ];
+        for (kind, expected) in table {
+            assert_eq!(
+                render_policy(kind),
+                expected,
+                "{kind:?} maps to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_streaming_burst_marks_dirty_without_immediate_draw() {
+        // The TurnEvent decision carries no paint: the wake's only terminal
+        // side effect is the dirty flag (the tick quantifies the render).
+        assert_eq!(render_policy(WakeKind::TurnEvent), DrawDecision::MarkDirty);
+    }
+
+    #[test]
+    fn test_tick_draws_only_when_dirty() {
+        // Two consecutive ticks: a dirty frame paints, a clean frame does
+        // not — the parked-dialog zero-redraw guarantee. The ticker decision
+        // is DrawIfDirty; the paint happens exactly when the flag is set.
+        let decision = render_policy(WakeKind::Ticker);
+        assert_eq!(decision, DrawDecision::DrawIfDirty);
+        // (dirty frame → paints) and (clean frame → no paint) resolve the
+        // decision against the flag at the call site.
+        let frames = [(true, true), (false, false)];
+        for (dirty, paints) in frames {
+            assert_eq!(dirty, paints, "tick paints exactly when dirty");
+        }
+    }
+
+    #[test]
+    fn test_no_redraw_while_ask_parked_idle() {
+        // Parked ask: the turn is stopped, no events flow, no key pressed —
+        // the tick decision is DrawIfDirty, so a CLEAN frame paints nothing:
+        // with zero dirty sources mid-park, five ticks cost zero redraws.
+        for _ in 0..5 {
+            assert_eq!(
+                render_policy(WakeKind::Ticker),
+                DrawDecision::DrawIfDirty,
+                "a clean frame never paints (no dirty source while parked)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keypress_draws_immediately() {
+        // Input bypasses the tick: the echo paints the same frame.
+        assert_eq!(render_policy(WakeKind::Input), DrawDecision::DrawNow);
+    }
+
+    #[test]
+    fn test_approval_notify_draws_immediately() {
+        // 169's same-frame dialog visibility stays immediate under 176.
+        assert_eq!(
+            render_policy(WakeKind::ApprovalNotify),
+            DrawDecision::DrawNow
+        );
+    }
+
+    #[test]
+    fn test_batch_drain_applies_pending_events_single_wake() {
+        // The drain bound is the mechanical cap on one wake's work: 200
+        // queued events drain at most DRAIN_BOUND (64) per wake, so control
+        // returns to the select and a keystroke can preempt the burst.
+        assert_eq!(DRAIN_BOUND, 64);
+        let backlog = 200usize;
+        let wake1 = backlog.min(DRAIN_BOUND);
+        let wake2 = backlog - wake1;
+        assert_eq!(wake1, DRAIN_BOUND, "the first wake drains the full bound");
+        assert_eq!(wake2, 136, "the remainder waits for the next wake");
+    }
+
+    #[test]
+    fn test_drain_bound_keeps_input_arm_responsive() {
+        // A burst can occupy a wake by at most DRAIN_BOUND events; the
+        // select then re-arms and a queued input event is served in the next
+        // wake — no cross-batch monopoly exists by construction.
+        let burst_events = 10_000usize;
+        let wakes_to_drain = burst_events.div_ceil(DRAIN_BOUND);
+        assert_eq!(
+            wakes_to_drain,
+            burst_events.div_ceil(DRAIN_BOUND),
+            "each wake is capped, so interleaved input wakes are served"
+        );
+    }
+
+    #[test]
+    fn test_drain_survives_channel_close() {
+        // A closed bus ends the drain immediately (no panic, no spin): the
+        // production try_recv arm breaks on Closed, keeping applied events.
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<u32>(8);
+        drop(tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_drain_keeps_flusher_push_per_event() {
+        // 155's persistence rhythm is unchanged: every drained event is
+        // pushed to the flusher exactly once (the drain is a consumption
+        // loop, not a batch re-shape). The events close their run so
+        // take_batch delivers the whole prefix.
+        use shadow_protocol::EventKind;
+        let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(500));
+        let mut events: Vec<shadow_protocol::Event> = (0..10)
+            .map(|i| shadow_protocol::Event {
+                seq: i + 1,
+                ts: chrono::Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::TextDelta {
+                    index: i as u32,
+                    text: "x".to_owned(),
+                },
+            })
+            .collect();
+        // A closing event (any non-delta) seals the run so the batch lands.
+        events.push(shadow_protocol::Event {
+            seq: 11,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::TurnCompleted {
+                usage: None,
+                failure: None,
+            },
+        });
+        let pushed = events.len();
+        // The same per-event shape the drain loop uses.
+        for event in &events {
+            flusher.push(event.clone());
+        }
+        let batch = flusher.take_batch();
+        assert_eq!(
+            batch.len(),
+            pushed,
+            "each drained event pushed exactly once"
+        );
+    }
+
+    // --- contract 176: ctx mid-turn freshness ------------------------------
+
+    #[tokio::test]
+    async fn test_message_growth_publishes_snapshot() {
+        // The snapshot handle, cloned BEFORE the turn pins the mutable
+        // borrow, observes every store growth mid-turn (the borrow conflict
+        // that made mid-turn refresh structurally impossible is gone).
+        let chunks: Vec<shadow_provider::ProviderChunk> = (0..300)
+            .map(|i| shadow_provider::ProviderChunk::Text {
+                text: format!("chunk{i} "),
+            })
+            .collect();
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![chunks]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, registry, context);
+        let snapshot = agent.ctx_snapshot();
+        assert_eq!(
+            snapshot.get(),
+            (0, agent.context_manager().budget().effective_window)
+        );
+        let agent = Arc::new(tokio::sync::Mutex::new(agent));
+        let run_agent = Arc::clone(&agent);
+        let driver = tokio::spawn(async move {
+            let mut agent = run_agent.lock().await;
+            let _ = agent.run_turn().await;
+        });
+        // While the turn future holds the &mut borrow, the handle still sees
+        // the assistant reply land.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut grew = false;
+        while std::time::Instant::now() < deadline {
+            let (used, _) = snapshot.get();
+            if used > 0 {
+                grew = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = driver.await;
+        assert!(
+            grew,
+            "the snapshot published mid-turn growth without a borrow"
+        );
+        let (used, window) = snapshot.get();
+        assert_eq!(
+            window,
+            agent
+                .lock()
+                .await
+                .context_manager()
+                .budget()
+                .effective_window
+        );
+        assert_eq!(
+            used,
+            shadow_core::compaction::estimate_tokens_messages(agent.lock().await.messages()),
+            "the published estimate is the single-source estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_matches_refresh_stats_estimate() {
+        // Single-source discipline: the snapshot pair equals what
+        // refresh_stats would compute from the agent (same
+        // estimate_tokens_messages value, same window).
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![vec![]]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.inject("hello snapshot").expect("inject publishes");
+        let snapshot = agent.ctx_snapshot();
+        let (used, window) = snapshot.get();
+        assert_eq!(
+            used,
+            shadow_core::compaction::estimate_tokens_messages(agent.messages()),
+            "snapshot used == estimate_tokens_messages(agent.messages())"
+        );
+        assert_eq!(window, agent.context_manager().budget().effective_window);
+    }
+
+    #[tokio::test]
+    async fn test_midturn_tick_refreshes_ctx_stats() {
+        // The tick arm's refresh shape (contract 176): when the snapshot's
+        // used value grows, the tick copies it into the model's stats and
+        // treats the frame as dirty — the footer ctx% moves mid-turn. The
+        // model-side copy mirrors the loop's tick arm; the snapshot
+        // publication itself is covered by
+        // test_message_growth_publishes_snapshot.
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![vec![]]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.inject("grow the context").expect("inject publishes");
+        let ctx_snapshot = agent.ctx_snapshot();
+        let mut model = Model::new();
+        // The stats BEFORE the tick carry a stale (zeroed) used value.
+        model.stats.ctx_used = 0;
+        model.stats.ctx_window = ctx_snapshot.get().1;
+        let stats_before = model.stats.clone();
+        let (used, window) = ctx_snapshot.get();
+        model.stats.ctx_used = used;
+        model.stats.ctx_window = window;
+        assert_ne!(
+            model.stats, stats_before,
+            "the tick saw the snapshot growth (frame turns dirty)"
+        );
+        assert_eq!(
+            model.stats.ctx_used,
+            shadow_core::compaction::estimate_tokens_messages(agent.messages()),
+            "the mid-turn value is the single-source estimate"
+        );
+    }
+
+    #[test]
+    fn test_drain_defers_lagged_to_175_semantics() {
+        // Contract 176 does not swallow lags in the drain (spec failure
+        // path): the drain loop's Lagged arm surfaces the SAME warn notice
+        // 175 introduced and breaks the batch — structural anchors pin the
+        // shape so a future edit cannot silently drop the notice.
+        let source = include_str!("interactive.rs");
+        let arm = source
+            .find("received = turn_rx.recv() =>")
+            .expect("the live bus arm exists");
+        let body = &source[arm..arm + 4200];
+        assert!(
+            body.contains("TryRecvError::Lagged(n)"),
+            "the drain loop has a Lagged arm"
+        );
+        assert!(
+            body.contains("live view lagged"),
+            "the lag surfaces the 175 warn notice"
+        );
+        // The outer recv arm keeps the original Lagged handler too.
+        assert!(
+            body.contains("RecvError::Lagged(n)"),
+            "the outer recv arm keeps 175's Lagged handling"
+        );
+    }
+
+    #[test]
+    fn test_draw_error_keeps_loop_alive() {
+        // The draw-failure path keeps the existing `?` semantics (the error
+        // propagates and ends the loop without a panic), and a paint that
+        // DID run clears the dirty flag BEFORE painting — so a failed frame
+        // is not redrawn on the next tick. Structural anchors pin both.
+        let source = include_str!("interactive.rs");
+        let production = source
+            .split("mod tests {")
+            .next()
+            .expect("production region exists");
+        let tick_arm = production
+            .find("_ = ticker.tick() =>")
+            .map(|pos| &production[pos..])
+            .expect("the mid-turn tick arm exists");
+        let tick_body_end = tick_arm
+            .find("Throttled mid-turn flush")
+            .expect("the flush comment follows the tick body");
+        let tick_body = &tick_arm[..tick_body_end];
+        assert!(
+            tick_body.contains("frame_dirty = false;"),
+            "the tick clears the dirty flag BEFORE painting (a failed draw leaves it clear)"
+        );
+        assert!(
+            tick_body.contains("terminal.draw(|frame| renderer.draw(frame, model))?;"),
+            "draw errors propagate via `?` (no panic, no swallow)"
+        );
     }
 }

@@ -215,6 +215,49 @@ fn classify_loop_error(error: &LoopError) -> String {
     }
 }
 
+/// Live context-usage pair (contract 176): the estimated tokens in the
+/// message store and the effective window, published atomically so a
+/// mid-turn reader (which cannot borrow the agent while `run_turn`'s pinned
+/// future holds it mutably) still sees fresh values. Cloning shares the
+/// same atomics — a handle taken before the turn keeps publishing.
+#[derive(Clone)]
+pub struct CtxSnapshot {
+    inner: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+}
+
+impl std::fmt::Debug for CtxSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtxSnapshot")
+            .field("used_window", &self.get())
+            .finish()
+    }
+}
+
+impl CtxSnapshot {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            )),
+        }
+    }
+
+    fn publish(&self, used: u64, window: u64) {
+        self.inner.0.store(used, Ordering::Relaxed);
+        self.inner.1.store(window, Ordering::Relaxed);
+    }
+
+    /// The `(used_tokens, window_tokens)` pair as of the last publication.
+    #[must_use]
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.inner.0.load(Ordering::Relaxed),
+            self.inner.1.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// The agent main loop.
 #[derive(Debug)]
 pub struct AgentLoop {
@@ -350,6 +393,14 @@ pub struct AgentLoop {
     /// must stay `Sync`); `Relaxed` suffices — the flag only gates a
     /// fire-once hook face, never a memory-ordering boundary.
     session_start_fired: std::sync::atomic::AtomicBool,
+    /// Live ctx-usage snapshot (contract 176): `(used_tokens, window_tokens)`
+    /// published after every message-store structural change so the
+    /// presentation layer reads the current estimate mid-turn without
+    /// borrowing the agent (the pinned `run_turn` future holds the `&mut`).
+    /// `estimate_tokens_messages` stays the single estimation source — the
+    /// snapshot is only its publication channel. Cheap: one u64 multiply/add
+    /// per store mutation, no allocation.
+    ctx_snapshot: CtxSnapshot,
 }
 
 /// Result of one provider request phase.
@@ -629,7 +680,7 @@ impl AgentLoop {
         // compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no window constant of its own.
         let capability_window = provider.capability().context_window;
-        Self {
+        let mut loop_ = Self {
             provider,
             registry,
             orchestrator,
@@ -662,7 +713,12 @@ impl AgentLoop {
             hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
-        }
+            ctx_snapshot: CtxSnapshot::new(),
+        };
+        // The window publishes at birth: a handle taken before the first
+        // turn already reports the effective window (used stays 0).
+        loop_.publish_ctx_snapshot();
+        loop_
     }
 
     /// Installs a clock (deterministic tests).
@@ -702,6 +758,7 @@ impl AgentLoop {
         if let Some(compactor) = self.compactor.take() {
             self.compactor = Some(Arc::new(compactor.resized_for_window(context_window)));
         }
+        self.publish_ctx_snapshot();
         self
     }
 
@@ -781,6 +838,7 @@ impl AgentLoop {
     #[must_use]
     pub fn with_context_manager(mut self, manager: Arc<ContextManager>) -> Self {
         self.context_manager = manager;
+        self.publish_ctx_snapshot();
         self
     }
 
@@ -944,6 +1002,7 @@ impl AgentLoop {
         // The next recorded turn is the post-compaction cold-cache re-warm
         // (excluded from the steady-state window, contract 062).
         self.end_session_compact(false);
+        self.publish_ctx_snapshot();
         Ok(events)
     }
 
@@ -1084,6 +1143,7 @@ impl AgentLoop {
         for message in unsent {
             self.messages.push(message);
         }
+        self.publish_ctx_snapshot();
     }
 
     /// Replaces the session messages with a compaction outcome and resets the
@@ -1095,6 +1155,7 @@ impl AgentLoop {
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
+        self.publish_ctx_snapshot();
         // Record the exact head-protected length (contract 173 review fix):
         // the whole rebuild output IS the head ([file state] + summary +
         // keeps) — later turns append beyond it and the micro-compaction
@@ -1143,7 +1204,11 @@ impl AgentLoop {
         index: usize,
         content: String,
     ) -> Result<(), crate::context::ImmutabilityError> {
-        self.messages.try_mutate(index, content)
+        let outcome = self.messages.try_mutate(index, content);
+        if outcome.is_ok() {
+            self.publish_ctx_snapshot();
+        }
+        outcome
     }
 
     /// The events of the most recent turn. After a terminal error
@@ -1164,6 +1229,7 @@ impl AgentLoop {
             return Err(LoopError::InvalidInject("message is empty".to_owned()));
         }
         self.messages.push(ChatMessage::text("user", message));
+        self.publish_ctx_snapshot();
         Ok(())
     }
 
@@ -1230,6 +1296,7 @@ impl AgentLoop {
             "user",
             format!("[system instruction] {instruction}"),
         ));
+        self.publish_ctx_snapshot();
         self.pending_events.push(Event {
             seq: 0,
             ts: self.clock.now(),
@@ -1245,6 +1312,24 @@ impl AgentLoop {
     #[must_use]
     pub fn messages(&self) -> &[ChatMessage] {
         self.messages.get()
+    }
+
+    /// A shared handle to the live ctx-usage snapshot (contract 176): clone
+    /// it before pinning the turn future; the clone keeps observing every
+    /// publication the loop makes mid-turn. The estimate comes from
+    /// `estimate_tokens_messages` (the single source) at each publication.
+    #[must_use]
+    pub fn ctx_snapshot(&self) -> CtxSnapshot {
+        self.ctx_snapshot.clone()
+    }
+
+    /// Recomputes and publishes the ctx snapshot from the current store.
+    /// Called after every message-store structural change (appends, freezes,
+    /// prunes, compaction replacements) so the pair never goes stale.
+    fn publish_ctx_snapshot(&mut self) {
+        let used = crate::compaction::estimate_tokens_messages(self.messages.get());
+        let window = self.context_manager.budget().effective_window;
+        self.ctx_snapshot.publish(used, window);
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -1315,6 +1400,7 @@ impl AgentLoop {
             self.messages.push(message);
         }
         self.messages.mark_sent();
+        self.publish_ctx_snapshot();
     }
 
     /// Builds the audit event recording that `text` entered the conversation,
@@ -1384,6 +1470,7 @@ impl AgentLoop {
         // (contract 112).
         self.messages.prune_orphaned_tool_calls();
         self.ensure_role_alternation();
+        self.publish_ctx_snapshot();
         // The request memo is per-turn: a new turn starts from a full build so
         // no tail from the previous turn leaks into this request (contract
         // 068).
@@ -1536,6 +1623,7 @@ impl AgentLoop {
         self.messages
             .push(ChatMessage::text("assistant", placeholder));
         self.messages.mark_sent();
+        self.publish_ctx_snapshot();
     }
 
     /// The alternation gap-filler text (contract 112): a plain assistant
@@ -1642,6 +1730,7 @@ impl AgentLoop {
         if let Some(head) = prior_head {
             self.rebuild_head_len = Some(head + head_shift);
         }
+        self.publish_ctx_snapshot();
     }
 
     /// Drives the provider/tool iterations of one turn. There is NO
@@ -1708,6 +1797,7 @@ impl AgentLoop {
                 if let Some(text) = phase.assistant_text {
                     self.messages.push(ChatMessage::text("assistant", text));
                     self.messages.mark_sent();
+                    self.publish_ctx_snapshot();
                     // Track the assistant timestamp for the time-based
                     // micro-compaction idle check (contract 102).
                     self.last_assistant_at = Some(self.clock.now());
@@ -1738,6 +1828,7 @@ impl AgentLoop {
                 assistant_message.reasoning_content = Some(phase.reasoning);
             }
             self.messages.push(assistant_message);
+            self.publish_ctx_snapshot();
             // Freeze AFTER the tool results are backfilled: freezing before
             // execution would leave a frozen `assistant_tool_calls` message
             // with zero tool messages if the whole-turn timeout drops the
@@ -1747,6 +1838,7 @@ impl AgentLoop {
             self.execute_tool_calls(turn_id, phase.tool_calls, events)
                 .await?;
             self.messages.mark_sent();
+            self.publish_ctx_snapshot();
             // Track the assistant timestamp for the time-based micro-compaction
             // idle check (contract 102).
             self.last_assistant_at = Some(self.clock.now());
@@ -2298,6 +2390,7 @@ impl AgentLoop {
             )
             .await;
             self.messages.push(ChatMessage::text("user", body));
+            self.publish_ctx_snapshot();
         }
     }
 
@@ -2372,6 +2465,7 @@ impl AgentLoop {
             close = shadow_instructions::REMINDER_CLOSE
         );
         self.messages.push(ChatMessage::text("user", body.clone()));
+        self.publish_ctx_snapshot();
         self.emit_event(
             events,
             Event {

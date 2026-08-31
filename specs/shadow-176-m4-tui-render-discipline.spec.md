@@ -20,14 +20,42 @@ estimate: 1d
 仍即时呈现。只动渲染调度，不动事件消费、持久化（155 的 flusher 节律不变）与渲染
 内容（renderer.draw 本体不变）。
 
+同合约顺带根治 ctx 时效（用户 findings「TUI」节：状态栏 ctx 信息每轮结束才更新；
+2026-08-31 由 177 展开卡取舍定夺「ctx 时效归 176」）：`refresh_stats` 需要 `&agent`
+读消息估算，而 mid-turn 的 `run` future 持有 `&mut agent`，ctx% 结构上无法中途刷新。
+修复 = core 在消息存储结构变更处发布免借用快照（Arc 原子对），CLI mid-turn 从快照
+读 ctx 占用并走 tick 类脏路径呈现；估算算法仍是 `estimate_tokens_messages` 单源，
+回合完成臂的全量 `refresh_stats`（cache_hit 等诊断面）语义不变。
+
 ## 已定决策
 
 - **实现先决条件（用户 2026-08-30 定夺）：归因探针基线先行落盘，未跑探针不得开始
-  实现**。探针形态：pty e2e 基建灌一条合成流式回合，量三态（空闲挂机 / 回合内静默 /
+  实现**。探针形态：pty e2e 基线灌一条合成流式回合，量三态（空闲挂机 / 回合内静默 /
   流式突发）的进程 CPU 与 draw 次数，现状基线记入 findings.md 后本合约才进入实现；
   实现完成后同法复测对照闭环。理由：B6 是「第一嫌疑」非已证因果（12% 从未 profile，
-  测量态未知），若探针显示空闲态也高 CPU 则 B6 无罪、本合约暂停转向真凶调查
+  测量态未知），若探针显示空闲态也高 CPU 则 B6 无罪、本合约暂停转向真凶调查。
+  **状态（2026-08-31）：基线已落盘 findings.md——release 实测空闲 1 tick/0 写调用
+  （空闲无罪，合约继续）、回合内静默 8 tick + 400 次写（ticker 无条件画实锤）、
+  流式突发 106 tick/4s + 3589 次写（≈900 画/s，每事件一画定罪；≈27% 单核与用户
+  12%+ 观感吻合）。先决条件已满足。**
 <!-- lint-ack: decision-coverage — 流程门禁（先决条件），非代码行为，无可绑定的机械场景；违反它表现为实现顺序错误，由评审与 findings 基线记录核查 -->
+- ctx 占用中途刷新的数据源 = core 发布的免借用快照：`AgentLoop` 持有
+  `Arc<AtomicU64>` 对（used_tokens, window_tokens），在消息存储每次结构变更后
+  （turn 起始 prune/交替修复、compaction、lazy 注入、todo 提醒、assistant 阶段
+  落盘、工具结果回填、失败占位）以 `estimate_tokens_messages` 现值 + budget 窗口
+  发布；估算算法仍是 `shadow_core::compaction::estimate_tokens_messages` 唯一单源
+  （快照只是它的发布通道，不引入第二套估算）。CLI 在 pin `run` 前克隆快照句柄，
+  mid-turn 从句柄读值，回合完成/空闲路径的 `refresh_stats` 同改从快照读
+  used/window（单一消费源），cache_hit 等诊断面仍在回合完成时全量刷新
+<!-- lint-ack: decision-coverage — 由消息增长发布快照场景覆盖 -->
+- ctx% 的 mid-turn 呈现节律 = tick 类：快照值变化置脏，由 ticker 量化呈现
+  （≤10 次/秒），不逐 delta 画 footer；键入/审批/完成等即时类不因本决策改变
+<!-- lint-ack: decision-coverage — 由中途 tick 刷新 stats 场景覆盖 -->
+- 流式期间 activity 动画（131 的 tick 职责：spinner 帧与 elapsed 秒标签）按 tick
+  频率继续呈现（≤10 次/秒，与现状同频非回归）；审批弹窗打开期间遵循「挂起期间
+  零重绘」场景——动画冻结（弹窗为模态，冻结可见可接受）
+<!-- lint-ack: decision-coverage — 由 ticker 脏时才画与挂起期间零重绘场景共同覆盖 -->
+
 - 渲染调度纯函数化（沿 key_router 先例）：`RenderPolicy` 决定每类唤醒是否立即重绘——
   `Ticker`（100ms tick）：仅脏时画（`DrawIfDirty`）；`TurnEvent`（流式事件批量排空
   后）：只标脏（`MarkDirty`）；`Input`（键入/粘贴/resize）/ `ApprovalNotify`（169
@@ -57,6 +85,8 @@ estimate: 1d
 ### 允许修改
 - crates/shadow-cli/src/interactive.rs（mid-turn 循环：turn_rx 臂批量排空 + 调度
   决策 + 循环头/ticker 臂 draw 改造 + RenderPolicy 纯函数及其表驱动测试）
+- crates/shadow-core/src/agent/mod.rs（ctx 快照句柄字段 + 发布点 + 只读访问器；
+  发布点只读消息存储与 budget，不改任何消息语义）
 - specs/shadow-176-m4-tui-render-discipline.spec.md（本合约）
 
 ### 禁止做
@@ -65,8 +95,12 @@ estimate: 1d
 - 不改 event bus 容量与消费顺序语义（Lagged 处理属 175，本合约不重复处理）
 <!-- lint-ack: precedence-fallback-coverage — 本合约无 precedence/fallback 链：该条是排除性禁令（175 的职责边界），非有序回退行为，无链可验 -->
 - 不改审批通知臂的即时性（169 已定 DrawNow 类，本合约只消费该类别）
-- 不动空闲循环与瞬态路径的 draw（无缺陷，避免范围蔓延）
+- 不动空闲循环与瞬态路径的 draw（无缺陷，避免范围蔓延；空闲循环的
+  refresh_stats 消费源改走快照属接线面非调度面，允许）
 - 不引入新依赖
+- 不在 shadow-protocol 增补事件词汇表：ctx 快照是进程内共享面，不是 wire
+  事件（回合边界外的 usage 真值仍只经 TurnUsage/TurnCompleted 事件，150
+  单源纪律不破）
 
 ## 完成条件
 
@@ -149,6 +183,35 @@ estimate: 1d
   假设 一批事件经排空路径
   当 逐个 apply
   那么 每事件恰好一次 flusher.push（155 节律不变）
+
+### Rule: ctx-snapshot — ctx 占用中途时效（用户 findings 转入）
+
+场景: 消息增长发布快照
+  测试:
+    过滤: test_message_growth_publishes_snapshot
+    层级: 单元
+  假设 一个 AgentLoop 快照句柄已被外部克隆
+  当 回合内 assistant 消息落盘（或 compaction/注入等任一存储变更点）后
+  那么 句柄可免借用读到新的 used/window（estimate_tokens_messages 现值），
+       且 mid-turn 持有 &mut agent 期间该读取不产生借用冲突
+
+场景: 中途 tick 刷新 stats
+  测试:
+    过滤: test_midturn_tick_refreshes_ctx_stats
+    层级: 单元
+  假设 mid-turn 循环持有快照句柄且快照 used 已增长
+  当 ticker 唤醒
+  那么 model.stats.ctx_used/window 从快照更新（估算值与 refresh_stats 同源）
+       且本次唤醒产生一次 draw（stats 变化即脏）
+
+场景: 快照估算与 refresh_stats 同源
+  测试:
+    过滤: test_snapshot_matches_refresh_stats_estimate
+    层级: 单元
+  假设 任一时刻
+  当 对比快照 used 与 estimate_tokens_messages(agent.messages())（回合外读）
+  那么 两者相等（快照不引入第二套估算）
+
 
 ### Rule: burst-rate — 突发期间重绘频率受控
 

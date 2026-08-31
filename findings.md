@@ -459,6 +459,67 @@ zz_probe 保留为回归测试。）
 真凶调查〔嫌疑：166 看门狗 300ms fstat 循环、reader 200ms poll、flusher
 serde〕。待办中。）
 
+### 2026-08-31 归因探针基线（176 实现先决条件，spec 排除范围条款）已落盘
+
+方法：`crates/shadow-cli/tests/zz_probe_176_baseline.rs`（一次性临时探针，
+两类跑完即删）——mock 网关第 1 请求挂起 finish（回合内静默态）、第 2 请求
+1200 个 delta 流（~500/s，流式突发态）；`script -qec` PTY 灌真 TUI，每态
+采样窗口内 /proc/<pid>/stat 的 utime+stime 增量与 /proc/<pid>/io 的
+syscw/write_bytes 增量（draw 体量的零开销代理，strace ptrace 会扭曲 CPU
+计量故不采用）。debug 与 release（01:35 新构建）各跑一轮：
+
+| 状态 | release CPU（4s/8s 窗口） | release 写调用 | 判读 |
+| --- | --- | --- | --- |
+| 空闲挂机 8s | 1 tick（≈0.1% 单核） | 0 | 空闲零渲染零唤醒，B6 空闲态无罪，176 不暂停 |
+| 回合内静默 8s | 8 tick（≈1% 单核） | 400 = 每 100ms tick 一画 | ticker 无条件 draw 实锤（弹窗挂起也画） |
+| 流式突发 4s | 106 tick（≈27% 单核） | 3589 ≈ 900 画/s | **每事件一画实锤**（1200 delta → ~3589 次写），12%+ 用户观感的真凶 |
+| debug 对照 | 突发 367 tick（≈92%） | 2469 | debug 放大 3.5 倍，同形状 |
+
+结论：B6（每事件全量 draw）定罪成立，与用户 12%+ 观感（release 27% 单核
+在多核总表上即 3~4%，交互卡顿感来自 900 次/s 的终端写放大）一致；空闲与
+回合静默态的健康度同时被证明（静默态的唯一开销 = ticker 每 100ms 无条件
+画，正是 176 要改的 DrawIfDirty）。同合约顺带根治 ctx 时效
+（findings「TUI」节第 4 条：refresh_stats 只在回合完成臂被调、mid-turn
+对 agent 的 &mut 借用使其结构上无法中途调用 → 需 core 发布免借用快照）。
+复测方法 = 同探针同窗口对照本表。
+
+### 2026-08-31 176 实现闭环：修复后复测对照 + ctx 时效根治
+
+**同探针同窗口复测（release）**：
+
+| 状态 | 修复前 | 修复后 | 变化 |
+| --- | --- | --- | --- |
+| 空闲挂机 8s | 1 tick / 0 写 | 0 tick / 0 写 | 持平（本就零渲染） |
+| 回合内静默 8s | 8 tick / 400 写 | 1 tick / **80 写** | 写调用 -80%（挂起零重绘生效） |
+| 流式突发 4s | 106 tick / **3589 写** | **22 tick / 1275 写** | CPU -79%（≈27%→5.5% 单核），写 -64% |
+
+剩余写调用量 = 流式内容真实增长的终端输出（write_bytes 两轮同为 12288，
+内容量不变），渲染侧重绘已压到 ticker 量级。
+
+**实现落点**：①core `CtxSnapshot`（Arc 双 AtomicU64）+ 全部 15 处消息存储
+结构变更点发布 `publish_ctx_snapshot()`（estimate_tokens_messages 单源，
+构造/换窗 builder 同步发布）；②CLI `render_policy(WakeKind)` 纯函数表驱动
+（TurnEvent→MarkDirty / Ticker→DrawIfDirty / Input·ApprovalNotify·RunDone·
+Transient→DrawNow）——四个生产臂真消费该决策（非测试镜像）；③turn_rx 臂
+批量排空 DRAIN_BOUND=64（recv 首事件 + try_recv 循环，Lagged 臂保持 175
+语义）；④循环头无条件 draw 删除；⑤ticker 臂先拉 ctx 快照再 DrawIfDirty
+（动画仅脏时推进 = 挂起零动画）；⑥`refresh_stats` 的 ctx 对改读快照
+（单一消费源）。
+
+**ctx 时效（用户 TUI 批注第 4 条）随之根治**：mid-turn 持 `&mut agent`
+期间经快照句柄读 ctx%，footer ctx% 逐 tick 刷新（≤100ms 级）而非回合末；
+估算仍走 `estimate_tokens_messages`（合约 154 语义不变，无第二套估算）。
+
+**e2e 断言形状教训**：视口跟随尾部，高速流式下头部内容在首个 tick 前即
+滚出视口属正确行为（模型/日志仍全量持有，175/149 保证）——「全部内容
+最终可见」的集成断言必须钉尾部 marker，钉头部会假 FAIL。
+
+（验证：176=17:17 零 skip；149=11:11、155=33:33、169=17:17、175=3:3、
+131=32:32 全零 skip；workspace 1770 passed 零失败；clippy --workspace
+--all-targets 零警告；fmt 通过。pty_e2e 三连跑稳定。临时探针
+zz_probe_176_baseline.rs 与 /tmp 证据已删，无残留。）
+
+
 
 ## TUI
 - 不要跟一个坐井观天的癞蛤蟆一样 

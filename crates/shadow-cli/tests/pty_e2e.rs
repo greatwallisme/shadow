@@ -1098,6 +1098,164 @@ fn test_pty_ime_commit_full_word_visible() {
     let _ = reader.snapshot();
 }
 
+// --- Contract 176: render discipline, end to end ---
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_burst_renders_at_most_tick_rate() {
+    // Contract 176 (critical, integration): a 600-delta burst (>> the
+    // 64-event drain bound) streams to the screen and the turn completes —
+    // batching the render never loses the tail, and the drain keeps the
+    // loop responsive enough to finish the turn inside the deadline. The
+    // paint-rate ceiling itself is pinned by the CPU/draw probe recorded in
+    // findings.md (3589 → 1275 writes per 4s window); this e2e pins the
+    // content-completeness half of the contract.
+    let gateway = burst_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"burst please\r")
+        .expect("burst submitted");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // The tail marker proves the turn's FINAL content reached the screen —
+    // the batching quantifies paints without losing the tail. (The head
+    // marker is deliberately NOT asserted: the viewport follows the tail,
+    // so under a fast burst the earliest frames legitimately scroll out of
+    // the visible window before any tick paints them — the model and the
+    // session log still carry them, which 175/149 guarantee.)
+    let screen = wait_for(&reader, "BURST-TAIL-MARKER", Duration::from_secs(40));
+    assert!(
+        screen.contains("BURST-TAIL-MARKER"),
+        "the burst tail is rendered (no lost tail): {:?}",
+        screen[screen.len().saturating_sub(400)..].to_owned(),
+    );
+    // The full burst was served (both the 1200-delta stream and the turn's
+    // completion path consumed it).
+    assert!(
+        gateway.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the burst stream was served"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_first_delta_visible_within_one_tick() {
+    // Contract 176, integration: the FIRST streamed delta becomes visible
+    // within one tick (100ms) of its arrival — the immediate wake of the
+    // first event feeds the dirty flag and the next tick paints it, never
+    // a later batch boundary. The observable: the head marker of the same
+    // burst stream appears on screen while the stream is still running
+    // (the gateway paces deltas at ~2ms, so the tail needs seconds; the
+    // head visible long before proves the first frame was not delayed).
+    let gateway = burst_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"first frame\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // The head marker rides the FIRST delta: it must appear on screen
+    // while the paced stream is still delivering (well under a second of
+    // stream time; a per-batch-only render would push it seconds late).
+    let screen = wait_for(&reader, "BURST-HEAD-MARKER", Duration::from_secs(10));
+    assert!(
+        screen.contains("BURST-HEAD-MARKER"),
+        "the first delta painted within the tick boundary: {:?}",
+        screen[screen.len().saturating_sub(300)..].to_owned(),
+    );
+    let _ = gateway.hits.load(std::sync::atomic::Ordering::SeqCst);
+}
+
+// --- Contract 176 burst gateway: 600 paced deltas with head/tail markers ---
+
+mod burst_gateway {
+    use axum::response::sse::Event;
+    use axum::routing::post;
+    use futures::stream::Stream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const FINISH_FRAME: &str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
+
+    pub struct Gateway {
+        pub port: u16,
+        pub hits: Arc<AtomicUsize>,
+    }
+
+    /// 600 paced content deltas carrying the two markers, then usage +
+    /// finish. Pacing reproduces the streaming-burst shape the render
+    /// discipline quantifies (600 deltas >> the 64-event drain bound).
+    fn burst_stream()
+    -> std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>> {
+        let mut frames: Vec<Result<Event, std::convert::Infallible>> = Vec::new();
+        frames.push(Ok(Event::default().data(
+            r#"{"choices":[{"delta":{"content":"BURST-HEAD-MARKER "}}]}"#,
+        )));
+        for i in 0..600 {
+            let json = serde_json::json!({
+                "choices":[{"delta":{"content":format!("w{i} ")}}],
+            })
+            .to_string();
+            frames.push(Ok(Event::default().data(&json)));
+        }
+        frames.push(Ok(
+            Event::default().data(r#"{"choices":[{"delta":{"content":"BURST-TAIL-MARKER"}}]}"#)
+        ));
+        frames.push(Ok(Event::default().data(USAGE_FRAME)));
+        frames.push(Ok(Event::default().data(FINISH_FRAME)));
+        Box::pin(futures::stream::unfold(frames, |mut frames| async move {
+            let frame = frames.pop();
+            match frame {
+                Some(frame) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    Some((frame, frames))
+                }
+                None => None,
+            }
+        }))
+    }
+
+    async fn chat(
+        axum::extract::State(hits): axum::extract::State<Arc<AtomicUsize>>,
+    ) -> axum::response::sse::Sse<
+        std::pin::Pin<Box<dyn Stream<Item = Result<Event, std::convert::Infallible>> + Send>>,
+    > {
+        hits.fetch_add(1, Ordering::SeqCst);
+        axum::response::sse::Sse::new(burst_stream())
+    }
+
+    pub async fn start() -> Gateway {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route("/chat/completions", post(chat))
+            .with_state(Arc::clone(&hits));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("gateway serves");
+        });
+        Gateway { port, hits }
+    }
+}
+
 // --- Contract 153 regression: the ask dialog must be DECIDABLE ---
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
