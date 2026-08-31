@@ -27,3 +27,28 @@ cargo test -p shadow-tui
 cargo clippy -p shadow-tui --all-targets
 agent-spec lifecycle --code crates/shadow-tui specs/shadow-010-tui-framework.spec.md
 ```
+
+## tmux 实机 TUI 调试法（不依赖用户截图）
+
+TestBackend 探针无法复刻真实终端的尺寸/折叠行为时，用 tmux 直接跑真二进制并程序化观察：
+
+```bash
+# 1) 开一个与用户尺寸一致的 detached 会话（示例 133 列 x 42 行）
+tmux new-session -d -s shadowdbg -x 133 -y 42
+# 2) 在其中启动 shadow（stderr 重定向到文件以接收调试插桩）
+tmux send-keys -t shadowdbg "env DEEPSEEK_API_KEY=... SHADOW_TRUST_PROJECT=1 ./target/release/shadow 2>/tmp/dbg.log" Enter
+# 3) 提交任务 / 裁决审批框（y/a/n 均为无换行单键）
+tmux send-keys -t shadowdbg "任务描述" Enter
+tmux send-keys -t shadowdbg "y"
+# 4) 抓取真实屏幕状态（任意时刻）
+tmux capture-pane -t shadowdbg -p
+# 5) 结束后清理
+tmux kill-session -t shadowdbg
+```
+
+要点：
+- **必须用刚构建的二进制**——复验前重新 `cargo build --release -p shadow-cli`，
+  旧二进制会让插桩/修复看起来「没生效」（本轮实测踩坑）。
+- 渲染类插桩走 `eprintln!` 到重定向文件；抓屏用 `capture-pane -p`，
+  CJK 字符在 buffer 里以「字+空格」形态出现，grep 断言要按「字 分」带空格形态。
+- ask 审批框会阻塞回合，循环 `grep Yes, proceed` + 注入 y 直到回合完成。
