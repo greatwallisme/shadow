@@ -1792,6 +1792,10 @@ impl Renderer {
 
     /// Draws one frame: header, separator, timeline content, tool cards,
     /// input line, help overlay (when open) and the stats footer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per frame region keeps the pane-dimension single-source (width/height handed to the model here) verifiable in one place; splitting draw would scatter the layout contract"
+    )]
     pub fn draw(&self, frame: &mut Frame, model: &mut Model) {
         let area = frame.area();
         // Flush buffered text deltas (in index order) before rendering so the
@@ -1799,15 +1803,18 @@ impl Renderer {
         model.flush_text();
         // The renderer owns the pane dimensions the scroll bound needs: the
         // wrapped scroll clamp and auto-follow depend on the real width/height
-        // (contract 052). Width is the full frame (the content pane is only
-        // inset on ultra-wide, which the wrap estimator matches anyway); the
-        // HEIGHT is patched below, once the layout knows the content pane's
-        // real rows — assigning the full frame here made max_scroll
-        // undercount by the chrome rows (header/sep/input band/footer), and
-        // the last ~chrome rows of a long answer were unreachable: the view
-        // froze mid-answer with PageDown clamped to the same short bound
-        // (the field report "只显示到一半").
-        model.content_width = area.width;
+        // (contract 052). WIDTH: the pane the content actually wraps in — the
+        // capped 100 on wide screens, the frame width otherwise. Measuring at
+        // the full frame on a wide screen undercounted the wrap rows and the
+        // answer tail fell below the fold again (the field screenshot's
+        // folded grid + missing tail). HEIGHT is patched below, once the
+        // layout knows the content pane's real rows (the same single-source
+        // discipline; the frame-height bug froze answers mid-way before).
+        model.content_width = if area.width >= WIDE_BREAKPOINT {
+            WIDE_CONTENT_WIDTH
+        } else {
+            area.width
+        };
 
         let help_height = if model.help {
             u16::try_from(HELP_ROWS.len()).unwrap_or(0)

@@ -375,27 +375,6 @@ fmt 通过。）
    不达预期）。代码修复方向已明确，呈现选型待用户定夺后排期。
 
 
-## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
-
-（状态：176 渲染纪律合约已起草未实现，其已定决策钉了先决条件——归因探针
-先行：pty 灌合成流式回合量三态〔空闲/回合静默/流式突发〕实测 CPU 与 draw
-次数，基线落本台账后方可实现；若空闲态也高 CPU 则 B6 无罪、176 暂停转向
-真凶调查〔嫌疑：166 看门狗 300ms fstat 循环、reader 200ms poll、flusher
-serde〕。待办中。）
-
-
-## TUI 
-- 没有对代码进行渲染，显示效果奇差无比。详见 @shadow5.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
-- 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
-- 不要跟一个坐井观天的癞蛤蟆一样
-
-## shadow的相关配置、记忆文件位置不合理
-- 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
-- 项目的记忆保存不合理，应该从 <user_root_dir>/.config/shadow/pojects/memory 更改为 <project_root_dir>/.shadow/memory, 便于项目迁移和记忆共享
-- <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
-- shadow的用户级AGENT.md需要在哪里配置？
-
-
 ### 2026-08-31 追加排查（01a05577 会话：修 175 后仍「显示到第 28 行」——真根因在此）
 
 用户以 09:37 新构建（已含 175 修复）复测仍截断。systematic-debugging 全流程：
@@ -470,3 +449,44 @@ zz_probe 保留为回归测试。）
 （验证：shadow-tui 156、workspace 1735 passed 零失败；clippy 零警告；fmt
 通过；lifecycle 131=31:31、140=4:4、167=3:3 零 skip。Cargo.toml 为 ratatui
 启用 additive feature 一处。）
+
+
+## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
+
+（状态：176 渲染纪律合约已起草未实现，其已定决策钉了先决条件——归因探针
+先行：pty 灌合成流式回合量三态〔空闲/回合静默/流式突发〕实测 CPU 与 draw
+次数，基线落本台账后方可实现；若空闲态也高 CPU 则 B6 无罪、176 暂停转向
+真凶调查〔嫌疑：166 看门狗 300ms fstat 循环、reader 200ms poll、flusher
+serde〕。待办中。）
+
+
+## TUI 
+- 没有对代码进行渲染，显示效果奇差无比。详见 @shadow5.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
+- 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
+- 不要跟一个坐井观天的癞蛤蟆一样
+
+## shadow的相关配置、记忆文件位置不合理
+- 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
+- 项目的记忆保存不合理，应该从 <user_root_dir>/.config/shadow/pojects/memory 更改为 <project_root_dir>/.shadow/memory, 便于项目迁移和记忆共享
+- <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
+- shadow的用户级AGENT.md需要在哪里配置？
+
+
+### 2026-08-31 宽屏维补全（01a05644/shadow7.png：表格框线错乱 + 尾部仍截断）
+
+281c84d 后用户在**宽屏终端（≥120 列）**复测仍断。根因=宽度维的同一单源断
+裂（高度维已在 281c84d 修）：draw 把 model.content_width 赋整帧宽
+area.width，而宽屏下内容实际收窄到 WIDE_CONTENT_WIDTH=100 渲染——测量
+133、渲染 100 → ①行数少算尾部再度不可达；②表格列宽按 133 算格后在 100
+面板内被硬折（shadow7.png 红框的框线错乱/底线被吃）。此形状只在
+width≥120 触发——此前所有探针 ≤110 列，再次「复现形状≠生产形状」。
+
+- 修复：content_width 取实际渲染面板宽（宽屏 100 / 常规 area.width），
+  与 content_height 同一纪律：滚动界的宽高都必须是**内容面板的真实值**。
+- 终验（真会话文本 + 133x40/160x45 宽屏）：bound 与渲染行数一致、表格
+  框线上下规则等长对齐（len=63/63）、全部内容行（含末行）在视口内。
+- 方法论入账：此轮「看起来又是表格渲染烂」的观感，实为视口折叠线切在
+  表格中间——截断类症状的观感定位不可直接归因于最近改动过的模块。
+
+（验证：宽屏探针 133/160 两档 bound==渲染行数；workspace 1735 passed 零
+失败；clippy 零警告；fmt 通过。）
