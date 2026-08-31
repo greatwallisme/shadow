@@ -462,7 +462,7 @@ serde〕。待办中。）
 
 ## TUI
 - 不要跟一个坐井观天的癞蛤蟆一样 
-- 没有对代码进行渲染，显示效果奇差无比。详见 @shadow5.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
+- 没有对代码进行渲染，显示效果奇差无比。详见 @shadow6.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
 - 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
 - 状态栏 ctx 信息更新不及时，目前都是在每一轮结束时才更新ctx信息
 
@@ -474,6 +474,39 @@ serde〕。待办中。）
 
 ## shadow.toml 中permission配置
 配置`[permissions]\nmode = "allow"`后，不生效，仍旧会频繁向用户提出许可请求 
+
+### 2026-08-31 排查结论（permission 配置节：mode=allow 不生效）
+
+1. **不是 bug，是「安全键」设计 + 配置放错层**。`permissions.mode` 是安全键
+   （合约 042，M1 R4 最高危 finding 的产物）：`merge_layer`
+   （shadow-config/src/lib.rs:682）对**项目层无条件剥安全键**——
+   `layer == Layer::Project` 分支根本不看 trusted。`SHADOW_TRUST_PROJECT=1`
+   只解锁 `.shadow.local/` 层的安全键与项目 instructions，救不了项目层
+   `shadow.toml`（该文件进 git 全团队可见，设计上不允许携带免审批开关）。
+   测试注释原文即证：「stripped even from the trusted project」。
+2. 机制链本身无缺陷：`allow → ApprovalPolicy::Never`（shadow-cli/src/lib.rs:208）
+   → `evaluate` 对 Dangerous/Unknown 一律 Allow。mode 以 "allow" 到达就真的
+   不问；它从未到达，有效 mode 恒为默认 `ask`，故频繁弹审批。
+3. **两个伴生真缺陷已修（用户定夺：文案+可见性都修）**：
+   - 剥离警告文案误导：原文案对项目层剥离也提示「set
+     SHADOW_TRUST_PROJECT=1」，而该补救对项目层根本无效（trust 不解锁项目层
+     安全键）——正是本次误会的直接推手。修复=按层分层文案（原地修订 042）：
+     Project 层提示「项目层永不携带安全键，移到 .shadow.local 或全局层」；
+     其余层保留 SHADOW_TRUST_PROJECT 提示。
+   - 警告在 TUI 下不可见：走 stderr，备屏激活后即丢失——键被静默剥掉毫无
+     线索。修复=build_agent 返回元组增设 `Vec<String>`，run_tui 建 Model 后
+     落 timeline warn_notice；stderr 打印保留给 run/rpc/config 等非 TUI 入口。
+4. **用户侧正确用法**（任选其一，均已实测生效）：`.shadow.local/shadow.toml`
+   追加 `[permissions] mode = "allow"`（本项目已用此法落地）；或全局层
+   `~/.config/shadow/shadow.toml`；或环境变量
+   `export SHADOW_PERMISSIONS__MODE=allow`（env 层最高优先级）。
+5. 排查期间发现 `.shadow.local/shadow.toml` 曾出现重复 `[permissions]` 表头
+   （TOML 解析会失败），已合并为单一干净段。
+
+（验证：lifecycle --code . 042=12:12 全 pass 零 skip；workspace 1738 passed
+零失败；clippy --workspace --all-targets 零警告；fmt 通过。端到端实证：
+release 二进制 + trust=1 + local 层 allow，`shadow run --json` 全回合
+permission_request 事件 0 条，bash 直接执行。）
 
 ## Tool中的Read工具是否支持读取图片，当配置的模型是多模态模型的模型时claude code和codex都可以通过read工具读取图片
 

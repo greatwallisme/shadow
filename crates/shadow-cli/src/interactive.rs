@@ -175,7 +175,7 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode, recaller, tool_context) = match build_agent(
+    let (agent, restored, mode, recaller, tool_context, stripped_warnings) = match build_agent(
         resume.as_deref(),
         no_approve,
         &mut session_id,
@@ -202,6 +202,7 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
                 session_id,
                 &mode,
                 recaller,
+                stripped_warnings,
             )
             .await
         }
@@ -230,7 +231,13 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
 /// continuation turn must have memory (contract 052). A fresh session is
 /// created so interactive turns persist like `run`. The resumed session's
 /// events ride along so the caller renders from the same single read
-/// (contract 070).
+/// (contract 070). The stripped-security-key warnings ride back too: the
+/// alternate screen swallows the pre-session stderr print, so the TUI is
+/// the surface that must name a silently ignored key (contract 042).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one session assembly: config, provider, registry wiring, limits and persistence seed read as one linear script (same shape as `run`); splitting it would hide the ordering constraints"
+)]
 async fn build_agent(
     resume: Option<&str>,
     no_approve: bool,
@@ -243,10 +250,15 @@ async fn build_agent(
         String,
         Option<shadow_core::memory::MemoryRecaller>,
         std::sync::Arc<shadow_core::ToolContext>,
+        Vec<String>,
     ),
     String,
 > {
     let config = crate::run::load_config().ok();
+    let stripped_warnings = config
+        .as_ref()
+        .map(crate::run::stripped_key_warnings)
+        .unwrap_or_default();
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let model = provider.model().to_owned();
     let mut registry = builtin_registry();
@@ -342,7 +354,14 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&loaded.events),
             summary_path.exists().then_some(summary_path),
         );
-        Ok((agent, loaded.events, mode.to_owned(), recaller, context))
+        Ok((
+            agent,
+            loaded.events,
+            mode.to_owned(),
+            recaller,
+            context,
+            stripped_warnings,
+        ))
     } else {
         let store = crate::run::session_store();
         match store.create(&model) {
@@ -353,7 +372,14 @@ async fn build_agent(
                 ));
             }
         }
-        Ok((agent, Vec::new(), mode.to_owned(), recaller, context))
+        Ok((
+            agent,
+            Vec::new(),
+            mode.to_owned(),
+            recaller,
+            context,
+            stripped_warnings,
+        ))
     }
 }
 
@@ -372,6 +398,7 @@ async fn run_tui(
     session_id: Option<String>,
     mode: &str,
     recaller: Option<shadow_core::memory::MemoryRecaller>,
+    stripped_warnings: Vec<String>,
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
@@ -379,6 +406,13 @@ async fn run_tui(
         model.apply(event);
     }
     model.flush_text();
+    // Stripped security keys land on the timeline, not stderr: inside the
+    // alternate screen the pre-session print never reaches the operator,
+    // which turned every project-layer `permissions.mode` into a silent
+    // no-op (contract 042 operator report).
+    for warning in stripped_warnings {
+        model.warn_notice(warning);
+    }
 
     // RAII terminal ownership: raw mode / alternate screen / bracketed paste
     // are restored on every exit path, including a panic unwind (contract 050).

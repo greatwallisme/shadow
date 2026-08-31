@@ -1402,29 +1402,56 @@ pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::Conf
 /// The startup warning for one stripped security key. A silently dropped
 /// credential only surfaces downstream as "no API key configured", which
 /// gives the operator nothing to act on — name the key, its source file,
-/// and both remedies instead.
+/// and the layer-correct remedy. The cause differs BY LAYER (contract 042
+/// operator report): the project layer is stripped unconditionally (trust
+/// never re-admits it — the file travels in git for the whole team), while
+/// the local layer is stripped only while the project is untrusted, so only
+/// that layer's remedy is `SHADOW_TRUST_PROJECT=1`. Pointing an untrusted
+/// project at the env var here sent the operator to a remedy that could
+/// never take effect.
 fn stripped_key_warning(violation: &shadow_config::SecurityViolation) -> String {
     let from = violation
         .path
         .as_ref()
         .map(|p| format!(" (from {})", p.display()))
         .unwrap_or_default();
-    format!(
-        "shadow: warning: security key `{}`{} ignored — this project is untrusted; \
-         move it to the global layer or set SHADOW_TRUST_PROJECT=1",
-        violation.key, from
-    )
+    match violation.layer {
+        shadow_config::Layer::Project => format!(
+            "shadow: warning: security key `{}`{} ignored — the project layer \
+             never carries security keys (it travels in git); move it to \
+             .shadow.local/shadow.toml or the global layer",
+            violation.key, from
+        ),
+        _ => format!(
+            "shadow: warning: security key `{}`{} ignored — this project is untrusted; \
+             move it to the global layer or set SHADOW_TRUST_PROJECT=1",
+            violation.key, from
+        ),
+    }
+}
+
+/// Collects the stripped-key warnings for a caller that owns the rendering
+/// surface (the TUI pushes them as timeline notices; stderr writers print
+/// them directly — contract 042).
+pub(crate) fn stripped_key_warnings(config: &shadow_config::Config) -> Vec<String> {
+    config
+        .violations()
+        .iter()
+        .map(stripped_key_warning)
+        .collect()
 }
 
 /// Prints the stripped-key warnings once per process (the interactive path
-/// loads configuration more than once).
+/// loads configuration more than once; its warnings ride `build_agent` to
+/// the timeline instead — a stderr print inside the alternate screen is
+/// lost, and the interactive path calls this only on the non-TUI fallback).
 fn warn_stripped_security_keys(config: &shadow_config::Config) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    for violation in config.violations() {
-        crate::err_out(stripped_key_warning(violation));
+    for warning in stripped_key_warnings(config) {
+        crate::err_out(warning);
     }
 }
 
@@ -2940,6 +2967,58 @@ mod tests {
         assert!(
             message.contains("SHADOW_TRUST_PROJECT=1"),
             "names the remedy: {message}"
+        );
+    }
+
+    #[test]
+    fn test_stripped_key_warning_project_layer_names_git_remedy() {
+        // The PROJECT layer is stripped unconditionally (contract 042): trust
+        // never re-admits it, so the warning must not send the operator to
+        // SHADOW_TRUST_PROJECT=1 — that remedy only re-admits the LOCAL
+        // layer. The layer-correct remedy names .shadow.local / global.
+        let violation = shadow_config::SecurityViolation {
+            layer: shadow_config::Layer::Project,
+            key: "permissions.mode".to_owned(),
+            path: Some(std::path::PathBuf::from("shadow.toml")),
+        };
+        let message = super::stripped_key_warning(&violation);
+        assert!(
+            message.contains("permissions.mode"),
+            "names the key: {message}"
+        );
+        assert!(
+            message.contains(".shadow.local"),
+            "names the layer-correct remedy: {message}"
+        );
+        assert!(
+            !message.contains("SHADOW_TRUST_PROJECT"),
+            "trust never re-admits the project layer: {message}"
+        );
+    }
+
+    #[test]
+    fn test_stripped_warnings_collected_for_trusted_project_mode_allow() {
+        // The operator-report shape end to end: a TRUSTED project declaring
+        // `[permissions] mode = "allow"` still has the key stripped (trust
+        // gates the LOCAL layer only), the collection surface names it, and
+        // the effective mode stays `ask` — the reason approval prompts kept
+        // firing despite the operator's configuration.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[permissions]\nmode = \"allow\"\n")
+            .expect("writes config");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads merged config");
+        assert!(config.project_trusted());
+        assert_eq!(config.permission_mode(), "ask");
+        let warnings = super::stripped_key_warnings(&config);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("permissions.mode") && w.contains(".shadow.local")),
+            "the stripped auto-approve switch is named with its remedy: {warnings:?}"
         );
     }
 
