@@ -2363,7 +2363,15 @@ fn apply_approval_key(
                         format!("✘ denied: {}", dialog.tool)
                     }
                 };
-                model.info_notice(format!("{verdict} {}", dialog.text));
+                // Contract 177: the notice carries the single-line command
+                // digest (first line + elision count), never the raw
+                // multi-line text — a heredoc newline-stripped into one row
+                // wrapped into the shadow6.png text wall. The full text was
+                // already shown in the dialog and stays in the session log.
+                model.info_notice(format!(
+                    "{verdict} {}",
+                    shadow_tui::render::command_digest(&dialog.text)
+                ));
             }
         }
         // Handled by the caller before reaching here; unreachable arms stay
@@ -5139,6 +5147,48 @@ mod tests {
             after.decision,
             shadow_execpolicy::Decision::Allow,
             "the session allowlist upgraded the same command"
+        );
+    }
+
+    #[test]
+    fn test_approval_verdict_notice_first_line_digest() {
+        // Contract 177: the verdict notice carries the single-line command
+        // digest — a 10-line heredoc lands as first line + elision count,
+        // never the newline-stripped full text (the shadow6.png text wall).
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = super::DialogApprovalGate::new(notify_tx);
+        let mut model = shadow_tui::render::Model::new();
+        let command = (0..10)
+            .map(|i| format!("echo line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.approval = Some(shadow_tui::render::ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: command.clone(),
+        });
+        let context = std::sync::Arc::new(shadow_core::ToolContext::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+        ));
+        super::apply_approval_key(&gate, &context, &mut model, ApprovalKey::Allow);
+        let notices: Vec<String> = model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let notice = notices
+            .iter()
+            .find(|m| m.contains("✔ approved: bash"))
+            .expect("verdict notice present");
+        assert!(notice.contains("echo line-0"), "first line kept: {notice}");
+        assert!(notice.contains("(+9 行)"), "elision count: {notice}");
+        assert!(
+            !notice.contains("echo line-5"),
+            "later lines withheld: {notice}"
         );
     }
 

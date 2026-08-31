@@ -23,4 +23,5 @@ pub use env::{ColorMode, CrosstermControl, Mode, OutputRouter, TermContext, Term
 pub use error::TuiError;
 pub use render::{
     DiffLine, DiffLineKind, Model, Palette, Renderer, TextBuffer, ToolCard, ToolResultView,
+    command_digest,
 };

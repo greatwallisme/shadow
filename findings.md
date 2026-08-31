@@ -466,6 +466,37 @@ serde〕。待办中。）
 - 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
 - 状态栏 ctx 信息更新不及时，目前都是在每一轮结束时才更新ctx信息
 
+### 2026-08-31 排查与修复（TUI 节 shadow6.png：命令文本墙 + 截断三问）
+
+1. **文本墙根因实锤（代码链 + 三家参考对照）**：shadow6.png 两面红框 = bash 多行
+   命令（heredoc）被整串塞进①工具卡头摘要 `tool_arg_summary`（bash 臂取
+   `command` 全文）②`✔ approved:` 裁决留痕 notice（`dialog.text` 全文）——
+   ratatui 丢 Span 内 `\n` grapheme（`draw_approval_overlay` 既有注释自证该
+   机制），Paragraph 通栏折行成密集文本墙、行结构全丢。`!` 直跑块
+   `bash_exec_row_texts` 的 `$ {command}` 同族第三处。
+2. **三家机制实证**（子代理逐文件调研）：codex 决策回执 = 首行 + " ..." +
+   80 grapheme（`history_cell/approvals.rs:5-12`）、命令逐行 `  │ ` 前缀 +
+   续行帽 2/输出帽 5（`exec_cell/render.rs`）；claude-code 摘要 = 2 行/160
+   字符（`BashTool/UI.tsx:24-26`）、审批框 verbose: true 强制全文；pi 全文
+   呈现但 UI 预览帽 5/20 行。共同取向：**审批时全文、裁决回执才截断；截断
+   先 wrap 再按视觉行切；省略行统一 `… +N lines` 形态**。
+3. **修复（合约 177，用户 AskUserQuestion 四项定夺）**：三嵌入点类级统一
+   「首行 + `… (+N 行)`」摘要（`command_digest` 单源，逻辑行计数）；展开卡
+   bash 命令以原始行逐行呈现（替 JSON 转义串，帽 20 头尾保留）；展开卡结果
+   文本帽 200（头尾各 100，diff 豁免）；审批弹窗维持全文（三家同形，169 已
+   逐行化不动）；estimator 镜像单源化（删 `tool_card_row_count` 空串平行
+   实现，`wrapped_height` 直接以 `tool_card_row_texts` 真文本估算，顺带消除
+   「两格前缀不进估算」的既有分歧源）。ctx 时效归 176。
+4. **附带根治一个现场发现**：tier_rows 零隐藏行时渲染无意义 `… (+0 行)`
+   省略行（tmux 实机夹在空行间可见）→ 零隐藏改整显。169 的防下溢回归测试
+   原地修订钉新契约（防下溢由 hidden==0 分支天然保证）。
+5. **tmux 实机验证（133x42，release 二进制）**：heredoc 卡头 =
+   `✓ bash cat > /tmp/demo.py <<'EOF' … (+3 行)` 无文本墙；Ctrl-O 展开逐行
+   完整；裁决留痕单行摘要正常；`!` 直跑块形态不变。
+
+（验证：lifecycle --code . 177=14:14 全 pass 零 skip；workspace 全量零
+失败；clippy --workspace --all-targets 零警告；fmt 通过。）
+
 ## shadow的相关配置、记忆文件位置不合理
 - 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
 - 项目的记忆保存不合理，应该从 <user_root_dir>/.config/shadow/pojects/memory 更改为 <project_root_dir>/.shadow/memory, 便于项目迁移和记忆共享

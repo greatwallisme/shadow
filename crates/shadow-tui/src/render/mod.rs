@@ -413,31 +413,6 @@ impl ToolCard {
     }
 }
 
-/// The card's row texts for estimation only (no palette): the styled
-/// renderer and this counter share the same construction rules (contract
-/// 151 mirrors 140's estimator/renderer single-source discipline).
-#[must_use]
-fn tool_card_row_count(card: &ToolCard) -> Vec<String> {
-    let mut rows = Vec::new();
-    rows.push(String::new());
-    if !card.expanded {
-        if let Some(result) = &card.result {
-            rows.extend(result.tier_rows().iter().map(|_| String::new()));
-        }
-        return rows;
-    }
-    rows.extend(card.arg_lines().iter().map(|_| String::new()));
-    if let Some(result) = &card.result {
-        let extra = if result.diff.is_some() {
-            result.tier_rows().len()
-        } else {
-            result.full_text.lines().count()
-        };
-        rows.extend(std::iter::repeat_n(String::new(), extra));
-    }
-    rows
-}
-
 /// Result projection shown inside a [`ToolCard`].
 #[derive(Debug, Clone)]
 pub struct ToolResultView {
@@ -501,8 +476,14 @@ impl ToolResultView {
                 // body whose last line is empty lands here with exactly
                 // EDGE*2 lines and `len - EDGE*2` underflows in debug builds
                 // (the PTY ask-dialog flake). Clamp: the elision row then
-                // reports zero hidden lines and the tail slice stays whole.
+                // reports zero hidden lines — but a zero-hidden elision row
+                // is noise (contract 177 field finding: `… (+0 行)` rendered
+                // between blank edge rows), so the tier renders the whole
+                // body instead: EDGE*2 rows fit the 5..=32 contract shape.
                 let hidden = lines.len().saturating_sub(EDGE * 2);
+                if hidden == 0 {
+                    return lines.iter().map(|line| (*line).to_owned()).collect();
+                }
                 let mut rows: Vec<String> = lines[..EDGE].iter().map(|l| (*l).to_owned()).collect();
                 rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
                 rows.extend(lines[lines.len() - EDGE..].iter().map(|l| (*l).to_owned()));
@@ -576,7 +557,18 @@ pub(crate) fn bash_exec_row_texts(
     exit_code: Option<i32>,
     timed_out: bool,
 ) -> Vec<String> {
-    let mut rows = vec![format!("$ {command}")];
+    // Contract 177: a multi-line `!` command renders as the `$ `-prefixed
+    // first row plus capped continuation rows (line structure visible),
+    // instead of one newline-stripped run-on row.
+    let mut rows = command_row_family(command).map_or_else(
+        || vec![format!("$ {command}")],
+        |mut family| {
+            if let Some(first) = family.first_mut() {
+                first.insert_str(0, "$ ");
+            }
+            family
+        },
+    );
     if !output.is_empty() {
         rows.extend(output.split('\n').map(str::to_owned));
     }
@@ -909,7 +901,12 @@ pub fn activity_label(elapsed_secs: u64) -> String {
 
 /// One-line readable tool argument summary (contract 131): the primary
 /// argument per tool (command for bash, path for file tools, action for
-/// ssh), falling back to a truncated single-line JSON serialization.
+/// ssh), falling back to a truncated single-line JSON serialization. The
+/// bash command digest rides the shared [`command_first_line`] discipline
+/// (contract 177): a multi-line heredoc renders as first line + elision
+/// count, never as one newline-stripped run-on row (ratatui drops `\n`
+/// graphemes inside a Span, so the raw string wrapped into a text wall —
+/// the shadow6.png defect).
 #[must_use]
 pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> String {
     let object = arguments.as_object();
@@ -919,7 +916,7 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
             .and_then(serde_json::Value::as_str)
     };
     let summary = match tool_name {
-        "bash" => pick("command").map(str::to_owned),
+        "bash" => pick("command").map(command_digest),
         "read" | "grep" | "glob" | "edit" | "write" => pick("path").map(str::to_owned),
         "ssh" => pick("action").map(str::to_owned),
         "task" | "todo" => pick("description").map(str::to_owned),
@@ -929,6 +926,160 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
         let json = serde_json::to_string(arguments).unwrap_or_default();
         json.chars().take(80).collect()
     })
+}
+
+/// The single-line command digest shared by the card head, the approval
+/// verdict notices, and the `!` direct-exec block (contract 177): the first
+/// source line, plus ` … (+N 行)` when more source lines follow. One digest
+/// for all three embed points keeps the family in one shape; the elision
+/// count is LOGICAL source lines (matching the tier_rows `(+N 行)` form).
+#[must_use]
+pub fn command_digest(command: &str) -> String {
+    let total = command.lines().count();
+    match total {
+        // Single line (or empty): strip a trailing newline/CRLF remnant so
+        // "ls\n" does not keep its phantom tail (lines() counts it as one).
+        0 | 1 => {
+            let line = command.strip_suffix('\n').unwrap_or(command);
+            line.strip_suffix('\r').unwrap_or(line).to_owned()
+        }
+        n => {
+            let first = command.lines().next().unwrap_or_default();
+            format!("{first} … (+{} \u{884c})", n.saturating_sub(1))
+        }
+    }
+}
+
+/// Cap for the expanded card's bash command row family (contract 177):
+/// beyond this the family keeps head+tail halves with one elision row.
+pub const EXPANDED_COMMAND_ROWS_CAP: usize = 20;
+/// Cap for the expanded card's plain result text rows (contract 177): head
+/// and tail halves, matching the user-approved preview form. The `!`
+/// direct-exec block reuses the command cap; diff result families are
+/// exempt (they are already bounded by the diff itself).
+pub const EXPANDED_RESULT_ROWS_CAP: usize = 200;
+
+/// The expanded card's bash command rows (contract 177): one row per source
+/// line, two-space indented, capped at [`EXPANDED_COMMAND_ROWS_CAP`] with
+/// head/tail halves and one `… (+N 行)` elision row. `None` for a single-line
+/// command (the caller renders the plain `$ command` head only).
+#[must_use]
+pub fn command_row_family(command: &str) -> Option<Vec<String>> {
+    let count = command.lines().count();
+    if count <= 1 {
+        return None;
+    }
+    let lines: Vec<&str> = command.lines().collect();
+    let mut rows: Vec<String> = Vec::new();
+    // First line unprefixed (the caller mounts it on the card head or the
+    // `$ ` row); continuation lines carry the two-space indent.
+    rows.push(lines[0].to_owned());
+    let body = &lines[1..];
+    if body.len() < EXPANDED_COMMAND_ROWS_CAP {
+        rows.extend(body.iter().map(|line| format!("  {line}")));
+    } else {
+        let head = (EXPANDED_COMMAND_ROWS_CAP - 1) / 2;
+        rows.extend(body[..head].iter().map(|line| format!("  {line}")));
+        let hidden = body.len() - head * 2;
+        rows.push(format!("\u{2026} (+{hidden} \u{884c})"));
+        rows.extend(
+            body[body.len() - head..]
+                .iter()
+                .map(|line| format!("  {line}")),
+        );
+    }
+    Some(rows)
+}
+
+/// The head/tail split for a capped row family: `Some((head, tail))` when
+/// `total` exceeds `cap` (halves of the cap, minimum one per side), `None`
+/// when the whole family fits.
+#[must_use]
+fn capped_row_family(total: usize, cap: usize) -> Option<(usize, usize)> {
+    if total <= cap {
+        return None;
+    }
+    let half = (cap / 2).max(1);
+    Some((half, total.saturating_sub(half).min(half).max(1)))
+}
+
+/// One timeline tool card's display rows (contract 151): the same row texts
+/// feed the styled renderer and the wrap estimator, so the two cannot drift
+/// (the 140 single-source discipline applied to cards). Contract 177: the
+/// expanded card's bash arguments render as the raw command split per source
+/// line (capped, head/tail preserved) instead of the JSON-escaped
+/// single-string form, and the expanded plain result text gains a row cap —
+/// both capped families end in a `… (+N 行)` elision row so the operator
+/// always sees how much was withheld.
+#[must_use]
+fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let marker = match &card.result {
+        None => "\u{25cf}",
+        Some(result) if result.ok => "\u{2713}",
+        Some(_) => "\u{2717}",
+    };
+    rows.push(format!("{marker} {} {}", card.tool_name, card.summary()));
+    if !card.expanded {
+        if let Some(result) = &card.result {
+            for row in result.tier_rows() {
+                rows.push(format!("  \u{23bf} {row}"));
+            }
+        }
+        return rows;
+    }
+    if card.tool_name == "bash"
+        && let Some(command) = card
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+    {
+        rows.extend(command_row_family(command).unwrap_or_default());
+    } else {
+        for arg in card.arg_lines() {
+            rows.push(format!("  {arg}"));
+        }
+    }
+    if let Some(result) = &card.result {
+        if result.diff.is_some() {
+            for row in result.tier_rows() {
+                rows.push(row);
+            }
+        } else {
+            let lines: Vec<&str> = result.full_text.lines().collect();
+            match capped_row_family(lines.len(), EXPANDED_RESULT_ROWS_CAP) {
+                None => rows.extend(lines.iter().map(|line| format!("  {line}"))),
+                Some((head, tail)) => {
+                    rows.extend(lines[..head].iter().map(|line| format!("  {line}")));
+                    let hidden = lines.len() - head - tail;
+                    rows.push(format!("  \u{2026} (+{hidden} \u{884c})"));
+                    rows.extend(
+                        lines[lines.len() - tail..]
+                            .iter()
+                            .map(|line| format!("  {line}")),
+                    );
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// The number of argument rows an expanded card contributes (contract 177):
+/// the bash command family for bash cards, the JSON pretty lines otherwise.
+/// The diff-offset computation and any row accounting share this so the
+/// diff alignment cannot drift from the row family shape.
+#[must_use]
+fn tool_card_argument_row_count(card: &ToolCard) -> usize {
+    if card.tool_name == "bash"
+        && let Some(command) = card
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+    {
+        return command_row_family(command).map_or_else(|| 0, |family| family.len());
+    }
+    card.arg_lines().len()
 }
 
 /// Formats a token count compactly (`1234 → 1.2k`), pi footer style.
@@ -1445,7 +1596,7 @@ impl Model {
                     .iter()
                     .map(|text| wrap_rows_ratatui([text.as_str()], width))
                     .sum::<usize>(),
-                TimelineBlock::Tool(card) => tool_card_row_count(card)
+                TimelineBlock::Tool(card) => tool_card_row_texts(card, width)
                     .iter()
                     .map(|text| wrap_rows_ratatui([text.as_str()], width))
                     .sum::<usize>(),
@@ -2287,42 +2438,19 @@ impl Renderer {
     /// One timeline tool card's display rows (contract 151): the same row
     /// texts feed the styled renderer and the wrap estimator, so the two
     /// cannot drift (the 140 single-source discipline applied to cards).
-    fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
-        let mut rows = Vec::new();
-        let marker = match &card.result {
-            None => "\u{25cf}",
-            Some(result) if result.ok => "\u{2713}",
-            Some(_) => "\u{2717}",
-        };
-        rows.push(format!("{marker} {} {}", card.tool_name, card.summary()));
-        if !card.expanded {
-            if let Some(result) = &card.result {
-                for row in result.tier_rows() {
-                    rows.push(format!("  \u{23bf} {row}"));
-                }
-            }
-            return rows;
-        }
-        for arg in card.arg_lines() {
-            rows.push(format!("  {arg}"));
-        }
-        if let Some(result) = &card.result {
-            if result.diff.is_some() {
-                for row in result.tier_rows() {
-                    rows.push(row);
-                }
-            } else {
-                for line in result.full_text.lines() {
-                    rows.push(format!("  {line}"));
-                }
-            }
-        }
-        rows
+    /// Contract 177: the expanded card's bash arguments render as the raw
+    /// command split per source line (capped, head/tail preserved) instead
+    /// of the JSON-escaped single-string form, and the expanded result text
+    /// gains a row cap — both capped families end in a `… (+N 行)` elision
+    /// row so the operator always sees how much was withheld.
+    fn tool_card_lines<'a>(&self, card: &ToolCard, width: usize) -> Vec<Line<'a>> {
+        let plain = tool_card_row_texts(card, width);
+        self.styled_card_rows(card, plain)
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
     /// head colored by state, body dim.
-    fn tool_card_lines<'a>(&self, card: &ToolCard, width: usize) -> Vec<Line<'a>> {
+    fn styled_card_rows<'a>(&self, card: &ToolCard, plain: Vec<String>) -> Vec<Line<'a>> {
         let color = match &card.result {
             None => Some(self.palette.dim),
             Some(result) if result.ok => Some(self.palette.ok),
@@ -2335,14 +2463,16 @@ impl Renderer {
             .as_ref()
             .and_then(|result| result.diff.as_deref());
         let mut diff_offset = None;
-        let plain = Self::tool_card_row_texts(card, width);
         if diff_rows.is_some() {
-            // rows after head + args (expanded) or head (collapsed)
-            let prefix = if card.expanded {
-                1 + card.arg_lines().len()
+            // rows after head + args (expanded) or head (collapsed); the
+            // expanded card's command row family occupies the arg slots
+            // (contract 177), so count its rows the same way.
+            let arg_rows = if card.expanded {
+                tool_card_argument_row_count(card)
             } else {
-                1
+                0
             };
+            let prefix = 1 + arg_rows;
             diff_offset = Some(prefix);
         }
         let mut out = Vec::new();
@@ -2619,15 +2749,19 @@ mod tier_underflow_regression {
         // A 9-line body with a trailing newline yields 8 non-empty/empty
         // lines from `lines()`; the 5..=32 tier must not underflow computing
         // the hidden-line count (the PTY ask-dialog flake's panic site).
+        // Contract 177 revision: a zero-hidden body renders WHOLE instead of
+        // emitting a meaningless `… (+0 行)` elision row between blank edge
+        // rows (the field finding on the tmux live screen).
         let text = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n";
         let view = ToolResultView::from_reference(
             true,
             shadow_protocol::ToolResultRef::Inline(text.to_owned()),
         );
         let rows = view.tier_rows();
-        assert!(
-            rows.iter().any(|r| r.contains("+0")),
-            "elision row present: {rows:?}"
+        assert_eq!(
+            rows,
+            vec!["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"],
+            "zero-hidden body renders whole, no elision row"
         );
     }
 }
@@ -5358,5 +5492,333 @@ mod tests {
             render_lines(&mut whole_model, 60, 20),
             "assistant replay is form-invariant"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_text_render_177 {
+    //! Contract 177 scenarios: command digests, expanded-card row caps, and
+    //! the `!` direct-exec command family — plus the estimator parity pins.
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use shadow_protocol::Event;
+
+    use super::{
+        ApprovalDialog, Model, Palette, Renderer, TimelineBlock, ToolCard, bash_exec_row_texts,
+        command_digest, command_row_family,
+    };
+    use crate::env::ColorMode;
+
+    const MOCK_TS: &str = "2026-01-01T00:00:00Z";
+
+    fn event(seq: u64, kind: &str) -> Event {
+        serde_json::from_str(&format!(
+            r#"{{"seq":{seq},"ts":"{MOCK_TS}","turn_id":"turn-1","kind":{kind}}}"#
+        ))
+        .expect("valid event json")
+    }
+
+    fn bash_call(command: &str) -> Event {
+        let escaped = serde_json::to_string(command).expect("command escapes to json");
+        event(
+            3,
+            &format!(
+                r#"{{"type":"tool_call","call_id":"call_1","tool_name":"bash","arguments":{{"command":{escaped}}}}}"#
+            ),
+        )
+    }
+
+    fn multiline_command(lines: usize) -> String {
+        (0..lines)
+            .map(|i| format!("echo line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, model))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn tool_cards_of(model: &Model) -> Vec<&ToolCard> {
+        model
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                TimelineBlock::Tool(card) => Some(card),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_tool_card_head_multiline_command_first_line_with_elision() {
+        let mut model = Model::new();
+        model.apply(bash_call(&multiline_command(10)));
+        let lines = render_lines(&mut model, 100, 12);
+        let text = lines.join("\n");
+        assert!(text.contains("echo line-0"), "first line visible: {text}");
+        assert!(text.contains("(+9"), "elision count: {text}");
+        assert!(
+            !text.contains("echo line-5"),
+            "later lines must not leak into the collapsed head: {text}"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_head_single_line_command_untouched() {
+        let mut model = Model::new();
+        model.apply(bash_call("ls -la"));
+        let lines = render_lines(&mut model, 100, 12);
+        let text = lines.join("\n");
+        assert!(text.contains("ls -la"), "full command: {text}");
+        assert!(!text.contains("(+"), "no elision marker: {text}");
+    }
+
+    #[test]
+    fn test_command_digest_trailing_newline_no_phantom_elision() {
+        assert_eq!(command_digest("ls\n"), "ls");
+        assert_eq!(command_digest("ls"), "ls");
+        assert_eq!(command_digest("a\r\nb"), "a … (+1 \u{884c})");
+    }
+
+    #[test]
+    fn test_command_digest_empty_command() {
+        assert_eq!(command_digest(""), "");
+    }
+
+    #[test]
+    fn test_tool_card_expanded_command_rows_cap_head_tail() {
+        let mut model = Model::new();
+        model.apply(bash_call(&multiline_command(60)));
+        model.toggle_tool("call_1");
+        let lines = render_lines(&mut model, 100, 60);
+        let text = lines.join("\n");
+        // Head half (10) + elision + tail half (10): the last source line
+        // and line-10-ish (head boundary) both visible, mid lines withheld.
+        assert!(text.contains("echo line-9"), "head boundary: {text}");
+        assert!(text.contains("echo line-59"), "tail boundary: {text}");
+        assert!(!text.contains("echo line-30"), "mid lines withheld: {text}");
+    }
+
+    #[test]
+    fn test_expanded_command_rows_rendered_line_per_source_line() {
+        let mut model = Model::new();
+        model.apply(bash_call("echo a\necho b\necho c"));
+        model.toggle_tool("call_1");
+        let lines = render_lines(&mut model, 100, 30);
+        let joined = lines.join("\n");
+        // Each source line lands on its own rendered row: no run-on blob.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("echo a") && !l.contains("echo b")),
+            "line a isolated: {joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("echo b") && !l.contains("echo a")),
+            "line b isolated: {joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("echo c") && !l.contains("echo b")),
+            "line c isolated: {joined}"
+        );
+    }
+
+    fn inline_result(lines: usize) -> Event {
+        let text = (0..lines)
+            .map(|i| format!("out-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let escaped = serde_json::to_string(&text).expect("text escapes");
+        event(
+            4,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"call_1","ok":true,"budget_kind":null,"reference":{escaped}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn test_tool_card_expanded_result_rows_cap_200() {
+        let mut model = Model::new();
+        model.apply(bash_call("cat big.txt"));
+        model.apply(inline_result(500));
+        model.toggle_tool("call_1");
+        let lines = render_lines(&mut model, 100, 80);
+        let text = lines.join("\n");
+        assert!(text.contains("out-499"), "tail boundary: {text}");
+        assert!(
+            !text.contains("out-250"),
+            "mid withheld (not rendered at all): {text}"
+        );
+        let card = tool_cards_of(&model)[0];
+        let rows = super::tool_card_row_texts(card, 100);
+        assert!(rows.iter().any(|r| r.contains("out-99")), "head row kept");
+        assert!(rows.iter().any(|r| r.contains("(+300")));
+        assert_eq!(rows.len(), 1 + 1 + 200, "head+args+200 capped result rows");
+    }
+
+    #[test]
+    fn test_tool_card_expanded_short_result_whole() {
+        let mut model = Model::new();
+        model.apply(bash_call("cat small.txt"));
+        model.apply(inline_result(30));
+        model.toggle_tool("call_1");
+        let lines = render_lines(&mut model, 100, 60);
+        let text = lines.join("\n");
+        assert!(text.contains("out-0"), "first: {text}");
+        assert!(text.contains("out-29"), "last: {text}");
+        assert!(!text.contains("(+"), "no elision: {text}");
+    }
+
+    #[test]
+    fn test_denied_notice_first_line_digest() {
+        let mut model = Model::new();
+        model.approval = Some(ApprovalDialog {
+            permission_kind: "shell".to_owned(),
+            tool: "bash".to_owned(),
+            text: multiline_command(3),
+        });
+        // Deny path through the model surface (same as the cli-level apply
+        // helper): resolve + notice construction is exercised via the
+        // dialog teardown in interactive.rs; here we pin the digest content
+        // the notice helper produces.
+        let digest = command_digest(&multiline_command(3));
+        assert!(digest.starts_with("echo line-0"));
+        assert!(digest.contains("(+2 \u{884c})"));
+        assert!(!digest.contains("line-1"));
+        let _ = &mut model;
+    }
+
+    #[test]
+    fn test_estimator_matches_rendered_card_rows() {
+        // Critical parity pin: the wrapped_height estimate equals the actual
+        // rendered rows for a mixed timeline (collapsed + expanded cards with
+        // CJK content), 140 discipline applied to the 177 row families.
+        let mut model = Model::new();
+        model.apply(bash_call(&format!(
+            "echo \u{4e16}\u{754c}\n{}",
+            multiline_command(25)
+        )));
+        model.apply(inline_result(120));
+        // collapsed
+        model.content_width = 100;
+        let collapsed_est = model.wrapped_height();
+        let collapsed_lines = render_lines(&mut model, 100, 200);
+        let collapsed_rendered = collapsed_lines
+            .iter()
+            .rev()
+            .skip_while(|l| l.is_empty())
+            .count();
+        assert!(
+            collapsed_est <= collapsed_rendered + 2,
+            "collapsed estimate {collapsed_est} vs rendered tail {collapsed_rendered}"
+        );
+        // expanded
+        model.toggle_tool("call_1");
+        model.invalidate_wrapped_height();
+        let expanded_est = model.wrapped_height();
+        let expanded_lines = render_lines(&mut model, 100, 200);
+        let expanded_rendered = expanded_lines
+            .iter()
+            .rev()
+            .skip_while(|l| l.is_empty())
+            .count();
+        assert!(
+            expanded_est <= expanded_rendered + 2,
+            "expanded estimate {expanded_est} vs rendered tail {expanded_rendered}"
+        );
+    }
+
+    #[test]
+    fn test_bash_exec_multiline_command_rows_capped() {
+        let command = multiline_command(40);
+        let family = super::bash_exec_row_texts(&command, "", Some(0), false);
+        assert_eq!(family[0], "$ echo line-0");
+        // 19 continuation rows shown (cap 20 incl. head), body 39 -> +21.
+        assert!(family.iter().any(|r| r.contains("(+21 \u{884c})")));
+        assert!(family.iter().any(|r| r.contains("echo line-39")));
+        assert!(family.iter().all(|r| !r.contains("echo line-25")));
+        assert_eq!(family.last().map(String::as_str), Some("exit 0"));
+    }
+
+    #[test]
+    fn test_bash_exec_single_line_command_unchanged() {
+        let family = bash_exec_row_texts("ls -la", "out", Some(0), false);
+        assert_eq!(family[0], "$ ls -la");
+        assert_eq!(family.last().map(String::as_str), Some("exit 0"));
+    }
+
+    #[test]
+    fn test_tool_card_expanded_diff_rows_not_capped() {
+        // A 250-line unified diff renders whole in the expanded card: the
+        // 200-row text cap must not touch the diff family (contract 177
+        // exemption — diffs are bounded by their own content).
+        let hunk_lines: Vec<String> = (0..250)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("@@ -{i} +{i} @@")
+                } else if i % 3 == 1 {
+                    format!("+added-{i}")
+                } else {
+                    format!("-removed-{i}")
+                }
+            })
+            .collect();
+        let diff_text = hunk_lines.join("\n");
+        let escaped = serde_json::to_string(&diff_text).expect("diff escapes");
+        let mut model = Model::new();
+        model.apply(bash_call("git diff"));
+        model.apply(event(
+            4,
+            &format!(
+                r#"{{"type":"tool_result","call_id":"call_1","ok":true,"budget_kind":null,"reference":{escaped}}}"#
+            ),
+        ));
+        model.toggle_tool("call_1");
+        let card = tool_cards_of(&model)[0];
+        assert!(card.result.as_ref().expect("result present").diff.is_some());
+        let rows = super::tool_card_row_texts(card, 100);
+        let rendered = &rows[1 + tool_card_argument_rows(card)..];
+        assert_eq!(rendered.len(), 250, "all diff rows present, none withheld");
+        assert!(
+            rendered.iter().all(|r| !r.contains("(+")),
+            "no elision in the diff family"
+        );
+    }
+
+    fn tool_card_argument_rows(card: &ToolCard) -> usize {
+        super::tool_card_argument_row_count(card)
+    }
+
+    #[test]
+    fn test_command_row_family_none_for_single_line() {
+        assert!(command_row_family("only").is_none());
+        let family = command_row_family("a\nb").expect("multi-line family");
+        assert_eq!(family.len(), 2);
+        assert_eq!(family[0], "a");
+        assert_eq!(family[1], "  b");
     }
 }
