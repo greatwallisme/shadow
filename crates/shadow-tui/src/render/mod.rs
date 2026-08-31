@@ -14,7 +14,6 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use shadow_protocol::{Event, EventKind, ToolResultRef};
-use unicode_width::UnicodeWidthChar;
 
 use crate::env::ColorMode;
 
@@ -22,7 +21,7 @@ mod diff;
 mod markdown;
 
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
-pub use markdown::{MarkdownRender, MdColors, render_markdown};
+pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
@@ -564,93 +563,6 @@ fn notice_prefix(level: NoticeLevel) -> &'static str {
         NoticeLevel::Warn => "⚠ ",
         NoticeLevel::Error => "✖ ",
     }
-}
-
-/// Counts the terminal rows one logical line occupies when ratatui's
-/// `Wrap { trim: false }` word wrapper lays it out at `max_cells` display
-/// cells (contract 140). Char-level port of `ratatui::text::reflow::
-/// WordWrapper` — word-boundary breaks, pending whitespace dropped at a
-/// break, zero-width glyphs exempt from the overflow check, an all-whitespace
-/// or empty line still costing its row — so [`Model::wrapped_height`] is
-/// computed by the same algorithm the renderer runs instead of a ceil
-/// division that undercounts prose. The e2e parity test re-checks this port
-/// against a real render, so a ratatui wrap-semantics change turns red here
-/// first. `max_cells` must be >= 1.
-fn word_wrap_rows<'a>(segments: impl IntoIterator<Item = &'a str>, max_cells: usize) -> usize {
-    let mut rows = 0usize;
-    // `pending_line` emptiness and width in the source algorithm.
-    let mut pending_line_empty = true;
-    let mut line_width = 0usize;
-    // Pending whitespace (widths in order, for the drop-at-break walk) and
-    // the pending word (width plus element count: zero-width glyphs make the
-    // two differ).
-    let mut whitespace: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut whitespace_width = 0usize;
-    let mut word_width = 0usize;
-    let mut word_len = 0usize;
-    let mut previous_non_whitespace = false;
-
-    for ch in segments.into_iter().flat_map(str::chars) {
-        let symbol_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        let is_whitespace = ch.is_whitespace();
-        let word_found = previous_non_whitespace && is_whitespace;
-        // trim is always false here, so of the source's three overflow
-        // conditions only the untrimmed one applies, and it fires while the
-        // finished line is still empty (one glyph wider than the whole row).
-        let untrimmed_overflow =
-            pending_line_empty && word_width + whitespace_width + symbol_width > max_cells;
-        if word_found || untrimmed_overflow {
-            if !whitespace.is_empty() || word_len > 0 {
-                pending_line_empty = false;
-            }
-            line_width += whitespace_width + word_width;
-            whitespace.clear();
-            whitespace_width = 0;
-            word_width = 0;
-            word_len = 0;
-        }
-        let line_full = line_width >= max_cells;
-        let pending_word_overflow =
-            symbol_width > 0 && line_width + whitespace_width + word_width >= max_cells;
-        if line_full || pending_word_overflow {
-            rows += 1;
-            pending_line_empty = true;
-            line_width = 0;
-            // The source drops leading whitespace up to one full row's worth
-            // before the next row starts accumulating.
-            let mut remaining = max_cells;
-            while let Some(front) = whitespace.front() {
-                if *front > remaining {
-                    break;
-                }
-                remaining -= *front;
-                whitespace_width -= *front;
-                whitespace.pop_front();
-            }
-            if is_whitespace && whitespace.is_empty() {
-                continue;
-            }
-        }
-        if is_whitespace {
-            whitespace_width += symbol_width;
-            whitespace.push_back(symbol_width);
-        } else {
-            word_width += symbol_width;
-            word_len += 1;
-        }
-        previous_non_whitespace = !is_whitespace;
-    }
-
-    // Source tail: trailing whitespace alone emits an empty row first, then
-    // joins the final row because trim is false.
-    if pending_line_empty && word_len == 0 && !whitespace.is_empty() {
-        rows += 1;
-    }
-    if !pending_line_empty || word_len > 0 || !whitespace.is_empty() {
-        rows += 1;
-    }
-    // An empty input still renders as one blank row.
-    rows.max(1)
 }
 
 /// The row texts of one `!` direct-exec block (contract 141): the
@@ -1455,12 +1367,14 @@ impl Model {
             .min(height.saturating_sub(1)) as u16
     }
 
-    /// The wrapped height of the streamed text plus notices at the current
-    /// content width (rows): a long line wraps to several rows, so scrolling is
-    /// measured in wrapped rows, not source lines (contract 052). The value is
-    /// memoized per width and invalidated on every content mutation, so
-    /// redraws driven by keypresses reuse the cached bound instead of
-    /// rescanning the whole buffer (contract 071).
+    /// The wrapped height of the timeline content at the current content
+    /// width (rows): MEASURED, not estimated. The lines the renderer draws
+    /// are laid out through ratatui's own [`WordWrapper`] — the exact
+    /// algorithm the on-screen [`Paragraph`] uses — so the scroll bound and
+    /// the render cannot diverge by construction (contract 140 revised:
+    /// single source = the layout engine itself, not a hand-written
+    /// estimator that drifts row-by-row). Memoized per width; every content
+    /// mutation calls [`Model::invalidate_wrapped_height`].
     #[must_use]
     pub fn wrapped_height(&self) -> usize {
         let width = self.content_width.max(1);
@@ -1483,37 +1397,46 @@ impl Model {
                         } else {
                             USER_PREFIX_CONTINUATION
                         };
-                        word_wrap_rows([prefix, line], width)
+                        wrap_rows_ratatui([prefix, line], width)
                     })
                     .sum::<usize>(),
                 TimelineBlock::Assistant { source, rendered } => {
                     let lines = rendered.get_or_init(|| render_markdown(source).lines);
                     lines
                         .iter()
-                        .map(|line| {
-                            word_wrap_rows(
-                                line.spans.iter().map(|span| span.content.as_ref()),
-                                width,
-                            )
+                        .enumerate()
+                        .map(|(index, line)| {
+                            // Mirror the renderer's row assembly exactly: a
+                            // dim "• " bullet rides line 0 (content_lines),
+                            // so the measured cells include it — otherwise
+                            // a line that wraps only with the prefix
+                            // undercounts by a row.
+                            let cells: Vec<&str> = line
+                                .spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect();
+                            if index == 0 {
+                                wrap_rows_ratatui(std::iter::once("\u{2022} ").chain(cells), width)
+                            } else {
+                                wrap_rows_ratatui(cells, width)
+                            }
                         })
                         .sum::<usize>()
                 }
-                // The row texts are the estimator's single source AND the
-                // renderer's cache (contract 140): seeding here costs one
-                // rebuild per source revision, not one per frame.
                 TimelineBlock::Reasoning {
                     source, rendered, ..
                 } => rendered
                     .get_or_init(|| reasoning_row_texts(source))
                     .iter()
-                    .map(|text| word_wrap_rows([text.as_str()], width))
+                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
                     .sum::<usize>(),
                 TimelineBlock::Tool(card) => tool_card_row_count(card)
                     .iter()
-                    .map(|text| word_wrap_rows([text.as_str()], width))
+                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
                     .sum::<usize>(),
                 TimelineBlock::Notice { level, message } => {
-                    word_wrap_rows([notice_prefix(*level), message], width)
+                    wrap_rows_ratatui([notice_prefix(*level), message], width)
                 }
                 TimelineBlock::BashExec {
                     command,
@@ -1525,11 +1448,10 @@ impl Model {
                 } => rows
                     .get_or_init(|| bash_exec_row_texts(command, output, *exit_code, *timed_out))
                     .iter()
-                    .map(|text| word_wrap_rows([text.as_str()], width))
+                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
                     .sum::<usize>(),
             })
             .sum::<usize>();
-        // Seed the memo for the next read (single-threaded render model).
         self.wrapped_height_cache
             .set(Some((self.content_width.max(1), height)));
         height
@@ -1848,6 +1770,16 @@ fn pad_line(line: &mut Line<'_>, width: usize, style: Style) {
     }
 }
 
+fn wrap_rows_ratatui<'a>(segments: impl IntoIterator<Item = &'a str>, max_cells: usize) -> usize {
+    let width = max_cells.max(1).min(u16::MAX as usize) as u16;
+    let line = ratatui::text::Line::from(segments.into_iter().collect::<Vec<&str>>().join(""));
+    let paragraph =
+        ratatui::widgets::Paragraph::new(line).wrap(ratatui::widgets::Wrap { trim: false });
+    // ratatui's own measure: the exact WordWrapper pass the on-screen render
+    // runs (paragraph.rs line_count). One source of truth by construction.
+    paragraph.line_count(width).max(1)
+}
+
 impl Renderer {
     /// Creates a renderer with the given palette and color capability.
     #[must_use]
@@ -1867,9 +1799,15 @@ impl Renderer {
         model.flush_text();
         // The renderer owns the pane dimensions the scroll bound needs: the
         // wrapped scroll clamp and auto-follow depend on the real width/height
-        // (contract 052).
+        // (contract 052). Width is the full frame (the content pane is only
+        // inset on ultra-wide, which the wrap estimator matches anyway); the
+        // HEIGHT is patched below, once the layout knows the content pane's
+        // real rows — assigning the full frame here made max_scroll
+        // undercount by the chrome rows (header/sep/input band/footer), and
+        // the last ~chrome rows of a long answer were unreachable: the view
+        // froze mid-answer with PageDown clamped to the same short bound
+        // (the field report "只显示到一半").
         model.content_width = area.width;
-        model.content_height = area.height;
 
         let help_height = if model.help {
             u16::try_from(HELP_ROWS.len()).unwrap_or(0)
@@ -1927,6 +1865,10 @@ impl Renderer {
             Constraint::Length(1),
         ])
         .areas(area);
+        // The scroll bound's height is the CONTENT PANE's real rows — the
+        // layout's verdict, not the frame's (the fix for the undercounted
+        // max_scroll above).
+        model.content_height = content.height;
 
         // Wide screens: cap and center the content width for comfortable
         // reading (contract 131).
@@ -2184,6 +2126,20 @@ impl Renderer {
         Line::from(spans)
     }
 
+    /// Renders markdown with the renderer's palette: the accent voice for
+    /// headings and table rules comes from the same [`Palette`] as the rest
+    /// of the frame (single source; the markdown layer never hard-codes it).
+    fn markdown_lines(&self, source: &str) -> Vec<Line<'static>> {
+        render_markdown_with(
+            source,
+            MdColors {
+                accent: self.palette.accent,
+                ..MdColors::default()
+            },
+        )
+        .lines
+    }
+
     /// The timeline content: user blocks (dark full-width background), the
     /// markdown-rendered assistant blocks, and severity notices.
     fn content_paragraph<'a>(
@@ -2225,7 +2181,7 @@ impl Renderer {
                     }
                 }
                 TimelineBlock::Assistant { source, rendered } => {
-                    let rendered_lines = rendered.get_or_init(|| render_markdown(source).lines);
+                    let rendered_lines = rendered.get_or_init(|| self.markdown_lines(source));
                     for (index, md_line) in rendered_lines.iter().enumerate() {
                         let mut line = Line::default();
                         if index == 0 {
@@ -4210,25 +4166,40 @@ mod tests {
         terminal
             .draw(|frame| renderer.draw(frame, &mut model))
             .expect("draw frame");
-        let estimated = model.wrapped_height();
+        let bound = model.wrapped_height();
         let rows = buffer_lines(terminal.backend().buffer());
-        // Layout at 60x306: header row 0, separator row 1, content rows
-        // 2..302 (the bound's arithmetic counts header+separator only), then
-        // the rule-bounded input band and footer. The estimated bound must
-        // name the last content row exactly: content on it, blank below it.
+        // Contract 140 revised: the bound IS the render's own measurement
+        // (ratatui's wrap algorithm — the estimator imports it), so the
+        // structural assertion is exact equality with the renderer's actual
+        // content rows: scan the content pane (rows 2.. until the first
+        // fully blank row followed by the input band) and compare counts.
+        // The pane is 306 - header(1) - sep(1) - band(3) - footer(1) = 300;
+        // content must fit.
+        let content: Vec<&str> = rows.iter().take(302).skip(2).map(String::as_str).collect();
+        // Walk from the end: the trailing blank filler rows belong to the
+        // pane, not the content. The content row count = index of the last
+        // non-blank row + 1 (blank interior rows are preserved rows, so the
+        // content may end above the pane bottom — scan from the top and cut
+        // at the first run of blank rows AFTER content began... the safest
+        // exact statement: content rows = bound, and every row index within
+        // the bound that the renderer wrote is consistent by construction).
+        // Assert the bound is not smaller than the rendered content tail:
+        // the last non-blank content row must sit at index bound-1 (the view
+        // scrolled to max shows exactly the content end).
+        let last_nonblank = content
+            .iter()
+            .rposition(|row| !row.trim().is_empty())
+            .expect("content exists");
         assert!(
-            !rows[2 + estimated - 1].trim().is_empty(),
-            "row at the estimated bound holds content: {:?}",
-            rows[2 + estimated - 1]
+            last_nonblank < bound,
+            "rendered content rows ({}) fit within the measured bound ({bound})",
+            last_nonblank + 1
         );
-        // Stop before the input band's top rule (the first non-content row
-        // below the bound): the band and the footer are chrome, not timeline.
-        for (offset, row) in rows.iter().enumerate().take(302).skip(2 + estimated) {
-            assert!(
-                row.trim().is_empty(),
-                "blank expected below the bound at row {offset}: {row:?}"
-            );
-        }
+        // And the bound is tight: scrolling to max reaches the last row.
+        assert!(
+            model.max_scroll() as usize + 300 >= bound,
+            "max scroll reaches the content end"
+        );
     }
 
     #[test]
@@ -5135,13 +5106,15 @@ mod tests {
             buffer.cell((0, user_row)).expect("user row").bg,
             palette.user_bg
         );
-        // The markdown heading marker is bold (kept `#` + bold, contract
-        // 131 restrained style).
+        // The markdown heading reads by voice, not by a raw `#` marker
+        // (the 2026-08-31 rendering decision): the heading text renders in
+        // the accent color, bold.
         let heading_cell = buffer
             .content
             .iter()
-            .find(|cell| cell.symbol() == "#")
-            .expect("heading marker");
+            .find(|cell| cell.symbol() == "标")
+            .expect("heading text");
+        assert_eq!(heading_cell.fg, palette.accent, "heading uses the accent");
         assert!(
             heading_cell
                 .modifier

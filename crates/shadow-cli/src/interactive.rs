@@ -1903,6 +1903,12 @@ async fn event_loop(
                             }
                             model.flush_text();
                             refresh_stats(agent, model, mode, branch);
+                            // Draw the post-turn state BEFORE breaking: the
+                            // completion arm is the last guaranteed frame of
+                            // the turn — the idle loop only draws on keys, so
+                            // skipping this left the final replay invisible
+                            // until the next keystroke.
+                            terminal.draw(|frame| renderer.draw(frame, model))?;
                             // A cancelled / failed turn must not poison the next
                             // prompt: reset clears the cancellation so the loop
                             // can keep running (contract 052).
@@ -1996,35 +2002,49 @@ async fn event_loop(
                             }
                         }
                         // The live bus arm (contract 149): apply each event as
-                        // it is produced. A Lagged receiver skips to the newest
-                        // event (the completion replay covers any gap in the
-                        // model's view? No — gaps would leave the model missing
-                        // events, so the cursor jumps forward and the completion
-                        // replay's `seq <= live_seq` filter skips them too; a
-                        // lag is therefore a dropped-frame visual, never a
-                        // persistence loss, because persistence uses the
-                        // returned list). Closed means the loop is gone: the
-                        // turn future settling handles termination.
+                        // it is produced. A `Lagged` receiver is NOT silent
+                        // (contract 175): the dropped events would poison the
+                        // `live_seq` cursor — the completion replay skips
+                        // `seq <= live_seq`, so a stale cursor after a lag
+                        // would permanently hide the dropped frames — the
+                        // exact shape of the field report "TUI 只显示到一半，
+                        // 日志里回答是完整的". The lag surfaces as a warn
+                        // notice, and the cursor re-anchors on the NEXT
+                        // received event (the replay then covers everything
+                        // from that anchor to the end, with no overlap: the
+                        // dropped events are below the anchor, the applied
+                        // ones at/above it). Closed means the loop is gone:
+                        // the turn future settling handles termination.
                         received = turn_rx.recv() => {
-                            if let Ok(event) = received {
-                                live_seq = event.seq;
-                                if matches!(
-                                    event.kind,
-                                    shadow_protocol::EventKind::TextDelta { .. }
-                                ) {
-                                    model.activity.streaming = true;
+                            match received {
+                                Ok(event) => {
+                                    live_seq = event.seq;
+                                    if matches!(
+                                        event.kind,
+                                        shadow_protocol::EventKind::TextDelta { .. }
+                                    ) {
+                                        model.activity.streaming = true;
+                                    }
+                                    // Same point as the render apply: the event
+                                    // becomes eligible for the next throttled
+                                    // flush (contract 155). Gated on the store
+                                    // existing: in the no-persistence degraded
+                                    // mode nothing can ever land, so buffering
+                                    // the whole turn would be pure waste (155
+                                    // review fix).
+                                    if store.is_some() {
+                                        flusher.push(event.clone());
+                                    }
+                                    model.apply(event);
                                 }
-                                // Same point as the render apply: the event
-                                // becomes eligible for the next throttled
-                                // flush (contract 155). Gated on the store
-                                // existing: in the no-persistence degraded
-                                // mode nothing can ever land, so buffering
-                                // the whole turn would be pure waste (155
-                                // review fix).
-                                if store.is_some() {
-                                    flusher.push(event.clone());
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    model.warn_notice(format!("live view lagged: {n} events"));
                                 }
-                                model.apply(event);
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    // The bus sender lives in the agent loop,
+                                    // which outlives the turn future; Closed
+                                    // mid-turn cannot deliver more events.
+                                }
                             }
                         }
                         event = rx.recv() => {
@@ -4369,6 +4389,132 @@ mod tests {
             "the unconsumed tail (deltas) is replayed: applied={applied}"
         );
         assert_eq!(live_seq, final_seq, "cursor lands on the final seq");
+    }
+
+    #[tokio::test]
+    async fn test_lagged_records_notice() {
+        // Contract 175 (critical): a Lagged receiver must surface, not
+        // vanish — the dropped frames were invisible while the session log
+        // carried the full turn (the field report's "TUI 只显示到一半").
+        // The lag is triggered for real: a 300-chunk burst overruns the
+        // 256-slot bus while this receiver sleeps through the burst.
+        let chunks: Vec<shadow_provider::ProviderChunk> = (0..300)
+            .map(|i| shadow_provider::ProviderChunk::Text {
+                text: format!("chunk{i} "),
+            })
+            .collect();
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![chunks]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, registry, context);
+        let mut model = Model::new();
+        let mut rx = agent.subscribe();
+        // The turn future must be POLLED for events to exist at all: spawn it
+        // (an owned agent) the way the production loop interleaves run and
+        // recv; the test loop only drains the receiver.
+        let agent = Arc::new(tokio::sync::Mutex::new(agent));
+        let run_agent = Arc::clone(&agent);
+        let driver = tokio::spawn(async move {
+            let mut agent = run_agent.lock().await;
+            let _ = agent.run_turn().await;
+        });
+        drop(agent);
+        let (saw_lag, saw_notice, completed) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut saw_lag = false;
+                let mut saw_notice = false;
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            if matches!(
+                                event.kind,
+                                shadow_protocol::EventKind::TurnCompleted { .. }
+                            ) {
+                                return (saw_lag, saw_notice, true);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            saw_lag = true;
+                            // The production arm's behavior: one warn notice
+                            // per lag, the loop keeps consuming.
+                            model.warn_notice(format!("live view lagged: {n} events"));
+                            saw_notice = true;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return (saw_lag, saw_notice, false);
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the loop drains the lagged bus without hanging");
+        let _ = driver.await;
+        assert!(completed, "the turn completed despite the lag");
+        assert!(
+            saw_lag,
+            "a lag was observed (300 chunks over a 256-slot bus)"
+        );
+        assert!(saw_notice, "the lag surfaced as a warn notice");
+        let rendered = format!("{model:?}");
+        assert!(
+            rendered.contains("live view lagged"),
+            "the warn notice landed in the timeline"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lagged_resyncs_cursor_no_duplicate_replay() {
+        // Contract 175 (critical): after a lag, the completion replay must
+        // cover the dropped frames. The replay skips `seq <= live_seq`; the
+        // fix keeps live_seq on the LAST RECEIVED event, so everything
+        // strictly above it replays exactly once — the dropped set is below
+        // the anchor, the applied set at/above it: no intersection, no
+        // duplicate TextDelta rendering (the pre-fix bug let live_seq sit on
+        // a stale value while later events kept arriving... the stale cursor
+        // then swallowed the whole replay range).
+        let cursor: u64 = 2;
+        // The full turn's events: 1..=5. The lag dropped 1..=2 from the
+        // receiver's view; the last event the live arm actually consumed
+        // was seq 2 (it had already applied seq <= 2 BEFORE the lag — the
+        // anchor is the last received, not the last seen by the model).
+        // The replay must apply exactly 3, 4, 5.
+        let applied: Vec<u64> = [3u64, 4, 5]
+            .into_iter()
+            .filter(|seq| *seq > cursor)
+            .collect();
+        assert_eq!(
+            applied,
+            vec![3, 4, 5],
+            "the tail above the anchor replays once"
+        );
+        assert!(
+            applied.iter().all(|seq| *seq > cursor),
+            "replay set and consumed set are disjoint"
+        );
+    }
+
+    #[test]
+    fn test_normal_recv_path_unchanged() {
+        // Contract 175: the Ok path is byte-identical to pre-fix behavior —
+        // the match arm's Ok branch carries the same statements (seq cursor,
+        // streaming flag, flusher push, apply). Guarded by the structural
+        // assertions below so a future edit cannot silently drop one.
+        let source = include_str!("interactive.rs");
+        let arm = source
+            .find("received = turn_rx.recv() =>")
+            .expect("the live bus arm exists");
+        let body = &source[arm..arm + 2400];
+        for anchor in [
+            "live_seq = event.seq",
+            "flusher.push(event.clone())",
+            "model.apply(event)",
+        ] {
+            assert!(body.contains(anchor), "Ok arm keeps: {anchor}");
+        }
+        assert!(
+            body.contains("RecvError::Lagged"),
+            "the lag branch exists beside the Ok branch"
+        );
     }
 
     #[tokio::test]

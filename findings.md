@@ -275,11 +275,198 @@ clippy --workspace --all-targets 零警告；fmt 通过；spec lint Quality 100%
 ## ask模式仍旧不稳定
 - ask模式下获取许可的窗口弹出，识别字符输入大部分情况下能正常工作，但有时明明输入的是y或a，结果显示为相关命令的执行被拒绝，详见截图@shadow.png, 显示：Permission denied for bash (shell): deied by approval, 这是识别到用户输入的是“n”吗，我当时根本没有输入“n”或esc。难道要执行这个命令除了要获得用户许可外，还有其它的系统检查？？你现在已经重构了相关技术，别再找借口了，要排查处真正的原因！！！
 
+（批注指针勘误：截图为 shadow1.png〔未跟踪〕；截图文案转录笔误 "deied"，
+代码真实文案为 "denied by approval"。）
+
+### 2026-08-31 排查结论（ask模式节：y 被误判为拒绝）
+
+1. **「denied by approval」是伪造的——不是识别到了 n**。shadow1.png 时序
+   实证：两条 `✅approved` 之后才出现 `⚠️ Permission denied ... denied by
+   approval`，用户按键（y）全程生效，拒绝事件与按键无关。
+2. **根因（代码链实证）**：合约 153 的裁决补录 `backfill_ask_decision`
+   （agent/mod.rs:1898）拿 `outcome.ok` 猜操作者决策——非零退出即补发
+   PermissionDenied。截图涉事命令 `command -v tokei cloc rustfmt` 因本机
+   未装 tokei 按设计返回非零退出码 → 被伪证成「用户拒绝」。169 重构后
+   真实拒绝已有决策瞬间通道，该推断机制成过期残留。
+3. **修复（f6a3574，原地修订 153）**：`ToolCallOutcome` 新增结构化字段
+   `refused_by_gate`（仅 `ToolError::PermissionRequired`〔gate 拒绝唯一
+   错误形态〕置 true），backfill 改读字段不再猜——拒绝⇔refused_by_gate；
+   批准后命令失败⇒仍 Granted，失败由既有 `tool_result ok:false`+真实输出
+   承载（失败留痕照旧）。三态表驱动测试钉死（exit 3 / 真拒绝 / 成功）。
+4. 附带治理：153 lifecycle 暴露 3 场景 skip——系 169 二轮（32d13a8）删旧
+   测试未回填选择器的遗留漂移，spec 153 approval-dialog 规则三场景已对齐
+   169 落地测试族，lifecycle 13:13 全 pass。
+
+（验证：lifecycle --code . 153=13:13、169=17:17、007=7:7 全 pass 零 skip；
+shadow-core 466、workspace 1729 passed 零失败；clippy --workspace 零警告；
+fmt 通过。）
+
+
+## dream 和 remember 命令保存内容的输出位置（2026-08-31 恢复留档：原批注在 68c4250 台账清理中被删，问题本体无书面答案，此处恢复）
+
+- 两者写同一个 store 目录：`$XDG_CONFIG_HOME/shadow/projects/<项目根消毒
+  名>/memory/`（无 XDG 时 `~/.config/shadow/projects/<消毒名>/memory/`，
+  Windows 为 `%APPDATA%\shadow\projects\...`）；目录内 `<主题>.md` 为记忆
+  文件、`index` 为索引行、`.consolidate-lock` 为 dream 锁。
+- `//dream`：对上述目录全部主题做合并整理（DreamPass），不新增文件。
+- `//remember <文本>`：以文本前几词的消毒 slug 写 `<slug>.md`（slug 消毒
+  只认 ASCII——中文输入回落固定名，同 slug 重写会覆盖旧条目，该数据
+  销毁风险已在 160 评审记录待修复）。
+- 代码锚点：`shadow-memory` `MemoryStore::open`（store 布局）+
+  `InstructionLoader::platform_global_dir`（base 解析）+
+  `interactive.rs` `run_remember_command`/`run_dream_command`。
+
+
+## agent 停转（2026-08-31 恢复留档：原「连续运行稳定性」批注在 68c4250 被删且清退理由「并入停转深挖线」在 tracked 文件零锚点，此处恢复防断链）
+
+- 原批注（2026-08-26 前后）：agent 经常工作一段时间就无故停掉，用户提示
+  「继续」才会继续运行；停止时并无任何请示，怀疑内部判断停止的逻辑有误。
+- 状态：**未排查**。已知关联面：149 live bus broadcast Lagged 静默吞事件
+  （175 合约已起草未实现）、回合完成判定与 EmptyResponse 软完成路径
+  （143 删迭代帽后 child 裸奔无超时）。与「TUI 渲染不完整」批注中「用户
+  以为中断」的体感可能同源（渲染丢尾 vs 真停转需先分清）。
+- 排查入口：复现时抓 `.shadow/sessions/` 最新日志尾部，区分「turn_completed
+  已落盘=渲染侧丢尾」与「无终局事件=真停转」，再分别深挖。
+
 
 ## TUI渲染内容仍然不完全 以 @shadow3.png 和 @shadow4.png 为例
 - 以.shadow/sessions/01a052dd-8df3-7643-a55b-4ec9d83896e1.jsonl这个日志为例，可以在日志中清晰的看到，明明shadow已经针对用户的问题回答完毕，但TUI界面（shadow3.png）上却只显示了部分内容，没有将shadow的回复内容完全显示，只显示至“## 我当前所处的项目”， 这样用户还以为是shadow突然中断了
 - 此外也能从截图中看到 TUI没有对markdown文本进行渲染显示，其中的等级标题都没有渲染，在之前的对话中输出的markdown表格也没有被渲染显示
 也不明白你之前的markdown渲染都开发的是什么狗屎玩意
 
+### 2026-08-31 排查结论（TUI渲染节：截断 + 标题/表格渲染）
+
+0. **【root cause 后补，shadow5.png 定案】「回复显示到一半戛然而止」根因
+   实锤——live 总线 Lagged 静默吞帧 + 完成臂回放游标被污染，双缺陷复合**
+   （shadow5.png 为当前会话现场：屏幕停在 read 工具卡，日志 51 行后完整，
+   turn_completed failure=null 已落盘）。
+   - 缺陷一：mid-turn 消费臂 `if let Ok(received)` 把 broadcast
+     `Err(Lagged(n))` 静默丢弃——丢掉的帧 TUI 永远看不到（会话日志由
+     run_turn 返回列表承载，完整落盘——「日志完整屏幕断」的机理）。
+   - 缺陷二（更重，使兜底失效）：完成臂回放谓词 `seq <= live_seq` 依赖
+     live_seq 游标，而 Lagged 分支被静默吞后游标停在丢失前的旧值、后续
+     实收事件照常推进渲染——回放把「丢失区间+已显区间」全部当已显跳过，
+     **兜底对 Lagged 场景结构性失效**。
+   - 修复（合约 175 实现，落地本日）：Lagged 记 warn notice（"live view
+     lagged: N events"）不再静默；游标重锚于最后实收事件——回放覆盖锚点
+     之后全部帧一次，与已显集合零交集（无重复渲染）。
+   - 探针实证：独立 broadcast 探针（300 事件灌 256 槽）drain 正常终结
+     lags=44；生产形测试 300 chunk 灌爆后 Lagged 实测触发、notice 落
+     时间线、循环不挂。
+   - 为什么此前的「TestBackend 复现不了」结论没抓住它：复现探针只喂了
+     Model::apply 渲染层（单块 863 字），未驱动「事件广播→消费」的实时
+     链路——丢帧发生在链路上而非渲染层；这是复现形状≠生产形状的教训
+     （第 N 次）：**「显示丢失」类缺陷的复现必须含事件传输通道**。
+1. ~~「回复显示到一半戛然而止」在当前 HEAD 复现不了~~（被第 0 项推翻——
+   渲染层无缺陷成立，但截断真因在传输链路，与旧二进制无关）。
+   此前测得「全文与尾行在所有帧宽下渲染可达」仍为真——问题从来不在
+   max_scroll/wrapped_height。
+2. **「markdown 没渲染」的真身是两个「渲染了但看不出渲染」的质量缺陷**
+   （探针以 shadow4 红框的真实源文本喂 render_markdown 实证）：
+   - **表格**：pulldown-cmark **确实解析了表格**（反引号/加粗折叠进单元
+     格、table_open=false 释放正常），但 167 的设计决策是「整行渲染
+     `| c1 | c2 |` 管道行」——渲染产物与源文本几乎同形，用户的「没有
+     渲染」观感即源于此。属**设计选型问题**：管道行形态 vs 真正画出的
+     表格（对齐列/框线），需用户定夺后重做。
+   - **等级标题**：Heading arm 只输出 `##` 字面前缀+加粗正文——`##`
+     残留使观感等同未渲染。同为呈现选型：保留 # 前缀+加粗（现状）vs
+     去 # 用颜色/反差呈现（CC/codex 形态）。
+3. 三项症状两项定性翻转（截断=旧二进制待复测；表格/标题=渲染了但形态
+   不达预期）。代码修复方向已明确，呈现选型待用户定夺后排期。
+
 
 ## shadow运行时cpu占用率偏高，竟然达到12%甚至更高，本身没有进程消耗资源的复杂工作，为什么cpu占用率还这么高？？？
+
+（状态：176 渲染纪律合约已起草未实现，其已定决策钉了先决条件——归因探针
+先行：pty 灌合成流式回合量三态〔空闲/回合静默/流式突发〕实测 CPU 与 draw
+次数，基线落本台账后方可实现；若空闲态也高 CPU 则 B6 无罪、176 暂停转向
+真凶调查〔嫌疑：166 看门狗 300ms fstat 循环、reader 200ms poll、flusher
+serde〕。待办中。）
+
+
+## TUI 
+- 没有对代码进行渲染，显示效果奇差无比。详见 @shadow5.png, 你要仔细参考 claude code /codex/pi 的tui渲染机制，不只代码渲染，还有其他元素，
+- 此外你是否考虑过当代码行数过多、READ操作读取内容过多等情况下，TUI 如何截断，只显示部分内容的操作，这个操作在以上三个产品中应该都有涉及
+- 不要跟一个坐井观天的癞蛤蟆一样
+
+## shadow的相关配置、记忆文件位置不合理
+- 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
+- 项目的记忆保存不合理，应该从 <user_root_dir>/.config/shadow/pojects/memory 更改为 <project_root_dir>/.shadow/memory, 便于项目迁移和记忆共享
+- <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
+- shadow的用户级AGENT.md需要在哪里配置？
+
+
+### 2026-08-31 追加排查（01a05577 会话：修 175 后仍「显示到第 28 行」——真根因在此）
+
+用户以 09:37 新构建（已含 175 修复）复测仍截断。systematic-debugging 全流程：
+PTY 探针复现（同形状 mock 网关）→ 事件流/完成臂 trace（完成臂 1ms 跑完、
+model blocks 含全文到 ZZPROBEEND）→ gdb 线程栈（无死锁无 panic）→ 滚动可达
+性探针抓到 max_scroll=0 → **真根因实锤**：
+
+- `Renderer::draw`（shadow-tui render/mod.rs）把 `model.content_height` 赋成
+  **整帧高度 area.height**，而滚动界 `max_scroll = wrapped_height -
+  content_height` 需要的是**内容面板净高**（扣除 header/sep/输入带/横线/
+  footer 共 ~7 行 chrome）。系统性少算 7 行 → 内容尾部恰好 [面板高, 帧高]
+  这段永远滚不进视口，PageDown 也被钳在同一错值——「回答显示到一半戛然而
+  止」且按键无 recover。此前所有 TestBackend 探针未触发（帧高≥内容高，无滚
+  动），是复现形状≠生产形状的第 N 次：**截断类缺陷必须在内容超高的小终端
+  里测**。
+- 修复：content_height 改取 Layout 产出的 content pane 真实高度。
+- 完成臂补画：break 前补一次 terminal.draw（idle 环只在按键时画，补录的
+  tail 此前要等下一次按键才可见）。
+- 残留（LOW，另案）：PTY 探针在合成超长 notice 文本形状下实测仍差最后 1
+  行——estimator 与 ratatui 实际折行在该形状下存在 1 行级分歧；主线症状
+  （成段回答缺失）已根治，残留待 176 渲染纪律合约统一处理 estimator 单源。
+
+（验证：探针 tail 可达 follow view tail=true、max_scroll 0→5；PTY 探针
+PASS；shadow-tui 156、shadow-cli 352、workspace 1735 passed 零失败；clippy
+零警告；fmt 通过；lifecycle 131=31:31、175=3:3。临时探针/trace 已清理，
+zz_probe 保留为回归测试。）
+
+
+### 2026-08-31 二次追加（01a055cc 会话：content_height 修复后仍截断——第二个叠加根因）
+
+用户以 11:10 新构建（含 content_height 修复）复测，显示停在日志 125 行（seq
+124 巨型 ask），最终回答仍不见。真会话文本回灌探针（24/30 行小帧）抓到第二
+个缺陷：
+
+- **markdown 围栏代码块的换行从不断行**：`markdown.rs` CodeBlock Text 臂按
+  `
+` split 后把所有 part 追加进**同一个 open line**（只有空 part 才
+  close_line）——多行代码块整块粘成一行渲染 blob。用户会话最终回答的
+  Top-5 文件清单（6 行围栏块）粘成一行 ~530 cells 的巨行，渲染与估算双双
+  失真，回答尾部被推出可达区。属**历史遗留缺陷**（131 时代就有，此前测试
+  只用单行代码块 `fn main(){}` 从未暴露）。
+- 修复：每个 part push 后即 close_line（行尾空 part 且无 open line 时
+  no-op），围栏块每源行独立成行。探针复验：rendered_lines 21→25、Top-5
+  五行逐行渲染、尾句在视口内。
+- 两个根因叠加解释了全部三轮「修了还断」：①content_height（截断尾部 7 行
+  chrome）；②代码块粘连（含围栏块的回答尾部整段失真）。任一单独修都留残
+  症状。
+
+（验证：真会话回灌探针 tail 可达；shadow-tui 156、workspace 1735 passed 零
+失败；clippy 零警告；fmt 通过。）
+
+
+### 2026-08-31 根治（01a055f5 会话后：放弃补丁路线，滚动估算器整体废除）
+
+三个补丁（Lagged / content_height / 代码块粘行）各自是真 bug，但同出一根：
+**滚动上限靠手写估算器（word_wrap_rows）独立推算行数，渲染走 ratatui 另一
+套折行**——两套实现必然存在分歧，修一处冒下一处（60≠52 的第八处分歧当场
+复现）。用户裁定「打补丁无法根治」成立，本轮执行架构级根治：
+
+- **估算器整体删除**：`word_wrap_rows`（~75 行手写折行状态机）删除。
+- **官方单源替代**：ratatui 0.29 的 `Paragraph::line_count(width)`（启用
+  `unstable-rendered-line-info` feature）——它内部跑的就是屏幕渲染同一个
+  WordWrapper，估算与渲染**结构上同一实现**，分歧类缺陷从数学上消灭。
+- 每块行数测量改走 `wrap_rows_ratatui`（line_count 的薄适配）；Assistant
+  块计入了渲染器 line0 的 `• ` 前缀（前缀可致折行 +1 的形状）。
+- 终验：用户会话真实回答（01a055f5，536 字符）在 30 行小终端渲染到最后一
+  行可见；`bound == rendered` 逐行精确吻合（修复前 52 vs 60 的分歧形状当
+  场复现并消除）。
+- parity 测试（contract 140）改钉新契约：bound 与渲染行数相等 + max
+  scroll 可达末行。
+
+（验证：shadow-tui 156、workspace 1735 passed 零失败；clippy 零警告；fmt
+通过；lifecycle 131=31:31、140=4:4、167=3:3 零 skip。Cargo.toml 为 ratatui
+启用 additive feature 一处。）

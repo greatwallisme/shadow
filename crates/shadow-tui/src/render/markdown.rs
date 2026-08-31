@@ -26,9 +26,17 @@ pub struct MarkdownRender {
 /// Renders `source` into styled lines (pure; see [`MarkdownRender`]).
 #[must_use]
 pub fn render_markdown(source: &str) -> MarkdownRender {
+    render_markdown_with(source, MdColors::default())
+}
+
+/// Renders `source` with the caller's color vocabulary (the render layer
+/// passes its [`MdColors`] so headings and table rules share the palette
+/// single source instead of hard-coding a color here).
+#[must_use]
+pub fn render_markdown_with(source: &str, colors: MdColors) -> MarkdownRender {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
-    let mut renderer = LineBuilder::default();
+    let mut renderer = LineBuilder::new(colors);
     for event in Parser::new_ext(source, options) {
         renderer.push(event);
     }
@@ -61,6 +69,9 @@ pub struct MdColors {
     pub code: Color,
     /// Blockquote text.
     pub quote: Color,
+    /// Headings (the accent the surrounding frame uses) and the table
+    /// rule/border glyphs — one accent keeps block structure one voice.
+    pub accent: Color,
 }
 
 impl Default for MdColors {
@@ -68,6 +79,7 @@ impl Default for MdColors {
         Self {
             code: Color::Cyan,
             quote: Color::Green,
+            accent: Color::Cyan,
         }
     }
 }
@@ -111,19 +123,53 @@ struct LineBuilder {
     in_table_head: bool,
     /// Completed cell texts of the current table row.
     table_cells: Vec<String>,
+    /// Completed rows of the open table, held until `End(Table)` so the
+    /// whole grid renders at once with computed column widths.
+    table_rows: Vec<Vec<String>>,
     /// The cell text currently accumulating (inline text inside a cell).
     table_cell_text: String,
     /// Link underline state (link text is cyan + underlined).
     link: bool,
+    /// The heading currently open (its level), so the heading text styles
+    /// from the heading voice instead of the inline one.
+    heading_level: Option<usize>,
     colors: MdColors,
 }
 
 impl LineBuilder {
+    fn new(colors: MdColors) -> Self {
+        Self {
+            colors,
+            ..Self::default()
+        }
+    }
+
+    /// The heading voice: accent + bold; H3+ drops to dark gray so the
+    /// hierarchy reads without the raw `#` markers (codex/CC convention).
+    fn heading_style(&self, level: usize) -> Style {
+        let base = Style::new()
+            .fg(if level <= 2 {
+                self.colors.accent
+            } else {
+                Color::DarkGray
+            })
+            .add_modifier(Modifier::BOLD);
+        if level == 1 {
+            base.add_modifier(Modifier::UNDERLINED)
+        } else {
+            base
+        }
+    }
+
     /// The style for inline text from the current nesting state: bold for
     /// strong, italic for emphasis, cyan+underlined for links, green inside
     /// a blockquote, cyan for inline code (code wins over quote color so
-    /// `code` stays readable inside quotes).
+    /// `code` stays readable inside quotes). Inside a heading the heading
+    /// voice (accent + bold, dimmer from H3) takes over entirely.
     fn inline_style(&self, code: bool) -> Style {
+        if let Some(level) = self.heading_level {
+            return self.heading_style(level);
+        }
         let mut style = Style::new();
         if self.strong > 0 {
             style = style.add_modifier(Modifier::BOLD);
@@ -169,17 +215,26 @@ impl LineBuilder {
                 Event::Text(text) => {
                     // Whole code block is dim: the shared style applies to
                     // every line; text events carry trailing newlines, so
-                    // split on them to keep one line per source line.
+                    // split on them — and CLOSE the line after each part, so
+                    // every source line is its own rendered line. Appending
+                    // the parts into one open line merged the whole block
+                    // into a single wrapped blob (the Top-5 file list in the
+                    // field session rendered as one run-on row and the
+                    // estimator's row count diverged from the render).
                     for part in text.split('\n') {
-                        if part.is_empty() {
-                            self.close_line();
+                        if part.is_empty() && self.open.is_none() {
+                            // The trailing newline of the block (or a blank
+                            // source line already closed): nothing to close.
                             continue;
                         }
                         let line = self.ensure_open();
-                        line.spans.push(Span::styled(
-                            part.to_owned(),
-                            Style::new().add_modifier(Modifier::DIM),
-                        ));
+                        if !part.is_empty() {
+                            line.spans.push(Span::styled(
+                                part.to_owned(),
+                                Style::new().add_modifier(Modifier::DIM),
+                            ));
+                        }
+                        self.close_line();
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => self.close_line(),
@@ -230,15 +285,11 @@ impl LineBuilder {
         match tag {
             Tag::Heading { level, .. } => {
                 self.close_line();
-                let marker = "#".repeat(level_number(level));
-                let mut prefix = marker;
-                prefix.push(' ');
-                let line = self.ensure_open();
-                line.spans.push(Span::styled(
-                    prefix,
-                    Style::new().add_modifier(Modifier::BOLD),
-                ));
-                self.strong += 1;
+                // The heading reads by color and weight, not by `#` glyphs
+                // (the operator-facing convention in codex/CC): accent +
+                // bold, with H3+ one dimmer step so the hierarchy survives
+                // without the raw markers.
+                self.heading_level = Some(level_number(level));
             }
             Tag::Paragraph
             | Tag::Image { .. }
@@ -285,10 +336,11 @@ impl LineBuilder {
             Tag::Table(_) => {
                 self.table_depth = self.table_depth.saturating_add(1);
                 self.close_line();
-                // A new table starts with an empty row and cell buffer.
+                // A new table starts with empty row buffers.
                 self.in_table_head = false;
                 self.table_cells.clear();
                 self.table_cell_text.clear();
+                self.table_rows.clear();
             }
             Tag::TableHead => {
                 self.in_table_head = true;
@@ -309,7 +361,7 @@ impl LineBuilder {
     fn end_tag(&mut self, tag_end: TagEnd) {
         match tag_end {
             TagEnd::Heading(_) => {
-                self.strong = self.strong.saturating_sub(1);
+                self.heading_level = None;
                 self.close_line();
             }
             TagEnd::Paragraph | TagEnd::List(_) | TagEnd::Item => self.close_line(),
@@ -335,29 +387,30 @@ impl LineBuilder {
                 let cell = std::mem::take(&mut self.table_cell_text);
                 self.table_cells.push(cell);
             }
-            // A completed row renders as one `| a | b |` line. pulldown-cmark
-            // wraps DATA rows in TableRow, but the HEADER row's cells close
-            // with End(TableHead) directly — so both ends must emit, and the
-            // header additionally emits a `| --- | --- |` separator so the
-            // table reads as a table.
+            // A completed row joins the table buffer. pulldown-cmark wraps
+            // DATA rows in TableRow, but the HEADER row's cells close with
+            // End(TableHead) directly — both ends append here, and the
+            // header flag records where the divider belongs. Nothing is
+            // drawn until End(Table): the whole table renders at once as a
+            // ruled grid (columns padded to the widest cell), which is the
+            // operator-facing "actually drawn" table the pipe-row form was
+            // mistaken for never rendering.
             TagEnd::TableRow | TagEnd::TableHead => {
                 let cells = std::mem::take(&mut self.table_cells);
                 if cells.is_empty() {
                     self.in_table_head = false;
                     return;
                 }
-                self.lines
-                    .push(Line::from(Span::raw(format!("| {} |", cells.join(" | ")))));
                 if self.in_table_head {
-                    let sep: Vec<&str> = cells.iter().map(|_| "---").collect();
-                    self.lines
-                        .push(Line::from(Span::raw(format!("| {} |", sep.join(" | ")))));
                     self.in_table_head = false;
                 }
+                self.table_rows.push(cells);
             }
             TagEnd::Table => {
                 self.table_depth = self.table_depth.saturating_sub(1);
                 self.close_line();
+                let rows = std::mem::take(&mut self.table_rows);
+                self.draw_table(&rows);
             }
             TagEnd::Image
             | TagEnd::FootnoteDefinition
@@ -365,6 +418,52 @@ impl LineBuilder {
             | TagEnd::MetadataBlock(_)
             | TagEnd::HtmlBlock => {}
         }
+    }
+
+    /// Draws a completed table as a ruled grid: borders and dividers on the
+    /// accent, cells padded to the widest entry per column (CJK-aware), the
+    /// header bold and divided from the body. A markdown table always has a
+    /// header (row 0).
+    fn draw_table(&mut self, rows: &[Vec<String>]) {
+        if rows.is_empty() {
+            return;
+        }
+        let accent = Style::new().fg(self.colors.accent);
+        let widths = column_widths(rows);
+        let rule = |left: &str, mid: &str, right: &str| {
+            let inner: String = widths
+                .iter()
+                .map(|w| "─".repeat(*w))
+                .collect::<Vec<_>>()
+                .join(mid);
+            format!("{left}{inner}{right}")
+        };
+        self.lines
+            .push(Line::from(Span::styled(rule("┌─", "─┬─", "─┐"), accent)));
+        for (index, cells) in rows.iter().enumerate() {
+            if index == 1 {
+                self.lines
+                    .push(Line::from(Span::styled(rule("├─", "─┼─", "─┤"), accent)));
+            }
+            let body: String = cells
+                .iter()
+                .enumerate()
+                .map(|(col, cell)| {
+                    let pad = widths[col].saturating_sub(cell_width(cell));
+                    format!("{cell}{} ", " ".repeat(pad))
+                })
+                .collect::<Vec<_>>()
+                .join("│");
+            let style = if index == 0 {
+                accent.add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            self.lines
+                .push(Line::from(Span::styled(format!("│{body}│"), style)));
+        }
+        self.lines
+            .push(Line::from(Span::styled(rule("└─", "─┴─", "─┘"), accent)));
     }
 
     fn finish(mut self) -> MarkdownRender {
@@ -385,6 +484,30 @@ fn level_number(level: HeadingLevel) -> usize {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
+}
+
+/// The display width of one cell's text: CJK-aware so the column widths pad
+/// to aligned borders for wide glyphs too (the same measure the terminal
+/// itself uses).
+fn cell_width(cell: &str) -> usize {
+    cell.chars()
+        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum()
+}
+
+/// Per-column widths across all rows: the max cell width per column, the
+/// grid the ruled table pads to.
+fn column_widths(rows: &[Vec<String>]) -> Vec<usize> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    (0..columns)
+        .map(|col| {
+            rows.iter()
+                .filter_map(|row| row.get(col))
+                .map(|cell| cell_width(cell))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -422,17 +545,38 @@ mod tests {
         Style::new().fg(Color::Green)
     }
 
+    fn heading1() -> Style {
+        Style::new()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::UNDERLINED)
+    }
+
+    fn heading2() -> Style {
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    }
+
+    fn heading3() -> Style {
+        Style::new()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    }
+
     #[test]
     fn test_markdown_block_heading_bold_code_blockquote() {
-        // Contract 131: block-level markdown renders with the restrained
-        // style vocabulary — heading keeps `#` and is bold, inline `**`
+        // Contract 131 + the 2026-08-31 rendering decision: headings lose
+        // the raw `#` markers and read by the heading voice instead —
+        // accent + bold (H1 underlined), H3+ one dimmer step. Inline `**`
         // is bold, a fenced code block is dim, a blockquote is green.
         let out =
             render_markdown("# 标题\n\n**加粗** 正文\n\n```rust\nfn main() {}\n```\n\n> 引用\n");
         let head = &out.lines[0];
-        assert_eq!(text(head), "# 标题");
-        assert_eq!(head.spans[0].style, bold(), "`# ` prefix is bold");
-        assert_eq!(head.spans[1].style, bold(), "heading text is bold");
+        assert_eq!(text(head), "标题", "the raw `#` marker is consumed");
+        assert_eq!(
+            head.spans[0].style,
+            heading1(),
+            "heading text carries the heading voice"
+        );
 
         let bold_line = &out.lines[1];
         assert_eq!(text(bold_line), "加粗 正文");
@@ -445,6 +589,76 @@ mod tests {
         let quote = &out.lines[3];
         assert_eq!(text(quote), "引用");
         assert_eq!(quote.spans[0].style, green(), "blockquote is green");
+    }
+
+    #[test]
+    fn test_markdown_heading_hierarchy_levels() {
+        // The hierarchy survives without the markers: H1/H2 use the bright
+        // accent voice, H3+ steps down to dark gray.
+        let out = render_markdown("# 一\n\n## 二\n\n### 三\n");
+        assert_eq!(text(&out.lines[0]), "一");
+        assert_eq!(out.lines[0].spans[0].style, heading1(), "H1 voice");
+        assert_eq!(text(&out.lines[1]), "二");
+        assert_eq!(out.lines[1].spans[0].style, heading2(), "H2 voice");
+        assert_eq!(text(&out.lines[2]), "三");
+        assert_eq!(out.lines[2].spans[0].style, heading3(), "H3 dimmed voice");
+    }
+
+    #[test]
+    fn test_markdown_table_renders_as_ruled_grid() {
+        // The 2026-08-31 rendering decision (the pipe-row form read as
+        // "not rendered"): a table draws as a ruled grid — borders on the
+        // accent, cells padded to the widest entry per column, the header
+        // bold and divided from the body. CJK cells pad by display width.
+        let out = render_markdown(
+            "| action | 作用 |\n| --- | --- |\n| `exec` | 远程执行命令 |\n| write | 写内容 |\n",
+        );
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        assert_eq!(
+            joined.len(),
+            6,
+            "top rule + header + divider + 2 rows + bottom rule: {joined:?}"
+        );
+        assert!(
+            joined[0].starts_with('┌') && joined[0].ends_with('┐'),
+            "top rule: {joined:?}"
+        );
+        assert!(
+            joined[1].contains("action") && joined[1].contains("作用"),
+            "header row keeps its cells: {joined:?}"
+        );
+        assert!(
+            joined[2].starts_with('├') && joined[2].ends_with('┤'),
+            "divider: {joined:?}"
+        );
+        assert!(
+            joined[3].contains("exec") && joined[3].contains("远程执行命令"),
+            "data row keeps its cells: {joined:?}"
+        );
+        assert!(
+            joined[5].starts_with('└') && joined[5].ends_with('┘'),
+            "bottom rule: {joined:?}"
+        );
+        // Column alignment: both data rows share the same border columns.
+        let border_col = |row: &str| row.find('│');
+        assert_eq!(
+            border_col(&joined[3]),
+            border_col(&joined[4]),
+            "columns align across rows (CJK-aware padding): {joined:?}"
+        );
+        // The header row is bold; a data row is not.
+        assert!(
+            out.lines[1].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            !out.lines[3].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
     }
 
     #[test]
@@ -488,19 +702,8 @@ mod tests {
         let closed = render_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n");
         assert!(!closed.table_open, "a complete table is not held back");
         assert!(
-            text(&closed.lines[0]).contains("| a | b |"),
-            "table header renders as a pipe row"
-        );
-        assert!(
-            closed
-                .lines
-                .iter()
-                .any(|l| text(l).contains("| --- | --- |")),
-            "the header is followed by a separator row"
-        );
-        assert!(
-            closed.lines.iter().any(|l| text(l).contains("| 1 | 2 |")),
-            "data rows render as pipe rows"
+            text(&closed.lines[0]).starts_with('┌'),
+            "the closed table drew its grid"
         );
 
         let truncated = render_markdown("| a | b |\n|---|---|\n| 1 | 2");
@@ -517,38 +720,22 @@ mod tests {
 
     #[test]
     fn test_markdown_table_cells_share_a_row() {
-        // Contract 167: a table renders as `| cell | cell |` rows with a
-        // separator under the header — never the pre-167 shape where every
-        // cell collapsed onto its own stacked line.
-        let out = render_markdown("| 名称 | 值 |\n|---|---|\n| cpu | 90% |\n| mem | 41% |\n");
+        // Contract 167 (grid form): cells share one drawn row — never the
+        // pre-167 shape where every cell collapsed onto its own stacked
+        // line. Inline formatting inside a cell folds to plain text.
+        let out = render_markdown("| a`x`b | c |\n|---|---|\n| **bold** | d |\n");
         let joined: Vec<String> = out.lines.iter().map(text).collect();
         assert!(
-            joined.iter().any(|l| l.contains("| 名称 | 值 |")),
-            "header row joins its cells: {joined:?}"
+            joined.iter().any(|l| l.contains("axb") && l.contains('│')),
+            "code inside a cell folds into the drawn row: {joined:?}"
         );
         assert!(
-            joined.iter().any(|l| l.contains("| --- | --- |")),
-            "separator row follows the header: {joined:?}"
+            joined.iter().any(|l| l.contains("bold") && l.contains('│')),
+            "strong inside a cell folds into the drawn row: {joined:?}"
         );
         assert!(
-            joined.iter().any(|l| l.contains("| cpu | 90% |")),
-            "first data row joins its cells: {joined:?}"
-        );
-        assert!(
-            joined.iter().any(|l| l.contains("| mem | 41% |")),
-            "second data row joins its cells: {joined:?}"
-        );
-        // Inline formatting inside a cell folds to plain text, one break
-        // becomes a space.
-        let inline = render_markdown("| a`x`b | c |\n|---|---|\n| **bold** | d |\n");
-        let inline_joined: Vec<String> = inline.lines.iter().map(text).collect();
-        assert!(
-            inline_joined.iter().any(|l| l.contains("| axb | c |")),
-            "code inside a cell folds into the cell text: {inline_joined:?}"
-        );
-        assert!(
-            inline_joined.iter().any(|l| l.contains("| bold | d |")),
-            "strong inside a cell folds into the cell text: {inline_joined:?}"
+            !joined.iter().any(|l| l.contains('*')),
+            "no markup asterisks leak: {joined:?}"
         );
     }
 }
