@@ -430,20 +430,30 @@ impl LineBuilder {
         }
         let accent = Style::new().fg(self.colors.accent);
         let widths = column_widths(rows);
+        // Single-source geometry: a row is `│ <cell padded to w> │ … │` — the
+        // cell field is w cells wide followed by ONE space before the next
+        // border. The rules place a junction exactly on those border columns:
+        // `┌` + (w0+1) dashes + `┬` + (w1+1) dashes + `┐` = the row width.
+        // (The former arithmetic appended stray dashes around the junctions,
+        // so every rule ran two cells wider than the rows — the screenshot's
+        // ragged, overhanging borders.)
         let rule = |left: &str, mid: &str, right: &str| {
-            let inner: String = widths
-                .iter()
-                .map(|w| "─".repeat(*w))
-                .collect::<Vec<_>>()
-                .join(mid);
-            format!("{left}{inner}{right}")
+            let mut out = String::from(left);
+            for (index, w) in widths.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(mid);
+                }
+                out.push_str(&"─".repeat(w + 1));
+            }
+            out.push_str(right);
+            out
         };
         self.lines
-            .push(Line::from(Span::styled(rule("┌─", "─┬─", "─┐"), accent)));
+            .push(Line::from(Span::styled(rule("┌", "┬", "┐"), accent)));
         for (index, cells) in rows.iter().enumerate() {
             if index == 1 {
                 self.lines
-                    .push(Line::from(Span::styled(rule("├─", "─┼─", "─┤"), accent)));
+                    .push(Line::from(Span::styled(rule("├", "┼", "┤"), accent)));
             }
             let body: String = cells
                 .iter()
@@ -463,7 +473,7 @@ impl LineBuilder {
                 .push(Line::from(Span::styled(format!("│{body}│"), style)));
         }
         self.lines
-            .push(Line::from(Span::styled(rule("└─", "─┴─", "─┘"), accent)));
+            .push(Line::from(Span::styled(rule("└", "┴", "┘"), accent)));
     }
 
     fn finish(mut self) -> MarkdownRender {
@@ -645,6 +655,53 @@ mod tests {
             border_col(&joined[3]),
             border_col(&joined[4]),
             "columns align across rows (CJK-aware padding): {joined:?}"
+        );
+        // Rules and rows are the same total width and the junctions sit on
+        // the row border columns (the ragged-border defect: rules two cells
+        // wider than rows).
+        // Widths compare in DISPLAY cells (CJK counts 2): every rule must
+        // span exactly the rows' cells, and the junction must sit on a row
+        // border column.
+        let cells = |row: &str| {
+            row.chars()
+                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                .sum::<usize>()
+        };
+        assert_eq!(
+            cells(&joined[0]),
+            cells(&joined[3]),
+            "top rule display width == row width: {joined:?}"
+        );
+        assert_eq!(
+            cells(&joined[2]),
+            cells(&joined[3]),
+            "divider display width == row width: {joined:?}"
+        );
+        assert_eq!(
+            cells(&joined[5]),
+            cells(&joined[3]),
+            "bottom rule display width == row width: {joined:?}"
+        );
+        // The top rule's junction column must land on the row's last border.
+        // The junction aligns with the INNER border between column 0 and
+        // column 1: the row's second '│'.
+        let second_border = joined[3]
+            .match_indices('│')
+            .nth(1)
+            .map(|(pos, _)| pos)
+            .expect("row has an inner border");
+        let border_cells: usize = joined[3][..second_border]
+            .chars()
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum();
+        let junction_cells: usize = joined[0]
+            .chars()
+            .take_while(|ch| *ch != '┬')
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum();
+        assert_eq!(
+            junction_cells, border_cells,
+            "junction sits on the row border column: {joined:?}"
         );
         // The header row is bold; a data row is not.
         assert!(

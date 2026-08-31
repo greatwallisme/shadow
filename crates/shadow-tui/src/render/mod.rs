@@ -840,6 +840,11 @@ pub struct Model {
     /// side pane.
     /// instead of a linear scan (contract 052).
     tool_index: std::collections::HashSet<String>,
+    /// The bound measured by the RENDERER from its own rendered lines,
+    /// seeded every draw (the terminal single source). `None` before the
+    /// first frame — key handling then falls back to the per-arm estimate
+    /// until the first draw lands.
+    measured_height: std::cell::Cell<Option<usize>>,
     /// Memoized `wrapped_height` keyed by the width it was computed at
     /// (contract 071): the scroll bound is recomputed only after content
     /// changes or a resize, not on every keypress-driven redraw. Interior-
@@ -962,6 +967,7 @@ impl Model {
             content_width: 80,
             content_height: 24,
             tool_index: std::collections::HashSet::new(),
+            measured_height: std::cell::Cell::new(None),
             wrapped_height_cache: std::cell::Cell::new(None),
         }
     }
@@ -1357,11 +1363,19 @@ impl Model {
         self.follow = self.scroll >= max;
     }
 
+    /// Seeds the renderer-measured bound (called by the draw path).
+    fn set_measured_height(&self, measured: usize) {
+        self.measured_height.set(Some(measured));
+    }
+
     /// The highest useful scroll offset: wrapped content height minus the
     /// viewport, never negative (contract 052).
     #[must_use]
     pub fn max_scroll(&self) -> u16 {
-        let height = self.wrapped_height();
+        let height = self
+            .measured_height
+            .get()
+            .unwrap_or_else(|| self.wrapped_height());
         height
             .saturating_sub(self.content_height.max(1) as usize)
             .min(height.saturating_sub(1)) as u16
@@ -1876,7 +1890,6 @@ impl Renderer {
         // layout's verdict, not the frame's (the fix for the undercounted
         // max_scroll above).
         model.content_height = content.height;
-
         // Wide screens: cap and center the content width for comfortable
         // reading (contract 131).
         let content_area = if area.width >= WIDE_BREAKPOINT {
@@ -1889,6 +1902,13 @@ impl Renderer {
         } else {
             content
         };
+        // The bound is the render's own measurement, seeded every frame:
+        // whatever the renderer would draw, the clamp counts — one source,
+        // no per-arm estimator to drift (blank-tail defect class removed).
+        // Measured at the pane the content actually renders in.
+        model.content_width = content_area.width;
+        let measured = self.measured_content_height(model, content_area.width);
+        model.set_measured_height(measured);
 
         frame.render_widget(Paragraph::new(self.header_line(model)), header);
         frame.render_widget(
@@ -1896,7 +1916,14 @@ impl Renderer {
             sep,
         );
         let paragraph = self.content_paragraph(model, content_area);
-        frame.render_widget(paragraph, content);
+        // Render into the SAME inset area the wrap width was derived from:
+        // Paragraph takes its wrap width from the render rect, so rendering
+        // into the full `content` on wide screens wrapped at 133 while the
+        // scroll bound measured at 100 — the bound overshot ~25% and the
+        // view scrolled past the content end into blank rows (and the
+        // bottom-pane grid straddled the fold). One area, one width, both
+        // sides.
+        frame.render_widget(paragraph, content_area);
         // The input band rules render with the input's presence (contract 131
         // revision): a full-width solid line above and below the editor.
         if input_rule > 0 {
@@ -2131,6 +2158,20 @@ impl Renderer {
             ));
         }
         Line::from(spans)
+    }
+
+    /// The scroll bound measured from the RENDERED lines themselves: the
+    /// exact `Vec<Line>` the frame draws, counted by ratatui's own
+    /// `Paragraph::line_count` at the pane width. Terminal single-source:
+    /// the bound cannot diverge from the render because it IS the render's
+    /// line list (the per-arm row-text estimates this replaced could drift
+    /// wherever an arm styled its Lines differently from its row texts —
+    /// the blank-tail defect class).
+    fn measured_content_height(&self, model: &Model, width: u16) -> usize {
+        let lines = self.content_lines(model, width);
+        let paragraph =
+            ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+        paragraph.line_count(width.max(1)).max(1)
     }
 
     /// Renders markdown with the renderer's palette: the accent voice for

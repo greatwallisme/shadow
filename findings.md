@@ -469,7 +469,7 @@ serde〕。待办中。）
 - 应该从 <user_root_dir>/.config/shadow 更改为 <user_root_dir>/.shadow
 - 项目的记忆保存不合理，应该从 <user_root_dir>/.config/shadow/pojects/memory 更改为 <project_root_dir>/.shadow/memory, 便于项目迁移和记忆共享
 - <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
-- shadow的用户级AGENT.md需要在哪里配置？
+- shadow的用户级AGENS.md需要在哪里配置？
 
 
 ### 2026-08-31 宽屏维补全（01a05644/shadow7.png：表格框线错乱 + 尾部仍截断）
@@ -490,3 +490,32 @@ width≥120 触发——此前所有探针 ≤110 列，再次「复现形状≠
 
 （验证：宽屏探针 133/160 两档 bound==渲染行数；workspace 1735 passed 零
 失败；clippy 零警告；fmt 通过。）
+
+
+### 2026-08-31 终局（shadow8.png 两症状：框线错乱 + 大块空白——tmux 实机调试闭环）
+
+①**框线错乱=draw_table 自身算术错误**（与视口无关）：规则行
+`┌─ + [─*w].join(─┬─) + ─┐` 比数据行 `│ cell │` 宽 2 格且结点错位——
+每条横线比行宽凸出 2 格、每个┬与│错 1 列。修复=单一几何源：行=
+`│ <cell(w)> │`（cell 字段 w 格+1 空格），规则=`┌ + ─*(w+1) + ┬…`，
+结点列与行边框列严格重合；grid 测试新增「规则显示宽==行显示宽（CJK
+2 格）+ 结点列==行内边框列」断言。真形状可视化探针验证完美对齐。
+
+②**大块空白=渲染面积与测量宽度不统一（最后一处双源）**：Paragraph 的折
+行宽度取自**渲染时传入的 rect**——代码把 content_paragraph（按 content_area
+=100 测量）渲染进了全宽 `content` rect（133）→ 渲染折行少（133 列）而滚
+动界按 100 列测量偏大 ~25% → follow 钉到 max 后视口越过内容末尾，内容
+之后整段空白（shadow8.png 下半屏）。修复=渲染进 content_area（与测量、
+与 131「宽屏收窄可读」设计意图一致）。
+
+③**tmux 实机调试法（本轮决定性工具，替代用户截图）**：`tmux new-session
+-d -s shadowdbg -x 133 -y 42` 复刻用户终端尺寸；send-keys 提交任务、
+capture-pane 抓取真实屏幕、循环注入 y 处理 ask；配合 stderr 临时插桩
+（bound-dbg 行）+ 按键走查（Up×100 / Down 逐步）实测真实内容行数边界，
+当场锁定 369(measured) vs ~300(true) 的 25% 过计。方法已录入 CLAUDE.md。
+上轮「draw 插桩只打一行」之谜同解：release 二进制是旧版——**tmux 内
+复验必须用刚构建的二进制**。
+
+（验证：tmux 实机 turn 全程——表格对齐、无空白带、answer tail 在视口；
+workspace 1735 passed 零失败；clippy 零警告；fmt 通过；lifecycle
+131=31:31、140=4:4、167=3:3 零 skip。临时插桩已移除。）
