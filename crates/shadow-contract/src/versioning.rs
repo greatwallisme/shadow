@@ -244,6 +244,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kinds only — header identity, no data migration",
     )
     .expect("shipped session v6 migration registers");
+    // The v6→v7 session extension really shipped (contract 027 revision):
+    // the `compaction` event gains an optional `summary` field — the
+    // rebuilt conversation's summary body persisted so a resumed session
+    // rebuilds the compacted context. Additive field only — older files
+    // read with a `None` default, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 7,
+            surface: Surface::Session,
+            description:
+                "compaction event gains an optional summary field (persisted summary body)"
+                    .to_owned(),
+        },
+        "session: additive field on compaction only — header identity, no data migration",
+    )
+    .expect("shipped session v7 migration registers");
     log
 }
 

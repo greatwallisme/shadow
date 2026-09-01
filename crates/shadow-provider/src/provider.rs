@@ -112,6 +112,14 @@ pub struct ChatRequest {
     /// chunk.
     #[serde(skip_serializing)]
     pub stream: bool,
+    /// Anti-pollution flag (contract 027): when set, the request must not
+    /// leave a cache write behind — the anthropic adapter moves its message
+    /// marker to the penultimate position so the volatile tail is not
+    /// cached. One-shot internal requests (compaction summaries, memory
+    /// extraction) are the intended setters; the wire shape is unchanged
+    /// (never serialized), so this cannot break any byte-stable prefix.
+    #[serde(skip_serializing)]
+    pub skip_cache_write: bool,
 }
 
 /// A chunk emitted by a provider stream.

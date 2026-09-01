@@ -959,7 +959,9 @@ impl AgentLoop {
     /// event and the post-compact re-warm mark. `file_state` and
     /// `session_summary_path` are caller-constructed (the CLI derives them
     /// from the session directory); a missing disk summary passes `None` and
-    /// the round falls back to the full strategy.
+    /// the round falls back to the full strategy. `instructions` is the
+    /// operator's `/compact` focus text, forwarded to the summary generator
+    /// (contract 027 revision).
     ///
     /// # Errors
     ///
@@ -970,9 +972,15 @@ impl AgentLoop {
         compactor: &crate::compaction::Compactor,
         file_state: &crate::compaction::FileState,
         session_summary_path: Option<&std::path::Path>,
+        instructions: Option<&str>,
     ) -> Result<Vec<Event>, LoopError> {
         let outcome = compactor
-            .compact(self.messages.get(), file_state, session_summary_path)
+            .compact(
+                self.messages.get(),
+                file_state,
+                session_summary_path,
+                instructions,
+            )
             .await
             .map_err(|e| LoopError::CompactionFailed(e.to_string()))?;
         // Replace the conversation with the compacted result and freeze it:
@@ -1004,6 +1012,27 @@ impl AgentLoop {
         self.end_session_compact(false);
         self.publish_ctx_snapshot();
         Ok(events)
+    }
+
+    /// Clears the live conversation entirely (`/clear`, contract 178): the
+    /// message store resets to empty, the request memo and the rebuilt-head
+    /// marker drop, the session latches reset (the `/clear` semantics
+    /// contracts 005/062 pinned — the next turn re-derives the toolset, model
+    /// and flag latches from the fresh state), the lazy-injection dedup set
+    /// empties, and the turn/compaction counters restart so the ids of the
+    /// cleared session never collide with the new one. Context is NOT sent to
+    /// the provider here — there is no protocol event for a clear (the 173
+    /// vocabulary line stands); the session-file continuation is the CALLER's
+    /// fork (`SessionStore::fork(.., Some(0))`), and the operator-facing
+    /// feedback is the CLI's timeline notice.
+    pub fn clear_session(&mut self) {
+        self.messages = crate::context::MessageStore::new();
+        self.request_cache = None;
+        self.rebuild_head_len = None;
+        self.end_session_compact(true);
+        self.turn_counter = 0;
+        self.compact_counter = 0;
+        self.publish_ctx_snapshot();
     }
 
     /// Drives the production compaction triggers at the start of a turn
@@ -1074,7 +1103,12 @@ impl AgentLoop {
         let round = {
             let sent = &self.messages.get()[..self.messages.sent_count()];
             compactor
-                .compact(sent, &self.file_state, self.session_summary_path.as_deref())
+                .compact(
+                    sent,
+                    &self.file_state,
+                    self.session_summary_path.as_deref(),
+                    None,
+                )
                 .await
         };
         match round {
@@ -2623,6 +2657,7 @@ impl AgentLoop {
             // field from the capability table instead.
             max_tokens: self.max_output_tokens,
             stream: true,
+            skip_cache_write: false,
         }
     }
 
@@ -3576,6 +3611,58 @@ mod tests {
         loop_
     }
 
+    #[test]
+    fn test_clear_session_resets_conversation_state() {
+        // Contract 178: `/clear` empties the message store, drops the request
+        // memo and the rebuilt-head marker, resets the session latches and
+        // restarts the turn/compaction counters — a fresh conversation in the
+        // same loop object.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = loop_with_compactor(cwd, 25_000, Arc::new(SystemClock));
+        let history: Vec<shadow_provider::ChatMessage> = (0..20)
+            .map(|i| shadow_provider::ChatMessage::text("user", format!("message {i}")))
+            .collect();
+        loop_.restore_messages(history);
+        loop_.set_turn_counter(7);
+        loop_.set_compact_counter(2);
+        assert!(!loop_.messages().is_empty());
+        let (used, _window) = loop_.ctx_snapshot().get();
+        assert!(used > 0, "pre-clear context is non-empty");
+        loop_.clear_session();
+        assert!(loop_.messages().is_empty(), "conversation emptied");
+        let (used, _window) = loop_.ctx_snapshot().get();
+        assert_eq!(used, 0, "post-clear context estimate is zero");
+        assert!(
+            loop_.next_turn_id().starts_with("turn-1"),
+            "turn counter restarted: {}",
+            loop_.next_turn_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear_session_then_turn_runs_fresh() {
+        // After a clear, the next turn runs against an empty conversation:
+        // the provider request carries only the fresh prompt (no pre-clear
+        // history), and the request memo rebuilt from zero.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, capture) = loop_with_capture(cwd, 25_000, Arc::new(SystemClock));
+        loop_.inject("pre-clear context").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.clear_session();
+        loop_.inject("post-clear").expect("injects");
+        let events = loop_.run_turn().await.expect("post-clear turn");
+        assert!(!events.is_empty());
+        let requests = capture.requests.lock().expect("requests lock").clone();
+        let last = requests.last().expect("a request after clear");
+        assert!(
+            last.iter().all(|m| !m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("pre-clear"))),
+            "no pre-clear content may reach the provider after a clear"
+        );
+    }
+
     #[tokio::test]
     async fn test_compaction_event_has_dedicated_turn_id() {
         // A compaction event carries a `compact-*` id, never the next real
@@ -3584,7 +3671,12 @@ mod tests {
         loop_.set_turn_counter(3); // next real turn would be turn-4.
         let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         let events = loop_
-            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
             .await
             .expect("compacts");
         let compact_event = events
@@ -3610,7 +3702,12 @@ mod tests {
         loop_.set_turn_counter(2);
         let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         loop_
-            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
             .await
             .expect("compacts");
         let prompt = loop_.user_prompt_event("after compact");
@@ -3641,7 +3738,12 @@ mod tests {
         let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
         let _busy = compactor.lock_for_test();
         let err = loop_
-            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
             .await
             .expect_err("busy re-entry fails");
         assert!(
@@ -6525,6 +6627,7 @@ mod tests {
                 strategy: "full".to_owned(),
                 tokens_before: 10,
                 tokens_after: 5,
+                summary: None,
             },
         }];
         loop_.set_compact_counter(crate::compaction::last_compact_index(&historical));
@@ -7055,6 +7158,7 @@ mod tests {
             tools: None,
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         };
         let body = provider.build_body(
             &request,
@@ -7158,7 +7262,12 @@ mod tests {
             .with_clock(Arc::new(SystemClock)),
         );
         let events = loop_
-            .compact_session(&compactor, &crate::compaction::FileState::default(), None)
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
             .await
             .expect("compact session");
         let event = events.first().expect("one event");
@@ -7228,6 +7337,7 @@ mod tests {
             tools: Some(schema),
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         };
         let provider = shadow_provider::anthropic::AnthropicProvider::new(
             shadow_provider::anthropic::AnthropicConfig::claude_sonnet(),
@@ -7962,10 +8072,10 @@ mod tests {
     #[test]
     fn test_versioning_registers_permission_granted() {
         // PermissionGranted rides the v4 additive set (contract 153); the
-        // live version has since moved to v6 (permission_request text at
+        // live version has since moved to v7 (permission_request text at
         // v5 / contract 169, whole-block persistence kinds at v6 /
-        // contract 155).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 6);
+        // contract 155, compaction summary at v7 / contract 027 revision).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 7);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8126,10 +8236,11 @@ mod tests {
     #[test]
     fn test_versioning_registers_turn_usage_event() {
         // The turn_usage kind registered at v4 (contract 150); the live
-        // version has since moved to v6 (permission_request text at v5 /
+        // version has since moved to v7 (permission_request text at v5 /
         // contract 169, whole-block persistence kinds at v6 / contract
-        // 155). The kind roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 6);
+        // 155, compaction summary at v7 / contract 027 revision). The kind
+        // roundtrips through serde snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 7);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

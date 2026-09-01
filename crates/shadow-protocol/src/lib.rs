@@ -36,7 +36,16 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// store's append boundary. Live streams keep the delta forms. No rewrite
 /// of existing lines — v5-and-older files read as-is; older binaries reject
 /// v6 headers with `VersionTooNew` by design.
-pub const CURRENT_SESSION_VERSION: u32 = 6;
+///
+/// v7 (contract 027 revision, 2026-09-01): the `compaction` event kind gains
+/// an optional `summary` field — the rebuilt conversation's summary body,
+/// persisted so a resumed session rebuilds the compacted context instead of
+/// replaying every pre-compaction event. Only the summary-bearing form
+/// requires a v7 writer (see
+/// [`EventKind::min_session_version`](event::EventKind::min_session_version));
+/// summary-less compaction lines serialize exactly as before and every
+/// v1..=6 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 7;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

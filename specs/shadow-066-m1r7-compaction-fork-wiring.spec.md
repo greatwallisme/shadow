@@ -16,6 +16,11 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 **显式 `/compact` 生产入口**：提供生产 SummaryGenerator、`compact_session` 压缩入口、`/compact` 斜杠命令、
 以及压缩时的会话 fork 接线，使 027 + 003 + 062 机制全部生产可达。
 
+[027 修订 2026-09-01] 生产生成器升级为 `LlmSummaryGenerator`（见 027 修订）；
+`/compact` 的 fork 由「父末 seq」改为「fork_point=0」：压缩后的续写是只含压缩
+边界自身事件的新 child 文件——父历史已折叠进摘要，继续继承会让 resume 重放全部
+被压缩事件（压缩对重启无效的根因之一）；父文件原样保留可独立 resume。
+
 ## 已定决策
 
 - 生产 SummaryGenerator：把 `TruncatingGenerator`（现 `pub(crate)`，compaction/mod.rs:177）提升为 `pub`，并暴露
@@ -25,9 +30,10 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
   `compactor.compact(messages, file_state, session_summary_path)` → 用 `outcome.messages` 替换会话消息 →
   经 `compaction_events` 追加 `Compaction` 事件 → 调 `end_session_compact(false)` 标记下一次 run_turn 为 post-compact；
   `file_state` 与 `session_summary_path` 由调用方（CLI）按会话目录构造，无磁盘摘要时传空
-- 会话 fork 接线：`/compact` 且提供 `SessionStore` 时，fork 当前会话（`store.fork(parent_id, model, Some(当前 seq))`），
-  压缩后的续写进入 child 会话——接通 003 会话树 + fork 父链 resume；AppendSeq 已支持 `fork_point + own_events + 1`
-  续号，无需改 store 语义
+- 会话 fork 接线：[027 修订 2026-09-01] `/compact` 且提供 `SessionStore` 时，
+  fork 当前会话于零点（`store.fork(parent_id, model, Some(0))`）：child 继承零条
+  父事件、首事件即 `Compaction` 边界、seq 从 1 起；父文件不动且可独立 resume——
+  接通 003 会话树（血缘保留）同时根治「resume 重放被压缩历史」；store 语义零改动
 - `/compact` 斜杠命令：shadow-commands `Builtin` 增 `Compact`，`dispatch` 路由到压缩处理；交互循环与 rpc 的命令
   入口识别 `/compact`
 - 绑定测试覆盖生产可达（不再是测试专属）：命令派发、压缩结果生效、post-compact 标记、fork 链 resume、生产生成器
@@ -43,9 +49,11 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 
 ### 禁止做
 - 不实现 027 的自动触发/上下文接近阈值自动压缩（本合约只接通显式 `/compact`；自动触发留 027）
-- 不改变 fork / resume / AppendSeq 的既有语义与续号规则
-- 不改变 `TruncatingGenerator` 的截断行为与 `SUMMARY_CAP_TOKENS` 等常数
-- 不新建第二个压缩驱动器或第二个 SummaryGenerator 实现
+- 不改变 fork / resume / AppendSeq 的既有语义与续号规则（`SessionStore` 本体
+  零改动；`/compact` 调用点传 `Some(0)` 属调用方语义，不属本条）
+- 不改变 `SUMMARY_CAP_TOKENS` 等常数
+- [027 修订废止原条] 生产生成器 = `LlmSummaryGenerator`（027 修订唯一生产实现）；
+  `TruncatingGenerator` 保留为无 provider 回退，不再要求其作为唯一生产生成器
 - 不把压缩决策写入 TUI 层（命令入口收口在 CLI 的命令派发层）
 
 ## 完成条件
@@ -113,15 +121,16 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 
 ### Rule: session-fork-chain-wired — 会话 fork 链生产可达
 
-场景: /compact 时 fork 会话且 child 续号正确（critical）
+场景: /compact 时 fork 零点且 child 续号正确（critical，027 修订）
   标签: critical
   测试:
     过滤: test_compact_forks_session_and_child_continues
     层级: 集成
   假设 一个含若干事件的父会话 + compact_session 带 SessionStore
-  当 压缩触发 fork，向 child 会话文件写入 own 事件
-  那么 生成 child 会话（header 含 parent_id 与 fork_point=父会话当前 seq）；resume child 继承父会话前缀事件；
-  append 到 child 的事件 seq 从 fork_point + own_events + 1 续号，无碰撞
+  当 压缩触发 fork_at=0，向 child 会话文件写入 own 事件
+  那么 生成 child 会话（header 含 parent_id 与 fork_point=0）；resume child 不继承
+  任何父事件、首事件即 Compaction 边界；append 到 child 的事件 seq 从 1 续号无碰撞；
+  父文件原样保留且可独立 resume
 
 场景: fork 父链 resume 端到端（回归）
   测试:
@@ -143,5 +152,5 @@ resume 的 fork 父链/循环守卫生产路径永不到达；压缩后的冷缓
 
 - 027 压缩驱动器的自动触发（上下文预算阈值、自动压缩时机、fork 子代理摘要生成）——属合约 027
 - 缓存命中率 CI 门禁阈值与诊断报告格式（合约 020/051 覆盖）
-- `/clear` 斜杠命令注册与语义（合约 014/050/062 覆盖；本合约只接 `/compact`）
+- `/clear` 斜杠命令注册与语义（shadow-178；原注「014/050/062 覆盖」为误指——三者均无 /clear 场景）
 - 压缩期间的缓存隔离 wire 细节（合约 027/039 覆盖，本合约消费其产物）

@@ -112,11 +112,15 @@ Contents of <path>:` 开头且 `</system-reminder>` 结尾的消息才排除，
 - verbatim 选取不得包含工具调用与工具结果消息
 - [173 评审修订] 上一轮 `[compacted session summary]` 消息永不进入
   verbatim 保留区或摘要生成输入（多轮幂等红线）；`EventKind::Error`
-  （kind="compaction_failed"）之外不新增 protocol 事件词汇表变体
+  （kind="compaction_failed"）之外不新增 protocol 事件**variant**
+  （[027 修订 2026-09-01 措辞精确化] variant 冻结不等于字段冻结：`Compaction`
+  variant 增列 `summary: Option<String>` 字段是唯一例外，属摘要正文落盘根治，
+  serde Option 缺省对旧文件零迁移）
 
 ## 排除范围
 
-- 摘要生成的提示词内容（fork 子代理生成器既有）
+- 摘要生成的提示词内容（027 修订：`LlmSummaryGenerator` 已实现，
+  指令常量 `COMPACT_SUMMARY_PROMPT` 单源 prompt/texts.rs）
 - 跨午夜日期提醒与压缩的交互（158 排除面已定）
 - 压缩后用户可见警告事件
 - transcript 全文回读指针

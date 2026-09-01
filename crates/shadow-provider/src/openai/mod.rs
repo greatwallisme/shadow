@@ -528,6 +528,7 @@ mod tests {
             tools: None,
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         }
     }
 

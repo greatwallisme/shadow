@@ -91,6 +91,21 @@ pub fn session_migrations() -> Vec<MigrationStep> {
                 "header unchanged; event lines gain additive reasoning_text/assistant_text kinds"
                     .to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 7,
+                surface: Surface::Session,
+                description:
+                    "compaction event gains an optional summary field (contract 027 revision)"
+                        .to_owned(),
+            },
+            // v6 -> v7 is additive on EVENT lines only: `compaction` events
+            // carrying a summary body deserialize with a `None` default on
+            // older lines, and the HEADER is untouched — every v6-and-older
+            // file reads as-is.
+            automatic: "header unchanged; compaction events gain an additive summary field"
+                .to_owned(),
+        },
     ]
 }
 

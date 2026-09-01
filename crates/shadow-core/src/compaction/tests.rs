@@ -8,8 +8,8 @@ use shadow_provider::ChatMessage;
 use super::{
     CompactionError, CompactionReason, CompactionStrategy, Compactor, FileState,
     SUMMARY_CAP_TOKENS, SummaryGenerator, TruncatingGenerator, compaction_events, estimate_tokens,
-    estimate_tokens_messages, keep_region, notify_compaction, session_summary_path,
-    truncate_tokens,
+    estimate_tokens_messages, is_compacted_marker, keep_region, notify_compaction,
+    session_summary_path, summary_message, truncate_tokens,
 };
 use crate::agent::{FixedClock, SystemClock};
 use crate::context::ContextBudget;
@@ -42,7 +42,7 @@ async fn test_auto_compaction_trigger() {
     // lifecycle event pair.
     let messages = long_conversation(200);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     let events = compaction_events(
@@ -68,12 +68,20 @@ async fn test_auto_compaction_trigger() {
         strategy,
         tokens_before,
         tokens_after,
+        summary,
     } = &events[0].kind
     {
         assert_eq!(reason, "threshold");
         assert_eq!(strategy, "full");
         assert!(*tokens_before > 0);
         assert!(*tokens_after < *tokens_before);
+        // Contract 027 revision: a full round persists its summary body on
+        // the event, and the body round-trips back into the summary message
+        // shape the rebuild produced.
+        let body = summary.as_deref().expect("full round carries a summary");
+        assert!(!body.is_empty());
+        let restored = summary_message(body);
+        assert!(is_compacted_marker(&restored));
     }
 }
 
@@ -86,7 +94,7 @@ async fn test_summary_cap_20k() {
     let compactor = compactor();
     let messages = long_conversation(200);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     // The rebuilt summary MESSAGE (not the whole base — contract 173 adds
@@ -117,7 +125,7 @@ async fn test_session_memory_first() {
     let compactor = compactor();
     let messages = long_conversation(5);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::SessionMemory);
@@ -146,10 +154,11 @@ impl SummaryGenerator for ForkFlaggedGenerator {
         true
     }
 
-    fn generate(
+    fn generate_with_instructions(
         &self,
         messages: &[ChatMessage],
         cap_tokens: u64,
+        _instructions: Option<&str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
     {
         let joined = messages
@@ -175,18 +184,18 @@ async fn test_fork_shared_prefix_hit() {
     // never write a cache tail). ForkFlaggedGenerator models the fork
     // subagent's declared flags; the production TruncatingGenerator makes no
     // provider request and therefore claims neither flag (contract 066).
+    // The flag now rides the GENERATOR (consumed by the request it builds),
+    // not the outcome (contract 027 revision).
     let generator = Arc::new(ForkFlaggedGenerator);
     assert!(generator.shares_parent_prefix());
+    assert!(generator.skip_cache_write());
     let compactor = Compactor::new(ContextBudget::new(200_000), generator);
     let messages = long_conversation(5);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::Full);
-    // The generator's anti-pollution flag travels on the outcome so the
-    // fork integration applies it to the one-shot provider request.
-    assert!(outcome.skip_cache_write);
 }
 
 #[tokio::test]
@@ -200,7 +209,7 @@ async fn test_anti_pollution() {
     let compactor = compactor();
     let messages = long_conversation(3);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     // The summary leads the rebuilt conversation, not appended tail state.
@@ -327,7 +336,7 @@ async fn test_file_state_preserved() {
         modified: vec!["src/lib.rs".to_owned()],
     };
     let outcome = compactor
-        .compact(&messages, &file_state, None)
+        .compact(&messages, &file_state, None, None)
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.file_state, file_state);
@@ -518,7 +527,7 @@ async fn test_compaction_failure_fallback() {
     let compactor = compactor();
     let messages = long_conversation(3);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("fallback succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::Full);
@@ -535,7 +544,7 @@ async fn test_concurrent_compaction_rejected() {
     let guard = compactor.lock.try_lock();
     assert!(guard.is_ok(), "outer lock acquirable");
     let error = compactor
-        .compact(&messages, &file_state, None)
+        .compact(&messages, &file_state, None, None)
         .await
         .expect_err("second round rejected");
     assert!(matches!(error, CompactionError::Busy));
@@ -744,7 +753,7 @@ async fn test_session_memory_summary_capped() {
     let compactor = compactor();
     let messages = long_conversation(5);
     let outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("compaction succeeds");
     assert_eq!(outcome.strategy, CompactionStrategy::SessionMemory);
@@ -828,12 +837,12 @@ async fn test_session_memory_and_full_share_cap() {
     };
     // Session-memory path.
     let session_outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("session-memory compaction succeeds");
     // Full path (no session summary path -> generator + cap).
     let full_outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("full compaction succeeds");
     let session_tokens = summary_tokens_of(&session_outcome);
@@ -1158,7 +1167,7 @@ async fn test_compact_summary_is_user_role() {
     // the verbatim keep region AFTER the summary.
     let compactor = compactor();
     let outcome = compactor
-        .compact(&plain_conversation(3), &FileState::default(), None)
+        .compact(&plain_conversation(3), &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     assert!(is_summary_message(&outcome.messages[0]));
@@ -1184,7 +1193,7 @@ async fn test_compact_summary_leading_sentence() {
     // The marker line is followed by the leading sentence, then the body.
     let compactor = compactor();
     let outcome = compactor
-        .compact(&plain_conversation(3), &FileState::default(), None)
+        .compact(&plain_conversation(3), &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     let content = outcome.messages[0].content.as_deref().expect("content");
@@ -1214,7 +1223,7 @@ async fn test_file_state_stays_system_role() {
         modified: vec!["src/lib.rs".to_owned()],
     };
     let outcome = compactor
-        .compact(&plain_conversation(3), &file_state, None)
+        .compact(&plain_conversation(3), &file_state, None, None)
         .await
         .expect("compaction succeeds");
     let first = &outcome.messages[0];
@@ -1249,7 +1258,7 @@ async fn test_recent_messages_kept_verbatim_within_budget() {
     ];
     messages.extend(tail.iter().cloned());
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     let kept = &outcome.messages[1..];
@@ -1397,7 +1406,7 @@ async fn test_compact_base_within_budget_cap() {
     let mut messages = long_conversation(5);
     messages.push(ChatMessage::text("user", "recent ".repeat(10_000)));
     let outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("compaction succeeds with both caps stacked");
     let base_tokens = estimate_tokens_messages(&outcome.messages);
@@ -1423,7 +1432,7 @@ fn test_keep_region_after_summary_old_to_new() {
     let compactor = compactor();
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let outcome = runtime
-        .block_on(compactor.compact(&messages, &FileState::default(), None))
+        .block_on(compactor.compact(&messages, &FileState::default(), None, None))
         .expect("compaction succeeds");
     assert!(is_summary_message(&outcome.messages[0]));
     assert_eq!(outcome.messages.len(), 5);
@@ -1450,6 +1459,7 @@ async fn test_corrupt_disk_summary_falls_back_to_full() {
             &plain_conversation(6),
             &FileState::default(),
             Some(&summary_path),
+            None,
         )
         .await
         .expect("compaction falls back instead of failing");
@@ -1486,11 +1496,11 @@ async fn test_session_memory_path_same_shape() {
     let compactor = compactor();
     let messages = long_conversation(5);
     let session_outcome = compactor
-        .compact(&messages, &FileState::default(), Some(&summary_path))
+        .compact(&messages, &FileState::default(), Some(&summary_path), None)
         .await
         .expect("session-memory compaction succeeds");
     let full_outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("full compaction succeeds");
     for outcome in [&session_outcome, &full_outcome] {
@@ -1605,7 +1615,7 @@ async fn test_summary_input_excludes_ineligible_messages() {
         "<system-reminder>\nContents of /abs/AGENTS.md:\n\ninstruction body marker-xyz\n</system-reminder>",
     ));
     let outcome = compactor
-        .compact(&messages, &FileState::default(), None)
+        .compact(&messages, &FileState::default(), None, None)
         .await
         .expect("compaction succeeds");
     let summary = outcome
@@ -1663,4 +1673,278 @@ fn test_head_end_stops_at_role_repeat_after_marker() {
     // protects at least [system]+[summary]+opposite-role keeps.
     let fallback = Compactor::drop_stale_tails(&store, None);
     assert!(fallback.messages.len() >= 4);
+}
+
+// --- Contract 027 revision: the provider-backed (LLM) summary generator ---
+
+use shadow_provider::ProviderCapability;
+use shadow_provider::{Provider, ProviderChunk, ProviderError};
+use std::sync::Mutex;
+
+/// A scripted provider that records each request and plays back one queued
+/// response stream per request — the fixture surface for the LLM summary
+/// generator's request-shape assertions (the same capture discipline as the
+/// agent loop's tests).
+#[derive(Debug, Default)]
+struct SummaryScriptedProvider {
+    requests: Mutex<Vec<(Vec<ChatMessage>, bool)>>,
+    responses: Mutex<std::collections::VecDeque<Vec<Result<ProviderChunk, ProviderError>>>>,
+}
+
+impl SummaryScriptedProvider {
+    /// One response: a text answer followed by the terminal usage chunk.
+    fn answer(text: &str) -> Vec<Result<ProviderChunk, ProviderError>> {
+        vec![
+            Ok(ProviderChunk::Text {
+                text: text.to_owned(),
+            }),
+            Ok(ProviderChunk::Usage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 10,
+                completion_tokens: 0,
+            }),
+        ]
+    }
+
+    fn with_text(text: &str) -> Self {
+        Self::with_responses(vec![Self::answer(text)])
+    }
+
+    fn with_responses(responses: Vec<Vec<Result<ProviderChunk, ProviderError>>>) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        }
+    }
+
+    fn requested(&self) -> Vec<(Vec<ChatMessage>, bool)> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+impl Provider for SummaryScriptedProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "summary-model"
+    }
+
+    fn name(&self) -> &'static str {
+        "summary-scripted"
+    }
+
+    fn stream_chat(
+        &self,
+        request: shadow_provider::ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<shadow_provider::Streaming, ProviderError>> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push((request.messages, request.skip_cache_write));
+        let chunks = self
+            .responses
+            .lock()
+            .expect("responses")
+            .pop_front()
+            .unwrap_or_default();
+        Box::pin(async move {
+            Ok(Box::pin(futures::stream::iter(chunks)) as shadow_provider::Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_llm_summary_request_carries_instruction_and_skip_cache_write() {
+    // The LLM summary request rides the summary instruction prompt plus the
+    // operator's /compact focus text, and goes out with skip_cache_write so
+    // the one-shot request writes no cache tail (contract 027 revision).
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text(
+        "a summary of the conversation",
+    ));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![
+        ChatMessage::text("user", "hello"),
+        ChatMessage::text("assistant", "hi there"),
+    ];
+    let summary = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, Some("focus on the refactor"))
+        .await
+        .expect("summary generates");
+    assert!(summary.contains("summary of the conversation"));
+    let requests = provider.requested();
+    assert_eq!(requests.len(), 1, "exactly one summary request");
+    let (request_messages, skip_cache_write) = &requests[0];
+    assert!(skip_cache_write, "request must carry skip_cache_write=true");
+    assert!(
+        request_messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|content| {
+                content.contains(super::COMPACT_SUMMARY_PROMPT)
+                    && content.contains("Additional Instructions:")
+                    && content.contains("focus on the refactor")
+            }),
+        "trailing instruction carries the prompt + operator focus text"
+    );
+    // The conversation messages precede the instruction message.
+    assert!(request_messages.len() >= 3);
+}
+
+#[tokio::test]
+async fn test_llm_summary_without_instructions_omits_additional_block() {
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text("body"));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("summary generates");
+    let requests = provider.requested();
+    let (request_messages, _) = &requests[0];
+    let last = request_messages
+        .last()
+        .and_then(|m| m.content.as_deref())
+        .expect("instruction message");
+    assert!(last.contains(super::COMPACT_SUMMARY_PROMPT));
+    assert!(!last.contains("Additional Instructions:"));
+}
+
+#[tokio::test]
+async fn test_llm_summary_output_capped() {
+    // An oversized model answer is capped to the summary ceiling.
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text(&"x".repeat(400_000)));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 400_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    let summary = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("summary generates");
+    assert!(
+        estimate_tokens(&summary) <= SUMMARY_CAP_TOKENS + 100,
+        "summary capped ({} tokens)",
+        estimate_tokens(&summary)
+    );
+}
+
+#[tokio::test]
+async fn test_llm_summary_halves_input_on_400_retry() {
+    // A conservative 400 halves the conversation input and retries, at most
+    // MAX_SUMMARY_ATTEMPTS attempts in total (contract 027 revision).
+    let provider = Arc::new(SummaryScriptedProvider::with_responses(vec![
+        vec![Err(ProviderError::Upstream {
+            status: 400,
+            message: "prompt is too long".to_owned(),
+        })],
+        SummaryScriptedProvider::answer("second attempt"),
+    ]));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages: Vec<ChatMessage> = (0..8)
+        .map(|i| ChatMessage::text("user", format!("turn {i}")))
+        .chain(std::iter::once(ChatMessage::text(
+            "assistant",
+            "final answer",
+        )))
+        .collect();
+    let summary = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("second attempt succeeds");
+    assert_eq!(summary, "second attempt");
+    let requests = provider.requested();
+    assert_eq!(requests.len(), 2, "one 400 then one retry");
+    let (first, _) = &requests[0];
+    let (second, _) = &requests[1];
+    assert!(
+        second.len() < first.len(),
+        "retry input is halved: {} vs {}",
+        second.len(),
+        first.len()
+    );
+}
+
+#[tokio::test]
+async fn test_llm_summary_non_400_error_surfaces_immediately() {
+    // Only a 400-shaped failure retries; anything else surfaces at once.
+    let provider = Arc::new(SummaryScriptedProvider::with_responses(vec![vec![Err(
+        ProviderError::Auth("nope".to_owned()),
+    )]]));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    let error = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect_err("auth failure surfaces");
+    assert!(matches!(error, CompactionError::SummaryFailed(_)));
+    assert_eq!(provider.requested().len(), 1, "no retry after auth failure");
+}
+
+#[tokio::test]
+async fn test_llm_summary_ptl_retry_gives_up_after_max_attempts() {
+    let provider = Arc::new(SummaryScriptedProvider::with_responses(
+        (0..super::MAX_SUMMARY_ATTEMPTS)
+            .map(|_| {
+                vec![Err(ProviderError::Upstream {
+                    status: 400,
+                    message: "prompt is too long".to_owned(),
+                })]
+            })
+            .collect(),
+    ));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages: Vec<ChatMessage> = (0..8)
+        .map(|i| ChatMessage::text("user", format!("turn {i}")))
+        .collect();
+    let error = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect_err("gives up after MAX_SUMMARY_ATTEMPTS");
+    assert!(matches!(error, CompactionError::SummaryFailed(_)));
+    assert_eq!(
+        provider.requested().len(),
+        super::MAX_SUMMARY_ATTEMPTS,
+        "attempts are bounded"
+    );
+}
+
+#[tokio::test]
+async fn test_compact_with_instructions_reaches_generator() {
+    // End-to-end: compact(instructions) forwards the focus text to the
+    // generator instruction (the production /compact entry, contract 027
+    // revision).
+    let provider = Arc::new(SummaryScriptedProvider::with_text("focused summary"));
+    let generator = Arc::new(super::LlmSummaryGenerator::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        128_000,
+    ));
+    let compactor = Compactor::new(ContextBudget::new(200_000), generator);
+    let messages = long_conversation(3);
+    let outcome = compactor
+        .compact(
+            &messages,
+            &FileState::default(),
+            None,
+            Some("keep the migration details"),
+        )
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(outcome.strategy, CompactionStrategy::Full);
+    let requests = provider.requested();
+    let (request_messages, skip) = &requests[0];
+    assert!(skip, "generator request carries skip_cache_write=true");
+    assert!(
+        request_messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.contains("keep the migration details")),
+        "focus text reaches the generator instruction"
+    );
 }

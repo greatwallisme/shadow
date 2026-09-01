@@ -143,6 +143,20 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
                 status
             )
         }
+        EventKind::Compaction {
+            reason,
+            strategy,
+            tokens_before,
+            tokens_after,
+            ..
+        } => {
+            // The auditable fact is THAT a compaction round ran and its
+            // token delta; the summary body is session state and never
+            // enters the summary line (contract 027 revision audit face —
+            // the body still reaches the audit export through the rollout
+            // redaction arm, sanitized there).
+            format!("compaction {reason}/{strategy}: {tokens_before} -> {tokens_after} tokens")
+        }
         _ => String::new(),
     };
     Some(AuditRecord {

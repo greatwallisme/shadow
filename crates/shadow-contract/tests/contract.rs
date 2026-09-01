@@ -257,16 +257,17 @@ fn test_session_version_two_registered_and_v1_loads() {
 
 #[test]
 fn test_session_version_three_registered_and_v2_loads() {
-    // Contracts 141/150/169/155: the session surface is at v6 (additive
-    // bash_exec, then turn_usage event kinds, then the permission_request
-    // `text` field, then the reasoning_text/assistant_text whole-block
-    // kinds); a v2 header still loads and migrates through the identity
+    // Contracts 141/150/169/155/027-rev: the session surface is at v7
+    // (additive bash_exec, then turn_usage event kinds, then the
+    // permission_request `text` field, then the reasoning_text/
+    // assistant_text whole-block kinds, then the compaction `summary`
+    // field); a v2 header still loads and migrates through the identity
     // steps, and the changelog registers the shipped extensions. Versions
-    // are pinned to literals: these ARE the v2->v3->v4->v5->v6 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 6);
+    // are pinned to literals: these ARE the v2->v3->v4->v5->v6->v7 steps.
+    assert_eq!(CURRENT_SESSION_VERSION, 7);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        6
+        7
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -280,30 +281,35 @@ fn test_session_version_three_registered_and_v2_loads() {
     let migrated = migrate_header(&v2).expect("v2 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![3, 4, 5, 6],
-        "the v2->v3, v3->v4, v4->v5 and v5->v6 steps apply"
+        vec![3, 4, 5, 6, 7],
+        "the v2->..->v7 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 6);
+    assert_eq!(migrated.header["version"], 7);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
 #[test]
 fn test_session_version6_registration_and_roundtrip() {
-    // Contract 155: v6 registers the two whole-block kinds in BOTH the
-    // migration registry and the versioning changelog (pinned to literal
-    // 6 — these ARE the v5->v6 steps); the kinds roundtrip through serde
-    // snake_case tagging; a synthetic v7 header is refused with
+    // Contracts 155 + 027-rev: v6 registers the two whole-block kinds and
+    // v7 registers the compaction `summary` field in BOTH the migration
+    // registry and the versioning changelog (pinned to literals — these
+    // ARE the v5->v6 and v6->v7 steps); the kinds roundtrip through serde
+    // snake_case tagging; a synthetic v8 header is refused with
     // VersionTooNew (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 6);
+    assert_eq!(CURRENT_SESSION_VERSION, 7);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
         "migration registry carries the v6 additive step"
     );
+    assert!(
+        migrations.iter().any(|step| step.change.version == 7),
+        "migration registry carries the v7 compaction-summary step"
+    );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        6,
-        "changelog latest session version is the literal 6"
+        7,
+        "changelog latest session version is the literal 7"
     );
     for kind in [
         shadow_protocol::EventKind::ReasoningText {
@@ -327,23 +333,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v7 = json!({
+    let v8 = json!({
         "format": "shadow-session",
-        "version": 7,
+        "version": 8,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v7)
-        .expect_err("v7 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&v8)
+        .expect_err("v8 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 7,
-                current: 6
+                found: 8,
+                current: 7
             }
         ),
         "wrong refusal shape: {refused:?}"

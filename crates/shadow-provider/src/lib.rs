@@ -230,6 +230,7 @@ mod tests {
             tools: None,
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         };
 
         // deepseek: one connection.
@@ -345,6 +346,7 @@ mod tests {
             tools: None,
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         };
         assert!(
             crate::deepseek::DeepSeekProvider::new(crate::deepseek::DeepSeekConfig::new(
@@ -384,6 +386,7 @@ mod tests {
             tools: None,
             max_tokens: None,
             stream: true,
+            skip_cache_write: false,
         }
     }
 

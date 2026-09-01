@@ -59,7 +59,12 @@ pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(
 // The summary lead sentence now lives in the prompt texts single source
 // (contract 173); re-exported below so existing consumers keep the symbol.
 
+pub use crate::prompt::texts::COMPACT_SUMMARY_PROMPT;
 pub use crate::prompt::texts::SUMMARY_LEAD_SENTENCE;
+
+mod llm;
+
+pub use llm::{LlmSummaryGenerator, MAX_SUMMARY_ATTEMPTS};
 
 /// Errors surfaced by the compaction runtime.
 #[derive(Debug, Error)]
@@ -163,12 +168,6 @@ pub struct CompactionOutcome {
     pub messages: Vec<ChatMessage>,
     /// The preserved file state.
     pub file_state: FileState,
-    /// Whether the generating request must go out with `skip_cache_write`
-    /// (fork generators reusing the parent prefix). The fork integration
-    /// reads this when building its one-shot provider request, so the
-    /// anti-pollution contract travels with the outcome instead of relying
-    /// on each generator remembering it (contract 027).
-    pub skip_cache_write: bool,
 }
 
 /// Generates a compaction summary from the conversation.
@@ -187,6 +186,25 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
         &self,
         messages: &[ChatMessage],
         cap_tokens: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
+    {
+        self.generate_with_instructions(messages, cap_tokens, None)
+    }
+
+    /// Like [`SummaryGenerator::generate`], with the operator's `/compact`
+    /// focus text appended to the generation instruction (contract 027
+    /// revision). The default ignores the instructions, so non-prompt
+    /// generators (truncation) stay untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when generation fails; the caller falls back to a
+    /// full compaction.
+    fn generate_with_instructions(
+        &self,
+        messages: &[ChatMessage],
+        cap_tokens: u64,
+        instructions: Option<&str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>;
 
     /// True when the generator's one-shot request must go out with
@@ -214,10 +232,11 @@ pub trait SummaryGenerator: Send + Sync + std::fmt::Debug {
 pub struct TruncatingGenerator;
 
 impl SummaryGenerator for TruncatingGenerator {
-    fn generate(
+    fn generate_with_instructions(
         &self,
         messages: &[ChatMessage],
         cap_tokens: u64,
+        _instructions: Option<&str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CompactionError>> + Send>>
     {
         let joined = messages
@@ -397,12 +416,15 @@ impl Compactor {
             // keeps the loop's current state when the outcome is empty
             // (contract 114 merge rule).
             file_state: FileState::default(),
-            // Micro-compaction issues no provider request.
-            skip_cache_write: false,
         }
     }
 
     /// Runs one compaction round (session-memory first, full fallback).
+    ///
+    /// `instructions` carries the operator's `/compact` focus text
+    /// (contract 027 revision): it reaches the LLM summary generator's
+    /// instruction prompt; session-memory reuse ignores it (the disk summary
+    /// predates the request).
     ///
     /// # Errors
     ///
@@ -416,6 +438,7 @@ impl Compactor {
         messages: &[ChatMessage],
         file_state: &FileState,
         session_summary_path: Option<&Path>,
+        instructions: Option<&str>,
     ) -> Result<CompactionOutcome, CompactionError> {
         let guard = self
             .lock
@@ -449,16 +472,15 @@ impl Compactor {
                 return Ok(outcome);
             }
         }
-        // Full compaction: the generator (a fork subagent in production)
-        // reuses the parent prefix; the one-shot request must not write a
-        // cache tail (anti-pollution). The async mutex is held across the
-        // await: at most one compaction round runs at a time. The generator's
-        // anti-pollution flag travels on the outcome so the fork integration
-        // applies it when building the one-shot provider request.
-        let skip_cache_write = self.generator.skip_cache_write();
+        // Full compaction: the generator (the provider-backed LLM generator
+        // in production) summarizes the eligible conversation; its one-shot
+        // request writes no cache tail (anti-pollution, contract 027 — the
+        // generator's flag is honored by the request it builds itself, no
+        // fork integration needed). The async mutex is held across the
+        // await: at most one compaction round runs at a time.
         let summary = self
             .generator
-            .generate(&summarizable, SUMMARY_CAP_TOKENS)
+            .generate_with_instructions(&summarizable, SUMMARY_CAP_TOKENS, instructions)
             .await
             .map_err(|e| CompactionError::SummaryFailed(e.to_string()))?;
         drop(guard);
@@ -469,7 +491,6 @@ impl Compactor {
             CompactionStrategy::Full,
             file_state,
             tokens_before,
-            skip_cache_write,
         );
         Self::assert_base_within_budget(&outcome)?;
         Ok(outcome)
@@ -526,8 +547,6 @@ impl Compactor {
                     CompactionStrategy::SessionMemory,
                     file_state,
                     tokens_before,
-                    // The disk summary issues no provider request.
-                    false,
                 )
             })
     }
@@ -652,7 +671,6 @@ impl Compactor {
         strategy: CompactionStrategy,
         file_state: &FileState,
         tokens_before: u64,
-        skip_cache_write: bool,
     ) -> CompactionOutcome {
         let mut messages = Vec::new();
         if !file_state.read.is_empty() || !file_state.modified.is_empty() {
@@ -674,9 +692,6 @@ impl Compactor {
             tokens_after,
             messages,
             file_state: file_state.clone(),
-            // Consumed from the generator so the fork integration reads the
-            // anti-pollution flag from the outcome (contract 027).
-            skip_cache_write,
         }
     }
 }
@@ -698,6 +713,16 @@ pub fn compaction_events(
     outcome: &CompactionOutcome,
     reason: CompactionReason,
 ) -> Vec<Event> {
+    // The summary body rides the event when the round generated one (contract
+    // 027 revision): extracted from the outcome's rebuilt summary message via
+    // the same marker predicate the keep-region rules use, so the wire shape
+    // and the in-memory shape can never drift. Micro rounds (no summary
+    // message in the rebuild) persist `None`.
+    let summary = outcome
+        .messages
+        .iter()
+        .find(|m| is_compacted_marker(m))
+        .and_then(summary_body_of);
     vec![Event {
         seq,
         ts,
@@ -707,8 +732,22 @@ pub fn compaction_events(
             strategy: outcome.strategy.as_str().to_owned(),
             tokens_before: outcome.tokens_before,
             tokens_after: outcome.tokens_after,
+            summary,
         },
     }]
+}
+
+/// Extracts the raw summary body from a rebuilt summary message: everything
+/// after the `[compacted session summary]` marker line, the lead sentence and
+/// the blank line — the exact inverse of [`summary_message`], so persisting a
+/// round's summary and re-deriving the message on resume reproduces the
+/// original bytes.
+fn summary_body_of(message: &ChatMessage) -> Option<String> {
+    let content = message.content.as_deref()?;
+    let rest = content.strip_prefix("[compacted session summary]\n")?;
+    let rest = rest.strip_prefix(SUMMARY_LEAD_SENTENCE)?;
+    let body = rest.strip_prefix("\n\n")?;
+    Some(body.to_owned())
 }
 
 /// Resets the cache diagnostics baseline after a compaction

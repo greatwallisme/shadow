@@ -1,0 +1,111 @@
+spec: task
+name: "shadow-178-m5-clear-session"
+inherits: project
+tags: [m4, tui, session, slash-command]
+depends: [shadow-003-session-persistence, shadow-005-cache-discipline, shadow-062-m1r6-cache-flags-wiring, shadow-066-m1r7-compaction-fork-wiring]
+estimate: 1d
+satisfies: [REQ-SHADOW-008]
+---
+## 意图
+
+补齐 `/clear` 斜杠命令（claude-code 同款，用户 2026-09-01 定夺）：清空活会话上下文 +
+折叠 TUI 时间线，并在有 SessionStore 时把活跃指针切到 fork-at-zero 新会话文件——
+旧文件一字不动、仍可 `--resume` 出清空前完整历史。/clear 是被多处引用却从未落地的
+幽灵命令：005 钉了 latch「/clear 与 /compact 时重置」、062 钉了
+`end_session_compact(clear_latches=true)` 即 /clear 语义、`ContextManager::reset_latches`
+doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——三者实际均无 /clear 场景。
+本合约收编该命令。
+
+## 已定决策
+
+- 命令族：`/clear`，别名 `/reset`、`/new`（claude-code parity：无独立 /new 命令，
+  二者皆 alias）；词边界匹配（`/clearxyz` 不劫持，落泛型 slash 臂）
+- 会话文件形态（用户定夺「CC 同款开新文件」）：`store.fork(sid, model, Some(0))`——
+  child 继承零条父事件、seq 从 1 起、无任何 clear 标记事件写入旧文件；
+  旧文件与父链原样保留可独立 resume；fork header 的 model 取自 loop 自身
+  provider（单源，非硬编码名，shadow-144 纪律）
+- core 语义：`AgentLoop::clear_session()` = 清空 MessageStore + `request_cache = None`
+  + `rebuild_head_len = None` + `end_session_compact(true)`（clear_latches=true 即
+  005/062 早已定义的 /clear 语义：latch 重置 + lazy 注入集合清空 + post-compact 标记）
+  + turn/compact 计数归零 + `publish_ctx_snapshot()`
+- 协议零扩展：不新增事件 variant（173 词汇表红线继续成立）；/clear 的可见反馈是
+  CLI 层 timeline notice（与 /dream、/remember 同形态），不产生任何协议事件
+- TUI 形态：`Model::clear_timeline()`（块流/文本归档/pending 流缓冲清空、scroll 复位、
+  follow 重挂、高度缓存失效）+ `Model::reset_session_counters()`（turn 计数与
+  usage 流量归零——清空会话=新会话，claude-code 清 session metadata 对齐）；
+  /compact 只折叠不清计数（claude-code 保留进程内遥测的对策，两入口分治）
+- 无 store 场景（rpc 等）：仅清内存上下文，不产生会话文件副作用
+- 失败语义：fork 失败时指针保持旧会话、显式 error notice（「Error clearing context:」），
+  绝无半切换状态（073 纪律）
+
+## 边界
+
+### 允许修改
+- crates/shadow-core/src/agent/mod.rs（clear_session 入口）
+- crates/shadow-cli/src/interactive.rs（路由 + 执行臂 + run_clear_command）
+- crates/shadow-tui/src/render/mod.rs（clear_timeline / reset_session_counters /
+  Activity.compacting 相位）
+- crates/shadow-contract/src/migration.rs、versioning.rs（v7 session 迁移步骤与
+  changelog 注册——随 027 修订的 summary 字段同批落地）
+
+### 禁止做
+- 不引入与内建命令冲突的顶层命令名（/clear、/reset、/new 三个名均未被占用，已核）
+- 不绕过权限模型执行命令体（/clear 不触发任何工具、不发起任何 provider 请求）
+- 不引入平台特定逻辑（三平台同源：纯内存操作 + 既有跨平台 store API）
+- 不改 SessionStore 语义与 resume 规则（fork_at=0 是既有 fork API 的既有语义组合）
+- 不向旧会话文件写入任何 clear 标记或截断事件
+- 不新增 protocol 事件词汇表
+
+## 完成条件
+
+### Rule: clear-command — /clear 全套语义
+
+场景: /clear 后新提交落全新会话文件且 seq 从 1 起（critical）
+  标签: critical
+  测试:
+    过滤: test_clear_command_resets_agent_and_forks_fresh_session
+    层级: 单元
+  假设 一个含历史事件的活跃会话
+  当 执行 /clear（有 store）
+  那么 活跃指针切到新 child 会话、活会话消息清空、父文件原样可 resume、
+  child 文件零事件（首个提交后 seq=1）
+
+场景: /clear 后旧会话仍可独立 resume（critical）
+  标签: critical
+  测试:
+    过滤: test_fork_at_zero_empty_prefix_and_seq_from_one
+    层级: 单元
+  假设 fork_at=0 的 child 已建立并 append own 事件
+  当 resume(child) 与 resume(parent)
+  那么 child 事件流零父前缀、seq 从 1 起；parent 事件流完整未动
+
+场景: /clear 路由含别名与词边界
+  测试:
+    过滤: test_clear_routes_with_aliases
+    层级: 单元
+  假设 命令族 /clear + /reset + /new
+  当 提交三者或前缀形似串（/clearnow、/newest）
+  那么 三者路由 Clear，形似串落泛型 slash 臂
+
+场景: core 清空后上下文归零且后续回合正常
+  测试:
+    过滤: test_clear_session_then_turn_runs_fresh
+    层级: 单元
+  假设 AgentLoop 有在途对话
+  当 clear_session 后 inject 并 run_turn
+  那么 provider 请求不含任何清空前内容，ctx 快照归零
+
+场景: TUI 折叠与计数分治
+  测试:
+    过滤: test_clear_timeline_and_reset_counters
+    层级: 单元
+  假设 Model 有块流、归档与累计计数
+  当 /compact 路径调 clear_timeline、/clear 路径再调 reset_session_counters
+  那么 折叠清块流与归档且高度缓存失效；计数仅被 /clear 归零
+
+## 排除范围
+
+- /compact 自定义指令、LLM 摘要生成器、摘要落盘（027 修订覆盖）
+- auto-compact / 阈值触发语义（173 红线；本合约只做手动入口）
+- SessionStart hooks 重注入（shadow 无该 hook 面；latch/lazy 重置已覆盖等价语义）
+- rpc 模式的 agent.clear JSON-RPC 方法（后续按需另立）

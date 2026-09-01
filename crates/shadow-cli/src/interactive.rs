@@ -640,23 +640,24 @@ fn remember_slug(text: &str, store: &shadow_memory::MemoryStore) -> String {
     format!("manual-{next}")
 }
 
-/// Runs the `/compact` path for the interactive session (contract 066): one
-/// explicit compaction round over the live conversation, the Compaction event
-/// appended to the session, and — when a session store is present — a session
-/// fork so the compacted continuation writes into a child session that
-/// inherits the parent prefix (contract 003 session tree). On success the
-/// returned [`CompactOutcome`] carries the child id; the caller must write it
-/// back into its active session pointer (contract 073). Unit-testable so the
+/// Runs the `/compact` path for the interactive session (contract 066, 027
+/// revision): one explicit compaction round over the live conversation with
+/// the operator's optional focus text, the Compaction event (carrying the
+/// summary body) appended to the session, and — when a session store is
+/// present — a fork at ZERO so the compacted continuation is a child session
+/// that inherits NO parent events: the child's first event IS the compaction
+/// boundary, the parent file stays untouched and fully resumable, and the
+/// child's seq numbering restarts at 1. On success the returned
+/// [`CompactOutcome`] carries the child id; the caller must write it back
+/// into its active session pointer (contract 073). Unit-testable so the
 /// terminal-bound event loop is not the only driver.
 pub(crate) async fn run_compact_command(
     agent: &mut AgentLoop,
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
+    instructions: Option<&str>,
+    compactor: &shadow_core::compaction::Compactor,
 ) -> Result<CompactOutcome, String> {
-    // The `/compact` round shares the live loop's RESOLVED window — the same
-    // single source the manager was built from (shadow-144).
-    let compactor =
-        shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
     let mut summary_path = None;
     let mut child_session = session_id.map(str::to_owned);
     if let (Some(store), Some(sid)) = (store, session_id) {
@@ -664,27 +665,24 @@ pub(crate) async fn run_compact_command(
         // derives the path from the session directory like `session_summary_path`.
         let path = crate::run::session_summary_path_for(sid);
         summary_path = path.exists().then_some(path);
-        // Fork the session at the parent's current seq: the compacted
-        // continuation writes into the child, which resumes the parent prefix
-        // (contract 003 / 066). `load` reads the parent's own events only.
-        let fork_at = store
-            .load(sid)
-            .map_err(|e| format!("session fork failed: {e}"))?
-            .events
-            .last()
-            .map_or(0, |event| event.seq);
+        // Fork at ZERO (contract 027 revision): the compacted continuation is
+        // a fresh file whose first event is the Compaction boundary itself —
+        // the parent's history is already folded into the summary, so
+        // re-inheriting it would resurrect the very events the round
+        // summarized (and made resume replay them verbatim).
         // The fork header's model comes from the loop's own provider — the
         // same single source `build_agent` used, never a hardcoded name.
-        match store.fork(sid, agent.model(), Some(fork_at)) {
+        match store.fork(sid, agent.model(), Some(0)) {
             Ok(child) => child_session = Some(child),
             Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
         }
     }
     let events = agent
         .compact_session(
-            &compactor,
+            compactor,
             &shadow_core::compaction::FileState::default(),
             summary_path.as_deref(),
+            instructions,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -702,6 +700,31 @@ pub(crate) async fn run_compact_command(
         events,
         session_id: child_session,
     })
+}
+
+/// Runs the `/clear` path (contract 178): the live conversation resets and —
+/// when a session store is present — the active pointer moves to a fresh
+/// fork-at-zero child, so everything submitted afterwards lands in a new
+/// session file while the old file stays byte-identical and resumable (the
+/// claude-code /clear semantics). On failure the pointer is untouched — no
+/// half-switched state (the 073 discipline).
+pub(crate) fn run_clear_command(
+    agent: &mut AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: &mut Option<String>,
+) -> Result<(), String> {
+    let mut child_session = session_id.clone();
+    if let (Some(store), Some(sid)) = (store, session_id.as_deref()) {
+        // The model on the fork header comes from the loop's provider, the
+        // same single source as the compact fork (never a hardcoded name).
+        match store.fork(sid, agent.model(), Some(0)) {
+            Ok(child) => child_session = Some(child),
+            Err(e) => return Err(format!("session fork failed: {e} (session {sid})")),
+        }
+    }
+    agent.clear_session();
+    *session_id = child_session;
+    Ok(())
 }
 
 /// Persists a submitted user prompt before an interactive turn runs (contract
@@ -1585,11 +1608,68 @@ async fn event_loop(
                     SubmitRoute::Prompt => {}
                     // Slash commands route to the command layer (contract
                     // 066): `/compact` drives the compaction path instead of
-                    // being injected as a prompt.
-                    SubmitRoute::Compact => {
-                        match run_compact_command(agent, store.as_ref(), session_id.as_deref())
-                            .await
-                        {
+                    // being injected as a prompt. The round runs under a
+                    // local spinner (contract 027 revision): the idle loop's
+                    // select has no ticker, so a bare await would freeze the
+                    // header for the whole round.
+                    SubmitRoute::Compact(instructions) => {
+                        // The window is resolved BEFORE the future pins the
+                        // agent mutably: one resolution, both consumers
+                        // (shadow-144 discipline).
+                        let window = agent.context_window();
+                        let compactor =
+                            shadow_core::compaction::Compactor::truncating_with_window(window);
+                        model.activity = Activity {
+                            running: true,
+                            compacting: true,
+                            ..model.activity
+                        };
+                        // The round runs under the local spinner select: the
+                        // future borrows `agent` for the arm's scope only —
+                        // no boxing, no 'static requirement — while the tick
+                        // keeps the header animating and the shutdown watch
+                        // stays observable (the shadow-145 lesson).
+                        let started = std::time::Instant::now();
+                        // The session id is cloned so the outcome arm can
+                        // reassign the pointer after the future completes.
+                        let sid = session_id.clone();
+                        let compact_fut = run_compact_command(
+                            agent,
+                            store.as_ref(),
+                            sid.as_deref(),
+                            instructions.as_deref(),
+                            &compactor,
+                        );
+                        tokio::pin!(compact_fut);
+                        let result = loop {
+                            let elapsed = started.elapsed().as_secs();
+                            tokio::select! {
+                                biased;
+                                result_candidate = &mut compact_fut => {
+                                    break result_candidate;
+                                }
+                                _ = shutdown_rx.changed() => {
+                                    // The session is going down: abandon the
+                                    // round (the future is dropped here; the
+                                    // round persists nothing until it returns,
+                                    // so no half-persisted state exists).
+                                    let _ = shutdown_rx.borrow();
+                                    break Err("compaction canceled.".to_owned());
+                                }
+                                () = tokio::time::sleep(std::time::Duration::from_millis(
+                                    COMPACT_SPINNER_TICK_MS,
+                                )) => {
+                                    model.activity = model.activity.advance(elapsed);
+                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                                }
+                            }
+                        };
+                        model.activity = Activity {
+                            running: false,
+                            compacting: false,
+                            ..model.activity
+                        };
+                        match result {
                             Ok(outcome) => {
                                 // The compacted continuation writes into the forked
                                 // child: switch the active session pointer so every
@@ -1606,7 +1686,24 @@ async fn event_loop(
                                 }
                                 model.flush_text();
                             }
-                            Err(e) => model.error_notice(e.clone()),
+                            Err(e) => {
+                                model.error_notice(format!("Error compacting conversation: {e}"));
+                            }
+                        }
+                        continue;
+                    }
+                    // Contract 178: `/clear` starts a fresh conversation —
+                    // a new session file when a store is present (the old
+                    // file stays resumable), a cleared message store and a
+                    // folded timeline either way.
+                    SubmitRoute::Clear => {
+                        match run_clear_command(agent, store.as_ref(), &mut session_id) {
+                            Ok(()) => {
+                                model.clear_timeline();
+                                model.reset_session_counters();
+                                model.info_notice("Context cleared");
+                            }
+                            Err(e) => model.error_notice(format!("Error clearing context: {e}")),
                         }
                         continue;
                     }
@@ -1970,6 +2067,7 @@ async fn event_loop(
                             agent.reset();
                             break;
                         }
+                        // Turn-loop hangup arm (shadow-145): drain and exit.
                         _ = shutdown_rx.changed() => {
                             // Terminal hangup mid-turn (contract 145): drop
                             // the run borrow, then land whatever the turn
@@ -2572,6 +2670,11 @@ const APPROVAL_ROWS: usize = 3;
 /// so a long burst can never monopolize the loop and starve the input arm.
 const DRAIN_BOUND: usize = 64;
 
+/// The `/compact` spinner frame interval (contract 027 revision): the same
+/// 100 ms cadence the run-loop ticker uses, so the compacting header
+/// animation feels identical to a live turn's.
+const COMPACT_SPINNER_TICK_MS: u64 = 100;
+
 /// Moves the highlighted row, wrapping at both ends (codex Select behavior).
 /// The single selection state is `Model.approval_selected` — the render
 /// source itself — so the highlight the operator sees is exactly the row
@@ -2652,8 +2755,16 @@ pub fn completion_slash_names(dispatcher_names: &[String]) -> Vec<String> {
 pub enum SubmitRoute {
     /// The submitted line was a quit command.
     Quit,
-    /// The compaction command (host-driven path, contract 066).
-    Compact,
+    /// The compaction command (host-driven path, contract 066): carries the
+    /// operator's optional focus text (`/compact [instructions]`, contract
+    /// 027 revision).
+    Compact(
+        /// The text after `/compact` (`None` when absent).
+        Option<String>,
+    ),
+    /// The clear command (contract 178): a fresh conversation in a fresh
+    /// session file — the claude-code `/clear` (`/reset` / `/new`) parity.
+    Clear,
     /// The dream command (host-driven memory consolidation, contract 160).
     Dream,
     /// The remember command with its text body (host-driven manual memory
@@ -2680,22 +2791,37 @@ pub enum SubmitRoute {
     Prompt,
 }
 
-/// Routes one submitted line (contracts 141/142/160). The quit classification
-/// wins first so `/quit` is never reinterpreted; `/compact` and the memory
-/// pair come before the generic slash arm so they keep their host paths; the
-/// `!!` prefix must be tested before `!` or every excluded run would lose its
-/// marker.
+/// Routes one submitted line (contracts 141/142/160/178). The quit
+/// classification wins first so `/quit` is never reinterpreted; `/compact`
+/// (with its optional focus text), `/clear` and the memory pair come before
+/// the generic slash arm so they keep their host paths; the `!!` prefix must
+/// be tested before `!` or every excluded run would lose its marker.
 #[must_use]
 pub fn route_submit(line: &str) -> SubmitRoute {
     if matches!(classify_submit(line), SubmitOutcome::Quit) {
         return SubmitRoute::Quit;
     }
     let trimmed = line.trim();
-    if trimmed
-        .strip_prefix('/')
-        .is_some_and(|name| HOST_COMPACT_SLASH.contains(&name))
+    if let Some(rest) = trimmed.strip_prefix("/compact") {
+        // Word-boundary rule (the /dream discipline): "/compactfoo" is NOT
+        // the compact command — it falls through to the generic slash arm.
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let instructions = rest.trim();
+            return SubmitRoute::Compact(
+                (!instructions.is_empty()).then(|| instructions.to_owned()),
+            );
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/clear")
+        .or_else(|| trimmed.strip_prefix("/reset"))
+        .or_else(|| trimmed.strip_prefix("/new"))
     {
-        return SubmitRoute::Compact;
+        // `/reset` and `/new` are /clear aliases (the claude-code parity; no
+        // independent command exists under either name).
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return SubmitRoute::Clear;
+        }
     }
     if let Some(rest) = trimmed
         .strip_prefix("/dream")
@@ -4450,7 +4576,7 @@ mod tests {
         // The hangup arm must drain the flusher's residue, never the
         // completed-turn view.
         let hangup = production
-            .find("_ = shutdown_rx.changed() => {")
+            .find("Turn-loop hangup arm (shadow-145)")
             .map(|pos| &production[pos..])
             .and_then(|hangup_rest| {
                 hangup_rest
@@ -5895,6 +6021,7 @@ mod tests {
                     strategy: "full".to_owned(),
                     tokens_before: 100,
                     tokens_after: 20,
+                    summary: None,
                 },
             ),
             (
@@ -6129,6 +6256,7 @@ mod tests {
                 &compactor,
                 &shadow_core::compaction::FileState::default(),
                 None,
+                None,
             )
             .await
             .expect("compacts");
@@ -6174,6 +6302,7 @@ mod tests {
                 &compactor,
                 &shadow_core::compaction::FileState::default(),
                 None,
+                None,
             )
             .await
             .expect("compacts");
@@ -6194,7 +6323,9 @@ mod tests {
         // store there is no fork, so the outcome carries no session id (the
         // caller's pointer stays unset — contract 073 negative path).
         let mut agent = compactable_agent(40);
-        let outcome = super::run_compact_command(&mut agent, None, None)
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
             .await
             .expect("compacts");
         assert!(
@@ -6247,9 +6378,12 @@ mod tests {
         // The compact command forks and writes the Compaction event into the
         // child; the outcome carries the child id for the caller's pointer
         // switch (contract 073).
-        let outcome = super::run_compact_command(&mut agent, Some(&store), Some(&id))
-            .await
-            .expect("compacts with fork");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome =
+            super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
+                .await
+                .expect("compacts with fork");
         assert!(!outcome.events.is_empty(), "compaction events produced");
         let child = outcome
             .session_id
@@ -6277,11 +6411,27 @@ mod tests {
             child_on_disk, child,
             "the returned session id names the forked child file"
         );
-        // The child resumes the parent prefix.
+        // Fork at ZERO (contract 027 revision): the child inherits NO parent
+        // events — its stream opens with the Compaction boundary itself, and
+        // the parent file stays untouched and fully resumable.
         let child_loaded = store.resume(&child).expect("child resumes");
+        assert_eq!(
+            child_loaded.events.len(),
+            outcome.events.len(),
+            "the child carries only its own compaction events"
+        );
         assert!(
-            child_loaded.events.len() >= 5,
-            "the child inherits the parent prefix events"
+            matches!(
+                child_loaded.events.first().map(|e| &e.kind),
+                Some(shadow_protocol::EventKind::Compaction { .. })
+            ),
+            "the child's first event is the compaction boundary"
+        );
+        let parent_loaded = store.resume(&id).expect("parent still resumes");
+        assert_eq!(
+            parent_loaded.events.len(),
+            5,
+            "the parent history is untouched"
         );
         // Appending to the child continues after fork_point + own_events with
         // no collision.
@@ -6368,9 +6518,12 @@ mod tests {
         run_turn_into(&store, &parent, &mut agent, "first prompt").await;
         let parent_len = store.resume(&parent).expect("resumes").events.len();
         // /compact: the pointer switches to the returned child.
-        let outcome = super::run_compact_command(&mut agent, Some(&store), Some(&parent))
-            .await
-            .expect("compacts");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome =
+            super::run_compact_command(&mut agent, Some(&store), Some(&parent), None, &compactor)
+                .await
+                .expect("compacts");
         let mut active = Some(parent.clone());
         switch_session(&mut active, outcome);
         let child = active.expect("pointer switched");
@@ -6439,9 +6592,12 @@ mod tests {
             }]],
             None,
         );
-        let outcome = super::run_compact_command(ok_agent, Some(&store), Some(&parent))
-            .await
-            .expect("compacts");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(ok_agent.context_window());
+        let outcome =
+            super::run_compact_command(ok_agent, Some(&store), Some(&parent), None, &compactor)
+                .await
+                .expect("compacts");
         let child = outcome.session_id.expect("child id");
         let child_before = store.resume(&child).expect("child resumes");
         run_turn_into(&store, &child, ok_agent, "success prompt").await;
@@ -6510,16 +6666,32 @@ mod tests {
         run_turn_into(&store, &parent, &mut agent, "prompt one").await;
         let mut active = Some(parent.clone());
         // First compact: parent -> child1.
-        let outcome1 = super::run_compact_command(&mut agent, Some(&store), active.as_deref())
-            .await
-            .expect("first compact");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome1 = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            active.as_deref(),
+            None,
+            &compactor,
+        )
+        .await
+        .expect("first compact");
         switch_session(&mut active, outcome1);
         let child1 = active.clone().expect("switched to child1");
         run_turn_into(&store, &child1, &mut agent, "prompt two").await;
         // Second compact: child1 -> child2 (fork parent is child1).
-        let outcome2 = super::run_compact_command(&mut agent, Some(&store), active.as_deref())
-            .await
-            .expect("second compact");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome2 = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            active.as_deref(),
+            None,
+            &compactor,
+        )
+        .await
+        .expect("second compact");
         switch_session(&mut active, outcome2);
         let child2 = active.expect("switched to child2");
         assert_ne!(child2, child1, "the second fork is a new session");
@@ -6577,9 +6749,12 @@ mod tests {
         // Corrupt the fork source: a session id with no file makes fork fail
         // with UnknownParent while the active pointer names the real parent.
         let missing = "no-such-session";
-        let err = super::run_compact_command(&mut agent, Some(&store), Some(missing))
-            .await
-            .expect_err("fork failure surfaces");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let err =
+            super::run_compact_command(&mut agent, Some(&store), Some(missing), None, &compactor)
+                .await
+                .expect_err("fork failure surfaces");
         assert!(
             err.contains("no-such-session"),
             "the error carries the failed session id: {err}"
@@ -6626,6 +6801,7 @@ mod tests {
                 strategy: "full".to_owned(),
                 tokens_before: 10,
                 tokens_after: 5,
+                summary: None,
             },
         };
         let append_err = store.append_batch(blocked, &[event]);
@@ -6694,7 +6870,9 @@ mod tests {
         // operations, no pointer semantics (contract 073 negative).
         let mut agent = compactable_agent(40);
         let before = agent.messages().len();
-        let outcome = super::run_compact_command(&mut agent, None, None)
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let outcome = super::run_compact_command(&mut agent, None, None, None, &compactor)
             .await
             .expect("compacts in memory");
         assert!(
@@ -6796,9 +6974,17 @@ mod tests {
         let guard = TempDirGuard::new("fork-err");
         let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
         let mut agent = compactable_agent(5);
-        let err = super::run_compact_command(&mut agent, Some(&store), Some("no-such-parent"))
-            .await
-            .expect_err("unknown parent errors");
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        let err = super::run_compact_command(
+            &mut agent,
+            Some(&store),
+            Some("no-such-parent"),
+            None,
+            &compactor,
+        )
+        .await
+        .expect_err("unknown parent errors");
         assert!(
             err.contains("fork failed") || err.contains("unknown") || err.contains("not found"),
             "the error names the fork failure: {err}"
@@ -6831,7 +7017,9 @@ mod tests {
             .expect("appends");
         let mut agent = compactable_agent_with_model(30, "gpt-4o-mini");
         assert_eq!(agent.model(), "gpt-4o-mini");
-        super::run_compact_command(&mut agent, Some(&store), Some(&id))
+        let compactor =
+            shadow_core::compaction::Compactor::truncating_with_window(agent.context_window());
+        super::run_compact_command(&mut agent, Some(&store), Some(&id), None, &compactor)
             .await
             .expect("compacts with fork");
         // The child session (the newest non-parent file) records the loop's
@@ -6935,6 +7123,7 @@ mod tests {
                 .compact(
                     &messages,
                     &shadow_core::compaction::FileState::default(),
+                    None,
                     None,
                 )
                 .await
@@ -7318,11 +7507,72 @@ mod tests {
         // host-driven compaction path instead of dispatching.
         assert_eq!(route_submit("/quit"), SubmitRoute::Quit);
         assert_eq!(route_submit("/exit"), SubmitRoute::Quit);
-        assert_eq!(route_submit("/compact"), SubmitRoute::Compact);
+        assert_eq!(route_submit("/compact"), SubmitRoute::Compact(None));
         assert_ne!(
             route_submit("/compact"),
             SubmitRoute::Command("/compact".to_owned())
         );
+    }
+
+    #[test]
+    fn test_compact_routes_instructions_and_word_boundary() {
+        // Contract 027 revision: the operator's focus text rides the route;
+        // a bare prefix ("compactfoo") is NOT the command — it falls through
+        // to the generic slash arm (the /dream word-boundary discipline).
+        assert_eq!(
+            route_submit("/compact only the migration parts"),
+            SubmitRoute::Compact(Some("only the migration parts".to_owned()))
+        );
+        assert_eq!(route_submit("/compact "), SubmitRoute::Compact(None));
+        assert_eq!(
+            route_submit("/compactfoo"),
+            SubmitRoute::Command("/compactfoo".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_clear_routes_with_aliases() {
+        // Contract 178: /clear routes to the host clear path; /reset and
+        // /new are aliases (the claude-code parity); prefixed lookalikes
+        // fall through to the generic slash arm.
+        assert_eq!(route_submit("/clear"), SubmitRoute::Clear);
+        assert_eq!(route_submit("/reset"), SubmitRoute::Clear);
+        assert_eq!(route_submit("/new"), SubmitRoute::Clear);
+        assert_eq!(
+            route_submit("/clearnow"),
+            SubmitRoute::Command("/clearnow".to_owned())
+        );
+        assert_eq!(
+            route_submit("/newest"),
+            SubmitRoute::Command("/newest".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear_command_resets_agent_and_forks_fresh_session() {
+        // Contract 178: /clear resets the live conversation and — with a
+        // store — moves the pointer to a fork-at-zero child; the parent file
+        // stays byte-intact and resumable.
+        let guard = TempDirGuard::new("clear-fork");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let parent = store.create("deepseek-v4-flash").expect("creates");
+        run_turn_into(&store, &parent, &mut compactable_agent(10), "warm").await;
+        let mut agent = compactable_agent(20);
+        agent.inject("pre-clear context").expect("injects");
+        let mut active = Some(parent.clone());
+        super::run_clear_command(&mut agent, Some(&store), &mut active).expect("clear succeeds");
+        let child = active.expect("pointer switched to the child");
+        assert_ne!(child, parent, "the active session is a NEW session");
+        assert!(
+            agent.messages().is_empty(),
+            "the live conversation is emptied"
+        );
+        // The parent is untouched and resumable; the child has no events yet
+        // (its file starts empty — the first post-clear prompt opens it).
+        let parent_loaded = store.resume(&parent).expect("parent still resumes");
+        assert!(!parent_loaded.events.is_empty(), "parent history intact");
+        let child_loaded = store.resume(&child).expect("child resumes empty");
+        assert!(child_loaded.events.is_empty(), "no events in the child yet");
     }
 
     #[test]

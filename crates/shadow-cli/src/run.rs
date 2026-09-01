@@ -531,19 +531,12 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
             }
             EventKind::ToolResult {
                 call_id, reference, ..
-            } => {
-                let call_id = call_id.clone();
-                let reference = reference.clone();
-                state.flush_pending_assistant();
-                let text = match reference {
-                    shadow_protocol::ToolResultRef::Inline(t) => t,
-                    shadow_protocol::ToolResultRef::Spilled { path } => {
-                        format!("[result spilled to {path}]")
-                    }
-                };
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::tool_result(call_id, text));
+            } => reconstruct_tool_result(&mut state, call_id, reference),
+            EventKind::Compaction { .. } => {
+                // The compaction boundary (contract 027 revision): every
+                // pre-boundary event is already folded into the summary — see
+                // the helper for the full rationale.
+                reconstruct_compaction(&mut state, event.kind.compaction_summary());
             }
             _ => {}
         }
@@ -559,6 +552,55 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
         "reconstructed messages must pair every assistant tool call with its results"
     );
     state.messages
+}
+
+/// Lands one tool result into the reconstruction state: flushes the pending
+/// assistant segment first (the wire order invariant), resolves the spilled
+/// preview placeholder and pushes the tool message.
+fn reconstruct_tool_result(
+    state: &mut ReconState,
+    call_id: &str,
+    reference: &shadow_protocol::ToolResultRef,
+) {
+    state.flush_pending_assistant();
+    let text = match reference {
+        shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
+        shadow_protocol::ToolResultRef::Spilled { path } => {
+            format!("[result spilled to {path}]")
+        }
+    };
+    state
+        .messages
+        .push(shadow_provider::ChatMessage::tool_result(
+            call_id.to_owned(),
+            text,
+        ));
+}
+
+/// Applies one compaction boundary to the reconstruction state (contract 027
+/// revision): every pre-boundary event is already folded into the summary, so
+/// the accumulated history drops and the state restarts from the summary
+/// message — without this the resumed session replayed the FULL pre-compaction
+/// event stream and the round had no effect past restart. Under the
+/// fork-at-zero child layout the boundary is the child's first event, so the
+/// dropped prefix is empty there; the helper also heals legacy layouts where a
+/// boundary sits mid-stream. A boundary without a summary body (legacy
+/// summary-less events) still clears the prefix.
+fn reconstruct_compaction(state: &mut ReconState, summary: Option<&str>) {
+    state.flush_pending_assistant();
+    state.messages.clear();
+    state.assistant_text.clear();
+    state.tool_calls.clear();
+    state.has_assistant = false;
+    state.has_tools = false;
+    state.reasoning.clear();
+    if let Some(summary) = summary {
+        let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
+        state.messages.push(shadow_provider::ChatMessage::text(
+            "user",
+            format!("[compacted session summary]\n{lead}\n\n{summary}"),
+        ));
+    }
 }
 
 /// The user-role replay text of one `!` direct exec (contract 141): a Ran
@@ -2292,6 +2334,69 @@ mod tests {
             turn_id: turn_id.to_owned(),
             kind,
         }
+    }
+
+    #[test]
+    fn test_reconstruct_rebuilds_compacted_context_from_summary() {
+        // Contract 027 revision, the resume cure: a `compaction` event with a
+        // summary body rebuilds the compacted base — the boundary drops the
+        // pre-boundary history and re-derives the summary message, so a
+        // resumed session continues from the folded context instead of
+        // replaying every pre-compaction event.
+        let lead = shadow_core::compaction::SUMMARY_LEAD_SENTENCE;
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "pre-compaction history".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "compact-1",
+                EventKind::Compaction {
+                    reason: "manual".to_owned(),
+                    strategy: "full".to_owned(),
+                    tokens_before: 100,
+                    tokens_after: 20,
+                    summary: Some("the folded summary body".to_owned()),
+                },
+            ),
+            event(
+                3,
+                "turn-2",
+                EventKind::UserPrompt {
+                    text: "post-compaction prompt".to_owned(),
+                },
+            ),
+        ];
+        let messages = reconstruct_messages(&events);
+        assert_eq!(
+            messages.len(),
+            2,
+            "summary message + post-boundary prompt only"
+        );
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some(
+                format!("[compacted session summary]\n{lead}\n\nthe folded summary body").as_str()
+            ),
+            "the summary message shape matches the live rebuild"
+        );
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("post-compaction prompt"),
+            "post-boundary events replay on the new base"
+        );
+        assert!(
+            !messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("pre-compaction"))),
+            "no pre-boundary history may survive"
+        );
     }
 
     #[test]
@@ -6130,7 +6235,7 @@ mod tests {
         // Downgrade the header to v5 in place: the pre-v6 resume case.
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":6", "\"version\":5", 1);
+        let downgraded = raw.replacen("\"version\":7", "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"

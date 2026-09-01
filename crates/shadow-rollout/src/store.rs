@@ -1021,6 +1021,26 @@ fn redact_event(event: &Event) -> Event {
             // sanitize_text) scrubs key=value shaped secrets here too.
             message: shadow_audit::sanitize_text(message),
         },
+        EventKind::Compaction {
+            reason,
+            strategy,
+            tokens_before,
+            tokens_after,
+            summary,
+        } => EventKind::Compaction {
+            reason: reason.clone(),
+            strategy: strategy.clone(),
+            tokens_before: *tokens_before,
+            tokens_after: *tokens_after,
+            // The persisted summary body is conversation-derived disk
+            // content: the same text redaction as UserPrompt scrubs
+            // credential-shaped lines before export (contract 027 revision
+            // / 049 — the export must not leak what the redaction single
+            // source defines as sensitive).
+            summary: summary
+                .as_ref()
+                .map(|text| shadow_audit::sanitize_text(text)),
+        },
         other => other.clone(),
     };
     redacted
@@ -1160,6 +1180,77 @@ mod tests {
         assert_eq!(loaded.events[0].seq, 1);
         assert_eq!(loaded.events[2].seq, 3);
         assert_eq!(loaded.header.parent_id.as_deref(), Some(parent.as_str()));
+    }
+
+    #[test]
+    fn test_fork_at_zero_empty_prefix_and_seq_from_one() {
+        // Contract 178 / 027 revision: fork_at=0 is the `/clear` (and now
+        // `/compact`) continuation shape — the child inherits ZERO parent
+        // events, its own appends start at seq 1, and the parent remains a
+        // fully resumable independent session.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        for i in 0..4 {
+            store
+                .append(&parent, &event(i as u64 + 1, &format!("p{}", i + 1)))
+                .expect("appends");
+        }
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(0))
+            .expect("forks at zero");
+        // The header records the fork point.
+        assert_eq!(
+            store
+                .load(&child)
+                .expect("loads child")
+                .header
+                .parent_id
+                .as_deref(),
+            Some(parent.as_str()),
+            "lineage preserved"
+        );
+        // The child's own appends start at seq 1.
+        store
+            .append(&child, &event(1, "first after clear"))
+            .expect("appends");
+        let loaded = store.resume(&child).expect("resumes child");
+        assert_eq!(loaded.events.len(), 1, "resume inherits zero parent events");
+        assert_eq!(loaded.events[0].seq, 1, "child seq starts at 1");
+        // The parent is untouched and independently resumable.
+        let parent_loaded = store.resume(&parent).expect("resumes parent");
+        assert_eq!(parent_loaded.events.len(), 4, "parent history intact");
+        assert_eq!(parent_loaded.events[3].seq, 4);
+    }
+
+    #[test]
+    fn test_export_redacts_compaction_summary() {
+        // The persisted summary body is conversation-derived content: the
+        // export projection scrubs credential-shaped lines (contract 027
+        // revision / 049 — same face as UserPrompt).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut summary_event = event(1, "ignored");
+        summary_event.kind = EventKind::Compaction {
+            reason: "manual".to_owned(),
+            strategy: "full".to_owned(),
+            tokens_before: 100,
+            tokens_after: 20,
+            summary: Some("decided the key is api_key = sk-live-secret-value".to_owned()),
+        };
+        store.append(&id, &summary_event).expect("appends");
+        let exported = store
+            .export(&id, crate::ExportFormat::Jsonl)
+            .expect("exports");
+        assert!(
+            !exported.contains("sk-live-secret-value"),
+            "raw secret must not survive export"
+        );
+        assert!(
+            exported.contains("compaction"),
+            "the event itself still exports"
+        );
     }
 
     #[test]
@@ -2155,7 +2246,7 @@ mod tests {
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads");
         let downgraded = raw.replacen(
-            &format!("\"version\":{session_v6}", session_v6 = 6),
+            &format!("\"version\":{session_v7}", session_v7 = 7),
             "\"version\":5",
             1,
         );
@@ -2228,14 +2319,14 @@ mod tests {
 
     #[test]
     fn test_header_version_probe_reads_first_line_only_shape() {
-        // A v6 header keeps the whole-block forms; the probe defaults a
-        // missing file to the current version so a fresh session's first
-        // batch is never downgraded.
+        // A v7 header keeps the whole-block forms and the compaction
+        // summary; the probe defaults a missing file to the current version
+        // so a fresh session's first batch is never downgraded.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
-        assert_eq!(SessionStore::header_version(&path).expect("reads"), 6);
+        assert_eq!(SessionStore::header_version(&path).expect("reads"), 7);
         let missing = store.sessions_dir().join("no-such.jsonl");
         assert_eq!(
             SessionStore::header_version(&missing).expect("reads"),

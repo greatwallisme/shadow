@@ -41,6 +41,15 @@ pub const TODO_LIST_LEAD_IN: &str = "Here are the existing contents of your todo
 /// part instead of reading an orphan user text.
 pub const SUMMARY_LEAD_SENTENCE: &str = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
 
+/// The summary-generation instruction closing a compaction summary request
+/// (contract 027 revision): the one-shot request's trailing user message.
+/// It asks for a dense, structured continuation summary — the claude-code
+/// `getCompactPrompt` same-shape intent (technical details, file paths and
+/// decisions preserved verbatim so the model can continue the work), kept
+/// short because the conversation itself rides as the request's earlier
+/// messages.
+pub const COMPACT_SUMMARY_PROMPT: &str = "Summarize the conversation above so work can continue seamlessly in a new context. Preserve in dense prose: (1) the user's goals and explicit decisions, (2) technical details, file paths and commands, (3) current state and the next steps. Do not add commentary outside the summary.";
+
 /// First-line header of the `<memory>` layer (contract 160): the absolute
 /// store directory the index's relative links resolve against (the read
 /// tool resolves relative paths against the project cwd — without this
@@ -264,6 +273,7 @@ mod tests {
         for (name, text) in [
             ("TODO_REMINDER_LEAD_SENTENCE", TODO_REMINDER_LEAD_SENTENCE),
             ("SUMMARY_LEAD_SENTENCE", SUMMARY_LEAD_SENTENCE),
+            ("COMPACT_SUMMARY_PROMPT", COMPACT_SUMMARY_PROMPT),
             ("MEMORY_DIR_HEADER", MEMORY_DIR_HEADER),
             (
                 "SKILL_LISTING_TRUNCATION_NOTE",

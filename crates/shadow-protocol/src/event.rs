@@ -136,11 +136,21 @@ pub enum EventKind {
         timed_out: bool,
     },
     /// A compaction round (reason ∈ threshold/session_memory/manual/time).
+    ///
+    /// `summary` carries the rebuilt conversation's summary text (contract
+    /// 027 revision, 2026-09-01): a full round persists its LLM-generated
+    /// summary here so a resumed session rebuilds the compacted context
+    /// instead of replaying every pre-compaction event — without it the
+    /// summary lived only in memory and compaction silently evaporated on
+    /// restart. `None` for rounds that produce no new summary text
+    /// (micro-compaction, session-memory reuse of an on-disk summary).
     Compaction {
         reason: String,
         strategy: String,
         tokens_before: u64,
         tokens_after: u64,
+        /// The round's summary body when one was generated (`session v7`).
+        summary: Option<String>,
     },
     /// A memory sink operation.
     MemoryUpdated { action: String, memory_path: String },
@@ -312,14 +322,35 @@ impl EventKind {
 
     /// The minimum session schema version whose event vocabulary includes
     /// this kind (contract 155): the whole-block persistence kinds exist
-    /// only from v6 on, everything else has been in the vocabulary since
-    /// the first versioned file. The store consults this before writing a
-    /// kind into a file whose header predates it.
+    /// only from v6 on (a `Compaction` carrying a summary body only from v7
+    /// on — contract 027 revision), everything else has been in the
+    /// vocabulary since the first versioned file. The store consults this
+    /// before writing a kind into a file whose header predates it.
     #[must_use]
     pub fn min_session_version(&self) -> u32 {
         match self {
             Self::ReasoningText { .. } | Self::AssistantText { .. } => 6,
+            // Only the summary-bearing form is a v7 shape: a summary-less
+            // Compaction event serializes identically to the v1..=6 shape.
+            Self::Compaction {
+                summary: Some(_), ..
+            } => 7,
             _ => 1,
+        }
+    }
+
+    /// The summary body of a compaction round, when the event carries one.
+    /// The single accessor for the rebuilt-summary payload (contract 027
+    /// revision): consumers never destructure the variant to reach it, so a
+    /// future field addition cannot strand a reader.
+    #[must_use]
+    pub fn compaction_summary(&self) -> Option<&str> {
+        match self {
+            Self::Compaction {
+                summary: Some(text),
+                ..
+            } => Some(text),
+            _ => None,
         }
     }
 
@@ -377,6 +408,11 @@ impl EventKind {
                 // harness-generated content the model actually received
                 // must be traceable (contract 174).
                 | Self::TodoReminderInjected { .. }
+                // A compaction summary is disk-derived conversation content
+                // the model actually receives on every later turn: its body
+                // enters the audit projection (redacted at the export edge,
+                // contract 027 revision — the same face 172/174 cover).
+                | Self::Compaction { .. }
         )
     }
 }
@@ -1036,8 +1072,9 @@ mod tests {
 
     #[test]
     fn test_min_session_version_pins_vocabulary_gates() {
-        // The whole-block kinds are v6 vocabulary; everything else has
-        // been present since the first versioned file (contract 155).
+        // The whole-block kinds are v6 vocabulary; the summary-bearing
+        // Compaction is v7 (contract 027 revision); everything else has
+        // been present since the first versioned file.
         assert_eq!(
             EventKind::ReasoningText {
                 text: String::new()
@@ -1052,6 +1089,17 @@ mod tests {
             }
             .min_session_version(),
             6
+        );
+        assert_eq!(
+            EventKind::Compaction {
+                reason: String::new(),
+                strategy: String::new(),
+                tokens_before: 0,
+                tokens_after: 0,
+                summary: Some(String::new()),
+            }
+            .min_session_version(),
+            7
         );
         assert_eq!(
             EventKind::ReasoningDelta {
@@ -1075,9 +1123,9 @@ mod tests {
         // v6 pins the version constant; both whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
-        // dependencies); a future v7 header is refused with
+        // dependencies); a future v8 header is refused with
         // VersionTooNew by the existing migrate_header gate.
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 6);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 7);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1095,5 +1143,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("roundtrip failed for {tag}: {e}"));
             assert_eq!(back.kind, kind);
         }
+    }
+
+    #[test]
+    fn test_compaction_summary_field_version_gate_and_backcompat() {
+        // Contract 027 revision: a summary-bearing Compaction is a v7 shape
+        // (min_session_version 7); a summary-less one serializes exactly
+        // like the v1..=6 shape and reads back from a v6 line with the
+        // field missing.
+        let with_body = EventKind::Compaction {
+            reason: "manual".to_owned(),
+            strategy: "full".to_owned(),
+            tokens_before: 100,
+            tokens_after: 20,
+            summary: Some("the conversation".to_owned()),
+        };
+        let without_body = EventKind::Compaction {
+            reason: "time".to_owned(),
+            strategy: "micro".to_owned(),
+            tokens_before: 10,
+            tokens_after: 8,
+            summary: None,
+        };
+        assert_eq!(with_body.min_session_version(), 7);
+        assert_eq!(without_body.min_session_version(), 1);
+        // The summary accessor is the single read path.
+        assert_eq!(with_body.compaction_summary(), Some("the conversation"));
+        assert_eq!(without_body.compaction_summary(), None);
+        // A summary-bearing line round-trips; the JSON carries the field.
+        let event = event(3, with_body.clone());
+        let json = serde_json::to_string(&event).unwrap_or_default();
+        assert!(json.contains(r#""summary":"the conversation""#), "{json}");
+        let back: Event = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(back.kind, with_body);
+        // A v6 line without the summary field reads as `None` (serde
+        // default) — old files stay readable.
+        let v6_line = r#"{"seq":1,"ts":"2026-08-14T00:00:00Z","turn_id":"compact-1","kind":{"type":"compaction","reason":"manual","strategy":"full","tokens_before":100,"tokens_after":20}}"#;
+        let old: Event = serde_json::from_str(v6_line).expect("v6 compaction line reads");
+        assert!(matches!(
+            old.kind,
+            EventKind::Compaction { summary: None, .. }
+        ));
+        assert_eq!(old.kind.compaction_summary(), None);
+        // Summary-bearing Compaction events enter the audit projection.
+        assert!(with_body.is_audit_event());
     }
 }

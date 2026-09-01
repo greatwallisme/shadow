@@ -445,6 +445,7 @@ async fn handle(
                     &compactor,
                     &shadow_core::compaction::FileState::default(),
                     None,
+                    None,
                 )
                 .await
             {

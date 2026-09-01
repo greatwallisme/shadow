@@ -53,6 +53,7 @@ fn request(messages: Vec<ChatMessage>) -> ChatRequest {
         })]),
         max_tokens: None,
         stream: true,
+        skip_cache_write: false,
     }
 }
 
@@ -2148,6 +2149,7 @@ fn test_thinking_budget_clamped_below_max_tokens() {
             tools: None,
             max_tokens: Some(max_tokens),
             stream: true,
+            skip_cache_write: false,
         };
         let body = provider.build_body(&request, CacheControlOptions::default());
         assert_eq!(body["max_tokens"], json!(max_tokens));
@@ -2174,6 +2176,7 @@ fn test_thinking_dropped_when_budget_cannot_fit() {
         tools: None,
         max_tokens: Some(1_024),
         stream: true,
+        skip_cache_write: false,
     };
     let body = provider.build_body(&request, CacheControlOptions::default());
     assert!(

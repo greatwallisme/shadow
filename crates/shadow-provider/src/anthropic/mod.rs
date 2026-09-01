@@ -600,7 +600,12 @@ impl AnthropicProvider {
             state.warmup = WarmupState::Inapplicable;
             return Ok(());
         }
-        let mut body = self.build_body(request, CacheControlOptions::default());
+        let mut body = self.build_body(
+            request,
+            CacheControlOptions {
+                skip_cache_write: request.skip_cache_write,
+            },
+        );
         // Official wire constraint: `max_tokens: 0` is mutually exclusive with
         // `stream: true`. The official default for `stream` is false, so
         // REMOVING the key (rather than writing `false`) keeps the
@@ -724,7 +729,12 @@ impl Provider for AnthropicProvider {
             if self.breaker_is_open() {
                 return Err(ProviderError::CircuitOpen);
             }
-            let body = self.build_body(&request, CacheControlOptions::default());
+            let body = self.build_body(
+                &request,
+                CacheControlOptions {
+                    skip_cache_write: request.skip_cache_write,
+                },
+            );
             // Bounded retries with backoff on transient errors — the same
             // reliability envelope as the DeepSeek/OpenAI adapters (HLD §7,
             // contract 091). `max_retries` is the number of RETRIES after the

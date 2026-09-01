@@ -699,6 +699,10 @@ fn selected_window_start(selected: usize, visible: usize, total: usize) -> usize
 /// `elapsed_secs` is injected by the loop so the model stays clock-free and
 /// the rendering stays a pure projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the four flags ARE the phase state (running/streaming/waiting/compacting); the render layer matches on them independently, so an enum would collapse distinct concurrent phases"
+)]
 pub struct Activity {
     /// A turn is in flight.
     pub running: bool,
@@ -707,6 +711,9 @@ pub struct Activity {
     pub streaming: bool,
     /// The loop is waiting on a permission decision.
     pub waiting_permission: bool,
+    /// A `/compact` round is running (contract 027 revision, claude-code
+    /// parity): the header shows the dedicated compacting spinner label.
+    pub compacting: bool,
     /// Animation frame counter, advanced by the loop's tick.
     pub tick: u32,
     /// Seconds since the turn started (injected).
@@ -727,6 +734,7 @@ impl Activity {
             running: false,
             streaming: false,
             waiting_permission: false,
+            compacting: false,
             tick: 0,
             elapsed_secs: 0,
         }
@@ -1459,14 +1467,35 @@ impl Model {
             EventKind::Steer { instruction } => {
                 self.push_notice(Notice::info(format!("Steer: {instruction}")));
             }
-            EventKind::Compaction {
-                reason,
-                strategy,
-                tokens_before,
-                tokens_after,
-            } => self.push_notice(Notice::info(format!(
-                "Compaction ({reason}/{strategy}): {tokens_before} → {tokens_after} tokens"
-            ))),
+            EventKind::Compaction { .. } => {
+                // Contract 027 revision (claude-code parity, user-selected):
+                // a round that produced a summary rebuilt the conversation —
+                // the timeline folds with it, leaving one completion notice
+                // with the token delta. Rounds without a summary body
+                // (micro / session-memory reuse) keep the detailed line.
+                let summary = event.kind.compaction_summary().is_some();
+                if summary {
+                    self.clear_timeline();
+                }
+                let (reason, strategy, tokens_before, tokens_after) = match &event.kind {
+                    EventKind::Compaction {
+                        reason,
+                        strategy,
+                        tokens_before,
+                        tokens_after,
+                        ..
+                    } => (reason, strategy, *tokens_before, *tokens_after),
+                    _ => unreachable!("matched the Compaction arm above"),
+                };
+                let message = if summary {
+                    format!("Compacted {tokens_before} → {tokens_after} tokens")
+                } else {
+                    format!(
+                        "Compaction ({reason}/{strategy}): {tokens_before} → {tokens_after} tokens"
+                    )
+                };
+                self.push_notice(Notice::info(message));
+            }
             EventKind::MemoryUpdated {
                 action,
                 memory_path,
@@ -1795,6 +1824,34 @@ impl Model {
         self.push_notice(Notice::info(message.into()));
     }
 
+    /// Folds the whole timeline (contract 027 revision, claude-code parity):
+    /// a compaction round or a `/clear` rebuilt the conversation, so the
+    /// rendered history collapses with it. Clears the block stream, the
+    /// plain-text archive and any pending stream buffer, resets the scroll
+    /// to the (now empty) tail and re-arms follow. Per-session counters
+    /// (`turn_count` / usage flow) are intentionally untouched — `/compact`
+    /// keeps the process-lifetime telemetry (the claude-code compact
+    /// behavior); `/clear` additionally calls [`Self::reset_session_counters`].
+    pub fn clear_timeline(&mut self) {
+        self.blocks.clear();
+        self.text.clear();
+        self.pending_text.clear();
+        self.scroll = 0;
+        self.follow = true;
+        self.tool_index.clear();
+        self.measured_height.set(None);
+        self.invalidate_wrapped_height();
+    }
+
+    /// Zeroes the per-session counters (`/clear` semantics, claude-code
+    /// parity): a cleared conversation is a new session, so the turn count
+    /// and the usage flow restart from zero.
+    pub fn reset_session_counters(&mut self) {
+        self.turn_count = 0;
+        self.usage_in = 0;
+        self.usage_out = 0;
+    }
+
     /// Pushes an operator-facing warning notice. Mid-session diagnostics that
     /// used to bypass the TUI via stderr now surface on the timeline: raw
     /// stderr writes into the alternate screen corrupt the ratatui grid
@@ -1896,12 +1953,13 @@ pub struct Renderer {
 const STANDARD_BREAKPOINT: u16 = 80;
 const NARROW_BREAKPOINT: u16 = 40;
 
-/// The `?` help overlay rows (contract 131): the full binding list, dim.
-/// The rows double as the help pane height source.
+/// The `?` help overlay rows (contract 131; `/clear` added by the contract
+/// 027 revision round): the full binding list, dim. The rows double as the
+/// help pane height source.
 const HELP_ROWS: [&str; 4] = [
     "↑/↓  scroll · PageUp/PageDown  page",
     "Ctrl+C  interrupt · double to exit",
-    "/quit · /exit  quit · /compact  compact",
+    "/quit · /exit  quit · /compact  compact · /clear  new session",
     "?  close this help",
 ];
 
@@ -2416,10 +2474,17 @@ impl Renderer {
                 color
             };
             spans.push(Span::raw("  "));
-            spans.push(self.span(
-                format!("{glyph} {}", activity_label(model.activity.elapsed_secs)),
-                Some(color),
-            ));
+            // The compacting phase (contract 027 revision, claude-code
+            // parity) replaces the elapsed label with the dedicated spinner
+            // text — a compaction is one LLM request with no intermediate
+            // progress to report, so the spinner + elapsed seconds ARE the
+            // whole feedback surface.
+            let label = if model.activity.compacting {
+                format!("compacting {}", activity_label(model.activity.elapsed_secs))
+            } else {
+                activity_label(model.activity.elapsed_secs)
+            };
+            spans.push(self.span(format!("{glyph} {label}"), Some(color)));
         }
         Line::from(spans)
     }
@@ -4087,6 +4152,120 @@ mod tests {
             narrow > wide,
             "narrower width wraps to more rows ({wide} -> {narrow})"
         );
+    }
+
+    // --- Contract 027 revision: timeline fold + compacting spinner ---
+
+    fn compaction_event_json(summary: Option<&str>) -> String {
+        let summary_json = summary
+            .map(|s| serde_json::to_string(s).expect("summary escapes"))
+            .map(|s| format!(r#","summary":{s}"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"type":"compaction","reason":"manual","strategy":"full","tokens_before":52300,"tokens_after":18100{summary_json}}}"#
+        )
+    }
+
+    #[test]
+    fn test_compaction_with_summary_clears_timeline_single_notice() {
+        // A summary-bearing compaction folds the timeline: pre-compaction
+        // blocks and the text archive clear, one completion notice remains,
+        // and the scroll resets (claude-code parity, user-selected).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, &"history ".repeat(40)));
+        model.flush_text();
+        assert!(!model.blocks.is_empty(), "pre-compaction blocks exist");
+        model.apply(event(2, &compaction_event_json(Some("the summary body"))));
+        // The fold empties the timeline, then the completion notice lands:
+        // exactly ONE block remains.
+        assert_eq!(model.blocks.len(), 1, "one notice after the fold");
+        assert!(
+            !model.text.content().contains("history"),
+            "text archive cleared"
+        );
+        let lines = render_lines(&mut model, 60, 20);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Compacted 52300 → 18100 tokens"),
+            "completion notice renders: {joined}"
+        );
+        assert!(
+            !joined.contains("history"),
+            "no pre-compaction content survives"
+        );
+        assert_eq!(model.scroll, 0, "scroll reset");
+    }
+
+    #[test]
+    fn test_compaction_without_summary_keeps_detailed_notice() {
+        // A summary-less round (micro / session-memory reuse) keeps the
+        // timeline: the detailed reason/strategy line renders instead.
+        let mut model = Model::new();
+        model.apply(text_delta(0, "kept"));
+        model.flush_text();
+        model.apply(event(1, &compaction_event_json(None)));
+        assert!(!model.blocks.is_empty(), "timeline NOT cleared");
+        let lines = render_lines(&mut model, 60, 20);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Compaction (manual/full): 52300 → 18100 tokens"),
+            "detailed notice renders: {joined}"
+        );
+        assert!(joined.contains("kept"), "content survives");
+    }
+
+    #[test]
+    fn test_activity_compacting_label_in_header() {
+        // The compacting phase replaces the elapsed label with the dedicated
+        // spinner text (claude-code "Compacting conversation" parity).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity = Activity {
+            running: true,
+            compacting: true,
+            tick: 1,
+            elapsed_secs: 3,
+            ..Activity::idle()
+        };
+        let lines = render_lines(&mut model, 60, 8);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("compacting 3s"),
+            "compacting label renders: {joined}"
+        );
+        // Without the flag the label is the plain elapsed form.
+        model.activity.compacting = false;
+        let lines = render_lines(&mut model, 60, 8);
+        let joined = lines.join("\n");
+        assert!(!joined.contains("compacting"), "flag off: no label");
+        assert!(joined.contains("3s"), "elapsed label renders");
+    }
+
+    #[test]
+    fn test_clear_timeline_and_reset_counters() {
+        // /clear folds the timeline AND zeroes the session counters; /compact
+        // folds only (counters survive, claude-code telemetry parity).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(text_delta(0, &"content ".repeat(30)));
+        model.flush_text();
+        model.turn_count = 4;
+        model.usage_in = 900;
+        model.usage_out = 120;
+        // /compact path: fold only.
+        model.clear_timeline();
+        assert!(model.blocks.is_empty(), "blocks cleared");
+        assert!(model.text.content().trim().is_empty(), "archive cleared");
+        assert_eq!(model.turn_count, 4, "turn count survives a fold");
+        assert_eq!(model.usage_in, 900, "usage survives a fold");
+        // /clear path: fold + counters.
+        model.reset_session_counters();
+        assert_eq!(model.turn_count, 0);
+        assert_eq!(model.usage_in, 0);
+        assert_eq!(model.usage_out, 0);
+        // The wrapped-height cache is invalidated: a fresh measure works.
+        let _ = model.wrapped_height();
     }
 
     #[test]
