@@ -37,6 +37,13 @@ pub struct ToolDefinition {
     /// single dispatch chokepoint, so an external-output tool cannot ship
     /// unsanitized by forgetting an in-tool call.
     pub external_output: bool,
+    /// The argument key (milliseconds) that raises THIS call's outer
+    /// orchestrator drop budget above the context default, clamped to
+    /// `MAX_EXEC_TIMEOUT` (2026-09-01 review fix: the per-call deadline is
+    /// declared here instead of an orchestrator-side tool-name match, so a
+    /// second tool with a timeout argument needs no orchestrator edit).
+    /// `None` for tools that always ride the context default.
+    pub outer_timeout_arg: Option<&'static str>,
 }
 
 /// Errors produced while running a tool.
@@ -340,33 +347,30 @@ pub struct ToolContext {
     pub web_search: Option<WebSearchTarget>,
 }
 
-/// The default per-call execution timeout (120 s, 2026-09-01 CC parity
-/// revision — the CC reference resolves 120 s from
-/// `BASH_DEFAULT_TIMEOUT_MS`; the previous shadow default of 30 s cut off
-/// long builds and `find`-class commands): shared by [`ToolContext::new`]
-/// and the interactive `!` direct-exec path (contract 141) so both faces
-/// bound a command alike instead of growing a second literal that drifts
-/// from the tool budget. `[tools] exec_timeout_secs` overrides the default;
-/// the bash tool's per-call `timeout` argument extends a single call up to
+/// The default per-call execution timeout (2026-09-01 CC parity revision —
+/// the CC reference resolves 120 s from `BASH_DEFAULT_TIMEOUT_MS`; the
+/// previous shadow default of 30 s cut off long builds and `find`-class
+/// commands): shared by [`ToolContext::new`] and the interactive `!`
+/// direct-exec path (contract 141) so both faces bound a command alike
+/// instead of growing a second literal that drifts from the tool budget.
+/// `[tools] exec_timeout_secs` overrides the default; the bash tool's
+/// per-call `timeout` argument extends a single call up to
 /// [`MAX_EXEC_TIMEOUT`].
-// `from_secs(120)` over a minutes constructor: the CC reference states the
-// value in ms (120_000) and the config key is seconds — the literal mirrors
-// both without a conversion step.
-#[expect(
-    clippy::duration_suboptimal_units,
-    reason = "the literal mirrors the CC ms value and the seconds config key"
-)]
-pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+//
+// Single-sourced from `shadow-config`'s seconds constants (2026-09-01
+// review fix): a second literal pair here would let the config resolver's
+// default/cap and the runtime's default/clamp drift apart silently — both
+// faces now derive from one definition.
+pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(shadow_config::DEFAULT_EXEC_TIMEOUT_SECS);
 
-/// The maximum per-call execution timeout (600 s = 10 minutes, CC parity
-/// with `BASH_MAX_TIMEOUT_MS`): the bash tool's per-call `timeout`
-/// argument clamps here, and `shadow-config`'s `resolve_tool_limits`
-/// rejects a config key beyond it.
-#[expect(
-    clippy::duration_suboptimal_units,
-    reason = "the literal mirrors the CC ms value (600_000) and the seconds config key"
-)]
-pub const MAX_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// The maximum per-call execution timeout (CC parity with
+/// `BASH_MAX_TIMEOUT_MS`): the bash tool's per-call `timeout` argument
+/// clamps here, and `shadow-config`'s `resolve_tool_limits` rejects a
+/// config key beyond it. Derived from the same constant the resolver
+/// checks — the clamp and the config rejection can never disagree.
+pub const MAX_EXEC_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(shadow_config::MAX_EXEC_TIMEOUT_SECS);
 
 /// One cached SSH session slot (contract 124): the `Arc` keeps the slot
 /// shareable across `ToolContext` clones (subagent contexts reuse the
@@ -813,6 +817,7 @@ mod tests {
                     is_concurrency_safe: true,
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
+                    outer_timeout_arg: None,
                 },
             })
         }

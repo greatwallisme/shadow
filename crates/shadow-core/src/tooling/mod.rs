@@ -48,6 +48,69 @@ pub fn register_web_tools(registry: &mut ToolRegistry, web_search: bool) {
     registry.register(Arc::new(WebFetchTool));
 }
 
+/// The LCS cell-count ceiling for [`line_diff_counts`]: 4096 x 4096 = 16.7M
+/// `u32` cells (a 64 MiB table) bounds the worst-case allocation; larger
+/// edits degrade to the order-blind bag difference. Real edit summaries
+/// (old_string/new_string pairs) sit far below this.
+const LINE_DIFF_LCS_CELL_CAP: usize = 16_777_216;
+
+/// The added/removed line counts for an edit summary (2026-09-01 CC parity):
+/// an LCS line diff — `removed = old_lines - common`, `added = new_lines -
+/// common`. A 1-for-1 in-place substitution counts +1 -1 and a whole-line
+/// reorder counts as a real change; a pure line-count delta would misreport
+/// the most common edit shape as (+0 -0) (2026-09-01 review fix). Beyond
+/// [`LINE_DIFF_LCS_CELL_CAP`] the quadratic LCS table degrades to the
+/// order-blind multiset difference so the helper stays memory-bounded on
+/// pathological inputs.
+fn line_diff_counts(old: &str, new: &str) -> (u64, u64) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let cells = old_lines
+        .len()
+        .saturating_add(1)
+        .saturating_mul(new_lines.len().saturating_add(1));
+    if cells > LINE_DIFF_LCS_CELL_CAP {
+        return bag_diff_counts(&old_lines, &new_lines);
+    }
+    let width = new_lines.len() + 1;
+    let mut table = vec![0u32; cells];
+    for (row, old_line) in old_lines.iter().enumerate() {
+        for (col, new_line) in new_lines.iter().enumerate() {
+            table[(row + 1) * width + col + 1] = if old_line == new_line {
+                table[row * width + col] + 1
+            } else {
+                table[row * width + col + 1].max(table[(row + 1) * width + col])
+            };
+        }
+    }
+    let common = table[old_lines.len() * width + new_lines.len()] as usize;
+    (
+        (new_lines.len() - common) as u64,
+        (old_lines.len() - common) as u64,
+    )
+}
+
+/// The order-blind multiset fallback for [`line_diff_counts`].
+fn bag_diff_counts(old_lines: &[&str], new_lines: &[&str]) -> (u64, u64) {
+    let mut counts: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for line in new_lines {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    for line in old_lines {
+        *counts.entry(line).or_insert(0) -= 1;
+    }
+    let mut added: u64 = 0;
+    let mut removed: u64 = 0;
+    for surplus in counts.into_values() {
+        if surplus > 0 {
+            added += surplus as u64;
+        } else {
+            removed += (-surplus) as u64;
+        }
+    }
+    (added, removed)
+}
+
 fn def(
     name: &str,
     description: &str,
@@ -62,6 +125,7 @@ fn def(
         is_concurrency_safe: concurrency_safe,
         interrupt_behavior: InterruptBehavior::Cancel,
         external_output,
+        outer_timeout_arg: None,
     }
 }
 
@@ -1102,9 +1166,13 @@ impl Tool for EditTool {
             // can be preempted by the tool timeout without pinning a worker.
             // The line-delta counts are computed BEFORE the move into the
             // closure (2026-09-01 CC-parity edit summary; the closure owns
-            // both strings afterwards).
-            let added = new_string.lines().count().saturating_sub(1);
-            let removed = old_string.lines().count().saturating_sub(1);
+            // both strings afterwards). The count is a line BAG-diff, not a
+            // line-count delta (2026-09-01 review fix): a 1-for-1 in-place
+            // substitution is +1 -1, and any same-line-count rewrite reports
+            // the lines it actually touched — `line_count(new) -
+            // line_count(old)` would report (+0 -0) for the most common edit
+            // shape.
+            let (added, removed) = line_diff_counts(&old_string, &new_string);
             let display_owned = display.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
@@ -1721,7 +1789,7 @@ impl Tool for BashTool {
     fn definition(&self) -> &ToolDefinition {
         static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
         DEF.get_or_init(|| {
-            def(
+            let mut bash_def = def(
                 "bash",
                 "Run a shell command and capture stdout/stderr. You may specify \
                  an optional timeout in milliseconds (up to 600000, 10 minutes); \
@@ -1731,7 +1799,9 @@ impl Tool for BashTool {
                 serde_json::json!({ "type": "object", "properties": { "command": { "type": "string" }, "timeout": { "type": "integer", "description": "Optional per-call timeout in milliseconds (max 600000 = 10 minutes; default 120000 = 2 minutes)" } }, "required": ["command"] }),
                 false,
                 true,
-            )
+            );
+            bash_def.outer_timeout_arg = Some("timeout");
+            bash_def
         })
     }
 
@@ -3002,6 +3072,112 @@ mod tests {
     use shadow_protocol::ToolResultRef;
 
     use crate::tools::ToolError;
+
+    /// Walks every `.rs` file under `dir` and returns sources with the
+    /// post-first-`#[cfg(test)]` tail stripped (the same production/test
+    /// split the shadow-cli invariant guards use), so in-test mirrors of
+    /// the constants under test cannot trip the scan.
+    fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(source) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let production = source
+                        .split("\n#[cfg(test)]")
+                        .next()
+                        .unwrap_or(&source)
+                        .to_owned();
+                    out.push((path, production));
+                }
+            }
+        }
+        out
+    }
+
+    fn workspace_crate_srcs() -> Vec<(PathBuf, String)> {
+        let mut sources = Vec::new();
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .to_path_buf();
+        for crate_dir in std::fs::read_dir(&crates_dir)
+            .expect("crates dir")
+            .flatten()
+        {
+            let src = crate_dir.path().join("src");
+            if src.is_dir() {
+                sources.extend(production_sources(&src));
+            }
+        }
+        sources
+    }
+
+    #[test]
+    fn test_guard_exec_timeout_single_sourced() {
+        // Contract 006 (2026-09-01 review fix): the runtime exec-timeout
+        // constants derive from `shadow-config`'s seconds constants. A
+        // hardcoded `from_secs(120)` / `from_secs(600)` anywhere in
+        // PRODUCTION source is a second source of truth — the config cap
+        // and the runtime clamp could then drift silently. Any hit fails;
+        // the fix is deriving from the config constants, not re-literalizing.
+        let mut hits = Vec::new();
+        for (path, src) in workspace_crate_srcs() {
+            for (index, line) in src.lines().enumerate() {
+                if line.contains("from_secs(120)") || line.contains("from_secs(600)") {
+                    hits.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "hardcoded exec-timeout literals in production source (derive from shadow-config instead):\n{}",
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_guard_outer_timeout_key_declared_not_name_matched() {
+        // Contract 006 (2026-09-01 review fix): the orchestrator must read
+        // the per-call outer budget key from the tool's DECLARATION, never
+        // match the tool by wire name. A `.name` + `eq(` combination in the
+        // orchestrator's production source is a name-match regression;
+        // `outer_timeout_arg` being Some is the declaration side of the
+        // same contract.
+        let orchestrator_srcs =
+            production_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools"));
+        let mut hits = Vec::new();
+        for (path, src) in orchestrator_srcs {
+            for (index, line) in src.lines().enumerate() {
+                if line.contains(".name") && line.contains("eq(") {
+                    hits.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "tool-name string match in the orchestrator (declare outer_timeout_arg on the definition instead):\n{}",
+            hits.join("\n")
+        );
+        assert_eq!(
+            builtin_registry()
+                .get("bash")
+                .expect("bash registered")
+                .definition()
+                .outer_timeout_arg,
+            Some("timeout"),
+            "the bash tool DECLARES its outer budget argument key"
+        );
+    }
 
     use super::BashTool;
     use super::RemoteExecSession;
@@ -5124,6 +5300,80 @@ mod tests {
             std::fs::read_to_string(&file).expect("reads"),
             "abc",
             "file unchanged"
+        );
+    }
+
+    #[test]
+    fn test_line_diff_counts_family() {
+        // The edit summary counts a real LCS line diff, not a line-count
+        // delta (2026-09-01 review fix): the 1-for-1 in-place substitution —
+        // the MOST COMMON edit shape — is +1 -1, not the (+0 -0) the old
+        // count-based formula produced. Equal line counts with a rewrite
+        // report the touched lines; a pure addition is removed=0.
+        assert_eq!(super::line_diff_counts("let x = 1;", "let x = 2;"), (1, 1));
+        assert_eq!(super::line_diff_counts("a\nb\nc", "a\nx\nc"), (1, 1));
+        assert_eq!(super::line_diff_counts("a\nb", "a\nb\nc"), (1, 0));
+        assert_eq!(super::line_diff_counts("a\nb\nc", "a\nb"), (0, 1));
+        // A whole-line reorder IS a real change (an order-blind multiset
+        // difference would misreport it as zero).
+        assert_eq!(super::line_diff_counts("a\nb", "b\na"), (1, 1));
+        // Identical strings report zero both ways (never reached by EditTool
+        // itself — old != new is enforced upstream — but the helper is total).
+        assert_eq!(super::line_diff_counts("a\nb", "a\nb"), (0, 0));
+        // Empty old side (not reachable via EditTool — old_string is
+        // rejected — but the helper is total).
+        assert_eq!(super::line_diff_counts("", "a\nb"), (2, 0));
+        assert_eq!(super::line_diff_counts("a\nb", ""), (0, 2));
+    }
+
+    #[test]
+    fn test_line_diff_counts_degrades_to_bag_beyond_cap() {
+        // Beyond LINE_DIFF_LCS_CELL_CAP the quadratic table degrades to the
+        // order-blind multiset difference: memory stays bounded and the
+        // counts stay a faithful superset picture (identical strings still
+        // net zero).
+        let big_line = "x".repeat(100);
+        let y_line = "y".repeat(100);
+        let old = std::iter::repeat_n(big_line.as_str(), 5000)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = std::iter::repeat_n(big_line.as_str(), 5000)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(super::line_diff_counts(&old, &new), (0, 0));
+        let changed = std::iter::repeat_n(big_line.as_str(), 4999)
+            .chain(std::iter::once(y_line.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (added, removed) = super::line_diff_counts(&old, &changed);
+        assert_eq!((added, removed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn test_edit_summary_counts_in_place_substitution() {
+        // End-to-end: the single-line substitution the old formula reported
+        // as (+0 -0) now carries (+1 -1) in the model-visible summary.
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "let x = 1;\n").expect("writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let edit = registry.get("edit").expect("edit registered");
+        let out = edit
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "path": file.to_string_lossy(),
+                    "old_string": "let x = 1;",
+                    "new_string": "let x = 2;"
+                }),
+            )
+            .await
+            .expect("edit succeeds");
+        assert!(
+            out.text.contains("(+1 -1)"),
+            "in-place substitution counts +1 -1: {}",
+            out.text
         );
     }
 

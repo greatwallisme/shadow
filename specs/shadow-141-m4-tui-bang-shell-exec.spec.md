@@ -29,6 +29,10 @@ estimate: 1d
   在沙箱外运行；TUI 进程本身即用户进程）
 - **执行器复用**：复用 bash 工具的 spawn 基础设施（`sh -c`、进程组、per-call
   timeout、输出 cap 常数单源，122/127 语义），cwd 取会话 cwd；不新建执行器
+- **执行预算同源（2026-09-01 评审修复）**：`!` 命令的运行超时取装配期
+  `ToolContext` 的已解析 `timeout`（`[tools] exec_timeout_secs` 或 120 秒
+  默认），与模型 bash 调用同一预算——不读配置常量字面量，两面不漂移
+<!-- lint-ack: decision-coverage — 由 test_run_bang_command_uses_context_timeout 场景覆盖 -->
 - **事件词汇**：`EventKind` 新增
   `BashExec { command, output, exit_code, excluded, timed_out }`
   （serde internally-tagged，wire 形如 `{"type":"bash_exec",...}` snake_case，
@@ -144,6 +148,14 @@ audit=BashExec 投影臂；hooks 与 lua 的 marker 声明随 protocol 单源迁
   假设 命令运行超过其执行超时预算
   当 执行器到点杀进程组并收集部分输出
   那么 终态事件 exit_code 为 null 且 timed_out 为 true，渲染状态行为 "timeout" 而非 "cancelled"
+
+场景: 直执行预算取装配上下文超时
+  测试:
+    过滤: test_bang_command_rides_context_timeout
+    层级: 单元
+  假设 装配的 ToolContext 携带 exec_timeout_secs 解析出的 300 秒预算
+  当 提交 "!sleep 400" 直执行
+  那么 直执行超时以 300 秒上下文预算计（非 120 秒默认字面量），两面同源
 
 场景: 超限输出按共享 cap 截断并标注
   测试: test_bang_output_truncation_marks_and_bounds

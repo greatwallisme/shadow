@@ -1114,6 +1114,7 @@ impl StaticTool {
                 is_concurrency_safe: true,
                 interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
                 external_output: false,
+                outer_timeout_arg: None,
             },
             output: output.to_owned(),
         }

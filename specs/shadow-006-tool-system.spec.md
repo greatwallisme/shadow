@@ -30,6 +30,12 @@ satisfies: [REQ-SHADOW-019]
   约束 orchestrator 外层 drop 预算与 bash 内层 graceful deadline 两层**
   （外层短于请求值会先 drop future，扩展臂失效）；ask-gated 调用仍不受
   外层超时约束（153/169 审批等待无自动超时语义不变）
+- 执行超时常量单源与外层预算键声明式（2026-09-01 评审修复）：`DEFAULT_EXEC_TIMEOUT` `MAX_EXEC_TIMEOUT` 由 `shadow-config` 的
+  `DEFAULT_EXEC_TIMEOUT_SECS` / `MAX_EXEC_TIMEOUT_SECS` const 派生（编译期
+  单源，运行时钳制帽与配置拒绝帽不可能分叉）；外层 drop 预算的参数键经
+  `ToolDefinition::outer_timeout_arg` 声明（bash 定义声明 `timeout` 参数键），
+  orchestrator 零工具名字符串特判——第二个带 per-call 超时参数的工具只需
+  声明自身定义，不改编排层
 <!-- lint-ack: decision-coverage — 由 config 四测试（默认/覆盖/误类型/帽）与 bash per-call 三臂测试（延长/遵守/钳制）共同覆盖 -->
 <!-- lint-ack: universal-claim — "两层同源"由 test_bash_per_call_timeout_extends_and_clamps 的延长臂（外层必须放行）与遵守臂（内层必须杀）双向钉死 -->
 
@@ -124,6 +130,22 @@ satisfies: [REQ-SHADOW-019]
   假设 一个超过超时阈值的工具调用且 `interruptBehavior` 为 `block`
   当 超时触发
   那么 调用中止且错误回填事件流
+
+场景: 执行超时常量单源无字面量漂移
+  测试:
+    过滤: test_guard_exec_timeout_single_sourced
+    层级: 单元
+  假设 全 workspace 生产源码（非测试代码）中 `DEFAULT_EXEC_TIMEOUT` 与 `MAX_EXEC_TIMEOUT` 单源
+  当 结构守卫扫描 `from_secs(120)` 与 `from_secs(600)` 超时字面量
+  那么 零命中——任何字面量回归（第二个真源）守卫即红
+
+场景: 外层预算参数键声明于工具定义
+  测试:
+    过滤: test_guard_outer_timeout_key_declared_not_name_matched
+    层级: 单元
+  假设 bash 工具定义声明了 `outer_timeout_arg` 外层预算参数键
+  当 结构守卫扫描工具名字符串特判（`.name` 与 `eq(` 同行组合）
+  那么 零命中且该声明值为 bash 的 timeout 毫秒参数键——外层预算键只从定义声明读取
 
 场景: 未知工具调用被拒绝
   测试:

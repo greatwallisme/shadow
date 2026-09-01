@@ -1527,10 +1527,12 @@ impl Model {
     }
 
     /// Renders the lazy instruction channel's two observable facts (contract
-    /// 172): an injection attaches to the most recent read card as an
-    /// indented result row (2026-09-01 user-selected CC parity — the read
-    /// that triggered the load shows what it loaded); with no read card in
-    /// the visible timeline (evicted, or an assembly without one) it
+    /// 172): an injection attaches to the most recent read card whose target
+    /// lies under the loaded module directory (2026-09-01 user-selected CC
+    /// parity — the read that triggered the load shows what it loaded; the
+    /// directory match is the review fix that stops the row landing on an
+    /// unrelated later read from another module). With no matching read card
+    /// in the visible timeline (evicted, or an assembly without one) it
     /// degrades to the standalone info notice so the fact is never lost.
     /// A skip is a warning naming the reason.
     fn apply_lazy_instruction_notice(&mut self, kind: &EventKind, path: &str) {
@@ -1544,13 +1546,33 @@ impl Model {
     }
 
     /// Attaches `Loaded <path>` as one extra result row on the MOST RECENT
-    /// read-tool card (2026-09-01 user-selected CC parity). Returns false
-    /// when no read card exists in the timeline — the caller then falls
-    /// back to the standalone notice.
+    /// read-tool card whose read target sits under the loaded file's
+    /// directory (2026-09-01 user-selected CC parity). Returns false when no
+    /// read card in the timeline plausibly triggered the load — the caller
+    /// then falls back to the standalone notice.
     fn attach_lazy_notice_to_read_card(&mut self, path: &str) -> bool {
+        let loaded_dir = std::path::Path::new(path).parent();
+        let matches_trigger = |card: &ToolCard| {
+            let Some(dir) = loaded_dir else {
+                // A pathless injection has no attribution signal at all.
+                return false;
+            };
+            let Some(arg) = card
+                .arguments
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return false;
+            };
+            let target = std::path::Path::new(arg);
+            // Attribute only when the read target lives inside the loaded
+            // module directory (the read that armed the directory chain).
+            target.starts_with(dir)
+        };
         for block in self.blocks.iter_mut().rev() {
             if let TimelineBlock::Tool(card) = block
                 && card.tool_name == "read"
+                && matches_trigger(card)
             {
                 card.attached_notices.push(format!("Loaded {path}"));
                 self.invalidate_wrapped_height();
@@ -4680,6 +4702,14 @@ mod tests {
             super::edit_write_count_summary("edited same.rs (+0 -3)"),
             Some("Removed 3 lines".to_owned())
         );
+        // (+0 -0) never comes from the bag/LCS summary anymore (2026-09-01
+        // review fix: an in-place substitution counts +1 -1), but if a
+        // future producer ever emits it the count line renders faithfully
+        // rather than falling back to the raw model text.
+        assert_eq!(
+            super::edit_write_count_summary("edited same.rs (+0 -0)"),
+            Some("Added 0 lines".to_owned())
+        );
         assert_eq!(super::edit_write_count_summary("plain read output"), None);
         assert_eq!(
             super::edit_write_count_summary("edited p (no counts)"),
@@ -4714,8 +4744,8 @@ mod tests {
     #[test]
     fn test_lazy_load_attaches_to_read_card() {
         // 2026-09-01 CC parity: a LazyInstructionInjected event folds into
-        // the most recent read card as an indented row — no standalone
-        // notice when a read card exists in the timeline.
+        // the read card whose target lies under the loaded module's
+        // directory — no standalone notice when such a card exists.
         let mut model = Model::new();
         model.apply(event(
             3,
@@ -4746,6 +4776,49 @@ mod tests {
         assert!(
             text_content(&bare_lines).contains("Loaded module instructions: a/AGENTS.md"),
             "degrades to the standalone notice: {bare_lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_lazy_load_never_attaches_to_unrelated_module_card() {
+        // 2026-09-01 review fix: the most recent read card is not enough —
+        // a read from a DIFFERENT module must not inherit the Loaded row,
+        // and the fact degrades to the standalone notice instead of being
+        // pinned to an unrelated card.
+        let mut model = Model::new();
+        model.apply(event(
+            3,
+            r#"{"type":"tool_call","call_id":"rx","tool_name":"read","arguments":{"path":"crates/other/src/main.rs"}}"#,
+        ));
+        model.apply(event(
+            4,
+            r#"{"type":"lazy_instruction_injected","path":"crates/x/AGENTS.md","content":"reminder"}"#,
+        ));
+        let lines = render_lines(&mut model, 60, 12);
+        let text = text_content(&lines);
+        assert!(
+            !text.contains("Loaded crates/x/AGENTS.md"),
+            "unrelated read card stays clean: {text:?}"
+        );
+        assert!(
+            text.contains("Loaded module instructions: crates/x/AGENTS.md"),
+            "the fact degrades to the standalone notice: {text:?}"
+        );
+        // Directory-prefixed lookalikes do not count as a match: the read
+        // target must live INSIDE the loaded directory, not share a prefix.
+        let mut lookalike = Model::new();
+        lookalike.apply(event(
+            3,
+            r#"{"type":"tool_call","call_id":"ry","tool_name":"read","arguments":{"path":"crates/x-eviltwin/src/lib.rs"}}"#,
+        ));
+        lookalike.apply(event(
+            4,
+            r#"{"type":"lazy_instruction_injected","path":"crates/x/AGENTS.md","content":"reminder"}"#,
+        ));
+        let lookalike_lines = render_lines(&mut lookalike, 60, 12);
+        assert!(
+            !text_content(&lookalike_lines).contains("Loaded crates/x/AGENTS.md"),
+            "prefix-lookalike target does not match: {lookalike_lines:?}"
         );
     }
 

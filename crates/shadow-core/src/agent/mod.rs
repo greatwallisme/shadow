@@ -2952,6 +2952,7 @@ mod tests {
                 is_concurrency_safe: false,
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
+                outer_timeout_arg: None,
             })
         }
         fn run<'a>(

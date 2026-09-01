@@ -49,6 +49,8 @@ impl McpTool {
             interrupt_behavior: InterruptBehavior::Cancel,
             // MCP results are external server content.
             external_output: true,
+            // Remote MCP tools expose no per-call outer-timeout argument.
+            outer_timeout_arg: None,
         };
         Self {
             server_name: server_name.into(),

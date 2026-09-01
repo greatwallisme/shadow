@@ -253,24 +253,23 @@ async fn run_one(
     let args = call.arguments;
     let block = tool.definition().interrupt_behavior == InterruptBehavior::Block;
     let ask_gated = asked.contains(&call_id);
-    // The bash per-call `timeout` argument (2026-09-01 CC parity) must
-    // bound BOTH deadline layers: the outer drop here AND the tool's
-    // inner graceful deadline. Reading the argument once at the
-    // orchestrator keeps the two layers on one value — an outer budget
-    // shorter than the requested per-call one would drop the future
-    // before the inner deadline could fire (the extension arm would
-    // never extend).
+    // A tool-declared per-call outer-timeout argument (2026-09-01 CC
+    // parity) must bound BOTH deadline layers: the outer drop here AND the
+    // tool's inner graceful deadline. The argument KEY is declared on the
+    // tool's definition (review fix: no orchestrator-side tool-name match),
+    // so any future tool with a timeout argument needs zero orchestrator
+    // edits. Reading the argument once here keeps the two layers on one
+    // value — an outer budget shorter than the requested per-call one would
+    // drop the future before the inner deadline could fire (the extension
+    // arm would never extend).
     let per_call_timeout = tool
         .definition()
-        .name
-        .eq("bash")
-        .then(|| {
-            args.get("timeout")
-                .and_then(serde_json::Value::as_u64)
-                .map(|ms| std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT))
-        })
-        .flatten()
-        .unwrap_or(ctx.timeout);
+        .outer_timeout_arg
+        .and_then(|key| args.get(key))
+        .and_then(serde_json::Value::as_u64)
+        .map_or(ctx.timeout, |ms| {
+            std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT)
+        });
     let outcome = if block || ask_gated {
         finish_outcome(
             tool.as_ref(),
@@ -487,6 +486,7 @@ mod tests {
                 is_concurrency_safe: true,
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
+                outer_timeout_arg: None,
             },
             concurrent,
             max_seen: max,
@@ -657,6 +657,7 @@ mod tests {
                 is_concurrency_safe: false,
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
+                outer_timeout_arg: None,
             },
             concurrent,
             max_seen: max,
@@ -767,6 +768,7 @@ mod tests {
                 is_concurrency_safe: false,
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
+                outer_timeout_arg: None,
             },
         }));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
@@ -863,6 +865,7 @@ mod tests {
                     is_concurrency_safe: false,
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
+                    outer_timeout_arg: None,
                 })
             }
             fn run<'a>(
@@ -1123,6 +1126,7 @@ mod tests {
                     is_concurrency_safe: true,
                     interrupt_behavior: behavior,
                     external_output: false,
+                    outer_timeout_arg: None,
                 },
                 start,
                 finish,
@@ -1498,6 +1502,7 @@ mod tests {
                 is_concurrency_safe: true,
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: true,
+                outer_timeout_arg: None,
             })
         }
         fn run<'a>(

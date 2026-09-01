@@ -46,11 +46,13 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   段回到状态色；**行文本逐字节不变**——140/177 单源行族纪律不破，
   颜色拆分只发生在 styled 绘制时
 <!-- lint-ack: decision-coverage — 由卡头显示名与配色场景覆盖（test_tool_display_name_cc_parity、test_render_golden_frame_snapshot_scenes 配色臂） -->
-- 模块指令加载提示挂卡（2026-09-01 原地修订，与 172 TUI 面联动）：
-  `LazyInstructionInjected` 折入时间线上最近一张 read 卡的 attached
-  notices（缩进 `⎿ Loaded <path>` 结果行）；时间线无 read 卡（被驱逐或
-  无 read 装配）时降级回独立 info notice——事实不丢
-<!-- lint-ack: decision-coverage — 由 test_lazy_load_attaches_to_read_card 两臂覆盖 -->
+- 模块指令加载提示挂卡（2026-09-01 原地修订 + 评审修复，与 172 TUI 面联动）：
+  `LazyInstructionInjected` 折入时间线上**读取目标位于被加载模块目录内**的
+  最近 read 卡的 attached notices（缩进 `⎿ Loaded <path>` 结果行）——裸
+  「最近 read 卡」会把行钉到其他模块的后读卡（评审定罪：同回合多 read 即
+  触发），目录匹配根治；时间线无匹配卡（被驱逐或无 read 装配）时降级回
+  独立 info notice——事实不丢
+<!-- lint-ack: decision-coverage — 由 test_lazy_load_attaches_to_read_card 与 test_lazy_load_never_attaches_to_unrelated_module_card 覆盖 -->
 - 展开键位：Ctrl-O 循环展开/折叠「最近一张工具卡」（135 键位协议层透传，
   不发明新键位语义；多卡时仅最近一张展开，其余维持折叠——单键位无寻址
   语义，显式定死）

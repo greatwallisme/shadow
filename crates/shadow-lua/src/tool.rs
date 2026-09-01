@@ -34,6 +34,8 @@ impl LuaTool {
             interrupt_behavior: InterruptBehavior::Cancel,
             // Script output is external content (contract 033).
             external_output: true,
+            // Script tools expose no per-call outer-timeout argument.
+            outer_timeout_arg: None,
         };
         Self {
             sandbox,

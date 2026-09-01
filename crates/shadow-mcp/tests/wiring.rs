@@ -220,6 +220,7 @@ impl shadow_core::tools::Tool for IncumbentTool {
             is_concurrency_safe: false,
             interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
             external_output: false,
+            outer_timeout_arg: None,
         })
     }
 

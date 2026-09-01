@@ -282,6 +282,11 @@ async fn build_agent(
     // semantics as `run` / rpc): a web-search config error fails the
     // session build instead of silently degrading to no-web.
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
+    // `[tools] exec_timeout_secs` (2026-09-01 CC parity, review fix):
+    // resolved at the entry like run / rpc / serve so a mistyped value is
+    // the classified startup error, never the gated_context panic the
+    // other three entries pre-empt.
+    shadow_config::resolve_tool_limits(config.as_ref())?;
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,
@@ -1660,9 +1665,15 @@ async fn event_loop(
                         let turn_id = format!("exec-{exec_counter}");
                         exec_counter += 1;
                         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                        // The `!` face rides the SAME resolved budget as the
+                        // model's bash calls (contract 141 both-faces-alike,
+                        // 2026-09-01 review fix): `tool_context.timeout`
+                        // carries `[tools] exec_timeout_secs` (or the 120 s
+                        // default) resolved at assembly — the constant here
+                        // ignored the config key.
                         let mut job = tokio::spawn(run_bang_command(
                             command.clone(),
-                            shadow_core::tools::DEFAULT_EXEC_TIMEOUT,
+                            tool_context.timeout,
                             cancel_rx,
                         ));
                         let mut cancel_tx = Some(cancel_tx);
@@ -7193,6 +7204,40 @@ mod tests {
         .expect("runs to its deadline");
         assert!(bang.timed_out, "deadline kill marks timed_out");
         assert_eq!(bang.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn test_bang_command_rides_context_timeout() {
+        // Contract 141 execution-budget single source (2026-09-01 review
+        // fix): the `!` face runs under the ASSEMBLED context timeout —
+        // `[tools] exec_timeout_secs` (300 s here) or the default — never a
+        // hardcoded literal, so both faces share one budget. Pinned through
+        // the observable terminal state: a command overstay of the DEFAULT
+        // (120 s) is impossible in-test, so the short side is pinned — an
+        // explicitly RESOLVED SHORT context budget (the config-key override
+        // is a two-way lever) kills the command with timed_out.
+        let context =
+            shadow_core::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+                .with_exec_timeout(std::time::Duration::from_millis(300));
+        let (_keep_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let bang = run_bang_command("sleep 30".to_owned(), context.timeout, cancel_rx)
+            .await
+            .expect("runs to the context deadline");
+        assert!(
+            bang.timed_out,
+            "the resolved context timeout (not a literal) bounds the ! face"
+        );
+        assert_eq!(bang.exit_code, None);
+        // A default assembly (no config key) carries the single-sourced
+        // 120 s default — the wiring site has no second literal to drift
+        // (compile-visible).
+        let default_context =
+            shadow_core::tools::ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        assert_eq!(
+            default_context.timeout,
+            shadow_core::tools::DEFAULT_EXEC_TIMEOUT,
+            "default assembly rides the single-sourced default"
+        );
     }
 
     #[test]
