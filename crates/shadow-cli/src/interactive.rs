@@ -7305,9 +7305,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir creates");
         let guard = MemDirGuard(dir.clone());
-        let store =
-            shadow_memory::MemoryStore::open(&dir, std::path::Path::new("/root/project/shadow"))
-                .expect("store opens");
+        let store = shadow_memory::MemoryStore::open(&dir).expect("store opens");
         let provider = Arc::new(ScriptedProvider::new(
             "deepseek-v4-flash",
             vec![vec![shadow_provider::ProviderChunk::Text {

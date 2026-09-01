@@ -282,28 +282,18 @@ pub(crate) fn session_store() -> shadow_rollout::SessionStore {
     shadow_rollout::SessionStore::new(root)
 }
 
-/// Resolves the serve audit base directory in ONE pass (contract 165): the
+/// Resolves the serve audit switch in ONE pass (contract 165): the
 /// `[serve] audit_enabled` switch (default on — remote access is the
-/// audit-compliance scenario) and the SAME platform-global directory the
-/// memory store resolves against. `Err` is a classified startup failure
-/// (review fix, contract 139 discipline): a mistyped switch value must fail
-/// the serve assembly, never silently downgrade the default-on compliance
-/// face. `Ok(None)` disables the trail: the switch resolved off, or no
-/// global base exists (a warning, never a startup failure — audit is an
-/// observability face, not a dependency).
-pub(crate) fn resolve_serve_audit_base(
+/// audit-compliance scenario). The trail itself lives INSIDE the audited
+/// project (`<project_root>/.shadow/audit/`, user decision 2026-09-01), so
+/// there is no base directory to resolve anymore. `Err` is a classified
+/// startup failure (review fix, contract 139 discipline): a mistyped switch
+/// value must fail the serve assembly, never silently downgrade the
+/// default-on compliance face.
+pub(crate) fn resolve_serve_audit_enabled(
     config: Option<&shadow_config::Config>,
-) -> Result<Option<std::path::PathBuf>, String> {
-    match shadow_config::serve_audit_enabled_from_config(config) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(diagnostic) => return Err(diagnostic),
-    }
-    let base = shadow_instructions::InstructionLoader::platform_global_dir();
-    if base.is_none() {
-        crate::err_out("shadow: warning: no global config directory; serve audit trail disabled");
-    }
-    Ok(base)
+) -> Result<bool, String> {
+    shadow_config::serve_audit_enabled_from_config(config)
 }
 
 /// Builds one audit export for a stored session (contract 165, export
@@ -928,9 +918,9 @@ pub(crate) fn apply_session_limits(
 /// # Errors
 ///
 /// The platform global agents directory (contract 164), mirroring the
-/// global-skills shape: `$XDG_CONFIG_HOME/shadow/agents` over
-/// `$HOME/.config/shadow/agents` (unix); `%APPDATA%\shadow\agents`
-/// (windows). No base at all yields `None` — never a cwd-relative path.
+/// global-skills shape: `~/.shadow/agents` (unix) /
+/// `%USERPROFILE%\.shadow\agents` (windows). No base at all yields `None`
+/// — never a cwd-relative path.
 pub(crate) fn global_agents_dir() -> Option<std::path::PathBuf> {
     let base = crate::completion::global_skills_dir()?;
     Some(base.parent().map_or(base.clone(), |p| p.join("agents")))
@@ -1024,7 +1014,7 @@ pub(crate) async fn wire_lua_into_registry(
 /// Discovers custom agent definitions (contract 164 review fixes F2+F4) and
 /// bridges them into `task` spawn specs for the assembly. Two gates ride
 /// the 159/171 trust-family semantics EXACTLY: the global
-/// `~/.config/shadow/agents/` tier is the operator's own domain and loads
+/// `~/.shadow/agents/` tier is the operator's own domain and loads
 /// regardless of project trust; the project `.shadow/agents/` tier loads
 /// ONLY for trusted projects (`trusted=false` skips the source entirely —
 /// a definition configures child permission gating, which the project layer
@@ -1577,12 +1567,10 @@ fn discover_project_context(
 /// of losing it to one bad markdown file.
 ///
 /// The layer snapshot reads the registry and the working directory off the
-/// assembled loop, so the tool listing and the environment tail come from
 /// Resolves the session's memory store AND settings in ONE pass (contract
-/// 160): the base directory is the SAME platform global directory the
-/// instruction chain resolves against (single coordinate system), and
-/// `MemoryStore::open` sanitizes the project root into
-/// `projects/<sanitized>/memory/`. Returning both kills the second
+/// 160): the store lives INSIDE the project (user decision 2026-09-01,
+/// `<project_root>/.shadow/memory/`), so it no longer depends on a
+/// platform-global base. Returning both kills the second
 /// `resolve_memory_settings` call the recaller construction used to make —
 /// one resolution, one typed value threaded everywhere.
 ///
@@ -1604,11 +1592,8 @@ pub(crate) fn open_memory_store(
     if !settings.enabled {
         return Ok((None, settings));
     }
-    let Some(base) = shadow_instructions::InstructionLoader::platform_global_dir() else {
-        return Ok((None, settings));
-    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    match shadow_memory::MemoryStore::open(&base, &cwd) {
+    match shadow_memory::MemoryStore::open(&cwd) {
         Ok(store) => Ok((Some(store), settings)),
         Err(error) => {
             err_out(format!(

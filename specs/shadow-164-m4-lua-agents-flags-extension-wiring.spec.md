@@ -58,7 +58,7 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 <!-- lint-ack: output-mode-coverage — stderr 呈现由信任门警告与脚本诊断类场景钉行为，警告文本断言在集成测试内 -->
 
 - agents 接线：discover_agent_specs(cwd, global_dir, trusted) 于装配期发
-  现全局 ~/.config/shadow/agents/ 与项目 .shadow/agents/ 两层，产出
+  现全局 ~/.shadow/agents/ 与项目 .shadow/agents/ 两层，产出
   SubagentSpec 清单——AgentDefinition → SubagentSpec 桥面（含
   name/tools→allowed_tools/disallowedTools→disallowed_tools/permissionMode
   /effort/maxTurns/mcpServers→required_mcp_servers 字段映射）落

@@ -4,7 +4,7 @@ use chrono::{TimeZone, Utc};
 
 use super::{
     DreamPass, INDEX_MAX_BYTES, INDEX_MAX_LINES, MemoryEntry, MemoryError, MemoryStore, MemoryType,
-    RECALL_MAX_PICKS, absolutize_dates, sanitize_root,
+    RECALL_MAX_PICKS, absolutize_dates,
 };
 
 fn temp_base() -> std::path::PathBuf {
@@ -18,8 +18,7 @@ fn temp_base() -> std::path::PathBuf {
 }
 
 fn store() -> MemoryStore {
-    MemoryStore::open(&temp_base(), std::path::Path::new("/root/project/shadow"))
-        .expect("store opens")
+    MemoryStore::open(&temp_base()).expect("store opens")
 }
 
 fn entry(name: &str, description: &str, kind: MemoryType, body: &str) -> MemoryEntry {
@@ -302,18 +301,6 @@ fn test_consolidate_lock_exclusive_create() {
 }
 
 #[test]
-fn test_sanitize_root() {
-    // Path separators collapse to dashes; leading/trailing dashes trim.
-    assert_eq!(
-        sanitize_root(std::path::Path::new("/root/project/shadow")),
-        "root-project-shadow"
-    );
-    assert_eq!(sanitize_root(std::path::Path::new("/")), "default");
-    let weird = sanitize_root(std::path::Path::new("///"));
-    assert_eq!(weird, "default");
-}
-
-#[test]
 fn test_auto_consolidate_on_session_end() {
     // The automatic sink: a session end with corrections and preferences
     // writes topic files and index lines through the same store API the
@@ -349,13 +336,12 @@ fn test_auto_consolidate_on_session_end() {
             .iter()
             .any(|line| line.contains("prefers-absolute-paths"))
     );
-    // Topic files exist under the sanitized project memory directory.
+    // Topic files exist under the in-project memory directory.
     assert!(store.dir().join("correction-no-emoji.md").exists());
     assert!(
-        store
-            .dir()
-            .to_string_lossy()
-            .contains("projects/root-project-shadow/memory")
+        store.dir().to_string_lossy().ends_with(".shadow/memory"),
+        "the store lives inside the project: {}",
+        store.dir().display()
     );
 }
 

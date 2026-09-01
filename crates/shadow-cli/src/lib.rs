@@ -358,8 +358,8 @@ const SAMPLE_CONFIG: &str = r#"# shadow.toml —— 本项目的 shadow 配置�
 # shadow 启动时按固定顺序读取六层配置并合并，排在前面的会被后面的覆盖：
 #   1. 出厂默认值（编译在程序里）
 #   2. 管理策略文件：路径由环境变量 SHADOW_POLICY_FILE 指定（企业统一管控才用得到）
-#   3. 全局配置：Linux/macOS 在 ~/.config/shadow/shadow.toml（设了 $XDG_CONFIG_HOME
-#      则以它为准）；Windows 在 %APPDATA%\shadow\shadow.toml。对你机器上所有项目生效
+#   3. 全局配置：Linux/macOS 在 ~/.shadow/shadow.toml；Windows 在
+#      %USERPROFILE%\.shadow\shadow.toml。对你机器上所有项目生效
 #   4. 项目配置：就是本文件，随 git 提交，对团队所有人生效
 #   5. 个人私有配置：在本文件旁边建一个隐藏目录 .shadow.local（名字以点开头，
 #      平时不显示），里面放一个同样格式的 shadow.toml。密钥等私密配置放这里；
@@ -595,18 +595,17 @@ enabled = false
 
 # ---- 远程服务审计（合约 165）----
 # shadow serve 每个回合结束、会话文件落盘后，把同批事件经同一套脱敏投影
-# 追加到审计文件 <全局目录>/projects/<项目名>/audit/<会话id>.jsonl（全局
-# 目录即第 3 层配置所在的 ~/.config/shadow）。写失败只在日志警告一次，
-# 不影响回合和远程响应。audit_enabled 不写默认开（远程访问是最需要审计留
-# 痕的场景）；写错值（非布尔）会在启动时分类报错，不会静默关掉审计；
-# 设 false 关闭后审计目录零写入。此开关只控制留痕写入，不是安全键，
-# 项目层可配。
+# 追加到审计文件 <项目根>/.shadow/audit/<会话id>.jsonl（审计随项目走，
+# 便于项目迁移）。写失败只在日志警告一次，不影响回合和远程响应。
+# audit_enabled 不写默认开（远程访问是最需要审计留痕的场景）；写错值
+# （非布尔）会在启动时分类报错，不会静默关掉审计；设 false 关闭后审计
+# 目录零写入。此开关只控制留痕写入，不是安全键，项目层可配。
 # [serve]
 # audit_enabled = false
 
 # ---- 自定义子代理（合约 164：默认常开，无开关）----
 # 放一个 name.md 文件到项目 .shadow/agents/ 目录（或全局
-# ~/.config/shadow/agents/；同名时全局层胜出——与 018 优先级序一致，项目
+# ~/.shadow/agents/；同名时全局层胜出——与 018 优先级序一致，项目
 # 定义不会覆盖全局），frontmatter 里 name 与 description 必填，可选 tools
 # / disallowedTools / permissionMode / effort / maxTurns / mcpServers。合法
 # 的自定义代理会进系统提示词的 <available_agents> 清单，模型的 task 工具
@@ -871,32 +870,14 @@ fn write_reload_baseline(
 }
 
 /// The platform global skills directory, mirroring the global config
-/// directory convention (`~/.config/shadow/skills`, platform-adjusted).
+/// directory convention (`~/.shadow/skills`, platform-adjusted).
 fn skills_global_dir() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
-    {
-        let base = std::env::var("APPDATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|_| {
-                std::env::var("USERPROFILE").map(|profile| {
-                    std::path::PathBuf::from(profile)
-                        .join("AppData")
-                        .join("Roaming")
-                })
-            })
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        base.join("shadow").join("skills")
-    }
+    let home = std::env::var_os("USERPROFILE");
     #[cfg(not(target_os = "windows"))]
-    {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|_| {
-                std::env::var("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
-            })
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        base.join("shadow").join("skills")
-    }
+    let home = std::env::var_os("HOME");
+    let base = home.map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    base.join(".shadow").join("skills")
 }
 
 #[cfg(test)]

@@ -195,7 +195,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // failure — audit is an observability face). The project root is the
     // cwd already resolved for the assembly (review fix: one cwd per
     // session, passed structurally instead of re-resolved in the driver).
-    let audit_base = crate::run::resolve_serve_audit_base(config.as_ref())?;
-    let serve_harness = ServeHarness::new(harness, store, recaller, audit_base.as_deref(), &cwd)?;
+    let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;
+    let serve_harness = ServeHarness::new(harness, store, recaller, audit_enabled, &cwd)?;
     Ok(ServeRunner::new(Box::new(serve_harness)))
 }

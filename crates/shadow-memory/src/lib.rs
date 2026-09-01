@@ -136,28 +136,6 @@ impl MemoryEntry {
     }
 }
 
-/// Sanitizes a project root into a single path component.
-#[must_use]
-pub fn sanitize_root(root: &Path) -> String {
-    let raw = root.to_string_lossy();
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "default".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Validates a memory topic name as a safe single path component, returning it
 /// unchanged when safe (contract 103). A topic name is joined into the store
 /// path as `<name>.md`, so it must never carry a path separator, a `.`/`..`
@@ -170,6 +148,7 @@ pub fn sanitize_root(root: &Path) -> String {
 /// makes the name unsafe as a path component. Both write paths
 /// (`MemoryStore::append` and `DreamPass::run_phases`) go through this single
 /// source so the guard cannot drift between them.
+///
 /// Builds a topic index line from a VALIDATED name and description (contract
 /// 109): the single format source shared by `append` and the dream pass, so
 /// the line format and the dedup key (`({name}.md)`) can never drift apart.
@@ -198,17 +177,17 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
-    /// Opens (creating) the store for a sanitized project root under
-    /// `<base>/projects/<sanitized-root>/memory/`.
+    /// Opens (creating) the store INSIDE the project:
+    /// `<project_root>/.shadow/memory/`. The store lives with the project
+    /// (user decision, 2026-09-01): copying or moving the project directory
+    /// carries the memory with it, and the user-level directory stays free
+    /// of per-project aggregates.
     ///
     /// # Errors
     ///
     /// Returns an error when the directory cannot be created.
-    pub fn open(base: &Path, project_root: &Path) -> Result<Self, MemoryError> {
-        let dir = base
-            .join("projects")
-            .join(sanitize_root(project_root))
-            .join("memory");
+    pub fn open(project_root: &Path) -> Result<Self, MemoryError> {
+        let dir = project_root.join(".shadow").join("memory");
         std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }

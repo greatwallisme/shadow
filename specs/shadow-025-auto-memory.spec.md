@@ -13,7 +13,7 @@ satisfies: [REQ-SHADOW-014]
 
 ## 已定决策
 
-- 目录：`~/.config/shadow/projects/<sanitized-root>/memory/`
+- 目录：`<project_root>/.shadow/memory/`（记忆随项目走，用户定夺 2026-09-01）
 - 索引：`MEMORY.md`（无 frontmatter，≤200 行 / 25KB，每行 `- [Title](file.md) — one-line hook`）
 - 主题文件：每记忆一 markdown，YAML frontmatter：`name` / `description` / `type`；type 四类：`user` / `feedback` / `project` / `reference`
 - 自动写入：会话结束时 fork 受限子代理自动沉淀纠错 / 偏好 / 技术决策
@@ -41,7 +41,7 @@ satisfies: [REQ-SHADOW-014]
     层级: 集成
   假设 会话结束且含纠错与偏好
   当 fork 受限子代理沉淀
-  那么 记忆目录 `~/.config/shadow/projects/<sanitized-root>/memory/` 下出现主题文件且 `MEMORY.md` 索引含对应行
+  那么 记忆目录 `<project_root>/.shadow/memory/` 下出现主题文件且 `MEMORY.md` 索引含对应行
 
 场景: 主题文件 frontmatter
   测试:

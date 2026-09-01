@@ -144,11 +144,11 @@ fn guarded_temp(tag: &str) -> (std::path::PathBuf, TempGuard) {
     (dir, guard)
 }
 
-/// A store under a guarded temp base: the base directory (store included) is
-/// removed when the guard drops.
+/// A store rooted in a guarded temp project: the project directory (store
+/// included) is removed when the guard drops.
 fn guarded_store(tag: &str) -> (MemoryStore, TempGuard) {
     let (base, guard) = guarded_temp(tag);
-    let store = MemoryStore::open(&base, Path::new("/root/project/shadow")).expect("store opens");
+    let store = MemoryStore::open(&base).expect("store opens");
     (store, guard)
 }
 
@@ -703,12 +703,13 @@ async fn test_drain_surfaces_accumulated_denials() {
 
 #[test]
 fn test_gate_allows_store_path_containing_spaces() {
-    // A store directory whose path contains spaces (Windows "John Doe"
-    // profile, XDG_CONFIG_HOME with a space) must still pass the gate:
-    // `split_once(' ')` hands the full remainder as the target, so the
-    // parsed path is complete and `path_within` sees the real location.
+    // A store directory whose path contains spaces (a project checked out
+    // under a "John Doe" home, or a spaced project directory name) must
+    // still pass the gate: `split_once(' ')` hands the full remainder as
+    // the target, so the parsed path is complete and `path_within` sees
+    // the real location.
     let (base, _guard) = guarded_temp("space dir");
-    let store = MemoryStore::open(&base, Path::new("/root/project/shadow")).expect("store opens");
+    let store = MemoryStore::open(&base).expect("store opens");
     let gate = ExtractionGate::new(&store);
     let inside = format!("write {}", store.dir().join("topic.md").display());
     assert!(

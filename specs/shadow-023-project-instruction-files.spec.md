@@ -13,7 +13,7 @@ satisfies: [REQ-SHADOW-024]
 
 ## 已定决策
 
-- 发现：项目级 `.shadow/AGENTS.md`（cwd 到 git root 逐级）+ 全局 `~/.config/shadow/AGENTS.md`；兼容 `CLAUDE.md` / `AGENTS.md` 既有约定
+- 发现：项目级 `.shadow/AGENTS.md`（cwd 到 git root 逐级）+ 全局 `~/.shadow/AGENTS.md`；兼容 `CLAUDE.md` / `AGENTS.md` 既有约定
 - 优先级：全局 < 项目 < 工作区（越靠近 cwd 越高）
 - 传递包含：`@import` 引用文件递归展开；路径范围限定仅作用于匹配路径的工具调用
 - 注入：作为稳定前缀注入系统提示（`prefix_inject`）；变更视为系统提示变化触发缓存重建

@@ -58,12 +58,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Builds the fixture with the given provider turns; `audit_base` arms
-    /// the serve audit face against a dedicated temp directory.
-    fn with_turns_and_audit(
-        turns: Vec<Vec<ProviderChunk>>,
-        audit_base: Option<&std::path::Path>,
-    ) -> Self {
+    /// Builds the fixture with the given provider turns; `audit_enabled`
+    /// arms the serve audit face.
+    fn with_turns_and_audit(turns: Vec<Vec<ProviderChunk>>, audit_enabled: bool) -> Self {
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
         let dir = TempDir::new().expect("temp store dir");
         let spill = TempDir::new().expect("temp spill dir");
@@ -85,9 +82,14 @@ impl Fixture {
         // dir (NOT the process cwd): each fixture's audit file lands inside
         // its own sandbox, no test writes outside its temp root.
         let project_root = dir.path().join("proj");
-        let serve_harness =
-            ServeHarness::new(harness, Arc::clone(&store), None, audit_base, &project_root)
-                .expect("rollout session creates");
+        let serve_harness = ServeHarness::new(
+            harness,
+            Arc::clone(&store),
+            None,
+            audit_enabled,
+            &project_root,
+        )
+        .expect("rollout session creates");
         let session_id = serve_harness.session_id().to_owned();
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
@@ -101,7 +103,7 @@ impl Fixture {
 
     /// Builds the fixture with the given provider turns.
     fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
-        Self::with_turns_and_audit(turns, None)
+        Self::with_turns_and_audit(turns, false)
     }
 
     /// The default scripted fixture: one turn replying "hi from model".
@@ -588,7 +590,7 @@ async fn test_serve_concurrent_request_busy_frame() {
         harness,
         Arc::clone(&store),
         None,
-        None,
+        false,
         &dir.path().join("proj"),
     )
     .expect("session creates");
@@ -665,7 +667,7 @@ async fn test_serve_try_submit_serializes() {
         &context,
     );
     let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-    let serve_harness = ServeHarness::new(harness, store, None, None, &dir.path().join("proj"))
+    let serve_harness = ServeHarness::new(harness, store, None, false, &dir.path().join("proj"))
         .expect("session creates");
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
@@ -763,7 +765,7 @@ async fn test_serve_frames_stream_during_turn() {
         harness,
         Arc::clone(&store),
         None,
-        None,
+        false,
         &dir.path().join("proj"),
     )
     .expect("creates");
@@ -882,7 +884,7 @@ async fn test_serve_failed_turn_classified_error_stream() {
         harness,
         Arc::clone(&store),
         None,
-        None,
+        false,
         &dir.path().join("proj"),
     )
     .expect("creates");
@@ -1328,21 +1330,16 @@ fn test_missing_token_rejected() {
 // --- Contract 165: the serve audit entry point ---
 
 /// Builds the audit-enabled fixture (contract 165): one assembly with the
-/// audit base armed — the same [`Fixture`] the transport scenarios use, no
+/// audit face armed — the same [`Fixture`] the transport scenarios use, no
 /// second fixture type to keep in lockstep (review fix).
-fn audit_fixture(turns: Vec<Vec<ProviderChunk>>) -> (Arc<Fixture>, TempDir) {
-    let audit_base = TempDir::new().expect("temp audit base");
-    let fixture = Arc::new(Fixture::with_turns_and_audit(
-        turns,
-        Some(audit_base.path()),
-    ));
-    (fixture, audit_base)
+fn audit_fixture(turns: Vec<Vec<ProviderChunk>>) -> Arc<Fixture> {
+    Arc::new(Fixture::with_turns_and_audit(turns, true))
 }
 
 /// The audit file a fixture's session appends to (contract 165 path shape:
-/// `<base>/projects/<sanitized>/audit/<session_id>.jsonl`).
-fn audit_file_path(audit_base: &std::path::Path, project_root: &Path, session_id: &str) -> PathBuf {
-    shadow_server::driver::audit_log_path(audit_base, project_root, session_id)
+/// `<project_root>/.shadow/audit/<session_id>.jsonl`).
+fn audit_file_path(project_root: &Path, session_id: &str) -> PathBuf {
+    shadow_server::driver::audit_log_path(project_root, session_id)
 }
 
 #[tokio::test]
@@ -1351,7 +1348,7 @@ async fn test_serve_turn_appends_audit_records() {
     // key: the audit file gains the header + the audited events, and the
     // credential value is the redaction marker, never the original text
     // (the same projection the export face rides).
-    let (fixture, audit_base) = audit_fixture(vec![
+    let fixture = audit_fixture(vec![
         vec![ProviderChunk::ToolCall {
             call_id: "audit-call".to_owned(),
             tool_name: "read".to_owned(),
@@ -1366,11 +1363,7 @@ async fn test_serve_turn_appends_audit_records() {
     drive_turn(&mut ws, "run an audited turn").await;
     let _ = ws.close(None).await;
 
-    let audit_path = audit_file_path(
-        audit_base.path(),
-        &fixture.project_root,
-        &fixture.session_id,
-    );
+    let audit_path = audit_file_path(&fixture.project_root, &fixture.session_id);
     let content = std::fs::read_to_string(&audit_path)
         .unwrap_or_else(|e| panic!("audit file readable at {}: {e}", audit_path.display()));
     let mut lines = content.lines();
@@ -1441,16 +1434,12 @@ async fn test_audit_write_failure_warns_only() {
     // append fails at the OS level: the turn still completes, the session
     // still persists, and the WS client still sees the full stream — an
     // audit outage never costs the session anything (contract 031/165).
-    let (fixture, audit_base) = audit_fixture(vec![vec![ProviderChunk::Text {
+    let fixture = audit_fixture(vec![vec![ProviderChunk::Text {
         text: "still answered".to_owned(),
     }]]);
     // Pre-create a FILE where the audit directory would be created (same
     // resolution the harness makes: the fixture's project root).
-    let audit_file = audit_file_path(
-        audit_base.path(),
-        &fixture.project_root,
-        &fixture.session_id,
-    );
+    let audit_file = audit_file_path(&fixture.project_root, &fixture.session_id);
     let blocker_parent = audit_file.parent().expect("audit parent");
     std::fs::create_dir_all(blocker_parent.parent().expect("projects root"))
         .expect("projects root creates");
@@ -1478,15 +1467,13 @@ async fn test_audit_write_failure_warns_only() {
 
 #[tokio::test]
 async fn test_audit_disabled_zero_files() {
-    // audit_base = None (the audit_enabled=false shape): the turn runs and
-    // persists, but no audit directory or file is created anywhere under
-    // the would-be audit base.
-    let audit_dir = TempDir::new().expect("temp audit base");
+    // audit_enabled = false: the turn runs and persists, but no audit
+    // directory or file is created anywhere under the project.
     let fixture = Arc::new(Fixture::with_turns_and_audit(
         vec![vec![ProviderChunk::Text {
             text: "unaudited answer".to_owned(),
         }]],
-        None,
+        false,
     ));
     let addr = fixture.spawn("audit-off").await;
     let mut ws = connect(addr, "audit-off").await;
@@ -1499,13 +1486,12 @@ async fn test_audit_disabled_zero_files() {
         .load(&fixture.session_id)
         .expect("session loads");
     assert!(!loaded.events.is_empty(), "the turn persisted");
-    // Zero audit files anywhere under the would-be base (the dedicated
-    // audit temp dir this test owns — untouched because the base resolved
-    // to None).
-    let audit_root = audit_dir.path().join("projects");
+    // Zero audit files anywhere under the fixture's temp root (the project
+    // root included — the face is disabled, nothing was written).
+    let audit_root = fixture.project_root.join(".shadow").join("audit");
     assert!(
         !audit_root.exists(),
-        "the audit base stays untouched when the face is disabled"
+        "no audit directory appears when the face is disabled"
     );
 }
 

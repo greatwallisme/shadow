@@ -263,7 +263,7 @@ shadow 将 pi 的前缀纪律、claude-code 的缓存工程与配置热加载、
 
 > 对齐 ZhangHanDong《驾驭工程：从 Claude Code 源码到 AI 编码最佳实践》ch19（本地 `/root/project/reference/harness-engineering-from-cc-to-ai-coding`；CLAUDE.md 指令注入系统）与 pi resource-loader（AGENTS.md/CLAUDE.md/SYSTEM.md）。用户的指令**覆盖模型的默认行为**。
 
-- **发现**：项目级 `.shadow/AGENTS.md`（从 cwd 到 git root 逐级）+ 全局 `~/.config/shadow/AGENTS.md`；兼容读取 `CLAUDE.md`/`AGENTS.md` 既有约定。
+- **发现**：项目级 `.shadow/AGENTS.md`（从 cwd 到 git root 逐级）+ 全局 `~/.shadow/AGENTS.md`；兼容读取 `CLAUDE.md`/`AGENTS.md` 既有约定。
 - **优先级**：`全局 < 项目 < 工作区`（越靠近 cwd 越高）；支持传递性文件包含（`@import`）与路径范围限定（仅作用于匹配路径的工具调用）。
 - **注入**：作为稳定前缀注入系统提示（§7.1 前缀纪律），变更视为系统提示变化 → 触发缓存重建（§9.3 缓存联动）。
 - **信任门控**：项目指令文件在项目未信任前不加载（对齐 §12.5 projectTrust 语义）。
@@ -669,7 +669,7 @@ invalidationCauses: [...]                 # 归因诊断用
 ### 8.3 Skills（Agent Skills 规范）
 
 - **格式**：`.shadow/skills/<name>/SKILL.md`；frontmatter 字段集：`name` / `description` / `when_to_use` / `version` / `allowed-tools` / `argument-hint` / `arguments` / `disable-model-invocation` / `user-invocable` / `model` / `context` / `agent` / `effort` / `shell` / `hooks` / `paths`。
-- **发现**：项目级 `.shadow/skills/`（从 cwd 到 git root）+ 全局 `~/.config/shadow/skills/` + 插件提供。
+- **发现**：项目级 `.shadow/skills/`（从 cwd 到 git root）+ 全局 `~/.shadow/skills/` + 插件提供。
 - **注入**：skill 描述以 **`skill_listing` 附件注入 user 轮**（非静态 system prompt）；`sentSkillNames` 去重防重发；热加载后 `resetSentSkillNames()` 让下一轮把变更/新增增量宣告给模型。
 - **调用**：`/skill-name` 显式 + description 注入供模型按需触发；`user-invocable` 与 `disable-model-invocation` 双门控。
 - **条件 skill**：`paths`（gitignore 式）使 skill 成为条件式——文件匹配才激活。
@@ -687,7 +687,7 @@ invalidationCauses: [...]                 # 归因诊断用
 
 > **明确排除向量记忆召回**：不引入 embedding、向量库、语义检索；即使 roadmap 也不考虑。召回一律结构化。
 
-- **目录**：`~/.config/shadow/projects/<sanitized-root>/memory/`。
+- **目录**：`<project_root>/.shadow/memory/`（记忆随项目走）。
 - **索引**：`MEMORY.md`（无 frontmatter，≤200 行 / 25KB，每行 `- [Title](file.md) — one-line hook`）。
 - **主题文件**：每记忆一 markdown，YAML frontmatter：`name` / `description` / `type`；type 四类：`user` / `feedback` / `project` / `reference`，预留 `diary` 扩展位；`feedback`/`project` 用 `**Why:**` / `**How to apply:**` 结构。
 - **自动写入**：会话查询循环结束时，fork 一个受限子代理（只允许读写记忆目录）自动沉淀纠错/偏好/技术决策。
@@ -710,7 +710,7 @@ invalidationCauses: [...]                 # 归因诊断用
 **合并优先级（逐层覆盖）**：
 
 ```
-默认 → 托管/策略 → 全局(~/.config/shadow/) → 项目(.shadow/) → 本地(.shadow.local/) → 环境变量
+默认 → 托管/策略 → 全局(~/.shadow/) → 项目(.shadow/) → 本地(.shadow.local/) → 环境变量
 ```
 
 - **安全敏感键白名单**（**禁止项目层覆盖**，仅全局/环境可设）：provider API key、遥测开关、审计开关、沙箱强制、`autoMode` 分类器等 RCE 风险键。

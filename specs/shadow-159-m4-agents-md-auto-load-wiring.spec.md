@@ -12,7 +12,7 @@ estimate: 1d
 
 处置用户 finding（findings.md「记忆和system_prompt」节）：用户级/项目级/模块级
 AGENTS.md 能否自动加载。源码实证（2026-08-24）：`InstructionLoader` 库完整——
-全局 `~/.config/shadow/AGENTS.md|CLAUDE.md`、cwd→git root 逐级
+全局 `~/.shadow/AGENTS.md|CLAUDE.md`、cwd→git root 逐级
 `AGENTS.md|CLAUDE.md|.shadow/AGENTS.md`、Global<Project<Workspace 三层、信任
 门控、@import 展开越界拒绝、topic/paths 作用域、`prefix_inject` 标记块与
 fingerprint 均已实现且有测试——但生产零调用者，CLI 只注入 `[project]
@@ -31,8 +31,10 @@ walk 回退明文化、fingerprint 联动的生产边界精确化、预读体积
   `discover_project_context`（发现+渲染层文本，返回分类错误）与
   `compose_session_prompt`（纯组合，注册表/日期取自 loop）；global_dir 经
   `apply_project_instructions_with_globals` 参数注入供测试隔离。全局目录
-  解析定案（评审修订）：`platform_global_dir()` 返回 `Option<PathBuf>`——
-  XDG/APPDATA 与家目录变量都不可判定时**无全局目录**（loader 经
+  解析定案（评审修订 + 用户定夺 2026-09-01）：`platform_global_dir()` 返回
+  `Option<PathBuf>`——全局层是用户根目录下的 `.shadow`（unix `<HOME>/.shadow` /
+  windows `<USERPROFILE>/.shadow`，XDG/APPDATA 不再参与）；家目录变量不可判定时
+  **无全局目录**（loader 经
   `without_global` 构造、仅发现链上文档），绝不回退 cwd 相对路径（否则
   项目内 `./shadow/AGENTS.md` 会冒充操作者全局文件、以 Global 层标签绕过
   信任门控注入）；空串环境变量视同未设。发现范围为 git root→cwd 链上的

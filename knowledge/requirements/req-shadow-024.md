@@ -13,7 +13,7 @@ tags: [functional, instruction-files]
 
 ## Requirements
 
-[REQ-SHADOW-024] shadow MUST 发现项目级 .shadow/AGENTS.md（cwd 到 git root 逐级）与全局 ~/.config/shadow/AGENTS.md，兼容 CLAUDE.md/AGENTS.md 约定。
+[REQ-SHADOW-024] shadow MUST 发现项目级 .shadow/AGENTS.md（cwd 到 git root 逐级）与全局 ~/.shadow/AGENTS.md，兼容 CLAUDE.md/AGENTS.md 约定。
 
 [REQ-SHADOW-024] 指令优先级 MUST 为全局 < 项目 < 工作区，支持 @import 传递包含与路径范围限定。
 

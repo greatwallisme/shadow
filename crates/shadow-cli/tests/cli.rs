@@ -287,14 +287,19 @@ fn test_run_json_success_stdout_only_json() {
     assert_eq!(report["ok"], true);
 }
 
-/// A config-isolated doctor invocation: empty XDG_CONFIG_HOME so the real
-/// global config cannot interfere, cwd set to `dir`.
+/// A config-isolated doctor invocation: HOME pointed at an empty sandbox so
+/// the real global config cannot interfere, cwd set to `dir`. A test that
+/// needs its own global config writes it at `dir/.home` and passes
+/// `home_dir` explicitly.
 fn doctor_in(dir: &Path) -> std::process::Command {
+    doctor_in_with_home(dir, &dir.join(".home-empty"))
+}
+
+/// [`doctor_in`] with an explicit HOME sandbox directory (created here).
+fn doctor_in_with_home(dir: &Path, home_dir: &Path) -> std::process::Command {
     let mut cmd = Command::new(binary());
-    cmd.current_dir(dir)
-        .arg("doctor")
-        .env("XDG_CONFIG_HOME", dir.join(".xdg-empty"));
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    cmd.current_dir(dir).arg("doctor").env("HOME", home_dir);
+    std::fs::create_dir_all(home_dir).expect("home dir creates");
     cmd
 }
 
@@ -341,13 +346,13 @@ fn test_doctor_detects_env_credential() {
 fn test_doctor_detects_auth_file_credential() {
     // A credential supplied via an auth file is reported present (contract
     // 048). `auth_file` is a security key, so it must come from a trusted
-    // layer — here the global config under the isolated XDG_CONFIG_HOME.
+    // layer — here the global config under the isolated HOME sandbox.
     let (dir, _guard) = temp_root();
     std::fs::write(dir.join("auth.toml"), "api_key = \"sk-file-test\"\n").expect("writes auth");
-    let xdg = dir.join(".xdg-empty");
-    std::fs::create_dir_all(xdg.join("shadow")).expect("xdg dir creates");
+    let home = dir.join(".home");
+    std::fs::create_dir_all(home.join(".shadow")).expect("home dir creates");
     std::fs::write(
-        xdg.join("shadow/shadow.toml"),
+        home.join(".shadow/shadow.toml"),
         format!(
             "[provider.deepseek]\nauth_file = \"{}\"\n",
             dir.join("auth.toml").display()
@@ -359,7 +364,9 @@ fn test_doctor_detects_auth_file_credential() {
         "[provider]\ndefault = \"deepseek\"\n",
     )
     .expect("writes project config");
-    let output = doctor_in(&dir).output().expect("shadow doctor spawns");
+    let output = doctor_in_with_home(&dir, &home)
+        .output()
+        .expect("shadow doctor spawns");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains("credentials: ok (deepseek configured)"),
@@ -582,7 +589,7 @@ fn test_run_degrades_without_persistence() {
 fn reload_in(dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(binary());
     cmd.current_dir(dir)
-        .env("XDG_CONFIG_HOME", dir.join(".xdg-empty"))
+        .env("HOME", dir.join(".home-empty"))
         .arg("reload");
     for (name, value) in extra_env {
         cmd.env(name, value);
@@ -595,7 +602,7 @@ fn test_reload_first_run_reports_all_added() {
     // No persisted baseline exists: the first reload reports every skill as
     // added, not the old 0/0/0 no-op self-comparison (contract 080).
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/alpha/SKILL.md"),
@@ -621,7 +628,7 @@ fn test_reload_diff_against_persisted_snapshot() {
     // After a first reload establishes the baseline, editing one skill and
     // adding another must report 1 modified + 1 added (contract 080).
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/alpha/SKILL.md"),
@@ -664,7 +671,7 @@ fn test_reload_untrusted_project_skills_not_discovered() {
     // trust gate is really consumed, contract 080): the report shows no
     // project skills and the baseline stays empty.
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/secret")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/secret/SKILL.md"),
@@ -690,7 +697,7 @@ fn test_reload_trusted_project_skills_discovered() {
     // With projectTrust, the same layout IS discovered (the existing trusted
     // semantics do not regress, contract 080).
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/alpha/SKILL.md"),
@@ -712,7 +719,7 @@ fn test_reload_unreadable_skill_reported_not_baseline() {
     // fingerprint pollutes the persisted baseline (contract 086). The exit
     // code is non-zero, matching the skill-rejected reporting discipline.
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/alpha/SKILL.md"),
@@ -765,7 +772,7 @@ fn test_reload_recovers_after_unreadable() {
     // reload (no baseline entry) is reported as ADDED once the file is
     // restored — the baseline was never polluted with an empty fingerprint.
     let (dir, _guard) = temp_root();
-    std::fs::create_dir_all(dir.join(".xdg-empty")).expect("xdg dir creates");
+    std::fs::create_dir_all(dir.join(".home-empty")).expect("home dir creates");
     std::fs::create_dir_all(dir.join(".shadow/skills/alpha")).expect("skill dir creates");
     std::fs::write(
         dir.join(".shadow/skills/alpha/SKILL.md"),

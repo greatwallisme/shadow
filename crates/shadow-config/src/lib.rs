@@ -1073,26 +1073,26 @@ fn redact_env_array_credentials(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// The default global configuration file path for the current platform.
+/// The default global configuration file path for the current platform:
+/// the user's own `.shadow` directory (user decision, 2026-09-01) —
+/// `<USERPROFILE>/.shadow/shadow.toml` on windows, `<HOME>/.shadow/shadow.toml`
+/// elsewhere. XDG/APPDATA are deliberately NOT consulted: shadow claims a
+/// dedicated dot-directory, and `<user_root>/.config` must stay free of
+/// shadow files.
 #[cfg(target_os = "windows")]
 #[must_use]
 fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
-    let base = env.get("APPDATA").map(PathBuf::from).or_else(|| {
-        env.get("USERPROFILE")
-            .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
-    })?;
-    Some(base.join("shadow").join("shadow.toml"))
+    env.get("USERPROFILE")
+        .map(|home| PathBuf::from(home).join(".shadow").join("shadow.toml"))
 }
 
-/// The default global configuration file path for the current platform.
+/// The default global configuration file path for the current platform
+/// (`<HOME>/.shadow/shadow.toml`; see the windows twin for the rationale).
 #[cfg(not(target_os = "windows"))]
 #[must_use]
 fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
-    let base = env.get("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| {
-        env.get("HOME")
-            .map(|home| PathBuf::from(home).join(".config"))
-    })?;
-    Some(base.join("shadow").join("shadow.toml"))
+    env.get("HOME")
+        .map(|home| PathBuf::from(home).join(".shadow").join("shadow.toml"))
 }
 
 /// The session boundary parameters resolved at ONE assembly point and

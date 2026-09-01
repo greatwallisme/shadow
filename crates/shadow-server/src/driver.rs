@@ -238,21 +238,14 @@ pub struct ServeHarness {
     audit: Option<AuditLog>,
 }
 
-/// Builds one serve session's audit file path (contract 165): the base is
-/// the platform-global directory the instruction chain and the memory store
-/// resolve against, and the project root is sanitized by the SAME
-/// `shadow_memory` function — the audit file lands at
-/// `<base>/projects/<sanitized>/audit/<session_id>.jsonl`, one coordinate
-/// system with the memory store. Pure so tests can pin the shape.
+/// Builds one serve session's audit file path (contract 165): the audit
+/// trail lives INSIDE the audited project (user decision, 2026-09-01) at
+/// `<project_root>/.shadow/audit/<session_id>.jsonl` — copying or moving
+/// the project carries the trail with it. Pure so tests can pin the shape.
 #[must_use]
-pub fn audit_log_path(
-    audit_base: &std::path::Path,
-    project_root: &std::path::Path,
-    session_id: &str,
-) -> PathBuf {
-    audit_base
-        .join("projects")
-        .join(shadow_memory::sanitize_root(project_root))
+pub fn audit_log_path(project_root: &std::path::Path, session_id: &str) -> PathBuf {
+    project_root
+        .join(".shadow")
         .join("audit")
         .join(format!("{session_id}.jsonl"))
 }
@@ -273,15 +266,14 @@ impl ServeHarness {
     /// memory (the transport fixtures); the CLI assembly passes the one its
     /// prompt-layer closure resolved.
     ///
-    /// `audit_base` is the directory the audit trail nests under
-    /// (contract 165: `<base>/projects/<sanitized>/audit/<session>.jsonl`,
-    /// the same coordinate system the memory store resolves). `None`
-    /// disables the audit face — the `[serve] audit_enabled` switch resolved
-    /// `false`, or no global base exists; either way the session runs
-    /// without it, audit is an observability face never a dependency. The
-    /// project root for the audit path is passed, not re-resolved (review
-    /// fix: the caller already resolved it into the tool context — one cwd
-    /// per session, structurally impossible to diverge).
+    /// `audit_enabled` arms the audit trail (contract 165:
+    /// `<project_root>/.shadow/audit/<session>.jsonl`, inside the audited
+    /// project). `false` disables the face — the `[serve] audit_enabled`
+    /// switch resolved off; the session then runs without it, audit is an
+    /// observability face never a dependency. The project root for the
+    /// audit path is passed, not re-resolved (review fix: the caller already
+    /// resolved it into the tool context — one cwd per session,
+    /// structurally impossible to diverge).
     ///
     /// # Errors
     ///
@@ -290,12 +282,12 @@ impl ServeHarness {
         harness: shadow_sdk::AgentHarness,
         store: Arc<SessionStore>,
         recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
-        audit_base: Option<&std::path::Path>,
+        audit_enabled: bool,
         project_root: &std::path::Path,
     ) -> Result<Self, String> {
         let session_id = store.create(harness.model()).map_err(|e| e.to_string())?;
-        let audit = audit_base.map(|base| {
-            let path = audit_log_path(base, project_root, &session_id);
+        let audit = audit_enabled.then(|| {
+            let path = audit_log_path(project_root, &session_id);
             let mut log = AuditLog::with_header(&session_id, chrono::Utc::now());
             log.set_path(path);
             log

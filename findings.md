@@ -564,6 +564,48 @@ zz_probe_176_baseline.rs 与 /tmp 证据已删，无残留。）
 - <user_root_dir>/.config/ 中不应该有shadow的任何信息和文件
 - shadow的用户级AGENS.md需要在哪里配置？
 
+### 2026-09-01 位置体系根治（本节四条全部闭环，用户定夺：审计随项目走 + 旧数据手动迁移、代码干净切换）
+
+改动前的全路径面（六类数据、四处钉住 `~/.config/shadow`）：
+
+| 数据 | 旧位置 | 新位置 | 代码锚点 |
+| --- | --- | --- | --- |
+| 全局配置 | `~/.config/shadow/shadow.toml`（XDG 优先） | `~/.shadow/shadow.toml` | shadow-config `platform_global_config` |
+| 全局 AGENTS.md | `~/.config/shadow/AGENTS.md` | `~/.shadow/AGENTS.md` | shadow-instructions `platform_global_dir` |
+| 全局 skills | `~/.config/shadow/skills` | `~/.shadow/skills` | completion.rs `global_skills_dir` + lib.rs `skills_global_dir` |
+| 全局 agents | `~/.config/shadow/agents` | `~/.shadow/agents` | run.rs `global_agents_dir` |
+| 项目记忆 | `~/.config/shadow/projects/<消毒名>/memory` | `<project>/.shadow/memory` | shadow-memory `MemoryStore::open(project_root)`（签名从两参改一参） |
+| serve 审计 | `~/.config/shadow/projects/<消毒名>/audit` | `<project>/.shadow/audit` | shadow-server `audit_log_path(project_root, session_id)`（三参改两参，`ServeHarness::new` 的 `audit_base: Option<&Path>` 改 `audit_enabled: bool`） |
+
+- **会话本来就落项目内**（`<project>/.shadow/sessions`），无需动。
+- **windows 对称**：unix `<HOME>/.shadow`，windows `<USERPROFILE>/.shadow`；
+  XDG_CONFIG_HOME / APPDATA 不再参与任何 shadow 路径解析（用户硬性约束
+  「.config 中不该有 shadow」的直接落实，探针代码与 doc 注释同步清除）。
+- **`sanitize_root` 删除**：审计随项目走后其最后一个生产调用者消失，按零死代码
+  纪律连同单测一起删除（MemoryStore 不再按项目消毒名分桶）。
+- **顺带修正一个测试隔离缺陷**：cli.rs `test_doctor_detects_auth_file_credential`
+  原经 `doctor_in` 强制空 XDG 沙箱，会把测试自己布置的全局配置一并隔空——
+  路径迁移后该测试必败并当场暴露此事实。修复=`doctor_in_with_home` 显式
+  传 HOME 沙箱（布置配置的测试指 `dir/.home`，其余测试保持空沙箱）。
+- **用户级 AGENTS.md 在哪配置（第 4 问答案）**：`~/.shadow/AGENTS.md`
+  （windows `%USERPROFILE%\.shadow\AGENTS.md`）。该文件是用户级全局指令层，
+  对所有项目生效；项目级仍是 `.shadow/AGENTS.md`（或兼容 `CLAUDE.md`），
+  同名时全局层胜出（159 优先级序不变）。CLAUDE.md 同位置兼容读取。
+- **本机数据迁移（手动，用户定夺）**：`~/.config/shadow/projects/root-project-shadow/memory/`
+  5 个真实记忆文件已迁入 `/root/project/shadow/.shadow/memory/`；
+  tmp-* 测试残留与 `~/.config/shadow` 整目录删除，`~/.config` 零 shadow 残留（已验证）。
+- **合约处置**：017/023/025/159/160/164/165 七合约 + req-shadow-024 + PRD
+  四处原地修订（审计形状「用户级聚合」→「随项目走」属已定决策变更，已在
+  165 已定决策段留修订痕）；无新建合约（用户变更=原地修订轨道）。
+
+（验证：lifecycle --code . 025=8:8、165=12:12、017=6:6、023=8:8、159=17:17、
+160=25:25、164=15:15、008=9:9、042=12:12 全 pass 零 skip；workspace 1768
+passed 零失败；clippy --workspace --all-targets 零警告；fmt 通过；spec lint
+全库 No issues；knowledge/requirements gate 通过。真机验证（release 二进制 +
+干净 HOME 沙箱）：doctor 从 `~/.shadow/shadow.toml` 读到密钥、`shadow run`
+真实出网（假密钥被网关拒=请求真发出）、run 后 `.shadow/{memory,sessions}`
+落项目内、`~/.config` 全程零写入。探针现场已清理。）
+
 ## shadow.toml 中permission配置
 配置`[permissions]\nmode = "allow"`后，不生效，仍旧会频繁向用户提出许可请求 
 

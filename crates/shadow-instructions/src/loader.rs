@@ -250,32 +250,26 @@ impl InstructionLoader {
     /// The default global instruction directory for the platform, or `None`
     /// when no home directory can be determined (callers then construct via
     /// [`InstructionLoader::without_global`] instead of inventing a
-    /// cwd-relative store). XDG/APPDATA take precedence; an empty variable
-    /// counts as unset per the XDG specification.
+    /// cwd-relative store). The directory is the user's own `.shadow`
+    /// directory (user decision, 2026-09-01): `<HOME>/.shadow` (unix) /
+    /// `<USERPROFILE>/.shadow` (windows). XDG/APPDATA are deliberately NOT
+    /// consulted — `<user_root>/.config` must stay free of shadow files.
+    /// An empty variable counts as unset.
     #[must_use]
     pub fn platform_global_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
-            let appdata = std::env::var_os("APPDATA")
+            std::env::var_os("USERPROFILE")
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from);
-            let profile = std::env::var_os("USERPROFILE")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from);
-            appdata
-                .or_else(|| profile.map(|home| home.join("AppData").join("Roaming")))
-                .map(|base| base.join("shadow"))
+                .map(PathBuf::from)
+                .map(|home| home.join(".shadow"))
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            std::env::var_os("HOME")
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from);
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from);
-            xdg.or_else(|| home.map(|dir| dir.join(".config")))
-                .map(|base| base.join("shadow"))
+                .map(PathBuf::from)
+                .map(|home| home.join(".shadow"))
         }
     }
 

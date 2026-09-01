@@ -21,8 +21,9 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 
 ## 已定决策
 
-- 目录解析单源：base 与 shadow-instructions 的 platform_global_dir 同源，
-  经 MemoryStore::open(base, project_root) 得到 projects/sanitized/memory/；
+- 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
+  `<project_root>/.shadow/memory/`，经 MemoryStore::open(project_root) 得到
+  （记忆随项目走，与用户级全局目录解耦）；
   记忆层首行恒为 Memory directory 绝对路径行——read 工具相对路径解析基于
   项目 cwd，缺此行索引相对路径不可达；索引原文逐字注入零改写
 <!-- lint-ack: observable-decision-coverage — 由索引注入与空目录两场景覆盖 -->

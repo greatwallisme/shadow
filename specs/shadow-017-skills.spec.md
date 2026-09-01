@@ -14,7 +14,7 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
 ## 已定决策
 
 - 格式：`.shadow/skills/<name>/SKILL.md`，frontmatter 含 `name` / `description` / `when_to_use` / `version` / `allowed-tools` / `paths` 等字段
-- 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.config/shadow/skills/` + 插件提供
+- 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.shadow/skills/` + 插件提供
 - 注入：skill 描述以 `skill_listing` 附件注入 user 轮，`sentSkillNames` 去重防重发
 - 变更后 `resetSentSkillNames()` 让下一轮增量宣告新增/变更
 - 条件 skill：`paths`（gitignore 式）文件匹配才激活

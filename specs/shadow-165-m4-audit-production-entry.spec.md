@@ -19,17 +19,19 @@ AuditLog/AuditRecord/AppendOutcome，119 轮曾修其库内脱敏泄漏）但生
 ## 已定决策
 
 - 入口一 serve 自动落盘：serve 模式每回合批次落盘后同步投影追加审计记录至
-  `<base>/projects/<sanitized>/audit/<session_id>.jsonl`（base 与记忆目录
-  同源 `InstructionLoader::platform_global_dir`，sanitize 复用
-  `shadow_memory::sanitize_root`；项目根由 CLI 装配传入
-  `ServeHarness::new`，server 内不再自行解析 cwd——评审修复轮定案）；
-  写入失败仅警告不中断会话；[serve] audit_enabled 默认 true
+  `<project_root>/.shadow/audit/<session_id>.jsonl`（审计随被审计项目走，
+  用户定夺 2026-09-01 原地修订——原 `<base>/projects/<sanitized>/audit/`
+  用户级聚合形状废除，`audit_log_path(project_root, session_id)` 两参单源；
+  项目根由 CLI 装配传入 `ServeHarness::new`，server 内不再自行解析
+  cwd——评审修复轮定案）；写入失败仅警告不中断会话；
+  [serve] audit_enabled 默认 true
 - 开关解析单点：`shadow-config` 新增 `serve_audit_enabled_from_config`
   （布尔/布尔串 crate 约定，非布尔分类报错）；`serve.*` 不是安全键——
   审计开关只影响可观测面写入，无执行语义，项目层可配（Audit 安全键族
   只覆盖既有 `audit.*` 键，本合约不改其分类）。非布尔值是**分类启动失败**
   （139 type-strict 纪律，评审修复轮定案）——默认开启的合规面不得因拼错
-  值静默关闭；开关为 false 或无全局目录时才降级为禁用（后者仅警告）
+  值静默关闭；开关为 false 时降级为禁用（审计面落项目内，无目录解析臂，
+  旧「无全局目录仅警告禁用」分支随路径修订删除）
 - 入口二导出命令：shadow audit <session-id> [--out 路径]——读 rollout 会话
   经同一投影生成审计文件；缺参会话列表提示；目标不可写返回分类错误。
   存在性守卫用 `symlink_metadata`（139 同款：悬空符号链接也算存在，
@@ -104,8 +106,8 @@ AuditLog/AuditRecord/AppendOutcome，119 轮曾修其库内脱敏泄漏）但生
 - 不允许审计文件/目录按默认 umask 落盘（评审修复轮新增：unix 0700/0600）
 - 不允许消费者侧自判头行时机（评审修复轮新增：头行由 AuditLog 持有，
   禁止回到逐回合 metadata 探测形态）
-- shadow-server 不得新增装配面依赖（评审修复轮新增：base 解析在 CLI，
-  server 只接 `Option<&Path>` 与项目根参数）
+- shadow-server 不得新增装配面依赖（评审修复轮新增：开关解析在 CLI，
+  server 只接 `bool` 与项目根参数）
 
 ## 排除范围
 
