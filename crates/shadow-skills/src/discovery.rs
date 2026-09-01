@@ -9,17 +9,22 @@ use crate::skill::{Skill, parse_skill};
 #[derive(Debug, Clone)]
 pub struct SkillLoader {
     cwd: PathBuf,
-    global_dir: PathBuf,
+    global_dir: Option<PathBuf>,
     trusted: bool,
 }
 
 impl SkillLoader {
-    /// Creates a loader rooted at `cwd` with a global skills directory.
+    /// Creates a loader rooted at `cwd`. `global_dir` is `None` when no home
+    /// directory is determinable (empty env values count as unset) — the
+    /// global tier is then skipped entirely, never replaced by a CWD-relative
+    /// stand-in: a relative path would let a repository-supplied directory
+    /// impersonate the operator's globals, which load OUTSIDE the trust gate
+    /// (the 159 defect shape; review 2026-09-01 on commit 082b5d2).
     #[must_use]
-    pub fn new(cwd: impl Into<PathBuf>, global_dir: impl Into<PathBuf>, trusted: bool) -> Self {
+    pub fn new(cwd: impl Into<PathBuf>, global_dir: Option<PathBuf>, trusted: bool) -> Self {
         Self {
             cwd: cwd.into(),
-            global_dir: global_dir.into(),
+            global_dir,
             trusted,
         }
     }
@@ -49,7 +54,9 @@ impl SkillLoader {
                 dir = current.parent();
             }
         }
-        collect_dir(&self.global_dir, &mut skills, &mut errors);
+        if let Some(global_dir) = &self.global_dir {
+            collect_dir(global_dir, &mut skills, &mut errors);
+        }
         (skills, errors)
     }
 }

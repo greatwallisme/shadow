@@ -24,6 +24,11 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
   `<project_root>/.shadow/memory/`，经 MemoryStore::open(project_root) 得到
   （记忆随项目走，与用户级全局目录解耦）；
+  **信任门（评审 commit 082b5d2 原地修订）：store 落项目内后 `MEMORY.md`
+  索引即项目内容——`open_memory_store`（四入口共享单点解析器）先查
+  `project_trusted`，未受信项目零开 store（零读、零索引注入、零抽取写），
+  与 159 AGENTS.md 链、171 项目技能层、172 lazy tracker 的零暴露纪律同构；
+  `config: None` 装配形态视同未受信**；
   记忆层首行恒为 Memory directory 绝对路径行——read 工具相对路径解析基于
   项目 cwd，缺此行索引相对路径不可达；索引原文逐字注入零改写
 <!-- lint-ack: observable-decision-coverage — 由索引注入与空目录两场景覆盖 -->
@@ -237,6 +242,32 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
   假设 预置记忆目录含 MEMORY.md 两行索引与对应两个主题文件
   当 装配会话
   那么 系统提示词记忆层含该两行索引与首行绝对目录路径
+
+场景: 未受信项目记忆 store 零开启（评审修订 2026-09-01）
+  测试:
+    过滤: test_untrusted_project_memory_store_not_opened
+    层级: 集成
+  假设 项目预置 `.shadow/memory/MEMORY.md` 与主题文件但 `projectTrust` 为 false
+  当 解析会话记忆 store（`open_memory_store` 单点）
+  那么 返回 None（零读、零注入、零写入），记忆层为空——仓库预置索引
+  不进系统提示词；`[memory]` 开关保持 enabled 证明门是信任门非总开关
+
+场景: 受信项目记忆 store 落项目内（评审修订 2026-09-01）
+  测试:
+    过滤: test_trusted_project_memory_store_opens_in_project
+    层级: 集成
+  假设 项目受信
+  当 解析会话记忆 store 并种入一条记忆
+  那么 store 目录为 `<项目根>/.shadow/memory` 且索引行渲染进记忆层
+  （信任门不吞受信项目的记忆面）
+
+场景: 无配置装配信任门关闭（评审修订 2026-09-01）
+  测试:
+    过滤: test_memory_gate_missing_config_is_closed
+    层级: 单元
+  假设 `config: None` 装配形态
+  当 解析会话记忆 store
+  那么 返回 None（无配置视同未受信，绝不默认信任）
 
 场景: 空目录缺省零段落与会话内快照稳定
   测试:

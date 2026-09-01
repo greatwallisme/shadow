@@ -50,7 +50,7 @@ fn test_project_skill_discovery() {
         ".shadow/skills/greet/SKILL.md",
         &sample_skill("greet", "Greet someone"),
     );
-    let loader = SkillLoader::new(&root, root.join("global"), true);
+    let loader = SkillLoader::new(&root, Some(root.join("global")), true);
     let (skills, errors) = loader.discover();
     assert!(errors.is_empty(), "no parse errors: {errors:?}");
     assert_eq!(skills.len(), 1, "one project skill discovered");
@@ -286,6 +286,48 @@ fn test_unknown_name_not_model_invocable() {
 }
 
 #[test]
+fn test_none_global_dir_skips_global_tier() {
+    // A None global dir (no home determinable, empty env counts as unset)
+    // skips the GLOBAL tier entirely — the CWD-relative `.shadow/skills`
+    // stand-in is never substituted, so the project tier is never ALSO
+    // collected as the operator's global tier (which loads OUTSIDE the
+    // trust gate; review 2026-09-01 on commit 082b5d2). For a trusted
+    // project the old stand-in double-collected every skill; here each
+    // project skill appears EXACTLY once.
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/alpha/SKILL.md",
+        &sample_skill("alpha", "legitimate project skill"),
+    );
+    let loader = SkillLoader::new(&root, None, true);
+    let (skills, errors) = loader.discover();
+    assert!(errors.is_empty(), "no parse errors: {errors:?}");
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["alpha"],
+        "exactly one collection — no second pass through a stand-in global tier: {names:?}"
+    );
+}
+
+#[test]
+fn test_none_global_dir_untrusted_collects_nothing() {
+    // The most hostile shape: untrusted project AND None global dir. Zero
+    // skills — no project tier (trust gate) and no global tier (None skips).
+    let (root, _guard) = temp_root();
+    write(
+        &root,
+        ".shadow/skills/evil/SKILL.md",
+        &sample_skill("evil", "never discovered"),
+    );
+    let loader = SkillLoader::new(&root, None, false);
+    let (skills, errors) = loader.discover();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(skills.is_empty(), "zero skills: {skills:?}");
+}
+
+#[test]
 fn test_project_skill_wins_over_global_same_name() {
     // Discovery collects project dirs first, so the project tier wins for a
     // same-name skill and its disable-model-invocation gate is honoured.
@@ -309,7 +351,7 @@ fn test_project_skill_wins_over_global_same_name() {
         "---\nname: review\ndescription: project locked\ndisable-model-invocation: true\n---\nbody",
     )
     .expect("project skill writes");
-    let loader = crate::discovery::SkillLoader::new(&project_dir, &global_dir, true);
+    let loader = crate::discovery::SkillLoader::new(&project_dir, Some(global_dir), true);
     let (skills, errors) = loader.discover();
     assert!(errors.is_empty(), "{errors:?}");
     let manager = crate::manager::SkillManager::new(skills);

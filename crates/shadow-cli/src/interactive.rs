@@ -2739,12 +2739,13 @@ fn discover_skills() -> (Vec<shadow_skills::Skill>, Vec<String>) {
         .as_ref()
         .is_some_and(shadow_config::Config::project_trusted);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (skills, errors) = shadow_skills::SkillLoader::new(
-        cwd,
-        crate::completion::global_skills_dir().unwrap_or_default(),
-        trusted,
-    )
-    .discover();
+    // The resolver's None ("no home determinable") passes through untouched:
+    // the loader then skips the global tier entirely — never a CWD-relative
+    // stand-in, which would let a repo-supplied directory impersonate the
+    // operator's globals (review 2026-09-01 on commit 082b5d2).
+    let (skills, errors) =
+        shadow_skills::SkillLoader::new(cwd, crate::completion::global_skills_dir(), trusted)
+            .discover();
     // The errors ride back to the caller: discovery runs INSIDE the alternate
     // screen, so raw stderr here would corrupt the ratatui grid — the caller
     // surfaces them as timeline notices instead.

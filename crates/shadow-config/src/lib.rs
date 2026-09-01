@@ -1083,16 +1083,25 @@ fn redact_env_array_credentials(value: serde_json::Value) -> serde_json::Value {
 #[must_use]
 fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
     env.get("USERPROFILE")
-        .map(|home| PathBuf::from(home).join(".shadow").join("shadow.toml"))
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
 /// The default global configuration file path for the current platform
 /// (`<HOME>/.shadow/shadow.toml`; see the windows twin for the rationale).
+/// An empty `HOME` counts as unset — joining `.shadow` onto an empty home
+/// would resolve against the process CWD and let a repository-planted
+/// `.shadow/shadow.toml` merge as the TRUSTED global layer (review
+/// 2026-09-01 on commit 082b5d2; the same unset-discipline `home_dir`
+/// already applies to `~` expansion, contract 125).
 #[cfg(not(target_os = "windows"))]
 #[must_use]
 fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
     env.get("HOME")
-        .map(|home| PathBuf::from(home).join(".shadow").join("shadow.toml"))
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
 /// The session boundary parameters resolved at ONE assembly point and
@@ -2457,6 +2466,50 @@ mod tests {
             .load()
             .expect("loads merged config");
         assert_eq!(config.permission_mode(), "allow");
+    }
+
+    #[test]
+    fn test_platform_global_config_empty_home_is_none() {
+        // An EMPTY HOME counts as unset (review 2026-09-01 on commit
+        // 082b5d2): joining `.shadow/shadow.toml` onto `""` yields the
+        // CWD-relative `.shadow/shadow.toml`, which a repository could
+        // plant and have merged as the TRUSTED global layer (security keys
+        // admissible). The resolver must return None instead.
+        let env = BTreeMap::from([("HOME".to_owned(), String::new())]);
+        assert_eq!(
+            super::platform_global_config(&env),
+            None,
+            "an empty HOME is never a CWD-relative global config"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let env = BTreeMap::from([("USERPROFILE".to_owned(), String::new())]);
+            assert_eq!(super::platform_global_config(&env), None);
+        }
+    }
+
+    #[test]
+    fn test_platform_global_config_home_shape() {
+        // The home shape pins the user decision of 2026-09-01:
+        // <HOME>/.shadow/shadow.toml — not the legacy ~/.config layout.
+        let env = BTreeMap::from([("HOME".to_owned(), "/home/op".to_owned())]);
+        #[cfg(target_os = "windows")]
+        let env = BTreeMap::from([("USERPROFILE".to_owned(), r"C:\Users\op".to_owned())]);
+        let expected = PathBuf::from(if cfg!(target_os = "windows") {
+            r"C:\Users\op"
+        } else {
+            "/home/op"
+        })
+        .join(".shadow")
+        .join("shadow.toml");
+        assert_eq!(super::platform_global_config(&env), Some(expected));
+    }
+
+    #[test]
+    fn test_platform_global_config_no_home_is_none() {
+        // No home variable at all: no global config path (never a
+        // CWD-relative fallback).
+        assert_eq!(super::platform_global_config(&BTreeMap::new()), None);
     }
 
     #[test]

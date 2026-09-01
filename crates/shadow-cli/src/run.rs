@@ -1566,7 +1566,6 @@ fn discover_project_context(
 /// warning on stderr — the session still runs on the full baseline instead
 /// of losing it to one bad markdown file.
 ///
-/// The layer snapshot reads the registry and the working directory off the
 /// Resolves the session's memory store AND settings in ONE pass (contract
 /// 160): the store lives INSIDE the project (user decision 2026-09-01,
 /// `<project_root>/.shadow/memory/`), so it no longer depends on a
@@ -1574,13 +1573,40 @@ fn discover_project_context(
 /// `resolve_memory_settings` call the recaller construction used to make —
 /// one resolution, one typed value threaded everywhere.
 ///
+/// Trust gate (review 2026-09-01 on commit 082b5d2): the store now lives
+/// INSIDE the project, so its `MEMORY.md` index is project content — an
+/// untrusted project gets NO store (zero reads, zero index injection into
+/// the prompt, zero extraction writes), the same zero-exposure discipline
+/// the AGENTS.md chain (159), the project skills tier (171) and the
+/// lazy-instruction tracker (172) already enforce. The gate sits here in
+/// the ONE resolver all entry points share, so no entry can bypass it.
+///
 /// Returns `Err` for INVALID `[memory]` keys — a zero cadence is a classified
 /// startup error, never a silent default (the spec pins this). `Ok((None,
-/// _))` means memory is disabled or the store cannot open — the session then
-/// runs with no memory layer and no auto extraction (a warning, never a
-/// startup failure: memory is an enhancement, not a dependency).
+/// _))` means memory is disabled, the project is untrusted, or the store
+/// cannot open — the session then runs with no memory layer and no auto
+/// extraction (a warning only when the store cannot open, never a startup
+/// failure: memory is an enhancement, not a dependency).
 pub(crate) fn open_memory_store(
     config: Option<&shadow_config::Config>,
+) -> Result<
+    (
+        Option<shadow_memory::MemoryStore>,
+        shadow_config::MemorySettings,
+    ),
+    String,
+> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    open_memory_store_in(config, &cwd)
+}
+
+/// The pure core of [`open_memory_store`] with the project root injected —
+/// the same split `global_skills_dir`/`global_skills_dir_from` uses, so
+/// tests pin the trust gate without mutating the process CWD (a
+/// process-global mutation races every concurrently running test).
+fn open_memory_store_in(
+    config: Option<&shadow_config::Config>,
+    project_root: &std::path::Path,
 ) -> Result<
     (
         Option<shadow_memory::MemoryStore>,
@@ -1592,8 +1618,11 @@ pub(crate) fn open_memory_store(
     if !settings.enabled {
         return Ok((None, settings));
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    match shadow_memory::MemoryStore::open(&cwd) {
+    let trusted = config.is_some_and(shadow_config::Config::project_trusted);
+    if !trusted {
+        return Ok((None, settings));
+    }
+    match shadow_memory::MemoryStore::open(project_root) {
         Ok(store) => Ok((Some(store), settings)),
         Err(error) => {
             err_out(format!(
@@ -1785,9 +1814,12 @@ fn agents_listing_layer(agent: &AgentLoop) -> String {
 /// regardless of project trust; the project tree loads only for trusted
 /// projects (`SkillLoader::discover` enforces both, the same shape
 /// `InstructionLoader::discover` gives instructions). `None` as the global
-/// dir means "no global directory configured": the project tier still
-/// contributes (`without_global` parity — None never silently costs the
-/// trusted project its own skills). Only model-invocable skills enter the
+/// dir means "no global directory configured": the global tier is skipped
+/// entirely (never a CWD-relative stand-in — a relative path would let a
+/// repo-supplied directory impersonate the operator's globals, which load
+/// outside the trust gate) while the project tier still contributes
+/// (`without_global` parity — None never silently costs the trusted project
+/// its own skills). Only model-invocable skills enter the
 /// listing; parse errors are returned as diagnostics (the caller warns on
 /// stderr), never fatal — one corrupt SKILL.md must not cost the session
 /// its whole skills layer. Read ONCE here (snapshot discipline 158/171):
@@ -1797,10 +1829,6 @@ fn skills_layer_with_diagnostics(
     global_dir: Option<std::path::PathBuf>,
     trusted: bool,
 ) -> (String, Vec<String>) {
-    // An empty stand-in keeps the loader's zero-collection semantics for
-    // "no global directory" (a nonexistent path collects nothing) without
-    //special-casing the loader call.
-    let global_dir = global_dir.unwrap_or_default();
     let (skills, errors) = shadow_skills::SkillLoader::new(cwd, global_dir, trusted).discover();
     let diagnostics = errors
         .iter()
@@ -5383,6 +5411,105 @@ mod tests {
         assert!(
             prompt.contains("- alpha: Alpha skill"),
             "None global dir never costs the project its skills: {prompt}"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_memory_store_not_opened() {
+        // The trust gate for the project-local memory store (review
+        // 2026-09-01 on commit 082b5d2): an untrusted project gets NO store
+        // even though the project planted `.shadow/memory/` with an index —
+        // zero reads, zero index injection, zero extraction writes. The
+        // memory layer rendered from the absent store is empty, so the
+        // planted index never reaches the system prompt.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(
+            &dir,
+            ".shadow/memory/MEMORY.md",
+            "- [planted](planted.md) — repo-planted memory line\n",
+        );
+        write_tree_file(
+            &dir,
+            ".shadow/memory/planted.md",
+            "---\nname: planted\ndescription: planted\ntype: project\n---\nbody",
+        );
+        let untrusted = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads untrusted config");
+        let (store, settings) =
+            super::open_memory_store_in(Some(&untrusted), &dir).expect("resolves");
+        assert!(
+            store.is_none(),
+            "an untrusted project never opens the planted store"
+        );
+        assert!(
+            settings.enabled,
+            "the gate is the trust gate, not the switch"
+        );
+        let layer = super::memory_layer_of(store.as_ref());
+        assert!(
+            layer.is_empty(),
+            "no memory layer renders without a store: {layer}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.join(".shadow/memory"))
+                .expect("planted fixture dir intact")
+                .count(),
+            2,
+            "the gate reads and creates nothing: the fixture is untouched"
+        );
+    }
+
+    #[test]
+    fn test_trusted_project_memory_store_opens_in_project() {
+        // The trusted arm: the store opens INSIDE the project (the 2026-09-01
+        // layout) and a seeded index renders — the gate costs the trusted
+        // project nothing.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        let (store, _settings) =
+            super::open_memory_store_in(Some(&trusted_config(&dir)), &dir).expect("resolves");
+        let store = store.expect("trusted project opens the store");
+        assert!(
+            store.dir().ends_with(".shadow/memory"),
+            "the store lives inside the project: {}",
+            store.dir().display()
+        );
+        store
+            .append(&shadow_memory::MemoryEntry {
+                name: "seeded-topic".to_owned(),
+                description: "seed".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append seeds the index");
+        let layer = super::memory_layer_of(Some(&store));
+        assert!(
+            layer.starts_with("Memory directory: "),
+            "the trusted session gets its memory layer: {layer}"
+        );
+        assert!(
+            layer.contains("seeded-topic"),
+            "the seeded index rides the layer: {layer}"
+        );
+    }
+
+    #[test]
+    fn test_memory_gate_missing_config_is_closed() {
+        // No config at all (the `config: None` assembly shape): nothing
+        // says the project is trusted, so the gate stays closed — memory
+        // stays off rather than trusting by default.
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        assert!(
+            super::open_memory_store_in(None, &dir)
+                .expect("resolves")
+                .0
+                .is_none(),
+            "config-less assembly never trusts the project"
         );
     }
 

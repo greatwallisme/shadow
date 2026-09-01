@@ -187,12 +187,14 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     let harness = shadow_sdk::AgentHarness::from_assembled(agent);
     let store = Arc::new(crate::run::session_store());
     // Contract 165: the serve audit trail rides the same assembly. The
-    // single-source resolution (switch read + platform-global base) lives
-    // in run.rs's shared helper, the same place the memory base resolves.
-    // A mistyped switch value is a classified startup failure (review fix,
-    // contract 139 discipline); `Ok(None)` disables the trail: the switch
-    // resolved off, or no global base exists (a warning, never a startup
-    // failure — audit is an observability face). The project root is the
+    // single-source switch read lives in run.rs's shared helper
+    // (`resolve_serve_audit_enabled`): the trail itself is written INSIDE
+    // the audited project (`<project_root>/.shadow/audit/`, user decision
+    // 2026-09-01), so there is no base directory to resolve. A mistyped
+    // switch value is a classified startup failure (contract 139
+    // discipline — the default-on compliance face never silently downgrades);
+    // `Ok(false)` disables the trail with zero audit writes (audit is an
+    // observability face, never a dependency). The project root is the
     // cwd already resolved for the assembly (review fix: one cwd per
     // session, passed structurally instead of re-resolved in the driver).
     let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;

@@ -42,7 +42,17 @@ Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三�
   相对回退会使仓库预置目录冒充操作者全局技能进系统提示词（159 对
   instructions 同型缺陷的既定修法在此复用）；装配点 None=无全局目录，
   项目树照常贡献（159 `without_global` 同构，None 不吞可信项目自身技能）
+  （原地修订 2026-09-01，评审 commit 082b5d2：Option **贯通到 loader 构造**——
+  `SkillLoader::new(cwd, Option<PathBuf>, trusted)`，None 在 discover 内结构
+  跳过全局 tier 收集；原 `skills_layer_with_diagnostics`/`discover_skills` 的
+  `unwrap_or_default()` 把 None 抹成空 PathBuf（unix 下 join 产出 CWD 相对
+  `.shadow/skills`）恰好复辟了本决策禁止的冒充形态，两处调用点一并根除；
+  `lib.rs::skills_global_dir()` 的 `"."` 回退双实现删除，全库单源
+  `completion::global_skills_dir`。None 跳过语义由
+  `test_none_global_dir_skips_global_tier`（受信，恰好一次收集）与
+  `test_none_global_dir_untrusted_collects_nothing`（未受信零收集）钉死）
 <!-- lint-ack: decision-coverage — 由 None 全局目录项目技能照常场景覆盖 -->
+<!-- lint-ack: decision-coverage — 由 None 跳过全局 tier 两场景覆盖（评审修订 2026-09-01） -->
 - 清单文本中性化：name/description 的 ASCII 尖括号渲染为全角 `＜＞` 替身
   ——frontmatter 值不可伪造 `</available_skills>` 层边界或任何标签形序列
   （pi escapeXml 同职责的轻量形态，文本可读性不变）
@@ -185,6 +195,23 @@ Option 化/文本中性化三定案对齐 159 语义族，警告返回面与三�
   当 装配会话
   那么 项目树技能照常进入清单（None=无全局目录，不吞项目层；
   159 without_global 同构）
+
+场景: None 全局目录跳过全局 tier 恰好一次收集（评审修订 2026-09-01）
+  测试:
+    过滤: test_none_global_dir_skips_global_tier
+    层级: 单元
+  假设 受信项目树含一个技能且 loader 以 None 全局目录构造
+  当 discover 执行
+  那么 该技能恰好被收集一次（绝不经 CWD 相对替身把项目 tier 二次收集
+  为全局 tier——旧 `unwrap_or_default`/`"."` 回退的冒充形态）
+
+场景: None 全局目录且未受信零收集（评审修订 2026-09-01）
+  测试:
+    过滤: test_none_global_dir_untrusted_collects_nothing
+    层级: 单元
+  假设 未受信项目树含一个技能且 loader 以 None 全局目录构造
+  当 discover 执行
+  那么 零技能零错误（项目 tier 被信任门挡住、全局 tier 被 None 跳过）
 
 场景: 清单文本尖括号中性化
   测试:

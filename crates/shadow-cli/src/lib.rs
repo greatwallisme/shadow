@@ -780,7 +780,8 @@ fn reload_cmd() -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let trusted = config.project_trusted();
     let (skills, errors) =
-        shadow_skills::SkillLoader::new(&cwd, skills_global_dir(), trusted).discover();
+        shadow_skills::SkillLoader::new(&cwd, crate::completion::global_skills_dir(), trusted)
+            .discover();
     for error in &errors {
         // Discovery distinguishes two families: parse rejection (invalid
         // frontmatter) and unreadable manifests (exists but IO-failed). Both
@@ -867,17 +868,6 @@ fn write_reload_baseline(
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, body.as_bytes())?;
     std::fs::rename(&temp, &path)
-}
-
-/// The platform global skills directory, mirroring the global config
-/// directory convention (`~/.shadow/skills`, platform-adjusted).
-fn skills_global_dir() -> std::path::PathBuf {
-    #[cfg(target_os = "windows")]
-    let home = std::env::var_os("USERPROFILE");
-    #[cfg(not(target_os = "windows"))]
-    let home = std::env::var_os("HOME");
-    let base = home.map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-    base.join(".shadow").join("skills")
 }
 
 #[cfg(test)]

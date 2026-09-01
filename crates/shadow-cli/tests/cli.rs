@@ -296,9 +296,16 @@ fn doctor_in(dir: &Path) -> std::process::Command {
 }
 
 /// [`doctor_in`] with an explicit HOME sandbox directory (created here).
+/// Both HOME and USERPROFILE are pointed at the same sandbox: windows
+/// resolves the global layer from USERPROFILE only, unix from HOME only —
+/// setting one would leave the other platform reading the operator's real
+/// global config (review 2026-09-01 on commit 082b5d2).
 fn doctor_in_with_home(dir: &Path, home_dir: &Path) -> std::process::Command {
     let mut cmd = Command::new(binary());
-    cmd.current_dir(dir).arg("doctor").env("HOME", home_dir);
+    cmd.current_dir(dir)
+        .arg("doctor")
+        .env("HOME", home_dir)
+        .env("USERPROFILE", home_dir);
     std::fs::create_dir_all(home_dir).expect("home dir creates");
     cmd
 }
@@ -586,10 +593,14 @@ fn test_run_degrades_without_persistence() {
 }
 
 /// Runs `shadow reload` inside `dir` with an isolated global config dir.
+/// HOME and USERPROFILE are both pointed at the empty sandbox so each
+/// platform's global-layer resolution (unix HOME / windows USERPROFILE)
+/// stays inside the test root (review 2026-09-01 on commit 082b5d2).
 fn reload_in(dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(binary());
     cmd.current_dir(dir)
         .env("HOME", dir.join(".home-empty"))
+        .env("USERPROFILE", dir.join(".home-empty"))
         .arg("reload");
     for (name, value) in extra_env {
         cmd.env(name, value);

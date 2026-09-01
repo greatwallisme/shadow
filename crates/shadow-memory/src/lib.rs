@@ -136,6 +136,13 @@ impl MemoryEntry {
     }
 }
 
+/// Builds a topic index line from a VALIDATED name and description (contract
+/// 109): the single format source shared by `append` and the dream pass, so
+/// the line format and the dedup key (`({name}.md)`) can never drift apart.
+fn index_line(name: &str, description: &str) -> String {
+    format!("- [{name}]({name}.md) — {description}")
+}
+
 /// Validates a memory topic name as a safe single path component, returning it
 /// unchanged when safe (contract 103). A topic name is joined into the store
 /// path as `<name>.md`, so it must never carry a path separator, a `.`/`..`
@@ -148,14 +155,6 @@ impl MemoryEntry {
 /// makes the name unsafe as a path component. Both write paths
 /// (`MemoryStore::append` and `DreamPass::run_phases`) go through this single
 /// source so the guard cannot drift between them.
-///
-/// Builds a topic index line from a VALIDATED name and description (contract
-/// 109): the single format source shared by `append` and the dream pass, so
-/// the line format and the dedup key (`({name}.md)`) can never drift apart.
-fn index_line(name: &str, description: &str) -> String {
-    format!("- [{name}]({name}.md) — {description}")
-}
-
 #[must_use]
 pub fn safe_topic_name(name: &str) -> Option<String> {
     let trimmed = name.trim();

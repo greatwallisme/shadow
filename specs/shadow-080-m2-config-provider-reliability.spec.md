@@ -57,6 +57,12 @@ estimate: 2d
 - **信任门真实消费**：CLI 侧 `SkillLoader::new(cwd, global, trusted)` 的 `trusted` 一律取
   `shadow_config::Config::project_trusted()` 的既有信任判定，删除字面量 `true` 传参；未受信
   项目仍可发现**全局** skills（既有语义），仅项目 tier 被门控。
+  （原地修订 2026-09-01，评审 commit 082b5d2：`global` 参数自此 Option 化——
+  `SkillLoader::new(cwd, Option<PathBuf>, trusted)`，None=跳过全局 tier 收集，绝不回退
+  CWD 相对路径；原「不改构造签名」禁令就此解除并留痕——`skills_global_dir()` 的 `"."
+  回退双实现是 cwd 相对冒充缺陷（159 形态），单源收口到 `completion::global_skills_dir`。
+  None 语义与 171 `without_global` 同构，全局 tier 冒充面由
+  `test_none_global_dir_skips_global_tier`/`test_none_global_dir_untrusted_collects_nothing` 钉死。）
 - 既有行为零变化：`test_redaction_output_consistent`、deepseek 全部重试/熔断测试
   （`test_429_exponential_backoff` 等 4 项）不回归。
 
@@ -76,7 +82,7 @@ estimate: 2d
 - 不改 `redacted_json`/`Display` 既有输出形状（Debug 向其对齐，不是反向）
 - 不把重载指纹写进 shadow.toml 或任何 034 冻结的配置 schema（状态文件独立）
 - 不在 OpenAI 路径引入 Responses API（PRD §1.3 红线，永久）
-- 不改 `SkillLoader` 构造签名与全局 tier 发现语义（仅调用点传参修正）
+- 不改 `SkillLoader` 全局 tier 发现语义（仅构造签名 Option 化与调用点传参修正，2026-09-01 原地修订解禁）
 
 ## 完成条件
 

@@ -606,6 +606,48 @@ passed 零失败；clippy --workspace --all-targets 零警告；fmt 通过；spe
 真实出网（假密钥被网关拒=请求真发出）、run 后 `.shadow/{memory,sessions}`
 落项目内、`~/.config` 全程零写入。探针现场已清理。）
 
+### 2026-09-01 路径迁移 commit 082b5d2 评审 findings（8 findings 全部闭环，用户定夺：不新建合约、旧合约原地修订）
+
+代码评审 9 候选 → 8 findings 成立（1 项探针复核 REFUTED：serve.rs 审计写失败
+测试的阻断算术在新布局下依然有效——`blocker_parent` 即 `<root>/.shadow/audit`
+目录路径自身，`DirBuilder::recursive` 撞同名文件必失败，outage 面真实覆盖）。
+三项安全级 + 一项同族缺口 + 一项 Windows 测试隔离缺口 + 三项文档缺陷：
+
+1. **记忆信任门缺失（最重）**：store 落项目内后 `MEMORY.md` 即项目内容，
+   `open_memory_store` 零信任检查——未受信仓库预置 `.shadow/memory/MEMORY.md`
+   可逐字注入系统提示词（旧布局存 $HOME 下 repo 无法布置，属本次迁移新引入）。
+   修复=`open_memory_store` 加 `project_trusted` 门（四入口共享单点），未受信
+   零开 store（零读零注入零写），`config: None` 视同未受信。
+2. **空 HOME 伪受信全局层**：`platform_global_config` 双胞胎无空串过滤，
+   `HOME=""` 产出 `./.shadow/shadow.toml` 以受信全局层合并（安全键可注入）。
+   修复=双胞胎加 `.filter(|h| !h.is_empty())`（对齐同 crate `home_dir()` 125 纪律）。
+3. **`skills_global_dir()` 的 `"."` 回退双实现**：HOME 缺失产出 `./.shadow/skills`
+   以全局 tier 零信任装载（159 冒充形态；171 明文禁止）。修复=该双实现删除，
+   reload_cmd 收口单源 `completion::global_skills_dir`。
+4. **`unwrap_or_default()` 两处抵消 Option 契约（同族）**：`skills_layer_with_diagnostics`
+   与 `discover_skills` 把 None 抹成空 PathBuf（unix join 产出 CWD 相对路径）。
+   修复=Option 贯通 loader 构造：`SkillLoader::new(cwd, Option<PathBuf>, trusted)`，
+   None 在 `discover` 内结构跳过全局 tier。
+5. **cli.rs 测试 helper 只设 HOME**：Windows 上全局层解析只读 USERPROFILE，
+   隔离静默失效读操作者真实配置。修复=doctor_in_with_home/reload_in 双设
+   HOME+USERPROFILE。
+6. **serve.rs 过时注释**：`resolve_serve_audit_enabled` 改签名后上方注释仍描述
+   已删的 Option 语义与「无全局目录仅警告」分支。修复=注释原地重写。
+7. **run.rs 文档残句**：`open_memory_store` doc 被拼接进悬空旧句
+   （「The layer snapshot reads...off the」半句）。修复=删除残句。
+8. **shadow-memory 文档错位**：`index_line` 的契约 109 说明粘在
+   `safe_topic_name` doc 内（删除 sanitize_root 时遗留）。修复=两段 doc 各归其位。
+
+- **合约处置（全部原地修订，零新建）**：008（空串纪律 + 三场景）、
+  080（SkillLoader 签名解禁留痕 + 禁止做段修订）、160（信任门定案 + 三场景）、
+  171（Option 贯通修订痕 + 两场景）。spec lint 四份全 100%。
+- **新增测试**：config 3（空串/形态/缺失）、skills 2（None 恰好一次收集、
+  None+未受信零收集）、cli 3（未受信零开/受信落项目内/None 配置门关闭）。
+
+（验证：lifecycle --code . 008=12:12、160=28:28、171=15:15、080=12:12 全 pass
+零 skip；workspace 1776 passed 零失败；clippy --workspace --all-targets 零警告；
+fmt 通过。）
+
 ## shadow.toml 中permission配置
 配置`[permissions]\nmode = "allow"`后，不生效，仍旧会频繁向用户提出许可请求 
 
@@ -723,3 +765,35 @@ inset=(211-100)/2≈55 列，固定 100 帽放大成视口级留白（shadow9.pn
 204/211 格、无居中留白、answer tail 可见、hit 96% 正常收尾；workspace
 1736 passed 零失败；clippy --workspace --all-targets 零警告；fmt 通过；
 lifecycle --code . 131=32:32 零 skip。）
+
+ ## shadow 读取项目某个模块中的内容时是否会自动加载模块中的AGENTS.md（如果有的话），加载该文档时是否在TUI界面上显示相关信息(claude code 有类似效果)
+● Read(/root/project/shadow/crates/shadow-skills/src/discovery.rs · lines 1-55)
+  ⎿  Read 55 lines
+  ⎿  Loaded crates/shadow-skills/AGENTS.md
+
+
+## 当shadow使用相关工具、skill时，tui界面中的渲染效果是否可以优化，可以参考claude code
+● Read(/root/project/shadow/.claude/skills/rust-guidelines/00_quality_gates.md)
+  ⎿  Read 265 lines
+- Bash(command)
+  ⎿  command执行结果
+- Write(file path)  具体什么样，你查看一下代码
+● Update(/root/project/shadow/crates/shadow-cli/src/interactive.rs)
+  ⎿  Added 5 lines, removed 1 line
+      2739          .as_ref()
+      2740          .is_some_and(shadow_config::Config::project_trusted);
+      2741      let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+      2742 +    // The resolver's None ("no home determinable") passes through untouched:                                                                                                            
+      2743 +    // the loader then skips the global tier entirely — never a CWD-relative                                                                                                             
+      2744 +    // stand-in, which would let a repo-supplied directory impersonate the                                                                                                               
+      2745 +    // operator's globals (review 2026-09-01 on commit 082b5d2).                                                                                                                         
+      2746      let (skills, errors) = shadow_skills::SkillLoader::new(
+      2747          cwd,
+      2744 -        crate::completion::global_skills_dir().unwrap_or_default(),                                                                                                                      
+      2748 +        crate::completion::global_skills_dir(),                                                                                                                                          
+      2749          trusted,
+      2750      )
+      2751      .discover();
+- ...
+● Skill(rust-guidelines) 
+  ⎿  Successfully loaded skill

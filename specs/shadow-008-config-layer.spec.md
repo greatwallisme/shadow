@@ -15,6 +15,11 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
 
 - 主文件 `shadow.toml`（TOML），可选拆分
 - 合并优先级：默认 → 托管/策略 → 全局 → 项目 → 本地 → 环境变量（逐层覆盖）
+- 全局层路径定案（用户定夺 2026-09-01 原地修订）：`platform_global_config` 解析
+  `<HOME>/.shadow/shadow.toml`（unix）/ `<USERPROFILE>/.shadow/shadow.toml`
+  （windows）；**空串家目录变量视同未设返回 None**——空值 join 产出
+  CWD 相对路径会让仓库预置 `.shadow/shadow.toml` 以受信全局层身份合并
+  （安全键可注入），绝不回退相对路径（评审 2026-09-01 修订）
 - 安全敏感键白名单：provider API key / 遥测开关 / 审计开关 / 沙箱强制 / `autoMode` 分类器，禁止项目层覆盖
 - 本地层 `.shadow.local/` 因 gitignored 视为可信，可覆盖安全键
 - 信任门控：项目未信任前不读取敏感内容（`projectTrust`）
@@ -83,6 +88,31 @@ satisfies: [REQ-SHADOW-010, REQ-SHADOW-018]
   假设 项目未被信任
   当 加载项目配置
   那么 不读取敏感内容且不注入项目指令（`projectTrust` 生效）
+
+场景: 空串家目录视同未设
+  测试:
+    过滤: test_platform_global_config_empty_home_is_none
+    层级: 单元
+  假设 `HOME`（或 windows `USERPROFILE`）被置为空串
+  当 解析全局配置路径
+  那么 返回 None 且绝不产出 CWD 相对路径（仓库预置 `.shadow/shadow.toml`
+  不得以受信全局层身份合并）
+
+场景: 全局配置路径家目录形态
+  测试:
+    过滤: test_platform_global_config_home_shape
+    层级: 单元
+  假设 家目录变量设为合法绝对路径
+  当 解析全局配置路径
+  那么 得到 `<家目录>/.shadow/shadow.toml`（2026-09-01 路径定案）
+
+场景: 家目录缺失无全局配置
+  测试:
+    过滤: test_platform_global_config_no_home_is_none
+    层级: 单元
+  假设 家目录变量完全未设
+  当 解析全局配置路径
+  那么 返回 None（无全局层，绝不回退相对路径）
 
 ### Rule: config-privacy — 隐私与零遥测
 
