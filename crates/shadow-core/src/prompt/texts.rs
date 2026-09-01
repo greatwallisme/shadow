@@ -50,6 +50,13 @@ pub const SUMMARY_LEAD_SENTENCE: &str = "This session is being continued from a 
 /// messages.
 pub const COMPACT_SUMMARY_PROMPT: &str = "Summarize the conversation above so work can continue seamlessly in a new context. Preserve in dense prose: (1) the user's goals and explicit decisions, (2) technical details, file paths and commands, (3) current state and the next steps. Do not add commentary outside the summary.";
 
+/// The header introducing the operator's `/compact` focus text inside a
+/// summary request's trailing instruction message (contract 027 revision):
+/// the claude-code `prompt.ts` "Additional Instructions:" block shape
+/// verbatim, so the model reads the operator's focus as a labelled section
+/// of the summary instruction, not as conversation content.
+pub const COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER: &str = "Additional Instructions:";
+
 /// First-line header of the `<memory>` layer (contract 160): the absolute
 /// store directory the index's relative links resolve against (the read
 /// tool resolves relative paths against the project cwd — without this
@@ -274,6 +281,10 @@ mod tests {
             ("TODO_REMINDER_LEAD_SENTENCE", TODO_REMINDER_LEAD_SENTENCE),
             ("SUMMARY_LEAD_SENTENCE", SUMMARY_LEAD_SENTENCE),
             ("COMPACT_SUMMARY_PROMPT", COMPACT_SUMMARY_PROMPT),
+            (
+                "COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER",
+                COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER,
+            ),
             ("MEMORY_DIR_HEADER", MEMORY_DIR_HEADER),
             (
                 "SKILL_LISTING_TRUNCATION_NOTE",

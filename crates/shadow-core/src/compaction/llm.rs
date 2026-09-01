@@ -19,6 +19,7 @@ use super::{
     CompactionError, SUMMARY_CAP_TOKENS, SummaryGenerator, keep_eligible, truncate_tokens,
 };
 use crate::context::OUTPUT_RESERVE;
+use crate::prompt::texts::{COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT};
 
 /// How many times the summary request retries with a halved input after a
 /// conservative 400 (contract 027 revision). There is no provider-level
@@ -215,15 +216,19 @@ fn halve_conversation(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 }
 
 /// Appends the summary instruction (and optional operator instructions) as
-/// the trailing user message of a summary request.
+/// the trailing user message of a summary request. Both prompt fragments are
+/// prompt/texts.rs constants — no model-visible literal lives next to its
+/// consumer.
 #[must_use]
 pub fn summarize_instruction(
     mut messages: Vec<ChatMessage>,
     instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
-    let mut prompt = crate::prompt::texts::COMPACT_SUMMARY_PROMPT.to_owned();
+    let mut prompt = COMPACT_SUMMARY_PROMPT.to_owned();
     if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        prompt.push_str("\n\nAdditional Instructions:\n");
+        prompt.push_str("\n\n");
+        prompt.push_str(COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER);
+        prompt.push('\n');
         prompt.push_str(extra);
     }
     messages.push(ChatMessage::text("user", prompt));
