@@ -27,6 +27,9 @@ notice、`!` 直跑块命令行——统一为「首行 + 省略计数」摘要�
   `✘ denied` 裁决留痕 notice（interactive.rs）；③`bash_exec_row_texts` 的
   `$ {command}` 行。三处统一改「首行 + `… (+N 行)`」摘要（N = 额外源行数，
   逻辑行计数，与 tier_rows 既有 `(+N 行)` 形态同族）；单行命令原样保留不加帽
+  （2026-09-01 原地修订：卡头摘要自此嵌入 `● Bash(<摘要>)` 显示名形态——
+  `tool_display_name` 映射 + 括号包裹，见 151 修订段；本合约的摘要单源
+  `command_digest` 不变，三嵌入点纪律不破）
 <!-- lint-ack: decision-coverage — 由多行命令卡头摘要/裁决留痕摘要/bash_exec 续行帽三组场景覆盖 -->
 - 展开卡（Ctrl-O）bash 命令行族：以原始命令逐行呈现（两格缩进），替换现状
   JSON pretty 里的转义单行串；帽 20 行，超帽头尾各半保留 + `… (+N 行)` 省略行

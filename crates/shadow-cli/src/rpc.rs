@@ -68,6 +68,13 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
+    // entry (same failure semantics as `run` — a mistyped value fails the
+    // session, 139 discipline).
+    if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return ExitCode::from(2);
+    }
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,

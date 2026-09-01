@@ -601,6 +601,11 @@ fn reload_in(dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
     cmd.current_dir(dir)
         .env("HOME", dir.join(".home-empty"))
         .env("USERPROFILE", dir.join(".home-empty"))
+        // Trust is opt-in via the operator env (contract 042 / 080). An
+        // inherited SHADOW_TRUST_PROJECT from the harness shell would turn
+        // every "untrusted" reload test into a trusted one — clear it so the
+        // default is untrusted unless a test explicitly sets it in extra_env.
+        .env_remove("SHADOW_TRUST_PROJECT")
         .arg("reload");
     for (name, value) in extra_env {
         cmd.env(name, value);

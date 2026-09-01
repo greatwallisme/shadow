@@ -766,34 +766,48 @@ inset=(211-100)/2≈55 列，固定 100 帽放大成视口级留白（shadow9.pn
 1736 passed 零失败；clippy --workspace --all-targets 零警告；fmt 通过；
 lifecycle --code . 131=32:32 零 skip。）
 
- ## shadow 读取项目某个模块中的内容时是否会自动加载模块中的AGENTS.md（如果有的话），加载该文档时是否在TUI界面上显示相关信息(claude code 有类似效果)
-● Read(/root/project/shadow/crates/shadow-skills/src/discovery.rs · lines 1-55)
-  ⎿  Read 55 lines
-  ⎿  Loaded crates/shadow-skills/AGENTS.md
 
+（2026-09-01 上两节定案与实施——用户样例即验收标准，四项定夺全部落地：
+①加载已由合约 172 实现，TUI 提示升级为「挂卡」形态：注入提示以
+`⎿ Loaded <path>` 缩进行挂在触发它的 read 卡片下方（独立 notice 仅作
+无卡降级）；tmux 实机验证通过——read crates/shadow-skills/src/discovery.rs
+下一回合捕获 `⎿ Loaded /root/project/shadow/crates/shadow-skills/CLAUDE.md`。
+②卡片头行 CC 显示名形态 `● Bash(命令)`/`Read(路径)`/`Update(路径)`
+（edit→Update 映射，未知工具名原样保留）；③工具族配色三段拆分：状态符
+保持状态色（✓ 绿/✗ 红/● dim），显示名取工具族色（Palette 新增
+tool_bash/tool_read/tool_edit，bash 橙/读族蓝/改族玫红），`(target)` 段
+回状态色，行文本逐字节不变（140/177 estimator 单源不破）；④edit/write
+结果行计数化：core 结果文本带 `(+N -M)` 行差（模型同见），TUI 折叠行渲染
+`Added N lines, removed M lines`（单侧 0 只显一侧，单数 line）；
+read 折叠行按用户定夺保留内容首行。tmux 实机（release 二进制 +
+capture-pane 真实截屏）四卡形态全命中。合约原地修订 151（三决策+两场景）、
+172（TUI 挂卡决策）、177（卡头嵌入显示名说明），lint 全 100%，lifecycle
+151=15:15、172=22:22、177=14:14 全 pass 零 skip；workspace 1780 passed
+零失败；clippy --workspace --all-targets 零警告；fmt 通过。）
 
-## 当shadow使用相关工具、skill时，tui界面中的渲染效果是否可以优化，可以参考claude code
-● Read(/root/project/shadow/.claude/skills/rust-guidelines/00_quality_gates.md)
-  ⎿  Read 265 lines
-- Bash(command)
-  ⎿  command执行结果
-- Write(file path)  具体什么样，你查看一下代码
-● Update(/root/project/shadow/crates/shadow-cli/src/interactive.rs)
-  ⎿  Added 5 lines, removed 1 line
-      2739          .as_ref()
-      2740          .is_some_and(shadow_config::Config::project_trusted);
-      2741      let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-      2742 +    // The resolver's None ("no home determinable") passes through untouched:                                                                                                            
-      2743 +    // the loader then skips the global tier entirely — never a CWD-relative                                                                                                             
-      2744 +    // stand-in, which would let a repo-supplied directory impersonate the                                                                                                               
-      2745 +    // operator's globals (review 2026-09-01 on commit 082b5d2).                                                                                                                         
-      2746      let (skills, errors) = shadow_skills::SkillLoader::new(
-      2747          cwd,
-      2744 -        crate::completion::global_skills_dir().unwrap_or_default(),                                                                                                                      
-      2748 +        crate::completion::global_skills_dir(),                                                                                                                                          
-      2749          trusted,
-      2750      )
-      2751      .discover();
-- ...
-● Skill(rust-guidelines) 
-  ⎿  Successfully loaded skill
+### 2026-09-01 两新问题闭环：长命令计时冻结 + bash 执行超时（CC 对齐，tmux 实机验证）
+
+1. **计时冻结（根因=176 实现偏差）**：interactive.rs tick 臂把 `activity.advance()`
+   门在 `frame_dirty || stats 变化` 内——长 bash 执行零事件零 ctx 变化 → advance
+   永不执行 → header `run Ns` 卡死被误读为挂死。176 spec 的冻结豁免仅限
+   「弹窗模态」，实现把豁免扩大到整个无事件期。修复=advance 无条件执行
+   （豁免面精确回 `model.approval.is_some()`），绘制仍守 DrawIfDirty。
+   tmux 实证：sleep 12 期间 header 3s→7s→11s 持续推进。
+2. **bash 执行超时（用户印象正确，CC 确有；shadow 原为 30s 硬编码不可配）**：
+   CC 参考（本地泄漏源码 packages/config/timeouts.ts + BashTool/prompt.ts:335
+   实证）默认 120s / 上限 600s / `BASH_DEFAULT_TIMEOUT_MS`·
+   `BASH_MAX_TIMEOUT_MS` 环境变量 / schema 暴露 per-call timeout 参数。
+   用户定夺 CC 全形态：shadow 默认改 120s（`DEFAULT_EXEC_TIMEOUT`）、
+   `[tools] exec_timeout_secs` 配置键（`resolve_tool_limits` 单源，>600s
+   分类报错 139 纪律）、bash schema 加 per-call `timeout` 毫秒参数
+   （钳帽 600s，`MAX_EXEC_TIMEOUT`）。**实现中测试抓出双层预算缺陷**：
+   orchestrator 外层 `timeout(ctx.timeout, ...)` 会先于 bash 内层
+   per-call deadline drop future（扩展臂失效）——修复=orchestrator 读一次
+   per-call 值同时喂内外两层（单源）；ask-gated 仍无外层超时（153/169 不变）。
+   tmux 实证：模型自带 timeout=10000ms 跑 sleep 130，10s 真实被杀（✗）。
+
+- 测试 +5：config 4（默认/覆盖/误类型/帽）、tooling 1（per-call 延长/遵守/钳制/缺省四臂）。
+- 合约原地修订：006（执行超时决策段）、176（计时冻结豁免面修订痕）；lint 全
+  100%，lifecycle 006=10:10、176=17:17 全 pass 零 skip。
+- 终态：workspace 1785 passed 零失败；clippy --workspace --all-targets 零警告；
+  fmt 通过。tmux 会话与探针文件已清理。

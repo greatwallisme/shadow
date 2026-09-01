@@ -253,6 +253,24 @@ async fn run_one(
     let args = call.arguments;
     let block = tool.definition().interrupt_behavior == InterruptBehavior::Block;
     let ask_gated = asked.contains(&call_id);
+    // The bash per-call `timeout` argument (2026-09-01 CC parity) must
+    // bound BOTH deadline layers: the outer drop here AND the tool's
+    // inner graceful deadline. Reading the argument once at the
+    // orchestrator keeps the two layers on one value — an outer budget
+    // shorter than the requested per-call one would drop the future
+    // before the inner deadline could fire (the extension arm would
+    // never extend).
+    let per_call_timeout = tool
+        .definition()
+        .name
+        .eq("bash")
+        .then(|| {
+            args.get("timeout")
+                .and_then(serde_json::Value::as_u64)
+                .map(|ms| std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT))
+        })
+        .flatten()
+        .unwrap_or(ctx.timeout);
     let outcome = if block || ask_gated {
         finish_outcome(
             tool.as_ref(),
@@ -262,7 +280,7 @@ async fn run_one(
             single_limit,
         )
     } else {
-        match tokio::time::timeout(ctx.timeout, tool.run(ctx.as_ref(), args)).await {
+        match tokio::time::timeout(per_call_timeout, tool.run(ctx.as_ref(), args)).await {
             Ok(executed) => finish_outcome(
                 tool.as_ref(),
                 ctx.as_ref(),

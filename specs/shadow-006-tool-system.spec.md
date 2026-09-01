@@ -20,6 +20,18 @@ satisfies: [REQ-SHADOW-019]
 - 保序回填：并行工具结果按原始调用顺序回填（`original_order`）
 - 结果预算：单结果 ≤ 50K 字符超限落盘 + 路径预览；每轮聚合 ≤ 200K 字符；绝对上限 100K tokens
 - 中断行为：`interruptBehavior`（`cancel` / `block`），超时中止并回填错误
+- 执行超时（2026-09-01 原地修订，CC 对齐，用户定夺）：默认 120 秒
+  （`DEFAULT_EXEC_TIMEOUT`，CC `BASH_DEFAULT_TIMEOUT_MS` 同值——原 30 秒
+  硬编码会砍掉 find/构建类长命令）；`[tools] exec_timeout_secs` 经
+  `resolve_tool_limits` 单源解析覆盖（>600 秒分类启动报错，139 纪律）；
+  bash 工具 schema 暴露 per-call `timeout` 毫秒参数（模型可对慢命令自带
+  更长超时），**钳制上限 600 秒**（`MAX_EXEC_TIMEOUT`，CC
+  `BASH_MAX_TIMEOUT_MS` 同值）——超限请求钳到帽而非报错；**该参数同时
+  约束 orchestrator 外层 drop 预算与 bash 内层 graceful deadline 两层**
+  （外层短于请求值会先 drop future，扩展臂失效）；ask-gated 调用仍不受
+  外层超时约束（153/169 审批等待无自动超时语义不变）
+<!-- lint-ack: decision-coverage — 由 config 四测试（默认/覆盖/误类型/帽）与 bash per-call 三臂测试（延长/遵守/钳制）共同覆盖 -->
+<!-- lint-ack: universal-claim — "两层同源"由 test_bash_per_call_timeout_extends_and_clamps 的延长臂（外层必须放行）与遵守臂（内层必须杀）双向钉死 -->
 
 ## 边界
 

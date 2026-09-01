@@ -30,8 +30,27 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
 - 结果按量显示（collapsed 形态即含结果，分级阈值表驱动）：
   输出 1-4 行 → 全部行渲染；5-32 行 → 首尾各 N 行（N=4）加 `… (+k 行)`
   折叠指示；33 行以上或 Spilled → 首行摘要 + 溢出标记与 spill 路径；
-  unified diff 存在时 diff 预览优先于文本分级
+  unified diff 存在时 diff 预览优先于文本分级；
+  **edit/write 计数行优先于文本分级（2026-09-01 原地修订，CC 对齐）**：
+  核心层结果文本带 `(+N -M)` 行差计数时，折叠结果行渲染
+  `Added N lines, removed M lines`（单侧为 0 时只显 Added/Removed 一侧，
+  单数用 line）——原始 `edited/wrote ...` 模型文本不出现在操作者面；
+  计数行优先于 1-4/5-32/33+ 文本分级（diff 预览仍最优先）
 <!-- lint-ack: decision-coverage — 由 result-tier 规则三场景覆盖 -->
+- 卡片头行显示名与工具族配色（2026-09-01 原地修订，CC 对齐，用户四项
+  定夺之一）：头行形态 `● Bash(命令摘要)`——显示名经 `tool_display_name`
+  映射（edit→Update、其余大写、未知工具名原样逐字保留），目标参数括号
+  包裹；配色三段拆分：状态符保持状态色（131 契约 ✓ 绿/✗ 红/● dim 不变）、
+  显示名取工具族色（`tool_bash`/`tool_read`/`tool_edit` 三新 Palette
+  字段，bash=橙、读族=蓝、改族=玫红，ssh=warn、其余=accent）、`(target)`
+  段回到状态色；**行文本逐字节不变**——140/177 单源行族纪律不破，
+  颜色拆分只发生在 styled 绘制时
+<!-- lint-ack: decision-coverage — 由卡头显示名与配色场景覆盖（test_tool_display_name_cc_parity、test_render_golden_frame_snapshot_scenes 配色臂） -->
+- 模块指令加载提示挂卡（2026-09-01 原地修订，与 172 TUI 面联动）：
+  `LazyInstructionInjected` 折入时间线上最近一张 read 卡的 attached
+  notices（缩进 `⎿ Loaded <path>` 结果行）；时间线无 read 卡（被驱逐或
+  无 read 装配）时降级回独立 info notice——事实不丢
+<!-- lint-ack: decision-coverage — 由 test_lazy_load_attaches_to_read_card 两臂覆盖 -->
 - 展开键位：Ctrl-O 循环展开/折叠「最近一张工具卡」（135 键位协议层透传，
   不发明新键位语义；多卡时仅最近一张展开，其余维持折叠——单键位无寻址
   语义，显式定死）
@@ -135,6 +154,24 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   假设 结果文本含 unified diff
   当 折叠卡渲染
   那么 渲染 diff 预览且不叠加文本分级形态
+
+场景: edit 计数行与 Update 头行（2026-09-01 修订）
+  测试:
+    过滤: test_edit_card_head_and_result_count_row
+    层级: 单元
+  假设 edit 工具调用其结果文本含 `(+1 -0)` 行差计数
+  当 折叠卡渲染
+  那么 头行为 `✓ Update(<path>)` 且结果行为 `Added 1 line`，
+  原始 `edited ...` 模型文本不出现在操作者面
+
+场景: 模块指令加载挂 read 卡（2026-09-01 修订）
+  测试:
+    过滤: test_lazy_load_attaches_to_read_card
+    层级: 单元
+  假设 时间线含 read 卡随后到达 LazyInstructionInjected 事件
+  当 事件折入
+  那么 read 卡追加 `⎿ Loaded <path>` 行且无独立 notice；无 read 卡时
+  降级为独立 `Loaded module instructions:` notice（事实不丢）
 
 ### Rule: expand-keybinding — Ctrl-O 展开
 

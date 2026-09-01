@@ -2024,18 +2024,33 @@ async fn event_loop(
                             // ctx% refreshes mid-turn instead of waiting for
                             // the completion arm), then paints ONLY when the
                             // frame went dirty since the last paint — a parked
-                            // dialog (no events, no keys) costs zero redraws
-                            // and zero animation advances.
+                            // dialog (no events, no keys) costs zero redraws.
+                            //
+                            // The elapsed-seconds advance is UNCONDITIONAL
+                            // (2026-09-01 field fix: a long bash call emits no
+                            // events, so gating the advance behind `frame_dirty`
+                            // froze the header `run Ns` clock for the whole
+                            // tool run — the operator read the frozen timer as
+                            // a hang). The spec's own wording exempts only the
+                            // parked DIALOG ("动画冻结（弹窗为模态，冻结可见可
+                            // 接受）"), never the running turn; the paint below
+                            // still honors DrawIfDirty, so a dialog parked over
+                            // an idle loop still costs zero redraws.
                             let stats_before = model.stats.clone();
                             let (used, window) = ctx_snapshot.get();
                             model.stats.ctx_used = used;
                             model.stats.ctx_window = window;
-                            if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
-                                && (frame_dirty || model.stats != stats_before)
-                            {
+                            let dialog_parked = model.approval.is_some();
+                            if !dialog_parked {
                                 model.activity = model
                                     .activity
                                     .advance(turn_started.elapsed().as_secs());
+                            }
+                            if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
+                                && (frame_dirty
+                                    || model.stats != stats_before
+                                    || !dialog_parked)
+                            {
                                 frame_dirty = false;
                                 terminal.draw(|frame| renderer.draw(frame, model))?;
                             }

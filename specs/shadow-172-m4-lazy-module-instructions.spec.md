@@ -73,6 +73,11 @@ crate 的源码时，该 crate 的工程纪律进不了上下文。claude-code �
   之后的注入路径重建 dedup 集——恢复后前缀字节与退出时全等、已注入文件
   不重复注入
 <!-- lint-ack: decision-coverage — 由注入事件与 resume 去重两场景覆盖 -->
+- TUI 注入提示形态（2026-09-01 用户定夺原地修订，CC 对齐）：注入提示
+  挂时间线最近 read 卡（缩进 `⎿ Loaded <path>` 结果行）而非独立 notice
+  行——「哪次读取触发了哪份模块文档」在同一卡片上可见；时间线无 read
+  卡时降级独立 notice（事实不丢）。skip 警告形态不变（151 决策段同步）
+<!-- lint-ack: decision-coverage — 由 test_lazy_load_attaches_to_read_card 两臂覆盖（挂在 151 场景清单） -->
 - 跳过诊断上浮（评审修复定案）：denials 经 take_denials 消费即清，注入
   点单回合截帽 10 条以事件上浮——「超帽/不可读/非常规文件跳过并诊断」
   在操作者可见面兑现（160 同形纪律）

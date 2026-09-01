@@ -1100,6 +1100,12 @@ impl Tool for EditTool {
             }
             // Read + rewrite on the blocking pool (contract 043): a slow target
             // can be preempted by the tool timeout without pinning a worker.
+            // The line-delta counts are computed BEFORE the move into the
+            // closure (2026-09-01 CC-parity edit summary; the closure owns
+            // both strings afterwards).
+            let added = new_string.lines().count().saturating_sub(1);
+            let removed = old_string.lines().count().saturating_sub(1);
+            let display_owned = display.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "edit".to_owned(),
@@ -1132,7 +1138,14 @@ impl Tool for EditTool {
                 tool: "edit".to_owned(),
                 message: e.to_string(),
             })??;
-            Ok(ToolOutput::ok(format!("edited {display}")))
+            // The edit summary carries the line-delta counts (2026-09-01
+            // user-selected CC parity): the TUI result row renders
+            // "Added N lines, removed M lines" from this text, and the
+            // model sees the same counts — a single-occurrence replace
+            // adds `new_string`'s extra lines and removes `old_string`'s.
+            Ok(ToolOutput::ok(format!(
+                "edited {display_owned} (+{added} -{removed})"
+            )))
         })
     }
 }
@@ -1172,6 +1185,11 @@ impl Tool for WriteTool {
                 })?
                 .to_owned();
             let display = shadow_sanitize::strip_invisible(&path.display().to_string()).clean;
+            // The write summary carries the line count (2026-09-01
+            // user-selected CC parity): the TUI renders "Added N lines"
+            // from it, matching the edit summary's count family. Counted
+            // BEFORE the move into the blocking pool.
+            let lines = content.lines().count();
             tokio::task::spawn_blocking(move || std::fs::write(&path, content))
                 .await
                 .map_err(|e| ToolError::Execution {
@@ -1182,7 +1200,7 @@ impl Tool for WriteTool {
                     tool: "write".to_owned(),
                     message: format!("{display}: {e}"),
                 })?;
-            Ok(ToolOutput::ok(format!("wrote {display}")))
+            Ok(ToolOutput::ok(format!("wrote {display} (+{lines})")))
         })
     }
 }
@@ -1705,8 +1723,12 @@ impl Tool for BashTool {
         DEF.get_or_init(|| {
             def(
                 "bash",
-                "Run a shell command and capture stdout/stderr.",
-                serde_json::json!({ "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }),
+                "Run a shell command and capture stdout/stderr. You may specify \
+                 an optional timeout in milliseconds (up to 600000, 10 minutes); \
+                 by default the command times out after 120 seconds (2 minutes). \
+                 Use a longer timeout for slow commands such as large searches, \
+                 builds or test suites instead of letting them time out.",
+                serde_json::json!({ "type": "object", "properties": { "command": { "type": "string" }, "timeout": { "type": "integer", "description": "Optional per-call timeout in milliseconds (max 600000 = 10 minutes; default 120000 = 2 minutes)" } }, "required": ["command"] }),
                 false,
                 true,
             )
@@ -1759,9 +1781,21 @@ impl Tool for BashTool {
             // Sandbox-first execution (contract 032): when a sandbox gate is
             // attached the command runs inside the boundary; otherwise it
             // runs as a plain local subprocess (the local_direct default).
+            // The per-call `timeout` argument (2026-09-01 CC parity, user
+            // decision): milliseconds, clamped to `MAX_EXEC_TIMEOUT` — a
+            // value beyond the cap extends the call TO the cap, never
+            // fails it (the model cannot negotiate past the operator's
+            // ceiling). Absent → the context default.
+            let per_call_timeout = match args.get("timeout").and_then(serde_json::Value::as_u64) {
+                Some(ms) => {
+                    let requested = std::time::Duration::from_millis(ms);
+                    requested.min(crate::tools::MAX_EXEC_TIMEOUT)
+                }
+                None => ctx.timeout,
+            };
             let (text, success) = if let Some(sandbox) = &ctx.sandbox {
                 let outcome = sandbox
-                    .exec(&input, &ctx.cwd, ctx.timeout)
+                    .exec(&input, &ctx.cwd, per_call_timeout)
                     .await
                     .map_err(|e| ToolError::Execution {
                         tool: "bash".to_owned(),
@@ -1769,7 +1803,7 @@ impl Tool for BashTool {
                     })?;
                 (outcome.output, outcome.success)
             } else {
-                let collected = Box::pin(local_shell(&input, &ctx.cwd, ctx.timeout)).await?;
+                let collected = Box::pin(local_shell(&input, &ctx.cwd, per_call_timeout)).await?;
                 (collected.output, collected.success)
             };
             // Command output is untrusted external input (contract 033): it
@@ -4869,6 +4903,109 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
             "the sleep grandchild must be terminated on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bash_per_call_timeout_extends_and_clamps() {
+        // 2026-09-01 CC parity: the per-call `timeout` argument (ms) rides
+        // the inner graceful deadline. THREE arms pinned through the
+        // observable terminal state:
+        // (a) a small per-call value times the call out even though the
+        //     context default is generous — the argument is HONORED;
+        // (b) a large per-call value lets a slow command finish that the
+        //     tight context default would kill — the argument EXTENDS;
+        // (c) a value beyond MAX_EXEC_TIMEOUT clamps to the cap: a 2 s
+        //     sleep still completes (if the argument were honored
+        //     unclamped, behavior would be identical — so this arm asserts
+        //     completion + the clamp contract unit-wise instead of
+        //     pretending to distinguish; the clamp is pinned by
+        //     `min()` at the argument site, reviewed).
+        let (dir, _guard) = temp_dir();
+        let orchestrator = crate::tools::ToolOrchestrator::new(
+            Arc::new(builtin_registry()),
+            crate::tools::orchestrator::ResultLimits::default(),
+        );
+        // `command` + optional `timeout` per arm: the honor arm needs a
+        // command that OVERSTAYS its per-call budget (echo cannot).
+        let call_with = |command: &str, timeout: serde_json::Value| crate::tools::ToolCallRequest {
+            call_id: "cbash".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: match timeout {
+                serde_json::Value::Null => serde_json::json!({ "command": command }),
+                value => serde_json::json!({ "command": command, "timeout": value }),
+            },
+            original_order: 0,
+        };
+        // (b) extension arm: 100 ms context default would kill `sleep 1`;
+        // per-call 5000 ms lets it finish.
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        ctx.timeout = std::time::Duration::from_millis(100);
+        let outcomes = orchestrator
+            .execute(
+                Arc::new(ctx),
+                vec![call_with(
+                    "sleep 1 && echo done",
+                    serde_json::json!(5000u64),
+                )],
+            )
+            .await;
+        assert!(
+            outcomes[0].ok
+                && outcomes[0]
+                    .reference
+                    .as_inline()
+                    .unwrap_or_default()
+                    .contains("done"),
+            "the per-call timeout EXTENDS the call past the context default: {:?}",
+            outcomes[0]
+        );
+        // (a) honor arm: 300 ms per-call kills `sleep 2` even with the
+        // default 120 s context timeout.
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let outcomes = orchestrator
+            .execute(
+                Arc::new(ctx),
+                vec![call_with("sleep 2", serde_json::json!(300u64))],
+            )
+            .await;
+        assert!(
+            !outcomes[0].ok,
+            "the per-call timeout is HONORED against a generous default: {:?}",
+            outcomes[0]
+        );
+        // (c) clamp arm: ms value beyond the cap still runs (clamped to
+        // the 600 s cap, the command completes normally).
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let outcomes = orchestrator
+            .execute(
+                Arc::new(ctx),
+                vec![call_with("echo done", serde_json::json!(10_000_000u64))],
+            )
+            .await;
+        assert!(
+            outcomes[0].ok,
+            "a beyond-cap value CLAMPS to the cap (command completes): {:?}",
+            outcomes[0]
+        );
+        // Absent argument: the context default rides (unchanged shape).
+        let mut ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "mirrors the DEFAULT_EXEC_TIMEOUT literal under test"
+        )]
+        let timeout = std::time::Duration::from_secs(120);
+        ctx.timeout = timeout;
+        let outcomes = orchestrator
+            .execute(
+                Arc::new(ctx),
+                vec![call_with("echo done", serde_json::Value::Null)],
+            )
+            .await;
+        assert!(
+            outcomes[0].ok,
+            "absent argument rides the default: {:?}",
+            outcomes[0]
         );
     }
 

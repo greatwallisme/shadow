@@ -54,7 +54,12 @@ estimate: 1d
 - 流式期间 activity 动画（131 的 tick 职责：spinner 帧与 elapsed 秒标签）按 tick
   频率继续呈现（≤10 次/秒，与现状同频非回归）；审批弹窗打开期间遵循「挂起期间
   零重绘」场景——动画冻结（弹窗为模态，冻结可见可接受）
-<!-- lint-ack: decision-coverage — 由 ticker 脏时才画与挂起期间零重绘场景共同覆盖 -->
+  （2026-09-01 原地修订——实测缺陷：**无事件回合（长 bash 执行）期间 elapsed
+  计时被 dirty 门冻住**（`run Ns` 卡死被误读为程序挂死）；本决策的冻结豁免
+  仅限「弹窗模态」场景，运行中回合不在豁免内。修订后 tick 臂 advance 无条件
+  执行，绘制仍守 DrawIfDirty——豁免面精确回到 `model.approval.is_some()`。
+  tmux 实机验证：sleep 12 期间 header 3s→7s→11s 持续推进）
+<!-- lint-ack: decision-coverage — 由 ticker 脏时才画与挂起期间零重绘场景共同覆盖；计时推进由 test_render_activity_frame_sequence_golden 动画臂与 tmux 实测共同钉 -->
 
 - 渲染调度纯函数化（沿 key_router 先例）：`RenderPolicy` 决定每类唤醒是否立即重绘——
   `Ticker`（100ms tick）：仅脏时画（`DrawIfDirty`）；`TurnEvent`（流式事件批量排空

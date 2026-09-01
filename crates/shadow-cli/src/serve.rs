@@ -120,6 +120,10 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         .as_ref()
         .map_or("ask", shadow_config::Config::permission_mode);
     let web_search = crate::run::resolve_web_search(config.as_ref())?;
+    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
+    // entry (same failure semantics as `run` — a mistyped value fails the
+    // serve assembly, 139 discipline).
+    shadow_config::resolve_tool_limits(config.as_ref())?;
     // `no_approve = false` is fixed for serve (see module docs): a remote
     // client never rides the operator's terminal trust override.
     let context = crate::run::gated_context(

@@ -1267,6 +1267,60 @@ pub fn resolve_session_limits(
     })
 }
 
+/// The default per-call execution timeout (contract 006 tool budget,
+/// 2026-09-01 CC parity revision): the CC reference resolves 120 s
+/// (`BASH_DEFAULT_TIMEOUT_MS`, `packages/config/timeouts.ts`), and the old
+/// shadow hard-coded 30 s — long builds and `find`-class commands were cut
+/// off before finishing. This constant stays the DEFAULT: an explicit
+/// `[tools] exec_timeout_secs` overrides it.
+pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
+
+/// The maximum per-call execution timeout any face may resolve (CC parity:
+/// `BASH_MAX_TIMEOUT_MS` = 10 minutes). The bash tool's per-call argument
+/// clamps here, and the config key is type-checked against it.
+pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
+
+/// The resolved tool execution limits (2026-09-01 CC parity): the per-call
+/// execution timeout every tool call runs under, resolved from
+/// `[tools] exec_timeout_secs`. Lives here so all four assembly points
+/// consume a single resolver — a private copy would let the faces drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolLimits {
+    /// The per-call execution timeout (`[tools] exec_timeout_secs`,
+    /// default [`DEFAULT_EXEC_TIMEOUT_SECS`]).
+    pub exec_timeout: std::time::Duration,
+}
+
+/// Resolves the tool execution limits in ONE pass.
+///
+/// # Errors
+///
+/// Returns a classified error naming the key when
+/// `[tools] exec_timeout_secs` is not a positive integer or exceeds
+/// [`MAX_EXEC_TIMEOUT_SECS`] — a mistyped timeout must fail startup, never
+/// silently fall back.
+pub fn resolve_tool_limits(config: Option<&Config>) -> Result<ToolLimits, String> {
+    const KEY: &str = "tools.exec_timeout_secs";
+    let Some(config) = config else {
+        return Ok(ToolLimits {
+            exec_timeout: std::time::Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS),
+        });
+    };
+    let secs = match config.get(KEY) {
+        None => DEFAULT_EXEC_TIMEOUT_SECS,
+        Some(toml::Value::Integer(value)) if *value > 0 => *value as u64,
+        Some(other) => return Err(format!("{KEY} must be a positive integer, got {other}")),
+    };
+    if secs > MAX_EXEC_TIMEOUT_SECS {
+        return Err(format!(
+            "{KEY} must not exceed {MAX_EXEC_TIMEOUT_SECS} (10 minutes), got {secs}"
+        ));
+    }
+    Ok(ToolLimits {
+        exec_timeout: std::time::Duration::from_secs(secs),
+    })
+}
+
 /// The configured web-search provider (contract 156): which backend the
 /// `web_search` tool talks to, its resolved credential and optional endpoint
 /// override. Constructed only by [`web_search_from_config`] — the single
@@ -2510,6 +2564,81 @@ mod tests {
         // No home variable at all: no global config path (never a
         // CWD-relative fallback).
         assert_eq!(super::platform_global_config(&BTreeMap::new()), None);
+    }
+
+    #[test]
+    fn test_tool_limits_default_without_config_or_key() {
+        // 2026-09-01 CC parity: no config at all OR no key resolves the
+        // 120 s default (the CC BASH_DEFAULT_TIMEOUT_MS shape) — never
+        // an error, never a silent zero.
+        assert_eq!(
+            super::resolve_tool_limits(None).expect("resolves"),
+            super::ToolLimits {
+                exec_timeout: std::time::Duration::from_secs(super::DEFAULT_EXEC_TIMEOUT_SECS),
+            }
+        );
+        let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
+        assert_eq!(
+            super::resolve_tool_limits(Some(&config)).expect("resolves"),
+            super::ToolLimits {
+                exec_timeout: std::time::Duration::from_secs(super::DEFAULT_EXEC_TIMEOUT_SECS),
+            }
+        );
+    }
+
+    #[test]
+    fn test_tool_limits_config_key_resolves() {
+        // An explicit key overrides the default — the operator's lever.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[tools]\nexec_timeout_secs = 30\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            super::resolve_tool_limits(Some(&config)).expect("resolves"),
+            super::ToolLimits {
+                exec_timeout: std::time::Duration::from_secs(30),
+            }
+        );
+    }
+
+    #[test]
+    fn test_tool_limits_mistyped_value_is_classified_error() {
+        // A zero, a negative, or a non-integer is a CLASSIFIED startup
+        // failure naming the key (139 discipline) — never a silent
+        // fallback to the default.
+        for body in [
+            "[tools]\nexec_timeout_secs = 0\n",
+            "[tools]\nexec_timeout_secs = \"x\"\n",
+        ] {
+            let (root, _guard) = temp_root();
+            write_toml(&root, "shadow.toml", body);
+            let config = loader_with(BTreeMap::new())
+                .with_project_dir(&root)
+                .load()
+                .expect("loads");
+            let error = super::resolve_tool_limits(Some(&config)).expect_err("classified");
+            assert!(
+                error.contains("tools.exec_timeout_secs"),
+                "the error names the key: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tool_limits_cap_enforced() {
+        // Beyond the 600 s cap is a classified error: the per-call
+        // argument clamps to the cap, the config key refuses it — the
+        // operator's ceiling cannot be negotiated past from either side.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[tools]\nexec_timeout_secs = 601\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads");
+        let error = super::resolve_tool_limits(Some(&config)).expect_err("classified");
+        assert!(error.contains("600"), "the error names the cap: {error}");
     }
 
     #[test]

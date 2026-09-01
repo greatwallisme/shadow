@@ -372,6 +372,11 @@ pub struct ToolCard {
     cached_arg_lines: std::sync::OnceLock<Vec<String>>,
     /// The cached one-line summary (contract 131), seeded on first read.
     summary_cache: std::sync::OnceLock<String>,
+    /// Lazy-instruction load facts attached after the card's own results
+    /// (contract 172 TUI face, 2026-09-01 revision): one indented
+    /// `⎿ Loaded <path>` row per module AGENTS.md the read triggered.
+    /// Appended only (the read that triggered the load is already shown).
+    attached_notices: Vec<String>,
 }
 
 impl ToolCard {
@@ -390,6 +395,7 @@ impl ToolCard {
             result: None,
             cached_arg_lines: std::sync::OnceLock::new(),
             summary_cache: std::sync::OnceLock::new(),
+            attached_notices: Vec::new(),
         }
     }
 
@@ -443,8 +449,14 @@ impl ToolResultView {
                 spilled: Some(format!("(spilled) {path}")),
             },
             ToolResultRef::Inline(text) => {
-                let first = text.lines().next().unwrap_or_default();
-                let summary = truncate(first, MAX_SUMMARY_CHARS);
+                // Edit/write summaries carry the line-delta counts (2026-09-01
+                // user-selected CC parity): the collapsed result row renders
+                // "Added N lines, removed M lines" instead of the raw
+                // "edited path (+N -M)" text the model sees.
+                let summary = edit_write_count_summary(&text).unwrap_or_else(|| {
+                    let first = text.lines().next().unwrap_or_default();
+                    truncate(first, MAX_SUMMARY_CHARS)
+                });
                 let diff = parse_unified_diff(&text);
                 Self {
                     ok,
@@ -459,6 +471,9 @@ impl ToolResultView {
 
     /// The collapsed-tier result rows (contract 151): diff preview wins,
     /// then volume tiering over the full text; Spilled renders its summary.
+    /// An edit/write count summary (2026-09-01 CC parity) outranks plain
+    /// text tiering — the collapsed row is the count line, never the raw
+    /// "edited ..." model text.
     #[must_use]
     pub fn tier_rows(&self) -> Vec<String> {
         if let Some(diff) = &self.diff {
@@ -466,6 +481,9 @@ impl ToolResultView {
         }
         if let Some(spill) = &self.spilled {
             return vec![spill.clone()];
+        }
+        if let Some(counts) = edit_write_count_summary(&self.full_text) {
+            return vec![counts];
         }
         let lines: Vec<&str> = self.full_text.lines().collect();
         match lines.len() {
@@ -928,6 +946,52 @@ pub fn tool_arg_summary(tool_name: &str, arguments: &serde_json::Value) -> Strin
     })
 }
 
+/// The card head's display name (2026-09-01 user-selected CC parity): the
+/// wire tool name maps to the operator-facing name — `edit` renders as
+/// `Update` (the Claude Code verb), everything else capitalizes itself.
+/// Unknown tools keep their wire name verbatim so an extension tool is
+/// never misrepresented.
+#[must_use]
+pub fn tool_display_name(tool_name: &str) -> &str {
+    match tool_name {
+        "edit" => "Update",
+        "bash" => "Bash",
+        "read" => "Read",
+        "write" => "Write",
+        "grep" => "Grep",
+        "glob" => "Glob",
+        "ls" => "Ls",
+        "ssh" => "Ssh",
+        "task" => "Task",
+        "todo" => "Todo",
+        other => other,
+    }
+}
+
+/// The CC-parity count summary for edit/write results (2026-09-01
+/// user-selected): `edited p (+2 -1)` renders as `Added 2 lines, removed 1
+/// line`, `wrote p (+5)` as `Added 5 lines`. `None` for any other shape —
+/// the caller falls back to the first-line summary (user selection: read
+/// and the other tools keep their content-first-line row).
+#[must_use]
+fn edit_write_count_summary(text: &str) -> Option<String> {
+    let rest = text
+        .strip_prefix("edited ")
+        .or_else(|| text.strip_prefix("wrote "))?;
+    let tail = rest.rsplit_once(" (+")?.1;
+    let counts = tail.strip_suffix(')')?;
+    let (pos, neg) = counts
+        .split_once(" -")
+        .map_or((counts, 0), |(p, n)| (p, n.parse::<u64>().unwrap_or(0)));
+    let added = pos.parse::<u64>().ok()?;
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    Some(match (added, neg) {
+        (a, 0) => format!("Added {a} line{}", plural(a)),
+        (0, r) => format!("Removed {r} line{}", plural(r)),
+        (a, r) => format!("Added {a} line{}, removed {r} line{}", plural(a), plural(r)),
+    })
+}
+
 /// The single-line command digest shared by the card head, the approval
 /// verdict notices, and the `!` direct-exec block (contract 177): the first
 /// source line, plus ` … (+N 行)` when more source lines follow. One digest
@@ -1019,12 +1083,24 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
         Some(result) if result.ok => "\u{2713}",
         Some(_) => "\u{2717}",
     };
-    rows.push(format!("{marker} {} {}", card.tool_name, card.summary()));
+    // CC-parity head (2026-09-01 user-selected): `● Bash(<digest>)` — the
+    // display name (edit renders as Update) with the target argument in
+    // parens. The single-string form is preserved so the wrap estimator
+    // mirrors the styled render byte-for-byte (contract 140/177 single
+    // source); the color split happens at styled draw time only.
+    rows.push(format!(
+        "{marker} {}({})",
+        tool_display_name(&card.tool_name),
+        card.summary()
+    ));
     if !card.expanded {
         if let Some(result) = &card.result {
             for row in result.tier_rows() {
                 rows.push(format!("  \u{23bf} {row}"));
             }
+        }
+        for notice in &card.attached_notices {
+            rows.push(format!("  \u{23bf} {notice}"));
         }
         return rows;
     }
@@ -1061,6 +1137,9 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
                 }
             }
         }
+    }
+    for notice in &card.attached_notices {
+        rows.push(format!("  \u{23bf} {notice}"));
     }
     rows
 }
@@ -1448,17 +1527,37 @@ impl Model {
     }
 
     /// Renders the lazy instruction channel's two observable facts (contract
-    /// 172): an injection is a one-line info notice (the reminder body is
-    /// already in the conversation tail — the operator surface only needs
-    /// the fact), a skip is a warning naming the reason.
+    /// 172): an injection attaches to the most recent read card as an
+    /// indented result row (2026-09-01 user-selected CC parity — the read
+    /// that triggered the load shows what it loaded); with no read card in
+    /// the visible timeline (evicted, or an assembly without one) it
+    /// degrades to the standalone info notice so the fact is never lost.
+    /// A skip is a warning naming the reason.
     fn apply_lazy_instruction_notice(&mut self, kind: &EventKind, path: &str) {
         if let EventKind::LazyInstructionSkipped { reason, .. } = kind {
             self.push_notice(Notice::warn(format!(
                 "Module instructions skipped ({reason}): {path}"
             )));
-        } else {
+        } else if !self.attach_lazy_notice_to_read_card(path) {
             self.push_notice(Notice::info(format!("Loaded module instructions: {path}")));
         }
+    }
+
+    /// Attaches `Loaded <path>` as one extra result row on the MOST RECENT
+    /// read-tool card (2026-09-01 user-selected CC parity). Returns false
+    /// when no read card exists in the timeline — the caller then falls
+    /// back to the standalone notice.
+    fn attach_lazy_notice_to_read_card(&mut self, path: &str) -> bool {
+        for block in self.blocks.iter_mut().rev() {
+            if let TimelineBlock::Tool(card) = block
+                && card.tool_name == "read"
+            {
+                card.attached_notices.push(format!("Loaded {path}"));
+                self.invalidate_wrapped_height();
+                return true;
+            }
+        }
+        false
     }
 
     /// Folds a `ToolCall` event into the card set, evicting the oldest card
@@ -1727,6 +1826,13 @@ pub struct Palette {
     pub ctx_warn: Color,
     /// Context usage error color (>90%).
     pub ctx_error: Color,
+    /// Shell-tool family color (`bash` card heads; 2026-09-01 user-selected
+    /// CC-parity tool coloring).
+    pub tool_bash: Color,
+    /// Read-family color (`read`/`grep`/`glob`/`ls` card heads).
+    pub tool_read: Color,
+    /// Mutation-family color (`edit`/`write`/`patch` card heads).
+    pub tool_edit: Color,
 }
 
 impl Default for Palette {
@@ -1742,6 +1848,9 @@ impl Default for Palette {
             dim: Color::DarkGray,
             ctx_warn: Color::Yellow,
             ctx_error: Color::Red,
+            tool_bash: Color::Rgb(0xd7, 0x87, 0x00),
+            tool_read: Color::Rgb(0x5f, 0x87, 0xd7),
+            tool_edit: Color::Rgb(0xd7, 0x5f, 0x87),
         }
     }
 }
@@ -2484,6 +2593,30 @@ impl Renderer {
                 out.push(Line::from(self.diff_span(line)));
                 continue;
             }
+            // The head row (index 0) splits into THREE spans: the state
+            // marker keeps its state color (131: ✓ green / ✗ red / ● dim),
+            // the display name takes the tool-family color, and the
+            // `(target)` tail returns to the state color (2026-09-01
+            // user-selected CC parity). The TEXT is untouched — the wrap
+            // estimator still mirrors the styled render through the same
+            // single-source row texts (contract 140/177); only the color
+            // attribution changes.
+            if index == 0 {
+                let marker_end = row.char_indices().nth(1).map_or(0, |(idx, _)| idx).max(1);
+                if marker_end > 0 {
+                    let (marker, rest) = row.split_at(marker_end);
+                    let name_end = rest.find('(').map_or(rest.len(), |end| end);
+                    out.push(Line::from(vec![
+                        self.span(marker.to_owned(), color),
+                        self.span(
+                            rest[..name_end].to_owned(),
+                            Some(self.tool_family_color(&card.tool_name)),
+                        ),
+                        self.span(rest[name_end..].to_owned(), color),
+                    ]));
+                    continue;
+                }
+            }
             let line_color = if index == 0 {
                 color
             } else {
@@ -2492,6 +2625,20 @@ impl Renderer {
             out.push(Line::from(self.span(row, line_color)));
         }
         out
+    }
+
+    /// The tool-family color (2026-09-01 user-selected CC parity): one
+    /// palette hue per tool family, keyed by the WIRE tool name so the
+    /// mapping stays stable regardless of the display name. Unknown tools
+    /// take the accent — a color never contradicts the display name.
+    fn tool_family_color(&self, tool_name: &str) -> ratatui::style::Color {
+        match tool_name {
+            "bash" => self.palette.tool_bash,
+            "read" | "grep" | "glob" | "ls" => self.palette.tool_read,
+            "edit" | "write" | "patch" => self.palette.tool_edit,
+            "ssh" => self.palette.warn,
+            _ => self.palette.accent,
+        }
     }
 
     /// The input area rows (contract 131/132): the prompt wrapped to the
@@ -2938,7 +3085,7 @@ mod tests {
         // collapsed card — results show by volume, no keypress required.
         let collapsed = render_lines(&mut model, 60, 12);
         assert!(
-            collapsed.iter().any(|line| line.contains("✓ bash")),
+            collapsed.iter().any(|line| line.contains("✓ Bash")),
             "ok result shows the green ✓ marker: {collapsed:?}"
         );
         assert!(text_content(&collapsed).contains("new line"));
@@ -2958,7 +3105,7 @@ mod tests {
         model.apply(tool_call());
         let lines = render_lines(&mut model, 60, 12);
         assert!(
-            lines.iter().any(|line| line.contains("● bash")),
+            lines.iter().any(|line| line.contains("● Bash")),
             "pending card shows the dim ● marker: {lines:?}"
         );
     }
@@ -2971,14 +3118,14 @@ mod tests {
         model.apply(tool_call());
         let pending = render_lines(&mut model, 60, 12);
         assert!(
-            pending.iter().any(|line| line.contains("● bash")),
+            pending.iter().any(|line| line.contains("● Bash")),
             "pending marker: {pending:?}"
         );
 
         model.apply(tool_result_with_diff());
         let ok = render_lines(&mut model, 60, 12);
         assert!(
-            ok.iter().any(|line| line.contains("✓ bash")),
+            ok.iter().any(|line| line.contains("✓ Bash")),
             "success marker: {ok:?}"
         );
 
@@ -2990,7 +3137,7 @@ mod tests {
         ));
         let err = render_lines(&mut failed, 60, 12);
         assert!(
-            err.iter().any(|line| line.contains("✗ bash")),
+            err.iter().any(|line| line.contains("✗ Bash")),
             "failure marker: {err:?}"
         );
     }
@@ -3318,7 +3465,7 @@ mod tests {
         let lines = render_lines(&mut model, 60, 20);
         let text = text_content(&lines);
         assert!(text.contains("before"), "assistant text in flow: {text:?}");
-        assert!(text.contains("bash"), "card in the same flow: {text:?}");
+        assert!(text.contains("Bash"), "card in the same flow: {text:?}");
         assert!(text.contains("after"));
     }
 
@@ -3338,7 +3485,7 @@ mod tests {
         let lines = render_lines(&mut model, 60, 24);
         let text = text_content(&lines);
         let a = text.find("think-a").expect("first reasoning");
-        let card = text.find("bash").expect("card row");
+        let card = text.find("Bash").expect("card row");
         let res = text.find("ok").expect("result tier");
         let b = text.find("think-b").expect("second reasoning");
         let done = text.find("done").expect("final text");
@@ -4500,6 +4647,109 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_display_name_cc_parity() {
+        // 2026-09-01 CC parity: the card head shows the operator-facing
+        // name — `edit` renders as `Update` (the user-selected CC verb),
+        // the rest capitalize, unknown tools stay verbatim so an extension
+        // tool is never misrepresented.
+        assert_eq!(super::tool_display_name("edit"), "Update");
+        assert_eq!(super::tool_display_name("bash"), "Bash");
+        assert_eq!(super::tool_display_name("read"), "Read");
+        assert_eq!(super::tool_display_name("write"), "Write");
+        assert_eq!(super::tool_display_name("mcp:custom"), "mcp:custom");
+    }
+
+    #[test]
+    fn test_edit_write_count_summary_family() {
+        // 2026-09-01 CC parity: edit/write results render as count lines —
+        // singular/plural both arms, add-only, remove-only, and the
+        // pass-through shapes (read content) stay None.
+        assert_eq!(
+            super::edit_write_count_summary("edited src/lib.rs (+5 -1)"),
+            Some("Added 5 lines, removed 1 line".to_owned())
+        );
+        assert_eq!(
+            super::edit_write_count_summary("edited a.rs (+1 -1)"),
+            Some("Added 1 line, removed 1 line".to_owned())
+        );
+        assert_eq!(
+            super::edit_write_count_summary("wrote new.txt (+12)"),
+            Some("Added 12 lines".to_owned())
+        );
+        assert_eq!(
+            super::edit_write_count_summary("edited same.rs (+0 -3)"),
+            Some("Removed 3 lines".to_owned())
+        );
+        assert_eq!(super::edit_write_count_summary("plain read output"), None);
+        assert_eq!(
+            super::edit_write_count_summary("edited p (no counts)"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_edit_card_head_and_result_count_row() {
+        // End-to-end card shape: an edit call renders the `Update(path)`
+        // head and its result row renders the count line — the CC form the
+        // user pinned, not the raw "edited ..." model text.
+        let mut model = Model::new();
+        model.apply(event(
+            3,
+            r#"{"type":"tool_call","call_id":"e1","tool_name":"edit","arguments":{"path":"src/lib.rs","old_string":"a","new_string":"b\nc"}}"#,
+        ));
+        model.apply(event(
+            4,
+            r#"{"type":"tool_result","call_id":"e1","ok":true,"budget_kind":null,"reference":"edited src/lib.rs (+1 -0)"}"#,
+        ));
+        let lines = render_lines(&mut model, 60, 12);
+        let text = text_content(&lines);
+        assert!(text.contains("Update(src/lib.rs)"), "head: {text:?}");
+        assert!(text.contains("Added 1 line"), "count result row: {text:?}");
+        assert!(
+            !text.contains("edited src/lib.rs"),
+            "raw model text stays hidden: {text:?}"
+        );
+    }
+
+    #[test]
+    fn test_lazy_load_attaches_to_read_card() {
+        // 2026-09-01 CC parity: a LazyInstructionInjected event folds into
+        // the most recent read card as an indented row — no standalone
+        // notice when a read card exists in the timeline.
+        let mut model = Model::new();
+        model.apply(event(
+            3,
+            r#"{"type":"tool_call","call_id":"r1","tool_name":"read","arguments":{"path":"crates/x/src/lib.rs"}}"#,
+        ));
+        model.apply(event(
+            4,
+            r#"{"type":"lazy_instruction_injected","path":"crates/x/AGENTS.md","content":"reminder"}"#,
+        ));
+        let lines = render_lines(&mut model, 60, 12);
+        let text = text_content(&lines);
+        assert!(
+            text.contains("Loaded crates/x/AGENTS.md"),
+            "attached row: {text:?}"
+        );
+        assert!(
+            !text.contains("Loaded module instructions:"),
+            "no standalone notice when a read card exists: {text:?}"
+        );
+        // Without a read card the fact degrades to the standalone notice —
+        // never dropped.
+        let mut bare = Model::new();
+        bare.apply(event(
+            1,
+            r#"{"type":"lazy_instruction_injected","path":"a/AGENTS.md","content":"reminder"}"#,
+        ));
+        let bare_lines = render_lines(&mut bare, 60, 12);
+        assert!(
+            text_content(&bare_lines).contains("Loaded module instructions: a/AGENTS.md"),
+            "degrades to the standalone notice: {bare_lines:?}"
+        );
+    }
+
+    #[test]
     fn test_render_user_block_background() {
         // Contract 131: the user message is a full-width dark block with
         // the `› ` prefix — every cell of its rows carries the user bg.
@@ -5202,7 +5452,7 @@ mod tests {
             "›检查仓库",
             "•好的，先看状态：",
             "gitstatus",
-            "✓bash",
+            "✓Bash",
             "Compaction",
             "❯继续",
             "ctx50%",
@@ -5312,13 +5562,27 @@ mod tests {
                 .contains(ratatui::style::Modifier::BOLD),
             "markdown heading bold"
         );
-        // The ✓ marker is green.
+        // The ✓ marker keeps its state color (green); the display name next
+        // to it carries the tool-family color (2026-09-01 CC parity). The
+        // "Bash" name follows the marker plus one space, so scan for the
+        // cell two past the ✓.
         let ok_cell = buffer
             .content
             .iter()
             .find(|cell| cell.symbol() == "✓")
             .expect("✓ marker");
         assert_eq!(ok_cell.fg, palette.ok);
+        let ok_idx = buffer
+            .content
+            .iter()
+            .position(|cell| cell.symbol() == "✓")
+            .expect("✓ index");
+        let name_cell = buffer.content.get(ok_idx + 2).expect("Bash name cell");
+        assert_eq!(name_cell.symbol(), "B", "display name follows the marker");
+        assert_eq!(
+            name_cell.fg, palette.tool_bash,
+            "display name takes the tool-family color"
+        );
     }
 
     #[test]

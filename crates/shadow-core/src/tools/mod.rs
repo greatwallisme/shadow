@@ -340,11 +340,33 @@ pub struct ToolContext {
     pub web_search: Option<WebSearchTarget>,
 }
 
-/// The default per-call execution timeout (30 s): shared by
-/// [`ToolContext::new`] and the interactive `!` direct-exec path (contract
-/// 141) so both faces bound a command alike instead of growing a second
-/// literal that drifts from the tool budget.
-pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The default per-call execution timeout (120 s, 2026-09-01 CC parity
+/// revision — the CC reference resolves 120 s from
+/// `BASH_DEFAULT_TIMEOUT_MS`; the previous shadow default of 30 s cut off
+/// long builds and `find`-class commands): shared by [`ToolContext::new`]
+/// and the interactive `!` direct-exec path (contract 141) so both faces
+/// bound a command alike instead of growing a second literal that drifts
+/// from the tool budget. `[tools] exec_timeout_secs` overrides the default;
+/// the bash tool's per-call `timeout` argument extends a single call up to
+/// [`MAX_EXEC_TIMEOUT`].
+// `from_secs(120)` over a minutes constructor: the CC reference states the
+// value in ms (120_000) and the config key is seconds — the literal mirrors
+// both without a conversion step.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "the literal mirrors the CC ms value and the seconds config key"
+)]
+pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The maximum per-call execution timeout (600 s = 10 minutes, CC parity
+/// with `BASH_MAX_TIMEOUT_MS`): the bash tool's per-call `timeout`
+/// argument clamps here, and `shadow-config`'s `resolve_tool_limits`
+/// rejects a config key beyond it.
+#[expect(
+    clippy::duration_suboptimal_units,
+    reason = "the literal mirrors the CC ms value (600_000) and the seconds config key"
+)]
+pub const MAX_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// One cached SSH session slot (contract 124): the `Arc` keeps the slot
 /// shareable across `ToolContext` clones (subagent contexts reuse the
@@ -428,6 +450,17 @@ impl ToolContext {
     #[must_use]
     pub fn with_web_search(mut self, target: WebSearchTarget) -> Self {
         self.web_search = Some(target);
+        self
+    }
+
+    /// Overrides the per-call execution timeout (2026-09-01 CC parity): the
+    /// default is [`DEFAULT_EXEC_TIMEOUT`] (now 120 s); the host resolves
+    /// `[tools] exec_timeout_secs` through `shadow-config`'s
+    /// `resolve_tool_limits` and attaches it here — the single injection
+    /// point mirroring [`Self::with_ssh`].
+    #[must_use]
+    pub fn with_exec_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 }

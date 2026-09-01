@@ -880,6 +880,18 @@ pub(crate) fn gated_context(
     if let Some(target) = web_search {
         context = context.with_web_search(target);
     }
+    // Per-call execution timeout (2026-09-01 CC parity): `[tools]
+    // exec_timeout_secs` resolved through shadow-config's single-source
+    // resolver (default 120 s, cap 600 s). `gated_context` is the one CLI
+    // assembly factory (run / rpc / serve route through it), so no entry
+    // can keep the stale default. A resolution error is the caller's
+    // classified startup failure — the entries resolve BEFORE calling
+    // this factory (139 type-strict discipline: a mistyped value never
+    // silently keeps the default), so `expect` here only re-arms that
+    // contract; the resolver is deterministic over the same config.
+    let exec_timeout = shadow_config::resolve_tool_limits(config)
+        .unwrap_or_else(|error| panic!("tool limits resolve before gated_context: {error}"));
+    context = context.with_exec_timeout(exec_timeout.exec_timeout);
     context
 }
 
@@ -1935,6 +1947,12 @@ pub async fn run(
         Ok(target) => target,
         Err(e) => return fail(json, &e, 2),
     };
+    // `[tools] exec_timeout_secs` (2026-09-01 CC parity): resolved at the
+    // entry so a mistyped value is a classified startup failure (139
+    // discipline) — `gated_context` only attaches the resolved value.
+    if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
+        return fail(json, &e, 2);
+    }
     let context = gated_context(
         cwd.clone(),
         no_approve,
