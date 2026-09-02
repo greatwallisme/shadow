@@ -41,6 +41,13 @@ pub fn is_permanent_client_error(error: &ProviderError) -> bool {
         error,
         ProviderError::Upstream { status, .. } if (400..500).contains(status)
     )
+    // The typed prompt-too-long reduction (contract 004 revision
+    // 2026-09-02) carries the SAME 400 verdict its `Upstream { 400 }`
+    // ancestor always had (b5a00b6 review C1): a full-window rejection is a
+    // permanent client error — a retry or the circuit breaker can never fix
+    // it, and recording it would open the circuit on an oversized context
+    // and hide the real condition behind a misleading `CircuitOpen`.
+    || matches!(error, ProviderError::PromptTooLong { .. })
 }
 
 /// Exponential backoff with bounded jitter for rate-limit retries.
@@ -223,7 +230,8 @@ mod tests {
     #[test]
     fn test_backoff_is_permanent_client_error_verdicts() {
         // The single-source predicate's verdict table (contract 108): auth /
-        // invalid request / 4xx upstream are permanent (never trip the
+        // invalid request / 4xx upstream / typed prompt-too-long are permanent
+        // (never trip the
         // breaker); rate limits, network errors and 5xx are not.
         let permanent = [
             ProviderError::Auth("bad key".to_owned()),
@@ -239,6 +247,17 @@ mod tests {
             ProviderError::Upstream {
                 status: 499,
                 message: "client closed".to_owned(),
+            },
+            // The typed PTL reduction keeps the 400 verdict of its
+            // Upstream ancestor (b5a00b6 review C1): PTL never trips the
+            // breaker, parsed numbers or not.
+            ProviderError::PromptTooLong {
+                used: Some(130_000),
+                limit: Some(127_872),
+            },
+            ProviderError::PromptTooLong {
+                used: None,
+                limit: None,
             },
         ];
         for error in &permanent {

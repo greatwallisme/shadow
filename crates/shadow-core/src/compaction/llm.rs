@@ -26,9 +26,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use shadow_provider::{ChatMessage, ChatRequest, Provider, ProviderChunk, ProviderError};
 
-use super::{
-    CompactionError, SUMMARY_CAP_TOKENS, SummaryGenerator, keep_eligible, truncate_tokens,
-};
+use super::{CompactionError, SUMMARY_CAP_TOKENS, SummaryGenerator, truncate_tokens};
 use crate::context::OUTPUT_RESERVE;
 use crate::prompt::texts::{
     COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT, format_compact_summary,
@@ -124,16 +122,27 @@ impl LlmSummaryGenerator {
         instructions: Option<&str>,
     ) -> Result<String, CompactionError> {
         let budget = self.input_budget();
-        let mut candidate = filter_summarizable(messages);
+        // The ELIGIBILITY filter has ONE owner: `compact()` pre-filters the
+        // conversation through `keep_eligible` before dispatching (contract
+        // 173 review fix) — re-filtering here duplicated a full-conversation
+        // clone and split the rule's ownership (b5a00b6 review C8). This
+        // function documents the precondition instead of re-checking it:
+        // callers that need the filter call `filter_summarizable` themselves.
+        let mut candidate: Vec<ChatMessage> = messages.to_vec();
         // Pre-flight truncation (contract 027 revision 2026-09-02): drop the
         // OLDEST whole messages until the estimate fits the budget — the
         // role structure NEVER flattens into a single user message (both
         // reference harnesses send the conversation with roles intact on
-        // every path). At least the newest message always remains.
+        // every path). At least the newest message always remains. The
+        // running total is maintained INCREMENTALLY (b5a00b6 review C6):
+        // re-estimating the whole remaining conversation per drop was O(n²)
+        // char scans under the compaction mutex.
         let mut tokens = crate::compaction::estimate_tokens_messages(&candidate);
         while tokens > budget && candidate.len() > 1 {
+            let oldest =
+                crate::compaction::estimate_tokens_messages(std::slice::from_ref(&candidate[0]));
             candidate.remove(0);
-            tokens = crate::compaction::estimate_tokens_messages(&candidate);
+            tokens -= oldest.min(tokens);
         }
         let mut current = summarize_instruction(candidate, instructions);
         let mut attempt = 0usize;
@@ -207,8 +216,13 @@ impl SummaryGenerator for LlmSummaryGenerator {
 /// Filters the conversation down to summary-eligible messages: the same
 /// [`keep_eligible`] rule that governs the verbatim region (contract 173) —
 /// tool payloads, system records, previous summaries and lazy reminder
-/// wrappers must not spend summary budget.
-fn filter_summarizable(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+/// wrappers must not spend summary budget. The SINGLE eligibility owner for
+/// summary requests: `compact()` applies it before dispatching (the only
+/// call site), and [`LlmSummaryGenerator::generate_inner`] relies on that
+/// precondition instead of re-filtering (b5a00b6 review C8).
+#[cfg(test)]
+pub(crate) fn filter_summarizable(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    use super::keep_eligible;
     messages
         .iter()
         .filter(|m| keep_eligible(m))

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use shadow_provider::ChatMessage;
 
 use crate::compaction::{FileState, estimate_tokens, truncate_tokens};
+use crate::tools::file_url_path;
 
 /// At most this many recently-used files are restored after one rebuild
 /// round (contract 179; claude-code POST_COMPACT_MAX_FILES_TO_RESTORE=5).
@@ -51,7 +52,13 @@ pub struct FsRestoreReader;
 
 impl RestoreReader for FsRestoreReader {
     fn read(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(std::path::Path::new(path)).ok()
+        // `FileState` paths arrive as `file://` URLs from the spill encoder
+        // (the only production source, `file_state_from_events`): resolve
+        // through the encoding's single read-side before touching the disk
+        // (b5a00b6 review C2 — `Path::new(url)` read the URL itself as a
+        // relative path and every restore silently skipped).
+        let local = file_url_path(path);
+        std::fs::read_to_string(std::path::Path::new(local.as_ref())).ok()
     }
 }
 
@@ -226,6 +233,52 @@ mod tests {
             "modified first: {}",
             messages[0].content.as_deref().unwrap_or("")
         );
+    }
+
+    #[test]
+    fn test_post_compact_restore_resolves_file_urls() {
+        // The production FileState source carries file:// URLs with
+        // percent-encoding (b5a00b6 review C2): the reader must resolve the
+        // URL back to the real file, not read the URL string as a path.
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-restore-url-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let plain = dir.join("plain.txt");
+        let spaced = dir.join("with space.txt");
+        std::fs::write(&plain, "plain body").expect("writes");
+        std::fs::write(&spaced, "spaced body").expect("writes");
+        let state = FileState {
+            read: vec![
+                crate::tools::file_url(&plain),
+                crate::tools::file_url(&spaced),
+            ],
+            modified: vec![],
+        };
+        let reader: std::sync::Arc<dyn RestoreReader> = std::sync::Arc::new(FsRestoreReader);
+        let messages = restore_messages(&state, &reader);
+        assert_eq!(messages.len(), 2, "both file:// URLs resolve and read");
+        assert!(
+            messages[0]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("spaced body")),
+            "%20 URL decodes to the real file: {:?}",
+            messages[0].content
+        );
+        assert!(
+            messages[1]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("plain body")),
+            "unencoded URL resolves unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -46,6 +46,9 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   会话按原 role 逐条保留 + 尾部摘要指令 user 消息；请求前预算预截断改为
   自最旧整条丢弃直至估算入预算（保新去旧、至少保留最新 1 条），废除
   拍平单条 user 的旧形态（CC/codex 两家参考实现任何路径均不拍平，取证对照 F1）
+- [027 修订 2026-09-02 b5a00b6 评审] 预截断运行总账增量维护（b5a00b6 评审
+  C6）：每丢一条仅按该条成本递减（逐条估算累加），禁止每丢一条对剩余全会话
+  重跑整表估算——后者 O(n²) 字符扫描发生在压缩互斥锁持有的回合起点
 - [027 修订 2026-09-02] 摘要 prompt：claude-code `getCompactPrompt` 全家族逐字
   采纳为 prompt/assets 资产 + `prompt/texts.rs` 单源常量（禁工具前言 +
   9 段 BASE_COMPACT_PROMPT + `Additional Instructions:` 中位插入 + 禁工具尾注）；
@@ -61,6 +64,15 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   （零 provider 调用）；manual `/compact` 不受限；任一轮成功重置计数。
   防 provider 持续故障时每回合一次废调用（CC
   MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3 同参）
+- [027 修订 2026-09-02 b5a00b6 评审] 失败与停转全观测（b5a00b6 评审 C4）：
+  每次推进熔断的失败（SummaryFailed / BaseOverBudget / SessionMemory）都发
+  `compaction_failed` Error 事件（既有词汇，无协议扩展）；熔断达成后的首个
+  过阈回合发一次性 `compaction_breaker_open` Error 事件告知操作者停转（此后
+  熔断持有期静默防刷屏），成功轮清计数同时清 notice 旗标——未来再熔断再通知；
+  跳过行为本身不变（回合正常继续，钉死场景不改动）
+- [027 修订 2026-09-02 b5a00b6 评审] 摘要资格过滤单属主（b5a00b6 评审
+  C8）：`compact()` 预过滤是唯一过滤点，摘要生成器依赖该前置条件不再对同一
+  列表重复过滤（消除每轮一次全会话深拷贝与规则双属主漂移面）
 - `/compact` 执行臂本地 spinner（无进度条——摘要是一次 LLM 请求无中间进度）：
   header 活动指示器点亮 `compacting {elapsed}`，完成后 timeline 折叠只剩
   `Compacted X → Y tokens` 一条 notice（claude-code 对齐，用户已定夺）
@@ -203,6 +215,22 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   假设 熔断计数已有累计失败
   当 一轮 auto 压缩成功
   那么 计数归零且后续失败须重新累计
+
+场景: 失败与停转全观测（027 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_auto_compact_failures_and_trip_are_observable
+    层级: 单元
+  假设 auto 压缩连续失败并达到熔断
+  当 失败发生与熔断达成
+  那么 每次失败发 `compaction_failed` 事件且熔断达成发一次性 `compaction_breaker_open` 事件、成功轮后旗标复位
+
+场景: 摘要资格过滤单属主（027 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_llm_summary_generators_share_eligibility_rule
+    层级: 单元
+  假设 会话含系统/工具载荷/旧摘要/真实轮次
+  当 过滤可摘要消息
+  那么 仅真实轮次存活且生成器侧辅助与 `compact()` 用同一谓词
 
 场景: 摘要正文落盘（027 修订）
   测试:

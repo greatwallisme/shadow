@@ -377,6 +377,12 @@ pub struct AgentLoop {
     /// with a fresh provider session, the same v1 reasoning as
     /// `turns_since_todo_touch`).
     auto_compact_failures: u32,
+    /// True once the breaker-open notice has been emitted (contract 027
+    /// revision 2026-09-02, b5a00b6 review C4): the give-up state must be
+    /// OBSERVABLE, but one notice per session suffices — an Error event on
+    /// every over-threshold turn would spam the timeline. Cleared by the same
+    /// success that resets the counter, so a re-trip re-notices.
+    auto_compact_breaker_notice_sent: bool,
     /// Lifecycle-hook runtime (contract 163): `None` keeps the loop on the
     /// zero-overhead bypass — no hook check ever runs. When present, the
     /// emit_event anchor dispatches every mapped event fire-and-forget and
@@ -719,6 +725,7 @@ impl AgentLoop {
             todo_touched: false,
             turns_since_todo_touch: 0,
             auto_compact_failures: 0,
+            auto_compact_breaker_notice_sent: false,
             hooks: None,
             hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_prompt_hook_text: None,
@@ -973,6 +980,11 @@ impl AgentLoop {
     /// operator's `/compact` focus text, forwarded to the summary generator
     /// (contract 027 revision).
     ///
+    /// The rebuild application mirrors the AUTO path (`apply_compaction_outcome`,
+    /// contract 179 revision 2026-09-02): a manual round is the same rebuild
+    /// strategy, so it restores recent files identically — b5a00b6 review C5
+    /// (the spec's "含 auto 与 manual" was implemented for one path only).
+    ///
     /// # Errors
     ///
     /// Returns [`LoopError::CompactionFailed`] when the round cannot run
@@ -1001,10 +1013,27 @@ impl AgentLoop {
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
-        let head_len = outcome.messages.len();
+        // Post-compact file restore (contract 179, b5a00b6 review C5): the
+        // manual round applies the same rebuild-shape restore as the auto
+        // driver below — micro rounds are unreachable on this path (compact()
+        // never returns them).
+        if outcome.strategy != crate::compaction::CompactionStrategy::Micro {
+            let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
+                Arc::new(crate::compaction::restore::FsRestoreReader);
+            for message in crate::compaction::restore::restore_messages(file_state, &reader) {
+                self.messages.push(message);
+            }
+        }
+        // Head length AFTER the restore so the head boundary covers the
+        // restored messages too (same rule as apply_compaction_outcome).
+        let head_len = self.messages.get().len();
         self.messages.mark_sent();
         self.rebuild_head_len = Some(head_len);
         self.request_cache = None;
+        // The round's file state merges into the loop (contract 114): the
+        // caller-provided state is what the restore read from — the loop must
+        // agree with what the conversation now carries.
+        self.file_state = file_state.clone();
         // The Compaction event carries a dedicated `compact-<n>` turn id, not
         // the next real turn's id (contract 075). Its seq comes from the
         // event-stream allocation: this round's returned stream starts empty,
@@ -1119,6 +1148,7 @@ impl AgentLoop {
             return;
         }
         if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
+            self.notice_breaker_open(events).await;
             return;
         }
         let round = {
@@ -1151,16 +1181,19 @@ impl AgentLoop {
                 self.last_assistant_at = Some(self.clock.now());
                 // A successful auto round resets the breaker (contract 027
                 // revision 2026-09-02): the next failure streak restarts
-                // from zero.
+                // from zero, and a future re-trip re-notices.
                 self.auto_compact_failures = 0;
+                self.auto_compact_breaker_notice_sent = false;
             }
             // A failed AUTO round must stay observable (contract 173 review
-            // fix): a terminal BaseOverBudget swallowed here silently kills
-            // compaction while the context keeps growing. The store is left
-            // untouched and the turn proceeds; the Error event surfaces the
-            // failure to every consumer (TUI/audit/server already render the
-            // Error variant — no protocol vocabulary extension). Busy and
-            // summary failures keep their established best-effort skip.
+            // fix + b5a00b6 review C4): the store is left untouched and the
+            // turn proceeds, and the Error event surfaces every failure to
+            // all consumers (TUI/audit/server already render the Error
+            // variant — no protocol vocabulary extension). BaseOverBudget,
+            // SummaryFailed and SessionMemory advance the breaker; Busy is a
+            // CONCURRENT round, not a failure — it keeps the established
+            // best-effort skip and must not advance the breaker (contract
+            // 027 revision 2026-09-02).
             Err(err @ crate::compaction::CompactionError::BaseOverBudget { actual }) => {
                 self.auto_compact_failures += 1;
                 tracing::warn!(
@@ -1168,43 +1201,72 @@ impl AgentLoop {
                     cap = crate::compaction::COMPACT_BASE_MAX_TOKENS,
                     "auto-compaction aborted: rebuilt base exceeds the cap"
                 );
-                let turn_id = self.compaction_turn_id();
-                self.emit_event(
-                    events,
-                    Event {
-                        seq: next_seq(events),
-                        ts: self.clock.now(),
-                        turn_id,
-                        kind: EventKind::Error {
-                            kind: "compaction_failed".to_owned(),
-                            message: err.to_string(),
-                        },
-                    },
-                )
-                .await;
+                self.emit_compaction_failed(events, &err).await;
             }
-            // SessionMemory errors are unreachable on this path (only
-            // produced when reading the disk summary, which falls back to
-            // full inside compact()) — covered with Busy/SummaryFailed in the
-            // established best-effort skip arm. Busy is a concurrent round,
-            // NOT a compaction failure: it must not advance the breaker
-            // (contract 027 revision 2026-09-02). SummaryFailed and
-            // BaseOverBudget both do.
-            // SessionMemory errors are unreachable on this path (only
-            // produced when reading the disk summary, which falls back to
-            // full inside compact()) — covered with SummaryFailed in the
-            // breaker-advancing arm. Busy is a CONCURRENT round, not a
-            // compaction failure: it keeps the established best-effort skip
-            // and must not advance the breaker (contract 027 revision
-            // 2026-09-02).
             Err(crate::compaction::CompactionError::Busy) => {}
             Err(
-                crate::compaction::CompactionError::SessionMemory(_)
-                | crate::compaction::CompactionError::SummaryFailed(_),
+                err @ (crate::compaction::CompactionError::SessionMemory(_)
+                | crate::compaction::CompactionError::SummaryFailed(_)),
             ) => {
                 self.auto_compact_failures += 1;
+                self.emit_compaction_failed(events, &err).await;
             }
         }
+    }
+
+    /// The give-up state stays OBSERVABLE (b5a00b6 review C4): one Error
+    /// notice at trip time, then silence while the breaker holds (the
+    /// timeline must not fill with per-turn spam). The turn itself proceeds
+    /// normally — the pinned 027 scenario ("不发起 provider 调用直接跳过并
+    /// 回合正常继续") is unchanged.
+    async fn notice_breaker_open(&mut self, events: &mut Vec<Event>) {
+        if self.auto_compact_breaker_notice_sent {
+            return;
+        }
+        self.auto_compact_breaker_notice_sent = true;
+        let turn_id = self.compaction_turn_id();
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id,
+                kind: EventKind::Error {
+                    kind: "compaction_breaker_open".to_owned(),
+                    message: format!(
+                        "auto-compaction stopped after {MAX_AUTO_FAILURES} consecutive failed \
+                         rounds; context will keep growing until a manual /compact or a session \
+                         reset",
+                        MAX_AUTO_FAILURES = crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
+                    ),
+                },
+            },
+        )
+        .await;
+    }
+
+    /// Emits the shared `compaction_failed` Error event for one failed AUTO
+    /// round (the b5a00b6 review C4 single shape for every breaker-advancing
+    /// arm).
+    async fn emit_compaction_failed(
+        &mut self,
+        events: &mut Vec<Event>,
+        err: &crate::compaction::CompactionError,
+    ) {
+        let turn_id = self.compaction_turn_id();
+        self.emit_event(
+            events,
+            Event {
+                seq: next_seq(events),
+                ts: self.clock.now(),
+                turn_id,
+                kind: EventKind::Error {
+                    kind: "compaction_failed".to_owned(),
+                    message: err.to_string(),
+                },
+            },
+        )
+        .await;
     }
 
     /// Re-appends the messages that were excluded from a compaction round
@@ -6543,6 +6605,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_auto_compact_failures_and_trip_are_observable() {
+        // Every summary failure surfaces an Error event (b5a00b6 review C4):
+        // the breaker-advancing arm must not be silent. The TRIP itself
+        // notices ONCE (`compaction_breaker_open`), a further turn stays
+        // quiet, and a successful round re-arms the notice.
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator) =
+            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+        fill_past_threshold(&mut loop_).await;
+        generator.set_fail(true);
+        let failures = |events: &[Event]| {
+            events
+                .iter()
+                .filter(|e| {
+                    matches!(&e.kind, EventKind::Error { kind, .. } if kind == "compaction_failed")
+                })
+                .count()
+        };
+        loop_.inject("observe 1").expect("injects");
+        let events = loop_.run_turn().await.expect("failure round 1");
+        assert_eq!(failures(&events), 1, "the failure surfaces one Error event");
+        loop_.inject("observe 2").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round 2");
+        loop_.inject("observe 3").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round 3");
+        loop_.inject("observe 4 trip").expect("injects");
+        let events = loop_.run_turn().await.expect("trip turn");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    &e.kind,
+                    EventKind::Error { kind, .. } if kind == "compaction_breaker_open"
+                ))
+                .count(),
+            1,
+            "the trip notices exactly once: {events:?}"
+        );
+        loop_.inject("observe 5 quiet").expect("injects");
+        let events = loop_.run_turn().await.expect("post-trip turn");
+        assert_eq!(
+            failures(&events),
+            0,
+            "no failure event behind the open breaker (no round ran)"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { kind, .. } if kind == "compaction_breaker_open"
+            )),
+            "the trip notice does not repeat"
+        );
+        // Success re-arms the notice: drop the streak below the cap (a fresh
+        // streak) so the success round can actually dispatch behind the
+        // breaker gate.
+        generator.set_fail(false);
+        loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES - 1;
+        loop_.inject("observe 6 success").expect("injects");
+        let _ = loop_.run_turn().await.expect("success turn");
+        assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
+        assert!(
+            !loop_.auto_compact_breaker_notice_sent,
+            "a future trip re-notices"
+        );
+    }
+
+    #[tokio::test]
     async fn test_auto_compact_circuit_breaker_after_consecutive_failures() {
         // After MAX_AUTO_COMPACTION_FAILURES consecutive failed auto rounds
         // the trigger stops dispatching the generator (the dispatch COUNT
@@ -6580,6 +6709,59 @@ mod tests {
             after_third,
             "no summary dispatch behind the open breaker"
         );
+    }
+
+    #[tokio::test]
+    async fn test_manual_compact_restores_recent_files() {
+        // The manual round applies the SAME restore as the auto driver
+        // (contract 179 revision 2026-09-02, b5a00b6 review C5): after
+        // `compact_session` the rebuilt tail carries the file bodies.
+        let (cwd, _guard) = temp_cwd();
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-manual-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let file_path = dir.join("manual_topic.md");
+        std::fs::write(&file_path, "restored body content").expect("writes");
+        let (mut loop_, _generator) =
+            loop_with_toggled_compactor(cwd, 200_000, Arc::new(SystemClock));
+        let file_state = crate::compaction::FileState {
+            read: vec![crate::tools::file_url(&file_path)],
+            modified: vec![],
+        };
+        loop_.inject("manual round").expect("injects");
+        let compactor = loop_.compactor.clone().expect("compactor wired");
+        let result = loop_
+            .compact_session(&compactor, &file_state, None, None)
+            .await;
+        let events = result.expect("manual round succeeds");
+        assert!(
+            !events.is_empty(),
+            "the manual round emits its compaction event"
+        );
+        let restored = loop_
+            .messages
+            .get()
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .find(|content| content.contains("Contents of"))
+            .is_some();
+        assert!(
+            restored,
+            "the manual round restores the file body: {:?}",
+            loop_
+                .messages
+                .get()
+                .iter()
+                .map(|message| message.content.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -32,6 +32,17 @@ codex 无此机制、以 keep_region 原文预算替代（shadow 已有同构替
 - 读取失败（文件已删 / 无权限）逐文件跳过不注入，不阻断压缩轮
 - 恢复消息对 auto 阈值判定可见：计入 `used_tokens`（恢复推高下一轮触发点
   是预期行为——总帽保证推高量不超过 50k，且全量轮后 token 总量已大幅下降）
+- [179 修订 2026-09-02 b5a00b6 评审] `Spilled` 路径读取走编码单源解码
+  （b5a00b6 评审 C2）：`FileState.read` 的生产来源是溢出工具结果的
+  `file://` 百分号编码 URL（`file_state_from_events`），恢复读取侧必须经
+  `file_url_path` 解码（剥 scheme + %XX 解码 + Windows `/C:/` 折叠），
+  禁止 `Path::new(url)` 直读 URL 字面串（后者读的永远是 `file:` 相对目录，
+  恢复面在生产输入上恒空转）
+- [179 修订 2026-09-02 b5a00b6 评审] manual /compact 与 auto 同权恢复
+  （b5a00b6 评审 C5）：手动轮是同一重建策略，`compact_session` 应用同一
+  `restore_messages`；CLI `/compact` 执行臂透传真 `file_state`
+  （事件派生，与循环装配点同源），禁止传空 `FileState::default()` 令恢复
+  无米下锅
 
 ## 边界
 
@@ -94,6 +105,22 @@ codex 无此机制、以 keep_region 原文预算替代（shadow 已有同构替
   假设 恢复文件内容含注入模式文本
   当 注入重建上下文
   那么 内容经 shadow-sanitize 数据边界包裹后进入消息
+
+场景: `file://` 溢出路径解码后读取（179 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_post_compact_restore_resolves_file_urls
+    层级: 单元
+  假设 `FileState.read` 集合为生产形状的 `file://` 百分号编码 URL（含空格路径）
+  当 恢复读取执行
+  那么 URL 解码回真实文件并成功读回正文（解码与 `file_url` 编码互逆）
+
+场景: manual /compact 同权恢复（179 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_manual_compact_restores_recent_files
+    层级: 单元
+  假设 `FileState.read` 集合有一个现存文件
+  当 手动 `/compact` 轮完成
+  那么 重建消息尾部出现恢复消息（与 auto 轮同一 `restore_messages` 应用）
 
 场景: 恢复消息计入 auto 阈值判定
   测试:

@@ -1832,6 +1832,32 @@ async fn test_llm_summary_output_capped() {
     );
 }
 
+#[test]
+fn test_llm_summary_generators_share_eligibility_rule() {
+    // The summary request's eligibility rule has ONE owner: `compact()`
+    // pre-filters through `keep_eligible` and the generator relies on that
+    // precondition (b5a00b6 review C8). The generator-side helper applies
+    // the identical predicate — pinned here so the two can never drift.
+    let mut messages = vec![
+        ChatMessage::text("system", "You are shadow."),
+        ChatMessage {
+            role: "tool".to_owned(),
+            tool_call_id: Some("c1".to_owned()),
+            tool_calls: None,
+            reasoning_content: None,
+            content: Some("payload".to_owned()),
+        },
+        ChatMessage::text("user", "real turn"),
+    ];
+    messages.push(ChatMessage::text(
+        "user",
+        "[compacted session summary]\nold summary",
+    ));
+    let filtered = super::llm::filter_summarizable(&messages);
+    assert_eq!(filtered.len(), 1, "only the real turn survives");
+    assert_eq!(filtered[0].content.as_deref(), Some("real turn"));
+}
+
 #[tokio::test]
 async fn test_llm_summary_prompt_too_long_precise_retry() {
     // A typed prompt-too-long drops the OLDEST whole conversation messages

@@ -721,7 +721,7 @@ pub fn materialize_result_counted(
 /// `/`, so the URL is valid on linux, macOS and windows alike. Spaces and the
 /// URL-significant characters (`#`, `%`, `?`) are percent-encoded.
 #[must_use]
-fn file_url(path: &std::path::Path) -> String {
+pub(crate) fn file_url(path: &std::path::Path) -> String {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -744,6 +744,56 @@ fn file_url(path: &std::path::Path) -> String {
         }
     }
     format!("file://{encoded}")
+}
+
+/// The inverse of [`file_url`]: resolves a `Spilled` reference path (a
+/// `file://` URL carrying the encoder's percent-escaping) back to a local
+/// filesystem path. Plain paths pass through unchanged so callers that
+/// already hold a real path are unaffected, and malformed escapes (`%` with
+/// non-hex or missing digits) stay verbatim. On Windows the encoder's
+/// `/C:/...` drive form folds back to `C:/...`.
+///
+/// This is the single read-side of the spill-path encoding: every consumer
+/// that turns a `Spilled { path }` into a filesystem read goes through here
+/// (the b5a00b6 review C2 finding — `Path::new(url)` treats the whole URL as
+/// a relative path and the read silently fails).
+#[must_use]
+pub(crate) fn file_url_path(url: &str) -> std::borrow::Cow<'_, str> {
+    let body = url.strip_prefix("file://").unwrap_or(url);
+    // Windows drive form produced by `file_url`: "/C:/..." → "C:/...".
+    let bytes = body.as_bytes();
+    let body = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &body[1..]
+    } else {
+        body
+    };
+    if !body.contains('%') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut decoded: Vec<u8> = Vec::with_capacity(body.len());
+    let raw = body.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 3 <= raw.len()
+            && raw[i + 1].is_ascii_hexdigit()
+            && raw[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or_default();
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                decoded.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(raw[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 #[cfg(test)]
@@ -781,6 +831,40 @@ mod tests {
         // URL-significant characters are encoded.
         let special = super::file_url(std::path::Path::new("/tmp/a#b%c?d"));
         assert_eq!(special, "file:///tmp/a%23b%25c%3Fd");
+    }
+
+    #[test]
+    fn test_file_url_path_decode_roundtrip() {
+        // The decoder is the exact inverse of the encoder (b5a00b6 review
+        // C2): every URL `file_url` produces decodes back to the path that
+        // produced it, and a plain path passes through unchanged.
+        for path in [
+            "/tmp/a b.txt",
+            "/tmp/a#b%c?d",
+            "/root/project/shadow/Cargo.toml",
+        ] {
+            assert_eq!(
+                super::file_url_path(&super::file_url(std::path::Path::new(path))),
+                path,
+                "roundtrip for {path}"
+            );
+        }
+        // Windows drive form produced by the encoder folds back.
+        assert_eq!(
+            super::file_url_path("file:///C:/Users/a b.txt"),
+            "C:/Users/a b.txt"
+        );
+        // Plain paths are untouched (callers holding real paths).
+        assert_eq!(super::file_url_path("/tmp/plain.txt"), "/tmp/plain.txt");
+        // Malformed escapes stay verbatim instead of corrupting the path.
+        assert_eq!(
+            super::file_url_path("file:///tmp/a%zz.txt"),
+            "/tmp/a%zz.txt"
+        );
+        assert_eq!(
+            super::file_url_path("file:///tmp/trailing%.txt"),
+            "/tmp/trailing%.txt"
+        );
     }
 
     #[test]

@@ -47,7 +47,9 @@ fn is_prompt_too_long(message: &str) -> bool {
 /// Parses `(used, limit)` from the recognizable shapes. The OpenAI family
 /// puts the model limit first (`maximum context length is N tokens ...
 /// you requested M`), the Anthropic family puts the request total first
-/// (`too long: N tokens > M maximum`).
+/// (`too long: N tokens > M maximum`). A body that matches an anchor but
+/// carries no parseable number after it (a truncated/proxied body ending at
+/// the anchor) yields `None` for that side (b5a00b6 review C3).
 fn parse_ptl_numbers(message: &str) -> (Option<u64>, Option<u64>) {
     // Anthropic shape: "prompt is too long: <used> tokens > <limit> maximum".
     if let Some(rest) = message
@@ -76,11 +78,11 @@ fn parse_ptl_numbers(message: &str) -> (Option<u64>, Option<u64>) {
 }
 
 /// The first all-digit run at the start of `text` (skipping any leading
-/// non-digits) as a number.
+/// non-digits) as a number; `None` when `text` is empty or carries no digit
+/// (a truncated body ending at an anchor — b5a00b6 review C3: this side
+/// used to `expect` on `None` and panic inside the provider error path).
 fn leading_number(text: &str) -> Option<u64> {
-    let start = text
-        .find(|c: char| c.is_ascii_digit())
-        .expect("checked non-empty slice");
+    let start = text.find(|c: char| c.is_ascii_digit())?;
     let tail = &text[start..];
     let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
     digits.parse::<u64>().ok()
@@ -160,6 +162,35 @@ mod tests {
         // only a real 400 rejection means the request never ran.
         let error = reduce_upstream_error(500, "internal: prompt is too long cache");
         assert!(matches!(error, ProviderError::Upstream { status: 500, .. }));
+    }
+
+    #[test]
+    fn test_truncated_body_ending_at_anchor_does_not_panic() {
+        // A truncated/proxied 400 body may end exactly at a recognition
+        // anchor (b5a00b6 review C3): the reduction must surface an
+        // unnumbered PTL (the 20% fallback path), never panic.
+        for body in [
+            "invalid request: prompt is too long: ",
+            "This model's maximum context length is ",
+            "prompt is too long: 12345 tokens > ",
+        ] {
+            match reduce_upstream_error(400, body) {
+                ProviderError::PromptTooLong { used, limit } => {
+                    // Whatever numbers exist are the ones before the
+                    // truncation; the panic-free verdict is the point.
+                    let _ = (used, limit);
+                }
+                other => panic!("truncated body must stay PTL, got {other:?}"),
+            }
+        }
+        // The exact truncated Anthropic tail parses the surviving number.
+        match reduce_upstream_error(400, "prompt is too long: 12345 tokens > ") {
+            ProviderError::PromptTooLong {
+                used: Some(12_345),
+                limit: None,
+            } => {}
+            other => panic!("surviving number parsed, got {other:?}"),
+        }
     }
 
     #[test]

@@ -659,12 +659,20 @@ pub(crate) async fn run_compact_command(
     compactor: &shadow_core::compaction::Compactor,
 ) -> Result<CompactOutcome, String> {
     let mut summary_path = None;
+    let mut file_state = shadow_core::compaction::FileState::default();
     let mut child_session = session_id.map(str::to_owned);
     if let (Some(store), Some(sid)) = (store, session_id) {
         // A disk summary (session memory) wins over the full strategy; the CLI
         // derives the path from the session directory like `session_summary_path`.
         let path = crate::run::session_summary_path_for(sid);
         summary_path = path.exists().then_some(path);
+        // The manual round restores recent files exactly like the auto driver
+        // (contract 179 revision 2026-09-02, b5a00b6 review C5): the state
+        // comes from the SAME event-derived source the loop was seeded with,
+        // not an empty default that would leave the restore nothing to read.
+        file_state = shadow_core::compaction::file_state_from_events(
+            &store.load(sid).map_err(|e| e.to_string())?.events,
+        );
         // Fork at ZERO (contract 027 revision): the compacted continuation is
         // a fresh file whose first event is the Compaction boundary itself —
         // the parent's history is already folded into the summary, so
@@ -680,7 +688,7 @@ pub(crate) async fn run_compact_command(
     let events = agent
         .compact_session(
             compactor,
-            &shadow_core::compaction::FileState::default(),
+            &file_state,
             summary_path.as_deref(),
             instructions,
         )

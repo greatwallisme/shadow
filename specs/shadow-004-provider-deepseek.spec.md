@@ -26,6 +26,15 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   `used` / `limit` 自错误正文解析（解析不出时字段置 `None`）；
   非该类 400 维持 `Upstream { status }` 不变。压缩层（027）据此消费类型
   精确计算丢量，不再做错误字符串猜测
+- [004 修订 2026-09-02 b5a00b6 评审] `PromptTooLong` 计入
+  `is_permanent_client_error` 永久客户端错误族（b5a00b6 评审 C1）：
+  类型化归约后该形态不再落入 `Upstream { 400..500 }` 匹配臂，若不入族则
+  三适配器逐次 `record_failure` → 5 次全断 `CircuitOpen` 掩盖真实过窗
+  条件——与其 `Upstream { 400 }` 祖先同判，重试与熔断均无法修复过窗请求
+- [004 修订 2026-09-02 b5a00b6 评审] PTL 数字解析无 panic（b5a00b6 评审
+  C3）：错误正文可能截断/代理化至恰终于锚串（如 `...prompt is too long: `），
+  归约层对空后缀/无数字后缀返回 `None`（走 027 的 20% 回退丢弃），
+  禁止在 `stream_chat` 错误臂内 panic
 
 ## 边界
 
@@ -114,6 +123,22 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   假设 上游返回 prompt-too-long 类 400（三家适配器各形态）
   当 错误归约
   那么 产出 `PromptTooLong { used, limit }` 类型且非该类 400 仍归约 `Upstream`
+
+场景: prompt-too-long 不计熔断（004 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_backoff_is_permanent_client_error_verdicts
+    层级: 单元
+  假设 上游返回 prompt-too-long 类 400
+  当 判定永久客户端错误
+  那么 `PromptTooLong` 判为永久错误不计熔断（与其 400 祖先同判）
+
+场景: 截断 PTL 正文归约不 panic（004 修订 2026-09-02 b5a00b6 评审）
+  测试:
+    过滤: test_truncated_body_ending_at_anchor_does_not_panic
+    层级: 单元
+  假设 错误正文恰终于识别锚串（截断或代理化）
+  当 错误归约
+  那么 产出无数字 `PromptTooLong`（走回退路径）且过程零 panic
 
 场景: 模型目录离线缓存
   测试:
