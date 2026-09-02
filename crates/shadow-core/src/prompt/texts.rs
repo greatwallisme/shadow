@@ -42,20 +42,49 @@ pub const TODO_LIST_LEAD_IN: &str = "Here are the existing contents of your todo
 pub const SUMMARY_LEAD_SENTENCE: &str = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
 
 /// The summary-generation instruction closing a compaction summary request
-/// (contract 027 revision): the one-shot request's trailing user message.
-/// It asks for a dense, structured continuation summary — the claude-code
-/// `getCompactPrompt` same-shape intent (technical details, file paths and
-/// decisions preserved verbatim so the model can continue the work), kept
-/// short because the conversation itself rides as the request's earlier
-/// messages.
-pub const COMPACT_SUMMARY_PROMPT: &str = "Summarize the conversation above so work can continue seamlessly in a new context. Preserve in dense prose: (1) the user's goals and explicit decisions, (2) technical details, file paths and commands, (3) current state and the next steps. Do not add commentary outside the summary.";
+/// (contract 027 revision 2026-09-02): the claude-code `getCompactPrompt`
+/// family adopted VERBATIM — the no-tools preamble, the 9-section
+/// BASE_COMPACT_PROMPT with its `<analysis>` drafting instruction, and the
+/// no-tools trailer. Byte-pinned to the `assets/compact-summary.md` crate
+/// copy (assembled exactly as CC's `NO_TOOLS_PREAMBLE + BASE + TRAILER`);
+/// the asset is the shape source, this constant is the in-binary single
+/// source (same discipline as the 158 baseline).
+pub const COMPACT_SUMMARY_PROMPT: &str = include_str!("assets/compact-summary.md");
 
-/// The header introducing the operator's `/compact` focus text inside a
-/// summary request's trailing instruction message (contract 027 revision):
-/// the claude-code `prompt.ts` "Additional Instructions:" block shape
-/// verbatim, so the model reads the operator's focus as a labelled section
-/// of the summary instruction, not as conversation content.
+/// The operator-instructions header inside a summary request's trailing
+/// instruction message (contract 027 revision): the claude-code
+/// `getCompactPrompt` mid-prompt insertion shape verbatim.
 pub const COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER: &str = "Additional Instructions:";
+
+/// Post-processing of a generated summary body before it enters the
+/// rebuilt context (contract 027 revision 2026-09-02): CC's
+/// `formatCompactSummary` same-shape — the `<analysis>` drafting block is
+/// stripped (it improves generation quality but carries no information
+/// once written), a `<summary>` block is rewritten to a `Summary:`
+/// section header, and collapsed whitespace is normalized.
+#[must_use]
+pub fn format_compact_summary(summary: &str) -> String {
+    let mut formatted = summary.to_owned();
+    if let Some(start) = formatted.find("<analysis>")
+        && let Some(end_rel) = formatted[start..].find("</analysis>")
+    {
+        let end = start + end_rel + "</analysis>".len();
+        formatted.replace_range(start..end, "");
+    }
+    if let Some(start) = formatted.find("<summary>")
+        && let Some(end_rel) = formatted[start..].find("</summary>")
+    {
+        let end = start + end_rel + "</summary>".len();
+        let content = formatted[start + "<summary>".len()..start + end_rel]
+            .trim()
+            .to_owned();
+        formatted.replace_range(start..end, &format!("Summary:\n{content}"));
+    }
+    while formatted.contains("\n\n\n") {
+        formatted = formatted.replace("\n\n\n", "\n\n");
+    }
+    formatted.trim().to_owned()
+}
 
 /// First-line header of the `<memory>` layer (contract 160): the absolute
 /// store directory the index's relative links resolve against (the read
@@ -89,6 +118,7 @@ pub const AGENTS_GUIDANCE_INVOKE: &str = "When using the task tool, specify the 
 
 #[cfg(test)]
 mod tests {
+    use super::{COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT};
     use std::path::{Path, PathBuf};
 
     /// File-level exemptions: files whose CJK literals are NOT model-visible
@@ -296,5 +326,79 @@ mod tests {
         ] {
             assert!(!has_cjk(text), "{name} is English-only");
         }
+    }
+
+    #[test]
+    fn test_compact_summary_prompt_asset_shape() {
+        // The verbatim-CC family shape (contract 027 revision 2026-09-02):
+        // the assembled prompt carries the no-tools preamble FIRST, the
+        // 9-section structure, and the no-tools trailer LAST; the constant
+        // is byte-pinned to the asset copy via include_str! (one load, no
+        // second copy to drift).
+        let prompt = COMPACT_SUMMARY_PROMPT;
+        assert!(
+            prompt.starts_with("CRITICAL: Respond with TEXT ONLY."),
+            "preamble opens the prompt"
+        );
+        assert!(
+            prompt.ends_with("Tool calls will be rejected and you will fail the task."),
+            "trailer closes the prompt"
+        );
+        for section in [
+            "1. Primary Request and Intent:",
+            "2. Key Technical Concepts:",
+            "3. Files and Code Sections:",
+            "4. Errors and fixes:",
+            "5. Problem Solving:",
+            "6. All user messages:",
+            "7. Pending Tasks:",
+            "8. Current Work:",
+            "9. Optional Next Step:",
+        ] {
+            assert!(
+                prompt.contains(section),
+                "9-section header present: {section}"
+            );
+        }
+        assert!(
+            prompt.contains("wrap your analysis in <analysis> tags"),
+            "analysis drafting instruction present"
+        );
+        assert!(
+            prompt.contains("<summary>"),
+            "summary block instruction present"
+        );
+        // The mid-prompt insertion header matches CC's assembly exactly.
+        let with_extra =
+            format!("{prompt}\n\n{COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER}\nfocus on test output");
+        assert!(
+            with_extra.contains("\n\nAdditional Instructions:\nfocus on test output"),
+            "operator instructions insert mid-prompt with the CC shape"
+        );
+    }
+
+    #[test]
+    fn test_compaction_summary_strips_analysis_and_formats() {
+        // CC's formatCompactSummary same-shape: analysis block dropped,
+        // summary block rewritten to a `Summary:` header, whitespace
+        // collapsed, no XML tags surviving into rebuilt context.
+        let raw = "<analysis>\nscratch thoughts\nmore scratch\n</analysis>\n<summary>\n1. Primary Request and Intent:\n   do the thing\n\n2. Key Technical Concepts:\n   - rust\n</summary>";
+        let formatted = super::format_compact_summary(raw);
+        assert!(!formatted.contains("<analysis>"), "analysis stripped");
+        assert!(!formatted.contains("scratch"), "analysis content stripped");
+        assert!(
+            formatted.starts_with("Summary:\n1. Primary Request and Intent:"),
+            "summary block becomes the header: {formatted}"
+        );
+        assert!(formatted.contains("- rust"), "summary content kept");
+        assert!(!formatted.contains("<summary>"), "no XML tag survives");
+    }
+
+    #[test]
+    fn test_compaction_summary_plain_text_passthrough() {
+        // A model that answered without the XML blocks is passed through
+        // trimmed and unchanged otherwise (the blocks are best-effort).
+        let plain = "1. Primary Request and Intent:\n  plain answer\n";
+        assert_eq!(super::format_compact_summary(plain), plain.trim());
     }
 }

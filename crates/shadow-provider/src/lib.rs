@@ -20,6 +20,7 @@ pub mod deepseek;
 pub mod error;
 pub mod openai;
 pub mod provider;
+pub mod reduce;
 pub mod sse_frame;
 
 pub use backoff::{CircuitBreaker, ExponentialBackoff, is_retryable};
@@ -32,6 +33,7 @@ pub use openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{
     ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming, ToolCall, ToolCallFunction,
 };
+pub use reduce::reduce_upstream_error;
 
 use futures::StreamExt as _;
 

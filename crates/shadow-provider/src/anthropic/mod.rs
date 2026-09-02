@@ -563,7 +563,7 @@ impl AnthropicProvider {
             }
             status => {
                 let message = response.text().await.unwrap_or_default();
-                Err(ProviderError::Upstream { status, message })
+                Err(crate::reduce::reduce_upstream_error(status, &message))
             }
         }
     }

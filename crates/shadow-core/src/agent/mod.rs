@@ -368,6 +368,15 @@ pub struct AgentLoop {
     /// session-memory counter behind the tail reminder; never persisted (the
     /// resume path starts at zero, the v1 decision).
     turns_since_todo_touch: u32,
+    /// Consecutive failed AUTO-compaction rounds (contract 027 revision
+    /// 2026-09-02): at [`crate::compaction::MAX_AUTO_COMPACTION_FAILURES`]
+    /// the turn-start trigger stops dispatching provider calls. Reset by any
+    /// successful auto round; never advanced by `Busy` (a concurrent round
+    /// is not a failure) and never consulted by manual `/compact`. Session-
+    /// scoped like the breaker it mirrors; not persisted (a resume starts
+    /// with a fresh provider session, the same v1 reasoning as
+    /// `turns_since_todo_touch`).
+    auto_compact_failures: u32,
     /// Lifecycle-hook runtime (contract 163): `None` keeps the loop on the
     /// zero-overhead bypass — no hook check ever runs. When present, the
     /// emit_event anchor dispatches every mapped event fire-and-forget and
@@ -709,6 +718,7 @@ impl AgentLoop {
             lazy_instructions: None,
             todo_touched: false,
             turns_since_todo_touch: 0,
+            auto_compact_failures: 0,
             hooks: None,
             hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_prompt_hook_text: None,
@@ -1096,8 +1106,19 @@ impl AgentLoop {
         // or a summary failure is best-effort skipped (never aborts the turn).
         // The threshold judgement counts the FULL store (the request includes
         // the unsent tail); only the sent prefix is compacted.
+        //
+        // Consecutive-failure circuit breaker (contract 027 revision
+        // 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
+        // AUTO rounds the trigger stops dispatching provider calls for the
+        // rest of the session (CC MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3 —
+        // without it a sustained provider outage turns every turn into one
+        // wasted summary request). A manual `/compact` never consults the
+        // breaker; any successful auto round resets the count.
         let used_tokens = crate::compaction::estimate_tokens_messages(self.messages.get());
         if !compactor.should_compact(used_tokens) {
+            return;
+        }
+        if self.auto_compact_failures >= crate::compaction::MAX_AUTO_COMPACTION_FAILURES {
             return;
         }
         let round = {
@@ -1128,6 +1149,10 @@ impl AgentLoop {
                 self.end_session_compact(false);
                 // Same idle-anchor reset as the micro arm (contract 118).
                 self.last_assistant_at = Some(self.clock.now());
+                // A successful auto round resets the breaker (contract 027
+                // revision 2026-09-02): the next failure streak restarts
+                // from zero.
+                self.auto_compact_failures = 0;
             }
             // A failed AUTO round must stay observable (contract 173 review
             // fix): a terminal BaseOverBudget swallowed here silently kills
@@ -1137,6 +1162,7 @@ impl AgentLoop {
             // Error variant — no protocol vocabulary extension). Busy and
             // summary failures keep their established best-effort skip.
             Err(err @ crate::compaction::CompactionError::BaseOverBudget { actual }) => {
+                self.auto_compact_failures += 1;
                 tracing::warn!(
                     actual,
                     cap = crate::compaction::COMPACT_BASE_MAX_TOKENS,
@@ -1160,12 +1186,24 @@ impl AgentLoop {
             // SessionMemory errors are unreachable on this path (only
             // produced when reading the disk summary, which falls back to
             // full inside compact()) — covered with Busy/SummaryFailed in the
-            // established best-effort skip arm.
+            // established best-effort skip arm. Busy is a concurrent round,
+            // NOT a compaction failure: it must not advance the breaker
+            // (contract 027 revision 2026-09-02). SummaryFailed and
+            // BaseOverBudget both do.
+            // SessionMemory errors are unreachable on this path (only
+            // produced when reading the disk summary, which falls back to
+            // full inside compact()) — covered with SummaryFailed in the
+            // breaker-advancing arm. Busy is a CONCURRENT round, not a
+            // compaction failure: it keeps the established best-effort skip
+            // and must not advance the breaker (contract 027 revision
+            // 2026-09-02).
+            Err(crate::compaction::CompactionError::Busy) => {}
             Err(
                 crate::compaction::CompactionError::SessionMemory(_)
-                | crate::compaction::CompactionError::Busy
                 | crate::compaction::CompactionError::SummaryFailed(_),
-            ) => {}
+            ) => {
+                self.auto_compact_failures += 1;
+            }
         }
     }
 
@@ -1189,12 +1227,26 @@ impl AgentLoop {
         for message in &outcome.messages {
             self.messages.push(message.clone());
         }
+        // Post-compact file restore (contract 179): rebuild rounds (full /
+        // session-memory) re-read the session's recent files into the tail
+        // so the model continues from real bodies, not the summary's
+        // retelling. Micro rounds skip — their tail was dropped, never
+        // rebuilt. Restored bodies pass the canonical sanitize pipeline
+        // inside `restore_messages` (contract 033); each message is an
+        // ordinary user message of the rebuilt conversation.
+        if outcome.strategy != crate::compaction::CompactionStrategy::Micro {
+            let reader: Arc<dyn crate::compaction::restore::RestoreReader> =
+                Arc::new(crate::compaction::restore::FsRestoreReader);
+            for message in crate::compaction::restore::restore_messages(&self.file_state, &reader) {
+                self.messages.push(message);
+            }
+        }
         self.publish_ctx_snapshot();
         // Record the exact head-protected length (contract 173 review fix):
         // the whole rebuild output IS the head ([file state] + summary +
         // keeps) — later turns append beyond it and the micro-compaction
         // boundary reads this instead of re-guessing it lexically.
-        let head_len = outcome.messages.len();
+        let head_len = self.messages.get().len();
         self.messages.mark_sent();
         self.rebuild_head_len = Some(head_len);
         // The round's file state merges back into the loop (contract 114): a
@@ -6281,6 +6333,98 @@ mod tests {
         );
     }
 
+    /// A summary generator whose behavior the test toggles: it FAILS while
+    /// the flag is set and succeeds (echoing the input) when clear, counting
+    /// every dispatch so a test can observe a skipped round (contract 027
+    /// revision 2026-09-02).
+    #[derive(Debug, Default)]
+    struct ToggledGenerator {
+        fail: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ToggledGenerator {
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::compaction::SummaryGenerator for ToggledGenerator {
+        fn generate_with_instructions(
+            &self,
+            messages: &[ChatMessage],
+            cap_tokens: u64,
+            _instructions: Option<&str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, crate::compaction::CompactionError>>
+                    + Send,
+            >,
+        > {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                return Box::pin(async {
+                    Err(crate::compaction::CompactionError::SummaryFailed(
+                        "generator down".to_owned(),
+                    ))
+                });
+            }
+            let joined = messages
+                .iter()
+                .map(|message| {
+                    format!(
+                        "{}: {}",
+                        message.role,
+                        message.content.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let capped = crate::compaction::truncate_tokens(&joined, cap_tokens);
+            Box::pin(async move { Ok(capped) })
+        }
+    }
+
+    /// Builds a loop wired with a [`ToggledGenerator`] compactor over a SMALL
+    /// context window, returning both so a test can toggle failures and read
+    /// the dispatch count (contract 027 revision 2026-09-02).
+    fn loop_with_toggled_compactor(
+        cwd: std::path::PathBuf,
+        window: u64,
+        clock: Arc<dyn super::Clock>,
+    ) -> (AgentLoop, Arc<ToggledGenerator>) {
+        let generator = Arc::new(ToggledGenerator::default());
+        let compactor = Arc::new(crate::compaction::Compactor::new(
+            crate::context::ContextBudget::new(window),
+            Arc::clone(&generator) as Arc<dyn crate::compaction::SummaryGenerator>,
+        ));
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("answer")]; 64],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let loop_ = AgentLoop::new(provider, registry, context)
+            .with_clock(clock)
+            .with_compactor(compactor, crate::compaction::FileState::default(), None);
+        (loop_, generator)
+    }
+
+    /// Fills the store past the auto-compaction threshold.
+    async fn fill_past_threshold(loop_: &mut AgentLoop) {
+        for i in 0..50 {
+            loop_
+                .inject(&format!("turn {i} {}", "filler ".repeat(400)))
+                .expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+    }
+
     /// Builds a loop wired with a truncating compactor and a caller-supplied
     /// file-state input (contract 114 micro-preserves-file-state shapes).
     fn loop_with_compactor_and_file_state(
@@ -6395,6 +6539,98 @@ mod tests {
                 .iter()
                 .any(|e| matches!(&e.kind, EventKind::TextDelta { .. })),
             "the provider turn still ran to completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compact_circuit_breaker_after_consecutive_failures() {
+        // After MAX_AUTO_COMPACTION_FAILURES consecutive failed auto rounds
+        // the trigger stops dispatching the generator (the dispatch COUNT
+        // freezes) while the provider turn still completes (contract 027
+        // revision 2026-09-02).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator) =
+            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+        // Fill with the generator SUCCEEDING: every triggered round resets
+        // the breaker, so the streak starts clean at the end of the fill.
+        fill_past_threshold(&mut loop_).await;
+        let dispatched = generator.calls();
+        generator.set_fail(true);
+        loop_.inject("probe 1").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round 1");
+        assert_eq!(generator.calls(), dispatched + 1);
+        loop_.inject("probe 2").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round 2");
+        assert_eq!(generator.calls(), dispatched + 2);
+        loop_.inject("probe 3").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round 3");
+        let after_third = generator.calls();
+        assert_eq!(after_third, dispatched + 3);
+        assert_eq!(
+            loop_.auto_compact_failures,
+            crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
+            "three consecutive failures open the breaker"
+        );
+        // The breaker is open: a further over-threshold turn runs the chat
+        // phase but the generator dispatch count FREEZES.
+        loop_.inject("probe 4 breaker open").expect("injects");
+        let _ = loop_.run_turn().await.expect("turn runs with breaker open");
+        assert_eq!(
+            generator.calls(),
+            after_third,
+            "no summary dispatch behind the open breaker"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_manual_compact_not_gated_by_auto_breaker() {
+        // The breaker never gates the manual path: `compact_session`
+        // dispatches the generator even with the breaker open (contract 027
+        // revision 2026-09-02).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator) =
+            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+        loop_.auto_compact_failures = crate::compaction::MAX_AUTO_COMPACTION_FAILURES;
+        generator.set_fail(true);
+        loop_.inject("manual round").expect("injects");
+        let compactor = loop_.compactor.clone().expect("compactor wired");
+        let file_state = loop_.file_state.clone();
+        let result = loop_
+            .compact_session(&compactor, &file_state, None, None)
+            .await;
+        assert!(
+            matches!(result, Err(super::LoopError::CompactionFailed(_))),
+            "manual compact dispatches despite the open breaker: {result:?}"
+        );
+        assert_eq!(
+            generator.calls(),
+            1,
+            "the manual round dispatched the generator"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compact_breaker_resets_on_success() {
+        // A successful auto round resets the breaker: seeded at 2 failures,
+        // a SUCCESS clears to 0 and a following failure counts from 1 again
+        // \u{2014} the loop keeps dispatching until THREE CONSECUTIVE failures
+        // accumulate (contract 027 revision 2026-09-02).
+        let (cwd, _guard) = temp_cwd();
+        let (mut loop_, generator) =
+            loop_with_toggled_compactor(cwd, 25_000, Arc::new(SystemClock));
+        fill_past_threshold(&mut loop_).await;
+        loop_.auto_compact_failures = 2;
+        generator.set_fail(false);
+        loop_.inject("success round").expect("injects");
+        let _ = loop_.run_turn().await.expect("success round runs");
+        assert_eq!(loop_.auto_compact_failures, 0, "success resets the count");
+        // A following failure starts a NEW streak at 1.
+        generator.set_fail(true);
+        loop_.inject("failure round").expect("injects");
+        let _ = loop_.run_turn().await.expect("failure round runs");
+        assert_eq!(
+            loop_.auto_compact_failures, 1,
+            "a post-success failure starts a fresh streak"
         );
     }
 
@@ -6974,6 +7210,142 @@ mod tests {
                 .expect("injects");
             let _ = loop_.run_turn().await.expect("turn succeeds");
         }
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_restores_recent_files() {
+        // A rebuild round with a real file on disk: after the round the
+        // rebuilt tail carries a restore message with the CC header shape
+        // and the boundary-wrapped body (contract 179).
+        let (cwd, _guard) = temp_cwd();
+        let file_path = cwd.join("restored-file.txt");
+        std::fs::write(&file_path, "real file body").expect("seeds file");
+        let file_state = crate::compaction::FileState {
+            read: vec![file_path.display().to_string()],
+            modified: Vec::new(),
+        };
+        let clock = Arc::new(SystemClock);
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock, file_state);
+        session_with_file_state_announcement(&mut loop_).await;
+        let messages = loop_.messages();
+        let restored = messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.contains("restored after compaction"));
+        let restored = restored.expect("a restore message rides the rebuilt tail");
+        assert!(
+            restored.contains(&format!(
+                "Contents of {} (restored after compaction):",
+                file_path.display()
+            )),
+            "restore header names the path: {restored}"
+        );
+        assert!(
+            restored.contains("real file body"),
+            "the body rides the message: {restored}"
+        );
+        assert!(
+            restored.contains(shadow_sanitize::EXTERNAL_DATA_BOUNDARY),
+            "the body is boundary-wrapped (contract 033)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_restore_counts_toward_threshold() {
+        // The restored message is an ordinary message of the store: the ctx
+        // snapshot (the published used_tokens the auto threshold reads)
+        // grows once the restore lands (contract 179).
+        let (cwd, _guard) = temp_cwd();
+        let file_path = cwd.join("counted.txt");
+        std::fs::write(&file_path, "counted body").expect("seeds file");
+        let file_state = crate::compaction::FileState {
+            read: vec![file_path.display().to_string()],
+            modified: Vec::new(),
+        };
+        let mut loop_ =
+            loop_with_compactor_and_file_state(cwd, 25_000, Arc::new(SystemClock), file_state);
+        session_with_file_state_announcement(&mut loop_).await;
+        let restored_present = loop_
+            .messages()
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c.contains("restored after compaction"));
+        assert!(
+            restored_present,
+            "the restore message is part of the counted store"
+        );
+        let (used, _window) = loop_.ctx_snapshot.get();
+        let without_restore = crate::compaction::estimate_tokens_messages(
+            &loop_
+                .messages()
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_none_or(|c| !c.contains("restored after compaction"))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            used > without_restore,
+            "the restore message's estimate is inside the published used_tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_restore_not_on_micro_round() {
+        // A time-based MICRO round never appends restore messages: its tail
+        // was dropped, never rebuilt (contract 179).
+        let (cwd, _guard) = temp_cwd();
+        let file_path = cwd.join("micro-skipped.txt");
+        std::fs::write(&file_path, "micro body").expect("seeds file");
+        let file_state = crate::compaction::FileState {
+            read: vec![file_path.display().to_string()],
+            modified: Vec::new(),
+        };
+        let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+        let clock = Arc::new(AdjustableClock::new(base));
+        let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+        // A FULL-SIZE window so the tiny seed turns NEVER cross the auto
+        // threshold (a saturated 0 threshold would fire full rounds during
+        // the seed and pollute the head with restore text).
+        let mut loop_ = loop_with_compactor_and_file_state(cwd, 200_000, clock_trait, file_state);
+        // Seed enough turns, then advance past TIME_BASED_IDLE so the NEXT
+        // turn's micro trigger fires.
+        for i in 0..3 {
+            loop_.inject(&format!("turn {i}")).expect("injects");
+            let _ = loop_.run_turn().await.expect("turn succeeds");
+        }
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.contains("restored after compaction")),
+            "seed precondition: no full round fired, so no restore text exists yet"
+        );
+        clock.advance(
+            chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+                + chrono::Duration::seconds(1),
+        );
+        loop_.inject("trigger micro").expect("injects");
+        let events = loop_.run_turn().await.expect("micro round runs");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Compaction { reason, .. } if reason == "time"
+            )),
+            "a time-based micro round fired: {events:?}"
+        );
+        assert!(
+            !loop_
+                .messages()
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.contains("restored after compaction")),
+            "micro rounds never restore files"
+        );
     }
 
     #[tokio::test]

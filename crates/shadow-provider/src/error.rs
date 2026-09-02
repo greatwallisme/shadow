@@ -17,6 +17,16 @@ pub enum ProviderError {
     /// A non-retryable upstream HTTP error.
     #[error("upstream error (HTTP {status}): {message}")]
     Upstream { status: u16, message: String },
+    /// The upstream rejected the request as prompt-too-long (HTTP 400 with a
+    /// provider-specific message shape, contract 004 修订 2026-09-02):
+    /// `used` / `limit` are parsed from the error body when the vendor shape
+    /// is recognizable (`None` otherwise). Typed so the compaction layer can
+    /// compute an exact drop size instead of string-matching error text.
+    #[error("prompt too long: used {used:?} tokens over limit {limit:?}")]
+    PromptTooLong {
+        used: Option<u64>,
+        limit: Option<u64>,
+    },
     /// A transport / connection error; retried for idempotent requests.
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),

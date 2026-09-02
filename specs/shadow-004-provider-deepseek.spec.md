@@ -20,12 +20,20 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
 - 认证：API key，凭据来源为环境变量 → auth 文件 → keyring（按解析顺序）
 - 端点可配置：`provider.deepseek.base_url` 覆盖内置官方默认 `https://api.deepseek.com/v1`（自建网关/兼容代理），CLI 单点接线（用户需求 2026-08-23）
 - 错误处理：`429`/503 指数退避 + 抖动重试；网络错误对幂等请求自动重试
+- [004 修订 2026-09-02] 错误分类增列 `ProviderError::PromptTooLong { used, limit }`：
+  上游 prompt-too-long 类 400 在适配器归约层类型化（三家厂商错误文案形态
+  不同、无法字符串统一，故在各自适配器的状态码+文案归约点产出类型），
+  `used` / `limit` 自错误正文解析（解析不出时字段置 `None`）；
+  非该类 400 维持 `Upstream { status }` 不变。压缩层（027）据此消费类型
+  精确计算丢量，不再做错误字符串猜测
 
 ## 边界
 
 ### 允许修改
-<!-- run.rs 限 provider.deepseek.base_url 接线 -->
+<!-- run.rs 限 provider crate 错误分类与 base_url 接线 -->
 - crates/shadow-provider/src/deepseek/**
+- crates/shadow-provider/src/error.rs（[004 修订 2026-09-02] 仅增列
+  `PromptTooLong` 变体与适配器归约点）
 - crates/shadow-provider/src/capability.rs
 - crates/shadow-provider/src/credential.rs
 - crates/shadow-cli/src/run.rs
@@ -98,6 +106,14 @@ DeepSeek 走全自动缓存，shadow 侧职责是维持字节稳定前缀。
   假设 shadow-provider 代码
   当 检索 `/v1/responses` 端点
   那么 不存在对应实现
+
+场景: prompt-too-long 类型化归约（004 修订 2026-09-02）
+  测试:
+    过滤: test_prompt_too_long_typed_error
+    层级: 单元
+  假设 上游返回 prompt-too-long 类 400（三家适配器各形态）
+  当 错误归约
+  那么 产出 `PromptTooLong { used, limit }` 类型且非该类 400 仍归约 `Upstream`
 
 场景: 模型目录离线缓存
   测试:

@@ -55,6 +55,13 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// Time-based micro-compaction threshold: idle time after the last assistant
 /// message beyond which stale turn tails are dropped.
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
+/// Consecutive failed AUTO-compaction rounds after which the turn-start
+/// trigger stops dispatching provider calls for the session (contract 027
+/// revision 2026-09-02). claude-code's `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES`
+/// same value — without the breaker, a sustained provider outage turns every
+/// over-threshold turn into one wasted summary request. Manual `/compact`
+/// never consults this counter; any successful auto round resets it.
+pub const MAX_AUTO_COMPACTION_FAILURES: u32 = 3;
 
 // The summary lead sentence now lives in the prompt texts single source
 // (contract 173); re-exported below so existing consumers keep the symbol.
@@ -63,6 +70,7 @@ pub use crate::prompt::texts::COMPACT_SUMMARY_PROMPT;
 pub use crate::prompt::texts::SUMMARY_LEAD_SENTENCE;
 
 mod llm;
+pub mod restore;
 
 pub use llm::{LlmSummaryGenerator, MAX_SUMMARY_ATTEMPTS};
 

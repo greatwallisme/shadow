@@ -9,6 +9,17 @@
 //! `skip_cache_write` so it never leaves a cache tail in the main
 //! conversation's cache namespace (027 红线：不把摘要请求写入主缓存命名空间).
 //! The 027 contract revision records this precisely.
+//!
+//! 027 修订 2026-09-02（三家对照取证，见
+//! `doc/reference/compaction-mechanisms-comparison.md`）：
+//! - 消息形态任何路径不拍平——请求 = keep-eligible 会话按原 role 逐条 +
+//!   尾部摘要指令 user 消息；预截断自最旧整条丢弃保新（CC/codex 两家任何
+//!   路径均不拍平）。
+//! - PTL 重试消费类型化 `ProviderError::PromptTooLong { used, limit }`，
+//!   按 gap 精确决定自最旧丢弃量（gap 不可用时回退丢 20%）；非 PTL 错误
+//!   立即上抛。旧「contains("HTTP 400") 折半」废除。
+//! - 生成正文经 `format_compact_summary` 后处理（CC formatCompactSummary
+//!   同构）后才封顶。
 
 use std::sync::Arc;
 
@@ -19,14 +30,21 @@ use super::{
     CompactionError, SUMMARY_CAP_TOKENS, SummaryGenerator, keep_eligible, truncate_tokens,
 };
 use crate::context::OUTPUT_RESERVE;
-use crate::prompt::texts::{COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT};
+use crate::prompt::texts::{
+    COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT, format_compact_summary,
+};
 
-/// How many times the summary request retries with a halved input after a
-/// conservative 400 (contract 027 revision). There is no provider-level
-/// prompt-too-long classification (`ProviderError` has no such variant — the
-/// shape lands in the generic `Upstream { 400 }`), so the retry is defensive
-/// only: it must not retry other 400 causes forever.
+/// How many requests one summary generation may issue in total (contract
+/// 027 revision): the initial attempt plus the typed prompt-too-long
+/// retries. Each retry drops the OLDEST summary-eligible messages by an
+/// exact token gap; the loop never re-dispatches on any other error.
 pub const MAX_SUMMARY_ATTEMPTS: usize = 3;
+
+/// The fallback drop when a typed PTL error carries no parseable gap: the
+/// oldest 20% of the summarizable conversation (claude-code's
+/// `truncateHeadForPTLRetry` same-shape fallback), always at least one
+/// message and never the last one.
+const PTL_FALLBACK_DROP_RATIO: f64 = 0.2;
 
 /// Generates a compaction summary with a one-shot LLM request (contract 027
 /// revision): the summarizable conversation (already filtered through
@@ -63,7 +81,7 @@ impl LlmSummaryGenerator {
     }
 
     /// Runs one streaming summary request; returns the collected text.
-    async fn request_once(&self, messages: &[ChatMessage]) -> Result<String, CompactionError> {
+    async fn request_once(&self, messages: &[ChatMessage]) -> Result<String, ProviderError> {
         let request = ChatRequest {
             model: self.provider.model().to_owned(),
             messages: messages.to_vec(),
@@ -75,11 +93,7 @@ impl LlmSummaryGenerator {
             // request writes no cache tail (contract 027).
             skip_cache_write: true,
         };
-        let mut streaming = self
-            .provider
-            .stream_chat(request)
-            .await
-            .map_err(|e| map_provider_error(&e))?;
+        let mut streaming = self.provider.stream_chat(request).await?;
         let mut text = String::new();
         while let Some(chunk) = streaming.as_mut().next().await {
             match chunk {
@@ -92,7 +106,7 @@ impl LlmSummaryGenerator {
                     | ProviderChunk::Reasoning { .. }
                     | ProviderChunk::ToolCall { .. },
                 ) => {}
-                Err(ref e) => return Err(map_provider_error(e)),
+                Err(e) => return Err(e),
             }
         }
         Ok(text)
@@ -101,7 +115,8 @@ impl LlmSummaryGenerator {
 
 impl LlmSummaryGenerator {
     /// Drives the retry loop for one summary generation: pre-truncated
-    /// input, halving on a conservative 400, capped output.
+    /// input (newest kept, oldest messages dropped WHOLE — never flattened),
+    /// exact-gap typed PTL retries, capped output.
     async fn generate_inner(
         &self,
         messages: &[ChatMessage],
@@ -110,25 +125,15 @@ impl LlmSummaryGenerator {
     ) -> Result<String, CompactionError> {
         let budget = self.input_budget();
         let mut candidate = filter_summarizable(messages);
-        // Pre-flight truncation (contract 027 revision): keep the NEWEST
-        // messages when the input would overflow the budget — the same
-        // direction claude-code's truncate-head retry takes, resolved
-        // locally instead of after a 400.
-        let tokens = crate::compaction::estimate_tokens_messages(&candidate);
-        if tokens > budget {
-            let joined = candidate
-                .iter()
-                .map(|message| {
-                    format!(
-                        "{}: {}",
-                        message.role,
-                        message.content.as_deref().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let capped = truncate_tokens(&joined, budget);
-            candidate = vec![ChatMessage::text("user", capped)];
+        // Pre-flight truncation (contract 027 revision 2026-09-02): drop the
+        // OLDEST whole messages until the estimate fits the budget — the
+        // role structure NEVER flattens into a single user message (both
+        // reference harnesses send the conversation with roles intact on
+        // every path). At least the newest message always remains.
+        let mut tokens = crate::compaction::estimate_tokens_messages(&candidate);
+        while tokens > budget && candidate.len() > 1 {
+            candidate.remove(0);
+            tokens = crate::compaction::estimate_tokens_messages(&candidate);
         }
         let mut current = summarize_instruction(candidate, instructions);
         let mut attempt = 0usize;
@@ -142,19 +147,25 @@ impl LlmSummaryGenerator {
                             "summary request returned no text".to_owned(),
                         ));
                     }
-                    return Ok(truncate_tokens(&trimmed, cap_tokens));
+                    // Post-process BEFORE capping: the `<analysis>` drafting
+                    // block carries no information once written (CC
+                    // formatCompactSummary same-shape) — capping raw output
+                    // could spend the entire ceiling on the scratchpad.
+                    let formatted = format_compact_summary(&trimmed);
+                    return Ok(truncate_tokens(&formatted, cap_tokens));
                 }
-                // A conservative 400 MAY be a prompt-too-long: halve the
-                // conversation input and retry, at most
-                // [`MAX_SUMMARY_ATTEMPTS`] attempts in total (contract 027
-                // revision). Any other error surfaces immediately.
-                Err(CompactionError::SummaryFailed(ref message))
-                    if message.contains("HTTP 400") && attempt < MAX_SUMMARY_ATTEMPTS =>
+                // Typed prompt-too-long (contract 027 revision 2026-09-02):
+                // drop the oldest whole messages by the EXACT gap when the
+                // adapter parsed one, else the 20% fallback — at most
+                // [`MAX_SUMMARY_ATTEMPTS`] requests in total. Any other
+                // error surfaces immediately (no string guessing, no
+                // blind retry).
+                Err(ProviderError::PromptTooLong { used, limit })
+                    if attempt < MAX_SUMMARY_ATTEMPTS =>
                 {
-                    let halved = halve_conversation(&current);
-                    current = summarize_instruction(halved, None);
+                    drop_ptl_gap(&mut current, used, limit);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(map_provider_error(&e)),
             }
         }
     }
@@ -205,14 +216,35 @@ fn filter_summarizable(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// Halves a request's conversation side (everything except the trailing
-/// instruction message), keeping the NEWEST half.
-fn halve_conversation(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+/// Drops the OLDEST whole conversation messages from a summarize-instruction
+/// request so the estimated input shrinks by the typed PTL `gap`
+/// (`used - limit`); when either number is missing, the 20% fallback drops
+/// instead. The trailing instruction message and the newest conversation
+/// message always survive (claude-code's truncateHeadForPTLRetry shape:
+/// keep at least one group so there is something left to summarize).
+fn drop_ptl_gap(messages: &mut Vec<ChatMessage>, used: Option<u64>, limit: Option<u64>) {
     let conversation = messages.len().saturating_sub(1);
     if conversation <= 1 {
-        return messages.to_vec();
+        // Nothing droppable without losing the whole conversation — leave
+        // the request as-is; the attempt cap ends the loop.
+        return;
     }
-    messages[conversation - conversation / 2..].to_vec()
+    let gap = if let (Some(used), Some(limit)) = (used, limit) {
+        used.saturating_sub(limit)
+    } else {
+        let drop = ((conversation as f64) * PTL_FALLBACK_DROP_RATIO).floor() as usize;
+        messages.drain(..drop.max(1).min(conversation - 1));
+        return;
+    };
+    let mut removed = 0u64;
+    let mut drop_count = 0usize;
+    while drop_count < conversation - 1 && removed < gap {
+        removed += crate::compaction::estimate_tokens_messages(std::slice::from_ref(
+            &messages[drop_count],
+        ));
+        drop_count += 1;
+    }
+    messages.drain(..drop_count);
 }
 
 /// Appends the summary instruction (and optional operator instructions) as
@@ -237,7 +269,8 @@ pub fn summarize_instruction(
 
 /// Maps a provider error into the compaction error vocabulary without
 /// leaking credential-shaped fragments (the message is already the
-/// provider's redacted surface).
+/// provider's redacted surface). A typed [`ProviderError::PromptTooLong`]
+/// that survives the retry cap is surfaced in the same vocabulary.
 fn map_provider_error(error: &ProviderError) -> CompactionError {
     CompactionError::SummaryFailed(error.to_string())
 }

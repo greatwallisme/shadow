@@ -1833,13 +1833,15 @@ async fn test_llm_summary_output_capped() {
 }
 
 #[tokio::test]
-async fn test_llm_summary_halves_input_on_400_retry() {
-    // A conservative 400 halves the conversation input and retries, at most
-    // MAX_SUMMARY_ATTEMPTS attempts in total (contract 027 revision).
+async fn test_llm_summary_prompt_too_long_precise_retry() {
+    // A typed prompt-too-long drops the OLDEST whole conversation messages
+    // by the EXACT gap and retries, at most MAX_SUMMARY_ATTEMPTS requests
+    // in total (contract 027 revision 2026-09-02). The role structure
+    // stays intact — no flattening into a single user message.
     let provider = Arc::new(SummaryScriptedProvider::with_responses(vec![
-        vec![Err(ProviderError::Upstream {
-            status: 400,
-            message: "prompt is too long".to_owned(),
+        vec![Err(ProviderError::PromptTooLong {
+            used: Some(10_000),
+            limit: Some(9_000),
         })],
         SummaryScriptedProvider::answer("second attempt"),
     ]));
@@ -1858,14 +1860,30 @@ async fn test_llm_summary_halves_input_on_400_retry() {
         .expect("second attempt succeeds");
     assert_eq!(summary, "second attempt");
     let requests = provider.requested();
-    assert_eq!(requests.len(), 2, "one 400 then one retry");
+    assert_eq!(requests.len(), 2, "one PTL then one retry");
     let (first, _) = &requests[0];
     let (second, _) = &requests[1];
+    // The retry drops WHOLE oldest messages — never a flattened single-user
+    // shape (contract 027 修订: 摘要请求任何路径不拍平).
     assert!(
         second.len() < first.len(),
-        "retry input is halved: {} vs {}",
+        "retry drops oldest messages: {} vs {}",
         second.len(),
         first.len()
+    );
+    assert!(
+        second
+            .iter()
+            .all(|m| m.tool_calls.is_none() && m.tool_call_id.is_none()),
+        "retry keeps role-structured messages"
+    );
+    let last = second
+        .last()
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("");
+    assert!(
+        last.contains("REMINDER: Do NOT call any tools."),
+        "trailing instruction message survives the drop"
     );
 }
 
@@ -1891,9 +1909,9 @@ async fn test_llm_summary_ptl_retry_gives_up_after_max_attempts() {
     let provider = Arc::new(SummaryScriptedProvider::with_responses(
         (0..super::MAX_SUMMARY_ATTEMPTS)
             .map(|_| {
-                vec![Err(ProviderError::Upstream {
-                    status: 400,
-                    message: "prompt is too long".to_owned(),
+                vec![Err(ProviderError::PromptTooLong {
+                    used: None,
+                    limit: None,
                 })]
             })
             .collect(),
@@ -1913,6 +1931,108 @@ async fn test_llm_summary_ptl_retry_gives_up_after_max_attempts() {
         super::MAX_SUMMARY_ATTEMPTS,
         "attempts are bounded"
     );
+}
+
+#[tokio::test]
+async fn test_llm_summary_preserves_role_structure() {
+    // The pre-flight budget truncation drops the OLDEST WHOLE messages and
+    // keeps every survivor's role — the request never flattens into a
+    // single user message (contract 027 修订 2026-09-02; CC/codex both send
+    // the conversation with roles on every path).
+    let provider = std::sync::Arc::new(SummaryScriptedProvider::with_text("ok"));
+    // 26k window -> budget = 26k - 20k summary cap - 4k reserve = 2k tokens;
+    // 40 messages x ~51 tokens = ~2.04k just over it, so a FEW oldest
+    // messages drop and the rest survive with roles intact.
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 26_000);
+    let messages: Vec<ChatMessage> = (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                ChatMessage::text("user", format!("turn {i} {}", "word ".repeat(40)))
+            } else {
+                ChatMessage::text("assistant", format!("reply {i} {}", "word ".repeat(40)))
+            }
+        })
+        .collect();
+    generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("summary generates");
+    let requests = provider.requested();
+    let (sent, _) = &requests[0];
+    assert!(
+        sent.len() > 2,
+        "request keeps multiple role-structured messages, got {}",
+        sent.len()
+    );
+    // Every survivor keeps a conversation role; the only user message that
+    // carries the summary instruction is the LAST one.
+    let last = sent.last().and_then(|m| m.content.as_deref()).unwrap_or("");
+    assert!(last.contains("REMINDER: Do NOT call any tools."));
+    assert!(
+        sent[..sent.len() - 1]
+            .iter()
+            .all(|m| m.role == "user" || m.role == "assistant"),
+        "survivors keep conversation roles"
+    );
+    assert!(
+        !sent[..sent.len() - 1]
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|c| c.contains("REMINDER"))),
+        "no flattened single-user payload precedes the instruction"
+    );
+}
+
+#[tokio::test]
+async fn test_llm_summary_ptl_fallback_drops_twenty_percent() {
+    // A typed PTL error without parseable numbers falls back to dropping
+    // the oldest 20% (at least 1, never the newest survivor) — still typed,
+    // still bounded, never a blind halve (contract 027 修订 2026-09-02).
+    let provider = Arc::new(SummaryScriptedProvider::with_responses(vec![
+        vec![Err(ProviderError::PromptTooLong {
+            used: None,
+            limit: None,
+        })],
+        SummaryScriptedProvider::answer("recovered"),
+    ]));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages: Vec<ChatMessage> = (0..20)
+        .map(|i| ChatMessage::text("user", format!("turn {i}")))
+        .collect();
+    let summary = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect("fallback retry succeeds");
+    assert_eq!(summary, "recovered");
+    let requests = provider.requested();
+    let (first, _) = &requests[0];
+    let (second, _) = &requests[1];
+    // 20 conversation messages -> drop 4 (20%), the instruction rides along.
+    assert_eq!(first.len(), 21, "20 conversation + 1 instruction");
+    assert_eq!(second.len(), 17, "4 oldest dropped");
+}
+
+#[tokio::test]
+async fn test_llm_summary_non_ptl_error_surfaces_immediately() {
+    // Only the TYPED prompt-too-long retries; anything else — including a
+    // generic 400 — surfaces at once with no string guessing (contract 027
+    // 修订 2026-09-02).
+    let provider = Arc::new(SummaryScriptedProvider::with_responses(vec![vec![Err(
+        ProviderError::Upstream {
+            status: 400,
+            message: "field `model` is required".to_owned(),
+        },
+    )]]));
+    let generator =
+        super::LlmSummaryGenerator::new(Arc::clone(&provider) as Arc<dyn Provider>, 128_000);
+    let messages = vec![ChatMessage::text("user", "hello")];
+    let error = generator
+        .generate_with_instructions(&messages, SUMMARY_CAP_TOKENS, None)
+        .await
+        .expect_err("generic 400 surfaces");
+    assert!(matches!(error, CompactionError::SummaryFailed(_)));
+    assert_eq!(provider.requested().len(), 1, "no retry after generic 400");
 }
 
 #[tokio::test]

@@ -15,6 +15,13 @@ provider 请求 + 显式 `skip_cache_write`——shadow 的冻结 system 前缀�
 摘要请求无法复用前缀字节，故兑现该决策的反污染半边并如实记录取舍），
 并实现 session-memory 优先与微压缩（时间基 / cache_edits / API 层）。
 
+027 修订 2026-09-02（三家对照取证后，`doc/reference/compaction-mechanisms-comparison.md`）：
+摘要请求消息形态任何路径不拍平；摘要 prompt 以 claude-code `getCompactPrompt`
+全家族逐字采纳替换自造句；PTL 处置从保守折半升级为类型化精确丢头
+（provider 层产出 `PromptTooLong { used, limit }`，压缩层按 gap 精确计算丢量）；
+auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC/codex 逐字段
+取证后的差异修复，非行为重设计。
+
 ## 已定决策
 
 - 压缩是一等公民轮次：独立 `turn_id`，触发 `pre_compact` / `post_compact` hooks
@@ -35,14 +42,32 @@ provider 请求 + 显式 `skip_cache_write`——shadow 的冻结 system 前缀�
 - [027 修订 2026-09-01] `/compact [instructions]`：操作者焦点文本经
   `route_submit` → `compact_session(instructions)` → 摘要生成指令尾部的
   `Additional Instructions:` 块进入生成输入
-- PTL 处理（provider 无 prompt-too-long 分类）：请求前按
-  `context_window - 20k - 4k` 预算预截断（保新去旧）；`Upstream{400}` 保守
-  折半截头重试，至多 `MAX_SUMMARY_ATTEMPTS = 3` 次，耗尽即报错绝不静默
+- [027 修订 2026-09-02] 摘要请求消息形态：任何路径不拍平——请求 = keep-eligible
+  会话按原 role 逐条保留 + 尾部摘要指令 user 消息；请求前预算预截断改为
+  自最旧整条丢弃直至估算入预算（保新去旧、至少保留最新 1 条），废除
+  拍平单条 user 的旧形态（CC/codex 两家参考实现任何路径均不拍平，取证对照 F1）
+- [027 修订 2026-09-02] 摘要 prompt：claude-code `getCompactPrompt` 全家族逐字
+  采纳为 prompt/assets 资产 + `prompt/texts.rs` 单源常量（禁工具前言 +
+  9 段 BASE_COMPACT_PROMPT + `Additional Instructions:` 中位插入 + 禁工具尾注）；
+  自造三要点句废除。生成正文按 CC `formatCompactSummary` 同构后处理：
+  剥 `<analysis>` 草稿块、`<summary>` 块改写为 `Summary:` 标题后才进入重建
+- [027 修订 2026-09-02] PTL 精确处置（类型化）：`shadow-provider` 增
+  `ProviderError::PromptTooLong { used, limit }` 变体（分类归约 004，本合约消费）；
+  压缩层不再做错误字符串猜测。重试环：自最旧可摘要整条丢弃直至估算缩减
+  ≥ `used - limit`（保尾方向），gap 解析失败回退自最旧丢 20%；
+  上限 `MAX_SUMMARY_ATTEMPTS = 3` 不变，耗尽显式报错绝不静默（旧「折半」废除）
+- [027 修订 2026-09-02] auto 压缩连续失败熔断：连续
+  `MAX_AUTO_COMPACTION_FAILURES = 3` 次自动压缩失败后本会话停试 auto 触发
+  （零 provider 调用）；manual `/compact` 不受限；任一轮成功重置计数。
+  防 provider 持续故障时每回合一次废调用（CC
+  MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES=3 同参）
 - `/compact` 执行臂本地 spinner（无进度条——摘要是一次 LLM 请求无中间进度）：
   header 活动指示器点亮 `compacting {elapsed}`，完成后 timeline 折叠只剩
   `Compacted X → Y tokens` 一条 notice（claude-code 对齐，用户已定夺）
 - 压缩后缓存基线重置：`notifyCompaction` 等价物防误报破缓存
 - 反污染：一次性内部请求显式禁用缓存写（`skip_cache_write`）
+<!-- lint-ack: decision-coverage — skip_cache_write 的可观察行为由「摘要请求形态」「反污染」两场景双面钉死（请求显式携带该旗标且主缓存命名空间零污染），linter 未关联到反引号键属启发式失明 -->
+<!-- lint-ack: observable-decision-coverage — 同上，反污染行为已被两场景断言覆盖 -->
 - 压缩后文件状态保留：保留已读 / 已改文件清单（`file_state`），模型无需重新探测
 - 微压缩触发优先级：时间基最先并短路 → `cache_edits` → API 层
 
@@ -62,6 +87,11 @@ provider 请求 + 显式 `skip_cache_write`——shadow 的冻结 system 前缀�
 - 不丢失压缩前已读 / 已改文件清单
 - 不并发执行两个压缩轮而不互斥
 - 摘要请求失败时禁止静默吞错降级为截断摘要（必须显式报错）
+- [027 修订 2026-09-02] 摘要请求任何路径禁止把会话拍平为单条 user 消息
+- [027 修订 2026-09-02] 模型可见 prompt 字面量禁止内联在消费者旁
+  （一律入 prompt/assets + texts.rs 单源）
+- [027 修订 2026-09-02] 压缩层禁止解析 provider 错误字符串判 PTL
+  （一律消费 `ProviderError::PromptTooLong` 类型化变体）
 
 ## 完成条件
 
@@ -102,13 +132,85 @@ provider 请求 + 显式 `skip_cache_write`——shadow 的冻结 system 前缀�
   当 LLM 摘要生成器发起一次性请求
   那么 请求显式 `skip_cache_write`，尾部指令携带摘要指令与焦点文本
 
-场景: 400 折半重试有界（027 修订）
+场景: 摘要请求不拍平（027 修订 2026-09-02）
   测试:
-    过滤: test_llm_summary_halves_input_on_400_retry
+    过滤: test_llm_summary_preserves_role_structure
     层级: 单元
-  假设 摘要请求遇保守 400
-  当 折半输入重试
-  那么 重试输入减半且总次数不超过 `MAX_SUMMARY_ATTEMPTS`
+  假设 可摘要会话含 user 与 assistant 交替多条
+  当 预算预截断或直接构建摘要请求
+  那么 请求保留原 role 逐条消息、尾部摘要指令、无任何拍平单条 user 形态
+
+场景: 摘要 prompt 资产逐字形态（027 修订 2026-09-02）
+  测试:
+    过滤: test_compact_summary_prompt_asset_shape
+    层级: 单元
+  假设 prompt/assets 的摘要 prompt 资产
+  当 构建 `getCompactPrompt` 等价物（含与不含操作者指令两形态）
+  那么 含禁工具前言与尾注、9 段结构头、指令中位插入；生产常量与资产逐字一致
+
+场景: 摘要正文后处理（027 修订 2026-09-02）
+  测试:
+    过滤: test_compaction_summary_strips_analysis_and_formats
+    层级: 单元
+  假设 生成正文含 `<analysis>` 草稿块与 `<summary>` 结构块
+  当 正文进入重建
+  那么 analysis 块剥离、summary 块改写为 `Summary:` 标题形态
+
+场景: PTL 精确丢头有界重试（027 修订 2026-09-02）
+  测试:
+    过滤: test_llm_summary_prompt_too_long_precise_retry
+    层级: 单元
+  假设 摘要请求遇类型化 `PromptTooLong { used, limit }`
+  当 精确计算丢量自最旧整条丢弃重试
+  那么 丢弃量覆盖 gap、保留尾部消息、总次数不超过 `MAX_SUMMARY_ATTEMPTS`
+
+场景: PTL gap 解析失败回退丢 20%（027 修订 2026-09-02）
+  测试:
+    过滤: test_llm_summary_ptl_fallback_drops_twenty_percent
+    层级: 单元
+  假设 类型化错误缺 used 或 limit 字段
+  当 进入重试
+  那么 自最旧丢弃 20% 可摘要消息且至少 1 条、不超过总数减 1
+
+场景: PTL 非类型化 400 不再折半（027 修订 2026-09-02）
+<!-- lint-ack: verification-metadata-suggestion — mock provider 单测无真实外部 I/O，「400」字样触发启发式误报（004/021 同例） -->
+  测试: test_llm_summary_non_ptl_error_surfaces_immediately
+  层级: 单元
+  假设 摘要请求遇非 PTL 错误（如 401 / 429 / 网络错误）
+  当 处理
+  那么 立即上抛不重试不折半
+
+场景: auto 压缩连续失败熔断（027 修订 2026-09-02）
+  测试:
+    过滤: test_auto_compact_circuit_breaker_after_consecutive_failures
+    层级: 单元
+  假设 auto 触发的压缩轮连续失败达 `MAX_AUTO_COMPACTION_FAILURES`
+  当 下一回合达到阈值
+  那么 不发起 provider 调用直接跳过且回合正常继续
+
+场景: 熔断后 manual /compact 不受限（027 修订 2026-09-02）
+  测试:
+    过滤: test_manual_compact_not_gated_by_auto_breaker
+    层级: 单元
+  假设 熔断已开
+  当 操作者手动 `/compact`
+  那么 压缩轮照常执行
+
+场景: 任一轮成功重置熔断计数（027 修订 2026-09-02）
+  测试:
+    过滤: test_auto_compact_breaker_resets_on_success
+    层级: 单元
+  假设 熔断计数已有累计失败
+  当 一轮 auto 压缩成功
+  那么 计数归零且后续失败须重新累计
+
+场景: 摘要正文落盘（027 修订）
+  测试:
+    过滤: test_auto_compaction_trigger
+    层级: 单元
+  假设 全量压缩完成
+  当 构造 Compaction 事件
+  那么 事件携带摘要正文且正文可逆重建摘要消息
 
 场景: 摘要正文落盘（027 修订）
   测试:
