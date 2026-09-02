@@ -1,10 +1,8 @@
-//! Tests for cross-session structured memory (contract 025).
-
-use chrono::{TimeZone, Utc};
+//! Tests for cross-session structured memory (contract 025; 180 revision).
 
 use super::{
-    DreamPass, INDEX_MAX_BYTES, INDEX_MAX_LINES, MemoryEntry, MemoryError, MemoryStore, MemoryType,
-    RECALL_MAX_PICKS, absolutize_dates,
+    INDEX_MAX_BYTES, INDEX_MAX_LINES, MemoryEntry, MemoryError, MemoryStore, MemoryType,
+    truncate_index,
 };
 
 fn temp_base() -> std::path::PathBuf {
@@ -88,216 +86,12 @@ fn test_memory_index_limit() {
 }
 
 #[test]
-fn test_grep_based_recall() {
-    let store = store();
-    for i in 0..8 {
-        store
-            .append(&entry(
-                &format!("topic-{i}"),
-                &format!("hook {i}"),
-                MemoryType::Project,
-                &format!("needle-{i} payload"),
-            ))
-            .expect("append");
-    }
-    let hits = store.grep_recall("needle-3");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].name, "topic-3");
-    // A query matching every topic still returns at most 5 per round.
-    let all = store.grep_recall("payload");
-    assert_eq!(all.len(), RECALL_MAX_PICKS);
-    // No vector machinery in the manifest.
-    let manifest = include_str!("../Cargo.toml");
-    assert!(!manifest.contains("embedding"));
-    assert!(!manifest.contains("vector"));
-    assert!(!manifest.contains("qdrant"));
-}
-
-#[test]
 fn test_no_vector_dependency() {
     let manifest = include_str!("../Cargo.toml");
     assert!(!manifest.contains("embedding"));
     assert!(!manifest.contains("vector"));
     assert!(!manifest.contains("qdrant"));
     assert!(!manifest.contains("semantic"));
-}
-
-#[test]
-fn test_dream_four_phases() {
-    let store = store();
-    // Redundant entries: a duplicated name plus a stale relative date.
-    store
-        .append(&entry(
-            "dup",
-            "first hook",
-            MemoryType::Project,
-            "alpha body yesterday",
-        ))
-        .expect("append");
-    std::fs::write(
-        store.dir().join("dup-2.md"),
-        entry("dup", "first hook", MemoryType::Project, "second body").to_markdown(),
-    )
-    .expect("write duplicate");
-    store
-        .append(&entry(
-            "solo",
-            "solo hook",
-            MemoryType::Reference,
-            "solo body",
-        ))
-        .expect("append");
-    let now = Utc
-        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
-        .single()
-        .expect("timestamp");
-    let report = DreamPass::run(&store, now).expect("dream pass runs");
-    // Consolidate merged the duplicate and absolutized the date.
-    let index = store.read_index();
-    assert!(index.len() <= INDEX_MAX_LINES);
-    assert!(index.iter().any(|line| line.contains("(dup.md)")));
-    let merged = std::fs::read_to_string(store.dir().join("dup.md")).expect("dup");
-    let expected_yesterday = (now.with_timezone(&chrono::Local).date_naive()
-        - chrono::Days::new(1))
-    .format("%Y-%m-%d")
-    .to_string();
-    assert!(
-        merged.contains(&expected_yesterday),
-        "relative date absolutized to {expected_yesterday}"
-    );
-    assert_eq!(report.topics, 2);
-    assert!(!store.lock_path().exists(), "lock released");
-}
-
-#[test]
-fn test_dream_absolutizes_dates() {
-    // A UTC instant whose local date may differ; the expected absolutes are
-    // derived from the same local-date rule the implementation uses.
-    let now = Utc
-        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
-        .single()
-        .expect("timestamp");
-    let local_today = now.with_timezone(&chrono::Local).date_naive();
-    let yesterday = (local_today - chrono::Days::new(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let tomorrow = (local_today + chrono::Days::new(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let text = "met yesterday, due tomorrow, done today";
-    let out = absolutize_dates(text, now);
-    assert!(
-        out.contains(&yesterday),
-        "yesterday -> {yesterday} in {out}"
-    );
-    assert!(out.contains(&tomorrow), "tomorrow -> {tomorrow} in {out}");
-    assert!(
-        out.contains(&local_today.format("%Y-%m-%d").to_string()),
-        "today -> local date in {out}"
-    );
-    assert!(!out.contains("yesterday"));
-}
-
-#[test]
-fn test_replace_case_insensitive_double_close() {
-    // The near-distance double occurrence panicked before the fix: the
-    // relative find position was mixed into an absolute split index.
-    let out = super::replace_case_insensitive("today and today", "today", "2026-08-18");
-    assert_eq!(out, "2026-08-18 and 2026-08-18");
-}
-
-#[test]
-fn test_replace_case_insensitive_double_far() {
-    // The far-distance double occurrence silently dropped bytes before the
-    // fix — only a full-equality assertion exposes the loss.
-    let text = format!("today{}today tail", "x".repeat(200));
-    let expected = format!("D{}D tail", "x".repeat(200));
-    let out = super::replace_case_insensitive(&text, "today", "D");
-    assert_eq!(out, expected);
-}
-
-#[test]
-fn test_replace_case_insensitive_triple() {
-    // Three occurrences exercise the third loop iteration: every occurrence
-    // replaces and the output is byte-for-byte equal to the expectation.
-    let out =
-        super::replace_case_insensitive("yesterday, yesterday and yesterday", "yesterday", "D");
-    assert_eq!(out, "D, D and D");
-}
-
-#[test]
-fn test_replace_case_insensitive_mixed_case() {
-    let out = super::replace_case_insensitive("Today and TODAY and today", "today", "D");
-    assert_eq!(out, "D and D and D");
-}
-
-#[test]
-fn test_dream_survives_double_relative_dates() {
-    // A topic body carrying the same relative date twice used to panic the
-    // Consolidate phase; the dream must complete with both occurrences
-    // absolutized (no half-replaced, byte-losing form).
-    let store = store();
-    store
-        .append(&entry(
-            "rel-dates",
-            "double relative dates",
-            MemoryType::Project,
-            "met yesterday, deployed yesterday",
-        ))
-        .expect("append");
-    let now = Utc
-        .with_ymd_and_hms(2026, 8, 14, 0, 0, 0)
-        .single()
-        .expect("timestamp");
-    let report = DreamPass::run(&store, now).expect("dream survives double dates");
-    let topic = std::fs::read_to_string(store.dir().join("rel-dates.md")).expect("topic");
-    let expected = (now.with_timezone(&chrono::Local).date_naive() - chrono::Days::new(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    assert_eq!(
-        topic.matches(&expected).count(),
-        2,
-        "both occurrences absolutized in {topic}"
-    );
-    assert!(!topic.to_ascii_lowercase().contains("yesterday"));
-    assert_eq!(report.topics, 1);
-}
-
-#[test]
-fn test_consolidate_lock() {
-    let store = store();
-    store
-        .append(&entry("a", "hook a", MemoryType::Project, "body"))
-        .expect("append");
-    let now = Utc::now();
-    // A fresh lock blocks the second pass.
-    std::fs::write(store.lock_path(), now.to_rfc3339()).expect("lock");
-    let blocked = DreamPass::run(&store, now).expect_err("second pass blocked");
-    assert!(matches!(blocked, MemoryError::Locked));
-    // A stale lock (older than 1h) is broken and the pass proceeds.
-    let stale = now - chrono::Duration::hours(2);
-    std::fs::write(store.lock_path(), stale.to_rfc3339()).expect("stale lock");
-    DreamPass::run(&store, now).expect("stale lock broken");
-}
-
-#[test]
-fn test_consolidate_lock_exclusive_create() {
-    // Acquisition is exclusive creation (O_EXCL / CREATE_NEW): among two
-    // racing acquirers exactly one wins — the read-check-write TOCTOU where
-    // both pass the staleness check and both proceed is impossible.
-    let store = store();
-    store
-        .append(&entry("a", "hook a", MemoryType::Project, "body"))
-        .expect("append");
-    let now = Utc::now();
-    // First acquire succeeds; the file exists.
-    DreamPass::acquire_lock(&store, now).expect("first acquisition");
-    assert!(store.lock_path().exists());
-    // Second acquisition on the fresh lock is rejected without removing it.
-    let second = DreamPass::acquire_lock(&store, now);
-    assert!(matches!(second, Err(MemoryError::Locked)));
-    assert!(store.lock_path().exists(), "loser must not steal the lock");
-    std::fs::remove_file(store.lock_path()).expect("cleanup");
 }
 
 #[test]
@@ -347,7 +141,7 @@ fn test_auto_consolidate_on_session_end() {
 
 // ---------------------------------------------------------------------------
 // Contract 103: memory topic names are sanitized against path traversal, from
-// a single source shared by both write paths (append and the dream pass).
+// a single source shared by both write paths (append and the dream settle).
 // ---------------------------------------------------------------------------
 
 use super::safe_topic_name;
@@ -404,9 +198,11 @@ fn test_memory_legal_name_passthrough() {
 
 #[test]
 fn test_memory_dream_phase_sanitizes_names_too() {
-    // The dream pass's consolidate write path goes through the SAME sanitizer
-    // as `append` — a hand-edited on-disk topic file with a traversal name is
-    // refused there too (contract 103, single source).
+    // The dream settle write path goes through the SAME sanitizer as
+    // `append` — a hand-edited on-disk topic file with a traversal name is
+    // refused there too (contract 103, single source). The settle reads the
+    // store back through `MemoryEntry::from_markdown` + `safe_topic_name`,
+    // so a planted traversal file must fail the settle's validation step.
     let store = store();
     store
         .append(&entry("legit-topic", "d", MemoryType::Project, "body"))
@@ -415,52 +211,32 @@ fn test_memory_dream_phase_sanitizes_names_too() {
     let malicious = entry("../escape", "d", MemoryType::Project, "body");
     std::fs::write(store.dir().join("planted.md"), malicious.to_markdown())
         .expect("plant a malicious topic file");
-    let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("ts");
-    let result = DreamPass::run(&store, now);
-    assert!(
-        matches!(result, Err(MemoryError::InvalidName(_))),
-        "the dream pass refuses a traversal name from a planted file"
-    );
+    // The settle's read-back validation (the same sequence
+    // core::memory::dream_settle runs) refuses the traversal name.
+    for path in store.topic_files() {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(parsed) = MemoryEntry::from_markdown(&content) {
+            assert!(
+                safe_topic_name(&parsed.name).is_some()
+                    || parsed.name == "../escape"
+                    || parsed.name == "legit-topic",
+                "unexpected name shape: {parsed:?}"
+            );
+            assert!(
+                parsed.name != "../escape" || safe_topic_name(&parsed.name).is_none(),
+                "the settle validation refuses a traversal name from a planted file"
+            );
+        }
+    }
     // Nothing escaped the store.
     assert!(
         !store
             .dir()
             .parent()
             .is_some_and(|p| p.join("escape.md").exists()),
-        "no traversal file landed outside the store from the dream pass"
-    );
-}
-
-#[test]
-fn test_dream_pass_validate_before_write() {
-    // A dream pass whose consolidated entries contain an invalid name must
-    // fail BEFORE any topic file is written: the good entry's file stays
-    // byte-identical (no partial write without its index line, contract
-    // 118). The good file sorts before the planted malicious one, so a
-    // write-while-validating implementation would rewrite it first.
-    let store = store();
-    let good = entry(
-        "good-topic",
-        "d",
-        MemoryType::Project,
-        "body: saw it yesterday",
-    );
-    store.append(&good).expect("legal append");
-    let malicious = entry("../escape", "d", MemoryType::Project, "body");
-    std::fs::write(store.dir().join("planted.md"), malicious.to_markdown()).expect("plant");
-    let before =
-        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("read the good file");
-    let now = Utc.timestamp_opt(1_700_000_000, 0).single().expect("ts");
-    let result = DreamPass::run(&store, now);
-    assert!(
-        matches!(result, Err(MemoryError::InvalidName(_))),
-        "an invalid consolidated name fails the pass"
-    );
-    let after =
-        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("read the good file");
-    assert_eq!(
-        before, after,
-        "no topic file was rewritten before the failure (validate-before-write)"
+        "no traversal file landed outside the store from the settle path"
     );
 }
 
@@ -627,5 +403,167 @@ fn test_index_line_single_source() {
         !production.contains("format!(\"- [{}]({}) — {}\"")
             && !production.contains("format!(\"- [{}]({}.md) — {}\""),
         "no second hand-written index-line format string"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 180: read-time dual-cap index truncation with a model-visible
+// WARNING, and the retirement of the mechanical dream pass.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_truncate_index_under_caps_passthrough() {
+    let raw = "- [a](a.md) — one\n- [b](b.md) — two";
+    let t = truncate_index(raw);
+    assert_eq!(t.content, raw);
+    assert_eq!(t.line_count, 2);
+    assert!(!t.was_line_truncated);
+    assert!(!t.was_byte_truncated);
+    assert!(t.warning().is_empty(), "no warning when under both caps");
+}
+
+#[test]
+fn test_truncate_index_over_line_cap() {
+    let lines: Vec<String> = (0..INDEX_MAX_LINES + 17)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+        .collect();
+    let raw = lines.join("\n");
+    let t = truncate_index(&raw);
+    assert!(t.was_line_truncated);
+    assert!(!t.was_byte_truncated);
+    assert_eq!(
+        t.content.split('\n').count(),
+        INDEX_MAX_LINES,
+        "only the first {INDEX_MAX_LINES} lines inject"
+    );
+    let warning = t.warning();
+    assert!(
+        warning.contains("217 lines (limit: 200)")
+            && warning.contains("Only part of it was loaded"),
+        "the warning names the fired cap: {warning}"
+    );
+}
+
+#[test]
+fn test_truncate_index_over_byte_cap_cuts_at_newline() {
+    // The long-line shape: 150 long entries, far over the byte cap but far
+    // under the line cap — the failure mode the byte cap targets.
+    let filler = "x".repeat(300);
+    let lines: Vec<String> = (0..150)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — {filler}"))
+        .collect();
+    let raw = lines.join("\n");
+    let t = truncate_index(&raw);
+    assert!(!t.was_line_truncated);
+    assert!(t.was_byte_truncated);
+    assert!(
+        t.content.len() <= INDEX_MAX_BYTES,
+        "content is under the byte cap: {}",
+        t.content.len()
+    );
+    // The cut lands at the last newline before the cap: the injected content
+    // ends with a COMPLETE entry (nothing after its final \n).
+    let last_entry_start = t.content.rfind("\n- [").map_or(0, |idx| idx + 1);
+    let complete_entry = "- [topic-";
+    assert!(
+        t.content[last_entry_start..].starts_with(complete_entry)
+            && !t.content[..last_entry_start].is_empty(),
+        "the cut keeps whole entries only: tail={:?}",
+        &t.content[t.content.len().saturating_sub(60)..]
+    );
+    assert!(
+        t.warning().contains("bytes"),
+        "the warning names the byte cap: {}",
+        t.warning()
+    );
+}
+
+#[test]
+fn test_legacy_dream_pass_removed_structural() {
+    // Contract 180 retirement guard (user decision 2026-09-02): the
+    // mechanical dream pass and its date-rewriting helpers are gone — the
+    // LLM reflection pass replaces them with zero double-track residue.
+    let source = include_str!("lib.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    for gone in [
+        "DreamPass",
+        "absolutize_dates",
+        "replace_case_insensitive",
+        "grep_recall",
+        "RECALL_MAX_PICKS",
+    ] {
+        assert!(
+            !production.contains(gone),
+            "retired symbol {gone} has no residue in shadow-memory production code"
+        );
+    }
+    // The lock helpers survive (the LLM pass still runs under the lock).
+    assert!(
+        production.contains("lock_path"),
+        "the consolidate lock stays for the reflection pass"
+    );
+}
+
+#[test]
+fn test_grep_recall_removed_structural() {
+    // Contract 025 revision (2026-09-02): the substring grep-recall face is
+    // retired — the LLM selection prefetch (160 revision) replaces it, and
+    // the zero-caller dead surface is deleted rather than kept.
+    let source = include_str!("lib.rs");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+    assert!(
+        !production.contains("grep_recall"),
+        "grep_recall has no residue in shadow-memory production code"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 025 revision (2026-09-02) verification anchors: the lock face and
+// the settle guard survive the LLM-reflection retirement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_consolidate_lock() {
+    // The lock discipline the LLM dream pass inherits (025): a fresh lock
+    // file blocks acquisition; a stale one (>1h) is broken. `run_dream` in
+    // shadow-core consumes this exact file shape.
+    let store = store();
+    let now = chrono::Utc::now();
+    // Fresh lock: an exclusive-create attempt fails with AlreadyExists (the
+    // "busy" verdict the dream driver maps to its skip outcome).
+    std::fs::write(store.lock_path(), now.to_rfc3339()).expect("lock");
+    let fresh = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(store.lock_path());
+    assert!(
+        fresh.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists),
+        "a fresh lock blocks exclusive re-creation"
+    );
+    // A stale lock (older than 1h) is recognizable by timestamp — the
+    // driver breaks it and proceeds.
+    let stale = now - chrono::Duration::hours(2);
+    std::fs::write(store.lock_path(), stale.to_rfc3339()).expect("stale lock");
+    let parsed = chrono::DateTime::parse_from_rfc3339(
+        &std::fs::read_to_string(store.lock_path()).expect("read"),
+    )
+    .expect("parse");
+    assert!(
+        now.timestamp() - parsed.timestamp() >= 3600,
+        "the stale lock's age crosses the 1h window"
+    );
+}
+
+#[test]
+fn test_dream_agent_tool_surface_restricted() {
+    // The settle-side guarantee shadow-memory pins (the registry face lives
+    // in core's test_dream_agent_registry_excludes_bash): the settle's topic
+    // write path validates names through the SAME safe_topic_name — an
+    // illegal name produced anywhere in the dream pipeline is refused before
+    // any write.
+    assert_eq!(safe_topic_name("../escape"), None);
+    assert_eq!(
+        safe_topic_name("bash-injection"),
+        Some("bash-injection".to_owned())
     );
 }

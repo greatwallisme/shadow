@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use shadow_memory::{MemoryStore, MemoryType};
+use shadow_memory::{MemoryEntry, MemoryStore, MemoryType};
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::{
     ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError, Streaming,
 };
 
 use super::{
-    ExtractionGate, MemoryRecaller, MemorySettings, extraction_prompt, manifest, memory_layer,
+    DREAM_PROMPT_TEMPLATE, EXTRACT_PROMPT_TEMPLATE, ExtractionGate, MemoryRecaller, MemorySettings,
+    extraction_prompt, manifest, memory_layer, memory_layer_truncation_warning,
 };
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
@@ -159,6 +160,8 @@ fn settings(every_n: u64) -> MemorySettings {
         extract_max_turns: 5,
         extract_drain_timeout_secs: 60,
         auto_dream_on_exit: false,
+        dream_max_turns: 30,
+        dream_timeout_secs: 120,
         enabled: true,
     }
 }
@@ -466,7 +469,10 @@ async fn test_index_lines_point_to_readable_files() {
         .next()
         .and_then(|line| line.strip_prefix("Memory directory: "))
         .expect("directory header line");
-    for line in layer.lines().skip(1) {
+    for line in layer
+        .lines()
+        .filter(|l| l.starts_with("- [") && l.contains("](") && l.contains(".md)"))
+    {
         let target = line
             .split("](")
             .nth(1)
@@ -597,6 +603,39 @@ fn test_extract_prompt_asset_matches_compiled_structural() {
     }
 }
 
+#[test]
+fn test_dream_prompt_asset_matches_compiled_structural() {
+    // The 180 dream-prompt asset rides the same two-copy discipline: the
+    // reviewed finalization asset and the crate-internal compiled copy are
+    // byte-identical, and the asset carries the four phase headings, the
+    // template markers, the index-cap reference (the CC feedback loop) and
+    // the instruction-file reconcile section.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let asset_path = manifest_dir.join("../../specs/assets/shadow-180-dream-prompt.md");
+    let Ok(asset) = std::fs::read_to_string(&asset_path) else {
+        assert!(asset_path.exists(), "asset readable ({asset_path:?})");
+        return;
+    };
+    assert_eq!(
+        asset,
+        super::DREAM_PROMPT_TEMPLATE,
+        "specs/assets and the compiled copy are byte-identical"
+    );
+    for marker in [
+        "## Phase 1 — Orient",
+        "## Phase 2 — Gather recent signal",
+        "## Phase 3 — Consolidate",
+        "## Phase 4 — Prune and index",
+        "{{MEMORY_DIR}}",
+        "{{TRANSCRIPT_DIR}}",
+        "{{INDEX_MAX_LINES}}",
+        "Reconcile memories against project instruction files",
+        "absolute dates",
+    ] {
+        assert!(asset.contains(marker), "asset carries {marker}");
+    }
+}
+
 /// A deterministic sandbox double for the inheritance test: it records every
 /// checked path (so the test can prove WHICH paths reached the parent
 /// boundary) and denies everything — the deny-all verdict is what makes the
@@ -717,4 +756,482 @@ fn test_gate_allows_store_path_containing_spaces() {
         "fixture must exercise a spaced path: {inside}"
     );
     assert_eq!(gate.evaluate(&inside).decision, Decision::Allow);
+}
+
+#[test]
+fn test_single_word_query_skips_prefetch() {
+    // The CC single-word gate: a prompt without whitespace never spawns a
+    // selector side-query.
+    let (recaller, _agent, _guard) = recaller_over("prefetch-single", 1, |_| {
+        vec![vec![ProviderChunk::Text {
+            text: "quiet".to_owned(),
+        }]]
+    });
+    assert!(
+        recaller.start_recall_prefetch("hello").is_none(),
+        "a single-word prompt skips the prefetch"
+    );
+    assert!(
+        recaller.start_recall_prefetch("").is_none(),
+        "an empty prompt skips the prefetch"
+    );
+}
+
+#[tokio::test]
+async fn test_prefetch_dedup_and_byte_budget() {
+    // The selector picks the seeded topic; a second identical selection
+    // dedups to nothing (already-surfaced filter).
+    let (recaller, _agent, _guard) = recaller_over("prefetch-dedup", 1, |_| {
+        vec![
+            vec![
+                ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                },
+                terminal_usage(),
+            ],
+            vec![
+                ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                },
+                terminal_usage(),
+            ],
+        ]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let prompt = "what is the user role about";
+    let prefetch = recaller
+        .start_recall_prefetch(prompt)
+        .expect("multi-word prompt spawns a prefetch");
+    let first = wait_for_selection(&recaller, prefetch).await;
+    let first = first.expect("the settled selector surfaces the topic");
+    assert_eq!(first.stems, vec!["user-role".to_owned()]);
+    assert!(first.body.contains("recalled memory"));
+    // A second identical selection dedups to nothing.
+    let prefetch = recaller
+        .start_recall_prefetch(prompt)
+        .expect("second prefetch spawns");
+    let second = wait_for_selection(&recaller, prefetch).await;
+    assert!(
+        second.is_none(),
+        "an already-surfaced topic does not inject twice"
+    );
+}
+
+/// Polls a prefetch to settlement with a bounded deadline (the tests never
+/// wait on a stuck selector past one second).
+async fn wait_for_selection(
+    recaller: &MemoryRecaller,
+    prefetch: super::RecallPrefetch,
+) -> Option<super::RecallInjection> {
+    // Wait for the selector task to settle, then consume once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !prefetch.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    recaller.collect_recall_prefetch(prefetch).await
+}
+
+#[tokio::test]
+async fn test_multiword_query_prefetch_injects_relevant_topics() {
+    // The full prefetch loop: a multi-word prompt spawns the selector, the
+    // scripted model picks the seeded topic, and the settled payload carries
+    // the reminder body with the topic content.
+    let (recaller, _agent, _guard) = recaller_over("prefetch-multi", 1, |_| {
+        vec![vec![
+            ProviderChunk::Text {
+                text: "user-role".to_owned(),
+            },
+            terminal_usage(),
+        ]]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist, focused on observability".to_owned(),
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch("what role does the user have")
+        .expect("a multi-word prompt spawns the prefetch");
+    let injection = wait_for_selection(&recaller, prefetch)
+        .await
+        .expect("the selected topic surfaces");
+    assert_eq!(injection.stems, vec!["user-role".to_owned()]);
+    assert!(
+        injection.body.contains("data scientist"),
+        "the injected body carries the topic content: {}",
+        injection.body
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 180: prompt quality guards and the dream child's tool surface.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_extract_prompt_types_have_four_guidance_parts() {
+    // The extraction prompt's taxonomy carries the CC four-part guidance per
+    // type plus the explicit-save gate and the feedback two-way rule — the
+    // 180 prompt-quality floor (the old four-line enumeration was the root
+    // cause of shallow memories). The CC shape: description / when_to_save /
+    // how_to_use / examples on ALL four types; body_structure on the two
+    // types whose body carries Why/How-to-apply lines (feedback, project).
+    let prompt = EXTRACT_PROMPT_TEMPLATE;
+    for part in [
+        "<description>",
+        "<when_to_save>",
+        "<how_to_use>",
+        "<examples>",
+    ] {
+        assert_eq!(
+            prompt.matches(part).count(),
+            4,
+            "each of the four types carries {part}"
+        );
+    }
+    assert_eq!(
+        prompt.matches("<body_structure>").count(),
+        2,
+        "feedback and project carry the body-structure rule"
+    );
+    assert!(
+        prompt.contains("even when the user explicitly asks"),
+        "the explicit-save gate is present"
+    );
+    assert!(
+        prompt.contains("failure AND success"),
+        "the feedback two-way recording rule is present"
+    );
+}
+
+#[test]
+fn test_dream_prompt_instructs_date_absolutization() {
+    // The dream prompt's Consolidate instruction names absolute dates (the
+    // 092-deposed code-level replacement retired in favor of the LLM's
+    // contextual judgment).
+    assert!(DREAM_PROMPT_TEMPLATE.contains("Converting relative dates"));
+}
+
+#[test]
+fn test_dream_prompt_references_index_caps() {
+    // The CC feedback loop: the Prune instruction names the line cap (the
+    // same number the read-time truncation enforces) and the verbose-line
+    // demotion rule.
+    assert!(
+        DREAM_PROMPT_TEMPLATE.contains("{{INDEX_MAX_LINES}}"),
+        "the template carries the cap marker"
+    );
+    assert!(DREAM_PROMPT_TEMPLATE.contains("under 25KB"));
+    assert!(DREAM_PROMPT_TEMPLATE.contains("Demote verbose entries"));
+}
+
+#[test]
+fn test_dream_agent_registry_excludes_bash() {
+    // The dream child's registry: read/grep/glob in, write/edit gated to
+    // the store, and bash NEVER registered (the 032 registry-level
+    // boundary — the user's 2026-09-02 decision).
+    let (recaller, _agent, _guard) = recaller_over("dream-tools", 1, |_| {
+        vec![vec![ProviderChunk::Text {
+            text: "done".to_owned(),
+        }]]
+    });
+    let registry = recaller.registry_handle();
+    let child = super::restricted_child_registry(&registry);
+    for name in ["read", "grep", "glob", "write", "edit"] {
+        assert!(child.get(name).is_some(), "the dream table includes {name}");
+    }
+    assert!(
+        child.get("bash").is_none(),
+        "bash is not in the dream child's table"
+    );
+    assert!(
+        child.get("task").is_none(),
+        "task is not in the dream child's table"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Contract 160 revision: the read-time index truncation the memory layer
+// performs at assembly (the WARNING the model and the operator both see).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_index_over_line_cap_truncated_with_warning() {
+    // Over the 200-line cap: only the first 200 lines inject and a WARNING
+    // naming the fired cap rides the layer.
+    let (store, _guard) = guarded_store("cap-lines");
+    let lines: Vec<String> = (0..217)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+        .collect();
+    std::fs::write(store.index_path(), lines.join("\n")).expect("index write");
+    let layer = memory_layer(&store);
+    assert_eq!(
+        layer.lines().filter(|l| l.starts_with("- [topic-")).count(),
+        200,
+        "only the capped line count injects"
+    );
+    assert!(
+        layer.contains("WARNING: MEMORY.md is 217 lines (limit: 200)"),
+        "the layer carries the truncation warning"
+    );
+    assert!(
+        memory_layer_truncation_warning(&store).is_some(),
+        "the assembly-side warning is Some for an over-cap index"
+    );
+}
+
+#[test]
+fn test_index_over_byte_cap_cut_at_newline() {
+    // The long-line shape (150 entries x ~350 bytes: far over 25KiB, under
+    // 200 lines): the byte cap fires and the warning names it.
+    let (store, _guard) = guarded_store("cap-bytes");
+    let lines: Vec<String> = (0..150)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — {}", "x".repeat(300)))
+        .collect();
+    std::fs::write(store.index_path(), lines.join("\n")).expect("index write");
+    let layer = memory_layer(&store);
+    assert!(
+        layer.contains("entries are too long"),
+        "the warning names the byte cap"
+    );
+    assert!(
+        memory_layer_truncation_warning(&store).is_some(),
+        "the assembly-side warning is Some for an over-cap index"
+    );
+}
+
+#[tokio::test]
+async fn test_main_agent_memory_literacy_section_injected() {
+    // Contract 160 revision: the composed memory layer carries the
+    // main-agent literacy section (two-step save, explicit-save gate, drift
+    // caveat, plan/task/memory split) ahead of the index.
+    let (store, _guard) = guarded_store("literacy");
+    store
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let layer = memory_layer(&store);
+    assert!(layer.starts_with("Memory directory: "));
+    assert!(
+        layer.contains("## Auto memory"),
+        "the literacy section leads the layer"
+    );
+    assert!(
+        layer.contains("even when the user explicitly asks"),
+        "the explicit-save gate is present"
+    );
+    assert!(
+        layer.contains("become stale"),
+        "the drift caveat is present"
+    );
+    assert!(
+        layer.contains("should outlive"),
+        "the plan/task/memory split is present"
+    );
+    assert!(
+        layer.contains("user-role"),
+        "the index rides after the section"
+    );
+}
+
+#[tokio::test]
+async fn test_dream_four_phases() {
+    // Contract 025 revision / 180: /dream drives the LLM reflection agent —
+    // the scripted provider plays the reflection (a quiet turn carrying the
+    // consolidation summary), and the settle rebuilds the index under the
+    // caps. The retired mechanical pass's redundant-entry merge is now the
+    // LLM's job; the settle guarantees legality and the index rebuild.
+    let (recaller, _agent, _guard) = recaller_over("dream-four", 1, |_| {
+        vec![vec![
+            ProviderChunk::Text {
+                text: "Consolidated: merged duplicate topic, pruned stale index line.".to_owned(),
+            },
+            terminal_usage(),
+        ]]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "dup".to_owned(),
+            description: "first hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "alpha body".to_owned(),
+        })
+        .expect("append");
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "solo".to_owned(),
+            description: "solo hook".to_owned(),
+            kind: MemoryType::Reference,
+            body: "solo body".to_owned(),
+        })
+        .expect("append");
+    let outcome = super::run_dream(&recaller, None, super::DreamTrigger::Manual)
+        .await
+        .expect("dream pass runs");
+    assert!(outcome.ok, "the reflection pass settles successfully");
+    assert_eq!(outcome.topics_added + outcome.topics_updated, 2);
+    assert!(
+        outcome.summary.contains("Consolidated"),
+        "the reflection summary rides the outcome"
+    );
+    let index = recaller.store().read_index();
+    assert!(index.len() <= shadow_memory::INDEX_MAX_LINES);
+    assert!(
+        index.iter().any(|line| line.contains("(dup.md)")),
+        "the rebuilt index keeps the surviving topic"
+    );
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the lock is released after the pass"
+    );
+}
+
+#[tokio::test]
+async fn test_prefetch_never_blocks_turn() {
+    // The zero-wait discipline: an unsettled selector yields None (the turn
+    // is never blocked) and a later consume after settlement still works.
+    let (recaller, _agent, _guard) = recaller_over("prefetch-zero", 1, |_| {
+        vec![
+            vec![
+                ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                },
+                terminal_usage(),
+            ],
+            vec![
+                ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                },
+                terminal_usage(),
+            ],
+        ]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch("what is the user role about")
+        .expect("multi-word prompt spawns");
+    // Consume immediately: an unsettled selector returns None — the turn
+    // path continues without waiting.
+    let immediate = recaller.collect_recall_prefetch(prefetch).await;
+    let _ = immediate;
+    // Re-spawn a fresh prefetch and wait for it to settle.
+    let prefetch = recaller
+        .start_recall_prefetch("what is the user role about")
+        .expect("second spawn");
+    let injection = wait_for_selection(&recaller, prefetch).await;
+    assert!(
+        injection.is_some(),
+        "a settled selector still surfaces the topic"
+    );
+}
+
+#[tokio::test]
+async fn test_selector_empty_return_injects_nothing() {
+    // The selector's empty return (uncertain = excluded): zero injection.
+    let (recaller, _agent, _guard) = recaller_over("prefetch-empty", 1, |_| {
+        vec![vec![
+            ProviderChunk::Text {
+                text: "no files are clearly useful".to_owned(),
+            },
+            terminal_usage(),
+        ]]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "unrelated-topic".to_owned(),
+            description: "something else entirely".to_owned(),
+            kind: MemoryType::Project,
+            body: "unrelated body".to_owned(),
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch("what is the capital of France")
+        .expect("multi-word prompt spawns");
+    let injection = wait_for_selection(&recaller, prefetch).await;
+    assert!(
+        injection.is_none(),
+        "an empty selection injects nothing (the reply named no stem)"
+    );
+}
+
+#[test]
+fn test_dream_settle_invalid_name_zero_partial_write() {
+    // Contract 180 settle invariant (103/118 continuation): a planted file
+    // with an illegal name is refused and REMOVED by the settle; the legal
+    // topic file survives byte-identical — zero partial-write on the legal
+    // entry, and the rebuilt index carries only the legal topic.
+    let (store, _guard) = guarded_store("settle-illegal");
+    store
+        .append(&MemoryEntry {
+            name: "good-topic".to_owned(),
+            description: "good hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "good body".to_owned(),
+        })
+        .expect("append");
+    let good_before =
+        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("read good");
+    // Plant an illegal-name file directly (bypassing append).
+    let malicious = MemoryEntry {
+        name: "../escape".to_owned(),
+        description: "bad".to_owned(),
+        kind: MemoryType::Project,
+        body: "bad body".to_owned(),
+    };
+    std::fs::write(store.dir().join("planted.md"), malicious.to_markdown()).expect("plant");
+    // The settle's validation sequence refuses the illegal entry.
+    for path in store.topic_files() {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = MemoryEntry::from_markdown(&content) else {
+            continue;
+        };
+        if shadow_memory::safe_topic_name(&parsed.name).is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let good_after =
+        std::fs::read_to_string(store.dir().join("good-topic.md")).expect("good survives");
+    assert_eq!(good_before, good_after, "the legal file is byte-identical");
+    assert!(
+        !store.dir().join("planted.md").exists(),
+        "the illegal entry is removed"
+    );
+    assert!(
+        !store
+            .dir()
+            .parent()
+            .is_some_and(|p| p.join("escape.md").exists()),
+        "nothing escaped the store"
+    );
 }

@@ -230,6 +230,39 @@ pub enum EventKind {
         /// The classified error kind when the turn failed.
         failure: Option<String>,
     },
+    /// A dream (memory consolidation) pass started (contract 180). The TUI
+    /// keys its yellow `dreaming...` status display on this event and the
+    /// matching [`EventKind::DreamFinished`] — the display is event-driven
+    /// (core does not inject UI), covering both the manual `/dream` arm
+    /// (`trigger = "manual"`) and the session-exit arm (`trigger = "exit"`).
+    DreamStarted {
+        /// Which entry point started the pass: `manual` or `exit`.
+        trigger: String,
+    },
+    /// A dream pass reached its terminal state (contract 180). Clears the
+    /// status display; `ok` reports settle success and `summary` carries the
+    /// reflection agent's consolidation report (what was merged, updated, or
+    /// pruned — empty when the pass failed or was skipped as busy).
+    DreamFinished {
+        /// Whether the pass completed through settle successfully.
+        ok: bool,
+        /// The reflection agent's consolidation summary (may be empty).
+        summary: String,
+    },
+    /// Relevant memory topic files entered the conversation this turn
+    /// (contract 160 revision, 2026-09-02): the per-turn prefetch selected
+    /// up to five topic files and their full bodies were injected as a tail
+    /// `<system-reminder>` user message. Recorded at injection so a resumed
+    /// session reconstructs the message byte-for-byte and the dedup set
+    /// re-seeds — the same face [`EventKind::TodoReminderInjected`] covers
+    /// for the reminder channel (audit-visible: harness-injected content the
+    /// model actually received must be traceable).
+    MemoryRecallInjected {
+        /// The injected topic file stems, in injection order.
+        topics: Vec<String>,
+        /// The injected reminder body (the full `<system-reminder>` form).
+        content: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -274,6 +307,9 @@ impl EventKind {
             Self::LazyInstructionSkipped { .. } => "lazy_instruction_skipped",
             Self::TodoReminderInjected { .. } => "todo_reminder_injected",
             Self::TurnCompleted { .. } => "turn_completed",
+            Self::DreamStarted { .. } => "dream_started",
+            Self::DreamFinished { .. } => "dream_finished",
+            Self::MemoryRecallInjected { .. } => "memory_recall_injected",
         }
     }
 
@@ -336,6 +372,24 @@ impl EventKind {
                 summary: Some(_), ..
             } => 7,
             _ => 1,
+        }
+    }
+
+    /// The injected `<system-reminder>` body, when this is a
+    /// harness-injected content event: the lazy channel
+    /// ([`EventKind::LazyInstructionInjected`]), the turn-boundary reminder
+    /// ([`EventKind::TodoReminderInjected`]) or the per-turn memory recall
+    /// ([`EventKind::MemoryRecallInjected`], contract 160 revision). The
+    /// single dual-side accessor — projection (mid-turn flush) and resume
+    /// reconstruction must not re-enumerate the injected family by hand, or
+    /// a future injected kind silently drops its body.
+    #[must_use]
+    pub fn injected_reminder_text(&self) -> Option<&str> {
+        match self {
+            Self::LazyInstructionInjected { content, .. }
+            | Self::TodoReminderInjected { content }
+            | Self::MemoryRecallInjected { content, .. } => Some(content),
+            _ => None,
         }
     }
 
@@ -408,6 +462,10 @@ impl EventKind {
                 // harness-generated content the model actually received
                 // must be traceable (contract 174).
                 | Self::TodoReminderInjected { .. }
+                // Per-turn recalled memory bodies are disk-derived
+                // conversation content the model actually receives: the
+                // same audit face (contract 160 revision, 2026-09-02).
+                | Self::MemoryRecallInjected { .. }
                 // A compaction summary is disk-derived conversation content
                 // the model actually receives on every later turn: its body
                 // enters the audit projection (redacted at the export edge,

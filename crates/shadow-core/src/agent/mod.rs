@@ -134,7 +134,13 @@ fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         | EventKind::SuspiciousContent { .. }
         | EventKind::LazyInstructionInjected { .. }
         | EventKind::LazyInstructionSkipped { .. }
-        | EventKind::TodoReminderInjected { .. } => None,
+        | EventKind::TodoReminderInjected { .. }
+        // Dream lifecycle and per-turn memory recall have no hook face:
+        // they are harness-internal memory bookkeeping, not lifecycle
+        // boundaries (contract 180).
+        | EventKind::DreamStarted { .. }
+        | EventKind::DreamFinished { .. }
+        | EventKind::MemoryRecallInjected { .. } => None,
     }
 }
 
@@ -153,6 +159,14 @@ fn turns_since_todo_touch_next(current: u32, touched: bool) -> u32 {
 pub trait Clock: Send + Sync + std::fmt::Debug {
     /// The current time.
     fn now(&self) -> DateTime<Utc>;
+}
+
+/// The session-clock accessor for harness-internal event construction
+/// (contract 160 revision): a caller extending the turn's event list (the
+/// recall injection) stamps from the SAME clock the loop's own events use.
+#[must_use]
+pub fn session_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
 }
 
 /// The system clock.
@@ -1394,6 +1408,19 @@ impl AgentLoop {
     /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
     pub fn inject_replay(&mut self, replay: &str) -> Result<(), LoopError> {
         self.inject(replay)
+    }
+
+    /// Injects a recalled-memory reminder body (contract 160 revision) as a
+    /// tail user message — the same replay category as
+    /// [`Self::inject_replay`]: harness-generated content whose persisted
+    /// `MemoryRecallInjected` event is the persistence source, never a
+    /// prompt submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
+    pub fn inject_memory_recall(&mut self, body: &str) -> Result<(), LoopError> {
+        self.inject(body)
     }
 
     /// Requests cancellation; the current turn aborts at the next checkpoint.

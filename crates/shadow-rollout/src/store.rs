@@ -1041,6 +1041,16 @@ fn redact_event(event: &Event) -> Event {
                 .as_ref()
                 .map(|text| shadow_audit::sanitize_text(text)),
         },
+        EventKind::MemoryRecallInjected { topics, content } => {
+            EventKind::MemoryRecallInjected {
+                topics: topics.clone(),
+                // The reminder body embeds recalled memory topic files —
+                // disk-derived conversation content: the same text
+                // redaction as UserPrompt scrubs credential-shaped lines
+                // before export (contract 160 revision / 049).
+                content: shadow_audit::sanitize_text(content),
+            }
+        }
         other => other.clone(),
     };
     redacted

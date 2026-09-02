@@ -65,5 +65,10 @@ estimate: 0.5d
   当 运行 dream pass（既有场景 `test_auto_compaction_fires_in_turn`、`test_sdk_harness_wires_runtime_capabilities`、`test_append_same_topic_dedups_index`、`test_memory_dream_phase_sanitizes_names_too` 原样通过）
   那么 返回 InvalidName 且 good-a.md 未落盘（先校验后写）
 
+> **2026-09-02 修订注记（shadow-180）**：纯代码 DreamPass 随 dream LLM 反思
+> 升级退役后，「先校验后写」不变量迁移到 LLM pass 的确定性 settle 后置步
+> （LLM 产出全部主题名的 safe_topic_name 全量校验通过才落盘 + 重建索引，
+> 见 shadow-180 完成条件）。本场景的测试载体随实现迁移，不变量本身不废。
+
 <!-- lint-ack: verification-metadata-suggestion — 去重确定性与先校验后写由事件/文件夹具计算验证，无需人工审核 -->
 <!-- lint-ack: bdd-rule-grouping — 场景按五条收尾项维度平铺 -->

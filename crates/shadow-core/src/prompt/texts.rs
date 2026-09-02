@@ -92,6 +92,37 @@ pub fn format_compact_summary(summary: &str) -> String {
 /// line the links are unreachable).
 pub const MEMORY_DIR_HEADER: &str = "Memory directory: ";
 
+/// The main agent's memory-literacy section (contract 160 revision,
+/// 2026-09-02; the CC `buildMemoryLines` shape): the behavioral instructions
+/// that let the MAIN agent use the memory system itself — saving (the two
+/// step rule), the explicit-save gate, the drift caveat, and the
+/// plan/task/memory split — instead of leaving every write to the turn-end
+/// extraction fork.
+pub const MEMORY_LITERACY_SECTION: &str = "\
+## Auto memory
+
+You have a persistent, file-based memory system. The directory and current
+index are injected above. Build this memory up over time so future sessions
+know who the user is, how they like to collaborate, and the context behind
+their work.
+
+- If the user explicitly asks you to remember something, save it immediately
+  as the type that fits best. If they ask you to forget something, find and
+  remove the entry.
+- Saving a memory is two steps: write the topic file (frontmatter `name`,
+  `description`, `type`), then add ONE index line to `MEMORY.md`
+  (`- [Title](file.md) — one-line hook`, under ~150 characters). Never write
+  memory content directly into `MEMORY.md` — lines after 200 are truncated.
+- These exclusions apply even when the user explicitly asks you to save:
+  anything derivable from the repo, fix recipes, ephemeral task state. Save
+  only what was surprising or non-obvious.
+- Memory records become stale. Before acting on one, verify it against the
+  current state; if a recalled memory conflicts with what you observe now,
+  trust what you observe and update or remove the stale memory.
+- Use a plan for approach alignment on non-trivial work, tasks for
+  in-conversation progress, and memory only for what should outlive
+  the current conversation.";
+
 /// The intro sentence opening the skills layer (contract 171): pi's
 /// `skills.ts:341` header line verbatim, so the model reads the listing as
 /// a capability catalogue rather than unexplained lines.

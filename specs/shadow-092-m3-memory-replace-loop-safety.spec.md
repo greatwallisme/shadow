@@ -3,7 +3,18 @@ name: "shadow-092-m3-memory-replace-loop-safety"
 inherits: project
 tags: [m3, review-fix, memory, class-level]
 estimate: 0.5d
+superseded_by: shadow-180-m5-memory-quality-overhaul
+superseded_date: 2026-09-02
 ---
+
+> **已废除（2026-09-02，用户定夺）**：本合约修复的 `replace_case_insensitive`
+> 坐标系缺陷族，其唯一生产消费者是 DreamPass Consolidate 阶段的
+> `absolutize_dates`。shadow-180 将 dream 升级为 LLM 反思代理（CC
+> generateDreamPrompt 同款，日期绝对化为 prompt 明文指令，由模型在语境中
+> 完成），纯代码 pass 整体退役，`absolutize_dates` / `replace_case_insensitive`
+> 及其测试面随之删除。日期语义归 LLM 语境判断（代码词面替换本就把行文里的
+> "shipped today" 误换成日期，删除即根治）。本合约保留原文作历史记录，
+> 完成条件不再约束实现。
 
 ## 意图
 

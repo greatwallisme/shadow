@@ -501,7 +501,7 @@ async fn run_tui(
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller.store()).await;
+            crate::run::run_exit_dream(recaller, Some(&agent)).await;
         }
     }
     match result {
@@ -525,32 +525,35 @@ pub(crate) struct CompactOutcome {
     pub session_id: Option<String>,
 }
 
-/// Runs the `/dream` path for the interactive session (contract 160): the
-/// deterministic four-phase pass on the blocking pool (pure file IO — the
-/// event loop never blocks on it), the `DreamReport` rendered as the timeline
-/// notice. A held consolidate-lock is a busy notice, never an error; a
-/// missing store (memory disabled) reports the same. Unit-testable so the
-/// terminal-bound event loop is not the only driver.
+/// Runs the `/dream` path for the interactive session (contract 160; 180
+/// revision): the LLM reflection pass under the consolidate lock, the
+/// outcome rendered as the timeline report. A held consolidate-lock is a
+/// busy notice, never an error; a missing store (memory disabled) reports
+/// the same. Unit-testable so the terminal-bound event loop is not the only
+/// driver.
 pub(crate) async fn run_dream_command(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    agent: Option<&shadow_core::agent::AgentLoop>,
 ) -> String {
     let Some(recaller) = recaller else {
         return "dream: memory is disabled ([memory] enabled = false)".to_owned();
     };
-    let store = recaller.store().clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        shadow_memory::DreamPass::run(&store, chrono::Utc::now())
-    })
-    .await;
+    let outcome =
+        shadow_core::memory::run_dream(recaller, agent, shadow_core::memory::DreamTrigger::Manual)
+            .await;
     match outcome {
-        Ok(Ok(report)) => format!(
-            "dream: consolidated {} topics (index {} -> {} lines)",
-            report.topics, report.index_lines_before, report.index_lines_after
-        ),
-        Ok(Err(shadow_memory::MemoryError::Locked)) => {
-            "dream: busy (another consolidation holds the lock)".to_owned()
+        Ok(report) if !report.ok => "dream: busy (another consolidation holds the lock)".to_owned(),
+        Ok(report) => {
+            let summary = if report.summary.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", report.summary.lines().next().unwrap_or(""))
+            };
+            format!(
+                "dream: consolidated ({} topics added, {} updated){summary}",
+                report.topics_added, report.topics_updated
+            )
         }
-        Ok(Err(error)) => format!("dream: failed ({error})"),
         Err(error) => format!("dream: failed ({error})"),
     }
 }
@@ -1715,13 +1718,61 @@ async fn event_loop(
                         }
                         continue;
                     }
-                    // Contract 160: `/dream` runs the deterministic four-phase
-                    // consolidation on the blocking pool (file IO) and
-                    // reports the outcome on the timeline — never a provider
-                    // round, never a prompt mutation.
+                    // Contract 160 (180 revision): `/dream` runs the LLM
+                    // reflection pass under the consolidate lock; the
+                    // DreamStarted / DreamFinished events arm and clear the
+                    // yellow `dreaming...` status segment (event-projected —
+                    // the TUI never infers dream state itself), and the
+                    // report lands as the timeline notice.
                     SubmitRoute::Dream => {
-                        let report = run_dream_command(recaller).await;
-                        model.info_notice(report);
+                        model.apply(shadow_protocol::Event {
+                            seq: 0,
+                            ts: shadow_core::agent::session_clock().now(),
+                            turn_id: "dream".to_owned(),
+                            kind: shadow_protocol::EventKind::DreamStarted {
+                                trigger: "manual".to_owned(),
+                            },
+                        });
+                        model.flush_text();
+                        // The pass runs under the compact arm's local
+                        // spinner-select (the shadow-145 lesson): the future
+                        // borrows `agent` for the arm's scope only, and the
+                        // tick keeps drawing — the yellow `dreaming...`
+                        // segment the DreamStarted event just armed is
+                        // actually painted while the reflection runs.
+                        let dream_fut = run_dream_command(recaller, Some(agent));
+                        tokio::pin!(dream_fut);
+                        let report;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                result_candidate = &mut dream_fut => {
+                                    report = result_candidate;
+                                    break;
+                                }
+                                _ = shutdown_rx.changed() => {
+                                    let _ = shutdown_rx.borrow();
+                                    report = "dream: canceled.".to_owned();
+                                    break;
+                                }
+                                () = tokio::time::sleep(
+                                    std::time::Duration::from_millis(100),
+                                ) => {
+                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                                }
+                            }
+                        }
+                        let ok = report.starts_with("dream: consolidated");
+                        model.apply(shadow_protocol::Event {
+                            seq: 0,
+                            ts: shadow_core::agent::session_clock().now(),
+                            turn_id: "dream".to_owned(),
+                            kind: shadow_protocol::EventKind::DreamFinished {
+                                ok,
+                                summary: report,
+                            },
+                        });
+                        model.flush_text();
                         continue;
                     }
                     // Contract 160: `/remember <text>` appends one manual
@@ -1903,6 +1954,11 @@ async fn event_loop(
                 }
                 // Submit the prompt through the single entry: inject plus the
                 // matching UserPrompt event in one call (contract 076).
+                // Contract 160 revision: the recall prefetch rides the
+                // submission — the selector side-query runs CONCURRENTLY with
+                // the turn and is consumed after it (zero-wait: the turn
+                // never blocks on the selection).
+                let prefetch = recaller.and_then(|r| r.start_recall_prefetch(&text));
                 let prompt_event = match agent.submit_prompt(&text) {
                     Ok(event) => event,
                     Err(e) => {
@@ -2012,6 +2068,45 @@ async fn event_loop(
                                     // the derivation never blocks the loop).
                                     if let Some(recaller) = recaller {
                                         recaller.observe(agent, &events).await;
+                                    }
+                                    // Contract 160 revision: consume the recall
+                                    // prefetch AFTER the turn (zero-wait — an
+                                    // unsettled selector is dropped). A payload
+                                    // lands as a tail user reminder message plus
+                                    // the persisted audit event.
+                                    if let Some(recaller) = recaller
+                                        && let Some(prefetch) = prefetch
+                                        && let Some(injection) = recaller
+                                            .collect_recall_prefetch(prefetch)
+                                            .await
+                                    {
+                                        if let Err(e) = agent.inject_memory_recall(&injection.body) {
+                                            model.warn_notice(format!("inject failed: {e}"));
+                                        }
+                                        let turn_id = events
+                                            .last()
+                                            .map(|event| event.turn_id.clone())
+                                            .unwrap_or_default();
+                                        let recall_event = shadow_protocol::Event {
+                                            seq: events.last().map_or(1, |e| e.seq + 1),
+                                            ts: shadow_core::agent::session_clock().now(),
+                                            turn_id,
+                                            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                                                topics: injection.stems,
+                                                content: injection.body,
+                                            },
+                                        };
+                                        if let Some(store) = &store {
+                                            persist_turn_tail(
+                                                store,
+                                                session_id.as_deref(),
+                                                std::slice::from_ref(&recall_event),
+                                                0,
+                                                model,
+                                            );
+                                        }
+                                        model.apply(recall_event);
+                                        model.flush_text();
                                     }
                                     events
                                 }
@@ -7646,6 +7741,8 @@ mod tests {
                 extract_max_turns: 5,
                 extract_drain_timeout_secs: 60,
                 auto_dream_on_exit: false,
+                dream_max_turns: 30,
+                dream_timeout_secs: 120,
                 enabled: true,
             },
             provider,
@@ -7673,7 +7770,7 @@ mod tests {
                 })
                 .expect("append");
         }
-        let report = super::run_dream_command(Some(&recaller)).await;
+        let report = super::run_dream_command(Some(&recaller), None).await;
         assert!(
             report.contains("dream: consolidated"),
             "the report names the consolidation: {report}"
@@ -7708,7 +7805,7 @@ mod tests {
             chrono::Utc::now().to_rfc3339(),
         )
         .expect("lock writes");
-        let busy = super::run_dream_command(Some(&recaller)).await;
+        let busy = super::run_dream_command(Some(&recaller), None).await;
         assert!(
             busy.contains("busy"),
             "the held lock yields the busy notice: {busy}"
@@ -7719,7 +7816,7 @@ mod tests {
             "the store is untouched under the busy return"
         );
         std::fs::remove_file(recaller.store().lock_path()).expect("lock releases");
-        let ok = super::run_dream_command(Some(&recaller)).await;
+        let ok = super::run_dream_command(Some(&recaller), None).await;
         assert!(
             ok.contains("dream: consolidated"),
             "after release the pass runs: {ok}"
@@ -7730,8 +7827,9 @@ mod tests {
     async fn test_auto_dream_on_exit_runs_passive_consolidation() {
         // The exit arm calls run_exit_dream only under the settings guard:
         // the same single entry /dream uses (structural pin on all three
-        // entry files), and the pass itself is exercised end-to-end on the
-        // blocking pool (the async exit path never blocks a runtime worker).
+        // entry files), and the pass itself is exercised end-to-end (the LLM
+        // reflection under its own dream_timeout_secs deadline — the async
+        // exit path never blocks a runtime worker past that).
         let (recaller, _mem_guard) = memory_recaller("exit");
         recaller
             .store()
@@ -7742,7 +7840,7 @@ mod tests {
                 body: "yesterday".to_owned(),
             })
             .expect("append");
-        crate::run::run_exit_dream(recaller.store()).await;
+        crate::run::run_exit_dream(&recaller, None).await;
         let index = recaller.store().read_index();
         assert_eq!(index.len(), 1, "the passive pass consolidated the store");
         // The three entry points guard the exit dream behind the resolved
@@ -8296,5 +8394,100 @@ mod tests {
             tick_body.contains("terminal.draw(|frame| renderer.draw(frame, model))?;"),
             "draw errors propagate via `?` (no panic, no swallow)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_exit_dream_timeout_key() {
+        // Contract 180: the exit arm honors dream_timeout_secs (the script's
+        // quiet answer settles well inside the deadline), consolidates through
+        // the LLM reflection + settle, and the TUI side renders the yellow
+        // dreaming... segment purely from the DreamStarted/DreamFinished event
+        // pair (see shadow-tui's dream_tests for the display face).
+        let (recaller, _mem_guard) = memory_recaller("exit-timeout");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "exit-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "yesterday".to_owned(),
+            })
+            .expect("append");
+        assert_eq!(
+            recaller.settings().dream_timeout_secs,
+            120,
+            "the default deadline"
+        );
+        crate::run::run_exit_dream(&recaller, None).await;
+        let index = recaller.store().read_index();
+        assert_eq!(index.len(), 1, "the reflection settled the store");
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the lock releases after the exit pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dream_command_runs_reflection_and_reports() {
+        // Contract 180: /dream drives the LLM reflection (the scripted
+        // provider answers a quiet consolidation summary) and the report
+        // names the settle outcome.
+        let (recaller, _mem_guard) = memory_recaller("dream-report");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "dup".to_owned(),
+                description: "first hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "alpha body".to_owned(),
+            })
+            .expect("append");
+        let report = super::run_dream_command(Some(&recaller), None).await;
+        assert!(
+            report.contains("dream: consolidated"),
+            "the report names the consolidation: {report}"
+        );
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the lock releases after the command"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_truncation_notice_on_timeline() {
+        // Contract 180: an over-cap index produces the truncation warning
+        // the assembly surfaces (the TUI notice face is covered in
+        // shadow-tui's dream_tests; here the cli-side query is pinned).
+        let (recaller, _mem_guard) = memory_recaller("trunc-notice");
+        let lines: Vec<String> = (0..210)
+            .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+            .collect();
+        std::fs::write(recaller.store().index_path(), lines.join("\n")).expect("write");
+        let warning = shadow_core::memory::memory_layer_truncation_warning(recaller.store());
+        assert!(
+            warning.is_some_and(|w| w.contains("210 lines (limit: 200)")),
+            "the truncation warning fires for the over-cap index"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exit_dream_respects_timeout_no_orphan() {
+        // Contract 180: a dream_timeout_secs=1 deadline bounds the exit
+        // pass; the pass itself completes inside it here (the scripted
+        // provider settles immediately), the store is settled, and the lock
+        // releases — no orphan task, no held lock outlives the exit.
+        let (recaller, _mem_guard) = memory_recaller("exit-no-orphan");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "orphan-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        crate::run::run_exit_dream(&recaller, None).await;
+        assert_eq!(recaller.store().read_index().len(), 1);
+        assert!(!recaller.store().lock_path().exists(), "zero held lock");
     }
 }

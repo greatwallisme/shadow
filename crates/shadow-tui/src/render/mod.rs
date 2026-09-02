@@ -798,6 +798,10 @@ pub struct ApprovalDialog {
 }
 
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Model accumulates orthogonal UI flags (help/exit/dreaming/follow...) from six event families; an enum would collapse independently toggled states"
+)]
 pub struct Model {
     /// Streamed assistant text (archive; contract 010 semantics preserved).
     pub text: TextBuffer,
@@ -835,6 +839,11 @@ pub struct Model {
     pub completion: Option<crate::complete::CompletionState>,
     /// Number of `TurnStarted` events folded (displayed in the stats).
     pub turn_count: u64,
+    /// Whether a dream (memory consolidation) pass is in flight (contract
+    /// 180): armed by `DreamStarted`, cleared by `DreamFinished` — purely
+    /// event-projected display state, the status bar renders a yellow
+    /// `dreaming...` while it holds.
+    pub dreaming: bool,
     /// Text deltas of the current run, buffered so they are applied in
     /// `TextDelta.index` order regardless of arrival order (contract 050).
     pending_text: Vec<(u32, String)>,
@@ -1198,6 +1207,7 @@ impl Model {
             approval_selected: 0,
             completion: None,
             turn_count: 0,
+            dreaming: false,
             pending_text: Vec::new(),
             usage_in: 0,
             usage_out: 0,
@@ -1525,6 +1535,31 @@ impl Model {
             EventKind::TurnCompleted { failure, .. } => {
                 self.apply_turn_completed(failure);
             }
+            // Contract 180 visibility: the yellow `dreaming...` status
+            // display is event-driven (core does not inject UI) — the start
+            // arms it, the finish arm clears it. Recalled memory topics
+            // render as a reminder-style notice.
+            EventKind::DreamStarted { .. } => self.set_dreaming(true),
+            EventKind::DreamFinished { ok, ref summary } => {
+                self.set_dreaming(false);
+                // The caller's report already carries the "dream:" prefix —
+                // surface it verbatim, never a second prefix.
+                if !summary.is_empty() {
+                    if ok {
+                        self.push_notice(Notice::info(summary.clone()));
+                    } else {
+                        self.push_notice(Notice::error(summary.clone()));
+                    }
+                } else if !ok {
+                    self.push_notice(Notice::error("dream: failed".to_owned()));
+                }
+            }
+            EventKind::MemoryRecallInjected { ref topics, .. } => {
+                self.push_notice(Notice::info(format!(
+                    "Recalled memory: {}",
+                    topics.join(", ")
+                )));
+            }
         }
     }
 
@@ -1536,6 +1571,14 @@ impl Model {
         if let Some(class) = failure {
             self.push_notice(Notice::error(format!("turn failed ({class})")));
         }
+    }
+
+    /// Arms or clears the `dreaming...` status display (contract 180). The
+    /// display is purely event-projected: the manual `/dream` arm and the
+    /// session-exit arm both ride the same pair of events, so the TUI never
+    /// infers dream state on its own.
+    fn set_dreaming(&mut self, on: bool) {
+        self.dreaming = on;
     }
 
     /// Applies a denial verdict (contract 153, 169 revision): audit-surface
@@ -2879,6 +2922,18 @@ impl Renderer {
         } else {
             "   "
         }));
+        // Contract 180: a live dream pass shows the yellow `dreaming...`
+        // segment in the status bar (the user's hard requirement) — armed by
+        // `DreamStarted`, cleared by `DreamFinished`, so it disappears the
+        // moment the pass ends.
+        if model.dreaming {
+            spans.push(self.span("dreaming...", Some(Color::Yellow)));
+            spans.push(Span::raw(if width < NARROW_BREAKPOINT {
+                " "
+            } else {
+                " · "
+            }));
+        }
         spans.extend(self.stats_spans(model, width));
         Line::from(spans)
     }
@@ -6336,5 +6391,72 @@ mod command_text_render_177 {
         assert_eq!(family.len(), 2);
         assert_eq!(family[0], "a");
         assert_eq!(family[1], "  b");
+    }
+}
+
+#[cfg(test)]
+mod dream_tests {
+    use super::*;
+
+    fn event(seq: u64, kind: &str) -> Event {
+        serde_json::from_str(&format!(
+            r#"{{"seq":{seq},"ts":"2026-09-02T00:00:00Z","turn_id":"turn-1","kind":{kind}}}"#
+        ))
+        .expect("valid event json")
+    }
+
+    /// True when the LAST timeline block is a notice carrying `needle`.
+    fn last_notice_contains(model: &Model, needle: &str) -> bool {
+        model.blocks.back().is_some_and(|block| match block {
+            TimelineBlock::Notice { message, .. } => message.contains(needle),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn test_status_bar_yellow_dreaming_starts_and_clears() {
+        // Contract 180: DreamStarted arms the display; DreamFinished clears
+        // it. The state is purely event-projected — no TUI-side inference.
+        let mut model = Model::new();
+        assert!(!model.dreaming, "no dream in flight at rest");
+        model.apply(event(1, r#"{"type":"dream_started","trigger":"manual"}"#));
+        assert!(model.dreaming, "DreamStarted arms the display");
+        model.apply(event(
+            2,
+            r#"{"type":"dream_finished","ok":true,"summary":"merged 2 topics"}"#,
+        ));
+        assert!(!model.dreaming, "DreamFinished clears the display");
+        assert!(
+            last_notice_contains(&model, "merged 2 topics"),
+            "the summary lands as a timeline notice (verbatim, no second prefix)"
+        );
+        // A failed pass clears the display AND leaves an error notice.
+        model.apply(event(3, r#"{"type":"dream_started","trigger":"exit"}"#));
+        assert!(model.dreaming);
+        model.apply(event(
+            4,
+            r#"{"type":"dream_finished","ok":false,"summary":""}"#,
+        ));
+        assert!(!model.dreaming, "a failed pass clears the display too");
+        assert!(
+            last_notice_contains(&model, "failed"),
+            "the failure surfaces as an error notice"
+        );
+    }
+
+    #[test]
+    fn test_memory_recall_injected_renders_as_notice() {
+        // Contract 180: the recalled-memory event renders a reminder-style
+        // timeline notice naming the injected topics.
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"memory_recall_injected","topics":["user-role","api-gateway"],"content":"<system-reminder>recalled memory</system-reminder>"}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "user-role")
+                && last_notice_contains(&model, "api-gateway"),
+            "the notice names the injected topics"
+        );
     }
 }

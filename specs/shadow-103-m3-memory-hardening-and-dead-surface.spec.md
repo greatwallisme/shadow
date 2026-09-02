@@ -114,6 +114,11 @@ matcher 识别 -->
   那么 与 append 使用同一消毒函数（不在两处各写一套）
   并且 不越界写入
 
+> **2026-09-02 修订注记（shadow-180）**：纯代码 DreamPass 退役后，本场景
+> 不变量迁移到 LLM 反思 pass 的确定性 settle 后置步——LLM 产出经
+> `safe_topic_name` 全量校验（同源消毒）后才落盘，非法名中止整个 settle
+> 且零部分写。消毒单源与「不越界写入」承诺原样延续，载体随实现迁移。
+
 场景: 合法 name 消毒透明
   测试:
     过滤: test_memory_legal_name_passthrough

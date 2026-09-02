@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
-use chrono::Utc;
 use serde::Deserialize;
 use shadow_config::CredentialSource;
 use shadow_core::agent::{AgentLoop, ScriptedProvider};
@@ -496,6 +495,16 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 // the same previously-sent prefix face as the lazy channel
                 // — a resume that drops it changes bytes the provider
                 // already saw.
+                state.flush_pending_assistant();
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::text("user", content));
+            }
+            EventKind::MemoryRecallInjected { content, .. } => {
+                // The recalled-memory reminder replays verbatim (contract
+                // 160 revision): the same previously-sent prefix face — a
+                // resume that drops it changes bytes the provider already
+                // saw.
                 state.flush_pending_assistant();
                 state
                     .messages
@@ -1726,6 +1735,15 @@ pub(crate) fn apply_memory_instructions(
         &layer,
         crate::completion::global_skills_dir(),
     );
+    // Contract 180: a read-time index truncation is operator-visible — the
+    // same WARNING the model received rides the stderr diagnostic trail
+    // (headless faces have no timeline; silencing it would hide the
+    // dropped-index tail the model just saw).
+    if let Some(store) = memory_store.as_ref()
+        && let Some(warning) = shadow_core::memory::memory_layer_truncation_warning(store)
+    {
+        err_out(format!("shadow: warning: {warning}"));
+    }
     let settings = memory_store.is_some().then_some(settings);
     Ok((memory_store, settings))
 }
@@ -2092,7 +2110,12 @@ pub async fn run(
     }
     attach_resolved_compaction_inputs(&mut agent, session_id.as_deref(), session_events.as_deref());
     // Submit the prompt through the single entry: inject plus the matching
-    // UserPrompt event in one call (contract 076).
+    // UserPrompt event in one call (contract 076). Contract 160 revision:
+    // the recall prefetch rides the submission; a one-shot run consumes it
+    // right after the turn.
+    let prefetch = recaller
+        .as_ref()
+        .and_then(|r| r.start_recall_prefetch(&prompt));
     let prompt_event = match agent.submit_prompt(&prompt) {
         Ok(event) => event,
         Err(e) => return fail(json, &e.to_string(), 2),
@@ -2113,6 +2136,37 @@ pub async fn run(
     // (fire-and-forget; the derivation itself never blocks this path).
     if let Some(recaller) = &recaller {
         recaller.observe(&agent, &events).await;
+        // Contract 160 revision: consume the recall prefetch after the turn
+        // (zero-wait — an unsettled selector is dropped). The payload lands
+        // as a tail user reminder message plus its persisted audit event.
+        if let Some(prefetch) = prefetch
+            && let Some(injection) = recaller.collect_recall_prefetch(prefetch).await
+        {
+            if let Err(e) = agent.inject_memory_recall(&injection.body) {
+                err_out(format!("shadow: warning: memory recall inject failed: {e}"));
+            } else {
+                let recall_event = shadow_protocol::Event {
+                    seq: events.last().map_or(1, |e| e.seq + 1),
+                    ts: shadow_core::agent::session_clock().now(),
+                    turn_id: events
+                        .last()
+                        .map(|event| event.turn_id.clone())
+                        .unwrap_or_default(),
+                    kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                        topics: injection.stems,
+                        content: injection.body,
+                    },
+                };
+                if let Some(sid) = &session_id
+                    && let Err(e) = store.append_batch(sid, std::slice::from_ref(&recall_event))
+                {
+                    persisted = false;
+                    err_out(format!(
+                        "shadow: warning: failed to persist recall event: {e}"
+                    ));
+                }
+            }
+        }
     }
     // Persist the produced events to the session (append-only, one pass so a
     // long session is not re-scanned once per event).
@@ -2146,16 +2200,16 @@ pub async fn run(
             events.len()
         ));
     }
-    // Contract 160 exit arm: drain in-flight extractions under the configured
-    // deadline (surfacing the session's gate-denial diagnostics), then run
-    // the passive dream consolidation when the operator opted in. Both ride
-    // AFTER the report — a memory write must never delay the answer's
-    // visibility.
+    // Contract 160 exit arm (180 revision): drain in-flight extractions
+    // under the configured deadline (surfacing the session's gate-denial
+    // diagnostics), then run the LLM dream reflection when the operator
+    // opted in, under its own `dream_timeout_secs` deadline. Both ride AFTER
+    // the report — a memory write must never delay the answer's visibility.
     if let Some(recaller) = &recaller {
         let denials = recaller.drain(Some(&agent)).await;
         report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            run_exit_dream(recaller.store()).await;
+            run_exit_dream(recaller, Some(&agent)).await;
         }
     }
     ExitCode::SUCCESS
@@ -2179,31 +2233,38 @@ pub(crate) fn report_extraction_denials(denials: &[String]) {
     }
 }
 
-/// The exit-time dream consolidation (contract 160): the same deterministic
-/// four-phase pass `/dream` runs on the blocking pool (pure file IO — the
-/// same discipline `run_dream_command` applies; the async exit path never
-/// blocks a runtime worker on directory scanning), AFTER the session answer
-/// is out, and a busy lock is a no-op, never an exit failure.
-pub(crate) async fn run_exit_dream(store: &shadow_memory::MemoryStore) {
-    let store = store.clone();
-    let outcome =
-        tokio::task::spawn_blocking(move || shadow_memory::DreamPass::run(&store, Utc::now()))
-            .await;
+/// The exit-time dream consolidation (contract 160; 180 revision): the LLM
+/// reflection pass under the consolidate lock, bounded by the operator's
+/// `dream_timeout_secs` (a slow reflection never wedges the exit path — past
+/// the deadline the pass is abandoned, the lock's stale-window release
+/// covers the leftover), AFTER the session answer is out. A busy lock is a
+/// no-op, never an exit failure. `agent` is the still-alive session when the
+/// caller holds one (the perfect fork rides its prompt cache).
+pub(crate) async fn run_exit_dream(
+    recaller: &shadow_core::memory::MemoryRecaller,
+    agent: Option<&shadow_core::agent::AgentLoop>,
+) {
+    let timeout = std::time::Duration::from_secs(recaller.settings().dream_timeout_secs);
+    let outcome = tokio::time::timeout(
+        timeout,
+        shadow_core::memory::run_dream(recaller, agent, shadow_core::memory::DreamTrigger::Exit),
+    )
+    .await;
     match outcome {
+        Ok(Ok(report)) if !report.ok => {
+            err_out("shadow: dream skipped (another pass holds the lock)");
+        }
         Ok(Ok(report)) => {
             err_out(format!(
-                "shadow: dream consolidated ({} topics, index {} -> {} lines)",
-                report.topics, report.index_lines_before, report.index_lines_after
+                "shadow: dream consolidated ({} topics added, {} updated)",
+                report.topics_added, report.topics_updated
             ));
-        }
-        Ok(Err(shadow_memory::MemoryError::Locked)) => {
-            err_out("shadow: dream skipped (another pass holds the lock)");
         }
         Ok(Err(error)) => {
             err_out(format!("shadow: warning: dream failed ({error})"));
         }
-        Err(error) => {
-            err_out(format!("shadow: warning: dream failed ({error})"));
+        Err(_) => {
+            err_out("shadow: warning: dream abandoned (dream_timeout_secs elapsed)");
         }
     }
 }
@@ -4873,8 +4934,15 @@ mod tests {
                                 // with the PARENT's captured prompt verbatim
                                 // (the perfect-fork prefix — restoring, not
                                 // composing; the composition happened once at
-                                // parent assembly).
-                                let is_fork_restore = call.contains("fork.system_prompt");
+                                // parent assembly). Contract 180's dream
+                                // reflection child restores the same way, and
+                                // its recall selector child (a fresh agent,
+                                // not a fork) sets the small selector prompt.
+                                let is_fork_restore = call.contains("fork.system_prompt")
+                                    || call.contains("set_system_prompt(system_prompt)")
+                                    || call.contains(
+                                        "set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT",
+                                    );
                                 let is_definition = call.starts_with("pub fn set_system_prompt")
                                     || call.starts_with("fn set_system_prompt");
                                 if !is_composition_path && !is_fork_restore && !is_definition {

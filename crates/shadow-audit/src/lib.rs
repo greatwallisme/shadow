@@ -113,6 +113,18 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // (contract 174 audit face).
             "task_list_reminder_injected".to_owned()
         }
+        EventKind::MemoryRecallInjected { topics, .. } => {
+            // Same face as the reminder channel: the fact is WHICH topic
+            // files were injected; the recalled bodies are memory content
+            // and never enter the summary (contract 160 revision).
+            format!("memory_recall_injected: {}", topics.join(", "))
+        }
+        EventKind::DreamStarted { trigger } => {
+            format!("dream_started ({trigger})")
+        }
+        EventKind::DreamFinished { ok, .. } => {
+            format!("dream_finished ok={ok}")
+        }
         EventKind::SubagentStart {
             agent_name,
             subagent_id,

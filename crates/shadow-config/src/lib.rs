@@ -1163,13 +1163,20 @@ pub struct MemorySettings {
     /// Run one mechanical dream consolidation on session exit
     /// (`auto_dream_on_exit`).
     pub auto_dream_on_exit: bool,
+    /// Turn cap for the forked dream reflection agent (`dream_max_turns`;
+    /// strictly positive — contract 180).
+    pub dream_max_turns: u64,
+    /// Exit-arm dream deadline for the LLM reflection pass, seconds
+    /// (`dream_timeout_secs`; strictly positive — contract 180).
+    pub dream_timeout_secs: u64,
     /// `[memory] enabled`: the memory layer resident in the system prompt and
     /// the `/remember` command (v1 covers recall; extraction follows it).
     pub enabled: bool,
 }
 
 /// Resolves the `[memory]` section into the typed auto-memory settings
-/// (contract 160). The six keys are the single source for every cadence /
+/// (contract 160; 180 revision adds the two dream keys). The eight keys
+/// are the single source for every cadence /
 /// turn-cap / drain value — production code must not carry literals for
 /// them (user's hard rule, pinned by the contract's structural guard).
 ///
@@ -1197,6 +1204,8 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
             extract_max_turns: 5,
             extract_drain_timeout_secs: 60,
             auto_dream_on_exit: false,
+            dream_max_turns: 30,
+            dream_timeout_secs: 120,
             enabled: true,
         });
     };
@@ -1214,6 +1223,9 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
         auto_dream_on_exit: config
             .get_bool("memory.auto_dream_on_exit")
             .unwrap_or(false),
+        dream_max_turns: read_strictly_positive(config, "memory.dream_max_turns")?.unwrap_or(30),
+        dream_timeout_secs: read_strictly_positive(config, "memory.dream_timeout_secs")?
+            .unwrap_or(120),
     })
 }
 
@@ -3673,7 +3685,8 @@ mod tests {
 
     #[test]
     fn test_memory_settings_defaults_and_overrides() {
-        // Contract 160: the six-key resolution single point. No config and an
+        // Contract 160 (180 revision: eight keys): the resolution single
+        // point. No config and an
         // empty config both yield the documented defaults.
         let defaults = super::MemorySettings {
             auto_extract: true,
@@ -3681,6 +3694,8 @@ mod tests {
             extract_max_turns: 5,
             extract_drain_timeout_secs: 60,
             auto_dream_on_exit: false,
+            dream_max_turns: 30,
+            dream_timeout_secs: 120,
             enabled: true,
         };
         assert_eq!(
@@ -3698,7 +3713,8 @@ mod tests {
         // Every key overrides; booleans and integers ride the merged table.
         let config = web_config(
             "[memory]\nenabled = false\nauto_extract = false\nextract_every_n_turns = 3\n\
-             extract_max_turns = 2\nextract_drain_timeout_secs = 30\nauto_dream_on_exit = true\n",
+             extract_max_turns = 2\nextract_drain_timeout_secs = 30\nauto_dream_on_exit = true\n\
+             dream_max_turns = 40\ndream_timeout_secs = 90\n",
             BTreeMap::new(),
         );
         let resolved = super::resolve_memory_settings(Some(&config)).expect("resolves");
@@ -3711,6 +3727,8 @@ mod tests {
                 extract_max_turns: 2,
                 extract_drain_timeout_secs: 30,
                 auto_dream_on_exit: true,
+                dream_max_turns: 40,
+                dream_timeout_secs: 90,
             }
         );
     }
@@ -3735,6 +3753,28 @@ mod tests {
             let config = web_config(&format!("[memory]\n{body}\n"), BTreeMap::new());
             let error = super::resolve_memory_settings(Some(&config))
                 .expect_err("non-positive memory key must fail startup");
+            assert!(
+                error.contains(key) && error.contains("positive"),
+                "error names key {key} and the rule: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_dream_timeout_rejected_at_startup() {
+        // Contract 180: the dream keys ride the same classified-error
+        // discipline — 0 / negative / wrong type fail startup naming the
+        // key, never a silent default.
+        for (body, key) in [
+            ("dream_timeout_secs = 0", "memory.dream_timeout_secs"),
+            ("dream_timeout_secs = -5", "memory.dream_timeout_secs"),
+            ("dream_timeout_secs = \"x\"", "memory.dream_timeout_secs"),
+            ("dream_max_turns = 0", "memory.dream_max_turns"),
+            ("dream_max_turns = -1", "memory.dream_max_turns"),
+        ] {
+            let config = web_config(&format!("[memory]\n{body}\n"), BTreeMap::new());
+            let error = super::resolve_memory_settings(Some(&config))
+                .expect_err("non-positive dream key must fail startup");
             assert!(
                 error.contains(key) && error.contains("positive"),
                 "error names key {key} and the rule: {error}"

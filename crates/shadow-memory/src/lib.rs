@@ -1,16 +1,17 @@
-//! Cross-session structured memory (contract 025).
+//! Cross-session structured memory (contract 025; 180 revision).
 //!
 //! Memory is a plain directory of markdown topic files plus a `MEMORY.md`
 //! index — no vectors, no embeddings, no semantic retrieval. Recall is
-//! `MEMORY.md` resident in the system prompt plus grep over the topic files.
-//! The dream pass (manual `/dream` or idle-at-session-end) consolidates the
-//! store through four phases under a `.consolidate-lock`.
+//! `MEMORY.md` resident in the system prompt plus the per-turn LLM selection
+//! the core memory module drives (contract 160 revision). Consolidation is a
+//! forked LLM reflection pass (contract 180): the former in-crate mechanical
+//! pass is retired — what stays here is the store surface, the
+//! `.consolidate-lock` and the deterministic read-time index truncation the
+//! prompt layer consumes.
 
 use std::io;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 /// Index file name.
@@ -18,10 +19,6 @@ pub const INDEX_FILE: &str = "MEMORY.md";
 /// Index hard caps: at most 200 lines / 25 KiB.
 pub const INDEX_MAX_LINES: usize = 200;
 pub const INDEX_MAX_BYTES: usize = 25 * 1024;
-/// Topic-file scan ceiling for grep recall.
-pub const SCAN_MAX_FILES: usize = 200;
-/// Topic files returned per recall round.
-pub const RECALL_MAX_PICKS: usize = 5;
 
 /// Errors surfaced by the memory store.
 #[derive(Debug, Error)]
@@ -137,8 +134,8 @@ impl MemoryEntry {
 }
 
 /// Builds a topic index line from a VALIDATED name and description (contract
-/// 109): the single format source shared by `append` and the dream pass, so
-/// the line format and the dedup key (`({name}.md)`) can never drift apart.
+/// 109): the single format source shared by `append` and the dream settle,
+/// so the line format and the dedup key (`({name}.md)`) can never drift apart.
 fn index_line(name: &str, description: &str) -> String {
     format!("- [{name}]({name}.md) — {description}")
 }
@@ -153,7 +150,7 @@ fn index_line(name: &str, description: &str) -> String {
 ///
 /// The allowed set is ASCII alphanumeric plus `-` and `_` only: anything else
 /// makes the name unsafe as a path component. Both write paths
-/// (`MemoryStore::append` and `DreamPass::run_phases`) go through this single
+/// (`MemoryStore::append` and the dream settle) go through this single
 /// source so the guard cannot drift between them.
 #[must_use]
 pub fn safe_topic_name(name: &str) -> Option<String> {
@@ -209,8 +206,7 @@ impl MemoryStore {
         self.dir.join(".consolidate-lock")
     }
 
-    /// Appends a topic file and its index line, pruning the index when the
-    /// append would cross the caps.
+    /// Appends (or replaces) one topic file and its index line.
     ///
     /// # Errors
     ///
@@ -297,210 +293,103 @@ impl MemoryStore {
         files.truncate(SCAN_MAX_FILES);
         files
     }
-
-    /// Greps the topic files for `query` (case-insensitive substring), then
-    /// caps the result to the per-round recall budget.
-    #[must_use]
-    pub fn grep_recall(&self, query: &str) -> Vec<MemoryEntry> {
-        let needle = query.to_ascii_lowercase();
-        let mut hits = Vec::new();
-        for path in self.topic_files() {
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if content.to_ascii_lowercase().contains(&needle)
-                && let Ok(entry) = MemoryEntry::from_markdown(&content)
-            {
-                hits.push(entry);
-            }
-            if hits.len() >= RECALL_MAX_PICKS {
-                break;
-            }
-        }
-        hits
-    }
 }
 
-/// The dream pass (contract 025): four phases over the store.
-#[derive(Debug)]
-pub struct DreamPass;
+/// Topic-file scan ceiling (contract 025).
+pub const SCAN_MAX_FILES: usize = 200;
 
-impl DreamPass {
-    /// Runs the four phases — Orient / Gather / Consolidate / Prune — under
-    /// the `.consolidate-lock`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MemoryError::Locked`] when another dream pass holds the
-    /// lock, or the IO error otherwise.
-    pub fn run(store: &MemoryStore, now: DateTime<Utc>) -> Result<DreamReport, MemoryError> {
-        // Lock: exclusive creation (O_EXCL on POSIX, CREATE_NEW on Windows —
-        // atomic on both) so two concurrent passes cannot both acquire. The
-        // file content is the acquisition timestamp; a lock older than 1h is
-        // stale and broken (a crashed pass must not wedge the store forever).
-        // An unparseable lock is treated as stale.
-        Self::acquire_lock(store, now)?;
-        let result = Self::run_phases(store, now);
-        // Release even when the phases failed: a held lock would block every
-        // later pass for the full stale window.
-        let _ = std::fs::remove_file(store.lock_path());
-        result
-    }
-
-    /// Atomically acquires the consolidate lock. Returns `Ok(())` on
-    /// acquisition; a fresh-lock write race is impossible because creation is
-    /// exclusive, and a stale lock is removed and retried once.
-    pub(crate) fn acquire_lock(store: &MemoryStore, now: DateTime<Utc>) -> Result<(), MemoryError> {
-        let path = store.lock_path();
-        let create_exclusive = || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(now.to_rfc3339().as_bytes()))
-        };
-        match create_exclusive() {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Existing lock: honor it unless stale, then retry once —
-                // the remove/create pair races only against other staleness
-                // breakers, and exclusive creation still guarantees a single
-                // winner.
-                let fresh = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|content| DateTime::parse_from_rfc3339(&content).ok())
-                    .is_some_and(|acquired| now.timestamp() - acquired.timestamp() < 3600);
-                if fresh {
-                    return Err(MemoryError::Locked);
-                }
-                std::fs::remove_file(&path)?;
-                // The retry can only fail with AlreadyExists (another
-                // staleness breaker won the recreate race); any other IO
-                // error propagates.
-                create_exclusive().map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        MemoryError::Locked
-                    } else {
-                        MemoryError::Io(e)
-                    }
-                })
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// The four phases without the lock (internal).
-    fn run_phases(store: &MemoryStore, now: DateTime<Utc>) -> Result<DreamReport, MemoryError> {
-        // Orient: read the store state.
-        let index_before = store.read_index();
-        let files = store.topic_files();
-        // Gather: load every entry.
-        let mut entries = Vec::new();
-        for path in &files {
-            if let Ok(content) = std::fs::read_to_string(path)
-                && let Ok(entry) = MemoryEntry::from_markdown(&content)
-            {
-                entries.push(entry);
-            }
-        }
-        // Consolidate: absolutize relative dates and merge duplicates.
-        let mut consolidated: Vec<MemoryEntry> = Vec::new();
-        for mut entry in entries {
-            entry.body = absolutize_dates(&entry.body, now);
-            match consolidated.iter_mut().find(|e| e.name == entry.name) {
-                Some(existing) => {
-                    existing.body.push('\n');
-                    existing.body.push_str(&entry.body);
-                }
-                None => consolidated.push(entry),
-            }
-        }
-        // Validate EVERY consolidated entry name BEFORE writing anything: a
-        // single invalid name must not leave earlier topic files written
-        // without their index lines (contract 118 validate-before-write). The
-        // write pass re-derives the sanitized name through the same
-        // coordinate system as `append` (contracts 103/109) — the first pass
-        // guarantees it cannot fail.
-        for entry in &consolidated {
-            safe_topic_name(&entry.name)
-                .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
-        }
-        let mut lines = Vec::new();
-        for entry in &consolidated {
-            let name = safe_topic_name(&entry.name)
-                .ok_or_else(|| MemoryError::InvalidName(entry.name.clone()))?;
-            let topic = store.dir.join(format!("{name}.md"));
-            std::fs::write(topic, entry.to_markdown())?;
-            lines.push(index_line(&name, &entry.description));
-        }
-        // Prune: rebuild the index from the surviving entries, capped.
-        store.write_index_capped(&lines)?;
-        Ok(DreamReport {
-            index_lines_before: index_before.len(),
-            index_lines_after: store.read_index().len(),
-            topics: consolidated.len(),
-        })
-    }
-}
-
-/// The outcome of one dream pass.
+/// The read-time truncation result (contract 180, the CC
+/// `truncateEntrypointContent` face): what the prompt layer should inject
+/// and which cap (if any) fired.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DreamReport {
-    pub index_lines_before: usize,
-    pub index_lines_after: usize,
-    pub topics: usize,
+pub struct IndexTruncation {
+    /// The content to inject: the trimmed index when under both caps, the
+    /// line-truncated form, or the byte-truncated form cut at the last
+    /// newline before the cap.
+    pub content: String,
+    /// Line count of the ORIGINAL index.
+    pub line_count: usize,
+    /// Byte count of the ORIGINAL index.
+    pub byte_count: usize,
+    /// The line cap fired.
+    pub was_line_truncated: bool,
+    /// The byte cap fired (checked against the ORIGINAL byte count — long
+    /// lines are the failure mode the byte cap targets, so post-line-
+    /// truncation size would understate the warning).
+    pub was_byte_truncated: bool,
 }
 
-/// Converts common relative dates to absolute ISO dates (Consolidate phase).
-/// Relative words carry the *user's* calendar day, so the reference date is
-/// the local-timezone date of `now`, not the UTC date (a user writing
-/// "yesterday" late in the evening in a western timezone would otherwise
-/// get the wrong absolute date).
-///
-/// The timezone is the machine's local zone — correct for the local CLI
-/// where dream passes run on the user's host. A remote-serve deployment
-/// (M4) must thread the *user's* timezone through explicitly instead of
-/// relying on this implicit resolution.
+impl IndexTruncation {
+    /// The warning line appended to the injected content when a cap fired
+    /// (model-visible: the model can tell the user the index needs
+    /// tightening, instead of silently losing its tail). Empty when no cap
+    /// fired.
+    #[must_use]
+    pub fn warning(&self) -> String {
+        if !self.was_line_truncated && !self.was_byte_truncated {
+            return String::new();
+        }
+        let reason = if self.was_byte_truncated && !self.was_line_truncated {
+            format!(
+                "{} bytes (limit: {INDEX_MAX_BYTES}) — index entries are too long",
+                self.byte_count
+            )
+        } else if self.was_line_truncated && !self.was_byte_truncated {
+            format!("{} lines (limit: {INDEX_MAX_LINES})", self.line_count)
+        } else {
+            format!("{} lines and {} bytes", self.line_count, self.byte_count)
+        };
+        format!(
+            "> WARNING: {INDEX_FILE} is {reason}. Only part of it was loaded. \
+Keep index entries to one line under ~200 chars; move detail into topic files."
+        )
+    }
+}
+
+/// Read-time dual-cap truncation of the index content (contract 180, CC
+/// `truncateEntrypointContent` aligned): line-truncate first (a natural
+/// boundary), then byte-truncate at the last newline before the cap so the
+/// cut never lands mid-line. The write-time `write_index_capped` stays as
+/// the hard backstop; this face makes a cap firing VISIBLE to the model.
 #[must_use]
-pub fn absolutize_dates(text: &str, now: DateTime<Utc>) -> String {
-    let today = now.with_timezone(&chrono::Local).date_naive();
-    let replacements = [
-        ("yesterday", today - chrono::Days::new(1)),
-        ("today", today),
-        ("tomorrow", today + chrono::Days::new(1)),
-    ];
-    let mut out = text.to_owned();
-    for (word, date) in replacements {
-        let absolute = date.format("%Y-%m-%d").to_string();
-        out = replace_case_insensitive(&out, word, &absolute);
-    }
-    out
-}
+pub fn truncate_index(raw: &str) -> IndexTruncation {
+    let trimmed = raw.trim();
+    let content_lines: Vec<&str> = trimmed.split('\n').collect();
+    let line_count = content_lines.len();
+    let byte_count = trimmed.len();
 
-/// Case-insensitive substring replacement.
-///
-/// All positions share one coordinate system per iteration: `rest` (original
-/// casing) and `search` (lowercased) always start at the same absolute offset
-/// because both advance in lockstep, so a `pos` returned by `search.find` is
-/// used as-is to split `rest` — mixing in an absolute offset here was the
-/// double-occurrence corruption (panic up close, silent byte loss far apart).
-fn replace_case_insensitive(text: &str, word: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    // One lowercase pass per word (not per iteration): the lowered copy is
-    // reused by slicing the original at the found offsets — ASCII-only
-    // lowering preserves byte offsets, so both stay in sync.
-    let lowered = text.to_ascii_lowercase();
-    let mut search = lowered.as_str();
-    while let Some(pos) = search.find(word) {
-        let (before, after) = rest.split_at(pos);
-        out.push_str(before);
-        out.push_str(replacement);
-        rest = &after[word.len()..];
-        search = &search[pos + word.len()..];
+    let was_line_truncated = line_count > INDEX_MAX_LINES;
+    let was_byte_truncated = byte_count > INDEX_MAX_BYTES;
+
+    if !was_line_truncated && !was_byte_truncated {
+        return IndexTruncation {
+            content: trimmed.to_owned(),
+            line_count,
+            byte_count,
+            was_line_truncated,
+            was_byte_truncated,
+        };
     }
-    out.push_str(rest);
-    out
+
+    let mut truncated = if was_line_truncated {
+        content_lines[..INDEX_MAX_LINES].join("\n")
+    } else {
+        trimmed.to_owned()
+    };
+    if truncated.len() > INDEX_MAX_BYTES {
+        let cut_at = truncated[..INDEX_MAX_BYTES]
+            .rfind('\n')
+            .map_or(INDEX_MAX_BYTES, |idx| idx);
+        truncated.truncate(cut_at);
+    }
+
+    IndexTruncation {
+        content: truncated,
+        line_count,
+        byte_count,
+        was_line_truncated,
+        was_byte_truncated,
+    }
 }
 
 #[cfg(test)]

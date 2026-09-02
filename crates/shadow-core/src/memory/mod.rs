@@ -24,10 +24,13 @@
 //! [`ExtractionGate`] confining write/edit to the store directory — bash and
 //! everything else never enter the child's tool table.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use shadow_memory::MemoryStore;
 use shadow_protocol::{Event, EventKind};
 use shadow_provider::Provider;
@@ -50,6 +53,28 @@ pub use shadow_config::MemorySettings;
 /// baseline uses).
 pub const EXTRACT_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/memory-extract.md");
 
+/// The per-turn recall selector's system prompt (contract 160 revision,
+/// 2026-09-02; the CC `SELECT_MEMORIES_SYSTEM_PROMPT` criteria verbatim): the
+/// small model picks at most five clearly-useful topic files from the
+/// manifest — uncertain means excluded, an empty return is fine.
+const SELECT_MEMORIES_SYSTEM_PROMPT: &str = "You are selecting memories that will be useful to the assistant as it processes the user's query. You will be given the user's query and a list of available memory files with their filenames and descriptions.\n\nReturn a list of filenames for the memories that will clearly be useful (up to 5). Only include memories that you are certain will be helpful based on their name and description.\n- If you are unsure if a memory will be useful in processing the user's query, then do not include it in your list. Be selective and discerning.\n- If there are no memories in the list that would clearly be useful, feel free to return an empty list.\n";
+
+/// The per-session byte budget for injected recalled memories (contract 160
+/// revision): past it the prefetch stops injecting for the rest of the
+/// session (the CC `MAX_SESSION_BYTES` guard against runaway re-injection).
+const RECALL_MAX_SESSION_BYTES: usize = 64 * 1024;
+
+/// Topic files injected per recall round (contract 025's ≤5 per round).
+const RECALL_MAX_TOPICS: usize = 5;
+
+/// The dream reflection prompt template compiled in from the crate-internal
+/// markdown asset (contract 180; byte-identical copy of the reviewed
+/// finalization asset `specs/assets/shadow-180-dream-prompt.md`, the same
+/// two-copy discipline the extract prompt uses). The four template markers
+/// the assembler fills: the store directory, the session-transcript
+/// directory and the index line cap.
+pub const DREAM_PROMPT_TEMPLATE: &str = include_str!("../prompt/assets/dream.md");
+
 /// The three template markers the assembler fills: the analysis-window
 /// message count, the absolute store directory, and the topic manifest.
 const MARKER_N: &str = "{{N}}";
@@ -60,21 +85,50 @@ const MARKER_MANIFEST: &str = "{{MANIFEST}}";
 // single source (contract 160).
 use crate::prompt::texts::MEMORY_DIR_HEADER;
 
-/// Renders the `<memory>` prompt layer from the store (contract 160): first
-/// line the absolute store directory, then the `MEMORY.md` index verbatim —
-/// zero rewriting (the caps already live at write time in
-/// `write_index_capped`). An empty index yields an empty layer: the section
-/// is omitted entirely by the composer, never rendered empty.
+/// Renders the `<memory>` prompt layer from the store (contract 160; 180
+/// revision): first line the absolute store directory, then the `MEMORY.md`
+/// index through the READ-TIME dual-cap truncation with a WARNING line when
+/// a cap fired (the CC `truncateEntrypointContent` face — the model can see
+/// the index overflow and tell the user, instead of silently losing its
+/// tail; the write-time `write_index_capped` stays the hard backstop). An
+/// empty index yields an empty layer: the section is omitted entirely by the
+/// composer, never rendered empty.
 #[must_use]
 pub fn memory_layer(store: &MemoryStore) -> String {
     let index = store.read_index();
     if index.is_empty() {
         return String::new();
     }
+    // The literacy section rides the layer head (contract 160 revision):
+    // the main agent learns HOW to use the memory system from the same
+    // injection that shows it the index.
     let mut layer = format!("{}{}\n", MEMORY_DIR_HEADER, store.dir().display());
-    layer.push_str(&index.join("\n"));
+    layer.push_str(crate::prompt::texts::MEMORY_LITERACY_SECTION);
+    layer.push_str("\n\n");
+    let truncation = shadow_memory::truncate_index(&index.join("\n"));
+    layer.push_str(&truncation.content);
     layer.push('\n');
+    let warning = truncation.warning();
+    if !warning.is_empty() {
+        layer.push_str(&warning);
+        layer.push('\n');
+    }
     layer
+}
+
+/// The read-time truncation outcome for the assembly caller (contract 180):
+/// `Some(warning)` when the injected layer dropped content — the entry point
+/// surfaces it as a timeline notice so the operator sees the index needs
+/// tightening. `None` when the index fit both caps.
+#[must_use]
+pub fn memory_layer_truncation_warning(store: &MemoryStore) -> Option<String> {
+    let index = store.read_index();
+    if index.is_empty() {
+        return None;
+    }
+    let truncation = shadow_memory::truncate_index(&index.join("\n"));
+    let warning = truncation.warning();
+    (!warning.is_empty()).then_some(warning)
 }
 
 /// Renders the manifest injected into the extraction prompt: every topic
@@ -124,6 +178,22 @@ const EXTRACTION_TOOLS: [&str; 5] = ["read", "grep", "glob", "write", "edit"];
 /// The gate texts the write/edit family produces: `gate_permission` evaluates
 /// `"<tool> <path>"` — anything not matching this shape is denied outright.
 const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
+
+/// Builds the restricted child table from the session registry (contract
+/// 160/180 single source): exactly [`EXTRACTION_TOOLS`] — the write/edit
+/// family plus the free read family — so bash and everything else never
+/// enter ANY forked child's tool table (the extraction child, the dream
+/// reflection child and the recall selector all narrow through this one
+/// builder, and the boundary stays registry-level by construction).
+fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
+    let mut child_registry = ToolRegistry::new();
+    for name in EXTRACTION_TOOLS {
+        if let Some(tool) = registry.get(name) {
+            child_registry.register(Arc::clone(tool));
+        }
+    }
+    child_registry
+}
 
 /// The extraction agent's permission gate: `write`/`edit` targets must land
 /// inside the store directory (canonicalized containment — a symlink or `..`
@@ -245,6 +315,302 @@ struct Fork {
     messages: Vec<shadow_provider::ChatMessage>,
 }
 
+/// The dream reflection prompt assembled from the compiled template
+/// (contract 180): the store directory, the session-transcript directory and
+/// the index line cap ride the markers (the CC feedback loop — the prompt
+/// names the same caps the read-time truncation enforces).
+#[must_use]
+pub fn dream_prompt(store: &MemoryStore, transcript_dir: &Path) -> String {
+    super::memory::DREAM_PROMPT_TEMPLATE
+        .replace("{{MEMORY_DIR}}", &store.dir().display().to_string())
+        .replace("{{TRANSCRIPT_DIR}}", &transcript_dir.display().to_string())
+        .replace(
+            "{{INDEX_MAX_LINES}}",
+            &shadow_memory::INDEX_MAX_LINES.to_string(),
+        )
+}
+
+/// Which entry point started a dream pass (the wire value of the
+/// `DreamStarted.trigger` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DreamTrigger {
+    /// The user ran `/dream`.
+    Manual,
+    /// The session-exit arm fired (`auto_dream_on_exit`).
+    Exit,
+}
+
+impl DreamTrigger {
+    /// The wire string.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Exit => "exit",
+        }
+    }
+}
+
+/// The outcome of one LLM dream pass (contract 180): settle statistics plus
+/// the reflection agent's consolidation summary for the timeline report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamOutcome {
+    /// Topic files that exist after the pass and did not before.
+    pub topics_added: usize,
+    /// Topic files rewritten in place (merged / corrected content).
+    pub topics_updated: usize,
+    /// Settle success: `false` when the reflection turn failed or the lock
+    /// was held — the store is untouched.
+    pub ok: bool,
+    /// The reflection agent's summary (empty when the pass failed).
+    pub summary: String,
+}
+
+/// Deterministic settle after the LLM reflection pass (contract 180): the
+/// LLM wrote topic files; the settle makes the store LEGAL again — every
+/// topic name validated through the single sanitizer, every file parsed
+/// through the single frontmatter rules, then the index rebuilt from the
+/// surviving entries (`index_line` single source) under the write-time caps.
+/// Unparsable / unsafely-named files planted by the pass are REMOVED (the
+/// settle refuses content, never keeps a half-legal store); nothing is
+/// written until every surviving entry validates (the 103/118
+/// validate-before-write invariant).
+pub fn dream_settle(store: &MemoryStore) -> Result<(usize, usize), shadow_memory::MemoryError> {
+    let before: Vec<(PathBuf, String)> = store
+        .topic_files()
+        .into_iter()
+        .filter_map(|path| {
+            std::fs::read_to_string(&path)
+                .ok()
+                .map(|content| (path.clone(), content))
+        })
+        .collect();
+    let mut entries: Vec<shadow_memory::MemoryEntry> = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (path, content) in &before {
+        // A malformed file is never legal store content: remove it and
+        // continue (the reflection pass may have left a partial write
+        // behind).
+        let Ok(parsed) = shadow_memory::MemoryEntry::from_markdown(content) else {
+            let _ = std::fs::remove_file(path);
+            continue;
+        };
+        let Some(name) = shadow_memory::safe_topic_name(&parsed.name) else {
+            let _ = std::fs::remove_file(path);
+            continue;
+        };
+        if name != file_stem(path) {
+            // A legal name that does not match its file: the pair is
+            // inconsistent, the file is removed (the settle refuses, never
+            // rewrites under a different name — 103's refusal discipline).
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        if !seen.insert(name.clone()) {
+            // Two files claiming the same topic name: the later (sorted)
+            // file wins the index; the earlier file is removed so exactly
+            // one body backs each line.
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        if std::fs::write(path, parsed.to_markdown()).is_err() {
+            continue;
+        }
+        if seen_before(&before, path) {
+            updated += 1;
+        } else {
+            added += 1;
+        }
+        entries.push(parsed);
+    }
+    // Rebuild the index from the surviving entries under the caps.
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            let name = shadow_memory::safe_topic_name(&entry.name).unwrap_or_default();
+            format!("- [{name}]({name}.md) — {}", entry.description)
+        })
+        .collect();
+    store.write_index_capped(&lines)?;
+    Ok((added, updated))
+}
+
+/// True when `path` was already present in the pre-pass snapshot `before`
+/// (the added/updated split for the settle report).
+fn seen_before(before: &[(PathBuf, String)], path: &Path) -> bool {
+    before.iter().any(|(existing, _)| existing == path)
+}
+
+/// Runs one LLM dream reflection pass under the consolidate lock (contract
+/// 180): perfect fork of the live session (same provider Arc, same message
+/// prefix — the provider prompt cache is shared with the parent), restricted
+/// registry (read/grep/glob + write/edit confined to the store — bash never
+/// enters the child table, the user's 2026-09-02 decision), the dream prompt
+/// (CC four-phase alignment), then the deterministic settle. A held lock is
+/// reported as busy with the store untouched.
+///
+/// # Errors
+///
+/// Returns the lock / IO errors from the settle path; turn failures surface
+/// in [`DreamOutcome::ok`] rather than as errors (a failed reflection must
+/// still release the lock).
+pub async fn run_dream(
+    recaller: &MemoryRecaller,
+    agent: Option<&AgentLoop>,
+    trigger: DreamTrigger,
+) -> Result<DreamOutcome, shadow_memory::MemoryError> {
+    let store = recaller.store().clone();
+    // Acquire the consolidate lock (exclusive creation, stale-lock break —
+    // the 025 discipline the retired pass pinned; the LLM pass inherits it).
+    let now = Utc::now();
+    let lock_path = store.lock_path();
+    let create_exclusive = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .and_then(|mut file| file.write_all(now.to_rfc3339().as_bytes()))
+    };
+    match create_exclusive() {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let fresh = std::fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|content| chrono::DateTime::parse_from_rfc3339(&content).ok())
+                .is_some_and(|acquired| now.timestamp() - acquired.timestamp() < LOCK_STALE_SECS);
+            if fresh {
+                return Ok(DreamOutcome {
+                    ok: false,
+                    summary: String::new(),
+                    ..DreamOutcome::default()
+                });
+            }
+            std::fs::remove_file(&lock_path)?;
+            if create_exclusive().is_err() {
+                return Ok(DreamOutcome {
+                    ok: false,
+                    summary: String::new(),
+                    ..DreamOutcome::default()
+                });
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let outcome = run_dream_unlocked(recaller, agent, trigger).await;
+    // Release even when the pass failed: a held lock would block every later
+    // pass for the full stale window.
+    let _ = std::fs::remove_file(&lock_path);
+    outcome
+}
+
+/// The dream pass without the lock (internal to [`run_dream`]).
+async fn run_dream_unlocked(
+    recaller: &MemoryRecaller,
+    agent: Option<&AgentLoop>,
+    trigger: DreamTrigger,
+) -> Result<DreamOutcome, shadow_memory::MemoryError> {
+    let store = recaller.store().clone();
+    let provider = recaller.provider_handle();
+    let registry = recaller.registry_handle();
+    let mut base = ToolContext::new(recaller.facts.cwd.clone(), recaller.facts.spill_dir.clone());
+    base.timeout = recaller.facts.timeout;
+    base.sandbox = recaller.child_sandbox();
+    let max_turns = recaller.settings.dream_max_turns;
+    // The transcript directory: the session store directory (.shadow/) —
+    // the grep target the dream prompt names (narrow grep, never a whole
+    // read).
+    let transcript_dir = store
+        .dir()
+        .parent()
+        .map_or_else(|| store.dir().to_path_buf(), Path::to_path_buf);
+    let prompt = dream_prompt(&store, &transcript_dir);
+    // Fork inputs: the live session when available (the manual arm), the
+    // store-only boot otherwise (the exit arm after the agent is gone — the
+    // reflection still runs, seeded with the prompt alone).
+    let system_prompt: String;
+    let messages: Vec<shadow_provider::ChatMessage>;
+    if let Some(agent) = agent {
+        let fork = MemoryRecaller::fork_of(agent);
+        system_prompt = fork.system_prompt;
+        messages = fork.messages;
+    } else {
+        system_prompt = String::new();
+        messages = Vec::new();
+    }
+    let gate = Arc::new(ExtractionGate::new(&store));
+    let child_registry = restricted_child_registry(&registry);
+    base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
+    let window = recaller
+        .facts
+        .boundary
+        .context_window
+        .unwrap_or_else(|| provider.capability().context_window);
+    let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(base))
+        .with_compactor(
+            Arc::new(crate::compaction::Compactor::truncating_with_window(window)),
+            crate::compaction::FileState::default(),
+            None,
+        );
+    if recaller.facts.boundary.context_window.is_some() {
+        child = child.with_context_window(window);
+    }
+    if let Some(max_output_tokens) = recaller.facts.boundary.max_output_tokens {
+        child = child.with_max_output_tokens(Some(max_output_tokens));
+    }
+    if let Some(turn_timeout) = recaller.facts.boundary.turn_timeout {
+        child = child.with_turn_timeout(turn_timeout);
+    }
+    if !system_prompt.is_empty() {
+        child.set_system_prompt(system_prompt);
+    }
+    child.restore_messages(messages);
+    if child.inject(&prompt).is_err() {
+        return Ok(DreamOutcome::default());
+    }
+    let mut summary = String::new();
+    // One transient-failure retry: the ark gateway occasionally closes a
+    // turn after a huge reasoning stream with an empty success (observed
+    // live 2026-09-02). A single consecutive failure retries the turn once;
+    // a second consecutive failure abandons the pass with what the earlier
+    // turns wrote (the settle still legalizes the store).
+    let mut consecutive_failures = 0u32;
+    for _ in 0..max_turns {
+        // A turn with no tool calls is the reflection finishing with its
+        // report; a failed turn counts toward the one-retry budget.
+        let Ok(turn_events) = child.run_turn().await else {
+            consecutive_failures += 1;
+            if consecutive_failures >= 2 {
+                break;
+            }
+            continue;
+        };
+        consecutive_failures = 0;
+        summary = turn_events
+            .iter()
+            .filter_map(|event| event.kind.streamed_text())
+            .collect::<Vec<_>>()
+            .join("");
+        if is_quiet_turn(&turn_events) {
+            break;
+        }
+    }
+    let (added, updated) = dream_settle(&store)?;
+    let _ = trigger;
+    Ok(DreamOutcome {
+        topics_added: added,
+        topics_updated: updated,
+        ok: true,
+        summary: summary.trim().to_owned(),
+    })
+}
+
+/// Seconds after which a held consolidate lock is stale and broken (the
+/// retired pass's 1h window, carried over — the LLM pass can be long but
+/// never an hour).
+const LOCK_STALE_SECS: i64 = 3600;
+
 /// The per-session auto-memory recaller (contract 160). The three entry
 /// points (run / interactive / rpc) construct one after assembly and call
 /// [`MemoryRecaller::observe`] after every MAIN-loop turn; child (task-tool)
@@ -269,6 +635,13 @@ pub struct MemoryRecaller {
     /// derivation lands while one is already in flight; the exit drain runs
     /// one merged pass over a fresh fork when any marker exists).
     pending: Mutex<Vec<String>>,
+    /// Per-session recall bookkeeping (contract 160 revision): the topics
+    /// already injected and the cumulative injected bytes.
+    surfaced: Mutex<SurfacedState>,
+    /// The single parked prefetch slot (the rpc transport's
+    /// inject-then-run pair parks the handle at inject and takes it at the
+    /// run's completion arm).
+    parked: std::sync::Mutex<Option<RecallPrefetch>>,
 }
 
 /// The mutable recall state.
@@ -350,6 +723,8 @@ impl MemoryRecaller {
             registry,
             state: Mutex::new(RecallState::default()),
             pending: Mutex::new(Vec::new()),
+            surfaced: Mutex::new(SurfacedState::default()),
+            parked: std::sync::Mutex::new(None),
             denials: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -365,6 +740,20 @@ impl MemoryRecaller {
     #[must_use]
     pub fn settings(&self) -> &MemorySettings {
         &self.settings
+    }
+
+    /// A handle to the session provider Arc (the dream pass forks the same
+    /// provider the session was assembled with — contract 180).
+    #[must_use]
+    pub fn provider_handle(&self) -> Arc<dyn Provider> {
+        Arc::clone(&self.provider)
+    }
+
+    /// A handle to the session registry Arc (the dream child narrows it to
+    /// the restricted table).
+    #[must_use]
+    pub fn registry_handle(&self) -> Arc<ToolRegistry> {
+        Arc::clone(&self.registry)
     }
 
     /// Observes one completed MAIN-session turn (contract 160). Called by the
@@ -519,7 +908,252 @@ impl MemoryRecaller {
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
     }
+
+    /// Starts the per-turn recall prefetch (contract 160 revision,
+    /// 2026-09-02; the CC `startRelevantMemoryPrefetch` shape): a multi-word
+    /// user prompt spawns the selector side-query — a minimal child over the
+    /// SAME provider that picks up to five topic files from the manifest.
+    /// Single-word prompts skip (not enough context for a meaningful
+    /// selection). Returns `None` when memory is off or the prompt is a
+    /// single word; the caller consumes the result at the first safe point
+    /// AFTER the turn — the zero-wait discipline: the turn never blocks on
+    /// the selector, and an unsettled prefetch is dropped.
+    #[must_use]
+    pub fn start_recall_prefetch(&self, user_prompt: &str) -> Option<RecallPrefetch> {
+        if !self.settings.enabled {
+            return None;
+        }
+        // The CC single-word gate: prompts without whitespace lack the
+        // context a selection would need.
+        if !user_prompt.trim().contains(' ') {
+            return None;
+        }
+        if self.store.topic_files().is_empty() {
+            return None;
+        }
+        let provider = Arc::clone(&self.provider);
+        let registry = Arc::clone(&self.registry);
+        let prompt = user_prompt.to_owned();
+        let store = self.store.clone();
+        let boundary = self.facts.boundary;
+        Some(RecallPrefetch {
+            handle: tokio::spawn(async move {
+                run_recall_selector(provider, registry, &prompt, &store, &boundary).await
+            }),
+        })
+    }
+
+    /// Parks a prefetch started by a transport whose inject and run arrive
+    /// as SEPARATE requests (the rpc `agent.inject` / `agent.run` pair):
+    /// the single slot holds the handle until the run's completion arm
+    /// takes it; a second park overwrites the first (the stale selection is
+    /// dropped — its prompt was superseded).
+    pub fn park_recall_prefetch(&self, user_prompt: &str) {
+        if let Some(prefetch) = self.start_recall_prefetch(user_prompt)
+            && let Ok(mut slot) = self.parked.lock()
+        {
+            slot.replace(prefetch);
+        }
+    }
+
+    /// Takes the parked prefetch, if any (the rpc run arm).
+    pub fn take_parked_recall_prefetch(&self) -> Option<RecallPrefetch> {
+        self.parked.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// Consumes a settled prefetch (contract 160 revision): returns the
+    /// injection payload when the selector finished (zero-wait — `None` both
+    /// when still running and when nothing was selected), filters
+    /// already-surfaced topics, and enforces the per-session byte budget.
+    /// On a non-empty payload the reminder message is returned for the
+    /// caller to inject as a tail user message plus the event topic stems.
+    pub async fn collect_recall_prefetch(
+        &self,
+        prefetch: RecallPrefetch,
+    ) -> Option<RecallInjection> {
+        if !prefetch.handle.is_finished() {
+            return None;
+        }
+        let outcome = prefetch.handle.await.ok()?;
+        if outcome.selected.is_empty() {
+            return None;
+        }
+        let mut state = self.surfaced.lock().await;
+        if state.recall_bytes >= RECALL_MAX_SESSION_BYTES {
+            return None;
+        }
+        let fresh: Vec<&RecallCandidate> = outcome
+            .selected
+            .iter()
+            .filter(|candidate| !state.surfaced.contains(&candidate.stem))
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        let mut body = String::from(shadow_instructions::REMINDER_OPEN);
+        body.push_str("recalled memory:\n\n");
+        let mut stems = Vec::new();
+        for candidate in &fresh {
+            body.push_str("- ");
+            body.push_str(&candidate.stem);
+            body.push_str("\n---\n");
+            body.push_str(&candidate.body);
+            body.push_str("\n\n");
+            state.surfaced.insert(candidate.stem.clone());
+            stems.push(candidate.stem.clone());
+        }
+        body.push_str(shadow_instructions::REMINDER_CLOSE);
+        state.recall_bytes += body.len();
+        Some(RecallInjection { stems, body })
+    }
 }
+
+/// One in-flight recall selection (contract 160 revision): the join handle
+/// of the selector side-query. Dropped without awaiting when the turn ends
+/// first (the zero-wait discipline — the tokio task detaches and its result
+/// is discarded).
+pub struct RecallPrefetch {
+    handle: tokio::task::JoinHandle<RecallSelection>,
+}
+
+impl RecallPrefetch {
+    /// Whether the selector side-query has settled (tests poll this instead
+    /// of awaiting — the production path never waits).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+}
+
+impl std::fmt::Debug for RecallPrefetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecallPrefetch")
+            .field("finished", &self.handle.is_finished())
+            .finish()
+    }
+}
+
+/// The injected payload one settled prefetch produced: the topic stems (the
+/// event's audit face) and the full reminder body (the message the caller
+/// pushes as a tail user message — replayed verbatim on resume through the
+/// persisted `MemoryRecallInjected` event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallInjection {
+    /// The injected topic file stems, in injection order.
+    pub stems: Vec<String>,
+    /// The full `<system-reminder>` body.
+    pub body: String,
+}
+
+/// One selector candidate: the topic stem and its full file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecallCandidate {
+    stem: String,
+    body: String,
+}
+
+/// The selector's raw outcome: candidates picked from the manifest.
+#[derive(Debug, Default)]
+struct RecallSelection {
+    selected: Vec<RecallCandidate>,
+}
+
+/// The per-session recall bookkeeping (contract 160 revision): the topics
+/// already injected (the CC `alreadySurfaced` filter) and the cumulative
+/// injected byte count.
+#[derive(Debug, Default)]
+struct SurfacedState {
+    surfaced: std::collections::BTreeSet<String>,
+    recall_bytes: usize,
+}
+
+/// Runs the recall selector (contract 160 revision): a minimal child loop
+/// over the SAME provider with a read-only table (read/grep/glob), seeded
+/// with the manifest and the query; its single text reply lists up to five
+/// filenames, resolved back to full file bodies. Failures degrade to an
+/// empty selection — a broken recall never breaks the turn.
+async fn run_recall_selector(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    query: &str,
+    store: &MemoryStore,
+    boundary: &ChildBoundary,
+) -> RecallSelection {
+    let mut child_registry = ToolRegistry::new();
+    for name in ["read", "grep", "glob"] {
+        if let Some(tool) = registry.get(name) {
+            child_registry.register(Arc::clone(tool));
+        }
+    }
+    let _ = boundary;
+    // The selector gets a bare context (no spill, no sandbox work — it only
+    // reads the store through the manifest baked into the prompt, and its
+    // registry has no write family at all).
+    let mut context = ToolContext::new(
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        std::env::temp_dir(),
+    );
+    context.timeout = Duration::from_secs(RECALL_SELECTOR_TIMEOUT_SECS);
+    let manifest = manifest(store);
+    if manifest.is_empty() {
+        return RecallSelection::default();
+    }
+    let prompt = format!(
+        "{SELECT_MEMORIES_SYSTEM_PROMPT}\n\n## User query\n\n{query}\n\n## Available memory files\n\n{manifest}\n\nReply with up to five filenames, one per line, nothing else. Reply with nothing when none are clearly useful."
+    );
+    let mut child = AgentLoop::new(provider, Arc::new(child_registry), Arc::new(context));
+    child.set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
+    if child.inject(&prompt).is_err() {
+        return RecallSelection::default();
+    }
+    let mut reply = String::new();
+    for _ in 0..RECALL_SELECTOR_MAX_TURNS {
+        match child.run_turn().await {
+            Ok(turn_events) => {
+                reply = turn_events
+                    .iter()
+                    .filter_map(|event| event.kind.streamed_text())
+                    .collect::<Vec<_>>()
+                    .join("");
+                if reply.trim().is_empty() {
+                    continue;
+                }
+                break;
+            }
+            Err(_) => return RecallSelection::default(),
+        }
+    }
+    // Resolve the picked filenames back to full bodies: a name survives only
+    // when its file is a parseable store topic (never an arbitrary path the
+    // reply invented).
+    let mut selected = Vec::new();
+    for path in store.topic_files() {
+        let stem = file_stem(&path);
+        if !reply.contains(&stem) {
+            continue;
+        }
+        if selected.iter().any(|c: &RecallCandidate| c.stem == stem) {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            selected.push(RecallCandidate {
+                stem,
+                body: content,
+            });
+        }
+        if selected.len() >= RECALL_MAX_TOPICS {
+            break;
+        }
+    }
+    RecallSelection { selected }
+}
+
+/// The recall selector's turn cap (it answers in one or two turns).
+const RECALL_SELECTOR_MAX_TURNS: usize = 2;
+
+/// The recall selector's per-turn timeout (seconds): a stuck selector is
+/// dropped, never waited on.
+const RECALL_SELECTOR_TIMEOUT_SECS: u64 = 20;
 
 /// The parent sandbox with the store directory exempted: every path check
 /// delegates to the parent boundary (the extraction child's read family runs
@@ -600,12 +1234,7 @@ async fn run_extraction(
         .map(|path| file_stem(&path))
         .collect();
     let gate = Arc::new(ExtractionGate::new(store));
-    let mut child_registry = ToolRegistry::new();
-    for name in EXTRACTION_TOOLS {
-        if let Some(tool) = registry.get(name) {
-            child_registry.register(Arc::clone(tool));
-        }
-    }
+    let child_registry = restricted_child_registry(&registry);
     base.permission = Some(Arc::clone(&gate) as Arc<dyn PermissionGate>);
     let context = base;
     let prompt = extraction_prompt(fork.messages.len(), store);

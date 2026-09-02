@@ -19,6 +19,14 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 本合约兑现**全自动记忆闭环**：回合结束自动沉淀（周期可配置）→ 索引常驻注入
 → 模型 read 消费 → /dream 收敛 + /remember 手动补充。自动是主体，手动是补位。
 
+**2026-09-02 原地修订（shadow-180 记忆质量重设计第一环/第二环）**：用户取证
+CC 2.1.212 源码（doc/reference/memory-mechanisms-comparison.md）确认 shadow
+抽取提示词信息量约为 CC 的十分之一，且主代理系统提示零记忆素养段。本合约
+原地修订兑现两环：抽取提示词资产按 CC memoryTypes.ts 四件套（description /
+when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；主代理
+系统提示新增记忆素养段（记忆系统存在/两步保存/drift caveat/plan·task·memory
+分工，buildMemoryLines 同构）。
+
 ## 已定决策
 
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
@@ -46,8 +54,23 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 - 执行体=既有 TaskTool 子代理机制（148 边界继承）：同 provider 同窗口派生
   完美分叉式抽取代理，提示词为定稿资产 specs/assets/shadow-160-extract-prompt.md
   的编译副本（占位 {{N}}/{{MEMORY_DIR}}/{{MANIFEST}} 由装配期填充；manifest
-  来自 store.topic_files 加 frontmatter 头扫描，免 ls 回合）
+  来自 store.topic_files 加 frontmatter 头扫描，免 ls 回合）。
+  **2026-09-02 修订**：提示词资产按 CC memoryTypes.ts 逐字对齐重建——四类型
+  各带 description / when_to_save / how_to_use / body_structure 与正反例
+  （feedback 双向记录「failure AND success」、confirmations are quieter、
+  user 负判断禁令、project 相对日期转绝对写入侧完成）；WHAT_NOT_TO_SAVE 补
+  debugging-fix-recipes / CLAUDE.md-documented 两类与 **explicit-save gate**
+  （用户显式要求保存列表类内容时，先问其中 surprising / non-obvious 之处才
+  值得保存——H2 eval 0/2→3/3 的 CC 实证）。TYPE 学与正文风格约束同源
+  memory-extract.md 编译副本
 <!-- lint-ack: observable-decision-coverage — 由提示词资产一致守卫覆盖 -->
+- **主代理记忆素养段（2026-09-02 修订新增）**：主代理系统提示新增 auto memory
+  指令段（CC buildMemoryLines 同构，文本进 prompt 单源）：记忆系统位置与两步
+  保存（主题文件 + MEMORY.md 索引行）、四类型简表、**explicit-save gate**、
+  MEMORY_DRIFT_CAVEAT（记忆是时点快照，引用前对当前现状验证，冲突以现况为准
+  并更新源）、plan/task/memory 分工（非平凡实现的方案对齐用 plan、当前会话
+  步进用 task、跨会话才用 memory）。主代理因此能在会话内主动保存记忆，不再
+  全靠回合末抽取代理。注入仍只经 compose 记忆层参数一条通道（守卫延续）
 - 受限工具面：抽取代理经专用 PermissionGate 包装——read/grep/glob 放行；
   write/edit 目标必须在 store.dir 内否则直接 Deny 不进审批；bash 整体拒绝。
   越界请求一律拒绝并留诊断记录
@@ -88,6 +111,27 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
   ——每条此类记忆各占一个主题文件，绝不共用固定名相互覆盖
 - 索引消费 v1：索引行相对路径以记忆层首行绝对目录为基准由模型 read；
   per-query 相关性选择（CC findRelevantMemories 形态）明示后续合约
+  **（2026-09-02 修订：已由本合约第二环兑现，见下）**
+- **每回合相关记忆预取（2026-09-02 修订新增，CC startRelevantMemoryPrefetch
+  同构）**：用户消息为多词（含空白）时，回合开始派生预取——小模型从主题文件
+  清单（filename + description manifest，不含 MEMORY.md 本身）选择 ≤5 个
+  clearly-useful 主题文件（不确定即不选、可空返，SELECT_MEMORIES 判据同 CC），
+  被选主题文件全文经类型化事件注入本回合。**零等待消费**：预取结算前绝不
+  阻塞回合；结算后于回合内首个安全点消费一次（CC settledAt 轮询语义），回合
+  结束仍未结算则放弃不注入。单回合会话字节预算帽（超出零注入），already-
+  surfaced 去重（同会话不重复注入同一主题文件）。无向量无 embedding——选择
+  靠 manifest 的 name/description，属结构化面，红线不破。配置随 [memory]
+  enabled 总开关走，无新键（用户定夺 2026-09-02）
+- **注入形态（2026-09-02 修订，用户定夺）**：类型化事件（shadow-protocol 新
+  EventKind 变体，与 LazyInstructionInjected / TodoReminderInjected 同族
+  additive 纪律），TUI 渲染为 system-reminder 样式时间线块；事件可审计、可
+  resume 重建
+- **读时索引截断检测（2026-09-02 修订新增，CC truncateEntrypointContent
+  同构）**：记忆层装配时对 MEMORY.md 做 200 行 / 25KiB 双帽读时截断——先按
+  行截，再按字节在最后一个换行处截；触发任一帽时在注入内容尾部追加 WARNING
+  行（指明哪顶帽、多少行/字节被丢弃、指引索引行保持单行精简）——模型看得见
+  截断发生。写时 `write_index_capped` 硬兜底保留。180 的 dream prompt 引用
+  帽常量形成 CC 同款反馈环
 - 安全面定性：记忆目录是用户可信本地面，注入不经 sanitize 数据边界标注
   （033 面向外部数据）；抽取代理写权受目录硬边界约束即安全边界本体
 
@@ -101,6 +145,7 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-config/src/lib.rs
+- crates/shadow-protocol/src/**
 - shadow.toml.example
 - specs/assets/shadow-160-extract-prompt.md
 
@@ -112,10 +157,11 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
 - 不绕过 compose 记忆层参数旁路拼串进系统提示词
 - 会话运行中不得因记忆写入而重排当次系统提示词（快照纪律）
 - 回合返回路径不得同步等待抽取完成（fire-and-forget 纪律）
+- 预取不得阻塞回合返回路径（零等待消费纪律，2026-09-02 修订钉死）
+- 索引截断不得静默（读时截断必须伴随 WARNING 注入，2026-09-02 修订钉死）
 
 ## 排除范围
 
-- per-query 相关性记忆选择与新鲜度注入（CC findRelevantMemories 形态）
 - cron 式夜间调度基建（CC /dream nightly 对应物，待调度面立项）
 - team memory 多机同步
 - 记忆编辑/删除命令族（仅 remember 写入与 dream 收敛）
@@ -282,6 +328,80 @@ fork 受限子代理沉淀）+ dream 双触发 + 结构化召回；claude-code �
     层级: 单元
   当 解析预置索引每一行相对路径（以记忆层首行目录为基准）
   那么 全部行命中真实文件（read 消费闭环无死链）
+
+### Rule: memory-quality — 抽取质量与主代理素养（2026-09-02 修订新增）
+
+场景: 抽取提示词四件套对齐 CC（critical）
+  标签: critical
+  测试:
+    过滤: test_extract_prompt_types_have_four_guidance_parts
+    层级: 守卫
+  当 解析编译副本提示词的类型学段
+  那么 user/feedback/project/reference 四类型各含 description、
+  when_to_save、body_structure 指导与正反例，且 explicit-save gate 与
+  feedback 双向记录条目在场
+
+场景: 主代理记忆素养段注入
+  测试:
+    过滤: test_main_agent_memory_literacy_section_injected
+    层级: 集成
+  当 装配受信项目会话
+  那么 系统提示词含记忆素养段（两步保存、explicit-save gate、drift caveat、
+  plan/task/memory 分工）
+
+### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
+
+场景: 多词查询触发预取并注入命中主题
+  测试:
+    过滤: test_multiword_query_prefetch_injects_relevant_topics
+    层级: 集成
+  当 用户消息为多词且小模型选择器返回主题文件清单
+  那么 被选主题全文经类型化事件注入本回合
+
+场景: 零等待消费
+  测试:
+    过滤: test_prefetch_never_blocks_turn
+    层级: 集成
+  当 预取在回合结束前未结算
+  那么 回合正常完成且该回合零注入（不阻塞、不等待）
+
+场景: 单词查询零预取
+  测试:
+    过滤: test_single_word_query_skips_prefetch
+    层级: 单元
+  当 用户消息为单词（无空白）
+  那么 预取不派生
+
+场景: 同会话已注入主题去重与字节预算帽
+  测试:
+    过滤: test_prefetch_dedup_and_byte_budget
+    层级: 单元
+  当 同一主题已在本会话注入且累计注入字节超帽
+  那么 已注入主题不再重复入选、超帽回合零注入
+
+场景: 选择器空返零注入
+  测试:
+    过滤: test_selector_empty_return_injects_nothing
+    层级: 单元
+  当 小模型选择器返回空清单（不确定即不选）
+  那么 零注入发生
+
+### Rule: index-truncation-warning — 读时截断检测（2026-09-02 修订新增）
+
+场景: 超行帽读时截断并注入 WARNING（critical）
+  标签: critical
+  测试:
+    过滤: test_index_over_line_cap_truncated_with_warning
+    层级: 单元
+  当 MEMORY.md 超 200 行时装配记忆层
+  那么 注入内容仅含前 200 行且尾部 WARNING 行指明被丢弃行数
+
+场景: 超字节帽在换行边界截断
+  测试:
+    过滤: test_index_over_byte_cap_cut_at_newline
+    层级: 单元
+  当 MEMORY.md 超 25KiB（长行形态）时装配记忆层
+  那么 注入内容在最后一个换行处截断且 WARNING 行指明字节帽触发
 
 ### Rule: dream-and-manual — 收敛与手动补位
 

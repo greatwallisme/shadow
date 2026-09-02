@@ -9,7 +9,14 @@ satisfies: [REQ-SHADOW-014]
 ## 意图
 
 实现跨会话结构化记忆：MEMORY.md 索引 + 主题文件 + auto-dream 收敛。
-明确排除向量召回，一律结构化文件存储与 grep 检索。
+明确排除向量召回，一律结构化文件存储与 LLM 查询选择检索。
+
+**2026-09-02 原地修订（shadow-180 记忆质量重设计第三环）**：用户对 CC 2.1.212
+取证（doc/reference/memory-mechanisms-comparison.md）证实纯代码 dream pass 是
+「跑了但什么也没变好」的假收敛——CC 的 dream 是 LLM 反思代理。本合约原地修订
+将 dream 升级为分叉 LLM 反思代理（四阶段 prompt 对齐 CC generateDreamPrompt），
+纯代码 pass 与 `grep_recall`（substring 匹配，非 CC 对应物，生产零调用死面）
+随之退役。`.consolidate-lock`、validate-before-write、索引帽三面不变。
 
 ## 已定决策
 
@@ -17,18 +24,46 @@ satisfies: [REQ-SHADOW-014]
 - 索引：`MEMORY.md`（无 frontmatter，≤200 行 / 25KB，每行 `- [Title](file.md) — one-line hook`）
 - 主题文件：每记忆一 markdown，YAML frontmatter：`name` / `description` / `type`；type 四类：`user` / `feedback` / `project` / `reference`
 - 自动写入：会话结束时 fork 受限子代理自动沉淀纠错 / 偏好 / 技术决策
-- 召回（无向量）：`MEMORY.md` 常驻 system prompt + `grep` 检索 + LLM 查询选择主题文件（扫描上限 200 文件、每轮 ≤5 个）
-- dream 收敛：`/dream` 手动 + 会话结束空闲自动双触发；四阶段 Orient / Gather / Consolidate / Prune；`.consolidate-lock` 防并发
+- 召回（无向量）：`MEMORY.md` 常驻 system prompt + **LLM 查询选择主题文件**
+  （160 修订版兑现：预取小模型从 manifest 选 ≤5 个主题文件注入；扫描上限
+  200 文件）。**grep_recall 删除（2026-09-02 修订）**：substring 匹配选不出
+  「名字描述有用但措辞不同」的记忆，且生产零调用死面——被 LLM 选择器取代，
+  不留死代码（用户定夺 2026-09-02）
+- dream 收敛：`/dream` 手动 + 会话退出自动双触发；**LLM 反思代理（2026-09-02
+  修订）**——分叉代理跑四阶段 prompt（CC generateDreamPrompt 同款，去 logs/
+  team 段）：Orient 读索引 + skim 主题文件；Gather 找漂移记忆 + grep
+  `.shadow/` 会话 JSONL 转录（narrow grep 不整读）；Consolidate 合并新信号进
+  既有文件（不造近似重复）、相对日期转绝对（语境级由 LLM 完成，代码词面替换
+  退役）、删除被现实反驳的事实；Prune 索引降级超长行（>200 字符行的内容归位
+  主题文件）、删 stale/superseded 指针、解决矛盾；附 Reconcile AGENTS.md/
+  CLAUDE.md 段（memory stale 删记忆 / 指令文件 stale 标注矛盾交用户）；
+  prompt 引用索引帽常量（200 行/25KB）与读时截断 WARNING（160 修订）形成
+  反馈环。纯代码 DreamPass 四阶段实现退役删除（用户定夺 2026-09-02）
+- `.consolidate-lock` 防并发：LLM 反思 pass 与手动 /dream 共用同一锁；锁语义
+  不变（独占创建、1h 陈旧锁可破）
+- dream 子代理工具面（2026-09-02 用户定夺）：read/grep/glob 放行 + write/edit
+  限 store.dir（ExtractionGate 同族），bash 整体不进注册表（032 注册表层
+  边界纪律）
+- 退出臂（2026-09-02 用户定夺）：auto_dream_on_exit=true 时 drain(60s) → LLM
+  dream，超时键 `[memory] dream_timeout_secs` 默认 120s（非正整数启动报错，
+  同族解析纪律）；TUI 状态栏黄色 dreaming... 随起随灭（180 可见性环）
 
 ## 边界
 
 ### 允许修改
 - crates/shadow-memory/**
+- crates/shadow-core/src/memory/**
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/rpc.rs
+- crates/shadow-config/src/lib.rs
+- shadow.toml.example
 
 ### 禁止做
 - 不引入 embedding / 向量库 / 语义检索
-- 不绕过 `grep` 结构化召回
 - 不并发执行 dream 而不加锁
+- dream 子代理不得获得 store.dir 之外任何写权；bash 不进其工具表
+- 纯代码 DreamPass 不得保留双轨（替换退役，用户定夺 2026-09-02）
 
 ## 完成条件
 
@@ -61,13 +96,21 @@ satisfies: [REQ-SHADOW-014]
 
 ### Rule: memory-recall — 召回
 
-场景: grep 结构化召回
+场景: LLM 查询选择召回（修订 2026-09-02，兑现已定决策）
   测试:
-    过滤: test_grep_based_recall
-    层级: 单元
-  假设 查询词存在于主题文件
-  当 执行 `grep` 检索
-  那么 返回匹配文件且每轮选择 ≤5 个
+    过滤: test_multiword_query_prefetch_injects_relevant_topics
+    层级: 集成
+  假设 主题文件清单含与查询相关的 name/description
+  当 小模型选择器执行每回合预取
+  那么 被选主题文件（每轮 ≤5 个）全文注入且扫描上限 200 文件保持
+
+场景: grep_recall 死面删除（修订 2026-09-02）
+  测试:
+    过滤: test_grep_recall_removed_structural
+    层级: 守卫
+  假设 shadow-memory 生产段源码
+  当 检索 grep_recall 定义与调用
+  那么 不存在（死面随退役删除，不留零调用 API）
 
 场景: 无向量依赖
   测试:
@@ -77,23 +120,40 @@ satisfies: [REQ-SHADOW-014]
   当 检索 embedding / 向量库依赖
   那么 不存在
 
-### Rule: dream — 收敛
+### Rule: dream — 收敛（LLM 反思代理，修订 2026-09-02）
 
-场景: /dream 四阶段收敛
+场景: /dream 四阶段 LLM 反思收敛（critical）
+  标签: critical
   测试:
     过滤: test_dream_four_phases
     层级: 集成
   假设 记忆目录含冗余与矛盾条目
   当 触发 `/dream`
-  那么 完成 Orient / Gather / Consolidate / Prune 且索引压回上限
+  那么 分叉 LLM 代理完成 Orient / Gather / Consolidate / Prune 四阶段、
+  索引压回上限、报告回显时间线（`.consolidate-lock` 下执行）
 
-场景: 相对日期转绝对
+场景: dream 子代理工具面受限
   测试:
-    过滤: test_dream_absolutizes_dates
+    过滤: test_dream_agent_tool_surface_restricted
     层级: 单元
-  假设 主题文件含相对日期
-  当 Consolidate 阶段
-  那么 相对日期转为绝对日期
+  当 构造 dream 子代理注册表
+  那么 read/grep/glob 放行、write/edit 仅 store.dir、bash 零注册
+
+场景: 相对日期由 LLM 语境级绝对化
+  测试:
+    过滤: test_dream_prompt_instructs_date_absolutization
+    层级: 守卫
+  当 审查 dream 反思 prompt 资产
+  那么 Consolidate 指令明文要求相对日期转绝对日期（代码词面替换退役，
+  092 废除的根据）
+
+场景: dream prompt 引用索引帽常量与截断反馈环
+  测试:
+    过滤: test_dream_prompt_references_index_caps
+    层级: 守卫
+  当 审查 dream 反思 prompt 资产
+  那么 Prune 指令引用 200 行 / 25KB 索引帽与「超长索引行降级归位主题文件」
+  要求（CC 反馈环同构）
 
 场景: 并发锁防冲突
   测试:
@@ -103,7 +163,16 @@ satisfies: [REQ-SHADOW-014]
   当 执行
   那么 仅一个获得 `.consolidate-lock` 执行，另一个等待或跳过
 
+场景: 退出臂 LLM dream 超时键
+  测试:
+    过滤: test_exit_dream_timeout_key
+    层级: 集成
+  当 auto_dream_on_exit=true 且 dream_timeout_secs=120（默认）时会话退出
+  那么 drain 后执行 LLM dream、超时上限生效、TUI 黄色 dreaming... 随起随灭；
+  false 时零执行
+
 ## 排除范围
 
 - 嵌套子代理运行时（合约 026）
 - 向量记忆（明确排除）
+- cron 式夜间调度（CC /dream nightly，待调度面立项）

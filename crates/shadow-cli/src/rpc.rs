@@ -197,7 +197,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller.store()).await;
+            crate::run::run_exit_dream(recaller, Some(&agent)).await;
         }
     }
     ExitCode::SUCCESS
@@ -352,6 +352,10 @@ where
 }
 
 /// Handles one request line, always producing a well-formed JSON-RPC response.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the rpc method dispatch is one match table over the wire protocol; splitting arms into helpers would scatter the protocol surface the SDK mirrors (docs/protocol/protocol.md)"
+)]
 async fn handle(
     agent: &mut AgentLoop,
     line: &str,
@@ -391,6 +395,13 @@ async fn handle(
                 // behave identically.
                 Err("cannot inject after cancel; call reset first".to_owned())
             } else {
+                // Contract 160 revision: the recall prefetch rides every
+                // injected prompt on the rpc transport too — the pending
+                // handle parks on the recaller, and the next `agent.run`
+                // completion arm consumes it (zero-wait).
+                if let Some(recaller) = recaller {
+                    recaller.park_recall_prefetch(message);
+                }
                 agent
                     .inject(message)
                     .map(|()| json!({ "ok": true }))
@@ -407,11 +418,33 @@ async fn handle(
                 }))
             } else {
                 match agent.run_turn().await {
-                    Ok(events) => {
+                    Ok(mut events) => {
                         // Contract 160: a successful turn feeds the
                         // auto-memory observer (fire-and-forget).
                         if let Some(recaller) = recaller {
                             recaller.observe(agent, &events).await;
+                            // Contract 160 revision: consume a prefetch that
+                            // `agent.inject` started (zero-wait — an
+                            // unsettled selector is dropped).
+                            if let Some(prefetch) = recaller.take_parked_recall_prefetch()
+                                && let Some(injection) =
+                                    recaller.collect_recall_prefetch(prefetch).await
+                            {
+                                let _ = agent.inject_memory_recall(&injection.body);
+                                let recall_event = shadow_protocol::Event {
+                                    seq: events.last().map_or(1, |e| e.seq + 1),
+                                    ts: shadow_core::agent::session_clock().now(),
+                                    turn_id: events
+                                        .last()
+                                        .map(|event| event.turn_id.clone())
+                                        .unwrap_or_default(),
+                                    kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                                        topics: injection.stems,
+                                        content: injection.body,
+                                    },
+                                };
+                                events.push(recall_event);
+                            }
                         }
                         Ok(json!({ "ok": true, "events": events }))
                     }
