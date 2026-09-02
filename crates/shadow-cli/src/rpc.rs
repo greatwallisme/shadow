@@ -395,17 +395,19 @@ async fn handle(
                 // behave identically.
                 Err("cannot inject after cancel; call reset first".to_owned())
             } else {
+                let injected = agent.inject(message).map(|()| json!({ "ok": true }));
                 // Contract 160 revision: the recall prefetch rides every
-                // injected prompt on the rpc transport too — the pending
-                // handle parks on the recaller, and the next `agent.run`
-                // completion arm consumes it (zero-wait).
-                if let Some(recaller) = recaller {
-                    recaller.park_recall_prefetch(message);
+                // VALIDATED inject on the rpc transport — the park happens
+                // only after `agent.inject` accepted the payload, so a
+                // rejected inject (empty message, post-cancel) leaves no
+                // parked handle for an unrelated later run to consume
+                // (review finding 6, park-timing fix).
+                if injected.is_ok()
+                    && let Some(recaller) = recaller
+                {
+                    recaller.park_recall_prefetch(agent, message);
                 }
-                agent
-                    .inject(message)
-                    .map(|()| json!({ "ok": true }))
-                    .map_err(|e| e.to_string())
+                injected.map_err(|e| e.to_string())
             }
         }
         "agent.run" => {
@@ -428,7 +430,7 @@ async fn handle(
                             // unsettled selector is dropped).
                             if let Some(prefetch) = recaller.take_parked_recall_prefetch()
                                 && let Some(injection) =
-                                    recaller.collect_recall_prefetch(prefetch).await
+                                    recaller.collect_recall_prefetch(agent, prefetch).await
                             {
                                 let _ = agent.inject_memory_recall(&injection.body);
                                 let recall_event = shadow_protocol::Event {
@@ -528,6 +530,17 @@ mod tests {
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("rpc", Vec::new()));
         AgentLoop::new(provider, registry, context)
+    }
+
+    /// A throwaway memory store under the system temp dir, removed by the
+    /// caller when the test ends (the rpc-side tests need a recaller only
+    /// for wiring; the store stays empty).
+    fn memory_store_fixture(tag: &str) -> (shadow_memory::MemoryStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("shadow-rpc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp project dir");
+        let store = shadow_memory::MemoryStore::open(&dir).expect("store opens");
+        (store, dir)
     }
 
     #[test]
@@ -719,5 +732,64 @@ mod tests {
         assert_eq!(value[0]["result"]["ok"], true);
         assert_eq!(value[1]["id"], 2);
         assert_eq!(value[1]["error"]["code"], -32000);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_park_only_after_inject_validation() {
+        // Contract 160 revision (review fix): a REJECTED inject (empty
+        // message) must not park a recall prefetch — no parked handle may
+        // survive to be consumed by an unrelated later run.
+        let mut agent = agent();
+        let (store, dir) = memory_store_fixture("rpc-park-timing");
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("rpc-recall", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::MemorySettings {
+                auto_extract: false,
+                extract_every_n_turns: 1,
+                extract_max_turns: 5,
+                extract_drain_timeout_secs: 60,
+                auto_dream_on_exit: false,
+                dream_max_turns: 30,
+                dream_timeout_secs: 120,
+                enabled: true,
+            },
+            Arc::clone(&provider),
+            &agent,
+            registry,
+            shadow_core::subagent::ChildBoundary::default(),
+        );
+        // An empty message: inject rejects it; the park must not happen.
+        let response = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":""}}"#,
+            Some(&recaller),
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
+        assert!(
+            value["error"].is_object(),
+            "the empty inject is rejected: {value}"
+        );
+        assert!(
+            recaller.take_parked_recall_prefetch().is_none(),
+            "a rejected inject leaves NO parked prefetch"
+        );
+        // A validated inject may park (an empty store yields None, but the
+        // path itself must run without error).
+        let response = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.inject","params":{"message":"hello world"}}"#,
+            Some(&recaller),
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
+        assert_eq!(value["result"]["ok"], true, "the valid inject passes");
+        assert!(
+            recaller.take_parked_recall_prefetch().is_none(),
+            "an empty store starts no prefetch (topic gate)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

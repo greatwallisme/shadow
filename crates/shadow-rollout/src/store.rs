@@ -1051,6 +1051,14 @@ fn redact_event(event: &Event) -> Event {
                 content: shadow_audit::sanitize_text(content),
             }
         }
+        EventKind::DreamFinished { ok, summary } => EventKind::DreamFinished {
+            ok: *ok,
+            // The reflection summary quotes transcript / memory content
+            // (LLM-generated): the same export-edge redaction as the recall
+            // body scrubs credential-shaped lines (contract 180 revision,
+            // 2026-09-03 audit-in decision).
+            summary: shadow_audit::sanitize_text(summary),
+        },
         other => other.clone(),
     };
     redacted

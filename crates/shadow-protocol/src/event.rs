@@ -471,6 +471,15 @@ impl EventKind {
                 // enters the audit projection (redacted at the export edge,
                 // contract 027 revision — the same face 172/174 cover).
                 | Self::Compaction { .. }
+                // The dream lifecycle is a memory-store mutation driven by
+                // the harness: which trigger ran and whether the settle
+                // succeeded are audit-relevant operator facts (contract 180
+                // revision, 2026-09-03 decision: audit-in). The reflection
+                // summary is LLM-generated conversation-adjacent content —
+                // its body is redacted at the export edge, the same face
+                // MemoryRecallInjected covers.
+                | Self::DreamStarted { .. }
+                | Self::DreamFinished { .. }
         )
     }
 }
@@ -1245,5 +1254,22 @@ mod tests {
         assert_eq!(old.kind.compaction_summary(), None);
         // Summary-bearing Compaction events enter the audit projection.
         assert!(with_body.is_audit_event());
+    }
+
+    // Contract 180 revision (2026-09-03 audit-in decision): the dream
+    // lifecycle enters the audit projection through the single-source gate.
+    // The projection-arm agreement is asserted on the shadow-audit side
+    // (audit depends on protocol, never the reverse).
+    #[test]
+    fn test_dream_events_in_audit_projection() {
+        let started = EventKind::DreamStarted {
+            trigger: "manual".to_owned(),
+        };
+        let finished = EventKind::DreamFinished {
+            ok: true,
+            summary: "merged 2 topics".to_owned(),
+        };
+        assert!(started.is_audit_event(), "DreamStarted is audited");
+        assert!(finished.is_audit_event(), "DreamFinished is audited");
     }
 }

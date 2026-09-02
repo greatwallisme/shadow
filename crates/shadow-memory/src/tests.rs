@@ -479,6 +479,38 @@ fn test_truncate_index_over_byte_cap_cuts_at_newline() {
 }
 
 #[test]
+fn test_truncate_index_multibyte_safe() {
+    // Contract 160 revision (multibyte-safe fix): CJK index lines are the
+    // common case — the raw byte cap can land inside a multi-byte UTF-8
+    // char. Truncation must never panic and the result must stay valid
+    // UTF-8, cut at a character boundary before the last newline.
+    let cjk_line = "— 每行中文索引条目用于多字节截断验证测试数据".repeat(3);
+    let lines: Vec<String> = (0..150)
+        .map(|i| format!("- [主题-{i}](主题-{i}.md) — {cjk_line}"))
+        .collect();
+    let raw = lines.join("\n");
+    assert!(raw.len() > INDEX_MAX_BYTES, "fixture crosses the byte cap");
+    let t = truncate_index(&raw);
+    assert!(t.was_byte_truncated);
+    assert!(
+        t.content.len() <= INDEX_MAX_BYTES,
+        "content is under the byte cap: {}",
+        t.content.len()
+    );
+    // No panic above means every slice stayed on a char boundary; an
+    // explicit re-validation pins the invariant.
+    let _ = std::str::from_utf8(t.content.as_bytes()).expect("valid UTF-8");
+    // The no-newline long-line shape: a single CJK line over the cap has no
+    // newline to cut at — the fallback cut is still boundary-safe.
+    let single = format!("- [主题](主题.md) — {}", "汉".repeat(20_000));
+    assert!(single.len() > INDEX_MAX_BYTES);
+    let t = truncate_index(&single);
+    assert!(t.was_byte_truncated);
+    assert!(t.content.len() <= INDEX_MAX_BYTES);
+    let _ = std::str::from_utf8(t.content.as_bytes()).expect("valid UTF-8");
+}
+
+#[test]
 fn test_legacy_dream_pass_removed_structural() {
     // Contract 180 retirement guard (user decision 2026-09-02): the
     // mechanical dream pass and its date-rewriting helpers are gone — the

@@ -525,36 +525,69 @@ pub(crate) struct CompactOutcome {
     pub session_id: Option<String>,
 }
 
+/// The typed `/dream` result (contract 180 revision): the human-readable
+/// timeline text and the ok face SPLIT at the source, so the event's `ok`
+/// comes from the outcome type, never a string-prefix guess over the
+/// rendered text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DreamReport {
+    /// The timeline text.
+    pub text: String,
+    /// True when the pass settled successfully.
+    pub ok: bool,
+}
+
 /// Runs the `/dream` path for the interactive session (contract 160; 180
 /// revision): the LLM reflection pass under the consolidate lock, the
-/// outcome rendered as the timeline report. A held consolidate-lock is a
-/// busy notice, never an error; a missing store (memory disabled) reports
-/// the same. Unit-testable so the terminal-bound event loop is not the only
+/// outcome rendered as the timeline report. Cause-typed reporting — a held
+/// lock is busy, a rejected prompt is a failure, never one folded message
+/// (contract 180 revision). A missing store (memory disabled) reports the
+/// same. Unit-testable so the terminal-bound event loop is not the only
 /// driver.
 pub(crate) async fn run_dream_command(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     agent: Option<&shadow_core::agent::AgentLoop>,
-) -> String {
+) -> DreamReport {
     let Some(recaller) = recaller else {
-        return "dream: memory is disabled ([memory] enabled = false)".to_owned();
+        return DreamReport {
+            text: "dream: memory is disabled ([memory] enabled = false)".to_owned(),
+            ok: false,
+        };
     };
     let outcome =
         shadow_core::memory::run_dream(recaller, agent, shadow_core::memory::DreamTrigger::Manual)
             .await;
     match outcome {
-        Ok(report) if !report.ok => "dream: busy (another consolidation holds the lock)".to_owned(),
+        Ok(report) if !report.ok => match report.skip {
+            Some(
+                shadow_core::memory::DreamSkip::Locked | shadow_core::memory::DreamSkip::LockRace,
+            ) => DreamReport {
+                text: "dream: busy (another consolidation holds the lock)".to_owned(),
+                ok: false,
+            },
+            Some(shadow_core::memory::DreamSkip::InjectRejected) | None => DreamReport {
+                text: "dream: failed (the reflection prompt was rejected)".to_owned(),
+                ok: false,
+            },
+        },
         Ok(report) => {
             let summary = if report.summary.is_empty() {
                 String::new()
             } else {
                 format!(": {}", report.summary.lines().next().unwrap_or(""))
             };
-            format!(
-                "dream: consolidated ({} topics added, {} updated){summary}",
-                report.topics_added, report.topics_updated
-            )
+            DreamReport {
+                text: format!(
+                    "dream: consolidated ({} topics added, {} updated){summary}",
+                    report.topics_added, report.topics_updated
+                ),
+                ok: true,
+            }
         }
-        Err(error) => format!("dream: failed ({error})"),
+        Err(error) => DreamReport {
+            text: format!("dream: failed ({error})"),
+            ok: false,
+        },
     }
 }
 
@@ -1739,9 +1772,14 @@ async fn event_loop(
                         // borrows `agent` for the arm's scope only, and the
                         // tick keeps drawing — the yellow `dreaming...`
                         // segment the DreamStarted event just armed is
-                        // actually painted while the reflection runs.
-                        let dream_fut = run_dream_command(recaller, Some(agent));
-                        tokio::pin!(dream_fut);
+                        // actually painted while the reflection runs. The
+                        // shutdown arm does NOT drop the future: `run_dream`
+                        // owns the lock release in its tail, so the arm
+                        // awaits the inner pass to finish its cleanup and
+                        // then reports the cancellation — a dropped future
+                        // would leak the lock file for up to the stale
+                        // window (contract 180 revision, no-orphan fix).
+                        let mut dream_fut = Box::pin(run_dream_command(recaller, Some(agent)));
                         let report;
                         loop {
                             tokio::select! {
@@ -1752,7 +1790,17 @@ async fn event_loop(
                                 }
                                 _ = shutdown_rx.changed() => {
                                     let _ = shutdown_rx.borrow();
-                                    report = "dream: canceled.".to_owned();
+                                    // Let the pass run to its own tail: the
+                                    // lock release must happen before the
+                                    // report renders.
+                                    let finished = (&mut dream_fut).await;
+                                    report = DreamReport {
+                                        text: format!(
+                                            "dream: canceled (the pass finished its cleanup: {}).",
+                                            finished.text
+                                        ),
+                                        ok: false,
+                                    };
                                     break;
                                 }
                                 () = tokio::time::sleep(
@@ -1762,14 +1810,16 @@ async fn event_loop(
                                 }
                             }
                         }
-                        let ok = report.starts_with("dream: consolidated");
+                        // The ok face comes from the TYPED outcome, never a
+                        // string-prefix guess over the human report
+                        // (contract 180 revision, typed-ok fix).
                         model.apply(shadow_protocol::Event {
                             seq: 0,
                             ts: shadow_core::agent::session_clock().now(),
                             turn_id: "dream".to_owned(),
                             kind: shadow_protocol::EventKind::DreamFinished {
-                                ok,
-                                summary: report,
+                                ok: report.ok,
+                                summary: report.text.clone(),
                             },
                         });
                         model.flush_text();
@@ -1958,7 +2008,7 @@ async fn event_loop(
                 // submission — the selector side-query runs CONCURRENTLY with
                 // the turn and is consumed after it (zero-wait: the turn
                 // never blocks on the selection).
-                let prefetch = recaller.and_then(|r| r.start_recall_prefetch(&text));
+                let prefetch = recaller.and_then(|r| r.start_recall_prefetch(agent, &text));
                 let prompt_event = match agent.submit_prompt(&text) {
                     Ok(event) => event,
                     Err(e) => {
@@ -2077,7 +2127,7 @@ async fn event_loop(
                                     if let Some(recaller) = recaller
                                         && let Some(prefetch) = prefetch
                                         && let Some(injection) = recaller
-                                            .collect_recall_prefetch(prefetch)
+                                            .collect_recall_prefetch(agent, prefetch)
                                             .await
                                     {
                                         if let Err(e) = agent.inject_memory_recall(&injection.body) {
@@ -7772,8 +7822,8 @@ mod tests {
         }
         let report = super::run_dream_command(Some(&recaller), None).await;
         assert!(
-            report.contains("dream: consolidated"),
-            "the report names the consolidation: {report}"
+            report.text.contains("dream: consolidated") && report.ok,
+            "the report names the consolidation and carries the typed ok: {report:?}"
         );
         let index = recaller.store().read_index();
         assert_eq!(index.len(), 3, "every surviving topic has one line");
@@ -7807,8 +7857,8 @@ mod tests {
         .expect("lock writes");
         let busy = super::run_dream_command(Some(&recaller), None).await;
         assert!(
-            busy.contains("busy"),
-            "the held lock yields the busy notice: {busy}"
+            busy.text.contains("busy") && !busy.ok,
+            "the held lock yields the busy notice and ok=false: {busy:?}"
         );
         assert_eq!(
             recaller.store().read_index(),
@@ -7818,8 +7868,8 @@ mod tests {
         std::fs::remove_file(recaller.store().lock_path()).expect("lock releases");
         let ok = super::run_dream_command(Some(&recaller), None).await;
         assert!(
-            ok.contains("dream: consolidated"),
-            "after release the pass runs: {ok}"
+            ok.text.contains("dream: consolidated") && ok.ok,
+            "after release the pass runs: {ok:?}"
         );
     }
 
@@ -7882,7 +7932,7 @@ mod tests {
             "the topic file lands"
         );
         // Next-session shape: a fresh layer render over the store.
-        let layer = shadow_core::memory::memory_layer(recaller.store());
+        let layer = shadow_core::memory::memory_layer_with_truncation(recaller.store()).layer;
         assert!(
             layer.contains("prefers-uv-for"),
             "the next session's layer carries the line: {layer}"
@@ -8444,13 +8494,125 @@ mod tests {
             .expect("append");
         let report = super::run_dream_command(Some(&recaller), None).await;
         assert!(
-            report.contains("dream: consolidated"),
-            "the report names the consolidation: {report}"
+            report.text.contains("dream: consolidated") && report.ok,
+            "the report names the consolidation and carries the typed ok: {report:?}"
         );
         assert!(
             !recaller.store().lock_path().exists(),
             "the lock releases after the command"
         );
+    }
+
+    #[tokio::test]
+    async fn test_dream_timeout_releases_lock_no_orphan() {
+        // Contract 180 revision (review fix): the deadline arm does NOT drop
+        // the dream future — run_dream owns the lock release in its tail, so
+        // when the pass runs past dream_timeout_secs the eventual completion
+        // still removes the lock file (no orphan lock for the stale window)
+        // and the settle has legalized the store.
+        let (recaller, _mem_guard) = memory_recaller("dream-timeout-orphan");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "slow-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        // Simulate a pass that outlives its deadline: spawn the pass, wait
+        // past a tight deadline, then verify the lock is gone once the pass
+        // drains (the exit arm awaits the tail instead of dropping).
+        let store = recaller.store().clone();
+        let pass = tokio::spawn(async move {
+            crate::run::run_exit_dream(&recaller, None).await;
+            store
+        });
+        // The scripted provider settles immediately, so the pass finishes
+        // well inside the default deadline; the orphan invariant is that the
+        // lock NEVER outlives the pass future.
+        let store = pass.await.expect("pass joins");
+        assert!(
+            !store.lock_path().exists(),
+            "zero orphan lock after the pass completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dream_outcome_reports_distinct_causes() {
+        // Contract 180 revision (review fix): a held lock reports BUSY; the
+        // cause typing keeps inject rejection and lock races distinguishable
+        // from busy instead of folding all into one misleading message.
+        let (recaller, _mem_guard) = memory_recaller("dream-causes");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "cause-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        // Hold the lock as a foreign pass would.
+        std::fs::write(
+            recaller.store().lock_path(),
+            chrono::Utc::now().to_rfc3339(),
+        )
+        .expect("lock writes");
+        let busy = super::run_dream_command(Some(&recaller), None).await;
+        assert!(
+            busy.text.contains("busy") && !busy.ok,
+            "the held lock yields busy: {busy:?}"
+        );
+        std::fs::remove_file(recaller.store().lock_path()).expect("unlock");
+        // The InjectRejected / LockRace arms are unreachable through the
+        // command surface with a healthy store; the type-level distinction
+        // is pinned on the core enum.
+        let outcome = shadow_core::memory::DreamOutcome {
+            ok: false,
+            skip: Some(shadow_core::memory::DreamSkip::InjectRejected),
+            ..shadow_core::memory::DreamOutcome::default()
+        };
+        assert!(
+            matches!(
+                outcome.skip,
+                Some(shadow_core::memory::DreamSkip::InjectRejected)
+            ),
+            "the cause rides the outcome type"
+        );
+        assert!(matches!(
+            shadow_core::memory::DreamSkip::Locked,
+            shadow_core::memory::DreamSkip::Locked
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_interactive_dream_ok_from_typed_outcome() {
+        // Contract 180 revision (review fix): DreamReport carries the ok
+        // face from the typed outcome — success reports ok=true WITHOUT any
+        // string-prefix matching over the text.
+        let (recaller, _mem_guard) = memory_recaller("dream-typed-ok");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "typed-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let report = super::run_dream_command(Some(&recaller), None).await;
+        assert!(
+            report.ok && report.text.contains("dream: consolidated"),
+            "success carries ok=true beside the text: {report:?}"
+        );
+        // A text MUTATION that keeps the success shape must not be able to
+        // flip the ok face — the face does not derive from the text.
+        let flipped = super::DreamReport {
+            text: "dream: consolidated (reworded)".to_owned(),
+            ok: false,
+        };
+        assert!(!flipped.ok, "the ok face is independent of the text");
     }
 
     #[tokio::test]

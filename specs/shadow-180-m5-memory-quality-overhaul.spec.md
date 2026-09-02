@@ -21,6 +21,13 @@ estimate: 2d
 需求：dreaming 时 TUI 状态栏必须显示黄色 dreaming...，结束自动消失）、注入
 事件与截断 WARNING 的时间线渲染。
 
+**2026-09-03 原地修订（HEAD 684a974 评审修复，17 findings 中落点在本合约的
+8 条）**：dream 事件审计内+补门控（is_audit_event 单源纳入两变体，summary
+导出脱敏补齐）、prompt 管道指令改为受限 grep 工具语义、settle 统计根治、
+超时孤儿锁根治、ok 语义折叠误导分型、TUI ok 判定类型化、计数面与截断
+TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes 八场景
+（含两 critical）。
+
 ## 已定决策
 
 - **dream 反思 prompt 资产单源**：`specs/assets/shadow-180-dream-prompt.md`
@@ -34,7 +41,11 @@ estimate: 2d
   200 行 / 25KiB 帽内（引用帽常量）+ 超长索引行（>200 字符）降级——内容归位
   主题文件、行缩短 + 删 stale/superseded 指针 + 解决矛盾；附 Reconcile
   AGENTS.md/CLAUDE.md 段（memory stale → 删或改写记忆；指令文件疑似 stale →
-  不改文件、标注矛盾列出交用户）
+  不改文件、标注矛盾列出交用户）。
+  **工具语义一致（2026-09-03 评审修订，finding 3 落点）**：prompt 内不得出现
+  shell 管道语法（`grep -rn "..." dir/ | tail`）——dream 子代理工具表 bash
+  零注册（本合约已定决策），转录检索指令必须以受限 grep 工具可执行的语义
+  表述（grep 工具 + 单文件/模式约束），指令面与能力面一致
 <!-- lint-ack: observable-decision-coverage — 由 dream 四阶段与 prompt 守卫场景覆盖 -->
 - **纯代码 DreamPass 退役（用户定夺 2026-09-02）**：`DreamPass::run`/
   `run_phases`/`absolutize_dates`/`replace_case_insensitive` 及其测试面整体
@@ -42,13 +53,16 @@ estimate: 2d
   "shipped today" 误换成日期）；`/dream` 与退出臂均改派分叉 LLM 反思代理。
   零双轨残留（025 禁止做钉死）
 <!-- lint-ack: observable-decision-coverage — 由退役守卫场景覆盖 -->
-- **settle 后置步（确定性收口，103/118 不变量迁移）**：LLM 反思 pass 完成后，
-  在锁内跑确定性 settle——读盘 diff 主题文件集合 → 全部主题名过
-  `safe_topic_name` 全量校验（**先校验后写**，非法名中止 settle 且零部分写，
-  103 同源消毒 / 118 先校验后写延续）→ 重建索引（`index_line` 单源格式，
-  `write_index_capped` 硬帽兜底）。LLM 反思阶段的产出质量交给 prompt，
-  落盘合法性与索引一致性交给 settle——LLM 不写索引
-<!-- lint-ack: observable-decision-coverage — 由 settle 校验中止场景覆盖 -->
+- **settle 后置步（确定性收口，103/118 不变量迁移；2026-09-03 评审修订）**：
+  LLM 反思 pass 完成后，在锁内跑确定性 settle——读盘 diff 主题文件集合 →
+  全部主题名过 `safe_topic_name` 全量校验（**先校验后写**，非法名中止 settle
+  且零部分写，103 同源消毒 / 118 先校验后写延续）→ 重建索引（`index_line`
+  单源格式，`write_index_capped` 硬帽兜底）。**added/updated 统计（finding 4
+  根治）**：基线快照必须在 settle 之前拍摄（进锁后、反思 pass 前），settle
+  不得用自身读盘结果自比——`seen_before(&before, path)` 对自摄快照恒真的
+  形态退役，topics_added/topics_updated 必须真实反映 diff。LLM 反思阶段的
+  产出质量交给 prompt，落盘合法性与索引一致性交给 settle——LLM 不写索引
+<!-- lint-ack: observable-decision-coverage — 由 settle 校验中止与统计真实两场景覆盖 -->
 - **dream 子代理装配**：完美分叉（同 provider 同 system prompt 同消息前缀，
   160 抽取代理同族）；工具面 read/grep/glob + write/edit 限 store.dir
   （ExtractionGate 同族，bash 零注册——用户定夺）；父沙箱继承 + store 豁免
@@ -57,20 +71,36 @@ estimate: 2d
   （非正整数启动报错，同族解析纪律）；两键经 shadow-config 单源解析进
   shadow.toml.example（134 镜像守卫随迁）
 <!-- lint-ack: observable-decision-coverage — 由退出臂超时键场景覆盖 -->
-- **退出臂时序（用户定夺 2026-09-02）**：auto_dream_on_exit=true 时
-  drain(extract_drain_timeout_secs) → LLM dream（dream_timeout_secs 上限，
-  spawn_blocking 不在 runtime worker 上阻塞）；false 时零行为变化（默认）。
-  /dream 手动臂同样派生 LLM 反思代理，锁忙返回忙提示语义不变
+- **退出臂时序（用户定夺 2026-09-02；2026-09-03 评审修订超时孤儿根治）**：
+  auto_dream_on_exit=true 时 drain(extract_drain_timeout_secs) → LLM dream
+  （dream_timeout_secs 上限）；false 时零行为变化（默认）。/dream 手动臂同样
+  派生 LLM 反思代理，锁忙返回忙提示语义不变。**超时不留孤儿（finding 5
+  根治）**：超时放弃不得靠 drop future 实现——锁释放与 settle 收口必须在
+  超时路径同样执行（结构性保证：锁 RAII/收口在 future 内部不可被外部 drop
+  跳过，或超时臂显式补锁释放），锁文件不得残留至多 1h stale 窗口；TUI
+  /dream 臂的 shutdown 弃跑同纪律（零孤儿锁零孤儿任务钉死，禁止做段已钉）
 - **可见性事件（protocol additive 纪律，用户定夺类型化事件）**：
   `EventKind::DreamStarted { trigger }` / `DreamFinished { ok, summary }`
   两变体（trigger ∈ manual / exit；summary 为 LLM 反思回报的收口摘要）；
   `EventKind::MemoryRecallInjected { topics: Vec<String> }`（160 修订的预取
   注入事件）；三者与 LazyInstructionInjected / TodoReminderInjected 同族
-  additive——旧会话文件零该事件照常反序列化。TUI 渲染：DreamStarted 起状态栏
+  additive——旧会话文件零该事件照常反序列化。**审计面（2026-09-03 用户定夺：
+  审计内+补门控）**：`is_audit_event()` 单源门控纳入 DreamStarted /
+  DreamFinished 两变体（shadow-audit project() 既有两臂由死代码转活），
+  会话导出含 dream 生命周期记录；DreamFinished.summary 为 LLM 生成内容，
+  导出脱敏单源 redact_event 补 summary sanitize（与 MemoryRecallInjected
+  content 同族，finding 12 落点）。TUI 渲染：DreamStarted 起状态栏
   **黄色 "dreaming..."**，DreamFinished 即消失（用户硬性需求：随起随灭），
   手动 /dream 与退出臂两面同覆盖；MemoryRecallInjected 渲染为 system-reminder
   样式时间线块
-<!-- lint-ack: decision-coverage — 由状态栏起灭与注入渲染两场景覆盖（test_status_bar_yellow_dreaming_starts_and_clears / test_memory_recall_injected_renders_as_notice） -->
+<!-- lint-ack: decision-coverage — 由状态栏起灭与注入渲染两场景覆盖（test_status_bar_yellow_dreaming_starts_and_clears / test_memory_recall_injected_renders_as_notice）；审计内定夺由 audit-projection 场景覆盖 -->
+- **ok 语义与类型化通道（2026-09-03 评审修订）**：DreamOutcome.ok 只表达
+  settle 成败；锁被占、prompt 注入被拒、stale 锁竞争失败三种成因必须分型
+  回报（枚举/结构化面），消费面（/dream 文案、run_exit_dream 文案、TUI
+  notice 级别）按成因分型渲染——不得把一切非成功折叠为 busy 误导排障
+  （finding 7/11 落点）。interactive 的 DreamFinished.ok 判定不得用报告
+  文案字符串前缀反推（`starts_with("dream: consolidated")` 退役）——ok 从
+  类型化 DreamOutcome 直传（finding 16 落点）
 - **索引截断 WARNING（160 修订读时检测）的落点**：装配期
   `memory_layer` 对 MEMORY.md 双帽读时截断 + WARNING 行；同一次截断在
   timeline 落一条 notice（操作者可见），TUI 渲染为普通时间线通知——不新增
@@ -105,6 +135,14 @@ estimate: 2d
 - dream 子代理不得获得 store.dir 之外写权；bash 不进其工具表
 - dream 反思 prompt 不得出现 specs/assets 与 crate 副本漂移（两副本守卫）
 - settle 不得在校验通过前写任何主题文件（先校验后写）
+- settle 的 added/updated 统计不得以 settle 自身读盘结果为基线自比
+  （评审 finding 4 钉死，2026-09-03）
+- 超时放弃不得以 drop future 跳过锁释放与 settle 收口（评审 finding 5
+  钉死，2026-09-03）
+- dream 反思 prompt 不得包含受限工具表不可执行的 shell 管道指令（评审
+  finding 3 钉死，2026-09-03）
+- DreamFinished.ok 判定不得从报告文案字符串反推（评审 finding 16 钉死，
+  2026-09-03）
 - dreaming 状态不得由 TUI 自行推断（必须来自事件投影，core 不注入 UI）
 - 退出臂不得超出 dream_timeout_secs 等待（超时放弃，不留孤儿任务）
 - 不引入向量/embedding/语义检索（红线）
@@ -211,3 +249,64 @@ estimate: 2d
     层级: 单元
   当 dream_timeout_secs 配置为 0 或负数
   那么 启动以分类错误拒绝而非回落默认
+
+### Rule: dream-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
+
+场景: dream 生命周期进审计投影（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_events_in_audit_projection
+    层级: 单元
+  当 对 DreamStarted / DreamFinished 事件跑 is_audit_event 与 audit project
+  那么 两变体均过门控且产出审计记录（trigger 与 ok/summary 摘要可见），
+  summary 经导出脱敏 sanitize（credential 形态清洗）
+
+场景: settle 统计真实（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_settle_added_updated_reflect_pre_pass_snapshot
+    层级: 单元
+  假设 反思 pass 前基线快照含 1 个主题文件、反思后落盘 3 个（2 新 1 更新）
+  当 settle 执行
+  那么 topics_added=2、topics_updated=1（自摄快照恒真形态退役）
+
+场景: 反思 prompt 零 shell 管道
+  测试:
+    过滤: test_dream_prompt_no_shell_pipeline_structural
+    层级: 守卫
+  当 扫描 prompt 资产与编译副本
+  那么 不含 shell 管道语法（`| tail` 等），转录检索指令以受限 grep 工具
+  语义表述，两副本守卫同步改写
+
+场景: 超时零孤儿锁
+  测试:
+    过滤: test_dream_timeout_releases_lock_no_orphan
+    层级: 单元
+  假设 反思回合持续超过 dream_timeout_secs
+  当 退出臂超时放弃
+  那么 锁文件即刻释放（不残留至 stale 窗口）、后续 /dream 立即可用、
+  存储处于合法态
+
+场景: ok 成因分型回报
+  测试:
+    过滤: test_dream_outcome_reports_distinct_causes
+    层级: 单元
+  当 锁被占、prompt 注入被拒、stale 锁竞争失败分别发生
+  那么 三种成因以可区分的类型化形态回报，文案不再统一折叠为
+  busy/锁占用误导（DreamOutcome::default() 当失败用法的形态退役）
+
+场景: interactive ok 类型化直传
+  测试:
+    过滤: test_interactive_dream_ok_from_typed_outcome
+    层级: 单元
+  当 /dream 完成并构造 DreamFinished 事件
+  那么 ok 从类型化 DreamOutcome 直传、文案仅作展示（starts_with 前缀
+  反推退役）
+
+场景: 记忆层装配单次读取同源
+  测试:
+    过滤: test_memory_layer_single_read_with_truncation
+    层级: 单元
+  当 装配记忆层
+  那么 注入内容与截断警告出自同一次 read_index + truncate（双读 TOCTOU
+  退役），两次查询间索引变化不产生警告与内容不一致

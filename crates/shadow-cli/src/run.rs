@@ -1702,7 +1702,9 @@ fn open_memory_store_in(
 /// discipline (158/159/160) means mid-session disk writes reach the prompt
 /// next session, never this one.
 pub(crate) fn memory_layer_of(store: Option<&shadow_memory::MemoryStore>) -> String {
-    store.map_or_else(String::new, shadow_core::memory::memory_layer)
+    store.map_or_else(String::new, |s| {
+        shadow_core::memory::memory_layer_with_truncation(s).layer
+    })
 }
 
 /// The ONE memory-aware assembly (contract 160): resolves the store and the
@@ -2115,7 +2117,7 @@ pub async fn run(
     // right after the turn.
     let prefetch = recaller
         .as_ref()
-        .and_then(|r| r.start_recall_prefetch(&prompt));
+        .and_then(|r| r.start_recall_prefetch(&agent, &prompt));
     let prompt_event = match agent.submit_prompt(&prompt) {
         Ok(event) => event,
         Err(e) => return fail(json, &e.to_string(), 2),
@@ -2128,7 +2130,7 @@ pub async fn run(
         persisted = false;
         err_out(format!("shadow: warning: failed to persist prompt: {e}"));
     }
-    let events = match agent.run_turn().await {
+    let mut events = match agent.run_turn().await {
         Ok(events) => events,
         Err(e) => return fail_turn(json, &store, session_id.as_deref(), &agent, &e),
     };
@@ -2138,14 +2140,18 @@ pub async fn run(
         recaller.observe(&agent, &events).await;
         // Contract 160 revision: consume the recall prefetch after the turn
         // (zero-wait — an unsettled selector is dropped). The payload lands
-        // as a tail user reminder message plus its persisted audit event.
+        // as a tail user reminder message plus its audit event APPENDED to
+        // the turn's event list, so the persisted file order (prompt → turn
+        // events → recall) matches the real conversation order and the
+        // --json report carries the recall event like every other transport
+        // (review findings 2/14, persist-order fix).
         if let Some(prefetch) = prefetch
-            && let Some(injection) = recaller.collect_recall_prefetch(prefetch).await
+            && let Some(injection) = recaller.collect_recall_prefetch(&agent, prefetch).await
         {
             if let Err(e) = agent.inject_memory_recall(&injection.body) {
                 err_out(format!("shadow: warning: memory recall inject failed: {e}"));
             } else {
-                let recall_event = shadow_protocol::Event {
+                events.push(shadow_protocol::Event {
                     seq: events.last().map_or(1, |e| e.seq + 1),
                     ts: shadow_core::agent::session_clock().now(),
                     turn_id: events
@@ -2156,20 +2162,13 @@ pub async fn run(
                         topics: injection.stems,
                         content: injection.body,
                     },
-                };
-                if let Some(sid) = &session_id
-                    && let Err(e) = store.append_batch(sid, std::slice::from_ref(&recall_event))
-                {
-                    persisted = false;
-                    err_out(format!(
-                        "shadow: warning: failed to persist recall event: {e}"
-                    ));
-                }
+                });
             }
         }
     }
     // Persist the produced events to the session (append-only, one pass so a
-    // long session is not re-scanned once per event).
+    // long session is not re-scanned once per event). The recall event rides
+    // the same batch AFTER the turn events.
     if let Some(sid) = &session_id
         && let Err(e) = store.append_batch(sid, &events)
     {
@@ -2235,11 +2234,14 @@ pub(crate) fn report_extraction_denials(denials: &[String]) {
 
 /// The exit-time dream consolidation (contract 160; 180 revision): the LLM
 /// reflection pass under the consolidate lock, bounded by the operator's
-/// `dream_timeout_secs` (a slow reflection never wedges the exit path — past
-/// the deadline the pass is abandoned, the lock's stale-window release
-/// covers the leftover), AFTER the session answer is out. A busy lock is a
-/// no-op, never an exit failure. `agent` is the still-alive session when the
-/// caller holds one (the perfect fork rides its prompt cache).
+/// `dream_timeout_secs` (a slow reflection never wedges the exit path). The
+/// timeout does not DROP the future: `run_dream` owns the lock release and
+/// the settle in its own tail, so the deadline arm waits for the inner pass
+/// to finish its cleanup and then reports the abandonment — a dropped
+/// future would leak the lock file for up to the full stale window
+/// (contract 180 revision, no-orphan fix). A busy lock is a no-op, never an
+/// exit failure. `agent` is the still-alive session when the caller holds
+/// one (the perfect fork rides its prompt cache).
 pub(crate) async fn run_exit_dream(
     recaller: &shadow_core::memory::MemoryRecaller,
     agent: Option<&shadow_core::agent::AgentLoop>,
@@ -2252,7 +2254,20 @@ pub(crate) async fn run_exit_dream(
     .await;
     match outcome {
         Ok(Ok(report)) if !report.ok => {
-            err_out("shadow: dream skipped (another pass holds the lock)");
+            // Cause-typed reporting (contract 180 revision): a held lock is
+            // busy; a rejected prompt or a lost lock race is a failure —
+            // never fold both into "another pass holds the lock".
+            match report.skip {
+                Some(
+                    shadow_core::memory::DreamSkip::Locked
+                    | shadow_core::memory::DreamSkip::LockRace,
+                ) => {
+                    err_out("shadow: dream skipped (another pass holds the lock)");
+                }
+                Some(shadow_core::memory::DreamSkip::InjectRejected) | None => {
+                    err_out("shadow: warning: dream failed (prompt rejected)");
+                }
+            }
         }
         Ok(Ok(report)) => {
             err_out(format!(
@@ -2494,6 +2509,84 @@ mod tests {
             messages[1].content.as_deref(),
             Some(body.as_str()),
             "byte-for-byte replay of the reminder body"
+        );
+    }
+
+    #[test]
+    fn test_run_recall_event_persisted_in_conversation_order() {
+        // Contract 160 revision (review fix): the recall event APPENDS to
+        // the turn's event list (prompt → turn events → recall), so the
+        // persisted file order equals the real conversation order — a
+        // resume rebuild replays the assistant reply BEFORE the recall
+        // body, the exact bytes the provider saw. Also pins the --json
+        // parity face: the recall event rides the same `events` list the
+        // rpc transport reports.
+        let recall_body = format!(
+            "{open}recalled memory:\n\n- user-role\n---\ndata scientist\n\n{close}",
+            open = shadow_instructions::REMINDER_OPEN,
+            close = shadow_instructions::REMINDER_CLOSE
+        );
+        let mut events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "what is the user role".to_owned(),
+                },
+            ),
+            event(
+                2,
+                "turn-1",
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "the user is a data scientist".to_owned(),
+                },
+            ),
+        ];
+        // The consume arm pushes (never pre-persists): append the recall
+        // event the way run.rs now does.
+        events.push(event(
+            3,
+            "turn-1",
+            EventKind::MemoryRecallInjected {
+                topics: vec!["user-role".to_owned()],
+                content: recall_body.clone(),
+            },
+        ));
+        // File order == conversation order: assistant text before recall.
+        let assistant_index = events
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::TextDelta { .. }))
+            .expect("assistant event");
+        let recall_index = events
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::MemoryRecallInjected { .. }))
+            .expect("recall event");
+        assert!(
+            assistant_index < recall_index,
+            "the recall lands AFTER the turn events"
+        );
+        // The resumed message list replays in the same order.
+        let messages = reconstruct_messages(&events);
+        let contents: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        let recall_position = contents
+            .iter()
+            .position(|c| c.contains("recalled memory"))
+            .expect("recall replays");
+        let assistant_position = contents
+            .iter()
+            .position(|c| c.contains("data scientist"))
+            .expect("assistant replays");
+        assert!(
+            assistant_position < recall_position,
+            "resume replays the assistant reply before the recall body"
+        );
+        assert_eq!(
+            contents[recall_position], recall_body,
+            "byte-for-byte replay of the recall body"
         );
     }
 

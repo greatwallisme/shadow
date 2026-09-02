@@ -12,7 +12,7 @@ use shadow_provider::{
 
 use super::{
     DREAM_PROMPT_TEMPLATE, EXTRACT_PROMPT_TEMPLATE, ExtractionGate, MemoryRecaller, MemorySettings,
-    extraction_prompt, manifest, memory_layer, memory_layer_truncation_warning,
+    extraction_prompt, manifest, memory_layer_truncation_warning, memory_layer_with_truncation,
 };
 use crate::agent::AgentLoop;
 use crate::subagent::ChildBoundary;
@@ -430,8 +430,12 @@ async fn test_memory_layer_absent_and_snapshot_stable() {
     // Empty store: the layer is empty (composer omits the section) and the
     // disk index changing later does not reflow the already-built layer.
     let (store, _guard) = guarded_store("layer");
-    assert_eq!(memory_layer(&store), "", "empty store renders no layer");
-    let layered = memory_layer(&store);
+    assert_eq!(
+        memory_layer_with_truncation(&store).layer,
+        "",
+        "empty store renders no layer"
+    );
+    let layered = memory_layer_with_truncation(&store).layer;
     std::fs::write(
         store.index_path(),
         "- [Later](later.md) — appeared mid-session\n",
@@ -441,10 +445,41 @@ async fn test_memory_layer_absent_and_snapshot_stable() {
         layered, "",
         "the previously rendered layer is byte-stable across disk changes"
     );
-    let fresh = memory_layer(&store);
+    let fresh = memory_layer_with_truncation(&store).layer;
     assert!(
         fresh.contains("Later") && fresh.starts_with("Memory directory: "),
         "a fresh render picks the new index with the directory header"
+    );
+}
+
+#[test]
+fn test_memory_layer_single_read_with_truncation() {
+    // Contract 180 revision (review fix): the injected layer and the
+    // truncation warning come from ONE read_index + truncate pass — the
+    // assembly struct carries both, so they can never disagree (the
+    // double-read TOCTOU face is retired).
+    let (store, _guard) = guarded_store("layer-single-read");
+    let lines: Vec<String> = (0..210)
+        .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
+        .collect();
+    std::fs::write(store.index_path(), lines.join("\n")).expect("index write");
+    let assembly = memory_layer_with_truncation(&store);
+    let warning = assembly
+        .warning
+        .expect("an over-cap index yields the warning from the same read");
+    assert!(
+        warning.contains("210 lines (limit: 200)"),
+        "the warning names the dropped tail: {warning}"
+    );
+    assert!(
+        assembly.layer.contains(&warning),
+        "the SAME warning text is embedded in the injected layer"
+    );
+    // The injected content is the truncated form (200 lines), not the full
+    // 210 — layer and warning describe one and the same truncation.
+    assert!(
+        assembly.layer.contains("topic-199") && !assembly.layer.contains("topic-200\n"),
+        "the layer carries exactly the truncated content the warning describes"
     );
 }
 
@@ -463,7 +498,7 @@ async fn test_index_lines_point_to_readable_files() {
             })
             .expect("append");
     }
-    let layer = memory_layer(&store);
+    let layer = memory_layer_with_truncation(&store).layer;
     let header_dir = layer
         .lines()
         .next()
@@ -545,7 +580,7 @@ async fn test_memory_index_injected_into_system_prompt() {
             })
             .expect("append");
     }
-    let layer = memory_layer(&store);
+    let layer = memory_layer_with_truncation(&store).layer;
     let prompt = crate::prompt::compose_system_prompt(
         crate::prompt::BaselineSource::Bundled,
         &crate::prompt::PromptLayers {
@@ -634,6 +669,63 @@ fn test_dream_prompt_asset_matches_compiled_structural() {
     ] {
         assert!(asset.contains(marker), "asset carries {marker}");
     }
+}
+
+#[test]
+fn test_dream_prompt_no_shell_pipeline_structural() {
+    // Contract 180 revision (review fix): the reflection child has NO bash
+    // tool, so the prompt must not instruct shell pipelines — the
+    // transcript-search guidance names the grep tool's semantics instead.
+    for source in [super::DREAM_PROMPT_TEMPLATE] {
+        for banned in ["| tail", "| head", "| grep", "grep -rn", "| wc"] {
+            assert!(
+                !source.contains(banned),
+                "the dream prompt must not instruct a shell pipeline ({banned})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_dream_settle_added_updated_reflect_pre_pass_snapshot() {
+    // Contract 180 revision (review fix): the added/updated split compares
+    // the settled store against the PRE-PASS baseline — 1 topic before, 3
+    // after (2 new + 1 rewritten) reports added=2 / updated=1, not the
+    // self-comparison that made `added` permanently zero.
+    let (store, _guard) = guarded_store("settle-stats");
+    store
+        .append(&MemoryEntry {
+            name: "kept".to_owned(),
+            description: "kept hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "old body".to_owned(),
+        })
+        .expect("append");
+    // The pre-pass baseline: exactly one topic file.
+    let baseline = super::snapshot_topic_files(&store);
+    assert_eq!(baseline.len(), 1);
+    // The reflection pass writes: rewrites `kept`, adds `fresh-a`/`fresh-b`.
+    store
+        .append(&MemoryEntry {
+            name: "kept".to_owned(),
+            description: "kept hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "updated body".to_owned(),
+        })
+        .expect("rewrite");
+    for name in ["fresh-a", "fresh-b"] {
+        store
+            .append(&MemoryEntry {
+                name: name.to_owned(),
+                description: format!("{name} hook"),
+                kind: MemoryType::Project,
+                body: format!("{name} body"),
+            })
+            .expect("add");
+    }
+    let (added, updated) = super::dream_settle(&store, &baseline).expect("settle succeeds");
+    assert_eq!(added, 2, "the two new topics count as added");
+    assert_eq!(updated, 1, "the rewritten topic counts as updated");
 }
 
 /// A deterministic sandbox double for the inheritance test: it records every
@@ -762,17 +854,17 @@ fn test_gate_allows_store_path_containing_spaces() {
 fn test_single_word_query_skips_prefetch() {
     // The CC single-word gate: a prompt without whitespace never spawns a
     // selector side-query.
-    let (recaller, _agent, _guard) = recaller_over("prefetch-single", 1, |_| {
+    let (recaller, agent, _guard) = recaller_over("prefetch-single", 1, |_| {
         vec![vec![ProviderChunk::Text {
             text: "quiet".to_owned(),
         }]]
     });
     assert!(
-        recaller.start_recall_prefetch("hello").is_none(),
+        recaller.start_recall_prefetch(&agent, "hello").is_none(),
         "a single-word prompt skips the prefetch"
     );
     assert!(
-        recaller.start_recall_prefetch("").is_none(),
+        recaller.start_recall_prefetch(&agent, "").is_none(),
         "an empty prompt skips the prefetch"
     );
 }
@@ -781,7 +873,7 @@ fn test_single_word_query_skips_prefetch() {
 async fn test_prefetch_dedup_and_byte_budget() {
     // The selector picks the seeded topic; a second identical selection
     // dedups to nothing (already-surfaced filter).
-    let (recaller, _agent, _guard) = recaller_over("prefetch-dedup", 1, |_| {
+    let (recaller, mut agent, _guard) = recaller_over("prefetch-dedup", 1, |_| {
         vec![
             vec![
                 ProviderChunk::Text {
@@ -808,17 +900,21 @@ async fn test_prefetch_dedup_and_byte_budget() {
         .expect("append");
     let prompt = "what is the user role about";
     let prefetch = recaller
-        .start_recall_prefetch(prompt)
+        .start_recall_prefetch(&agent, prompt)
         .expect("multi-word prompt spawns a prefetch");
-    let first = wait_for_selection(&recaller, prefetch).await;
+    let first = wait_for_selection(&recaller, &agent, prefetch).await;
     let first = first.expect("the settled selector surfaces the topic");
     assert_eq!(first.stems, vec!["user-role".to_owned()]);
     assert!(first.body.contains("recalled memory"));
+    // The surfaced filter scans the LIVE context (contract 160 revision,
+    // 2026-09-03): the dedup source is the injected message, so the first
+    // payload must land in the agent before the second round.
+    agent.inject_memory_recall(&first.body).expect("injects");
     // A second identical selection dedups to nothing.
     let prefetch = recaller
-        .start_recall_prefetch(prompt)
+        .start_recall_prefetch(&agent, prompt)
         .expect("second prefetch spawns");
-    let second = wait_for_selection(&recaller, prefetch).await;
+    let second = wait_for_selection(&recaller, &agent, prefetch).await;
     assert!(
         second.is_none(),
         "an already-surfaced topic does not inject twice"
@@ -829,6 +925,7 @@ async fn test_prefetch_dedup_and_byte_budget() {
 /// wait on a stuck selector past one second).
 async fn wait_for_selection(
     recaller: &MemoryRecaller,
+    agent: &AgentLoop,
     prefetch: super::RecallPrefetch,
 ) -> Option<super::RecallInjection> {
     // Wait for the selector task to settle, then consume once.
@@ -839,7 +936,7 @@ async fn wait_for_selection(
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    recaller.collect_recall_prefetch(prefetch).await
+    recaller.collect_recall_prefetch(agent, prefetch).await
 }
 
 #[tokio::test]
@@ -847,7 +944,7 @@ async fn test_multiword_query_prefetch_injects_relevant_topics() {
     // The full prefetch loop: a multi-word prompt spawns the selector, the
     // scripted model picks the seeded topic, and the settled payload carries
     // the reminder body with the topic content.
-    let (recaller, _agent, _guard) = recaller_over("prefetch-multi", 1, |_| {
+    let (recaller, agent, _guard) = recaller_over("prefetch-multi", 1, |_| {
         vec![vec![
             ProviderChunk::Text {
                 text: "user-role".to_owned(),
@@ -865,9 +962,9 @@ async fn test_multiword_query_prefetch_injects_relevant_topics() {
         })
         .expect("append");
     let prefetch = recaller
-        .start_recall_prefetch("what role does the user have")
+        .start_recall_prefetch(&agent, "what role does the user have")
         .expect("a multi-word prompt spawns the prefetch");
-    let injection = wait_for_selection(&recaller, prefetch)
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
         .await
         .expect("the selected topic surfaces");
     assert_eq!(injection.stems, vec!["user-role".to_owned()]);
@@ -978,7 +1075,7 @@ fn test_index_over_line_cap_truncated_with_warning() {
         .map(|i| format!("- [topic-{i}](topic-{i}.md) — hook {i}"))
         .collect();
     std::fs::write(store.index_path(), lines.join("\n")).expect("index write");
-    let layer = memory_layer(&store);
+    let layer = memory_layer_with_truncation(&store).layer;
     assert_eq!(
         layer.lines().filter(|l| l.starts_with("- [topic-")).count(),
         200,
@@ -1003,7 +1100,7 @@ fn test_index_over_byte_cap_cut_at_newline() {
         .map(|i| format!("- [topic-{i}](topic-{i}.md) — {}", "x".repeat(300)))
         .collect();
     std::fs::write(store.index_path(), lines.join("\n")).expect("index write");
-    let layer = memory_layer(&store);
+    let layer = memory_layer_with_truncation(&store).layer;
     assert!(
         layer.contains("entries are too long"),
         "the warning names the byte cap"
@@ -1028,7 +1125,7 @@ async fn test_main_agent_memory_literacy_section_injected() {
             body: "data scientist".to_owned(),
         })
         .expect("append");
-    let layer = memory_layer(&store);
+    let layer = memory_layer_with_truncation(&store).layer;
     assert!(layer.starts_with("Memory directory: "));
     assert!(
         layer.contains("## Auto memory"),
@@ -1110,7 +1207,7 @@ async fn test_dream_four_phases() {
 async fn test_prefetch_never_blocks_turn() {
     // The zero-wait discipline: an unsettled selector yields None (the turn
     // is never blocked) and a later consume after settlement still works.
-    let (recaller, _agent, _guard) = recaller_over("prefetch-zero", 1, |_| {
+    let (recaller, agent, _guard) = recaller_over("prefetch-zero", 1, |_| {
         vec![
             vec![
                 ProviderChunk::Text {
@@ -1136,17 +1233,17 @@ async fn test_prefetch_never_blocks_turn() {
         })
         .expect("append");
     let prefetch = recaller
-        .start_recall_prefetch("what is the user role about")
+        .start_recall_prefetch(&agent, "what is the user role about")
         .expect("multi-word prompt spawns");
     // Consume immediately: an unsettled selector returns None — the turn
     // path continues without waiting.
-    let immediate = recaller.collect_recall_prefetch(prefetch).await;
+    let immediate = recaller.collect_recall_prefetch(&agent, prefetch).await;
     let _ = immediate;
     // Re-spawn a fresh prefetch and wait for it to settle.
     let prefetch = recaller
-        .start_recall_prefetch("what is the user role about")
+        .start_recall_prefetch(&agent, "what is the user role about")
         .expect("second spawn");
-    let injection = wait_for_selection(&recaller, prefetch).await;
+    let injection = wait_for_selection(&recaller, &agent, prefetch).await;
     assert!(
         injection.is_some(),
         "a settled selector still surfaces the topic"
@@ -1156,7 +1253,7 @@ async fn test_prefetch_never_blocks_turn() {
 #[tokio::test]
 async fn test_selector_empty_return_injects_nothing() {
     // The selector's empty return (uncertain = excluded): zero injection.
-    let (recaller, _agent, _guard) = recaller_over("prefetch-empty", 1, |_| {
+    let (recaller, agent, _guard) = recaller_over("prefetch-empty", 1, |_| {
         vec![vec![
             ProviderChunk::Text {
                 text: "no files are clearly useful".to_owned(),
@@ -1174,13 +1271,219 @@ async fn test_selector_empty_return_injects_nothing() {
         })
         .expect("append");
     let prefetch = recaller
-        .start_recall_prefetch("what is the capital of France")
+        .start_recall_prefetch(&agent, "what is the capital of France")
         .expect("multi-word prompt spawns");
-    let injection = wait_for_selection(&recaller, prefetch).await;
+    let injection = wait_for_selection(&recaller, &agent, prefetch).await;
     assert!(
         injection.is_none(),
         "an empty selection injects nothing (the reply named no stem)"
     );
+}
+
+#[tokio::test]
+async fn test_recall_topic_body_truncated_at_4kib_with_note() {
+    // Contract 160 revision (review fix): a selected topic file larger than
+    // the 4KiB per-file cap injects a truncated body plus the read-pointer
+    // note — partial frontmatter+opening context beats dropping the file,
+    // and a multi-byte char at the cap never corrupts.
+    let (recaller, agent, _guard) = recaller_over("recall-cap-4k", 1, |_| {
+        vec![super::tests::Scripted::quiet("user-role")]
+    });
+    let big_body = "汉".repeat(4_000);
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: big_body,
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch(&agent, "what is the user role about")
+        .expect("multi-word prompt spawns");
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
+        .await
+        .expect("the selected topic surfaces");
+    assert!(injection.body.contains("This memory file was truncated"));
+    let _ = std::str::from_utf8(injection.body.as_bytes()).expect("valid UTF-8");
+    // The capped body is the raw 4KiB-truncated prefix: the cap walks back
+    // to a UTF-8 boundary, so the kept content is at most the full cap.
+    let body_start = injection.body.find("---").expect("body block") + 3;
+    let body_end = injection
+        .body
+        .find("\n\n> This memory file was truncated")
+        .expect("note present");
+    let body_len = injection.body[body_start..body_end].trim().len();
+    assert!(
+        body_len <= 4 * 1024,
+        "the capped body stays at or under 4096 bytes: {body_len}"
+    );
+}
+
+#[tokio::test]
+async fn test_recall_session_cap_60kib_checked_before_prefetch() {
+    // Contract 160 revision (review fix): the 60KiB session cap is a
+    // PRE-SPAWN gate — at or past the cap the prefetch does not start at
+    // all (no selector round, zero injection), counted from the live
+    // context.
+    let (recaller, mut agent, _guard) = recaller_over("recall-cap-60k", 1, |_| {
+        vec![super::tests::Scripted::quiet("user-role")]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    // Fill the context with one large prior recall injection: past 60KiB.
+    let huge = "<system-reminder>\nrecalled memory:\n\n- old-topic\n---\n\
+               {\"body\":\"x\"}\n\n</system-reminder>"
+        .replace("{\"body\":\"x\"}", &"x".repeat(61 * 1024));
+    agent.inject_memory_recall(&huge).expect("injects");
+    assert!(
+        recaller
+            .start_recall_prefetch(&agent, "what is the user role about")
+            .is_none(),
+        "the capped session does not spawn a prefetch"
+    );
+}
+
+#[test]
+fn test_recall_surfaced_state_scanned_from_live_context() {
+    // Contract 160 revision (review fix): the surfaced set and byte count
+    // derive from a scan of the LIVE message list — resume inherits them
+    // (rebuilt messages carry the recall bodies) and compaction resets them
+    // (dropped messages leave the scan), the CC collectSurfacedMemories
+    // shape. The Mutex accumulator is retired.
+    use super::{RECALL_BODY_MARKER, scan_surfaced_state};
+    let body_one = format!(
+        "{}recalled memory:\n\n- topic-a\n---\nalpha\n\n{}",
+        shadow_instructions::REMINDER_OPEN,
+        shadow_instructions::REMINDER_CLOSE
+    );
+    let body_two = format!(
+        "{}recalled memory:\n\n- topic-b\n---\nbeta\n\n{}",
+        shadow_instructions::REMINDER_OPEN,
+        shadow_instructions::REMINDER_CLOSE
+    );
+    let messages = vec![
+        shadow_provider::ChatMessage::text("user", "hi"),
+        shadow_provider::ChatMessage::text("user", body_one.clone()),
+        shadow_provider::ChatMessage::text("assistant", "noted"),
+        shadow_provider::ChatMessage::text("user", body_two.clone()),
+    ];
+    let state = scan_surfaced_state(&messages);
+    assert_eq!(
+        state.surfaced.len(),
+        2,
+        "both injected topics are in the set: {:?}",
+        state.surfaced
+    );
+    assert!(state.surfaced.contains("topic-a") && state.surfaced.contains("topic-b"));
+    assert!(
+        state.recall_bytes >= body_one.len() + body_two.len(),
+        "the byte count reflects the injected messages: {}",
+        state.recall_bytes
+    );
+    // A non-recall user message that merely mentions the marker outside the
+    // reminder frame is not counted (the close marker gate).
+    let decoy = vec![shadow_provider::ChatMessage::text(
+        "user",
+        format!("say {RECALL_BODY_MARKER} without the frame"),
+    )];
+    let state = scan_surfaced_state(&decoy);
+    assert!(state.surfaced.is_empty(), "no frame, no count");
+    // Compaction face: dropping the old injections resets the count.
+    let after_compaction = vec![messages[3].clone()];
+    let state = scan_surfaced_state(&after_compaction);
+    assert_eq!(state.surfaced.len(), 1, "only the surviving injection");
+}
+
+#[tokio::test]
+async fn test_recall_selector_exact_stem_match() {
+    // Contract 160 revision (review fix): the reply is matched EXACTLY —
+    // auth listed alone must not pull in auth-cache (substring matching
+    // retired), and a whole-line listing is required.
+    let (recaller, agent, _guard) = recaller_over("recall-exact", 1, |_| {
+        vec![super::tests::Scripted::quiet("auth-cache")]
+    });
+    for (name, description) in [
+        ("auth", "authentication flows"),
+        ("auth-cache", "cache invalidation for auth"),
+    ] {
+        recaller
+            .store()
+            .append(&MemoryEntry {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                kind: MemoryType::Project,
+                body: format!("{name} body"),
+            })
+            .expect("append");
+    }
+    let prefetch = recaller
+        .start_recall_prefetch(&agent, "how does the auth cache invalidate")
+        .expect("multi-word prompt spawns");
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
+        .await
+        .expect("the listed topic surfaces");
+    assert_eq!(
+        injection.stems,
+        vec!["auth-cache".to_owned()],
+        "only the exactly-listed stem injects: {:?}",
+        injection.stems
+    );
+}
+
+#[tokio::test]
+async fn test_recall_selector_inherits_session_cwd_and_boundary() {
+    // Contract 160 revision (review fix): the selector child runs with the
+    // SESSION cwd (not the process cwd) and inherits the boundary
+    // window/timeout (no `let _ = boundary` discard).
+    let (store, guard) = guarded_store("recall-inherit");
+    let provider = Arc::new(Scripted::new(vec![super::tests::Scripted::quiet(
+        "user-role",
+    )]));
+    let (agent, registry, context) = assembled_agent(Arc::clone(&provider) as Arc<dyn Provider>);
+    let session_cwd = context.cwd.clone();
+    assert!(
+        session_cwd != std::env::current_dir().expect("process cwd"),
+        "fixture requires a session cwd distinct from the process cwd"
+    );
+    let boundary = ChildBoundary {
+        context_window: Some(8_000),
+        max_output_tokens: Some(1_024),
+        turn_timeout: Some(std::time::Duration::from_secs(3)),
+    };
+    let recaller = MemoryRecaller::new(
+        store,
+        settings(1),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        &agent,
+        registry,
+        boundary,
+    );
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: "data scientist".to_owned(),
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch(&agent, "what is the user role about")
+        .expect("multi-word prompt spawns");
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
+        .await
+        .expect("the selector settled and surfaced");
+    assert_eq!(injection.stems, vec!["user-role".to_owned()]);
+    drop(guard);
 }
 
 #[test]

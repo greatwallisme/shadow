@@ -377,9 +377,17 @@ pub fn truncate_index(raw: &str) -> IndexTruncation {
         trimmed.to_owned()
     };
     if truncated.len() > INDEX_MAX_BYTES {
-        let cut_at = truncated[..INDEX_MAX_BYTES]
-            .rfind('\n')
-            .map_or(INDEX_MAX_BYTES, |idx| idx);
+        // The cap offset must land on a UTF-8 character boundary: index
+        // lines are user/LLM-written text (CJK common), so byte 25KiB can
+        // fall inside a multi-byte char. `floor_char_boundary` is unstable;
+        // walk back at most 3 bytes (the longest UTF-8 sequence) to the
+        // nearest boundary, then cut at the last newline of that safe
+        // prefix (contract 160 revision, multibyte-safe fix).
+        let mut cap = INDEX_MAX_BYTES;
+        while cap > 0 && !truncated.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let cut_at = truncated[..cap].rfind('\n').map_or(cap, |idx| idx);
         truncated.truncate(cut_at);
     }
 

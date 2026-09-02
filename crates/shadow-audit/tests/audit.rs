@@ -572,6 +572,50 @@ fn test_audit_projects_bash_exec() {
 }
 
 #[test]
+fn test_dream_events_in_audit_projection() {
+    // Contract 180 revision (2026-09-03 audit-in decision): the dream
+    // lifecycle passes the single-source gate AND projects — trigger and
+    // ok/summary faces ride the audit summary; the gate and the projection
+    // arm cannot drift (contract 049).
+    let started = event(
+        1,
+        EventKind::DreamStarted {
+            trigger: "manual".to_owned(),
+        },
+    );
+    let record = project(&started).expect("DreamStarted projects");
+    assert_eq!(record.kind, "dream_started");
+    assert!(
+        record.summary.contains("manual"),
+        "the trigger rides the summary: {}",
+        record.summary
+    );
+
+    let finished = event(
+        2,
+        EventKind::DreamFinished {
+            ok: true,
+            summary: "merged 2 topics".to_owned(),
+        },
+    );
+    let record = project(&finished).expect("DreamFinished projects");
+    assert_eq!(record.kind, "dream_finished");
+    assert!(
+        record.summary.contains("ok=true"),
+        "the ok face rides the summary: {}",
+        record.summary
+    );
+    // Same face as the reminder channel (contract 160/174): the LLM summary
+    // body is memory-adjacent content and never enters the audit summary —
+    // it lives on the event itself and is redacted at the export edge.
+    assert!(
+        !record.summary.contains("merged 2 topics"),
+        "the summary body never enters the audit summary: {}",
+        record.summary
+    );
+}
+
+#[test]
 fn test_with_header_writes_header_before_first_record() {
     // Contract 165 review fix: the log owns the header (with_header), the
     // write path flushes it before the first line, and every line is

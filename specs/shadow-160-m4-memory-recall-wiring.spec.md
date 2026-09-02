@@ -27,6 +27,13 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
 系统提示新增记忆素养段（记忆系统存在/两步保存/drift caveat/plan·task·memory
 分工，buildMemoryLines 同构）。
 
+**2026-09-03 原地修订（HEAD 684a974 评审修复，17 findings 中落点在本合约的
+8 条）**：注入帽三面对齐 CC 真实机制（单文件 4KiB 截断 + 标注 / 会话帽
+60KiB / 帽前查）、计数源改扫活上下文（resume 承接 + compact 重置同形）、
+选择器回贴精确匹配与子代理装配继承、run 面落盘序归正、rpc park 时序、
+读时截断字节安全——全部先入约再改码；新增 Rule: recall-review-fixes
+八场景（含两 critical）。
+
 ## 已定决策
 
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
@@ -113,25 +120,44 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   per-query 相关性选择（CC findRelevantMemories 形态）明示后续合约
   **（2026-09-02 修订：已由本合约第二环兑现，见下）**
 - **每回合相关记忆预取（2026-09-02 修订新增，CC startRelevantMemoryPrefetch
-  同构）**：用户消息为多词（含空白）时，回合开始派生预取——小模型从主题文件
-  清单（filename + description manifest，不含 MEMORY.md 本身）选择 ≤5 个
-  clearly-useful 主题文件（不确定即不选、可空返，SELECT_MEMORIES 判据同 CC），
-  被选主题文件全文经类型化事件注入本回合。**零等待消费**：预取结算前绝不
-  阻塞回合；结算后于回合内首个安全点消费一次（CC settledAt 轮询语义），回合
-  结束仍未结算则放弃不注入。单回合会话字节预算帽（超出零注入），already-
-  surfaced 去重（同会话不重复注入同一主题文件）。无向量无 embedding——选择
+  同构；2026-09-03 评审修订三面对齐 CC 真实机制）**：用户消息为多词（含空白）时，
+  回合开始派生预取——小模型从主题文件清单（filename + description manifest，
+  不含 MEMORY.md 本身）选择 ≤5 个 clearly-useful 主题文件（不确定即不选、可空返，
+  SELECT_MEMORIES 判据同 CC），被选主题经类型化事件注入本回合。**零等待消费**：
+  预取结算前绝不阻塞回合；结算后于回合内首个安全点消费一次（CC settledAt 轮询
+  语义），回合结束仍未结算则放弃不注入。**注入帽（2026-09-03 定案，CC 逐字对齐
+  attachments.ts RELEVANT_MEMORIES_CONFIG）**：每主题文件正文截到 4KiB
+  （MAX_MEMORY_BYTES=4096 同值）+ 尾部截断标注（指明用 read 工具看全文，CC
+  「frontmatter + opening context 通常已够」语义）；单回合注入上限 = 5 × 4KiB
+  自然形成；会话累计帽 **60KiB**（MAX_SESSION_BYTES=60*1024 同值，退役
+  64KiB），且为**帽前查**——超帽时预取不派生（CC 2485 行同位），不是消费时丢弃。
+  **计数源（2026-09-03 定案，CC 同形）**：surfaced 去重集与会话累计字节从
+  agent 活上下文消息扫描 recall 注入体得出（collectSurfacedMemories 同构），
+  Mutex SurfacedState 累积态退役——resume 的消息重建本就含 recall 正文故
+  预算与去重集自动承接，compact 后旧注入离开上下文故计数自然重置（CC 语义）。
+  会话帽命中后再注入也不允许（帽前查为零注入）。无向量无 embedding——选择
   靠 manifest 的 name/description，属结构化面，红线不破。配置随 [memory]
   enabled 总开关走，无新键（用户定夺 2026-09-02）
+<!-- lint-ack: observable-decision-coverage — 由 recall-review-fixes 八场景覆盖 -->
+- **选择器回贴与装配（2026-09-03 评审修订）**：选择器回复解析回贴用精确匹配
+  （词边界/整行匹配）而非子串 contains——stem 是另一 stem 子串时（auth vs
+  auth-cache）不得误选未列出的文件；选择器子代理装配继承会话事实——ToolContext
+  cwd 用会话 cwd（recaller.facts.cwd），ChildBoundary（context_window /
+  turn_timeout / max_output_tokens）传入子代理而非 `let _ =` 丢弃（评审 finding
+  13/9 落点）
 - **注入形态（2026-09-02 修订，用户定夺）**：类型化事件（shadow-protocol 新
   EventKind 变体，与 LazyInstructionInjected / TodoReminderInjected 同族
   additive 纪律），TUI 渲染为 system-reminder 样式时间线块；事件可审计、可
   resume 重建
 - **读时索引截断检测（2026-09-02 修订新增，CC truncateEntrypointContent
-  同构）**：记忆层装配时对 MEMORY.md 做 200 行 / 25KiB 双帽读时截断——先按
-  行截，再按字节在最后一个换行处截；触发任一帽时在注入内容尾部追加 WARNING
+  同构；2026-09-03 评审修订补字节安全）**：记忆层装配时对 MEMORY.md 做
+  200 行 / 25KiB 双帽读时截断——先按行截，再按字节在**不跨字符边界**处截
+  （多字节 UTF-8 字符内部不得切片/截断 panic，25KiB 帽字节偏移回退到最后
+  合法字符边界再找换行）；触发任一帽时在注入内容尾部追加 WARNING
   行（指明哪顶帽、多少行/字节被丢弃、指引索引行保持单行精简）——模型看得见
   截断发生。写时 `write_index_capped` 硬兜底保留。180 的 dream prompt 引用
-  帽常量形成 CC 同款反馈环
+  帽常量形成 CC 同款反馈环。记忆层装配与截断警告同源单次读取（双读 TOCTOU
+  退役）
 - 安全面定性：记忆目录是用户可信本地面，注入不经 sanitize 数据边界标注
   （033 面向外部数据）；抽取代理写权受目录硬边界约束即安全边界本体
 
@@ -159,6 +185,17 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
 - 回合返回路径不得同步等待抽取完成（fire-and-forget 纪律）
 - 预取不得阻塞回合返回路径（零等待消费纪律，2026-09-02 修订钉死）
 - 索引截断不得静默（读时截断必须伴随 WARNING 注入，2026-09-02 修订钉死）
+- 索引读时截断不得在多字节 UTF-8 字符内部切片或截断（评审 finding 1 钉死，
+  2026-09-03）
+- 预取选择器子代理不得用进程 cwd 替代会话 cwd、不得丢弃 ChildBoundary
+  （评审 finding 13 钉死，2026-09-03）
+- 选择器回复解析不得用子串 contains 回贴主题（精确匹配钉死，评审
+  finding 10，2026-09-03）
+- run 一次性面的 recall 事件不得先于 turn events 落盘（会话文件行序必须
+  与真实对话序一致：prompt → turn events → recall，评审 finding 2 钉死，
+  2026-09-03）
+- rpc 面预取 park 不得先于 agent.inject 校验执行（inject 失败零 park 残留，
+  评审 finding 6 钉死，2026-09-03）
 
 ## 排除范围
 
@@ -350,6 +387,7 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   plan/task/memory 分工）
 
 ### Rule: query-recall — 每回合相关记忆预取（2026-09-02 修订新增）
+<!-- lint-ack: bdd-implementation-detail-step — 「选择器」指召回选择器子代理（recall selector subagent）领域术语，非 UI 操作步骤 -->
 
 场景: 多词查询触发预取并注入命中主题
   测试:
@@ -463,3 +501,76 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   假设 shadow-cli 与 shadow-core 生产段源码文本
   当 扫描记忆内容进入系统提示词的通道
   那么 仅存在 compose 记忆层参数一条通道
+
+### Rule: recall-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
+
+场景: 单文件 4KiB 截断与标注（critical）
+  标签: critical
+  测试:
+    过滤: test_recall_topic_body_truncated_at_4kib_with_note
+    层级: 单元
+  假设 store 内一个主题文件正文超过 4096 字节
+  当 预取选中并组装注入体
+  那么 正文截到 4096 字符边界且尾部截断标注在场（指明用 read 工具看全文）、
+  多字节字符不因截断损坏
+
+场景: 会话帽 60KiB 且帽前查（critical）
+  标签: critical
+  测试:
+    过滤: test_recall_session_cap_60kib_checked_before_prefetch
+    层级: 单元
+  假设 会话累计注入字节已达 60KiB
+  当 用户提交多词提示
+  那么 预取不派生（帽前查，CC 2485 同位）、零注入、零 selector 调用
+
+场景: 计数源扫活上下文——resume 承接与 compact 重置
+  测试:
+    过滤: test_recall_surfaced_state_scanned_from_live_context
+    层级: 单元
+  当 agent 消息列表含 K 条 recall 注入体（resume 重建或本会话产生）且
+  其中旧注入已被 compact 移出上下文
+  那么 surfaced 集与累计字节恰为当前上下文内注入体的扫描值
+  （Mutex 累积态退役——resume 后不重复注入、compact 后计数重置）
+
+场景: 选择器回贴精确匹配
+  测试:
+    过滤: test_recall_selector_exact_stem_match
+    层级: 单元
+  假设 store 内同时存在 auth.md 与 auth-cache.md 且选择器回复仅列 auth-cache
+  当 解析回复回贴主题文件
+  那么 auth.md 不被误选（子串 contains 退役）
+
+场景: 选择器子代理继承会话事实
+  测试:
+    过滤: test_recall_selector_inherits_session_cwd_and_boundary
+    层级: 单元
+  假设 会话 cwd 与进程 cwd 不同且 ChildBoundary 带窗口/超时
+  当 派生选择器子代理
+  那么 子代理 ToolContext.cwd 为会话 cwd 且窗口/超时边界传入子代理
+  （`let _ = boundary` 形态退役）
+
+场景: run 面 recall 落盘序与对话序一致（critical）
+  标签: critical
+  测试:
+    过滤: test_run_recall_event_persisted_in_conversation_order
+    层级: 集成
+  当 一次性 run 触发召回并持久化
+  那么 会话文件行序为 prompt → turn events → recall（resume 的
+  reconstruct_messages 重建序与真实对话序逐字节一致）；--json 报告的
+  events 数组含 recall 事件（三传输面一致）
+
+场景: rpc 面 park 时序
+  测试:
+    过滤: test_rpc_park_only_after_inject_validation
+    层级: 单元
+  当 agent.inject 校验失败（空消息等）
+  那么 预取未 park（零残留）、后续 run 不消费错配选择
+
+场景: 读时截断字节安全
+  测试:
+    过滤: test_truncate_index_multibyte_safe
+    层级: 单元
+  假设 MEMORY.md 含多字节 UTF-8 字符（中文索引行）且超 25KiB
+  当 truncate_index 执行且帽偏移落在字符内部
+  那么 回退到最后合法字符边界再找换行、零 panic、注入内容始终合法 UTF-8；
+  记忆层装配与截断警告单次读取同源
