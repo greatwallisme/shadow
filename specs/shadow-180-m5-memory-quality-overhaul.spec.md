@@ -28,6 +28,19 @@ estimate: 2d
 TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes 八场景
 （含两 critical）。
 
+**2026-09-03 二次原地修订（37f1737 轮复审，落点在本合约的 4 条 + 联动）**：
+复审揭出 37f1737 的超时收口修复不完整（run 退出臂仍是裸 `tokio::time::timeout`
++ drop future——只改了 doc comment 未改代码）且 TUI shutdown 臂裸等 future
+引入不可关闭回归，用户定夺三件：**超时收口=锁 RAII + 截止期进 future 内部**
+（DreamSkip 增 TimedOut 成因；外部 timeout 仅兜底；TUI Ctrl-C 臂改置停标记
+回渲染循环，future 自行超支收口后报成因——不再裸等不再冻结）；**dream 事件
+发射面三面全接**（interactive /dream 两事件落 store、run/serve 退出臂发
+DreamFinished{trigger:"exit"} 落盘、rpc 无会话 store 走 events 返回不落盘
+——审计内定夺由此在生产路径生效）；**shutdown 臂 ok 直传**（canceled 文案
+携带 finished.ok 真值，不再硬编码 false）。同步修复：四个 vacuous 测试写实
+（超时测试必须真越 deadline；成因分型测试必须驱动真实路径）。新增
+Rule: dream-shutdown-fixes 五场景。
+
 ## 已定决策
 
 - **dream 反思 prompt 资产单源**：`specs/assets/shadow-180-dream-prompt.md`
@@ -94,13 +107,46 @@ TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes �
   手动 /dream 与退出臂两面同覆盖；MemoryRecallInjected 渲染为 system-reminder
   样式时间线块
 <!-- lint-ack: decision-coverage — 由状态栏起灭与注入渲染两场景覆盖（test_status_bar_yellow_dreaming_starts_and_clears / test_memory_recall_injected_renders_as_notice）；审计内定夺由 audit-projection 场景覆盖 -->
-- **ok 语义与类型化通道（2026-09-03 评审修订）**：DreamOutcome.ok 只表达
-  settle 成败；锁被占、prompt 注入被拒、stale 锁竞争失败三种成因必须分型
-  回报（枚举/结构化面），消费面（/dream 文案、run_exit_dream 文案、TUI
-  notice 级别）按成因分型渲染——不得把一切非成功折叠为 busy 误导排障
-  （finding 7/11 落点）。interactive 的 DreamFinished.ok 判定不得用报告
-  文案字符串前缀反推（`starts_with("dream: consolidated")` 退役）——ok 从
-  类型化 DreamOutcome 直传（finding 16 落点）
+- **ok 语义与类型化通道（2026-09-03 评审修订；2026-09-03 二次修订）**：
+  DreamOutcome.ok 只表达 settle 成败；锁被占、prompt 注入被拒、stale 锁
+  竞争失败、**超支自行收口**四种成因必须分型回报（枚举/结构化面），消费面
+  （/dream 文案、run_exit_dream 文案、TUI notice 级别）按成因分型渲染——
+  不得把一切非成功折叠为 busy 误导排障（finding 7/11 落点）。interactive
+  的 DreamFinished.ok 判定不得用报告文案字符串前缀反推
+  （`starts_with("dream: consolidated")` 退役）——ok 从类型化 DreamOutcome
+  直传（finding 16 落点）；shutdown 弃跑臂同样直传内层真值——canceled 文案
+  的 ok 必须携带内层 DreamReport.ok（future 自行收口成功时 ok=true，
+  硬编码 false 退役，复审 finding 8 落点）
+- **超时收口机制（2026-09-03 二次修订，用户定夺）**：consolidate 锁在
+  `run_dream` 内以 RAII guard 持有——锁释放绑定 guard Drop，任何退出路径
+  （正常/错误/超支/panic 展开路径返回后）不得依赖尾部语句显式释放；截止期
+  在 future 内部执行——反思回合循环每回合检查剩余预算，超支时自行停止子
+  回合、跑 settle 收口、以 `DreamSkip::TimedOut` 成因返回（settle 仍执行，
+  锁随 guard 释放，锁文件零残留）；外部 `tokio::time::timeout` 只作兜底
+  （防 future 卡死在非协作点，正常路径先于外部 deadline 返回）——裸
+  timeout 包裹整段 pass 且 deadline 臂 drop future 的形态退役（复审
+  finding 1 根治；合约内「不得超出 dream_timeout_secs 等待」由此改述为
+  「退出臂的**报告**不晚于 deadline 后一个收口余量出现」，等待由 future
+  内部协作截止保证有界）
+- **TUI /dream shutdown 时序（2026-09-03 二次修订，用户定夺）**：Ctrl-C /
+  hangup 臂不得在 select 臂内裸 await dream future（屏面冻结、进程不可
+  关闭形态退役）——置 stop 标记后立即回渲染 select 循环；反思循环每子
+  回合检查 stop 标记，标记置位即停止子回合、跑 settle 收口、锁随 guard
+  释放，DreamFinished 携真实成因与 ok 上屏（复审 finding 3 根治；shadow-145
+  「信号必被观察」纪律延续到 dream 臂）
+- **dream 事件发射面（2026-09-03 二次修订，用户定夺：三面全接）**：审计内
+  定夺要生效，事件必须真实落进会话 JSONL——interactive /dream 手动臂的
+  DreamStarted/DreamFinished 在 `model.apply`（TUI 可见）之外同批 append 进
+  会话 store（落盘）；退出臂发射 `DreamStarted { trigger: "exit" }` 与
+  `DreamFinished { ok, summary }` 两事件并落盘（stderr 文案照旧，复审
+  finding 5 落点：审计导出可见 dream 生命周期）——**退出臂=run（headless）
+  与 interactive 退出面**两处（均有会话 store）；serve 无进程退出边界
+  （162 排除范围既有：exit-drain/dream 系长驻服务非目标），延续零发射零
+  落盘（用户定夺 2026-09-03：serve 维持 162 排除，不新建退出边界）；rpc
+  无会话 store（065 豁免）stderr 照旧零落盘。trigger 词汇表单源：退出臂
+  取值 `exit`，手动臂取值 `manual`（挂在 `EventKind::DreamStarted.trigger`，
+  DreamFinished 变体无 trigger 字段——退出臂两事件以 started 的 trigger
+  携带 exit 面）
 - **索引截断 WARNING（160 修订读时检测）的落点**：装配期
   `memory_layer` 对 MEMORY.md 双帽读时截断 + WARNING 行；同一次截断在
   timeline 落一条 notice（操作者可见），TUI 渲染为普通时间线通知——不新增
@@ -138,13 +184,22 @@ TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes �
 - settle 的 added/updated 统计不得以 settle 自身读盘结果为基线自比
   （评审 finding 4 钉死，2026-09-03）
 - 超时放弃不得以 drop future 跳过锁释放与 settle 收口（评审 finding 5
-  钉死，2026-09-03）
+  钉死，2026-09-03；2026-09-03 二次修订补充：锁释放必须绑定 RAII guard
+  Drop，尾部显式 remove_file 语句与裸 timeout-drop 均不满足本条——
+  37f1737 只改注释未改代码的形态禁止复发）
+- dream 反思循环必须在每个子回合检查协作截止（剩余预算）与 stop 标记，
+  不得依赖外部 timeout 兜底作为唯一终止路径（2026-09-03 二次修订钉死）
 - dream 反思 prompt 不得包含受限工具表不可执行的 shell 管道指令（评审
   finding 3 钉死，2026-09-03）
 - DreamFinished.ok 判定不得从报告文案字符串反推（评审 finding 16 钉死，
   2026-09-03）
 - dreaming 状态不得由 TUI 自行推断（必须来自事件投影，core 不注入 UI）
-- 退出臂不得超出 dream_timeout_secs 等待（超时放弃，不留孤儿任务）
+- 退出臂的报告与退出不得晚于 dream_timeout_secs 之后一个收口余量
+  （超时放弃语义保留：等待的有界性由 future 内部协作截止保证，不以
+  外部 drop future 实现——2026-09-03 二次修订改述，消除与「不得 drop
+  future 跳过收口」的自相矛盾；不留孤儿任务）
+- TUI /dream shutdown 臂不得裸 await dream future（必须置停标记回渲染
+  循环——2026-09-03 二次修订钉死，防屏面冻结与不可关闭）
 - 不引入向量/embedding/语义检索（红线）
 
 ## 排除范围
@@ -278,22 +333,31 @@ TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes �
   那么 不含 shell 管道语法（`| tail` 等），转录检索指令以受限 grep 工具
   语义表述，两副本守卫同步改写
 
-场景: 超时零孤儿锁
+场景: 超时零孤儿锁（critical）
+  标签: critical
   测试:
     过滤: test_dream_timeout_releases_lock_no_orphan
     层级: 单元
-  假设 反思回合持续超过 dream_timeout_secs
-  当 退出臂超时放弃
-  那么 锁文件即刻释放（不残留至 stale 窗口）、后续 /dream 立即可用、
-  存储处于合法态
+  假设 反思回合持续超过 dream_timeout_secs（2006-09-03 二次修订：
+  测试必须以受控时钟或可阻塞 provider 真实越过 deadline——瞬时完成的
+  pass 恒真断言形态退役）
+  当 反思循环超支自行收口（协作截止触发，非外部 drop future）
+  那么 锁文件即刻释放（RAII guard Drop，不残留至 stale 窗口）、settle
+  已执行（存储合法态）、返回 DreamSkip::TimedOut 成因、后续 /dream
+  立即可用
 
-场景: ok 成因分型回报
+场景: 超时成因分型回报
   测试:
     过滤: test_dream_outcome_reports_distinct_causes
     层级: 单元
-  当 锁被占、prompt 注入被拒、stale 锁竞争失败分别发生
-  那么 三种成因以可区分的类型化形态回报，文案不再统一折叠为
+  当 锁被占、prompt 注入被拒、stale 锁竞争失败、超支自行收口四种成因
+  分别发生（二次修订：测试必须驱动真实路径产生各成因——同义反复断言
+  形态退役；注入被拒系防御臂——反思注入 prompt 恒非空故生产路径不可达，
+  其类型化回报经消费面文案穷尽与编译期枚举穷尽钉死；锁竞争经真实并发
+  持锁面驱动竞争家族判定）
+  那么 四种成因以可区分的类型化形态回报，文案不再统一折叠为
   busy/锁占用误导（DreamOutcome::default() 当失败用法的形态退役）
+<!-- lint-ack: external-io-error-strength — 锁文件即被测行为面：Locked/竞争成因经真实临时 store 的锁文件与 fixture 边界驱动（fixture filesystem 系本地真实文件），无外部网络/真实服务依赖 -->
 
 场景: interactive ok 类型化直传
   测试:
@@ -310,3 +374,54 @@ TOCTOU 收口——全部先入约再改码；新增 Rule: dream-review-fixes �
   当 装配记忆层
   那么 注入内容与截断警告出自同一次 read_index + truncate（双读 TOCTOU
   退役），两次查询间索引变化不产生警告与内容不一致
+
+### Rule: dream-shutdown-fixes — 37f1737 轮复审修复（2026-09-03 二次修订新增）
+
+场景: TUI /dream shutdown 臂置停标记回渲染循环（critical）
+  标签: critical
+  测试:
+    过滤: test_dream_shutdown_arm_sets_stop_and_redraws_structural
+    层级: 守卫
+  当 扫描 interactive 生产区 /dream 路由段
+  那么 shutdown 臂置 stop 标记后即回渲染 select（段内无裸
+  `(&mut dream_fut).await`、无立即 break 弃跑构造报告形态）、draw 臂在场
+  持续绘制、DreamFinished 只由 future 自身的报告驱动上屏（复审 finding
+  3/8：屏面冻结与硬编码 ok:false 形态退役）
+
+场景: stop 标记协作收口——settle 与锁释放
+  测试:
+    过滤: test_dream_stop_marker_settles_and_releases_lock
+    层级: 单元
+  假设 反思回合期间 stop 标记被置位（Ctrl-C / hangup）
+  当 反思循环下一子回合检查协作截止
+  那么 停止子回合、跑 settle 收口、锁随 RAII guard 释放（零残留）、
+  以 TimedOut 成因返回且 ok 反映 settle 真值（硬编码 false 退役）
+
+场景: interactive 手动臂 dream 两事件落盘
+  测试:
+    过滤: test_interactive_dream_events_persisted_to_store
+    层级: 集成
+  当 interactive /dream 手动臂完成一次收敛
+  那么 DreamStarted{trigger:"manual"} 与 DreamFinished{ok:直传, summary}
+  在 model.apply 之外同批 append 进会话 store（审计导出可达），文件内
+  两事件按 started → finished 序、seq 随批重编号连续
+<!-- lint-ack: implicit-dep — trigger 词汇 manual / exit 由本合约已定决策「可见性事件」EventKind::DreamStarted.trigger 词汇表单源定义，场景内重复 Given 即漂移 -->
+
+场景: run / interactive 退出臂事件落盘 trigger=exit
+  测试:
+    过滤: test_run_exit_dream_persists_events_trigger_exit
+    层级: 单元
+  当 run（headless）或 interactive 退出面以 auto_dream_on_exit 跑退出梦
+  （会话 store 在场）
+  那么 DreamStarted{trigger:"exit"} 与 DreamFinished{ok,summary} 落进会话
+  文件（stderr 文案照旧）；超支自行收口时 DreamFinished.ok 携带内层
+  settle 真值、summary 描述收口结果
+<!-- lint-ack: implicit-dep — trigger 词汇 manual / exit 由已定决策「可见性事件」词汇表单源定义（同上场景 ack） -->
+
+场景: 无会话 store 面零落盘
+  测试:
+    过滤: test_run_exit_dream_without_store_skips_persist
+    层级: 单元
+  当 rpc（065 豁免）或无会话 run 以退出梦收尾
+  那么 stderr 文案照旧、会话文件零新增（零落盘、零事件推送）、锁照常
+  释放

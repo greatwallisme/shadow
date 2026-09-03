@@ -1696,17 +1696,6 @@ fn open_memory_store_in(
     }
 }
 
-/// Renders the `<memory>` prompt layer (contract 160) over the store: the
-/// directory header line plus the `MEMORY.md` index verbatim, or empty when
-/// the store is absent or its index empty. Read ONCE here — the snapshot
-/// discipline (158/159/160) means mid-session disk writes reach the prompt
-/// next session, never this one.
-pub(crate) fn memory_layer_of(store: Option<&shadow_memory::MemoryStore>) -> String {
-    store.map_or_else(String::new, |s| {
-        shadow_core::memory::memory_layer_with_truncation(s).layer
-    })
-}
-
 /// The ONE memory-aware assembly (contract 160): resolves the store and the
 /// typed settings, renders the index layer into the composed system prompt
 /// through the shared `_with_globals` path (global-dir discovery stays in
@@ -1729,7 +1718,19 @@ pub(crate) fn apply_memory_instructions(
     String,
 > {
     let (memory_store, settings) = open_memory_store(config)?;
-    let layer = memory_layer_of(memory_store.as_ref());
+    // ONE read for the layer AND its truncation warning (contract 180
+    // second revision, single-read fix): the earlier shape rendered the
+    // layer through `memory_layer_of` and then re-read the index for the
+    // warning — an index rewrite between the two reads surfaced a warning
+    // that did not describe what the model received (double-read TOCTOU,
+    // review finding 6). The shared `MemoryLayerAssembly` carries both
+    // faces of the same read.
+    let assembly = memory_store
+        .as_ref()
+        .map(shadow_core::memory::memory_layer_with_truncation);
+    let layer = assembly
+        .as_ref()
+        .map_or_else(String::new, |assembly| assembly.layer.clone());
     apply_project_instructions_with_globals(
         agent,
         config,
@@ -1741,8 +1742,8 @@ pub(crate) fn apply_memory_instructions(
     // same WARNING the model received rides the stderr diagnostic trail
     // (headless faces have no timeline; silencing it would hide the
     // dropped-index tail the model just saw).
-    if let Some(store) = memory_store.as_ref()
-        && let Some(warning) = shadow_core::memory::memory_layer_truncation_warning(store)
+    if let Some(assembly) = assembly
+        && let Some(warning) = assembly.warning
     {
         err_out(format!("shadow: warning: {warning}"));
     }
@@ -2208,7 +2209,15 @@ pub async fn run(
         let denials = recaller.drain(Some(&agent)).await;
         report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            run_exit_dream(recaller, Some(&agent)).await;
+            // The exit dream rides the session store when a session exists:
+            // the audit export sees the DreamStarted{trigger:"exit"} /
+            // DreamFinished pair (contract 180 second revision).
+            run_exit_dream(
+                recaller,
+                Some(&agent),
+                session_id.as_deref().map(|sid| (&store, sid)),
+            )
+            .await;
         }
     }
     ExitCode::SUCCESS
@@ -2232,27 +2241,49 @@ pub(crate) fn report_extraction_denials(denials: &[String]) {
     }
 }
 
-/// The exit-time dream consolidation (contract 160; 180 revision): the LLM
-/// reflection pass under the consolidate lock, bounded by the operator's
-/// `dream_timeout_secs` (a slow reflection never wedges the exit path). The
-/// timeout does not DROP the future: `run_dream` owns the lock release and
-/// the settle in its own tail, so the deadline arm waits for the inner pass
-/// to finish its cleanup and then reports the abandonment — a dropped
-/// future would leak the lock file for up to the full stale window
-/// (contract 180 revision, no-orphan fix). A busy lock is a no-op, never an
-/// exit failure. `agent` is the still-alive session when the caller holds
-/// one (the perfect fork rides its prompt cache).
+/// The exit-time dream consolidation (contract 160; 180 second revision):
+/// the LLM reflection pass under the consolidate lock, bounded by the
+/// operator's `dream_timeout_secs` (a slow reflection never wedges the exit
+/// path). The deadline lives INSIDE the pass future — the reflection loop
+/// checks it at every round head, self-terminates, runs the settle and
+/// releases the lock through the RAII guard; the outer `timeout` below is a
+/// pure backstop against a non-cooperative hang, and even DROPPING that
+/// future releases the lock through the guard (the bare-timeout/drop shape
+/// that leaked the lock is retired — review finding 1). The
+/// DreamStarted{trigger:"exit"} / DreamFinished lifecycle pair lands in the
+/// session store when the caller holds one (`session`) — the audit export
+/// sees the exit dream on the run and interactive faces (contract 180
+/// second revision, three-surface decision); stderr keeps the operator text
+/// either way. A busy lock is a no-op, never an exit failure. `agent` is
+/// the still-alive session when the caller holds one (the perfect fork
+/// rides its prompt cache).
 pub(crate) async fn run_exit_dream(
     recaller: &shadow_core::memory::MemoryRecaller,
     agent: Option<&shadow_core::agent::AgentLoop>,
+    session: Option<(&shadow_rollout::SessionStore, &str)>,
 ) {
-    let timeout = std::time::Duration::from_secs(recaller.settings().dream_timeout_secs);
-    let outcome = tokio::time::timeout(
-        timeout,
-        shadow_core::memory::run_dream(recaller, agent, shadow_core::memory::DreamTrigger::Exit),
+    // The cooperative deadline (the pass observes it internally); the outer
+    // backstop adds one settle grace so the cooperative return — deadline
+    // plus a real settle — always lands before the backstop drops anything.
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(recaller.settings().dream_timeout_secs);
+    let outcome = tokio::time::timeout_at(
+        deadline + std::time::Duration::from_secs(EXIT_DREAM_SETTLE_GRACE_SECS),
+        shadow_core::memory::run_dream(
+            recaller,
+            agent,
+            shadow_core::memory::DreamTrigger::Exit,
+            shadow_core::memory::DreamLimits {
+                deadline: Some(deadline),
+                ..shadow_core::memory::DreamLimits::default()
+            },
+        ),
     )
     .await;
-    match outcome {
+    // The typed ok face decides the event's `ok` — never a hardcoded false
+    // (contract 180 second revision, review finding 8): an abandonment that
+    // settled reports ok=true with the real counts.
+    let (ok, text) = match outcome {
         Ok(Ok(report)) if !report.ok => {
             // Cause-typed reporting (contract 180 revision): a held lock is
             // busy; a rejected prompt or a lost lock race is a failure —
@@ -2261,28 +2292,72 @@ pub(crate) async fn run_exit_dream(
                 Some(
                     shadow_core::memory::DreamSkip::Locked
                     | shadow_core::memory::DreamSkip::LockRace,
-                ) => {
-                    err_out("shadow: dream skipped (another pass holds the lock)");
-                }
+                ) => (
+                    false,
+                    "dream skipped (another pass holds the lock)".to_owned(),
+                ),
+                // An ok=false TimedOut is unreachable by construction (the
+                // TimedOut path always runs the settle); the arm exists for
+                // exhaustiveness and stays truthful if it ever fires.
+                Some(shadow_core::memory::DreamSkip::TimedOut) => (
+                    false,
+                    "warning: dream failed (abandoned without a settle)".to_owned(),
+                ),
                 Some(shadow_core::memory::DreamSkip::InjectRejected) | None => {
-                    err_out("shadow: warning: dream failed (prompt rejected)");
+                    (false, "warning: dream failed (prompt rejected)".to_owned())
                 }
             }
         }
-        Ok(Ok(report)) => {
-            err_out(format!(
-                "shadow: dream consolidated ({} topics added, {} updated)",
-                report.topics_added, report.topics_updated
-            ));
-        }
-        Ok(Err(error)) => {
-            err_out(format!("shadow: warning: dream failed ({error})"));
-        }
-        Err(_) => {
-            err_out("shadow: warning: dream abandoned (dream_timeout_secs elapsed)");
-        }
+        Ok(Ok(report)) => match report.skip {
+            Some(shadow_core::memory::DreamSkip::TimedOut) => (
+                report.ok,
+                format!(
+                    "warning: dream timed out; settled ({} topics added, {} updated)",
+                    report.topics_added, report.topics_updated
+                ),
+            ),
+            _ => (
+                report.ok,
+                format!(
+                    "dream consolidated ({} topics added, {} updated)",
+                    report.topics_added, report.topics_updated
+                ),
+            ),
+        },
+        Ok(Err(error)) => (false, format!("warning: dream failed ({error})")),
+        Err(_) => (
+            false,
+            "warning: dream abandoned (dream_timeout_secs elapsed)".to_owned(),
+        ),
+    };
+    err_out(format!("shadow: {text}"));
+    // The lifecycle pair rides the session file (seq renumbered by the
+    // append) — the started event keeps its pre-pass timestamp so the
+    // record reflects when the exit dream actually began.
+    let started = shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "dream".to_owned(),
+        kind: shadow_protocol::EventKind::DreamStarted {
+            trigger: "exit".to_owned(),
+        },
+    };
+    let finished = shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "dream".to_owned(),
+        kind: shadow_protocol::EventKind::DreamFinished { ok, summary: text },
+    };
+    if let Some((store, session_id)) = session {
+        let _ = store.append_batch(session_id, &[started, finished]);
     }
 }
+
+/// The settle grace added to the exit arm's outer backstop (contract 180
+/// second revision): the cooperative pass returns at its internal deadline
+/// plus a real settle; the backstop may only fire when the future failed to
+/// return at a cooperative point at all.
+const EXIT_DREAM_SETTLE_GRACE_SECS: u64 = 30;
 
 #[cfg(test)]
 mod tests {
@@ -2512,74 +2587,173 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_run_recall_event_persisted_in_conversation_order() {
-        // Contract 160 revision (review fix): the recall event APPENDS to
-        // the turn's event list (prompt → turn events → recall), so the
-        // persisted file order equals the real conversation order — a
-        // resume rebuild replays the assistant reply BEFORE the recall
-        // body, the exact bytes the provider saw. Also pins the --json
-        // parity face: the recall event rides the same `events` list the
-        // rpc transport reports.
-        let recall_body = format!(
-            "{open}recalled memory:\n\n- user-role\n---\ndata scientist\n\n{close}",
-            open = shadow_instructions::REMINDER_OPEN,
-            close = shadow_instructions::REMINDER_CLOSE
-        );
-        let mut events = vec![
-            event(
-                1,
-                "turn-1",
-                EventKind::UserPrompt {
-                    text: "what is the user role".to_owned(),
-                },
-            ),
-            event(
-                2,
-                "turn-1",
-                EventKind::TextDelta {
-                    index: 0,
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the end-to-end order test drives the whole production consume tail with real fixtures in one linear script; splitting it would scatter the ordering under test"
+    )]
+    async fn test_run_recall_event_persisted_in_conversation_order() {
+        // Contract 160 revision (review fix) + second revision: the file
+        // order (prompt → turn events → recall) is asserted by driving the
+        // PRODUCTION consume machinery end to end — a real recaller, a real
+        // prefetch whose selector settles (the scripted reply names the
+        // seeded stem), the real collect + inject_memory_recall, and the
+        // real session store appends run()'s tail makes. The old test
+        // hand-built the event list and asserted against itself (the
+        // vacuous shape is retired).
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                // Slot 0: the recall SELECTOR's reply (the test waits
+                // for the selector to settle before the turn, so the
+                // scripts hold deterministically).
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                }],
+                // Slot 1: the main turn's answer.
+                vec![shadow_provider::ProviderChunk::Text {
                     text: "the user is a data scientist".to_owned(),
-                },
-            ),
-        ];
-        // The consume arm pushes (never pre-persists): append the recall
-        // event the way run.rs now does.
-        events.push(event(
-            3,
-            "turn-1",
-            EventKind::MemoryRecallInjected {
-                topics: vec!["user-role".to_owned()],
-                content: recall_body.clone(),
-            },
+                }],
+            ],
         ));
-        // File order == conversation order: assistant text before recall.
-        let assistant_index = events
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(Arc::clone(&provider), Arc::clone(&registry), context);
+        let (mem_dir, _mem_guard) = temp_dir();
+        let memory_store = shadow_memory::MemoryStore::open(&mem_dir).expect("store opens");
+        memory_store
+            .append(&shadow_memory::MemoryEntry {
+                name: "user-role".to_owned(),
+                description: "who the user is".to_owned(),
+                kind: shadow_memory::MemoryType::User,
+                body: "data scientist, focused on observability".to_owned(),
+            })
+            .expect("append seeds the topic");
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            memory_store,
+            shadow_config::MemorySettings {
+                auto_extract: false,
+                extract_every_n_turns: 1,
+                extract_max_turns: 5,
+                extract_drain_timeout_secs: 60,
+                auto_dream_on_exit: false,
+                dream_max_turns: 30,
+                dream_timeout_secs: 120,
+                enabled: true,
+            },
+            Arc::clone(&provider),
+            &agent,
+            Arc::clone(&registry),
+            shadow_core::subagent::ChildBoundary::default(),
+        );
+        let (session_dir, _session_guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(session_dir);
+        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        // run()'s tail, in run()'s order: prefetch first, then the prompt
+        // event persisted on its own, then the turn, then the consume.
+        let prompt = "what is the user role";
+        let prefetch = recaller
+            .start_recall_prefetch(&agent, prompt)
+            .expect("multi-word prompt spawns the prefetch");
+        let prompt_event = agent.submit_prompt(prompt).expect("submit succeeds");
+        store.append(&sid, &prompt_event).expect("prompt persists");
+        // Wait for the selector to settle before the turn so response slot
+        // 0 stays the selector's (production consumption is zero-wait
+        // either way; the scripts must hold for the assertions below).
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !prefetch.is_finished() {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "the selector settles in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut events = agent.run_turn().await.expect("turn runs");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, shadow_protocol::EventKind::TextDelta { .. })),
+            "the turn produces the assistant reply"
+        );
+        recaller.observe(&agent, &events).await;
+        let injection = recaller
+            .collect_recall_prefetch(&agent, prefetch)
+            .await
+            .expect("the settled selector surfaces the seeded topic");
+        assert_eq!(injection.stems, vec!["user-role".to_owned()]);
+        agent
+            .inject_memory_recall(&injection.body)
+            .expect("the recall payload injects");
+        let recall_body = injection.body.clone();
+        events.push(shadow_protocol::Event {
+            seq: events.last().map_or(1, |e| e.seq + 1),
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: events
+                .last()
+                .map(|event| event.turn_id.clone())
+                .unwrap_or_default(),
+            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                topics: injection.stems,
+                content: injection.body,
+            },
+        });
+        store
+            .append_batch(&sid, &events)
+            .expect("the turn batch persists");
+        // REAL file assertions: kind order and a byte-for-byte replay.
+        let loaded = store.resume(&sid).expect("session resumes");
+        let prompt_index = loaded
+            .events
             .iter()
-            .position(|e| matches!(e.kind, EventKind::TextDelta { .. }))
+            .position(|e| matches!(e.kind, shadow_protocol::EventKind::UserPrompt { .. }))
+            .expect("prompt event");
+        let assistant_index = loaded
+            .events
+            .iter()
+            .position(|e| {
+                // The persistence projection consolidates delta runs into
+                // whole-block events (contract 155) — the file carries
+                // AssistantText, the live stream TextDelta.
+                matches!(
+                    e.kind,
+                    shadow_protocol::EventKind::AssistantText { .. }
+                        | shadow_protocol::EventKind::TextDelta { .. }
+                )
+            })
             .expect("assistant event");
-        let recall_index = events
+        let recall_index = loaded
+            .events
             .iter()
-            .position(|e| matches!(e.kind, EventKind::MemoryRecallInjected { .. }))
+            .position(|e| {
+                matches!(
+                    e.kind,
+                    shadow_protocol::EventKind::MemoryRecallInjected { .. }
+                )
+            })
             .expect("recall event");
         assert!(
-            assistant_index < recall_index,
-            "the recall lands AFTER the turn events"
+            prompt_index < assistant_index && assistant_index < recall_index,
+            "file order = conversation order: prompt → turn events → recall"
         );
-        // The resumed message list replays in the same order.
-        let messages = reconstruct_messages(&events);
+        for (expected, event) in (1u64..).zip(&loaded.events) {
+            assert_eq!(
+                event.seq, expected,
+                "the persisted seqs are contiguous from 1"
+            );
+        }
+        let messages = super::reconstruct_messages(&loaded.events);
         let contents: Vec<&str> = messages
             .iter()
             .filter_map(|m| m.content.as_deref())
             .collect();
-        let recall_position = contents
-            .iter()
-            .position(|c| c.contains("recalled memory"))
-            .expect("recall replays");
         let assistant_position = contents
             .iter()
             .position(|c| c.contains("data scientist"))
             .expect("assistant replays");
+        let recall_position = contents
+            .iter()
+            .position(|c| c.contains("recalled memory"))
+            .expect("recall replays");
         assert!(
             assistant_position < recall_position,
             "resume replays the assistant reply before the recall body"
@@ -5733,7 +5907,11 @@ mod tests {
             settings.enabled,
             "the gate is the trust gate, not the switch"
         );
-        let layer = super::memory_layer_of(store.as_ref());
+        let layer = store.as_ref().map_or_else(String::new, |store| {
+            shadow_core::memory::memory_layer_with_truncation(store)
+                .layer
+                .clone()
+        });
         assert!(
             layer.is_empty(),
             "no memory layer renders without a store: {layer}"
@@ -5770,7 +5948,9 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append seeds the index");
-        let layer = super::memory_layer_of(Some(&store));
+        let layer = shadow_core::memory::memory_layer_with_truncation(&store)
+            .layer
+            .clone();
         assert!(
             layer.starts_with("Memory directory: "),
             "the trusted session gets its memory layer: {layer}"

@@ -34,6 +34,16 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
 读时截断字节安全——全部先入约再改码；新增 Rule: recall-review-fixes
 八场景（含两 critical）。
 
+**2026-09-03 二次原地修订（37f1737 轮复审，落点在本合约的 8 条）**：
+注入体行帽按 CC 逐字补齐（200 行先行 + 4KiB 字节后行，标注分型照抄
+CC readMemoriesForSurfacing）；计数源扫描补块头锚定（正文 bullet 零
+幻影 stem、字节按消息粒度计一次）；选择器回贴格式归一化兜底（prompt
+示例 + 剥编号/后缀/反引号/link 形态，整行命中合法 stem，子串禁令不变）
+与工具超时分层（per-call 取 recaller per-call facts.timeout，turn_timeout
+只作子代理回合预算）；rpc 面可取消 run 同权消费 parked、reset 清槽、
+inject 失败零 recall 事件 push——全部先入约再改码；既有场景全部原地
+扩写，无新 Rule。
+
 ## 已定决策
 
 - 目录解析单源（用户定夺 2026-09-01 原地修订）：store 直落项目内
@@ -123,28 +133,47 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   同构；2026-09-03 评审修订三面对齐 CC 真实机制）**：用户消息为多词（含空白）时，
   回合开始派生预取——小模型从主题文件清单（filename + description manifest，
   不含 MEMORY.md 本身）选择 ≤5 个 clearly-useful 主题文件（不确定即不选、可空返，
-  SELECT_MEMORIES 判据同 CC），被选主题经类型化事件注入本回合。**零等待消费**：
+  SELECT_MEMORIES 判据同 CC），被选主题经类型化事件注入本回合。**零等待消费**
+  （2026-09-03 二次修订补面：rpc 可取消 run 面与普通 run 面同权消费 parked——
+  单请求流是 SDK 主路径，消费不得只挂在 batch 可达臂）：
   预取结算前绝不阻塞回合；结算后于回合内首个安全点消费一次（CC settledAt 轮询
   语义），回合结束仍未结算则放弃不注入。**注入帽（2026-09-03 定案，CC 逐字对齐
-  attachments.ts RELEVANT_MEMORIES_CONFIG）**：每主题文件正文截到 4KiB
-  （MAX_MEMORY_BYTES=4096 同值）+ 尾部截断标注（指明用 read 工具看全文，CC
-  「frontmatter + opening context 通常已够」语义）；单回合注入上限 = 5 × 4KiB
+  attachments.ts RELEVANT_MEMORIES_CONFIG；2026-09-03 二次修订补行帽）**：
+  每主题文件正文**先按 200 行截（CC MAX_MEMORY_LINES=200 同值）再按 4KiB 字节
+  截**（MAX_MEMORY_BYTES=4096 同值；先按行后按字节与索引读时双帽同构，字节截
+  断不跨字符边界）+ 尾部截断标注（指明用 read 工具看全文，CC「frontmatter +
+  opening context 通常已够」语义）——标注按 CC readMemoriesForSurfacing 分型：
+  字节帽触发说 "4096 byte limit"、仅行帽触发说 "first 200 lines"；单回合注入
+  上限 = 5 × 4KiB
   自然形成；会话累计帽 **60KiB**（MAX_SESSION_BYTES=60*1024 同值，退役
   64KiB），且为**帽前查**——超帽时预取不派生（CC 2485 行同位），不是消费时丢弃。
-  **计数源（2026-09-03 定案，CC 同形）**：surfaced 去重集与会话累计字节从
-  agent 活上下文消息扫描 recall 注入体得出（collectSurfacedMemories 同构），
-  Mutex SurfacedState 累积态退役——resume 的消息重建本就含 recall 正文故
-  预算与去重集自动承接，compact 后旧注入离开上下文故计数自然重置（CC 语义）。
+  **计数源（2026-09-03 定案，CC 同形；2026-09-03 二次修订补锚定）**：
+  surfaced 去重集与会话累计字节从 agent 活上下文消息扫描 recall 注入体
+  得出（collectSurfacedMemories 同构），Mutex SurfacedState 累积态退役——
+  resume 的消息重建本就含 recall 正文故预算与去重集自动承接，compact 后
+  旧注入离开上下文故计数自然重置（CC 语义）。扫描仅认注入体**块头 stem
+  清单区**（stem 行后随 `---` 分隔行的形态）——正文文本内 `- x` 形态的
+  普通 bullet 不解析为 surfaced stem（幻影 stem 抑制；CC 按 attachment
+  元数据解析的语义在单消息注入形态下的同构锚）；累计字节按**消息粒度**计：
+  含 K 个块头 stem 的注入消息整消息只计一次（非每 stem 重复累加）。
   会话帽命中后再注入也不允许（帽前查为零注入）。无向量无 embedding——选择
   靠 manifest 的 name/description，属结构化面，红线不破。配置随 [memory]
   enabled 总开关走，无新键（用户定夺 2026-09-02）
 <!-- lint-ack: observable-decision-coverage — 由 recall-review-fixes 八场景覆盖 -->
-- **选择器回贴与装配（2026-09-03 评审修订）**：选择器回复解析回贴用精确匹配
-  （词边界/整行匹配）而非子串 contains——stem 是另一 stem 子串时（auth vs
-  auth-cache）不得误选未列出的文件；选择器子代理装配继承会话事实——ToolContext
-  cwd 用会话 cwd（recaller.facts.cwd），ChildBoundary（context_window /
-  turn_timeout / max_output_tokens）传入子代理而非 `let _ =` 丢弃（评审 finding
-  13/9 落点）
+- **选择器回贴与装配（2026-09-03 评审修订；2026-09-03 二次修订补格式兜底与
+  超时分层）**：选择器回复解析回贴以 store 合法 stem 全集为匹配对象——先
+  精确整行比对，未命中再做格式归一化（剥列表编号 `1.`/`N)`/`* `、包围反引号、
+  markdown 链接形态、尾部 `.md` 后缀）后仍须**整行命中**合法 stem；容错
+  不得退回子串 contains——stem 是另一 stem 子串时（auth vs auth-cache）
+  不得误选未列出的文件（误选禁令原样）；选择器 prompt 尾部附示例回复行
+  （裸 stem 形态，防模型自由格式静默零选择）。选择器子代理装配继承会话
+  事实——ToolContext cwd 用会话 cwd（recaller.facts.cwd），
+  ChildBoundary（context_window / max_output_tokens）传入子代理、
+  turn_timeout 经 with_turn_timeout 作子代理回合预算而非 `let _ =` 丢弃
+  （评审 finding 13/9 落点）；**工具调用超时分层（二次修订）**：per-call
+  超时取 recaller 的 per-call facts.timeout（ToolContext.timeout），
+  turn_timeout 不得充当单工具调用超时（复审 finding 7——操作者配大
+  turn_timeout 后一把卡住的 grep 不得挂满会话回合墙钟）
 - **注入形态（2026-09-02 修订，用户定夺）**：类型化事件（shadow-protocol 新
   EventKind 变体，与 LazyInstructionInjected / TodoReminderInjected 同族
   additive 纪律），TUI 渲染为 system-reminder 样式时间线块；事件可审计、可
@@ -196,6 +225,17 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   2026-09-03）
 - rpc 面预取 park 不得先于 agent.inject 校验执行（inject 失败零 park 残留，
   评审 finding 6 钉死，2026-09-03）
+- rpc 面可取消 run 面与普通 run 面同权消费 parked；agent.reset 必须清 parked
+  槽（reset 前选择不得被 reset 后 run 消费）；inject_memory_recall 失败时
+  零 recall 事件 push（三传输一致，2026-09-03 二次修订钉死，复审
+  finding 2/9/12）
+- 选择器子代理 per-call 工具超时取 recaller per-call facts.timeout，
+  turn_timeout 只作子代理回合预算不得充当单工具调用超时（2026-09-03
+  二次修订钉死，复审 finding 7）
+- 选择器回复的格式归一化兜底不得退回子串 contains（归一化后须整行命中
+  合法 stem；精确匹配禁令原样，2026-09-03 二次修订钉死，复审 finding 11）
+- 预取注入体正文的 `- x` bullet 不得解析为 surfaced stem（只认块头清单区
+  形态；字节按消息粒度计一次，2026-09-03 二次修订钉死，复审 finding 4）
 
 ## 排除范围
 
@@ -504,14 +544,18 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
 
 ### Rule: recall-review-fixes — HEAD 684a974 评审修复（2026-09-03 新增）
 
-场景: 单文件 4KiB 截断与标注（critical）
+场景: 单文件 200 行 / 4KiB 截断与分型标注（critical）
   标签: critical
   测试:
     过滤: test_recall_topic_body_truncated_at_4kib_with_note
     层级: 单元
-  假设 store 内一个主题文件正文超过 4096 字节
+  假设 store 内一个主题文件正文超过 200 行或 4096 字节
+  （2026-09-03 二次修订：测试须分别覆盖行帽与字节帽两触发面）
   当 预取选中并组装注入体
-  那么 正文截到 4096 字符边界且尾部截断标注在场（指明用 read 工具看全文）、
+  那么 正文先按 200 行截再按 4096 字节在字符边界截（CC
+  MAX_MEMORY_LINES/MAX_MEMORY_BYTES 同值同序）且尾部截断标注在场——
+  标注按触发帽分型（字节帽 "4096 byte limit" / 仅行帽 "first 200 lines"，
+  CC readMemoriesForSurfacing 文案语义）、指明用 read 工具看全文、
   多字节字符不因截断损坏
 
 场景: 会话帽 60KiB 且帽前查（critical）
@@ -530,24 +574,33 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   当 agent 消息列表含 K 条 recall 注入体（resume 重建或本会话产生）且
   其中旧注入已被 compact 移出上下文
   那么 surfaced 集与累计字节恰为当前上下文内注入体的扫描值
-  （Mutex 累积态退役——resume 后不重复注入、compact 后计数重置）
+  （Mutex 累积态退役——resume 后不重复注入、compact 后计数重置）；
+  注入体正文内 `- x` 形态的普通 bullet 零解析为 surfaced stem（只认
+  块头 stem 清单区，2026-09-03 二次修订）且含 K 个块头的注入消息
+  整消息字节只计一次（非每 stem 累加）
 
-场景: 选择器回贴精确匹配
+场景: 选择器回贴精确匹配与格式归一化兜底
   测试:
     过滤: test_recall_selector_exact_stem_match
     层级: 单元
   假设 store 内同时存在 auth.md 与 auth-cache.md 且选择器回复仅列 auth-cache
   当 解析回复回贴主题文件
-  那么 auth.md 不被误选（子串 contains 退役）
+  那么 auth.md 不被误选（子串 contains 退役）；`1. auth-cache.md` /
+  `- auth-cache` / 反引号包围 / markdown 链接等常见模型格式形态经归一化
+  后同样整行命中合法 stem 而回贴（静默零选择退役，2026-09-03 二次修订）
+  并且归一化兜底绝不把未列出的 stem 子串形态解成命中
 
-场景: 选择器子代理继承会话事实
+场景: 选择器子代理继承会话事实与超时分层
   测试:
     过滤: test_recall_selector_inherits_session_cwd_and_boundary
     层级: 单元
   假设 会话 cwd 与进程 cwd 不同且 ChildBoundary 带窗口/超时
   当 派生选择器子代理
-  那么 子代理 ToolContext.cwd 为会话 cwd 且窗口/超时边界传入子代理
-  （`let _ = boundary` 形态退役）
+  那么 子代理 ToolContext.cwd 为会话 cwd、context_window 与 max_output_tokens
+  传入子代理、turn_timeout 经 with_turn_timeout 作子代理回合预算
+  （`let _ = boundary` 形态退役）；per-call 工具超时取 recaller per-call
+  facts.timeout——卡住的工具调用按 per-call 超时收场而非挂满会话整回合
+  墙钟（2026-09-03 二次修订超时分层）
 
 场景: run 面 recall 落盘序与对话序一致（critical）
   标签: critical
@@ -557,7 +610,9 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
   当 一次性 run 触发召回并持久化
   那么 会话文件行序为 prompt → turn events → recall（resume 的
   reconstruct_messages 重建序与真实对话序逐字节一致）；--json 报告的
-  events 数组含 recall 事件（三传输面一致）
+  events 数组含 recall 事件（三传输面一致）。测试必须驱动生产消费臂
+  （真实 recaller + 真实 prefetch 结算 + 真实 inject + 真实会话 store
+  append 后读文件断言）——手推事件序自证形态退役（2026-09-03 二次修订）
 
 场景: rpc 面 park 时序
   测试:
@@ -565,6 +620,16 @@ when_to_save / how_to_use / body_structure + 正反例）逐字对齐重建；�
     层级: 单元
   当 agent.inject 校验失败（空消息等）
   那么 预取未 park（零残留）、后续 run 不消费错配选择
+
+场景: rpc 面 parked 消费同权与清槽
+  测试:
+    过滤: test_rpc_run_paths_consume_parked_or_clear_on_reset
+    层级: 单元
+  当 可取消 run（单请求流，SDK 主路径）成功完成且 parked 槽有已结算选择
+  那么 与普通 run 面同权消费（take → collect → inject → 事件 push——
+  吞错零 push，三传输一致）
+  并且 agent.cancel 后 agent.reset 必须清空 parked 槽（reset 前选择不得
+  被 reset 后 run 消费，陈旧注入错配零残留）
 
 场景: 读时截断字节安全
   测试:

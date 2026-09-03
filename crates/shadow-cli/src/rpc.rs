@@ -197,7 +197,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller, Some(&agent)).await;
+            // The rpc mode owns no session store (contract 065 exemption):
+            // the exit dream reports on stderr only — zero persistence.
+            crate::run::run_exit_dream(recaller, Some(&agent), None).await;
         }
     }
     ExitCode::SUCCESS
@@ -323,12 +325,20 @@ where
                 // as the interactive loop's completion arm).
                 drop(run);
                 return match result {
-                    Ok(events) => {
+                    Ok(mut events) => {
                         // Contract 160: a successful turn feeds the
                         // auto-memory observer (fire-and-forget).
                         if let Some(recaller) = recaller {
                             recaller.observe(agent, &events).await;
                         }
+                        // Contract 160 second revision: the cancellable
+                        // single-request run is the SDK MAIN path — it
+                        // consumes a parked prefetch exactly like the batch
+                        // face (review finding 2: before this, the parked
+                        // slot survived the whole single-request session and
+                        // a later unrelated batch run consumed the stale
+                        // selection).
+                        consume_parked_recall_into(recaller, agent, &mut events).await;
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "events": events } }).to_string()
                     }
                     Err(shadow_core::agent::LoopError::Cancelled) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string(),
@@ -352,10 +362,6 @@ where
 }
 
 /// Handles one request line, always producing a well-formed JSON-RPC response.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the rpc method dispatch is one match table over the wire protocol; splitting arms into helpers would scatter the protocol surface the SDK mirrors (docs/protocol/protocol.md)"
-)]
 async fn handle(
     agent: &mut AgentLoop,
     line: &str,
@@ -425,29 +431,11 @@ async fn handle(
                         // auto-memory observer (fire-and-forget).
                         if let Some(recaller) = recaller {
                             recaller.observe(agent, &events).await;
-                            // Contract 160 revision: consume a prefetch that
-                            // `agent.inject` started (zero-wait — an
-                            // unsettled selector is dropped).
-                            if let Some(prefetch) = recaller.take_parked_recall_prefetch()
-                                && let Some(injection) =
-                                    recaller.collect_recall_prefetch(agent, prefetch).await
-                            {
-                                let _ = agent.inject_memory_recall(&injection.body);
-                                let recall_event = shadow_protocol::Event {
-                                    seq: events.last().map_or(1, |e| e.seq + 1),
-                                    ts: shadow_core::agent::session_clock().now(),
-                                    turn_id: events
-                                        .last()
-                                        .map(|event| event.turn_id.clone())
-                                        .unwrap_or_default(),
-                                    kind: shadow_protocol::EventKind::MemoryRecallInjected {
-                                        topics: injection.stems,
-                                        content: injection.body,
-                                    },
-                                };
-                                events.push(recall_event);
-                            }
                         }
+                        // Contract 160 revision (+ second revision): consume
+                        // a prefetch that `agent.inject` started (zero-wait
+                        // — an unsettled selector is dropped).
+                        consume_parked_recall_into(recaller, agent, &mut events).await;
                         Ok(json!({ "ok": true, "events": events }))
                     }
                     Err(shadow_core::agent::LoopError::Cancelled) => {
@@ -463,6 +451,15 @@ async fn handle(
         }
         "agent.reset" => {
             agent.reset();
+            // A reset draws the line under the PREVIOUS conversation: a
+            // prefetch parked for a pre-reset prompt must never be consumed
+            // by a post-reset run (review finding 9 — a stale selection
+            // would inject recall for a prompt that no longer exists).
+            // Dropping the handle detaches the selector task (zero-wait
+            // discipline — the result is discarded either way).
+            if let Some(recaller) = recaller {
+                let _ = recaller.take_parked_recall_prefetch();
+            }
             Ok(json!({ "ok": true }))
         }
         // The rpc mode owns no session store (request-stream driven, the
@@ -499,6 +496,44 @@ async fn handle(
             "error": { "code": -32000, "message": message }
         })
         .to_string(),
+    }
+}
+
+/// Consumes a parked recall prefetch into the turn's event list (contract
+/// 160 revision + second revision): take the parked handle → collect
+/// (zero-wait — an unsettled selector is dropped) → inject the payload →
+/// push the `MemoryRecallInjected` event ONLY when the inject accepted the
+/// body. The push gate matches the run/interactive transports (a rejected
+/// inject leaves zero event behind — review finding 12); the helper is
+/// shared by the batch-reachable `handle` run arm and the cancellable
+/// single-request run arm so the SDK main path consumes exactly like the
+/// batch face (review finding 2).
+async fn consume_parked_recall_into(
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    agent: &mut AgentLoop,
+    events: &mut Vec<shadow_protocol::Event>,
+) {
+    let Some(recaller) = recaller else {
+        return;
+    };
+    if let Some(prefetch) = recaller.take_parked_recall_prefetch()
+        && let Some(injection) = recaller.collect_recall_prefetch(agent, prefetch).await
+    {
+        if agent.inject_memory_recall(&injection.body).is_err() {
+            return;
+        }
+        events.push(shadow_protocol::Event {
+            seq: events.last().map_or(1, |e| e.seq + 1),
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: events
+                .last()
+                .map(|event| event.turn_id.clone())
+                .unwrap_or_default(),
+            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                topics: injection.stems,
+                content: injection.body,
+            },
+        });
     }
 }
 
@@ -789,6 +824,129 @@ mod tests {
         assert!(
             recaller.take_parked_recall_prefetch().is_none(),
             "an empty store starts no prefetch (topic gate)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_run_paths_consume_parked_or_clear_on_reset() {
+        // Contract 160 second revision (findings 2/9/12): the cancellable
+        // single-request run — the SDK MAIN path — consumes the parked
+        // prefetch exactly like the batch face: a settled selector's payload
+        // is injected and its MemoryRecallInjected event rides the run
+        // response; agent.reset clears the parked slot so a pre-reset
+        // selection never leaks into a post-reset run.
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
+            "rpc-recall",
+            vec![
+                // Response slot 0: the recall SELECTOR's reply (the seeded
+                // stem — the test yields after the inject so the spawned
+                // selector claims this slot before the main run).
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "user-role".to_owned(),
+                }],
+                // Response slot 1: the main run's answer.
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "answer".to_owned(),
+                }],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(Arc::clone(&provider), Arc::clone(&registry), context);
+        let (store, dir) = memory_store_fixture("rpc-park-consume");
+        store
+            .append(&shadow_memory::MemoryEntry {
+                name: "user-role".to_owned(),
+                description: "who the user is".to_owned(),
+                kind: shadow_memory::MemoryType::User,
+                body: "data scientist".to_owned(),
+            })
+            .expect("append");
+        let recaller = shadow_core::memory::MemoryRecaller::new(
+            store,
+            shadow_config::MemorySettings {
+                auto_extract: false,
+                extract_every_n_turns: 1,
+                extract_max_turns: 5,
+                extract_drain_timeout_secs: 60,
+                auto_dream_on_exit: false,
+                dream_max_turns: 30,
+                dream_timeout_secs: 120,
+                enabled: true,
+            },
+            Arc::clone(&provider),
+            &agent,
+            registry,
+            shadow_core::subagent::ChildBoundary::default(),
+        );
+        // A validated inject parks a prefetch (multi-word message, one
+        // seeded topic).
+        let injected = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"what role does the user have"}}"#,
+            Some(&recaller),
+        )
+        .await;
+        assert!(
+            injected.contains("\"ok\":true"),
+            "the validated inject parks: {injected}"
+        );
+        // Sleep so the spawned selector task claims response slot 0 (the
+        // stem) before the run's own request — deterministic settlement.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The run stream must never EOF while the run is in flight: an
+        // end-of-input would take the cancellable loop's interrupt arm.
+        // A duplex whose writer stays alive blocks `next_line` instead.
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let mut deferred = std::collections::VecDeque::new();
+        let response = handle_run_cancellable(
+            &mut agent,
+            &mut lines,
+            &mut deferred,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+            Some(&recaller),
+        )
+        .await;
+        assert!(
+            response.contains("\"ok\":true"),
+            "the cancellable run succeeds: {response}"
+        );
+        assert!(
+            response.contains("recalled memory"),
+            "the settled recall payload was injected and its event rides the \
+             run response (finding 2: the single-request path consumes): {response}"
+        );
+        assert!(
+            recaller.take_parked_recall_prefetch().is_none(),
+            "the cancellable run consumed the parked slot (no stale handle \
+             survives for an unrelated later run)"
+        );
+        // A second inject parks again; cancel + reset MUST clear the slot
+        // (finding 9: a pre-reset selection must never be consumed by a
+        // post-reset run).
+        let _ = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"what else does the user do"}}"#,
+            Some(&recaller),
+        )
+        .await;
+        let _ = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
+            Some(&recaller),
+        )
+        .await;
+        let _ = handle(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":5,"method":"agent.reset"}"#,
+            Some(&recaller),
+        )
+        .await;
+        assert!(
+            recaller.take_parked_recall_prefetch().is_none(),
+            "agent.reset clears the parked slot"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

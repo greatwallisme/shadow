@@ -1150,6 +1150,60 @@ async fn test_main_agent_memory_literacy_section_injected() {
 }
 
 #[tokio::test]
+async fn test_dream_stop_marker_settles_and_releases_lock() {
+    // Contract 180 second revision (finding 3, behavioral face): the stop
+    // marker observed at a round head ends the reflection, runs the settle,
+    // releases the lock through the RAII guard and reports the TimedOut
+    // cause with the real settle outcome (ok=true) — the shutdown arm's
+    // cooperative path, driven through the real API with the marker preset.
+    let (recaller, _agent, _guard) = recaller_over("dream-stop", 1, |_| {
+        vec![super::tests::Scripted::quiet("consolidated")]
+    });
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "stop-topic".to_owned(),
+            description: "hook".to_owned(),
+            kind: MemoryType::Project,
+            body: "body".to_owned(),
+        })
+        .expect("append");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let outcome = super::run_dream(
+        &recaller,
+        None,
+        super::DreamTrigger::Manual,
+        super::DreamLimits {
+            stop: Some(stop),
+            ..super::DreamLimits::default()
+        },
+    )
+    .await
+    .expect("the stopped pass returns");
+    assert_eq!(
+        outcome.skip,
+        Some(super::DreamSkip::TimedOut),
+        "the stop marker abandons with the TimedOut cause: {outcome:?}"
+    );
+    assert!(
+        outcome.ok,
+        "the settle ran before the stop reported: {outcome:?}"
+    );
+    assert!(
+        !recaller.store().lock_path().exists(),
+        "the RAII guard released the lock on the stop path"
+    );
+    assert!(
+        recaller
+            .store()
+            .read_index()
+            .iter()
+            .any(|line| line.contains("stop-topic")),
+        "the settle kept the store legal"
+    );
+}
+
+#[tokio::test]
 async fn test_dream_four_phases() {
     // Contract 025 revision / 180: /dream drives the LLM reflection agent —
     // the scripted provider plays the reflection (a quiet turn carrying the
@@ -1182,9 +1236,14 @@ async fn test_dream_four_phases() {
             body: "solo body".to_owned(),
         })
         .expect("append");
-    let outcome = super::run_dream(&recaller, None, super::DreamTrigger::Manual)
-        .await
-        .expect("dream pass runs");
+    let outcome = super::run_dream(
+        &recaller,
+        None,
+        super::DreamTrigger::Manual,
+        super::DreamLimits::default(),
+    )
+    .await
+    .expect("dream pass runs");
     assert!(outcome.ok, "the reflection pass settles successfully");
     assert_eq!(outcome.topics_added + outcome.topics_updated, 2);
     assert!(
@@ -1319,6 +1378,68 @@ async fn test_recall_topic_body_truncated_at_4kib_with_note() {
         body_len <= 4 * 1024,
         "the capped body stays at or under 4096 bytes: {body_len}"
     );
+    assert!(
+        injection.body.contains("(4096 byte limit)"),
+        "the byte cap annotation names the cap that fired"
+    );
+}
+
+#[tokio::test]
+async fn test_recall_topic_body_line_capped_with_note() {
+    // Contract 160 second revision (CC MAX_MEMORY_LINES=200 face): a topic
+    // file with more than 200 lines but under the byte cap is cut to its
+    // first 200 lines and the annotation names the LINE cap ("first 200
+    // lines") — the two caps annotate distinctly.
+    let (recaller, agent, _guard) = recaller_over("recall-cap-lines", 1, |_| {
+        vec![super::tests::Scripted::quiet("user-role")]
+    });
+    let long_body = (1..=250)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        long_body.len() < 4 * 1024,
+        "the fixture must trip ONLY the line cap"
+    );
+    recaller
+        .store()
+        .append(&MemoryEntry {
+            name: "user-role".to_owned(),
+            description: "who the user is".to_owned(),
+            kind: MemoryType::User,
+            body: long_body,
+        })
+        .expect("append");
+    let prefetch = recaller
+        .start_recall_prefetch(&agent, "what is the user role about")
+        .expect("multi-word prompt spawns");
+    let injection = wait_for_selection(&recaller, &agent, prefetch)
+        .await
+        .expect("the selected topic surfaces");
+    assert!(
+        injection
+            .body
+            .contains("This memory file was truncated (first 200 lines)"),
+        "the line-cap annotation names the line cap"
+    );
+    let body_start = injection.body.find("---").expect("body block") + 3;
+    let body_end = injection
+        .body
+        .find("\n\n> This memory file was truncated")
+        .expect("note present");
+    let kept = injection.body[body_start..body_end].trim();
+    // The kept prefix is the file's FIRST 200 lines — the topic file opens
+    // with its frontmatter, so the assertion is the line count plus the
+    // tail drop, never a body-line prefix.
+    assert_eq!(
+        kept.lines().count(),
+        200,
+        "exactly the first 200 lines of the file survive"
+    );
+    assert!(
+        !injection.body.contains("line-250"),
+        "the dropped tail stays dropped"
+    );
 }
 
 #[tokio::test]
@@ -1401,6 +1522,37 @@ fn test_recall_surfaced_state_scanned_from_live_context() {
     let after_compaction = vec![messages[3].clone()];
     let state = scan_surfaced_state(&after_compaction);
     assert_eq!(state.surfaced.len(), 1, "only the surviving injection");
+    // Contract 160 second revision (phantom-stem fix): a body bullet that
+    // merely LOOKS like a stem ("- deploy-steps" without the "---"
+    // separator after it) is not surfaced — only the block heads count —
+    // and one message carrying several block heads contributes its bytes
+    // ONCE (never once per stem).
+    let phantom = format!(
+        "{}recalled memory:\n\n- real-topic\n---\nbody with\n- deploy-steps\n\
+         and more\n\n- other-topic\n---\ntail\n\n{}",
+        shadow_instructions::REMINDER_OPEN,
+        shadow_instructions::REMINDER_CLOSE
+    );
+    let state = scan_surfaced_state(&[shadow_provider::ChatMessage::text("user", phantom.clone())]);
+    assert_eq!(
+        state.surfaced.len(),
+        2,
+        "only the block heads surface: {:?}",
+        state.surfaced
+    );
+    assert!(
+        !state.surfaced.contains("deploy-steps"),
+        "the body bullet is not a phantom stem"
+    );
+    assert!(
+        state.surfaced.contains("real-topic") && state.surfaced.contains("other-topic"),
+        "the two real block heads surface"
+    );
+    assert_eq!(
+        state.recall_bytes,
+        phantom.len(),
+        "a multi-topic message counts its bytes exactly once"
+    );
 }
 
 #[tokio::test]
@@ -1437,6 +1589,55 @@ async fn test_recall_selector_exact_stem_match() {
         "only the exactly-listed stem injects: {:?}",
         injection.stems
     );
+}
+
+#[tokio::test]
+async fn test_recall_selector_normalized_forms_resolve() {
+    // Contract 160 second revision (finding 11): common model reply formats
+    // — numbered lines with the ".md" suffix, surrounding backticks — are
+    // normalized onto the legal stem set and still resolve EXACTLY (never
+    // via substring matching, so auth is still never pulled in by an
+    // auth-cache listing).
+    for (tag, reply, expected) in [
+        (
+            "recall-norm-numbered",
+            "1. auth-cache.md",
+            "auth-cache".to_owned(),
+        ),
+        (
+            "recall-norm-backtick",
+            "`auth-cache`",
+            "auth-cache".to_owned(),
+        ),
+    ] {
+        let (recaller, agent, _guard) =
+            recaller_over(tag, 1, move |_| vec![super::tests::Scripted::quiet(reply)]);
+        for (name, description) in [
+            ("auth", "authentication flows"),
+            ("auth-cache", "cache invalidation for auth"),
+        ] {
+            recaller
+                .store()
+                .append(&MemoryEntry {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    kind: MemoryType::Project,
+                    body: format!("{name} body"),
+                })
+                .expect("append");
+        }
+        let prefetch = recaller
+            .start_recall_prefetch(&agent, "how does the auth cache invalidate")
+            .expect("multi-word prompt spawns");
+        let injection = wait_for_selection(&recaller, &agent, prefetch)
+            .await
+            .expect("the formatted listing resolves");
+        assert_eq!(
+            injection.stems,
+            vec![expected],
+            "the normalized form lands on the exact stem"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1483,6 +1684,25 @@ async fn test_recall_selector_inherits_session_cwd_and_boundary() {
         .await
         .expect("the selector settled and surfaced");
     assert_eq!(injection.stems, vec!["user-role".to_owned()]);
+    // Contract 160 second revision (finding 7, timeout layering): the
+    // selector's per-call tool timeout binds to the per-call parameter
+    // (the recaller's facts.timeout) — never the session turn wall clock —
+    // and the turn budget rides the child as a TURN timeout. Pinned on the
+    // module source so a regression to `context.timeout =
+    // boundary.turn_timeout` fails right here.
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/memory/mod.rs"))
+        .expect("module source readable");
+    assert!(
+        source.contains("context.timeout = tool_timeout;"),
+        "the selector's per-call timeout is the per-call parameter"
+    );
+    let selector_segment = &source[source
+        .find("async fn run_recall_selector")
+        .expect("the selector function exists")..];
+    assert!(
+        selector_segment.contains("with_turn_timeout(turn_timeout)"),
+        "the turn budget rides the selector child as a TURN timeout"
+    );
     drop(guard);
 }
 

@@ -74,6 +74,12 @@ const RECALL_MAX_SESSION_BYTES: usize = 60 * 1024;
 /// `readMemoriesForSurfacing` semantics).
 const RECALL_MAX_FILE_BYTES: usize = 4 * 1024;
 
+/// The per-file recall line cap (contract 160 second revision, the CC
+/// `MAX_MEMORY_LINES` value verbatim): a body over 200 lines is cut to its
+/// first 200 BEFORE the byte cap applies — the same line-then-byte order the
+/// CC `readFileInRange` line range enforces.
+const RECALL_MAX_FILE_LINES: usize = 200;
+
 /// Topic files injected per recall round (contract 025's ≤5 per round).
 const RECALL_MAX_TOPICS: usize = 5;
 
@@ -387,13 +393,16 @@ pub struct DreamOutcome {
     pub topics_added: usize,
     /// Topic files rewritten in place (merged / corrected content).
     pub topics_updated: usize,
-    /// Settle success: `false` when the pass was skipped for a
-    /// [`DreamSkip`] cause or the prompt was rejected — the store is
-    /// untouched.
+    /// Settle outcome (contract 180 second revision): `true` when the settle
+    /// legalized the store — a full pass OR an internally abandoned pass
+    /// that ran its settle; `false` when the pass never ran (locked /
+    /// rejected / raced) and the store is untouched.
     pub ok: bool,
     /// The reflection agent's summary (empty when the pass failed).
     pub summary: String,
-    /// Why a non-success pass did not run (empty when `ok`).
+    /// Why a pass was skipped or abandoned. `Some([`DreamSkip::TimedOut`])`
+    /// still ran the settle — the cause distinguishes the report wording,
+    /// never the `ok` face.
     pub skip: Option<DreamSkip>,
 }
 
@@ -410,6 +419,44 @@ pub enum DreamSkip {
     /// A stale-lock break lost the recreate race (another staleness breaker
     /// won; transient).
     LockRace,
+    /// The pass overran its cooperative cutoff (contract 180 second
+    /// revision): the internal deadline elapsed or the caller's stop marker
+    /// fired — the reflection stopped at the next round boundary, the
+    /// settle still ran, and the lock released through the RAII guard.
+    TimedOut,
+}
+
+/// The cooperative cutoffs one dream pass observes INSIDE its own future
+/// (contract 180 second revision, user decision 2026-09-03): the reflection
+/// loop checks both at every round head and self-terminates — it runs the
+/// settle and returns a [`DreamSkip::TimedOut`] cause instead of relying on
+/// an outer `timeout` that would drop the future and skip the cleanup.
+/// Exit arms arm a deadline; the interactive arm arms a stop marker (Ctrl-C /
+/// hangup) and no deadline — a manual pass may run as long as it likes.
+#[derive(Debug, Clone, Default)]
+pub struct DreamLimits {
+    /// The wall-clock instant after which the reflection stops starting new
+    /// rounds (`None` — no internal budget; the exit arms derive it from
+    /// `dream_timeout_secs`).
+    pub deadline: Option<tokio::time::Instant>,
+    /// The caller's cooperative stop flag (the TUI shutdown arm sets it and
+    /// returns to its render select — the pass observes it at the next round
+    /// boundary).
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl DreamLimits {
+    /// The abandonment cause when a cutoff fired between rounds: the internal
+    /// deadline or the stop marker both end the reflection NOW — the settle
+    /// still runs and the lock releases through the guard.
+    fn fired(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            || self
+                .deadline
+                .is_some_and(|instant| tokio::time::Instant::now() >= instant)
+    }
 }
 
 /// Deterministic settle after the LLM reflection pass (contract 180): the
@@ -510,13 +557,41 @@ fn seen_before(before: &[(PathBuf, String)], path: &Path) -> bool {
     before.iter().any(|(existing, _)| existing == path)
 }
 
+/// The consolidate lock held RAII-style (contract 180 second revision): the
+/// lock file's lifetime binds to the guard's `Drop`, so every exit path —
+/// normal return, an error, a cooperative abandonment, the outer-backstop
+/// timeout dropping the future, even an unwind — releases the lock. A tail
+/// `remove_file` statement (the pre-guard shape) leaked the lock whenever
+/// the future was dropped at a non-cooperative point; that shape is retired.
+struct ConsolidateLock {
+    path: std::path::PathBuf,
+}
+
+impl Drop for ConsolidateLock {
+    fn drop(&mut self) {
+        // Best-effort release: a failed removal leaves the stale window to
+        // break the lock later (the same tolerance the tail statement had).
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Runs one LLM dream reflection pass under the consolidate lock (contract
 /// 180): perfect fork of the live session (same provider Arc, same message
 /// prefix — the provider prompt cache is shared with the parent), restricted
 /// registry (read/grep/glob + write/edit confined to the store — bash never
 /// enters the child table, the user's 2026-09-02 decision), the dream prompt
 /// (CC four-phase alignment), then the deterministic settle. A held lock is
-/// reported as busy with the store untouched.
+/// reported as busy with the store untouched. The lock release binds to the
+/// RAII guard's drop — never a tail statement.
+///
+/// `limits` carries the cooperative cutoffs (contract 180 second revision):
+/// the reflection loop checks the internal deadline and the stop marker at
+/// every round head; when one fires the pass stops starting new rounds, runs
+/// the settle, and returns a [`DreamSkip::TimedOut`] cause with the real
+/// settle outcome. Callers may additionally wrap this future in an outer
+/// `tokio::time::timeout` as a pure backstop against a non-cooperative hang —
+/// dropping the future still releases the lock through the guard, but the
+/// settle is then skipped (the cooperative path is the one that runs it).
 ///
 /// # Errors
 ///
@@ -527,6 +602,7 @@ pub async fn run_dream(
     recaller: &MemoryRecaller,
     agent: Option<&AgentLoop>,
     trigger: DreamTrigger,
+    limits: DreamLimits,
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
     let store = recaller.store().clone();
     // Acquire the consolidate lock (exclusive creation, stale-lock break —
@@ -555,6 +631,8 @@ pub async fn run_dream(
                     ..DreamOutcome::default()
                 });
             }
+            // Breaking a STALE lock is an intentional removal, not a release:
+            // the recreate below re-acquires it before the guard exists.
             std::fs::remove_file(&lock_path)?;
             if create_exclusive().is_err() {
                 return Ok(DreamOutcome {
@@ -567,11 +645,11 @@ pub async fn run_dream(
         }
         Err(e) => return Err(e.into()),
     }
-    let outcome = run_dream_unlocked(recaller, agent, trigger).await;
-    // Release even when the pass failed: a held lock would block every later
-    // pass for the full stale window.
-    let _ = std::fs::remove_file(&lock_path);
-    outcome
+    // From here the lock is OURS: the guard's drop is the ONLY release point
+    // (normal / error / abandonment / unwind / outer-timeout drop all pass
+    // through it — no tail remove_file survives).
+    let _lock = ConsolidateLock { path: lock_path };
+    run_dream_unlocked(recaller, agent, trigger, limits).await
 }
 
 /// The dream pass without the lock (internal to [`run_dream`]).
@@ -579,6 +657,7 @@ async fn run_dream_unlocked(
     recaller: &MemoryRecaller,
     agent: Option<&AgentLoop>,
     trigger: DreamTrigger,
+    limits: DreamLimits,
 ) -> Result<DreamOutcome, shadow_memory::MemoryError> {
     let store = recaller.store().clone();
     // The settle baseline: the store as it stands BEFORE the reflection
@@ -654,7 +733,18 @@ async fn run_dream_unlocked(
     // a second consecutive failure abandons the pass with what the earlier
     // turns wrote (the settle still legalizes the store).
     let mut consecutive_failures = 0u32;
+    // The cooperative cutoff (contract 180 second revision): every round
+    // head checks the internal deadline and the stop marker — an overrun or
+    // a user stop ends the reflection NOW (no new rounds start); the settle
+    // below still runs and the lock releases through the RAII guard. The
+    // cutoff is the termination the outer `timeout` used to fake by dropping
+    // the future — that shape skipped both the settle and the lock release.
+    let mut abandoned = false;
     for _ in 0..max_turns {
+        if limits.fired() {
+            abandoned = true;
+            break;
+        }
         // A turn with no tool calls is the reflection finishing with its
         // report; a failed turn counts toward the one-retry budget.
         let Ok(turn_events) = child.run_turn().await else {
@@ -679,9 +769,13 @@ async fn run_dream_unlocked(
     Ok(DreamOutcome {
         topics_added: added,
         topics_updated: updated,
+        // The settle ran on both paths — the full pass and the abandoned
+        // pass legalize the store alike; the skip face carries WHY the
+        // reflection stopped (never a hardcoded false for an abandonment
+        // that actually settled, contract 180 second revision).
         ok: true,
         summary: summary.trim().to_owned(),
-        skip: None,
+        skip: abandoned.then_some(DreamSkip::TimedOut),
     })
 }
 
@@ -1026,10 +1120,23 @@ impl MemoryRecaller {
         let prompt = user_prompt.to_owned();
         let store = self.store.clone();
         let boundary = self.facts.boundary;
+        // The per-call tool timeout (contract 160 second revision): the
+        // selector's single tool calls are bounded by the session per-call
+        // budget, never by the whole-turn wall clock.
+        let tool_timeout = self.facts.timeout;
         let cwd = self.facts.cwd.clone();
         Some(RecallPrefetch {
             handle: tokio::spawn(async move {
-                run_recall_selector(provider, registry, &prompt, &store, &boundary, cwd).await
+                run_recall_selector(
+                    provider,
+                    registry,
+                    &prompt,
+                    &store,
+                    &boundary,
+                    tool_timeout,
+                    cwd,
+                )
+                .await
             }),
         })
     }
@@ -1095,11 +1202,20 @@ impl MemoryRecaller {
             body.push_str("\n---\n");
             let capped = truncate_recall_body(&candidate.body);
             body.push_str(&capped.content);
-            if capped.truncated {
-                body.push_str(
-                    "\n\n> This memory file was truncated (4096 byte \
-limit). Use the read tool to view the complete file.",
-                );
+            if let Some(fired) = capped.cap {
+                // The CC `readMemoriesForSurfacing` annotation 分型: the
+                // marker names the cap that fired — byte limit vs first-N
+                // lines — never a generic "truncated" (contract 160 second
+                // revision).
+                let reason = match fired {
+                    RecallCapFired::Bytes => "4096 byte limit".to_owned(),
+                    RecallCapFired::Lines => {
+                        format!("first {RECALL_MAX_FILE_LINES} lines")
+                    }
+                };
+                body.push_str("\n\n> This memory file was truncated (");
+                body.push_str(&reason);
+                body.push_str("). Use the read tool to view the complete file.");
             }
             body.push_str("\n\n");
             stems.push(candidate.stem.clone());
@@ -1109,33 +1225,58 @@ limit). Use the read tool to view the complete file.",
     }
 }
 
+/// Which CC cap cut a recall body (contract 160 second revision, the
+/// annotation 分型): a body either exceeded the line cap (its first 200
+/// lines were kept) or the byte cap cut inside those lines — the two never
+/// both fire on one body, so the marker names the one that did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecallCapFired {
+    Lines,
+    Bytes,
+}
+
 /// The outcome of the per-file recall body cap (contract 160 revision): the
-/// content to inject and whether the 4KiB file cap fired.
+/// content to inject and which cap fired, when one did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecallBodyCap {
     content: String,
-    truncated: bool,
+    cap: Option<RecallCapFired>,
 }
 
-/// Caps one topic-file body at [`RECALL_MAX_FILE_BYTES`] on a UTF-8
-/// character boundary (the CC `readFileInRange` truncateOnByteLimit face):
-/// partial frontmatter-plus-opening context with a read pointer beats
-/// dropping the file or corrupting a multi-byte char. CJK bodies are the
-/// common case — the raw byte cap can land inside a character.
+/// Caps one topic-file body at [`RECALL_MAX_FILE_LINES`] lines and then
+/// [`RECALL_MAX_FILE_BYTES`] bytes on a UTF-8 character boundary (contract
+/// 160 second revision; the CC `readFileInRange` line-range +
+/// truncateOnByteLimit face — line cap first, byte cap inside the kept
+/// lines): partial frontmatter-plus-opening context with a read pointer
+/// beats dropping the file or corrupting a multi-byte char. CJK bodies are
+/// the common case — the raw byte cap can land inside a character.
 fn truncate_recall_body(raw: &str) -> RecallBodyCap {
-    if raw.len() <= RECALL_MAX_FILE_BYTES {
+    let over_lines = raw.lines().count() > RECALL_MAX_FILE_LINES;
+    let kept: std::borrow::Cow<'_, str> = if over_lines {
+        std::borrow::Cow::Owned(
+            raw.lines()
+                .take(RECALL_MAX_FILE_LINES)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    if kept.len() <= RECALL_MAX_FILE_BYTES {
         return RecallBodyCap {
-            content: raw.to_owned(),
-            truncated: false,
+            content: kept.into_owned(),
+            cap: over_lines.then_some(RecallCapFired::Lines),
         };
     }
     let mut cap = RECALL_MAX_FILE_BYTES;
-    while cap > 0 && !raw.is_char_boundary(cap) {
+    while cap > 0 && !kept.is_char_boundary(cap) {
         cap -= 1;
     }
     RecallBodyCap {
-        content: raw[..cap].to_owned(),
-        truncated: true,
+        content: kept[..cap].to_owned(),
+        // The byte cap takes the annotation when both would have fired (CC
+        // picks the byte reason over the line reason on truncatedByBytes).
+        cap: Some(RecallCapFired::Bytes),
     }
 }
 
@@ -1235,18 +1376,34 @@ fn scan_surfaced_state(messages: &[shadow_provider::ChatMessage]) -> SurfacedSta
         let Some(body) = recall_body_of(message) else {
             continue;
         };
-        for line in body.lines() {
+        // Only BLOCK-HEAD stems count as surfaced (contract 160 second
+        // revision, phantom-stem fix): the injection writes one
+        // "- <stem>\n---\n<body>" block per topic, so a stem line is a
+        // "- x" line whose NEXT line is the "---" separator. Ordinary
+        // "- bullet" text INSIDE a topic body never satisfies that shape —
+        // a body bullet like "- deploy-steps" can no longer suppress recall
+        // of the real deploy-steps topic. (CC collectSurfacedMemories parses
+        // attachment metadata; the separator anchor is the single-message
+        // injection analogue.)
+        let lines: Vec<&str> = body.lines().collect();
+        let mut new_stem = false;
+        for (index, line) in lines.iter().enumerate() {
             let Some(stem) = line.strip_prefix("- ") else {
                 continue;
             };
-            // The injection writes one "- <stem>\n---\n<body>" block per
-            // topic; the stem line is the block head.
-            if stem.contains('\n') {
-                continue;
+            let is_block_head = lines
+                .get(index + 1)
+                .is_some_and(|next| next.trim() == "---");
+            if is_block_head && state.surfaced.insert(stem.trim().to_owned()) {
+                new_stem = true;
             }
-            if state.surfaced.insert(stem.trim().to_owned()) {
-                state.recall_bytes += message.content.as_ref().map_or(0, String::len);
-            }
+        }
+        if new_stem {
+            // The wire bytes the provider saw, counted ONCE per message
+            // (contract 160 second revision) — never once per stem, which
+            // would inflate the session cap by a multi-topic message's own
+            // length once per topic it carries.
+            state.recall_bytes += message.content.as_ref().map_or(0, String::len);
         }
     }
     state
@@ -1256,18 +1413,22 @@ fn scan_surfaced_state(messages: &[shadow_provider::ChatMessage]) -> SurfacedSta
 /// over the SAME provider with a read-only table (read/grep/glob), seeded
 /// with the manifest and the query; its single text reply lists up to five
 /// filenames, resolved back to full (per-file capped) bodies. The child
-/// inherits the SESSION facts — cwd and the boundary window/timeout —
-/// rather than process defaults (contract 160 revision, 2026-09-03). A
-/// reply line is matched EXACTLY against stems (whole-line equality after
-/// trimming): a stem that is a substring of another (auth vs auth-cache)
-/// must not pull in an unlisted file. Failures degrade to an empty
-/// selection — a broken recall never breaks the turn.
+/// inherits the SESSION facts — cwd, the boundary window and the TURN
+/// budget — rather than process defaults (contract 160 revision,
+/// 2026-09-03). Reply parsing (contract 160 second revision): a line must
+/// land EXACTLY on a legal stem — whole-line equality first, then a
+/// format-normalization pass (list numbering / surrounding backticks /
+/// markdown-link label / trailing `.md`) that still must equal a legal
+/// stem; a stem that is a substring of another (auth vs auth-cache) is
+/// never pulled in by a reply that did not list it. Failures degrade to an
+/// empty selection — a broken recall never breaks the turn.
 async fn run_recall_selector(
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
     query: &str,
     store: &MemoryStore,
     boundary: &ChildBoundary,
+    tool_timeout: Duration,
     cwd: PathBuf,
 ) -> RecallSelection {
     let mut child_registry = ToolRegistry::new();
@@ -1277,19 +1438,22 @@ async fn run_recall_selector(
         }
     }
     // The selector gets the session cwd (the store and the project it
-    // indexes live under it) and inherits the boundary window/timeout like
-    // every other forked child — process defaults would read the wrong
-    // tree under serve/`cd` and dodge the operator's window budget.
+    // indexes live under it) and the SESSION per-call tool timeout —
+    // process defaults would read the wrong tree under serve/`cd`, and a
+    // turn-level wall clock must never double as a single tool-call timeout
+    // (contract 160 second revision, timeout layering): a stuck grep dies
+    // at the per-call budget, not after the operator's whole-turn window.
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
-    context.timeout = boundary
-        .turn_timeout
-        .unwrap_or_else(|| Duration::from_secs(RECALL_SELECTOR_TIMEOUT_SECS));
+    context.timeout = tool_timeout;
     let manifest = manifest(store);
     if manifest.is_empty() {
         return RecallSelection::default();
     }
+    // The example reply keeps the model on the bare-stem format — without
+    // it, common free-form shapes ("1. x", backticks, links) silently match
+    // nothing (contract 160 second revision, finding 11).
     let prompt = format!(
-        "{SELECT_MEMORIES_SYSTEM_PROMPT}\n\n## User query\n\n{query}\n\n## Available memory files\n\n{manifest}\n\nReply with up to five filenames, one per line, nothing else. Reply with nothing when none are clearly useful."
+        "{SELECT_MEMORIES_SYSTEM_PROMPT}\n\n## User query\n\n{query}\n\n## Available memory files\n\n{manifest}\n\nReply with up to five filenames, one per line, nothing else. Reply with nothing when none are clearly useful.\n\nExample reply:\nuser-role\nauth-cache"
     );
     let mut child = AgentLoop::new(
         Arc::clone(&provider),
@@ -1304,6 +1468,11 @@ async fn run_recall_selector(
     }
     if let Some(max_output_tokens) = boundary.max_output_tokens {
         child = child.with_max_output_tokens(Some(max_output_tokens));
+    }
+    if let Some(turn_timeout) = boundary.turn_timeout {
+        // The turn-level budget rides the child as a TURN timeout — the
+        // boundary face the contract names, never a per-call timeout.
+        child = child.with_turn_timeout(turn_timeout);
     }
     child.set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT.to_owned());
     if child.inject(&prompt).is_err() {
@@ -1326,20 +1495,35 @@ async fn run_recall_selector(
             Err(_) => return RecallSelection::default(),
         }
     }
-    // The reply lines, trimmed and deduped: a listed stem must occupy a
-    // WHOLE line of the reply — substring matching would resolve auth-cache
-    // into auth as well (review finding 10, exact-match fix).
-    let listed: std::collections::BTreeSet<String> = reply
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.trim_start_matches("- ").trim().to_owned())
-        .collect();
+    // Resolve the reply lines back to listed stems against the LEGAL stem
+    // set: exact whole-line membership first, a single normalization pass
+    // second — substring matching would resolve auth-cache into auth as
+    // well (review finding 10), while a formatted reply must not silently
+    // select nothing (review finding 11).
+    let topics = store.topic_files();
+    let valid: std::collections::BTreeSet<String> =
+        topics.iter().map(|path| file_stem(path)).collect();
+    let mut listed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in reply.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if valid.contains(line) {
+            listed.insert(line.to_owned());
+            continue;
+        }
+        if let Some(normalized) = normalize_reply_stem(line)
+            && valid.contains(&normalized)
+        {
+            listed.insert(normalized);
+        }
+    }
     // Resolve the picked filenames back to full bodies: a name survives only
     // when its file is a parseable store topic (never an arbitrary path the
     // reply invented).
     let mut selected = Vec::new();
-    for path in store.topic_files() {
+    for path in topics {
         let stem = file_stem(&path);
         if !listed.contains(&stem) {
             continue;
@@ -1360,12 +1544,50 @@ async fn run_recall_selector(
     RecallSelection { selected }
 }
 
+/// Normalizes one non-exact reply line into a candidate stem (contract 160
+/// second revision): strips a markdown-link label, surrounding backticks,
+/// list markers / numbering and a trailing `.md` suffix. The result is only
+/// ever matched as a WHOLE legal stem — this is formatting tolerance, never
+/// substring matching. Topic stems are safe slugs without spaces, so the
+/// space-anchored list-marker strips cannot eat a real stem.
+fn normalize_reply_stem(line: &str) -> Option<String> {
+    let mut stem = line.trim().trim_matches('`').trim();
+    // "[label](target)" — the label is the filename the model meant.
+    if let Some(rest) = stem.strip_prefix('[')
+        && let Some((label, _)) = rest.split_once("](")
+    {
+        stem = label.trim().trim_matches('`').trim();
+    }
+    // "- x" / "* x" list markers — the space guard keeps the strip off a
+    // slug stem (safe names never carry a space).
+    if let Some(after_marker) = stem.strip_prefix(['-', '*'])
+        && after_marker.starts_with(' ')
+    {
+        stem = after_marker.trim_start();
+    }
+    // "1. x" / "1) x" / "1、x" numbering — digits count as a list number
+    // only when a separator and a space follow (again slug-safe).
+    let after_digits = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_digits.len() < stem.len()
+        && after_digits
+            .strip_prefix(['.', ')', '、'])
+            .is_some_and(|rest| rest.starts_with(' '))
+    {
+        stem = after_digits
+            .trim_start_matches(['.', ')', '、'])
+            .trim_start();
+    }
+    // Trailing ".md" — the manifest lists filenames, so a reply may echo
+    // one verbatim.
+    if let Some(stripped) = stem.strip_suffix(".md") {
+        stem = stripped.trim_end();
+    }
+    let stem = stem.trim_matches('`').trim();
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
 /// The recall selector's turn cap (it answers in one or two turns).
 const RECALL_SELECTOR_MAX_TURNS: usize = 2;
-
-/// The recall selector's per-turn timeout (seconds): a stuck selector is
-/// dropped, never waited on.
-const RECALL_SELECTOR_TIMEOUT_SECS: u64 = 20;
 
 /// The parent sandbox with the store directory exempted: every path check
 /// delegates to the parent boundary (the extraction child's read family runs

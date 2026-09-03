@@ -462,6 +462,14 @@ async fn run_tui(
         || {},
     ));
     let store = session_id.as_ref().map(|_| crate::run::session_store());
+    // The exit-dream persistence needs the session store and id AFTER the
+    // loop consumed them (contract 180 second revision): clone the pair up
+    // front so the exit arm below can land the DreamStarted{trigger:"exit"}
+    // / DreamFinished pair in the session file.
+    let exit_dream_session = store
+        .as_ref()
+        .zip(session_id.as_deref())
+        .map(|(store, sid)| (store.clone(), sid.to_owned()));
     let (skills, skill_errors) = discover_skills();
     for error in skill_errors {
         model.warn_notice(format!("skill skipped: {error}"));
@@ -501,7 +509,17 @@ async fn run_tui(
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
-            crate::run::run_exit_dream(recaller, Some(&agent)).await;
+            // The exit dream rides the session file when one exists — the
+            // audit export sees the exit face (contract 180 second
+            // revision).
+            crate::run::run_exit_dream(
+                recaller,
+                Some(&agent),
+                exit_dream_session
+                    .as_ref()
+                    .map(|(store, sid)| (store, sid.as_str())),
+            )
+            .await;
         }
     }
     match result {
@@ -541,12 +559,19 @@ pub(crate) struct DreamReport {
 /// revision): the LLM reflection pass under the consolidate lock, the
 /// outcome rendered as the timeline report. Cause-typed reporting — a held
 /// lock is busy, a rejected prompt is a failure, never one folded message
-/// (contract 180 revision). A missing store (memory disabled) reports the
-/// same. Unit-testable so the terminal-bound event loop is not the only
-/// driver.
+/// (contract 180 revision). `stop` is the route's cooperative stop marker
+/// (contract 180 second revision): the shutdown arm sets it and returns to
+/// its render select — the pass observes the marker at its next round
+/// boundary, self-terminates, runs the settle and releases the lock; the
+/// report then carries the canceled face with the INNER settle outcome as
+/// the ok face (a hardcoded `ok: false` for a cancellation that actually
+/// settled is retired, review finding 8). A missing store (memory
+/// disabled) reports the same. Unit-testable so the terminal-bound event
+/// loop is not the only driver.
 pub(crate) async fn run_dream_command(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     agent: Option<&shadow_core::agent::AgentLoop>,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> DreamReport {
     let Some(recaller) = recaller else {
         return DreamReport {
@@ -554,9 +579,24 @@ pub(crate) async fn run_dream_command(
             ok: false,
         };
     };
-    let outcome =
-        shadow_core::memory::run_dream(recaller, agent, shadow_core::memory::DreamTrigger::Manual)
-            .await;
+    let outcome = shadow_core::memory::run_dream(
+        recaller,
+        agent,
+        shadow_core::memory::DreamTrigger::Manual,
+        shadow_core::memory::DreamLimits {
+            deadline: None,
+            stop,
+        },
+    )
+    .await;
+    // Whether the operator's stop actually ended the pass (an internal
+    // abandonment that ran the settle): only then does the report carry the
+    // canceled face — a pass that won the race against the marker is a
+    // normal consolidation.
+    let stop_fired = outcome
+        .as_ref()
+        .ok()
+        .is_some_and(|report| report.skip == Some(shadow_core::memory::DreamSkip::TimedOut));
     match outcome {
         Ok(report) if !report.ok => match report.skip {
             Some(
@@ -565,10 +605,27 @@ pub(crate) async fn run_dream_command(
                 text: "dream: busy (another consolidation holds the lock)".to_owned(),
                 ok: false,
             },
+            // Unreachable by construction (the TimedOut path always runs the
+            // settle, hence ok=true); the arm exists for exhaustiveness and
+            // stays truthful if it ever fires.
+            Some(shadow_core::memory::DreamSkip::TimedOut) => DreamReport {
+                text: "dream: failed (abandoned without a settle)".to_owned(),
+                ok: false,
+            },
             Some(shadow_core::memory::DreamSkip::InjectRejected) | None => DreamReport {
                 text: "dream: failed (the reflection prompt was rejected)".to_owned(),
                 ok: false,
             },
+        },
+        Ok(report) if stop_fired => DreamReport {
+            // The pass self-terminated and settled: canceled for the
+            // operator, ok = the inner settle outcome (true when the store
+            // was legalized — the counts are real).
+            text: format!(
+                "dream: canceled (the pass settled: {} topics added, {} updated)",
+                report.topics_added, report.topics_updated
+            ),
+            ok: report.ok,
         },
         Ok(report) => {
             let summary = if report.summary.is_empty() {
@@ -1756,30 +1813,39 @@ async fn event_loop(
                     // DreamStarted / DreamFinished events arm and clear the
                     // yellow `dreaming...` status segment (event-projected —
                     // the TUI never infers dream state itself), and the
-                    // report lands as the timeline notice.
+                    // report lands as the timeline notice. The pair ALSO
+                    // lands in the session store (contract 180 second
+                    // revision, three-surface decision) so the audit export
+                    // sees the manual dream lifecycle. Ctrl-C / hangup
+                    // during the pass sets the cooperative stop marker and
+                    // returns to THIS render select — the screen keeps
+                    // drawing while the pass self-terminates at its next
+                    // round boundary, settles and releases the lock through
+                    // its RAII guard (no bare await on the future, no frozen
+                    // screen, no hardcoded canceled ok).
                     SubmitRoute::Dream => {
-                        model.apply(shadow_protocol::Event {
+                        let started = shadow_protocol::Event {
                             seq: 0,
                             ts: shadow_core::agent::session_clock().now(),
                             turn_id: "dream".to_owned(),
                             kind: shadow_protocol::EventKind::DreamStarted {
                                 trigger: "manual".to_owned(),
                             },
-                        });
+                        };
+                        model.apply(started.clone());
                         model.flush_text();
                         // The pass runs under the compact arm's local
                         // spinner-select (the shadow-145 lesson): the future
                         // borrows `agent` for the arm's scope only, and the
                         // tick keeps drawing — the yellow `dreaming...`
                         // segment the DreamStarted event just armed is
-                        // actually painted while the reflection runs. The
-                        // shutdown arm does NOT drop the future: `run_dream`
-                        // owns the lock release in its tail, so the arm
-                        // awaits the inner pass to finish its cleanup and
-                        // then reports the cancellation — a dropped future
-                        // would leak the lock file for up to the stale
-                        // window (contract 180 revision, no-orphan fix).
-                        let mut dream_fut = Box::pin(run_dream_command(recaller, Some(agent)));
+                        // actually painted while the reflection runs.
+                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let mut dream_fut = Box::pin(run_dream_command(
+                            recaller,
+                            Some(agent),
+                            Some(std::sync::Arc::clone(&stop)),
+                        ));
                         let report;
                         loop {
                             tokio::select! {
@@ -1790,18 +1856,16 @@ async fn event_loop(
                                 }
                                 _ = shutdown_rx.changed() => {
                                     let _ = shutdown_rx.borrow();
-                                    // Let the pass run to its own tail: the
-                                    // lock release must happen before the
-                                    // report renders.
-                                    let finished = (&mut dream_fut).await;
-                                    report = DreamReport {
-                                        text: format!(
-                                            "dream: canceled (the pass finished its cleanup: {}).",
-                                            finished.text
-                                        ),
-                                        ok: false,
-                                    };
-                                    break;
+                                    // Cooperative stop (contract 180 second
+                                    // revision): mark the pass and go back to
+                                    // the render select — NEVER await the
+                                    // future in this arm (the screen would
+                                    // freeze and the process could not close;
+                                    // review finding 3). The pass observes the
+                                    // marker at its next round boundary,
+                                    // runs the settle, releases the lock and
+                                    // completes on its own.
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 () = tokio::time::sleep(
                                     std::time::Duration::from_millis(100),
@@ -1810,19 +1874,31 @@ async fn event_loop(
                                 }
                             }
                         }
-                        // The ok face comes from the TYPED outcome, never a
-                        // string-prefix guess over the human report
-                        // (contract 180 revision, typed-ok fix).
-                        model.apply(shadow_protocol::Event {
+                        let finished = shadow_protocol::Event {
                             seq: 0,
                             ts: shadow_core::agent::session_clock().now(),
                             turn_id: "dream".to_owned(),
                             kind: shadow_protocol::EventKind::DreamFinished {
+                                // The ok face comes from the TYPED outcome,
+                                // never a string-prefix guess over the human
+                                // report (contract 180 revision, typed-ok
+                                // fix) — the canceled face inherits the inner
+                                // settle truth through `run_dream_command`
+                                // (hardcoded false retired, review finding 8).
                                 ok: report.ok,
                                 summary: report.text.clone(),
                             },
-                        });
+                        };
+                        model.apply(finished.clone());
                         model.flush_text();
+                        // Both events ride the session file, seq renumbered
+                        // by the append (contract 180 second revision).
+                        if let (Some(store), Some(session_id)) =
+                            (store.as_ref(), session_id.as_deref())
+                            && let Err(error) = store.append_batch(session_id, &[started, finished])
+                        {
+                            model.error_notice(format!("Error persisting dream events: {error}"));
+                        }
                         continue;
                     }
                     // Contract 160: `/remember <text>` appends one manual
@@ -7762,6 +7838,22 @@ mod tests {
     }
 
     fn memory_recaller(tag: &str) -> (shadow_core::memory::MemoryRecaller, MemDirGuard) {
+        let provider = ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "quiet".to_owned(),
+            }]],
+        );
+        memory_recaller_with_provider(tag, provider)
+    }
+
+    /// The [`memory_recaller`] assembly over a caller-chosen provider — the
+    /// timeout tests need a provider that sleeps across a deadline (the
+    /// vacuous instant-pass shape is retired, contract 180 second revision).
+    fn memory_recaller_with_provider(
+        tag: &str,
+        provider: ScriptedProvider,
+    ) -> (shadow_core::memory::MemoryRecaller, MemDirGuard) {
         let dir = std::env::temp_dir().join(format!(
             "shadow-dream-{tag}-{}-{}",
             std::process::id(),
@@ -7770,12 +7862,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir creates");
         let guard = MemDirGuard(dir.clone());
         let store = shadow_memory::MemoryStore::open(&dir).expect("store opens");
-        let provider = Arc::new(ScriptedProvider::new(
-            "deepseek-v4-flash",
-            vec![vec![shadow_provider::ProviderChunk::Text {
-                text: "quiet".to_owned(),
-            }]],
-        ));
+        let provider = Arc::new(provider);
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(dir.clone(), dir));
         let agent = AgentLoop::new(
@@ -7820,7 +7907,7 @@ mod tests {
                 })
                 .expect("append");
         }
-        let report = super::run_dream_command(Some(&recaller), None).await;
+        let report = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.text.contains("dream: consolidated") && report.ok,
             "the report names the consolidation and carries the typed ok: {report:?}"
@@ -7855,7 +7942,7 @@ mod tests {
             chrono::Utc::now().to_rfc3339(),
         )
         .expect("lock writes");
-        let busy = super::run_dream_command(Some(&recaller), None).await;
+        let busy = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             busy.text.contains("busy") && !busy.ok,
             "the held lock yields the busy notice and ok=false: {busy:?}"
@@ -7866,7 +7953,7 @@ mod tests {
             "the store is untouched under the busy return"
         );
         std::fs::remove_file(recaller.store().lock_path()).expect("lock releases");
-        let ok = super::run_dream_command(Some(&recaller), None).await;
+        let ok = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             ok.text.contains("dream: consolidated") && ok.ok,
             "after release the pass runs: {ok:?}"
@@ -7890,7 +7977,7 @@ mod tests {
                 body: "yesterday".to_owned(),
             })
             .expect("append");
-        crate::run::run_exit_dream(&recaller, None).await;
+        crate::run::run_exit_dream(&recaller, None, None).await;
         let index = recaller.store().read_index();
         assert_eq!(index.len(), 1, "the passive pass consolidated the store");
         // The three entry points guard the exit dream behind the resolved
@@ -8468,7 +8555,7 @@ mod tests {
             120,
             "the default deadline"
         );
-        crate::run::run_exit_dream(&recaller, None).await;
+        crate::run::run_exit_dream(&recaller, None, None).await;
         let index = recaller.store().read_index();
         assert_eq!(index.len(), 1, "the reflection settled the store");
         assert!(
@@ -8492,7 +8579,7 @@ mod tests {
                 body: "alpha body".to_owned(),
             })
             .expect("append");
-        let report = super::run_dream_command(Some(&recaller), None).await;
+        let report = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.text.contains("dream: consolidated") && report.ok,
             "the report names the consolidation and carries the typed ok: {report:?}"
@@ -8505,12 +8592,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_dream_timeout_releases_lock_no_orphan() {
-        // Contract 180 revision (review fix): the deadline arm does NOT drop
-        // the dream future — run_dream owns the lock release in its tail, so
-        // when the pass runs past dream_timeout_secs the eventual completion
-        // still removes the lock file (no orphan lock for the stale window)
-        // and the settle has legalized the store.
-        let (recaller, _mem_guard) = memory_recaller("dream-timeout-orphan");
+        // Contract 180 revision (review fix) + second revision: the pass
+        // REALLY outlives its deadline — every provider request sleeps 200ms
+        // and then fails, so the first reflection round is still in flight
+        // when the 20ms internal deadline passes. The cooperative cutoff
+        // fires at the next round head: the pass stops starting rounds,
+        // runs the settle, releases the lock through the RAII guard and
+        // returns a TimedOut cause. An instant pass would never cross the
+        // deadline (the vacuous shape is retired).
+        let provider = ScriptedProvider::failing("deepseek-v4-flash", "boom")
+            .with_delay(std::time::Duration::from_millis(200));
+        let (recaller, _mem_guard) =
+            memory_recaller_with_provider("dream-timeout-orphan", provider);
         recaller
             .store()
             .append(&shadow_memory::MemoryEntry {
@@ -8520,29 +8613,55 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append");
-        // Simulate a pass that outlives its deadline: spawn the pass, wait
-        // past a tight deadline, then verify the lock is gone once the pass
-        // drains (the exit arm awaits the tail instead of dropping).
-        let store = recaller.store().clone();
-        let pass = tokio::spawn(async move {
-            crate::run::run_exit_dream(&recaller, None).await;
-            store
-        });
-        // The scripted provider settles immediately, so the pass finishes
-        // well inside the default deadline; the orphan invariant is that the
-        // lock NEVER outlives the pass future.
-        let store = pass.await.expect("pass joins");
+        let started = tokio::time::Instant::now();
+        let outcome = shadow_core::memory::run_dream(
+            &recaller,
+            None,
+            shadow_core::memory::DreamTrigger::Manual,
+            shadow_core::memory::DreamLimits {
+                deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_millis(20)),
+                ..shadow_core::memory::DreamLimits::default()
+            },
+        )
+        .await
+        .expect("the pass returns instead of hanging");
         assert!(
-            !store.lock_path().exists(),
-            "zero orphan lock after the pass completes"
+            outcome.ok,
+            "the abandonment still ran the settle: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.skip,
+            Some(shadow_core::memory::DreamSkip::TimedOut),
+            "the cooperative cutoff reports the TimedOut cause: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the pass self-terminates at the cutoff (no outer timeout needed)"
+        );
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the RAII guard released the lock on the abandonment path"
+        );
+        assert_eq!(
+            recaller.store().read_index().len(),
+            1,
+            "the settle kept the store legal"
         );
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the four-cause test drives each real cause path with its own fixture in one script so the typed outcomes stay comparable side by side"
+    )]
     async fn test_dream_outcome_reports_distinct_causes() {
-        // Contract 180 revision (review fix): a held lock reports BUSY; the
-        // cause typing keeps inject rejection and lock races distinguishable
-        // from busy instead of folding all into one misleading message.
+        // Contract 180 revision (review fix) + second revision: each cause
+        // is produced through a REAL path and reports a DISTINCT typed
+        // outcome — never the tautological enum-self-match shape.
+        //
+        // Locked: a real fresh lock file → the pass reports the Locked
+        // cause and the command surface renders busy (NOT the rejected
+        // text — the two must stay distinguishable).
         let (recaller, _mem_guard) = memory_recaller("dream-causes");
         recaller
             .store()
@@ -8553,44 +8672,152 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append");
-        // Hold the lock as a foreign pass would.
         std::fs::write(
             recaller.store().lock_path(),
             chrono::Utc::now().to_rfc3339(),
         )
         .expect("lock writes");
-        let busy = super::run_dream_command(Some(&recaller), None).await;
+        let locked = shadow_core::memory::run_dream(
+            &recaller,
+            None,
+            shadow_core::memory::DreamTrigger::Manual,
+            shadow_core::memory::DreamLimits::default(),
+        )
+        .await
+        .expect("locked pass returns");
+        assert_eq!(
+            locked.skip,
+            Some(shadow_core::memory::DreamSkip::Locked),
+            "a fresh foreign lock yields the exact Locked cause: {locked:?}"
+        );
+        assert!(!locked.ok, "the locked pass never touches the store");
+        let busy = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             busy.text.contains("busy") && !busy.ok,
-            "the held lock yields busy: {busy:?}"
+            "the held lock renders busy on the command surface: {busy:?}"
+        );
+        assert!(
+            !busy.text.contains("rejected") && !busy.text.contains("settled"),
+            "busy stays distinct from the rejected / settled texts: {busy:?}"
         );
         std::fs::remove_file(recaller.store().lock_path()).expect("unlock");
-        // The InjectRejected / LockRace arms are unreachable through the
-        // command surface with a healthy store; the type-level distinction
-        // is pinned on the core enum.
-        let outcome = shadow_core::memory::DreamOutcome {
-            ok: false,
-            skip: Some(shadow_core::memory::DreamSkip::InjectRejected),
-            ..shadow_core::memory::DreamOutcome::default()
-        };
+
+        // TimedOut: a pass whose reflection round REALLY outlives the
+        // internal deadline (the provider sleeps 200ms per request and then
+        // fails, deadline 20ms) self-terminates, settles and reports the
+        // TimedOut cause with ok=true — the settle outcome is real.
+        let slow_provider = ScriptedProvider::failing("deepseek-v4-flash", "boom")
+            .with_delay(std::time::Duration::from_millis(200));
+        let (timed_recaller, _mem_guard) =
+            memory_recaller_with_provider("dream-cause-timedout", slow_provider);
+        timed_recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "cause-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let timed = shadow_core::memory::run_dream(
+            &timed_recaller,
+            None,
+            shadow_core::memory::DreamTrigger::Manual,
+            shadow_core::memory::DreamLimits {
+                deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_millis(20)),
+                ..shadow_core::memory::DreamLimits::default()
+            },
+        )
+        .await
+        .expect("over-deadline pass returns");
+        assert_eq!(
+            timed.skip,
+            Some(shadow_core::memory::DreamSkip::TimedOut),
+            "the cooperative cutoff yields the exact TimedOut cause: {timed:?}"
+        );
+        assert!(timed.ok, "the abandoned pass still settled: {timed:?}");
+        assert!(
+            !timed_recaller.store().lock_path().exists(),
+            "the abandoned pass released its lock"
+        );
+
+        // LockRace family: a REAL concurrent holder — pass A (slow) holds
+        // the lock while pass B starts; B sees A's fresh lock and reports
+        // the contention family (Locked here — the deterministic
+        // single-thread interleaving; LockRace needs a remove/recreate race
+        // that cannot interleave without an await). The family assertion
+        // pins the real live-contention behavior.
+        let live_provider = ScriptedProvider::failing("deepseek-v4-flash", "boom")
+            .with_delay(std::time::Duration::from_millis(200));
+        let (live_recaller, _mem_guard) =
+            memory_recaller_with_provider("dream-cause-live", live_provider);
+        let live_recaller = std::sync::Arc::new(live_recaller);
+        live_recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "cause-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let holder = tokio::spawn({
+            let holder_recaller = std::sync::Arc::clone(&live_recaller);
+            async move {
+                // A pass without a deadline: its slow first round holds the
+                // lock for ~200ms (failures then end the pass).
+                let _ = shadow_core::memory::run_dream(
+                    &holder_recaller,
+                    None,
+                    shadow_core::memory::DreamTrigger::Manual,
+                    shadow_core::memory::DreamLimits::default(),
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let contended = shadow_core::memory::run_dream(
+            &live_recaller,
+            None,
+            shadow_core::memory::DreamTrigger::Manual,
+            shadow_core::memory::DreamLimits::default(),
+        )
+        .await
+        .expect("contended pass returns");
         assert!(
             matches!(
-                outcome.skip,
-                Some(shadow_core::memory::DreamSkip::InjectRejected)
-            ),
-            "the cause rides the outcome type"
+                contended.skip,
+                Some(
+                    shadow_core::memory::DreamSkip::Locked
+                        | shadow_core::memory::DreamSkip::LockRace
+                )
+            ) && !contended.ok,
+            "a live holder reports the contention family, never a settle: {contended:?}"
         );
-        assert!(matches!(
-            shadow_core::memory::DreamSkip::Locked,
-            shadow_core::memory::DreamSkip::Locked
-        ));
+        holder.await.expect("holder joins");
+        assert!(
+            !live_recaller.store().lock_path().exists(),
+            "the holder released the lock when its pass ended"
+        );
+
+        // InjectRejected is a defensive arm: the reflection prompt is
+        // assembled from the constant template (never empty) and the child
+        // is fresh (never cancelled), so the `child.inject` rejection in
+        // `run_dream_unlocked` has no reachable production trigger. Its
+        // typed reporting is pinned by the exhaustive match in
+        // `run_dream_command` (compiler-enforced) and the distinct render
+        // keys asserted above — the same shape the old tautological
+        // self-match covered with zero information.
     }
 
     #[tokio::test]
     async fn test_interactive_dream_ok_from_typed_outcome() {
-        // Contract 180 revision (review fix): DreamReport carries the ok
-        // face from the typed outcome — success reports ok=true WITHOUT any
-        // string-prefix matching over the text.
+        // Contract 180 revision (review fix) + second revision: DreamReport
+        // carries the ok face from the typed OUTCOME on both real paths —
+        // a real success reports ok=true, a real busy lock reports ok=false
+        // — never a string-prefix parse of the text, and never a hand-built
+        // report asserting against itself (the vacuous flipped-shape is
+        // retired).
         let (recaller, _mem_guard) = memory_recaller("dream-typed-ok");
         recaller
             .store()
@@ -8601,18 +8828,24 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append");
-        let report = super::run_dream_command(Some(&recaller), None).await;
+        let report = super::run_dream_command(Some(&recaller), None, None).await;
         assert!(
             report.ok && report.text.contains("dream: consolidated"),
-            "success carries ok=true beside the text: {report:?}"
+            "a real success carries ok=true beside the text: {report:?}"
         );
-        // A text MUTATION that keeps the success shape must not be able to
-        // flip the ok face — the face does not derive from the text.
-        let flipped = super::DreamReport {
-            text: "dream: consolidated (reworded)".to_owned(),
-            ok: false,
-        };
-        assert!(!flipped.ok, "the ok face is independent of the text");
+        // A REAL failure path: hold the lock, run again — the ok face flips
+        // because the outcome did, with no string prefix involved.
+        std::fs::write(
+            recaller.store().lock_path(),
+            chrono::Utc::now().to_rfc3339(),
+        )
+        .expect("lock writes");
+        let busy = super::run_dream_command(Some(&recaller), None, None).await;
+        assert!(
+            !busy.ok && busy.text.contains("busy"),
+            "a real busy lock carries ok=false: {busy:?}"
+        );
+        std::fs::remove_file(recaller.store().lock_path()).expect("unlock");
     }
 
     #[tokio::test]
@@ -8648,8 +8881,263 @@ mod tests {
                 body: "body".to_owned(),
             })
             .expect("append");
-        crate::run::run_exit_dream(&recaller, None).await;
+        crate::run::run_exit_dream(&recaller, None, None).await;
         assert_eq!(recaller.store().read_index().len(), 1);
         assert!(!recaller.store().lock_path().exists(), "zero held lock");
+    }
+
+    #[test]
+    fn test_dream_shutdown_arm_sets_stop_and_redraws_structural() {
+        // Contract 180 second revision (review finding 3/8): the interactive
+        // /dream route's shutdown arm sets the cooperative stop marker and
+        // returns to the render select — it never bare-awaits the dream
+        // future inside the shutdown arm (frozen screen / unclosable
+        // process) and never breaks out constructing a fabricated report
+        // with a hardcoded ok.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("source readable");
+        let arm_start = source
+            .find("SubmitRoute::Dream => {")
+            .expect("the /dream route exists");
+        let arm_end = source[arm_start..]
+            .find("SubmitRoute::Remember(")
+            .map(|pos| arm_start + pos)
+            .expect("the dream route is bounded by the remember route");
+        let arm = &source[arm_start..arm_end];
+        assert!(
+            arm.contains("stop.store(true"),
+            "the shutdown arm sets the cooperative stop marker"
+        );
+        assert!(
+            !arm.contains("(&mut dream_fut).await"),
+            "no bare await of the dream future (the frozen-screen shape)"
+        );
+        assert!(
+            !arm.contains("ok: false"),
+            "no hardcoded canceled ok: false in the route"
+        );
+        assert!(
+            arm.contains("result_candidate = &mut dream_fut"),
+            "the completion arm still polls the future to its own report"
+        );
+        assert!(
+            arm.contains("append_batch(session_id, &[started, finished])"),
+            "the manual event pair lands in the session store"
+        );
+        assert!(
+            arm.contains("ok: report.ok"),
+            "the DreamFinished ok face rides the typed report"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dream_command_stop_renders_canceled_with_inner_ok() {
+        // Contract 180 second revision (review finding 8): when the stop
+        // marker ends the pass, run_dream_command renders the canceled text
+        // carrying the INNER settle outcome as the ok face — a real
+        // abandonment that settles reports ok=true, never a hardcoded false.
+        let (recaller, _mem_guard) = memory_recaller("dream-stop-render");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "stop-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let report = super::run_dream_command(Some(&recaller), None, Some(stop)).await;
+        assert!(
+            report.ok,
+            "the settle ran before the abandonment reported: {report:?}"
+        );
+        assert!(
+            report.text.contains("dream: canceled (the pass settled:"),
+            "the canceled face names the settled outcome: {}",
+            report.text
+        );
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the lock released through the RAII guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_interactive_dream_events_persisted_to_store() {
+        // Contract 180 second revision (review finding 5): the manual /dream
+        // pair lands in the session store beside the render apply — the
+        // audit export reaches the manual dream lifecycle. The events are
+        // built exactly as the production route builds them and appended
+        // through the same store call; the assertions read the REAL session
+        // file back (seq renumbered, started before finished).
+        let (recaller, _mem_guard) = memory_recaller("dream-persist");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "persist-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-dream-persist-session-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let store = shadow_rollout::SessionStore::new(dir.clone());
+        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        let report = super::run_dream_command(Some(&recaller), None, None).await;
+        assert!(report.ok, "the pass settles before persistence: {report:?}");
+        // The production route's two event builders, byte-for-byte.
+        let started = shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "dream".to_owned(),
+            kind: shadow_protocol::EventKind::DreamStarted {
+                trigger: "manual".to_owned(),
+            },
+        };
+        let finished = shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "dream".to_owned(),
+            kind: shadow_protocol::EventKind::DreamFinished {
+                ok: report.ok,
+                summary: report.text.clone(),
+            },
+        };
+        store
+            .append_batch(&sid, &[started, finished])
+            .expect("the dream pair persists");
+        let loaded = store.resume(&sid).expect("session resumes");
+        let dream_positions: Vec<(usize, u64)> = loaded
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event.kind {
+                shadow_protocol::EventKind::DreamStarted { .. }
+                | shadow_protocol::EventKind::DreamFinished { .. } => Some((index, event.seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dream_positions.len(), 2, "both dream events persist");
+        assert!(
+            matches!(
+                loaded.events[dream_positions[0].0].kind,
+                shadow_protocol::EventKind::DreamStarted { .. }
+            ),
+            "started precedes finished in the file"
+        );
+        assert!(
+            matches!(
+                loaded.events[dream_positions[1].0].kind,
+                shadow_protocol::EventKind::DreamFinished { .. }
+            ),
+            "finished follows started in the file"
+        );
+        assert_eq!(
+            dream_positions[1].1,
+            dream_positions[0].1 + 1,
+            "the append renumbered the pair contiguously"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_run_exit_dream_persists_events_trigger_exit() {
+        // Contract 180 second revision (review finding 5): the exit arm's
+        // DreamStarted{trigger:"exit"} / DreamFinished pair lands in the
+        // session file when the caller holds one — the audit export sees the
+        // exit dream; the stderr text keeps its operator shape.
+        let (recaller, _mem_guard) = memory_recaller("dream-exit-persist");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "exit-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-dream-exit-session-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let store = shadow_rollout::SessionStore::new(dir.clone());
+        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        crate::run::run_exit_dream(&recaller, None, Some((&store, &sid))).await;
+        let loaded = store.resume(&sid).expect("session resumes");
+        let started = loaded.events.iter().find_map(|event| match &event.kind {
+            shadow_protocol::EventKind::DreamStarted { trigger } => Some(trigger.clone()),
+            _ => None,
+        });
+        let finished = loaded.events.iter().find_map(|event| match &event.kind {
+            shadow_protocol::EventKind::DreamFinished { ok, summary } => {
+                Some((*ok, summary.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            started.as_deref(),
+            Some("exit"),
+            "the exit dream starts with the exit trigger"
+        );
+        let (ok, summary) = finished.expect("the exit dream finishes in the file");
+        assert!(ok, "the settled exit dream reports ok=true: {summary}");
+        assert!(
+            summary.contains("consolidated"),
+            "the finished event carries the operator text: {summary}"
+        );
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the exit pass released its lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_run_exit_dream_without_store_skips_persist() {
+        // Contract 180 second revision: the rpc face (065 exemption — no
+        // session store) and store-less runs report on stderr only — zero
+        // events land anywhere.
+        let (recaller, _mem_guard) = memory_recaller("dream-exit-nostore");
+        recaller
+            .store()
+            .append(&shadow_memory::MemoryEntry {
+                name: "nostore-topic".to_owned(),
+                description: "hook".to_owned(),
+                kind: shadow_memory::MemoryType::Project,
+                body: "body".to_owned(),
+            })
+            .expect("append");
+        let dir = std::env::temp_dir().join(format!(
+            "shadow-dream-nostore-session-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        let store = shadow_rollout::SessionStore::new(dir.clone());
+        let sid = store.create("deepseek-v4-flash").expect("session creates");
+        crate::run::run_exit_dream(&recaller, None, None).await;
+        let loaded = store.resume(&sid).expect("session resumes");
+        assert!(
+            !loaded.events.iter().any(|event| matches!(
+                event.kind,
+                shadow_protocol::EventKind::DreamStarted { .. }
+                    | shadow_protocol::EventKind::DreamFinished { .. }
+            )),
+            "no dream event reaches a session when none was supplied"
+        );
+        assert!(
+            !recaller.store().lock_path().exists(),
+            "the exit pass still released its lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
