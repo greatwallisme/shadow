@@ -31,7 +31,8 @@ pub use credential::{
 pub use error::ProviderError;
 pub use openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{
-    ChatMessage, ChatRequest, Provider, ProviderChunk, Streaming, ToolCall, ToolCallFunction,
+    ChatMessage, ChatRequest, ContentPart, Provider, ProviderChunk, Streaming, ToolCall,
+    ToolCallFunction,
 };
 pub use reduce::reduce_upstream_error;
 

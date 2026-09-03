@@ -217,6 +217,49 @@ async fn test_anti_pollution() {
 }
 
 #[test]
+fn test_ctx_estimate_counts_image_bytes() {
+    // Contract 181: the ctx estimate meters an image message through the
+    // read-side normalizer — the base64 payload counts (the same CJK-
+    // weighted single source as text), never a zero-cost image.
+    let image_message = ChatMessage::tool_result_parts(
+        "call-i",
+        vec![shadow_provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "x".repeat(4096),
+        }],
+    );
+    let with_image = estimate_tokens_messages(std::slice::from_ref(&image_message));
+    assert!(with_image >= 1024, "image bytes meter: {with_image}");
+    let text_only = ChatMessage::text("tool", "");
+    let baseline = estimate_tokens_messages(std::slice::from_ref(&text_only));
+    assert!(with_image > baseline, "image outweighs an empty text face");
+}
+
+#[test]
+fn test_image_message_immutable_in_history() {
+    // Contract 181 (005/044 continuation): the normalizer never mutates the
+    // underlying message — repeated reads agree and both faces stay intact.
+    let image_message = ChatMessage::tool_result_parts(
+        "call-i",
+        vec![shadow_provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        }],
+    );
+    assert_eq!(image_message.content_text(), image_message.content_text());
+    assert_eq!(image_message.content, None, "the text face stays None");
+    assert!(
+        image_message
+            .content_parts
+            .as_ref()
+            .expect("parts intact")
+            .iter()
+            .any(|p| p.as_image().is_some()),
+        "the image part is intact after reads"
+    );
+}
+
+#[test]
 fn test_notify_compaction_provider_switch_not_mislabeled() {
     // Compaction on model A, first turn after on model B: B's cold cache is a
     // ModelChanged miss, NOT a post-compaction exclusion — the exclusion must
@@ -1843,6 +1886,7 @@ fn test_llm_summary_generators_share_eligibility_rule() {
         ChatMessage {
             role: "tool".to_owned(),
             tool_call_id: Some("c1".to_owned()),
+            content_parts: None,
             tool_calls: None,
             reasoning_content: None,
             content: Some("payload".to_owned()),

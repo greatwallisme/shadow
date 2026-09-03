@@ -249,13 +249,7 @@ impl SummaryGenerator for TruncatingGenerator {
     {
         let joined = messages
             .iter()
-            .map(|message| {
-                format!(
-                    "{}: {}",
-                    message.role,
-                    message.content.as_deref().unwrap_or("")
-                )
-            })
+            .map(|message| format!("{}: {}", message.role, message.content_text()))
             .collect::<Vec<_>>()
             .join("\n");
         let capped = truncate_tokens(&joined, cap_tokens);
@@ -598,11 +592,15 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         if !eligible(message) {
             continue;
         }
-        let text = message.content.as_deref().unwrap_or("");
-        let cost = estimate_tokens(text);
+        // The read-side normalizer covers the parts face (contract 181): a
+        // parts message compacts on its joined text — its image bytes have
+        // already been metered at the tool boundary, and history is
+        // immutable, so truncation of an image message degrades to its text.
+        let text = message.content_text();
+        let cost = estimate_tokens(&text);
         let kept = if cost > budget_left {
             // The boundary message carries only its remaining-budget prefix.
-            let fitted = truncate_tokens(text, budget_left);
+            let fitted = truncate_tokens(&text, budget_left);
             budget_left = 0;
             ChatMessage {
                 content: Some(fitted),
@@ -912,7 +910,20 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
         .map(|message| {
-            let mut tokens = estimate_tokens(message.content.as_deref().unwrap_or(""));
+            let mut tokens = estimate_tokens(&message.content_text());
+            // Contract 181: image payload bytes meter at their base64 length
+            // (the summary in `content_text` deliberately carries only the
+            // byte count — the raw payload would never fit a display face).
+            // Under-estimating here would delay compaction past the
+            // provider's context limit — the exact failure the metadata
+            // accounting above exists to prevent.
+            if let Some(parts) = message.content_parts.as_ref() {
+                for part in parts {
+                    if let Some((_, data)) = part.as_image() {
+                        tokens += estimate_tokens(data);
+                    }
+                }
+            }
             if let Some(id) = message.tool_call_id.as_deref() {
                 tokens += estimate_tokens(id);
             }

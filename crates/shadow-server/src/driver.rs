@@ -181,9 +181,13 @@ impl ServeRunner {
     /// caller answers the busy frame; the in-flight turn is never
     /// disturbed. `Err(SubmitError::Invalid)` when the submission was
     /// rejected before any turn ran; the slot is released at once.
-    pub fn try_submit<'a>(&'a self, text: &'a str) -> DriverFuture<'a> {
+    pub fn try_submit<'a>(
+        &'a self,
+        text: &'a str,
+        images: Vec<(String, String)>,
+    ) -> DriverFuture<'a> {
         Box::pin(async move {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && images.is_empty() {
                 return Err(SubmitError::Invalid(INVALID_PROMPT_MESSAGE.to_owned()));
             }
             let lease = self
@@ -192,7 +196,7 @@ impl ServeRunner {
                 .ok_or_else(|| SubmitError::Busy(BUSY_MESSAGE.to_owned()))?;
             let mut driver = self.driver.lock().await;
             let mut lease = TurnLease { inner: Some(lease) };
-            match driver.submit(&mut lease, text).await {
+            match driver.submit(&mut lease, text, images).await {
                 // The lease now lives inside the spawned turn task (the
                 // driver moved it there); the slot frees when that task ends.
                 Ok(stream) => Ok(stream),
@@ -357,7 +361,12 @@ fn warn_audit_failure(session_id: &str, error: &str, batch_index: usize) {
 }
 
 impl ServeDriver for ServeHarness {
-    fn submit<'a>(&'a mut self, lease: &'a mut TurnLease, text: &'a str) -> DriverFuture<'a> {
+    fn submit<'a>(
+        &'a mut self,
+        lease: &'a mut TurnLease,
+        text: &'a str,
+        images: Vec<(String, String)>,
+    ) -> DriverFuture<'a> {
         Box::pin(async move {
             // Serialize harness access across submits: the prompt must be
             // injected before the turn task takes the harness over. The
@@ -366,9 +375,12 @@ impl ServeDriver for ServeHarness {
             let mut guard = self.harness.lock().await;
             // The prompt event rides the same turn id the turn produces
             // (contract 076 single entry), so the persisted prompt and the
-            // turn events read as one turn in the session file.
+            // turn events read as one turn in the session file. The image
+            // list rides the same submission (contract 181): empty =
+            // plain-text prompt, non-empty = one user message with a parts
+            // face (a text-only provider rejects before any turn runs).
             let prompt_event = guard
-                .submit_prompt(text)
+                .submit_prompt_with_images(text, images)
                 .map_err(|e| SubmitError::Invalid(e.to_string()))?;
             // Subscribe BEFORE `start` so no event can race the
             // subscription (F5: the live bus feeds the stream DURING the
@@ -516,5 +528,10 @@ pub trait ServeDriver: Send + std::fmt::Debug {
     /// `Err` carries a rejection (`busy` / `invalid_prompt`) — never a turn
     /// failure: a failed turn streams its classified `error` events and its
     /// `turn_completed` boundary like any other turn ends.
-    fn submit<'a>(&'a mut self, lease: &'a mut TurnLease, text: &'a str) -> DriverFuture<'a>;
+    fn submit<'a>(
+        &'a mut self,
+        lease: &'a mut TurnLease,
+        text: &'a str,
+        images: Vec<(String, String)>,
+    ) -> DriverFuture<'a>;
 }

@@ -106,6 +106,20 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             automatic: "header unchanged; compaction events gain an additive summary field"
                 .to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 8,
+                surface: Surface::Session,
+                description: "tool_result reference gains the image form (contract 181)".to_owned(),
+            },
+            // v7 -> v8 is additive on EVENT lines only: a `tool_result`
+            // reference may now be the `{"type":"image", ...}` untagged form,
+            // which older readers cannot express — the HEADER is untouched
+            // and every v7-and-older file reads as-is (text-only lines
+            // serialize byte-identically).
+            automatic: "header unchanged; tool_result references gain the additive image form"
+                .to_owned(),
+        },
     ]
 }
 

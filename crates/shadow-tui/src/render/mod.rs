@@ -448,6 +448,16 @@ impl ToolResultView {
                 full_text: String::new(),
                 spilled: Some(format!("(spilled) {path}")),
             },
+            // An image result renders as its one-line summary only: the
+            // timeline never carries base64 bytes (contract 181), so the
+            // full-text tiers are empty for this form.
+            ToolResultRef::Image { .. } => Self {
+                ok,
+                summary: reference.display_text(),
+                diff: None,
+                full_text: String::new(),
+                spilled: None,
+            },
             ToolResultRef::Inline(text) => {
                 // Edit/write summaries carry the line-delta counts (2026-09-01
                 // user-selected CC parity): the collapsed result row renders

@@ -232,7 +232,7 @@ impl OpenAIProvider {
     pub(crate) fn build_body(&self, request: &ChatRequest) -> Value {
         let mut body = json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": project_messages(&request.messages),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
@@ -421,6 +421,100 @@ pub fn cache_key(model: &str) -> String {
         Some((byte_index, _)) => key[..byte_index].to_owned(),
         None => key,
     }
+}
+
+/// Projects the core messages onto the Chat Completions wire (contract 181).
+///
+/// The official schema makes a `tool` role message's content part TEXT-ONLY
+/// (`ChatCompletionRequestToolMessageContentPart` is a oneOf with a single
+/// text variant), so an image-bearing tool result is SPLIT: the tool message
+/// keeps the text face and a user message carrying the image `image_url`
+/// parts immediately follows it. Plain-text messages serialize through the
+/// message's own `Serialize` impl exactly as before — byte-identical to
+/// pre-181 requests.
+#[must_use]
+pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let has_parts = message.content_parts.is_some();
+        let has_images = message.content_parts.as_ref().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| matches!(p, crate::provider::ContentPart::Image { .. }))
+        });
+        // Serialize the message itself.
+        let mut value = serde_json::to_value(message).unwrap_or_else(|_| json!({}));
+        if message.role == "tool" && has_parts {
+            // The tool face: content parts reduce to their joined text —
+            // the tool message itself NEVER carries an image.
+            let text = message
+                .content_parts
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.as_text())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            value["content"] = json!(text);
+        } else if has_parts {
+            // The user face: parts project to `{type:"text"}` /
+            // `{type:"image_url", image_url:{url: data URL}}` objects.
+            let content = message
+                .content_parts
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            crate::provider::ContentPart::Text { text } => {
+                                json!({ "type": "text", "text": text })
+                            }
+                            crate::provider::ContentPart::Image { media_type, data } => json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{media_type};base64,{data}"),
+                                },
+                            }),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            value["content"] = json!(content);
+        }
+        out.push(value);
+        // The split (contract 181): an image-bearing tool result is followed
+        // by one user message carrying the images so the endpoint sees them.
+        if message.role == "tool" && has_images {
+            let images = message
+                .content_parts
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            crate::provider::ContentPart::Image { media_type, data } => {
+                                Some(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{media_type};base64,{data}"),
+                                    },
+                                }))
+                            }
+                            crate::provider::ContentPart::Text { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            out.push(json!({
+                "role": "user",
+                "content": images,
+            }));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -933,5 +1027,86 @@ mod tests {
         let long_model = "very-long-model-name-".repeat(8);
         let key = cache_key(&long_model);
         assert!(key.len() <= super::CACHE_KEY_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_openai_tool_image_splits_to_user_message() {
+        // Contract 181 (official schema: a tool message's content part is
+        // TEXT-ONLY): an image-bearing tool result wires as the tool message
+        // with its text, immediately followed by a user message carrying the
+        // image as an image_url data-URL part.
+        let provider = provider_at("http://127.0.0.1:1".to_owned());
+        let request = ChatRequest {
+            model: "gpt-5".to_owned(),
+            messages: vec![
+                ChatMessage::text("user", "look"),
+                ChatMessage::tool_result_parts(
+                    "call-i",
+                    vec![
+                        crate::provider::ContentPart::Text {
+                            text: "[Image: logo.png]".to_owned(),
+                        },
+                        crate::provider::ContentPart::Image {
+                            media_type: "image/png".to_owned(),
+                            data: "aGVsbG8=".to_owned(),
+                        },
+                    ],
+                ),
+            ],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let body = provider.build_body(&request);
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 3, "tool + split user message");
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(
+            messages[1]["content"],
+            serde_json::json!("[Image: logo.png]"),
+            "the tool message carries ONLY text"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"][0]["type"],
+            serde_json::json!("image_url")
+        );
+        assert_eq!(
+            messages[2]["content"][0]["image_url"]["url"],
+            serde_json::json!("data:image/png;base64,aGVsbG8=")
+        );
+    }
+
+    #[test]
+    fn test_openai_user_parts_project_to_image_url() {
+        // A parts-face user message (the upload entry) projects its image to
+        // an image_url data-URL part; plain messages stay untouched.
+        let request = ChatRequest {
+            model: "gpt-5".to_owned(),
+            messages: vec![ChatMessage::user_parts(vec![
+                crate::provider::ContentPart::Text {
+                    text: "what is this".to_owned(),
+                },
+                crate::provider::ContentPart::Image {
+                    media_type: "image/jpeg".to_owned(),
+                    data: "anM=".to_owned(),
+                },
+            ])],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let projected = super::project_messages(&request.messages);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(
+            projected[0]["content"][1]["image_url"]["url"],
+            serde_json::json!("data:image/jpeg;base64,anM=")
+        );
+        let plain = ChatMessage::text("user", "plain");
+        let plain_projected = super::project_messages(std::slice::from_ref(&plain));
+        // A plain message keeps its string-content serialization face.
+        assert_eq!(plain_projected[0]["content"], serde_json::json!("plain"));
     }
 }

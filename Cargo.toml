@@ -40,6 +40,8 @@ rust-version = "1.96"
 authors = ["greatwallisme"]
 
 [workspace.dependencies]
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.150"
 thiserror = "1.0.69"

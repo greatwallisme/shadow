@@ -460,12 +460,7 @@ impl SubagentRuntime {
             let parts: Vec<String> = events
                 .iter()
                 .filter_map(|event| match &event.kind {
-                    EventKind::ToolResult { reference, .. } => match reference {
-                        ToolResultRef::Inline(text) => Some(text.clone()),
-                        ToolResultRef::Spilled { path } => {
-                            Some(format!("[result spilled to {path}]"))
-                        }
-                    },
+                    EventKind::ToolResult { reference, .. } => Some(reference.display_text()),
                     _ => None,
                 })
                 .collect();

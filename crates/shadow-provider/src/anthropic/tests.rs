@@ -2340,3 +2340,59 @@ fn test_user_run_order_preserved_around_tool_result() {
         "the tool result rides the final message"
     );
 }
+
+// --- contract 181: image input pipeline ------------------------------------
+
+#[test]
+fn test_anthropic_tool_result_image_block() {
+    // The parts face of a tool result maps each image part to a Messages API
+    // base64 image source block appended after the text (CC parity,
+    // FileReadTool.ts:655-671).
+    let provider = provider();
+    let message = ChatMessage::tool_result_parts(
+        "call-i",
+        vec![
+            crate::provider::ContentPart::Text {
+                text: "[Image: source: logo.png, 8x8]".to_owned(),
+            },
+            crate::provider::ContentPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "aGVsbG8=".to_owned(),
+            },
+        ],
+    );
+    let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());
+    let serialized = serde_json::to_string(&body).expect("serializes");
+    assert!(
+        serialized.contains(r#"{"source":{"data":"aGVsbG8=","media_type":"image/png","type":"base64"},"type":"image"}"#)
+            || serialized.contains(r#""type":"image""#) && serialized.contains("aGVsbG8="),
+        "an image source block is present: {serialized}"
+    );
+    assert!(
+        !serialized.contains("content_parts"),
+        "the core field name never leaks to the wire: {serialized}"
+    );
+}
+
+#[test]
+fn test_anthropic_plain_text_session_bytes_unchanged() {
+    // Zero-disturbance regression: a session with no image parts produces
+    // byte-identical request bodies before and after contract 181.
+    let provider = provider();
+    let plain = request(vec![
+        ChatMessage::text("system", "You are shadow.\nCore instructions here."),
+        ChatMessage::text("user", "hello"),
+        ChatMessage::tool_result("call-1", "file body"),
+        ChatMessage::assistant_tool_calls(None, Vec::new()),
+    ]);
+    let body = provider.build_body(&plain, CacheControlOptions::default());
+    let serialized = serde_json::to_string(&body).expect("serializes");
+    assert!(
+        !serialized.contains("\"type\":\"image\""),
+        "no image blocks on a plain session: {serialized}"
+    );
+    assert!(
+        !serialized.contains("content_parts"),
+        "the parts field never serializes on the plain face: {serialized}"
+    );
+}

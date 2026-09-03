@@ -68,6 +68,12 @@ pub enum ToolError {
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    /// Structured multimodal parts (contract 181). `None` for every
+    /// text-only tool result — the historical shape — and `Some` only for
+    /// the `read` image branch. The agent loop projects parts into the
+    /// tool message's parts face; every other consumer keeps reading
+    /// `text` (which for an image result carries the meta line).
+    pub parts: Option<Vec<shadow_provider::ContentPart>>,
 }
 
 impl ToolOutput {
@@ -77,6 +83,22 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: false,
+            parts: None,
+        }
+    }
+
+    /// Builds a successful output carrying structured content parts
+    /// (contract 181). `text` still carries the text face (the meta line)
+    /// so text-only consumers render something meaningful.
+    #[must_use]
+    pub fn ok_with_parts(
+        text: impl Into<String>,
+        parts: Vec<shadow_provider::ContentPart>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+            parts: Some(parts),
         }
     }
 
@@ -86,6 +108,7 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: true,
+            parts: None,
         }
     }
 }
@@ -345,6 +368,11 @@ pub struct ToolContext {
     /// in the model's tool table unconfigured. `web_fetch` needs no target
     /// and is always registered.
     pub web_search: Option<WebSearchTarget>,
+    /// Whether the session's provider accepts image input (contract 181):
+    /// copied from `ProviderCapability::input_modalities` at assembly time.
+    /// The `read` image branch reads ONLY this flag — never a vendor name
+    /// (capability single-source discipline).
+    pub accepts_images: bool,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -395,6 +423,7 @@ impl ToolContext {
             ssh_session: None,
             bash_command_prefix: None,
             web_search: None,
+            accepts_images: false,
         }
     }
 
@@ -402,6 +431,15 @@ impl ToolContext {
     #[must_use]
     pub fn with_permission(mut self, gate: Arc<dyn PermissionGate>) -> Self {
         self.permission = Some(gate);
+        self
+    }
+
+    /// Declares the provider's image-input acceptance (contract 181),
+    /// resolved from `ProviderCapability::input_modalities` at assembly
+    /// time — the tool layer never re-derives it.
+    #[must_use]
+    pub fn with_accepts_images(mut self, accepts_images: bool) -> Self {
+        self.accepts_images = accepts_images;
         self
     }
 

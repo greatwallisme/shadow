@@ -317,6 +317,35 @@ fn finish_outcome(
 ) -> ToolCallOutcome {
     match executed {
         Ok(output) => {
+            // Contract 181: a parts-face output (the read image branch)
+            // materializes as an Image reference directly — the byte cap was
+            // already enforced by the tool's own pipeline, the base64 is the
+            // payload itself, and the text face (the meta line) rides the
+            // message parts, so the text spill budget never applies here.
+            if let Some(parts) = &output.parts
+                && parts.iter().any(|part| part.as_image().is_some())
+            {
+                let image = parts.iter().find_map(|part| match part {
+                    shadow_provider::ContentPart::Image { media_type, data } => {
+                        Some(ToolResultRef::Image {
+                            kind: shadow_protocol::ImageRefKind::Image,
+                            media_type: media_type.clone(),
+                            data: data.clone(),
+                        })
+                    }
+                    shadow_provider::ContentPart::Text { .. } => None,
+                });
+                if let Some(reference) = image {
+                    return ToolCallOutcome {
+                        call_id: call_id.to_owned(),
+                        ok: !output.is_error,
+                        reference,
+                        budget_kind: "image".to_owned(),
+                        result_chars: None,
+                        refused_by_gate: false,
+                    };
+                }
+            }
             // Contract-033 chokepoint: results of tools that declare
             // external output are sanitized here, at the single dispatch
             // boundary every tool result passes through — an
@@ -409,6 +438,9 @@ fn apply_aggregate_budget(
             // outside the orchestrator with no result text) the spill is not
             // metered rather than triggering a disk read.
             ToolResultRef::Spilled { .. } => outcome.result_chars,
+            // An image result meters its base64 payload toward the aggregate
+            // budget: images share the per-turn char economy (contract 181).
+            ToolResultRef::Image { data, .. } => Some(data.len()),
         };
         if let Some(size) = size {
             total += size;

@@ -45,6 +45,20 @@ pub struct UsageFieldMapping {
     pub miss: String,
 }
 
+/// An input modality the provider family's models accept (contract 181).
+///
+/// The single gate source for the `read` image branch: the core reads ONLY
+/// this enum — never a vendor name — when deciding whether an image may
+/// enter the conversation (contract 136 capability discipline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputModality {
+    /// Plain text input.
+    Text,
+    /// Base64 image input (`read` image branch, server/WebUI uploads).
+    Image,
+}
+
 impl Default for UsageFieldMapping {
     fn default() -> Self {
         Self {
@@ -87,6 +101,10 @@ pub struct ProviderCapability {
     /// unless the config sets it (claude-code precedent: an unset output cap
     /// avoids clamping the thinking budget) (shadow-144).
     pub max_output_tokens: u64,
+    /// Input modalities the family's models accept (contract 181). The core
+    /// gates the `read` image branch and server image uploads on this field
+    /// alone — never on a vendor name.
+    pub input_modalities: Vec<InputModality>,
 }
 
 impl ProviderCapability {
@@ -116,6 +134,10 @@ impl ProviderCapability {
             // thinking and non-thinking modes (shadow-144).
             context_window: 1_000_000,
             max_output_tokens: 384_000,
+            // DeepSeek's current online chat models accept text only (official
+            // model table): the read image branch always errors on this line
+            // (contract 181).
+            input_modalities: vec![InputModality::Text],
         }
     }
 
@@ -150,6 +172,10 @@ impl ProviderCapability {
             // override is the intended correction path (shadow-144).
             context_window: 128_000,
             max_output_tokens: 16_384,
+            // Vision-capable chat models accept image_url content parts
+            // (official Chat Completions image guide); compatible endpoints
+            // that reject them surface the upstream 400 (contract 181).
+            input_modalities: vec![InputModality::Text, InputModality::Image],
         }
     }
 }

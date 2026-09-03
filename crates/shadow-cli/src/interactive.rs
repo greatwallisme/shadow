@@ -295,6 +295,7 @@ async fn build_agent(
         sandbox,
         config.as_ref(),
         web_search,
+        crate::run::accepts_images(provider.capability()),
     );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / rpc): web_search enters the table only with a resolved
@@ -4104,6 +4105,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         ));
         let registry = builtin_registry();
         let bash = registry.get("bash").expect("bash registered");
@@ -5898,6 +5900,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert!(context.approval.is_none(), "headless default: no gate");
     }

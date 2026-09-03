@@ -3,6 +3,7 @@
 //! Contract 002 requires the core loop to depend only on this trait and
 //! [`crate::capability::ProviderCapability`] — never on a vendor HTTP client.
 
+use std::fmt::Write as _;
 use std::pin::Pin;
 
 use futures::Stream;
@@ -11,6 +12,52 @@ use serde::Serialize;
 
 use crate::capability::ProviderCapability;
 use crate::error::ProviderError;
+
+/// One multimodal content part of a [`ChatMessage`] (contract 181).
+///
+/// A message is EITHER plain text (`content: Option<String>`) OR carries
+/// `content_parts` — the two faces are mutually exclusive and both are
+/// `skip_serializing_if`-guarded, so a plain-text message serializes to
+/// exactly the same bytes as before contract 181.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    /// A plain text segment.
+    Text {
+        /// The text body.
+        text: String,
+    },
+    /// A base64-encoded image (contract 181). The bytes entered the message
+    /// history already downscaled/downgraded by the tool layer; history is
+    /// immutable afterwards (contracts 005/044).
+    Image {
+        /// IANA media type (`image/png`, `image/jpeg`, `image/gif`,
+        /// `image/webp` — the wire vocabulary CC's tool_result uses).
+        media_type: String,
+        /// Raw base64 (no `data:` prefix — the adapters add their wire form).
+        data: String,
+    },
+}
+
+impl ContentPart {
+    /// The text body of a [`ContentPart::Text`], if this is one.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text),
+            Self::Image { .. } => None,
+        }
+    }
+
+    /// The image fields, if this is an [`ContentPart::Image`].
+    #[must_use]
+    pub const fn as_image(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Image { media_type, data } => Some((media_type.as_str(), data.as_str())),
+        }
+    }
+}
 
 /// A chat message in OpenAI-compatible request shape.
 ///
@@ -22,6 +69,13 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Multimodal content parts (contract 181). Mutually exclusive with
+    /// `content`: a message carries EITHER the plain-text face OR parts.
+    /// Omitted from the wire when absent, so every pre-181 serialization
+    /// (DeepSeek bodies, plain sessions, the SDK fixture surface) stays
+    /// byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_parts: Option<Vec<ContentPart>>,
     /// Associates a `role: "tool"` message with the assistant call it answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -44,6 +98,23 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: Some(content.into()),
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// A user message carrying multimodal content parts (contract 181).
+    ///
+    /// The parts become the message's whole content face: `content` stays
+    /// `None` so the two faces remain mutually exclusive.
+    #[must_use]
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: None,
+            content_parts: Some(parts),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
@@ -56,6 +127,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_owned(),
             content: text,
+            content_parts: None,
             tool_call_id: None,
             tool_calls: Some(tool_calls),
             reasoning_content: None,
@@ -68,9 +140,62 @@ impl ChatMessage {
         Self {
             role: "tool".to_owned(),
             content: Some(content.into()),
+            content_parts: None,
             tool_call_id: Some(call_id.into()),
             tool_calls: None,
             reasoning_content: None,
+        }
+    }
+
+    /// A tool-result message carrying an image part alongside its text
+    /// (contract 181). The tool layer has already downscaled/downgraded the
+    /// image; the message enters history immutable.
+    #[must_use]
+    pub fn tool_result_parts(call_id: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content: None,
+            content_parts: Some(parts),
+            tool_call_id: Some(call_id.into()),
+            tool_calls: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// The message's whole text content across BOTH faces: the plain-text
+    /// face verbatim, the parts face with its `Text` segments joined and
+    /// `Image` segments summarized. THE single read-side normalizer —
+    /// consumers that need text (estimation, display, audit) read through
+    /// this and never re-enumerate the faces.
+    #[must_use]
+    pub fn content_text(&self) -> String {
+        match &self.content_parts {
+            None => self.content.clone().unwrap_or_default(),
+            Some(parts) => {
+                let mut joined = String::new();
+                for part in parts {
+                    match part {
+                        ContentPart::Text { text } => {
+                            joined.push_str(text);
+                        }
+                        ContentPart::Image { media_type, data } => {
+                            let _ = write!(joined, "[image {media_type} {} bytes]", data.len());
+                        }
+                    }
+                }
+                joined
+            }
+        }
+    }
+
+    /// The image parts of this message, if any (contract 181). Empty for a
+    /// plain-text message.
+    #[must_use]
+    pub fn image_parts(&self) -> &[ContentPart] {
+        static EMPTY: std::sync::OnceLock<Vec<ContentPart>> = std::sync::OnceLock::new();
+        match &self.content_parts {
+            None => EMPTY.get_or_init(Vec::new),
+            Some(parts) => parts,
         }
     }
 }

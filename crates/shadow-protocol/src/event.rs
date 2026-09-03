@@ -371,6 +371,12 @@ impl EventKind {
             Self::Compaction {
                 summary: Some(_), ..
             } => 7,
+            // An image-bearing tool result is v8 vocabulary (contract 181):
+            // text-only tool results serialize exactly as before.
+            Self::ToolResult {
+                reference: ToolResultRef::Image { .. },
+                ..
+            } => 8,
             _ => 1,
         }
     }
@@ -484,9 +490,20 @@ impl EventKind {
     }
 }
 
+/// The `type` discriminator value of [`ToolResultRef::Image`] (contract 181).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageRefKind {
+    /// The only image form: `{"type":"image", ...}`.
+    Image,
+}
+
 /// Result content for a [`EventKind::ToolResult`].
 ///
-/// `inline` holds the full text; `spilled` carries a `file://` preview path.
+/// `inline` holds the full text; `spilled` carries a `file://` preview path;
+/// `image` carries a base64 image part (contract 181 — session JSONL is the
+/// single on-disk image face, persisted verbatim so a resumed session
+/// replays the bytes the provider already saw).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolResultRef {
@@ -494,6 +511,23 @@ pub enum ToolResultRef {
     Inline(String),
     /// `file://` preview path to a spilled result.
     Spilled { path: String },
+    /// A base64 image tool result (contract 181). Untagged ordering: a plain
+    /// string matches `Inline` first, an object with a `path` field matches
+    /// `Spilled`, and the `type: "image"` discriminator falls through to
+    /// this variant.
+    Image {
+        /// The form discriminator (serde skips serializing the untagged
+        /// enum's fields verbatim, so this is a REAL field: it is what
+        /// distinguishes an image object from a spill-path object and keeps
+        /// the wire shape self-describing).
+        #[serde(rename = "type")]
+        kind: ImageRefKind,
+        /// IANA media type (`image/png` / `image/jpeg` / `image/gif` /
+        /// `image/webp`).
+        media_type: String,
+        /// Raw base64 bytes, no `data:` prefix.
+        data: String,
+    },
 }
 
 impl ToolResultRef {
@@ -508,7 +542,36 @@ impl ToolResultRef {
     pub fn as_inline(&self) -> Option<&str> {
         match self {
             Self::Inline(text) => Some(text),
-            Self::Spilled { .. } => None,
+            Self::Spilled { .. } | Self::Image { .. } => None,
+        }
+    }
+
+    /// The image fields, when this is an image result (contract 181).
+    #[must_use]
+    pub const fn as_image(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Inline(_) | Self::Spilled { .. } => None,
+            Self::Image {
+                media_type, data, ..
+            } => Some((media_type.as_str(), data.as_str())),
+        }
+    }
+
+    /// The one-line text projection every non-provider consumer renders:
+    /// inline text verbatim, the spill path, or an image summary that
+    /// carries the byte length but NEVER the base64 payload (contract 181:
+    /// the session JSONL is the single on-disk image face; audit records,
+    /// event frames and the TUI timeline render this summary instead).
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Inline(text) => text.clone(),
+            Self::Spilled { path } => format!("[result spilled to {path}]"),
+            Self::Image {
+                media_type, data, ..
+            } => {
+                format!("[image {media_type} {} bytes]", data.len())
+            }
         }
     }
 }
@@ -717,6 +780,44 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<&'static str> {
         events.iter().map(|e| e.kind.type_name()).collect()
+    }
+
+    #[test]
+    fn test_tool_result_ref_image_roundtrip_and_summary() {
+        // Contract 181: the untagged enum distinguishes the three forms by
+        // shape — a plain string stays Inline, a `path` object stays
+        // Spilled, and a `type:"image"` object lands on the Image variant.
+        // The display summary carries the byte length, never the payload.
+        let image = ToolResultRef::Image {
+            kind: ImageRefKind::Image,
+            media_type: "image/png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        };
+        let json = serde_json::to_string(&image).unwrap_or_default();
+        assert!(
+            json.contains(r#""type":"image""#) && json.contains(r#""media_type":"image/png""#),
+            "wire shape: {json}"
+        );
+        let back: ToolResultRef = serde_json::from_str(&json).unwrap_or_else(|e| {
+            panic!("image roundtrip failed: {e}");
+        });
+        assert_eq!(back, image);
+        assert_eq!(ToolResultRef::Inline("ok".to_owned()).display_text(), "ok");
+        assert_eq!(
+            ToolResultRef::Spilled {
+                path: "file:///tmp/x".to_owned()
+            }
+            .display_text(),
+            "[result spilled to file:///tmp/x]"
+        );
+        assert_eq!(
+            image.display_text(),
+            "[image image/png 8 bytes]",
+            "summary carries byte length, never base64"
+        );
+        assert!(image.as_image().is_some());
+        assert!(image.as_inline().is_none());
+        assert!(!image.is_spilled());
     }
 
     #[test]
@@ -1183,16 +1284,45 @@ mod tests {
             .min_session_version(),
             1
         );
+        // Contract 181: an image-bearing tool result is v8 vocabulary; a
+        // text-only tool result stays v1.
+        assert_eq!(
+            EventKind::ToolResult {
+                call_id: String::new(),
+                ok: true,
+                tool_name: None,
+                budget_kind: None,
+                reference: ToolResultRef::Image {
+                    kind: ImageRefKind::Image,
+                    media_type: "image/png".to_owned(),
+                    data: String::new(),
+                },
+            }
+            .min_session_version(),
+            8
+        );
+        assert_eq!(
+            EventKind::ToolResult {
+                call_id: String::new(),
+                ok: true,
+                tool_name: None,
+                budget_kind: None,
+                reference: ToolResultRef::Inline(String::new()),
+            }
+            .min_session_version(),
+            1
+        );
     }
 
     #[test]
     fn test_session_version6_registration_and_roundtrip() {
-        // v6 pins the version constant; both whole-block kinds roundtrip
-        // through serde snake_case tagging. The migration registry lives
-        // in shadow-contract (checked there — protocol has no internal
-        // dependencies); a future v8 header is refused with
+        // v6 pinned the constant at the time; contract 181 moves it to 8
+        // (image tool results). Both whole-block kinds roundtrip through
+        // serde snake_case tagging. The migration registry lives in
+        // shadow-contract (checked there — protocol has no internal
+        // dependencies); a future v9 header is refused with
         // VersionTooNew by the existing migrate_header gate.
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 7);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 8);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),

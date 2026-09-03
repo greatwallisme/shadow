@@ -238,6 +238,24 @@ impl AgentHarness {
             .map_err(|e| SdkError::Operation(e.to_string()))
     }
 
+    /// Submits a prompt carrying image parts (contract 181) — the proxy of
+    /// [`AgentLoop::submit_prompt_with_images`]. An empty image list
+    /// degenerates to [`Self::submit_prompt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdkError::Operation`] when the submission is rejected
+    /// (text-only provider, empty payload).
+    pub fn submit_prompt_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<Event, SdkError> {
+        self.agent
+            .submit_prompt_with_images(text, images)
+            .map_err(|e| SdkError::Operation(e.to_string()))
+    }
+
     /// Subscribes to the live event bus (shadow-162 review fix, the F5
     /// streaming gap): every event the next turn produces is delivered here
     /// while the turn is still running, so a transport host can push frames

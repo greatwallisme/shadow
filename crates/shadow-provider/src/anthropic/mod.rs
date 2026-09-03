@@ -830,6 +830,13 @@ pub fn anthropic_capability() -> ProviderCapability {
         // override path (shadow-144).
         context_window: 1_000_000,
         max_output_tokens: 128_000,
+        // Vision-capable Claude models accept base64 image blocks (official
+        // Messages API) — the read image branch and image tool results are
+        // legal on this line (contract 181).
+        input_modalities: vec![
+            crate::capability::InputModality::Text,
+            crate::capability::InputModality::Image,
+        ],
     }
 }
 
@@ -942,6 +949,40 @@ fn flush_user_run(mapped: &mut Vec<Value>, pending: &mut Vec<Value>) {
     }
 }
 
+/// Projects one tool result's content onto the wire (contract 181): the
+/// plain-text face stays the string form — byte-identical to pre-181
+/// requests — while the parts face appends an Anthropic base64 image source
+/// block after each text segment (CC parity, FileReadTool.ts:655-671).
+fn tool_result_content(message: &crate::provider::ChatMessage) -> Value {
+    match &message.content_parts {
+        None => json!(message.content.clone().unwrap_or_default()),
+        Some(parts) => {
+            let mut content: Vec<Value> = vec![json!({
+                "type": "text",
+                "text": message.content.clone().unwrap_or_default(),
+            })];
+            for part in parts {
+                match part {
+                    crate::provider::ContentPart::Text { text } => {
+                        content.push(json!({ "type": "text", "text": text }));
+                    }
+                    crate::provider::ContentPart::Image { media_type, data } => {
+                        content.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data,
+                            },
+                        }));
+                    }
+                }
+            }
+            json!(content)
+        }
+    }
+}
+
 /// Maps OpenAI-shaped messages to the Anthropic content-block shape, placing
 /// the message-level marker on the final block of the target message.
 /// Assistant tool calls become `tool_use` blocks and `role: "tool"` results
@@ -976,7 +1017,7 @@ fn map_messages<'a>(
             pending_tool_results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                "content": message.content.clone().unwrap_or_default(),
+                "content": tool_result_content(message),
             }));
             continue;
         }
@@ -990,6 +1031,26 @@ fn map_messages<'a>(
         // the pending user run instead of emitting its own message; any
         // other role ends (and flushes) the run below.
         if message.role == "user" && message.tool_calls.is_none() {
+            // Contract 181: a parts-face user message (an uploaded image plus
+            // text) is its own user message — it cannot join the plain-text
+            // merge run because its blocks are not all text.
+            if let Some(parts) = &message.content_parts {
+                flush_user_run(&mut mapped, &mut pending_user_texts);
+                let blocks = parts
+                    .iter()
+                    .map(|part| match part {
+                        crate::provider::ContentPart::Text { text } => {
+                            json!({ "type": "text", "text": text })
+                        }
+                        crate::provider::ContentPart::Image { media_type, data } => json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": media_type, "data": data },
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                mapped.push(json!({ "role": "user", "content": blocks }));
+                continue;
+            }
             pending_user_texts.push(json!({
                 "type": "text",
                 "text": message.content.clone().unwrap_or_default(),

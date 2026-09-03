@@ -9,6 +9,8 @@
   var form = document.getElementById("composer");
   var input = document.getElementById("message");
   var ws = null;
+  var pendingImages = [];
+  var MAX_IMAGES = 4;
   var reconnectDelayMs = 1000;
   // Streaming text_delta frames append into the CURRENT assistant block
   // (one DOM node per turn instead of one per delta) and the transcript is
@@ -105,14 +107,88 @@
     };
   }
 
+  // Image attachments (contract 181): picked through the file input or
+  // dropped onto the composer; each file base64-encodes locally and rides
+  // one user_input_image frame at submit. Four images per message max.
+  function renderAttachments() {
+    var holder = document.getElementById("attachments");
+    holder.textContent = "";
+    pendingImages.forEach(function (img, index) {
+      var chip = document.createElement("span");
+      chip.className = "attachment";
+      chip.textContent = img.name + " (" + Math.round(img.bytes.length * 0.75 / 1024) + " KB)";
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "x";
+      remove.setAttribute("aria-label", "remove " + img.name);
+      remove.addEventListener("click", function () {
+        pendingImages.splice(index, 1);
+        renderAttachments();
+      });
+      chip.appendChild(remove);
+      holder.appendChild(chip);
+    });
+  }
+
+  function addFiles(files) {
+    Array.prototype.forEach.call(files, function (file) {
+      if (pendingImages.length >= MAX_IMAGES) {
+        appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
+        return;
+      }
+      if (!/^image\//(file.type || "")) {
+        appendEvent("notice", file.name + ": not an image");
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        var dataUrl = String(reader.result || "");
+        var base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+        pendingImages.push({ name: file.name, mediaType: file.type, bytes: base64 });
+        renderAttachments();
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  document.getElementById("attach").addEventListener("click", function () {
+    document.getElementById("image-input").click();
+  });
+  document.getElementById("image-input").addEventListener("change", function (ev) {
+    addFiles(ev.target.files);
+    ev.target.value = "";
+  });
+  form.addEventListener("dragover", function (ev) {
+    ev.preventDefault();
+  });
+  form.addEventListener("drop", function (ev) {
+    ev.preventDefault();
+    if (ev.dataTransfer) {
+      addFiles(ev.dataTransfer.files);
+    }
+  });
+
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
     var text = input.value.trim();
-    if (!text || !ws || ws.readyState !== WebSocket.OPEN) {
+    if ((!text && !pendingImages.length) || !ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify({ type: "user_input", text: text }));
-    appendEvent("user", text);
+    if (pendingImages.length) {
+      ws.send(JSON.stringify({
+        type: "user_input_image",
+        text: text,
+        images: pendingImages.map(function (img) {
+          return { media_type: img.mediaType, data_base64: img.bytes };
+        })
+      }));
+      appendEvent("user", text + " [" + pendingImages.length + " image(s) attached]");
+      pendingImages = [];
+      renderAttachments();
+    } else {
+      ws.send(JSON.stringify({ type: "user_input", text: text }));
+      appendEvent("user", text);
+    }
     input.value = "";
   });
 

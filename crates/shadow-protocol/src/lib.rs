@@ -19,8 +19,8 @@ pub mod redact;
 pub mod session;
 
 pub use event::{
-    Event, EventKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport, consolidate_deltas,
-    consolidate_deltas_for_version,
+    Event, EventKind, ImageRefKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport,
+    consolidate_deltas, consolidate_deltas_for_version,
 };
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
@@ -47,7 +47,11 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// [`EventKind::min_session_version`](event::EventKind::min_session_version));
 /// summary-less compaction lines serialize exactly as before and every
 /// v1..=6 file reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 7;
+///
+/// v8 (contract 181): the `ToolResultRef::Image` form joins the vocabulary —
+/// only image-bearing tool results require a v8 writer; every text-only
+/// line serializes exactly as before and every v1..=7 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 8;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

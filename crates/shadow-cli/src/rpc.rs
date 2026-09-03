@@ -83,6 +83,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         sandbox,
         config.as_ref(),
         web_search,
+        crate::run::accepts_images(provider.capability()),
     );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / interactive): web_search enters the table only with a

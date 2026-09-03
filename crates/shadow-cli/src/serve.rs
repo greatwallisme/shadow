@@ -134,6 +134,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         sandbox,
         config.as_ref(),
         web_search,
+        crate::run::accepts_images(provider.capability()),
     );
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;

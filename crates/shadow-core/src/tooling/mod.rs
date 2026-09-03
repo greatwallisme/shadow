@@ -17,6 +17,8 @@ use crate::tools::{
     ToolDefinition, ToolError, ToolOutput, ToolRegistry,
 };
 
+pub mod image;
+
 /// Builds the registry with the built-in tool set in fixed insertion order.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
@@ -491,6 +493,22 @@ async fn read_file_cancellable(path: &Path) -> std::io::Result<String> {
         .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
+/// Raw-byte read for the image branch (contract 181): regular files read on
+/// the blocking pool; non-regular files are rejected outright (an image is
+/// never a FIFO, and the byte pipeline cannot sanitize special files).
+async fn read_bytes_cancellable(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::read(&path))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
 /// `read` — reads a file.
 #[derive(Debug)]
 struct ReadTool;
@@ -516,10 +534,56 @@ impl Tool for ReadTool {
     ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
             let path = checked_path(ctx, arg(&args, "path")?, "read")?;
+            let label = path.display().to_string();
+            // The image branch (contract 181): routed by extension, verified
+            // by magic bytes, gated on the session's image acceptance —
+            // never on a vendor name. Raw bytes are read off the blocking
+            // pool like every other file body.
+            if image::has_image_extension(&path) {
+                if !ctx.accepts_images {
+                    return Err(ToolError::Execution {
+                        tool: "read".to_owned(),
+                        message: format!(
+                            "{label}: this model does not accept image inputs; image reads \
+                             are unavailable on a text-only provider"
+                        ),
+                    });
+                }
+                let bytes =
+                    read_bytes_cancellable(&path)
+                        .await
+                        .map_err(|e| ToolError::Execution {
+                            tool: "read".to_owned(),
+                            message: format!("{label}: {e}"),
+                        })?;
+                let outcome =
+                    tokio::task::spawn_blocking(move || image::process_image(&path, &bytes))
+                        .await
+                        .map_err(|e| ToolError::Execution {
+                            tool: "read".to_owned(),
+                            message: format!("{label}: {e}"),
+                        })?;
+                return match outcome {
+                    image::ImageOutcome::Parts(parts) => {
+                        // The text face keeps the meta line so text-only
+                        // consumers render something; the parts face carries
+                        // text + image (contract 181).
+                        let joined = parts
+                            .iter()
+                            .filter_map(shadow_provider::ContentPart::as_text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        Ok(ToolOutput::ok_with_parts(joined, parts))
+                    }
+                    image::ImageOutcome::NotAnImage(reason) => Err(ToolError::Execution {
+                        tool: "read".to_owned(),
+                        message: format!("{label}: not a valid image: {reason}"),
+                    }),
+                };
+            }
             // A FIFO read can block forever; the cancellable path yields so a
             // timeout releases the descriptor without leaking a blocking-pool
             // thread (contract 052).
-            let label = path.display().to_string();
             let content = read_file_cancellable(&path)
                 .await
                 .map_err(|e| ToolError::Execution {
@@ -3923,6 +3987,7 @@ mod tests {
                 let raw = path.strip_prefix("file://").unwrap_or(path);
                 std::fs::read_to_string(raw).unwrap_or_default()
             }
+            ToolResultRef::Image { .. } => outcomes[0].reference.display_text(),
         };
         assert!(
             text.contains(super::CHILD_OUTPUT_TRUNCATION_MARKER),
@@ -3942,6 +4007,196 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
             "the streamer must be terminated via the group kill"
+        );
+    }
+
+    /// Builds a tiny valid PNG on the fly (a 2x2 red square) and returns
+    /// (bytes, path). Written fresh per scenario so tests stay hermetic.
+    fn write_png(dir: &std::path::Path, name: &str, w: u32, h: u32) -> std::path::PathBuf {
+        let img = image::DynamicImage::new_rgb8(w, h);
+        let path = dir.join(name);
+        img.save_with_format(&path, image::ImageFormat::Png)
+            .expect("png encodes");
+        path
+    }
+
+    #[tokio::test]
+    async fn test_read_image_returns_image_part() {
+        // Contract 181: a multimodal session (accepts_images) reads a png →
+        // the output carries a text meta line AND the image part; the text
+        // face never carries base64.
+        let (dir, _guard) = temp_dir();
+        let file = write_png(&dir, "logo.png", 8, 8);
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let out = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect("image read succeeds");
+        let parts = out.parts.as_ref().expect("parts face present");
+        assert!(
+            parts.iter().any(|p| p.as_image().is_some()),
+            "an image part is present: {parts:?}"
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.as_text().is_some_and(|t| t.contains("[Image:"))),
+            "the meta line is present: {parts:?}"
+        );
+        assert!(
+            out.text.contains("[Image:") && !out.text.contains("iVBOR"),
+            "the text face carries the meta line, never base64: {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_oversize_resizes_with_meta() {
+        // Contract 181: a png wider/taller than 2000px is proportionally
+        // downscaled and the meta line reports both sizes.
+        let (dir, _guard) = temp_dir();
+        let file = write_png(&dir, "big.png", 3000, 2000);
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let out = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect("oversize read still succeeds");
+        let parts = out.parts.as_ref().expect("parts face present");
+        assert!(
+            parts.iter().any(|p| p
+                .as_text()
+                .is_some_and(|t| t.contains("original 3000x2000"))),
+            "the meta line carries the original size: {parts:?}"
+        );
+        let img_part = parts.iter().find_map(|p| p.as_image());
+        let (_, data) = img_part.expect("image part present");
+        let raw = crate::tooling::image::MAX_RAW_BYTES;
+        assert!(data.len() < raw, "output under the raw byte cap");
+    }
+
+    #[tokio::test]
+    async fn test_read_image_over_byte_cap_downgrades() {
+        // Contract 181: an image whose PNG encoding exceeds the raw byte cap
+        // re-encodes through the JPEG ladder until it fits — never an error.
+        // A noisy 1500x1500 RGB png compresses over 3.75MB only when its
+        // pixels are pure noise; generate one deterministically.
+        let (dir, _guard) = temp_dir();
+        let path = dir.join("noisy.png");
+        // 1500x1500 = 2.25M pixels x3 channels; pure pseudo-random bytes do
+        // not compress, so the PNG lands well over the cap.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut img = image::RgbImage::new(1500, 1500);
+        for pixel in img.pixels_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *pixel = image::Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8]);
+        }
+        image::DynamicImage::ImageRgb8(img)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .expect("png encodes");
+        let raw_len = std::fs::metadata(&path).expect("file exists").len() as usize;
+        assert!(
+            raw_len > 3_750_000,
+            "fixture is over the byte cap: {raw_len}"
+        );
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let out = read
+            .run(&ctx, serde_json::json!({ "path": path.to_string_lossy() }))
+            .await
+            .expect("downgraded read succeeds");
+        let parts = out.parts.as_ref().expect("parts face present");
+        let image_part = parts
+            .iter()
+            .find_map(|p| p.as_image())
+            .expect("image part present");
+        assert_eq!(image_part.0, "image/jpeg", "re-encoded as JPEG");
+        let decoded_len = image_part.1.len() * 3 / 4;
+        assert!(
+            decoded_len <= 3_750_000,
+            "output under the cap after re-encode: {decoded_len}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_rejected_on_text_only_model() {
+        // Contract 181: a text-only provider (deepseek family default)
+        // rejects an image read up front with the classified message; no
+        // image part can enter history.
+        let (dir, _guard) = temp_dir();
+        let file = write_png(&dir, "logo.png", 8, 8);
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let read = registry.get("read").expect("read registered");
+        let error = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect_err("text-only provider rejects the image read");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error expected: {error:?}");
+        };
+        assert!(
+            message.contains("does not accept image inputs"),
+            "classified gate message: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_non_image_error_unchanged() {
+        // Contract 181 zero-disturbance: a non-image binary extension keeps
+        // the pre-181 UTF-8 InvalidData error shape.
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("blob.so");
+        std::fs::write(&file, [0u8, 159, 146, 150, 255]).expect("binary writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let error = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect_err("invalid utf-8 still errors");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error expected: {error:?}");
+        };
+        assert!(
+            message.contains("stream did not contain valid UTF-8")
+                || message.contains("invalid utf-8")
+                || message.contains("invalid utf-8 sequence")
+                || message.to_lowercase().contains("utf-8"),
+            "utf-8 error face unchanged: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_extension_mime_mismatch_rejected() {
+        // Contract 181: the extension routes to the image branch, magic
+        // bytes decide — a text file named .png is not a valid image.
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("fake.png");
+        std::fs::write(&file, "just text, not a png").expect("writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let error = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect_err("fake image rejected");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error expected: {error:?}");
+        };
+        assert!(
+            message.contains("not a valid image"),
+            "classified magic-bytes message: {message}"
         );
     }
 
@@ -4937,6 +5192,9 @@ mod tests {
                     "spilled text keeps full hit content"
                 );
             }
+            shadow_protocol::ToolResultRef::Image { .. } => {
+                panic!("a bash result is never an image: {:?}", outcome.reference);
+            }
             shadow_protocol::ToolResultRef::Inline(inline) => {
                 panic!("expected spilled reference, got inline: {inline:?}")
             }
@@ -5578,6 +5836,7 @@ mod tests {
                 let raw = path.strip_prefix("file://").unwrap_or(path);
                 std::fs::metadata(raw).map_or(0, |m| m.len() as usize)
             }
+            ToolResultRef::Image { data, .. } => data.len(),
         };
         assert!(
             size < 16 * 1024 * 1024,

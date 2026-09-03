@@ -917,3 +917,39 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod contract181_tests {
+    use super::{DeepSeekConfig, DeepSeekProvider};
+    use crate::provider::{ChatMessage, ChatRequest};
+
+    #[test]
+    fn test_deepseek_request_body_image_free() {
+        // Contract 181 zero-disturbance: the DeepSeek request body carries
+        // no content-parts or image vocabulary for ANY session shape — the
+        // parts face exists only on the adapter families that accept images.
+        let provider = DeepSeekProvider::new(DeepSeekConfig::new("deepseek-v4-flash"));
+        let request = ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![
+                ChatMessage::text("user", "hello"),
+                ChatMessage::tool_result("call-1", "body"),
+            ],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let body = provider.build_body(&request);
+        let serialized = serde_json::to_string(&body).expect("serializes");
+        assert!(!serialized.contains("image"), "image-free: {serialized}");
+        assert!(
+            !serialized.contains("content_parts"),
+            "no parts face: {serialized}"
+        );
+        assert!(
+            !serialized.contains("contentParts"),
+            "no camelCase parts face: {serialized}"
+        );
+    }
+}

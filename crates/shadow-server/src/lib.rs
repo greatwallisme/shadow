@@ -19,6 +19,8 @@ pub mod auth;
 pub mod driver;
 
 use std::net::SocketAddr;
+
+use base64::Engine as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -178,6 +180,56 @@ async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> im
 pub enum ClientMessage {
     /// A user message entering the session.
     UserInput { text: String },
+    /// A user message carrying image attachments (contract 181). The base64
+    /// payloads ride this frame once; the protocol `UserPrompt` event and
+    /// every downstream frame carry only summaries, never the bytes.
+    UserInputImage {
+        text: String,
+        /// `(media_type, base64)` pairs in submission order.
+        images: Vec<ImagePart>,
+    },
+}
+
+/// One image attachment of a [`ClientMessage::UserInputImage`] frame
+/// (contract 181).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// IANA media type (`image/png` / `image/jpeg` / `image/gif` /
+    /// `image/webp`).
+    pub media_type: String,
+    /// Raw base64, no `data:` prefix.
+    pub data_base64: String,
+}
+
+/// Per-image raw-byte cap after base64 decode (contract 181: the same
+/// 3.75 MB the read branch enforces — 5MB base64 limit × 3/4).
+const UPLOAD_MAX_BYTES: usize = 3_750_000;
+/// Images per submission cap (contract 181: four, one under the API
+/// five-image request cap).
+const UPLOAD_MAX_COUNT: usize = 4;
+/// Decodes one uploaded image and enforces the caps. `Err` carries the
+/// operator-facing reason.
+fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String> {
+    if images.len() > UPLOAD_MAX_COUNT {
+        return Err(format!(
+            "too many images: {} attached, at most {UPLOAD_MAX_COUNT} per message",
+            images.len()
+        ));
+    }
+    let mut decoded_images = Vec::with_capacity(images.len());
+    for (index, image) in images.iter().enumerate() {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&image.data_base64)
+            .map_err(|e| format!("image #{index}: invalid base64: {e}"))?;
+        if raw.len() > UPLOAD_MAX_BYTES {
+            return Err(format!(
+                "image #{index} exceeds the size limit ({} bytes decoded)",
+                raw.len()
+            ));
+        }
+        decoded_images.push((image.media_type.clone(), image.data_base64.clone()));
+    }
+    Ok(decoded_images)
 }
 
 /// Server-to-client frame: one session event per frame.
@@ -250,16 +302,10 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                 let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
-                        match state.driver.try_submit(&text).await {
+                        match state.driver.try_submit(&text, Vec::new()).await {
                             Ok(mut stream) => {
-                                while let Some(event) = stream.next().await {
-                                    if !send_event(&mut socket, renumber(event, &state)).await {
-                                        // The client is gone; the turn task
-                                        // keeps running and persists the
-                                        // full batch — dropping the stream
-                                        // never disturbs the turn.
-                                        return;
-                                    }
+                                if !forward_stream(&mut socket, &state, &mut stream).await {
+                                    return;
                                 }
                             }
                             Err(submit_error) => {
@@ -274,6 +320,14 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                                     return;
                                 }
                             }
+                        }
+                    }
+                    Ok(ClientMessage::UserInputImage { text, images }) => {
+                        // The caps run BEFORE any turn claims the slot
+                        // (contract 181): a rejected upload is an error frame
+                        // on the existing Error vocabulary, never a turn.
+                        if handle_image_input(&mut socket, &state, &text, images).await {
+                            return;
                         }
                     }
                     Err(e) => {
@@ -309,6 +363,41 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
 fn renumber(mut event: Event, state: &ServeState) -> Event {
     event.seq = state.next_seq();
     event
+}
+
+/// Handles one `user_input_image` submission (contract 181). Returns `true`
+/// when the socket is gone (the caller stops driving the connection).
+async fn handle_image_input(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    text: &str,
+    images: Vec<ImagePart>,
+) -> bool {
+    match validate_upload(&images) {
+        Err(reason) => !emit_error(socket, state, "invalid_prompt", &reason).await,
+        Ok(decoded) => match state.driver.try_submit(text, decoded).await {
+            Ok(mut stream) => !forward_stream(socket, state, &mut stream).await,
+            Err(submit_error) => {
+                !emit_error(socket, state, submit_error.kind(), submit_error.message()).await
+            }
+        },
+    }
+}
+
+/// Forwards one turn stream to the socket frame by frame. Returns `false`
+/// when the client is gone: the turn task keeps running and persists the
+/// full batch — dropping the stream never disturbs the turn.
+async fn forward_stream(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    stream: &mut crate::driver::TurnStream,
+) -> bool {
+    while let Some(event) = stream.next().await {
+        if !send_event(socket, renumber(event, state)).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sends one event as a frame. The single send path every emitted frame

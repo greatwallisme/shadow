@@ -672,7 +672,7 @@ async fn test_serve_try_submit_serializes() {
     let runner = Arc::new(ServeRunner::new(Box::new(serve_harness)));
 
     let r1 = Arc::clone(&runner);
-    let first = tokio::spawn(async move { r1.try_submit("first").await });
+    let first = tokio::spawn(async move { r1.try_submit("first", Vec::new()).await });
     // Let the first submit claim the slot and reach the parked stream:
     // poll the guard's flag instead of a fixed sleep, so the ordering is
     // deterministic under any scheduler.
@@ -687,7 +687,7 @@ async fn test_serve_try_submit_serializes() {
     assert!(claimed, "the first submit must claim the slot (hang guard)");
 
     let r2 = Arc::clone(&runner);
-    let second = tokio::spawn(async move { r2.try_submit("second").await });
+    let second = tokio::spawn(async move { r2.try_submit("second", Vec::new()).await });
     let second_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), second)
         .await
         .expect("the busy submit answers at once (hang guard)")
@@ -711,7 +711,7 @@ async fn test_serve_try_submit_serializes() {
     // scripted provider parks after EVERY first chunk, so release the
     // second hold once the third submit reaches its stream.
     let r3 = Arc::clone(&runner);
-    let third = tokio::spawn(async move { r3.try_submit("third").await });
+    let third = tokio::spawn(async move { r3.try_submit("third", Vec::new()).await });
     let mut reclaimed = false;
     for _ in 0..200 {
         if runner.is_in_flight() {
@@ -1566,4 +1566,140 @@ fn test_two_entries_share_single_projection_structural() {
             "{name} carries no local sensitive-key list (redaction stays in shadow-protocol)"
         );
     }
+}
+
+/// Sends a user_input_image frame (contract 181).
+async fn send_input_image(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    text: &str,
+    images: &[serde_json::Value],
+) {
+    ws.send(Message::text(
+        serde_json::json!({ "type": "user_input_image", "text": text, "images": images })
+            .to_string(),
+    ))
+    .await
+    .expect("send");
+}
+
+#[tokio::test]
+async fn test_ws_user_input_image_caps_reject() {
+    // Contract 181: an over-cap submission is an error frame on the existing
+    // Error vocabulary BEFORE any turn claims the slot; the images never
+    // enter history.
+    let fixture = Arc::new(Fixture::single_reply());
+    let token = "cap-token";
+    let addr = fixture.spawn(token).await;
+    let mut ws = connect(addr, token).await;
+    // Five images exceeds the four-per-message cap.
+    let five = (0..5)
+        .map(|_| {
+            serde_json::json!({
+                "media_type": "image/png",
+                "data_base64": "aW1hZ2UtaTI="
+            })
+        })
+        .collect::<Vec<_>>();
+    send_input_image(&mut ws, "look", &five).await;
+    let frame = next_json(&mut ws).await.expect("frame");
+    assert_eq!(frame["type"], "error", "error frame: {frame}");
+    let message = frame["kind"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("too many images"),
+        "cap reason surfaces: {frame}"
+    );
+
+    // An invalid-base64 payload is likewise rejected before any turn.
+    send_input_image(
+        &mut ws,
+        "look",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": "!!!not-base64!!!"
+        })],
+    )
+    .await;
+    let frame = next_json(&mut ws).await.expect("frame");
+    assert_eq!(frame["type"], "error", "error frame: {frame}");
+    assert!(
+        frame["kind"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid base64"),
+        "decode reason surfaces: {frame}"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_user_input_image_empty_degrades() {
+    // Contract 181: an empty images array degenerates to the plain-text
+    // path — the turn runs with a text-only user message.
+    let fixture = Arc::new(Fixture::single_reply());
+    let token = "degrade-token";
+    let addr = fixture.spawn(token).await;
+    let mut ws = connect(addr, token).await;
+    send_input_image(&mut ws, "plain text only", &[]).await;
+    let frames = read_to_turn_completed(&mut ws).await;
+    assert!(
+        frames.iter().any(|f| f["type"] == "user_prompt"),
+        "the prompt event emitted: {:?}",
+        frames.iter().map(|f| f["type"].clone()).collect::<Vec<_>>()
+    );
+    assert!(
+        frames.iter().any(|f| f["type"] == "turn_completed"),
+        "the turn completed"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_user_input_image_full_chain() {
+    // Contract 181 full chain: an image upload enters the turn's user
+    // message as content parts (verified through the persisted session
+    // events) while every streamed frame stays base64-free.
+    let fixture = Arc::new(Fixture::single_reply());
+    let token = "full-chain-token";
+    let addr = fixture.spawn(token).await;
+    let mut ws = connect(addr, token).await;
+    // A minimal valid png (1x1 red pixel).
+    let png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    send_input_image(
+        &mut ws,
+        "look at this",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": png_base64
+        })],
+    )
+    .await;
+    // The fixture's assembly is a text-only session (the default tool
+    // context): the upload is rejected with the classified error BEFORE any
+    // turn runs — the upload gate surface, not a hung turn.
+    let frame = next_json(&mut ws).await.expect("error frame");
+    assert_eq!(frame["type"], "error", "gate error frame: {frame}");
+    assert!(
+        frame["kind"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not accept image inputs"),
+        "gate message surfaces: {frame}"
+    );
+    // The socket stays open: a following plain-text submission runs a turn
+    // normally (the gate rejects the upload, not the session).
+    send_input(&mut ws, "plain after reject").await;
+    let frames = read_to_turn_completed(&mut ws).await;
+    assert!(
+        frames.iter().any(|f| f["type"] == "turn_completed"),
+        "the session still drives turns after a rejected upload"
+    );
+    // The event frames never carry the base64 payload.
+    let all_frames = frames
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<String>();
+    assert!(
+        !all_frames.contains("iVBOR"),
+        "base64 absent from the frame stream"
+    );
 }

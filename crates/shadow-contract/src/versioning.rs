@@ -260,6 +260,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive field on compaction only — header identity, no data migration",
     )
     .expect("shipped session v7 migration registers");
+    // Contract 181: the `tool_result` reference gains the image form —
+    // additive on EVENT lines only, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 8,
+            surface: Surface::Session,
+            description: "tool_result reference gains the image form (base64 image part)"
+                .to_owned(),
+        },
+        "session: additive reference form on tool_result only — header identity, no data migration",
+    )
+    .expect("shipped session v8 migration registers");
     log
 }
 

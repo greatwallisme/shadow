@@ -2264,7 +2264,7 @@ mod tests {
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads");
         let downgraded = raw.replacen(
-            &format!("\"version\":{session_v7}", session_v7 = 7),
+            &format!("\"version\":{session_v8}", session_v8 = 8),
             "\"version\":5",
             1,
         );
@@ -2337,14 +2337,15 @@ mod tests {
 
     #[test]
     fn test_header_version_probe_reads_first_line_only_shape() {
-        // A v7 header keeps the whole-block forms and the compaction
-        // summary; the probe defaults a missing file to the current version
-        // so a fresh session's first batch is never downgraded.
+        // A fresh header carries the current version (v8 — the tool_result
+        // image form, contract 181); the probe defaults a missing file to
+        // the current version so a fresh session's first batch is never
+        // downgraded.
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
-        assert_eq!(SessionStore::header_version(&path).expect("reads"), 7);
+        assert_eq!(SessionStore::header_version(&path).expect("reads"), 8);
         let missing = store.sessions_dir().join("no-such.jsonl");
         assert_eq!(
             SessionStore::header_version(&missing).expect("reads"),

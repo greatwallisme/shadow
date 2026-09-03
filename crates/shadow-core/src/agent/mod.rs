@@ -1642,6 +1642,46 @@ impl AgentLoop {
         Ok(self.user_prompt_event(text))
     }
 
+    /// Submits a prompt carrying image parts (contract 181) — the image
+    /// upload entry (server/WebUI). The text and the images form ONE user
+    /// message with a parts face; an empty image list degenerates to
+    /// [`Self::submit_prompt`] exactly. A session whose provider does not
+    /// accept images is rejected up front — no image ever enters history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopError::InvalidInject`] for an empty text with no
+    /// images, or when the provider is text-only.
+    pub fn submit_prompt_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<Event, LoopError> {
+        if images.is_empty() {
+            return self.submit_prompt(text);
+        }
+        if !self.tool_context().accepts_images {
+            return Err(LoopError::InvalidInject(
+                "this model does not accept image inputs".to_owned(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(LoopError::InvalidInject("message is empty".to_owned()));
+        }
+        let mut parts = vec![shadow_provider::ContentPart::Text {
+            text: text.to_owned(),
+        }];
+        parts.extend(
+            images
+                .into_iter()
+                .map(|(media_type, data)| shadow_provider::ContentPart::Image { media_type, data }),
+        );
+        self.messages.push(ChatMessage::user_parts(parts));
+        self.publish_ctx_snapshot();
+        self.pending_prompt_hook_text = Some(text.to_owned());
+        Ok(self.user_prompt_event(text))
+    }
+
     /// Runs one full turn, returning the produced event stream.
     ///
     /// The per-turn timeout covers the whole turn — provider phases *and* the
@@ -2451,15 +2491,23 @@ impl AgentLoop {
             .await;
             self.backfill_ask_decision(&asked_calls, &outcome, turn_id, events)
                 .await;
-            // Spilled results carry their file:// path so the model can follow up.
-            let text = match &outcome.reference {
-                shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
-                shadow_protocol::ToolResultRef::Spilled { path } => {
-                    format!("[result spilled to {path}]")
-                }
+            // Spilled results carry their file:// path so the model can follow
+            // up; image results become a structured tool message whose parts
+            // face carries the base64 (contract 181) — the adapter layer owns
+            // the per-vendor wire projection.
+            let message = match &outcome.reference {
+                shadow_protocol::ToolResultRef::Image {
+                    media_type, data, ..
+                } => ChatMessage::tool_result_parts(
+                    outcome.call_id.clone(),
+                    vec![shadow_provider::ContentPart::Image {
+                        media_type: media_type.clone(),
+                        data: data.clone(),
+                    }],
+                ),
+                other => ChatMessage::tool_result(outcome.call_id.clone(), other.display_text()),
             };
-            self.messages
-                .push(ChatMessage::tool_result(outcome.call_id.clone(), text));
+            self.messages.push(message);
         }
         Ok(())
     }
@@ -3103,6 +3151,132 @@ mod tests {
             tool_name: "read".to_owned(),
             arguments: serde_json::json!({ "path": "notes.txt" }),
         }
+    }
+
+    // --- contract 181: image input pipeline -------------------------------
+
+    /// A tiny valid PNG (an 8x8 red square), written fresh per scenario.
+    fn write_png(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let img = image::DynamicImage::new_rgb8(8, 8);
+        let path = dir.join(name);
+        img.save_with_format(&path, image::ImageFormat::Png)
+            .expect("png encodes");
+        path
+    }
+
+    /// A vision-capable scripted loop (the capability carries Image, the
+    /// tool context accepts images — the same two-face wiring production
+    /// uses).
+    fn vision_loop(cwd: &std::path::Path, turns: Vec<Vec<ProviderChunk>>) -> AgentLoop {
+        let mut provider = super::ScriptedProvider::new("claude-sonnet-5", turns);
+        provider = provider.with_capability(shadow_provider::ProviderCapability::openai());
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(cwd.to_path_buf(), std::env::temp_dir()).with_accepts_images(true),
+        );
+        AgentLoop::new(Arc::new(provider), registry, context)
+    }
+
+    #[tokio::test]
+    async fn test_audit_and_event_frames_image_bytes_absent() {
+        // Contract 181 audit red line: an image-bearing turn's event stream
+        // carries only the summary line; the base64 payload never leaves the
+        // session JSONL face (and the audit projection reads only summaries).
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png");
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-i".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": png.to_string_lossy() }),
+                }],
+                vec![text_chunk("done")],
+                vec![text_chunk("done again")],
+            ],
+        );
+        loop_.inject("look").expect("injects");
+        loop_.run_turn().await.expect("turn one");
+        loop_.run_turn().await.expect("turn two");
+        // The EVENT frames: every serialized event is base64-free.
+        for event in loop_.last_events() {
+            let serialized = serde_json::to_string(&event).unwrap_or_default();
+            assert!(
+                !serialized.contains("iVBOR"),
+                "no base64 in event frames: {serialized}"
+            );
+        }
+        // The in-memory message face keeps the summary form for text readers.
+        let tool_text = loop_
+            .messages()
+            .iter()
+            .find(|m| m.role == "tool")
+            .map(shadow_provider::ChatMessage::content_text)
+            .unwrap_or_default();
+        assert!(
+            tool_text.contains("image") && tool_text.contains("bytes"),
+            "summary form: {tool_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_image_tool_result_becomes_parts_message() {
+        // Contract 181: a read-image turn projects the image outcome into a
+        // structured tool message whose parts face carries the base64; the
+        // ToolResult event reference is the Image form.
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png");
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-i".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": png.to_string_lossy() }),
+                }],
+                vec![text_chunk("done")],
+                vec![text_chunk("still here")],
+            ],
+        );
+        loop_.inject("look at the logo").expect("injects");
+        loop_.run_turn().await.expect("turn one");
+        loop_.run_turn().await.expect("turn two");
+
+        let tool_message = loop_
+            .messages()
+            .iter()
+            .find(|m| m.role == "tool" && m.content_parts.is_some())
+            .expect("parts-face tool message present");
+        assert!(
+            tool_message
+                .content_parts
+                .as_ref()
+                .expect("parts")
+                .iter()
+                .any(|p| p.as_image().is_some_and(|(mt, _)| mt == "image/png")),
+            "image part with png media type present"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gate_reads_modalities_not_vendor() {
+        // Contract 181 single-source gate: the session's accepts_images
+        // context flag (assembled from input_modalities) is the only gate
+        // the read branch consults; the extension triage stays format-side.
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png");
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(cwd.clone(), std::env::temp_dir()).with_accepts_images(false),
+        );
+        let loop_ = AgentLoop::new(provider, registry, context);
+        assert!(!loop_.tool_context().accepts_images);
+        assert!(crate::tooling::image::has_image_extension(&png));
     }
 
     fn edit_call() -> ProviderChunk {
@@ -8677,10 +8851,11 @@ mod tests {
     #[test]
     fn test_versioning_registers_permission_granted() {
         // PermissionGranted rides the v4 additive set (contract 153); the
-        // live version has since moved to v7 (permission_request text at
+        // live version has since moved to v8 (permission_request text at
         // v5 / contract 169, whole-block persistence kinds at v6 /
-        // contract 155, compaction summary at v7 / contract 027 revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 7);
+        // contract 155, compaction summary at v7 / contract 027 revision,
+        // the tool_result image form at v8 / contract 181).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 8);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8841,11 +9016,12 @@ mod tests {
     #[test]
     fn test_versioning_registers_turn_usage_event() {
         // The turn_usage kind registered at v4 (contract 150); the live
-        // version has since moved to v7 (permission_request text at v5 /
+        // version has since moved to v8 (permission_request text at v5 /
         // contract 169, whole-block persistence kinds at v6 / contract
-        // 155, compaction summary at v7 / contract 027 revision). The kind
+        // 155, compaction summary at v7 / contract 027 revision, the
+        // tool_result image form at v8 / contract 181). The kind
         // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 7);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 8);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

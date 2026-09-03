@@ -125,6 +125,15 @@ pub(crate) fn build_provider(
     }
 }
 
+/// Whether the resolved provider accepts image input (contract 181): the
+/// single projection the assembly face hands the tool layer — read from
+/// `input_modalities`, never a vendor name.
+pub(crate) fn accepts_images(capability: &shadow_provider::ProviderCapability) -> bool {
+    capability
+        .input_modalities
+        .contains(&shadow_provider::capability::InputModality::Image)
+}
+
 /// The configured `provider.<name>.base_url` override. Every adapter keeps
 /// its official endpoint as the built-in default; this key exists for
 /// self-hosted gateways and compatible proxies (contracts 004/021/028).
@@ -565,19 +574,28 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
 
 /// Lands one tool result into the reconstruction state: flushes the pending
 /// assistant segment first (the wire order invariant), resolves the spilled
-/// preview placeholder and pushes the tool message.
+/// preview placeholder and pushes the tool message. An image reference
+/// (contract 181) rebuilds the STRUCTURED parts face so the resumed prefix
+/// carries the same bytes the provider already saw.
 fn reconstruct_tool_result(
     state: &mut ReconState,
     call_id: &str,
     reference: &shadow_protocol::ToolResultRef,
 ) {
     state.flush_pending_assistant();
-    let text = match reference {
-        shadow_protocol::ToolResultRef::Inline(t) => t.clone(),
-        shadow_protocol::ToolResultRef::Spilled { path } => {
-            format!("[result spilled to {path}]")
-        }
-    };
+    if let Some((media_type, data)) = reference.as_image() {
+        state
+            .messages
+            .push(shadow_provider::ChatMessage::tool_result_parts(
+                call_id.to_owned(),
+                vec![shadow_provider::ContentPart::Image {
+                    media_type: media_type.to_owned(),
+                    data: data.to_owned(),
+                }],
+            ));
+        return;
+    }
+    let text = reference.display_text();
     state
         .messages
         .push(shadow_provider::ChatMessage::tool_result(
@@ -880,6 +898,10 @@ pub(crate) async fn wire_mcp_into_registry(
 /// arrives pre-resolved (see [`resolve_web_search`]): the factory attaches,
 /// it never re-resolves, so a config error fails the entry point instead of
 /// silently degrading here.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct resolved input from the entry point (permission mode, trust rules, sandbox, resolved targets); a parameter struct would only relabel the same flat resolution the entries perform"
+)]
 pub(crate) fn gated_context(
     cwd: std::path::PathBuf,
     no_approve: bool,
@@ -888,6 +910,7 @@ pub(crate) fn gated_context(
     sandbox: Option<Arc<dyn shadow_core::tools::SandboxGate>>,
     config: Option<&shadow_config::Config>,
     web_search: Option<shadow_core::tools::WebSearchTarget>,
+    accepts_images: bool,
 ) -> ToolContext {
     let mut context = ToolContext::new(cwd, std::env::temp_dir());
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
@@ -943,6 +966,10 @@ pub(crate) fn gated_context(
     let exec_timeout = shadow_config::resolve_tool_limits(config)
         .unwrap_or_else(|error| panic!("tool limits resolve before gated_context: {error}"));
     context = context.with_exec_timeout(exec_timeout.exec_timeout);
+    // Image-input acceptance (contract 181): resolved from the provider
+    // capability by the entry point — the tool layer reads the flag,
+    // never the vendor.
+    context = context.with_accepts_images(accepts_images);
     context
 }
 
@@ -2030,6 +2057,7 @@ pub async fn run(
         sandbox,
         config.as_ref(),
         web_search,
+        accepts_images(provider.capability()),
     );
     // Contract-156 registration rides the resolved context: web_search is
     // only in the table when the entry point resolved a provider credential.
@@ -2482,6 +2510,68 @@ mod tests {
         let error =
             build_provider(None, Some(&config)).expect_err("a mistyped tier fails at startup");
         assert!(error.contains("effort"), "error names the key: {error}");
+    }
+
+    #[test]
+    fn test_image_result_roundtrip_resume_visible() {
+        // Contract 181: an image tool result persisted to the session JSONL
+        // (the Image reference form) reconstructs a parts-face tool message
+        // on resume — the resumed prefix carries the same bytes the provider
+        // already saw.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &id,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::ToolCall {
+                        call_id: "call-i".to_owned(),
+                        tool_name: "read".to_owned(),
+                        arguments: serde_json::json!({ "path": "logo.png" }),
+                    },
+                ),
+            )
+            .expect("appends");
+        store
+            .append(
+                &id,
+                &event(
+                    2,
+                    "turn-1",
+                    EventKind::ToolResult {
+                        call_id: "call-i".to_owned(),
+                        ok: true,
+                        tool_name: Some("read".to_owned()),
+                        budget_kind: Some("image".to_owned()),
+                        reference: shadow_protocol::ToolResultRef::Image {
+                            kind: shadow_protocol::ImageRefKind::Image,
+                            media_type: "image/png".to_owned(),
+                            data: "aGVsbG8=".to_owned(),
+                        },
+                    },
+                ),
+            )
+            .expect("appends");
+        let loaded = store.resume(&id).expect("resume loads");
+        let messages = reconstruct_messages(&loaded.events);
+        let tool_message = messages
+            .iter()
+            .find(|m| m.role == "tool" && m.content_parts.is_some())
+            .expect("parts-face tool message rebuilt");
+        assert!(
+            tool_message
+                .content_parts
+                .as_ref()
+                .expect("parts")
+                .iter()
+                .any(|p| p
+                    .as_image()
+                    .is_some_and(|(mt, data)| mt == "image/png" && data == "aGVsbG8=")),
+            "the image part survives the roundtrip"
+        );
     }
 
     fn event(seq: u64, turn_id: &str, kind: EventKind) -> Event {
@@ -4438,6 +4528,7 @@ mod tests {
             None,
             Some(&config),
             Some(web_search),
+            false,
         );
         let target = ctx
             .web_search
@@ -4475,6 +4566,7 @@ mod tests {
             None,
             Some(&config),
             web_search,
+            false,
         );
         assert!(
             ctx.web_search.is_none(),
@@ -4558,6 +4650,7 @@ mod tests {
             None,
             Some(&config),
             None,
+            false,
         );
         assert_eq!(
             ctx.bash_command_prefix.as_deref(),
@@ -4578,6 +4671,7 @@ mod tests {
             None,
             Some(&project),
             None,
+            false,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
@@ -4601,6 +4695,7 @@ mod tests {
             None,
             Some(&invalid),
             None,
+            false,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
@@ -4617,6 +4712,7 @@ mod tests {
             None,
             Some(&empty),
             None,
+            false,
         );
         assert!(
             ctx.bash_command_prefix.is_none(),
@@ -6687,7 +6783,7 @@ mod tests {
         // Downgrade the header to v5 in place: the pre-v6 resume case.
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":7", "\"version\":5", 1);
+        let downgraded = raw.replacen("\"version\":8", "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"

@@ -69,3 +69,26 @@ main {
 #message {
   flex: 1;
 }
+
+/* Image attachment chips (contract 181). */
+#attachments {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(127, 127, 127, 0.2);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.attachment button {
+  border: none;
+  background: none;
+  cursor: pointer;
+  padding: 0 2px;
+}
