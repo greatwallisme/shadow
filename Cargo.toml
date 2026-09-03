@@ -82,6 +82,14 @@ pulldown-cmark = { version = "0.10", default-features = false }
 unicode-width = "=0.2.0"
 vt100 = "0.15"
 html2text = "0.17"
+# Windows OS-version snapshot for the environment block (contract 158):
+# RtlGetVersion lives under Wdk_System_SystemServices, OSVERSIONINFOW under
+# Win32_System_SystemInformation (windows-sys-0.59.0 sources verified).
+windows-sys = { version = "0.59.0", features = [
+    "Wdk_System_SystemServices",
+    "Win32_System_SystemInformation",
+    "Win32_Foundation",
+] }
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

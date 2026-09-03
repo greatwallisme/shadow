@@ -14,6 +14,7 @@
 //! <project-context> … </project-context>          (159 AGENTS.md chain)
 //! <memory> … </memory>                            (160 memory index)
 //! <available_skills> … </available_skills>       (171 skills listing)
+//! # Environment …                                 (session-stable env block)
 //! Current working directory: {cwd}
 //! Today's date: {YYYY-MM-DD}
 //! ```
@@ -32,6 +33,9 @@
 //! recomposition path — neither re-discovers on its own.
 
 use chrono::NaiveDate;
+
+pub mod environment;
+pub use environment::EnvironmentInfo;
 
 /// Single source for the fixed model-facing text snippets centralized from
 /// across shadow-core (consumers import from `prompt::texts`).
@@ -110,6 +114,11 @@ pub struct PromptLayers<'a> {
     /// is day-level — a timestamp would break the same-day cross-session
     /// prefix for no perceptibility gain.
     pub date: NaiveDate,
+    /// The session-stable environment block facts (contract 158's
+    /// environment-block revision): collected once at assembly and frozen
+    /// for the session. `None` omits the block entirely (legacy tests and
+    /// embedders that opt out).
+    pub environment: Option<&'a EnvironmentInfo>,
 }
 
 /// Renders the tool listing in pi's paired form: one `- {name}: {usage}`
@@ -202,6 +211,17 @@ pub fn compose_system_prompt(
         out.push_str("\n</");
         out.push_str(tag);
         out.push('>');
+    }
+
+    // Environment block (contract 158's environment-block revision): the
+    // session-stable facts — cwd/git/platform/OS — rendered between the
+    // content layers and the tail. `None` omits the block entirely.
+    if let Some(environment) = layers.environment {
+        let rendered = environment.render();
+        if !rendered.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(rendered.trim_end_matches('\n'));
+        }
     }
 
     // Environment tail: always the final two lines (cwd unconditionally;
@@ -377,6 +397,7 @@ fn neutralize_angle_brackets(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// A minimal baseline with all five sections so the section-shape
     /// assertions have something cheap to parse.
@@ -392,6 +413,7 @@ mod tests {
             agents: "",
             cwd: "/tmp/proj",
             date: NaiveDate::from_ymd_opt(2026, 8, 26).expect("valid date"),
+            environment: None,
         }
     }
 
@@ -594,6 +616,62 @@ mod tests {
         let start = prompt.find("<memory>\n").expect("memory opens");
         let end = prompt.find("\n</memory>").expect("memory closes");
         assert_eq!(&prompt[start + "<memory>\n".len()..end], memory);
+    }
+
+    #[test]
+    fn test_compose_environment_block_between_layers_and_tail() {
+        // The environment block rides between the content layers and the
+        // tail: all four session-stable facts render, the block is absent
+        // when the layer is None, and an identical environment composes
+        // byte-identical output.
+        let environment = EnvironmentInfo {
+            working_directory: "/tmp/proj".to_owned(),
+            is_git_repository: true,
+            platform: "linux",
+            os_version: Some("Linux 6.1.0-27-amd64".to_owned()),
+        };
+        let mut layers = test_layers();
+        layers.environment = Some(&environment);
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(prompt.contains("# Environment\n"));
+        assert!(prompt.contains(" - Primary working directory: /tmp/proj\n"));
+        assert!(prompt.contains(" - Is a git repository: true\n"));
+        assert!(prompt.contains(" - Platform: linux\n"));
+        assert!(prompt.contains(" - OS Version: Linux 6.1.0-27-amd64\n"));
+        let env_pos = prompt.find("# Environment").expect("env block");
+        let tail_pos = prompt.find("Current working directory").expect("tail line");
+        assert!(env_pos < tail_pos, "block precedes the tail");
+        // None omits the block entirely.
+        let bare = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("composes");
+        assert!(!bare.contains("# Environment"), "None omits the block");
+        // Byte-stability for identical facts.
+        let again = compose_system_prompt(
+            BaselineSource::Custom(TEST_BASELINE),
+            &layers,
+            &test_tools(),
+        )
+        .expect("composes");
+        assert_eq!(prompt, again);
+    }
+
+    #[test]
+    fn test_compose_environment_collected_matches_layer_cwd() {
+        // collect() reports the working directory as given (lossy render)
+        // and its render feeds the composed block.
+        let environment = EnvironmentInfo::collect(Path::new("/tmp/proj"));
+        assert_eq!(environment.working_directory, "/tmp/proj");
+        let rendered = environment.render();
+        assert!(rendered.starts_with("# Environment\n"));
     }
 
     #[test]

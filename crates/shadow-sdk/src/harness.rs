@@ -153,6 +153,8 @@ impl AgentHarness {
             .map(|(name, usage)| (name.as_str(), usage.as_str()))
             .collect();
         let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+        let environment =
+            shadow_core::prompt::EnvironmentInfo::collect(agent.tool_context().cwd.as_path());
         let layers = shadow_core::prompt::PromptLayers {
             user_instructions: "",
             project_context: "",
@@ -161,6 +163,7 @@ impl AgentHarness {
             agents: "",
             cwd: &cwd,
             date: agent.context_manager().current_date().date_naive(),
+            environment: Some(&environment),
         };
         let prompt = shadow_core::prompt::compose_system_prompt(
             shadow_core::prompt::BaselineSource::Bundled,

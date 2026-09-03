@@ -1792,6 +1792,11 @@ fn compose_session_prompt(
     // grep tool's path handling), never to an empty tail line — the model
     // must always see the directory tools execute against.
     let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
+    // The environment block facts are collected once here and frozen into
+    // the composed prompt; every field is session-stable, so the stable
+    // prefix never breaks mid-session.
+    let environment =
+        shadow_core::prompt::EnvironmentInfo::collect(agent.tool_context().cwd.as_path());
     let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
     let tool_refs: Vec<(&str, &str)> = tools
         .iter()
@@ -1805,6 +1810,7 @@ fn compose_session_prompt(
         agents,
         cwd: &cwd,
         date: agent.context_manager().current_date().date_naive(),
+        environment: Some(&environment),
     };
     shadow_core::prompt::compose_system_prompt(
         shadow_core::prompt::BaselineSource::Bundled,
@@ -5144,7 +5150,8 @@ mod tests {
         // The full baseline with the listing substituted: everything before
         // the tools marker opens the system field, everything after it
         // (working principles through the precedence section) is present,
-        // and no literal marker survives.
+        // and no literal marker survives. The environment block (the
+        // session-stable facts) rides between the baseline and the tail.
         let (before_marker, after_marker) = baseline
             .split_once("{{TOOLS}}")
             .expect("baseline carries the tools marker");
@@ -5155,6 +5162,14 @@ mod tests {
         assert!(
             system_content.contains(after_marker.trim_start()),
             "first request carries the baseline tail after the listing"
+        );
+        assert!(
+            system_content.contains("# Environment\n"),
+            "environment block present on the wire"
+        );
+        assert!(
+            system_content.contains(" - Platform: "),
+            "environment block carries the platform line"
         );
         assert!(
             system_content.contains("- read: "),

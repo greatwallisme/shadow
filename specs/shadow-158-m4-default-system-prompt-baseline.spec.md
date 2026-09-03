@@ -56,6 +56,21 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   日期行同时修复现状缺陷：current_date 目前只进 wire_prefix 指纹不进请求体，
   模型实际不知道当天日期。git branch 等会话内高频变化信息不进 system 尾注
   （checkout 即全破前缀）
+- 环境块（2026-09-03 措辞质量对照翻案新增）：系统提示词在内容层与尾注之间携带
+  `# Environment` 段，四项会话内稳定事实——Primary working directory（cwd 的
+  lossy UTF-8 渲染，与尾注同策略）/ Is a git repository（std::fs 从 cwd 向上链
+  找 `.git`，目录与 worktree 指针文件同识别，零子进程）/ Platform
+  （`std::env::consts::OS` 编译期常量）/ OS Version（unix=`libc::uname` 的
+  sysname+release 对齐 `uname -sr`；windows=`RtlGetVersion` 的
+  major.minor.build——探针失败则整行缺席，不造假值）。收集在装配点一次完成
+  （run.rs compose_session_prompt 与 SDK harness 两处），经 `PromptLayers.environment`
+  以 `Option<&EnvironmentInfo>` 传入（None=整块缺席，既有测试零扰动）；compose
+  保持纯拼接（同 date 既有模式，纯度禁令不破）；块内事实全会话不变 → 稳定前缀
+  不破（原排除理由「高频变化=高频全破前缀」对这四项不成立，故翻案；
+  phistory.cc/CC computeSimpleEnvInfo :778-782 `# Environment` 形态同源）。
+  字段排除面：git branch（checkout 高频变化，理由仍成立）、model/knowledge
+  cutoff（模型名硬编码被 feedback-no-hardcoded-provider-model 禁绝）、shell 名
+  （shadow bash 工具经 tokio 直 spawn 不经用户登录 shell，参考价值低）
 - 快照纪律（通用不变量，171/160 的层同受约束）：前缀各内容层（AGENTS.md/
   记忆索引/skills 清单）在会话装配时读盘一次，会话中途盘上变化不回灌当前
   会话、下会话生效；唯一豁免是 159 的 AGENTS.md fingerprint→rebuild（人编辑
@@ -92,19 +107,25 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - 基线全文定稿资产：specs/assets/shadow-158-baseline.md（与本合约同评审、
   同变更提交；实现经 include_str! 引入 crate 内副本，两处内容逐字节一致，
   守卫场景钉一致性）。密度对标 codex default.md 的章节化纪律体系，适配
-  shadow 工具集展开为八节——身份与能力 / 动态工具占位 / 工作原则四小节
-  （语气·改前先读·进行中规划与并行·验证纪律含零警告标准）/ 抱负与克制 /
-  最终答复三段式 / 指令优先级声明；原五段概要如下——身份与能力 / 工具占位（{{TOOLS}} 独占行）/
-  工作原则四条（简洁直接结论先行、先读后改、写形命令仅在有意时执行、
-  改后验证并如实报告失败）/ 指令优先级声明（系统 > 用户 > 项目指令文件
-  > 记忆，深层文件在自身作用域内优先，codex AGENTS.md spec 移植）/
-  最终答复结构（改动清单 + 验证方式 + 后续事项）
+  shadow 工具集展开为九节——身份与能力 / Harness 运行语义（CC getHarnessSection
+  同型：markdown 终端渲染、denied-call 语义、system-reminder 与 hooks 归属、
+  file:line 引用）/ 动态工具占位（含 CC 并行工具纪律句）/ 工作原则六小节
+  （语气·改前先读·进行中规划·worktree 归属·执行审慎（CC Executing actions
+  with care 紧凑版）·反逃避双弹（CC anti-avoidance bullets：禁人时框架+
+  逃避形态枚举）+验证纪律含零警告标准）/ 抱负与克制 / 最终答复三段式 /
+  指令优先级声明（含 codex AGENTS.md scope 语义）；2026-09-03 措辞质量
+  对照修订（doc/reference/baseline-prompt-quality-comparison.md）按用户定夺
+  增量补缺：自造弱化措辞（「write-shaped」「no filler」排比等）逐条换三家
+  源原文适配，八节扩九节
 - 排除面：分模型提示词变体（codex gpt-5 专档形态）、压缩/评审等子任务提示词、
-  提示词多语言化、git branch/平台环境块进 system（会话内高频变化=高频全破
-  前缀）、codex 形 filesystem 权限 XML 与 network 域名清单进尾注（感知缺口
-  诚实记录，待权限上下文渲染另行立项）、跨午夜尾部日期提醒（CC attachments
-  :1486 注释实证清缓存重建烧 ~920K token/次的教训已知，v1 日期冻结在装配
-  时刻，接受跨午夜会话日期陈旧）
+  提示词多语言化、git branch 进 system（checkout 高频变化=高频全破前缀）；
+  平台环境块已翻案入决策（见环境块条）——但环境块字段仅限四项会话稳定事实，
+  shell/model/cutoff 三字段仍排除（理由见环境块条）；codex 形 filesystem
+  权限 XML 与 network 域名清单进尾注（感知缺口诚实记录，待权限上下文渲染
+  另行立项）、跨午夜尾部日期提醒（CC attachments :1486 注释实证清缓存重建
+  烧 ~920K token/次的教训已知，v1 日期冻结在装配时刻，接受跨午夜会话日期
+  陈旧）；CC 特有子系统全部措辞排除（compact-harness 机制/feature gates/
+  KAIROS/scratchpad/token budget/模型家族清单——shadow 无对应子系统）
 <!-- lint-ack: decision-coverage — 排除性声明，行为面由排除范围节承载 -->
 
 ## 边界
@@ -114,6 +135,10 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - crates/shadow-core/src/prompt/assets/baseline.md 与 specs/assets/shadow-158-baseline.md
   （两份须字节一致，守卫场景钉死；crate 副本集中置于 prompt/assets/，
   与 160 抽取提示词副本同目录——prompt 资产集中管理）
+- crates/shadow-core/Cargo.toml 与根 Cargo.toml（环境块依赖：libc 既有直依赖复用；
+  windows-sys 仅 target'windows' 依赖，特性 Wdk_System_SystemServices +
+  Win32_System_SystemInformation + Win32_Foundation，RtlGetVersion/OSVERSIONINFOW
+  本地 windows-sys-0.59.0 源码实证）
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/interactive.rs（仅装配时序相关行；时序守卫扫描对象）
@@ -181,6 +206,23 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 组合系统提示词并检查尾注
   那么 尾注含 Current working directory 与 Today's date 两行、日期为
   YYYY-MM-DD 粒度（无时分秒）、同会话重复组合日期行逐字节不变
+
+场景: 环境块渲染于内容层与尾注之间
+  测试:
+    过滤: test_compose_environment_block_between_layers_and_tail
+    层级: 单元
+  当 以 Some(EnvironmentInfo) 层组合并检查输出结构
+  那么 输出含 # Environment 段（cwd/git/platform/OS Version 四行）、
+  段位于内容层之后尾注之前、None 时整块缺席、同事实重复组合逐字节相等
+
+场景: 环境收集器事实正确
+  测试:
+    过滤: test_collect_reports_platform_and_git
+    层级: 单元
+  当 在 git 工作区内以仓库深层路径收集环境事实
+  那么 platform 等于编译期 OS 常量、is_git_repository 为真（向上链找到
+  .git）、os_version 有值（测试平台可探测）；worktree 指针文件形态
+  同识别（test_worktree_pointer_file_counts_as_repo）
 
 场景: 快照纪律不变量
   测试:

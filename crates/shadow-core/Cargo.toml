@@ -47,5 +47,11 @@ shadow-instructions = { path = "../shadow-instructions" }
 # parser.
 shadow-agents = { path = "../shadow-agents" }
 
+# Windows OS-version snapshot for the environment block (contract 158):
+# RtlGetVersion (Wdk_System_SystemServices) + OSVERSIONINFOW
+# (Win32_System_SystemInformation), windows-sys-0.59.0 sources verified.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true }
+
 [lints]
 workspace = true

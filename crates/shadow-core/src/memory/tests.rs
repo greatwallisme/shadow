@@ -591,6 +591,7 @@ async fn test_memory_index_injected_into_system_prompt() {
             agents: "",
             cwd: "/w",
             date: chrono::NaiveDate::from_ymd_opt(2026, 8, 27).expect("date"),
+            environment: None,
         },
         &[("read", "Read a file."), ("write", "Write a file.")],
     )
