@@ -12,6 +12,7 @@
 //! is produced by [`EventKind`] internal tagging (`rename_all = "snake_case"`).
 
 pub mod event;
+pub mod gitprobe;
 pub mod hashing;
 pub mod http;
 pub mod redact;
@@ -21,6 +22,7 @@ pub use event::{
     Event, EventKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport, consolidate_deltas,
     consolidate_deltas_for_version,
 };
+pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
 pub use redact::{REDACTED, redact_tree};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};

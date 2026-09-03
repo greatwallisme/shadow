@@ -35,7 +35,7 @@
 use chrono::NaiveDate;
 
 pub mod environment;
-pub use environment::EnvironmentInfo;
+pub use environment::{EnvironmentInfo, SessionPromptContext, collect_context};
 
 /// Single source for the fixed model-facing text snippets centralized from
 /// across shadow-core (consumers import from `prompt::texts`).
@@ -961,7 +961,10 @@ mod tests {
         // Static-compilation guard: the module source references the
         // markdown asset through include_str! (no runtime string-building
         // of the baseline), and the asset carries the section headers the
-        // contract's five-part structure requires.
+        // contract's nine-section structure requires (the 2026-09-03
+        // wording-quality revision added the Harness section and the
+        // Executing-actions-with-care subsection — both are pinned here so
+        // the largest new sections have regression protection).
         let module_source = include_str!("mod.rs");
         assert!(
             module_source.contains("include_str!(\"assets/baseline.md\")"),
@@ -970,8 +973,10 @@ mod tests {
         let baseline = baseline_text();
         for section in [
             "# Shadow",
+            "## Harness",
             "## Available tools",
             "## Working principles",
+            "### Executing actions with care",
             "## Final answer",
             "## Instruction precedence",
         ] {

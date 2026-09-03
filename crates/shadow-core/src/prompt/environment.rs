@@ -3,6 +3,15 @@
 
 use std::path::Path;
 
+use shadow_protocol::git_repository_root;
+// Imported at file top, cfg-gated: the probe function is pruned on non-
+// windows targets, but the type name must resolve on the windows target
+// itself (a bare `size_of::<OSVERSIONINFOW>()` inside the pruned body was
+// invisible here and a guaranteed E0412 on the platform this commit
+// claims to support).
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
 /// The environment block facts: collected once at session assembly and
 /// frozen for the whole session (snapshot discipline — the same invariant
 /// the date line already obeys). Every field is session-stable by
@@ -21,7 +30,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentInfo {
     /// `true` when a `.git` entry (directory or work-tree pointer file) was
-    /// found walking up from the session cwd.
+    /// found walking up from the session cwd (probe single-sourced in
+    /// `shadow_protocol::git_repository_root`).
     pub is_git_repository: bool,
     /// The compile-time platform (`std::env::consts::OS`): linux / macos /
     /// windows.
@@ -38,10 +48,11 @@ pub struct EnvironmentInfo {
 impl EnvironmentInfo {
     /// Collects the environment facts for `cwd` at assembly time.
     ///
-    /// The git probe walks up from `cwd` looking for a `.git` entry — a
-    /// directory in a normal clone, a file in a worktree/submodule. Pure
-    /// `std::fs`, no subprocess, and the walk stops at the filesystem root
-    /// so a deep non-repo path costs only its depth in stat calls.
+    /// The git probe is the workspace-wide single source
+    /// ([`shadow_protocol::git_repository_root`]): a `.git` entry —
+    /// directory or worktree/submodule pointer file — is searched walking
+    /// up from `cwd`, with relative paths normalized against the process
+    /// cwd first so the probe can never attribute a foreign repository.
     ///
     /// The OS-version probe is best-effort per platform (`libc::uname` on
     /// unix, `RtlGetVersion` on windows); a probe failure omits the line
@@ -50,14 +61,15 @@ impl EnvironmentInfo {
     pub fn collect(cwd: &Path) -> Self {
         Self {
             working_directory: cwd.to_string_lossy().into_owned(),
-            is_git_repository: is_git_repository(cwd),
+            is_git_repository: git_repository_root(cwd).is_some(),
             platform: std::env::consts::OS,
             os_version: os_version(),
         }
     }
 
-    /// Renders the model-facing block, or an empty string when there is
-    /// nothing to render (the caller omits the whole block then).
+    /// Renders the model-facing block. Always non-empty: the caller's
+    /// opt-out is `PromptLayers::environment = None`, which skips the
+    /// whole block.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out =
@@ -84,17 +96,32 @@ impl EnvironmentInfo {
     }
 }
 
-/// Walks up from `dir` looking for a `.git` entry (directory or pointer
-/// file — worktrees and submodules both count as repositories).
-fn is_git_repository(dir: &Path) -> bool {
-    let mut current = Some(dir);
-    while let Some(dir) = current {
-        if dir.join(".git").exists() {
-            return true;
-        }
-        current = dir.parent();
+/// The cwd render + environment snapshot a session assembly needs, single
+/// sourced here (contract 158 review revision): both production assembly
+/// sites (CLI `compose_session_prompt`, SDK `assemble_default_prompt`) call
+/// this once, so the lossy-cwd policy and the collection policy cannot
+/// drift between the faces.
+///
+/// **Freeze discipline**: the returned snapshot is taken once per session
+/// assembly and MUST be reused verbatim by any prompt rebuild (the 062/159
+/// fingerprint rebuild path re-composes the prompt but never re-collects —
+/// re-collection would let an on-disk change like a removed `.git` flip a
+/// "session-stable" field mid-session and break the frozen prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPromptContext {
+    /// The lossy UTF-8 render of the session cwd (the env tail's policy).
+    pub cwd: String,
+    /// The environment block facts, collected once.
+    pub environment: EnvironmentInfo,
+}
+
+/// Collects the per-session prompt context for `cwd` in one pass.
+#[must_use]
+pub fn collect_context(cwd: &Path) -> SessionPromptContext {
+    SessionPromptContext {
+        cwd: cwd.to_string_lossy().into_owned(),
+        environment: EnvironmentInfo::collect(cwd),
     }
-    false
 }
 
 /// The platform OS version, `uname -sr` equivalent.
@@ -118,11 +145,16 @@ fn os_version() -> Option<String> {
     }
     let field = |bytes: &[libc::c_char]| -> String {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        bytes[..end]
+        // Lossy extraction, the same policy as the cwd path render: bytes
+        // beyond UTF-8 (negative `c_char` on i8 targets) become U+FFFD
+        // instead of being silently dropped — a truncated "Linux 6.1"
+        // would read as truth to the model, a replacement char reads as
+        // the encoding damage it is.
+        let raw: Vec<u8> = bytes[..end]
             .iter()
-            .filter_map(|&b| u8::try_from(b).ok())
-            .map(char::from)
-            .collect()
+            .map(|&b| u8::try_from(b).unwrap_or(0xFF))
+            .collect();
+        String::from_utf8_lossy(&raw).into_owned()
     };
     let sysname = field(&utsname.sysname);
     let release = field(&utsname.release);
@@ -139,7 +171,7 @@ fn os_version() -> Option<String> {
 /// probe), rendered "major.minor.build".
 #[cfg(target_os = "windows")]
 fn os_version() -> Option<String> {
-    let mut info = windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW {
+    let mut info = OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         dwMajorVersion: 0,
         dwMinorVersion: 0,
@@ -179,17 +211,30 @@ mod tests {
 
     #[test]
     fn test_collect_non_repo_reports_false() {
-        // A temp directory outside any repo reports is_git_repository=false
-        // (std::env::temp_dir is never inside the workspace checkout).
-        let temp = std::env::temp_dir().join("shadow-env-probe-nonrepo");
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).expect("temp dir creates");
-        let info = EnvironmentInfo::collect(&temp);
-        let _ = std::fs::remove_dir_all(&temp);
-        assert!(
-            !info.is_git_repository,
-            "a scratch dir outside the repo is not a repository"
-        );
+        // A scratch chain with no .git anywhere reports
+        // is_git_repository=false. The chain is fresh (never committed),
+        // so the negative assertion holds wherever TMPDIR points — unless
+        // the temp ROOT itself sits inside a checkout (a sandbox mounting
+        // a .git above temp_dir), in which case the value is the host's
+        // decision and only collector/probe agreement is asserted.
+        let base = std::env::temp_dir().join("shadow-env-probe-nonrepo");
+        let _ = std::fs::remove_dir_all(&base);
+        let deep = base.join("a").join("b");
+        std::fs::create_dir_all(&deep).expect("temp dir creates");
+        let info = EnvironmentInfo::collect(&deep);
+        let _ = std::fs::remove_dir_all(&base);
+        if git_repository_root(&std::env::temp_dir()).is_some() {
+            assert_eq!(
+                info.is_git_repository,
+                git_repository_root(&deep).is_some(),
+                "collector tracks the single-source probe"
+            );
+        } else {
+            assert!(
+                !info.is_git_repository,
+                "a scratch dir outside the repo is not a repository"
+            );
+        }
     }
 
     #[test]
@@ -204,6 +249,25 @@ mod tests {
             info.is_git_repository,
             "a worktree pointer file marks a repository"
         );
+    }
+
+    #[test]
+    fn test_collect_relative_cwd_normalized() {
+        // A relative cwd must resolve its git probe against itself (joined
+        // with the process cwd), never against the bare empty path segment
+        // of the walk — the empty tail would stat ".git" in the process cwd
+        // and attribute a foreign repository to the session directory.
+        let relative = Path::new(".");
+        let info = EnvironmentInfo::collect(relative);
+        let absolute = std::env::current_dir().expect("process cwd readable");
+        let expected = EnvironmentInfo::collect(&absolute);
+        assert_eq!(
+            info.is_git_repository, expected.is_git_repository,
+            "relative and absolute probes agree"
+        );
+        // The working-directory render keeps the caller's own path shape
+        // (lossy, unnormalized) — only the probe normalizes.
+        assert_eq!(info.working_directory, ".");
     }
 
     #[test]

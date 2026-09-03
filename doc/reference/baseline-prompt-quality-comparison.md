@@ -131,9 +131,9 @@ L37 与 L73-75 两处重复。codex models-manager :17-27 的 AGENTS.md spec 有
 
 | 现措辞 | 替换源措辞 |
 | --- | --- |
-| 「Run write-shaped commands only when their effect is intended and confirmed by the permission model」 | CC :202 denied-call 语义 + Actions 节可逆性框架吸收（「write-shaped」为自造词删除） |
+| 「Run write-shaped commands only when their effect is intended and confirmed by the permission model」 | **整句删**（2026-09-03 评审复核落实）：CC 全文无 write-shaped 概念，权限语义由 Harness 节 CC :202 denied-call 句承载、read-only 自由由审慎节 CC :324「looking is not acting」承载、并行由工具节 CC :205/:373 承载——单源哲学下三处已在，此句纯双写 |
 | 「ask one precise question instead of guessing large」 | CC investigate-first（ant 4692 :146）：先花一分钟只读调查让问题具体化——"I found tunnels X and Y — which one?" beats "what tunnel?" |
-| 「a truthful account of the outcome」 | CC 「Report outcomes faithfully: if tests fail, say so with the output; if a step was skipped, say that」 |
+| 「a truthful account of the outcome」 | **尾短语删**（2026-09-03 评审复核落实）：autonomy 节句身保留（命令没跑完不许收工的载荷），仅尾短语让位于 Validating 节 CC 原文「Report outcomes faithfully: if a test fails, show the failure; if a step was skipped, say that」——同语义单源 |
 | 「Treat warnings as findings…」 | **保留**——这是 shadow 项目零警告纪律的正向表述，非自造泛化 |
 | 「Lead with the outcome, then essential details」 | codex :45「Lead with a quick explanation of the change, then give more details on context」同型，保留 |
 
@@ -197,7 +197,7 @@ L37 与 L73-75 两处重复。codex models-manager :17-27 的 AGENTS.md spec 有
   自然下一步简短提议[codex :189]）
 
 ## Instruction precedence
-（单源声明 + codex scope 两句语义；删除现 L37 重复行）
+（单源声明 + codex scope 两句语义；While-you-work 的项目指令文件尊重句整句删——其语义被 Instruction precedence 长版严格包含且弱于长版，2026-09-03 评审复核落实）
 ```
 
 ## 六、排除面（修订不采纳项，防评审翻旧账）

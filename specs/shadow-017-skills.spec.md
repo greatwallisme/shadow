@@ -15,6 +15,9 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
 
 - 格式：`.shadow/skills/<name>/SKILL.md`，frontmatter 含 `name` / `description` / `when_to_use` / `version` / `allowed-tools` / `paths` 等字段
 - 发现：项目级 `.shadow/skills/`（cwd 到 git root）+ 全局 `~/.shadow/skills/` + 插件提供
+- git root 探测单源（2026-09-03 评审定夺）：`.git` 向上链探测统一经
+  shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
+  本 crate 私有 walk-up 副本收敛删除
 - 注入：skill 描述以 `skill_listing` 附件注入 user 轮，`sentSkillNames` 去重防重发
 - 变更后 `resetSentSkillNames()` 让下一轮增量宣告新增/变更
 - 条件 skill：`paths`（gitignore 式）文件匹配才激活
@@ -26,6 +29,8 @@ skill 描述以附件注入 user 轮而非静态 system prompt，保证前缀稳
 
 ### 允许修改
 - crates/shadow-skills/**
+- crates/shadow-protocol/src/**（git root 探测单源 `git_repository_root`
+  导出落点，158 同轮收敛）
 
 ### 禁止做
 - 不把 skill 描述写入静态 system prompt

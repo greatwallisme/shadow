@@ -152,9 +152,13 @@ impl AgentHarness {
             .iter()
             .map(|(name, usage)| (name.as_str(), usage.as_str()))
             .collect();
-        let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
-        let environment =
-            shadow_core::prompt::EnvironmentInfo::collect(agent.tool_context().cwd.as_path());
+        // The lossy-cwd render and the environment snapshot come from the
+        // session-frozen memo (the same source the CLI assembly rides), so
+        // the two faces cannot drift and a rebuild reuses the first
+        // assembly's snapshot.
+        let context = agent.frozen_prompt_context();
+        let cwd = context.cwd;
+        let environment = context.environment;
         let layers = shadow_core::prompt::PromptLayers {
             user_instructions: "",
             project_context: "",

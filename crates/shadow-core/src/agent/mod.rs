@@ -292,6 +292,13 @@ pub struct AgentLoop {
     /// Memoized serialized tool table, so the schema is serialized once per
     /// session instead of once per request (contract 039).
     schema_memo: Arc<RwLock<Option<Vec<u8>>>>,
+    /// The session-frozen environment snapshot (contract 158 review
+    /// revision): collected on the first assembly and reused verbatim by
+    /// every recomposition (the 062/159 fingerprint rebuild re-composes the
+    /// prompt but must never re-collect — re-collection would let an
+    /// on-disk change like a removed `.git` flip a session-stable field
+    /// mid-session and break the frozen prefix).
+    environment_memo: Arc<RwLock<Option<crate::prompt::SessionPromptContext>>>,
     /// The events of the most recent turn, retained after a terminal error so
     /// callers can inspect the error event a failed turn produced.
     last_events: Vec<Event>,
@@ -718,6 +725,7 @@ impl AgentLoop {
             messages: MessageStore::new(),
             context_manager: Arc::new(ContextManager::new(capability_window)),
             schema_memo: Arc::new(RwLock::new(None)),
+            environment_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             pending_events: Vec::new(),
             cancelled,
@@ -941,6 +949,22 @@ impl AgentLoop {
     #[must_use]
     pub fn tool_context(&self) -> &Arc<ToolContext> {
         &self.context
+    }
+
+    /// The session-frozen prompt context (contract 158 review revision):
+    /// the lossy cwd render plus the environment snapshot, collected once
+    /// on the first call and reused verbatim afterwards. Prompt rebuilds
+    /// (062/159 fingerprint path) ride this memo, so a mid-session on-disk
+    /// change can never flip a session-stable environment field and break
+    /// the frozen prefix.
+    #[must_use]
+    pub fn frozen_prompt_context(&self) -> crate::prompt::SessionPromptContext {
+        let mut memo = self
+            .environment_memo
+            .write()
+            .expect("environment memo lock");
+        memo.get_or_insert_with(|| crate::prompt::collect_context(self.context.cwd.as_path()))
+            .clone()
     }
 
     /// Freezes the session system prompt (contract 005). The CLI wires trusted

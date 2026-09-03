@@ -1790,13 +1790,13 @@ fn compose_session_prompt(
 ) -> String {
     // A non-UTF-8 cwd degrades to a lossy rendering (same policy as the
     // grep tool's path handling), never to an empty tail line — the model
-    // must always see the directory tools execute against.
-    let cwd = agent.tool_context().cwd.to_string_lossy().into_owned();
-    // The environment block facts are collected once here and frozen into
-    // the composed prompt; every field is session-stable, so the stable
-    // prefix never breaks mid-session.
-    let environment =
-        shadow_core::prompt::EnvironmentInfo::collect(agent.tool_context().cwd.as_path());
+    // must always see the directory tools execute against. The environment
+    // facts ride the session-frozen memo: a fingerprint rebuild re-composes
+    // the prompt with the SAME snapshot the first assembly took, so no
+    // on-disk change can flip a session-stable field mid-session.
+    let context = agent.frozen_prompt_context();
+    let cwd = context.cwd;
+    let environment = context.environment;
     let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
     let tool_refs: Vec<(&str, &str)> = tools
         .iter()
@@ -5244,6 +5244,59 @@ mod tests {
     }
 
     #[test]
+    fn test_git_root_probe_single_source_structural() {
+        // Contract 158 review revision guard: the `.git` walk-up probe is
+        // single-sourced in shadow-protocol (`git_repository_root`). The
+        // skills (017) and instructions (023) crates must not re-grow
+        // private copies of the loop — a future semantic fix landing in one
+        // copy would otherwise make the environment block disagree with the
+        // instruction/skills layers about what "a repository" is.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates_root = manifest_dir.ancestors().nth(1).expect("crates root");
+        let mut violations: Vec<String> = Vec::new();
+        let crates = ["shadow-skills", "shadow-instructions"];
+        for crate_name in crates {
+            let src = crates_root.join(crate_name).join("src");
+            let mut stack = vec![src];
+            while let Some(current) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&current) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let Ok(source) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+                        for (lineno, line) in production.lines().enumerate() {
+                            // A private copy re-grows as a `fn git_root` (the
+                            // old shape) or an inline `join(".git").exists()`
+                            // walk; the single source lives in shadow-protocol.
+                            if line.contains("fn git_root")
+                                || (line.contains("join(\".git\")") && line.contains("exists()"))
+                            {
+                                violations.push(format!(
+                                    "{}:{lineno}: {}",
+                                    path.display(),
+                                    line.trim()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "private .git walk-up probes outside shadow-protocol:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
     fn test_baseline_asset_matches_compiled_copy_structural() {
         // Asset guard: specs/assets/shadow-158-baseline.md and the crate's
         // compiled copy are byte-identical (no drift between the reviewed
@@ -5617,6 +5670,49 @@ mod tests {
             shadow_protocol::fnv1a(now.as_bytes()),
             before_hash,
             "diagnostics-visible prefix fingerprint moved"
+        );
+    }
+
+    #[test]
+    fn test_environment_frozen_across_prompt_rebuild() {
+        // Contract 158 review revision: the environment block rides the
+        // session-frozen memo. A first assembly collects once; a rebuild
+        // triggered by an AGENTS.md edit re-composes with the SAME
+        // snapshot — removing the repo's .git mid-session must NOT flip
+        // "Is a git repository" (that would break the frozen prefix, the
+        // exact defect the memo exists to prevent).
+        let (dir, _guard) = temp_dir();
+        write_tree_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_tree_file(&dir, "AGENTS.md", "v1 chain guidance\n");
+        let mut agent = wired_agent(&dir);
+        super::apply_project_instructions_with_globals(
+            &mut agent,
+            Some(&trusted_config(&dir)),
+            Some(dir.join("global")),
+            "",
+            None,
+        );
+        let first = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt frozen");
+        let marker = " - Is a git repository: ";
+        let first_line = first
+            .lines()
+            .find(|line| line.starts_with(marker))
+            .expect("environment block present");
+        assert_eq!(first_line, " - Is a git repository: true");
+
+        // The on-disk change the rebuild must ignore for the env block.
+        let _ = std::fs::remove_dir_all(dir.join(".git"));
+        let rebuilt = super::compose_session_prompt(&agent, "", "", "", "", "");
+        let rebuilt_line = rebuilt
+            .lines()
+            .find(|line| line.starts_with(marker))
+            .expect("environment block survives rebuild");
+        assert_eq!(
+            first_line, rebuilt_line,
+            "rebuild reuses the frozen snapshot; .git removal does not flip it"
         );
     }
 

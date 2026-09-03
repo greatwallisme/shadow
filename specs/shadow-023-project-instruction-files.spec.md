@@ -14,6 +14,9 @@ satisfies: [REQ-SHADOW-024]
 ## 已定决策
 
 - 发现：项目级 `.shadow/AGENTS.md`（cwd 到 git root 逐级）+ 全局 `~/.shadow/AGENTS.md`；兼容 `CLAUDE.md` / `AGENTS.md` 既有约定
+- git root 探测单源（2026-09-03 评审定夺）：`.git` 向上链探测统一经
+  shadow-protocol 导出 `git_repository_root` 引用（158 环境块同源），
+  本 crate 私有 walk-up 副本收敛删除
 - 优先级：全局 < 项目 < 工作区（越靠近 cwd 越高）
 - 传递包含：`@import` 引用文件递归展开；路径范围限定仅作用于匹配路径的工具调用
 - 注入：作为稳定前缀注入系统提示（`prefix_inject`）；变更视为系统提示变化触发缓存重建
@@ -23,6 +26,8 @@ satisfies: [REQ-SHADOW-024]
 
 ### 允许修改
 - crates/shadow-instructions/**
+- crates/shadow-protocol/src/**（git root 探测单源 `git_repository_root`
+  导出落点，158 同轮收敛）
 
 ### 禁止做
 - 不加载未信任项目的指令文件

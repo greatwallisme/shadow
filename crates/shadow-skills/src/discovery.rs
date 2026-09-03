@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use shadow_protocol::git_repository_root;
+
 use crate::skill::{Skill, parse_skill};
 
 /// Discovers skills from `.shadow/skills/<name>/SKILL.md` in the working
@@ -40,7 +42,7 @@ impl SkillLoader {
         let mut skills = Vec::new();
         let mut errors = Vec::new();
         if self.trusted {
-            let root = git_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
+            let root = git_repository_root(&self.cwd).unwrap_or_else(|| filesystem_root(&self.cwd));
             let mut dir = Some(self.cwd.as_path());
             while let Some(current) = dir {
                 collect_dir(
@@ -93,19 +95,6 @@ fn collect_dir(dir: &Path, skills: &mut Vec<Skill>, errors: &mut Vec<String>) {
             Err(error) => errors.push(error.to_string()),
         }
     }
-}
-
-/// The nearest ancestor of `start` that contains a `.git` entry.
-#[must_use]
-fn git_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = Some(start);
-    while let Some(current) = dir {
-        if current.join(".git").exists() {
-            return Some(current.to_path_buf());
-        }
-        dir = current.parent();
-    }
-    None
 }
 
 /// The filesystem root when no git repository is found.

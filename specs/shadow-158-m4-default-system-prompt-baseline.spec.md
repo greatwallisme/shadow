@@ -58,16 +58,25 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   （checkout 即全破前缀）
 - 环境块（2026-09-03 措辞质量对照翻案新增）：系统提示词在内容层与尾注之间携带
   `# Environment` 段，四项会话内稳定事实——Primary working directory（cwd 的
-  lossy UTF-8 渲染，与尾注同策略）/ Is a git repository（std::fs 从 cwd 向上链
-  找 `.git`，目录与 worktree 指针文件同识别，零子进程）/ Platform
+  lossy UTF-8 渲染，与尾注同策略）/ Is a git repository（git root 向上链探测
+  **单源=shadow-protocol 新导出 `git_repository_root`**，与 shadow-skills（017）、
+  shadow-instructions（023）既有私有 walk-up 副本收敛为一份（2026-09-03 评审
+  定夺全量单源）；目录与 worktree 指针文件同识别，零子进程；相对路径 cwd 先
+  归一为绝对路径再探测——空路径段按进程 cwd 解析的错位禁绝）/ Platform
   （`std::env::consts::OS` 编译期常量）/ OS Version（unix=`libc::uname` 的
-  sysname+release 对齐 `uname -sr`；windows=`RtlGetVersion` 的
-  major.minor.build——探针失败则整行缺席，不造假值）。收集在装配点一次完成
-  （run.rs compose_session_prompt 与 SDK harness 两处），经 `PromptLayers.environment`
-  以 `Option<&EnvironmentInfo>` 传入（None=整块缺席，既有测试零扰动）；compose
-  保持纯拼接（同 date 既有模式，纯度禁令不破）；块内事实全会话不变 → 稳定前缀
-  不破（原排除理由「高频变化=高频全破前缀」对这四项不成立，故翻案；
-  phistory.cc/CC computeSimpleEnvInfo :778-782 `# Environment` 形态同源）。
+  sysname+release 对齐 `uname -sr`，字段提取与 working_directory 同 lossy
+  语义——c_char 负字节按 lossy 替换不静默丢弃；windows=`RtlGetVersion` 的
+  major.minor.build，windows-sys 类型经 use 导入非裸名——裸名在本 Linux 机
+  cfg 剪枝下不可见但目标平台必炸；探针失败则整行缺席，不造假值）。
+  收集与装配下沉单源：shadow-core::prompt 暴露装配 helper（cwd lossy 渲染 +
+  EnvironmentInfo::collect 一次完成），run.rs compose_session_prompt 与 SDK
+  harness 两装配点改调同一 helper（评审定夺：装配复制粘贴下沉，后续字段/策略
+  变更单点生效）；helper 产物经 `PromptLayers.environment` 以
+  `Option<&EnvironmentInfo>` 传入（None=整块缺席，既有测试零扰动）；compose
+  保持纯拼接（同 date 既有模式，纯度禁令不破）。**会话内冻结纪律**：helper
+  产物在会话装配时冻结一次，AGENTS.md fingerprint 重建（062/159 路径）复用
+  同一快照、禁止重收集——重建时重收集会让 `.git` 移除等盘上变化中途翻转块内
+  字段，破坏冻结前缀（2026-09-03 评审 finding 根治）。
   字段排除面：git branch（checkout 高频变化，理由仍成立）、model/knowledge
   cutoff（模型名硬编码被 feedback-no-hardcoded-provider-model 禁绝）、shell 名
   （shadow bash 工具经 tokio 直 spawn 不经用户登录 shell，参考价值低）
@@ -115,8 +124,16 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   逃避形态枚举）+验证纪律含零警告标准）/ 抱负与克制 / 最终答复三段式 /
   指令优先级声明（含 codex AGENTS.md scope 语义）；2026-09-03 措辞质量
   对照修订（doc/reference/baseline-prompt-quality-comparison.md）按用户定夺
-  增量补缺：自造弱化措辞（「write-shaped」「no filler」排比等）逐条换三家
-  源原文适配，八节扩九节
+  增量补缺：自造弱化措辞逐条换三家源原文适配，八节扩九节；2026-09-03 评审
+  复核再收敛三处（CC 单源哲学——权限语义只在 Harness 节、可逆性只在
+  审慎节、优先级只在文末节，从不双写）：While-you-work 的 write-shaped 句
+  整句删（权限语义已被 Harness denied-call 句承载、read-only 自由已被审慎节
+  CC :324「looking is not acting」承载）、autonomy 节句尾「a truthful account
+  of the outcome」短语删（L75「Report outcomes faithfully」CC 原文同语义单源
+  承载，句身保留）、While-you-work 的项目指令文件尊重句整句删（Instruction
+  precedence 长版严格包含其语义且多出 scope 树语义）；静态守卫场景的
+  五段标题清单同步为九节标题清单（含 Harness 与 Executing actions with care，
+  新增两节纳入回归保护）
 - 排除面：分模型提示词变体（codex gpt-5 专档形态）、压缩/评审等子任务提示词、
   提示词多语言化、git branch 进 system（checkout 高频变化=高频全破前缀）；
   平台环境块已翻案入决策（见环境块条）——但环境块字段仅限四项会话稳定事实，
@@ -142,6 +159,9 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
 - crates/shadow-cli/src/run.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/interactive.rs（仅装配时序相关行；时序守卫扫描对象）
+- crates/shadow-protocol/src/**（git root 向上链探测单源导出
+  `git_repository_root`；shadow-skills/shadow-instructions 的既有私有副本
+  收敛引用，跨 crate 单源 2026-09-03 评审定夺）
 - crates/shadow-cli/tests/invariant_guards.rs（072 allowlist 计数与理由条目）
 - crates/shadow-sdk/src/harness.rs（SDK 组合装配+覆盖 API+只读访问器）
 
@@ -222,7 +242,26 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
   当 在 git 工作区内以仓库深层路径收集环境事实
   那么 platform 等于编译期 OS 常量、is_git_repository 为真（向上链找到
   .git）、os_version 有值（测试平台可探测）；worktree 指针文件形态
-  同识别（test_worktree_pointer_file_counts_as_repo）
+  同识别（test_worktree_pointer_file_counts_as_repo）；相对路径 cwd
+  归一为绝对路径后探测（test_collect_relative_cwd_normalized，空路径段
+  按进程 cwd 解析的错位禁绝）
+
+场景: 会话内冻结重建复用快照
+  测试:
+    过滤: test_environment_frozen_across_prompt_rebuild
+    层级: 集成
+  当 会话装配完成后 AGENTS.md fingerprint 重建触发重组合
+  那么 环境块字节与首装配逐字节相同（重建复用快照不重收集——盘上
+  .git 变化不中途翻转块内字段）
+
+场景: git root 探测单源
+  测试:
+    过滤: test_git_root_probe_single_source_structural
+    层级: 守卫
+  假设 shadow-skills 与 shadow-instructions 生产段源码
+  当 扫描 .git 向上链探测形态
+  那么 两 crate 无私有 walk-up 副本（探测统一经 shadow-protocol
+  git_repository_root 引用，三副本收敛为一份）
 
 场景: 快照纪律不变量
   测试:
@@ -238,8 +277,11 @@ pi 以动态组装器注入实时工具表与 cwd 尾注并按 `<project_instruc
     层级: 守卫
   假设 shadow-core 生产段源码与其 markdown 资产
   当 扫描基线加载方式
-  那么 存在 include_str 形式的 markdown 引用且该文件含五段章节标题（运行时
-  拼串形态不存在）
+  那么 存在 include_str 形式的 markdown 引用且该文件含九节章节标题——
+  顶层六节（# Shadow / ## Harness / ## Available tools / ## Working
+  principles / ## Final answer / ## Instruction precedence）与工作原则
+  下执行审慎小节（### Executing actions with care），静态断言清单同步
+  （新增两节纳入回归保护，运行时拼串形态不存在）
 
 场景: 空层缺省不产生空段
   测试:

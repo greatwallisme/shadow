@@ -3371,6 +3371,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-frontmatter",
+ "shadow-protocol",
  "thiserror 1.0.69",
 ]
 
