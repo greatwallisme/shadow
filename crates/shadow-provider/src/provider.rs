@@ -188,14 +188,15 @@ impl ChatMessage {
         }
     }
 
-    /// The image parts of this message, if any (contract 181). Empty for a
-    /// plain-text message.
+    /// The image parts of this message as `(media_type, base64)` pairs
+    /// (contract 181). Empty for a plain-text message. THE read-side
+    /// accessor for image payloads: consumers meter, project or inspect
+    /// images through this and never re-enumerate the parts faces by hand.
     #[must_use]
-    pub fn image_parts(&self) -> &[ContentPart] {
-        static EMPTY: std::sync::OnceLock<Vec<ContentPart>> = std::sync::OnceLock::new();
+    pub fn image_parts(&self) -> Vec<(&str, &str)> {
         match &self.content_parts {
-            None => EMPTY.get_or_init(Vec::new),
-            Some(parts) => parts,
+            None => Vec::new(),
+            Some(parts) => parts.iter().filter_map(ContentPart::as_image).collect(),
         }
     }
 }

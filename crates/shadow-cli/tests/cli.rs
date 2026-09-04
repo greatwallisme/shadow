@@ -849,6 +849,7 @@ fn seed_session(dir: &Path, session_id: &str) {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "audited question".to_owned(),
+                images: Vec::new(),
             },
         },
         Event {

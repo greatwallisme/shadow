@@ -669,6 +669,7 @@ async fn run_dream_unlocked(
     let mut base = ToolContext::new(recaller.facts.cwd.clone(), recaller.facts.spill_dir.clone());
     base.timeout = recaller.facts.timeout;
     base.sandbox = recaller.child_sandbox();
+    base.accepts_images = recaller.facts.accepts_images;
     let max_turns = recaller.settings.dream_max_turns;
     // The transcript directory: the session store directory (.shadow/) —
     // the grep target the dream prompt names (narrow grep, never a whole
@@ -844,6 +845,10 @@ struct ExtractionFacts {
     sandbox: Option<Arc<dyn SandboxGate>>,
     /// The absolute store directory the sandbox wrapper exempts.
     store_dir: PathBuf,
+    /// The parent session's image-acceptance bit (contract 181): the
+    /// extraction/dream child reads images under the same capability gate
+    /// as the parent loop (the `child_context_for` inheritance discipline).
+    accepts_images: bool,
 }
 
 impl MemoryRecaller {
@@ -886,6 +891,7 @@ impl MemoryRecaller {
                 boundary,
                 sandbox: tool_context.sandbox.clone(),
                 store_dir: store.dir().to_path_buf(),
+                accepts_images: tool_context.accepts_images,
             },
             store,
             settings,
@@ -988,6 +994,7 @@ impl MemoryRecaller {
         let mut context = ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
         context.timeout = self.facts.timeout;
         context.sandbox = self.child_sandbox();
+        context.accepts_images = self.facts.accepts_images;
         let facts = self.facts.clone();
         let max_turns = self.settings.extract_max_turns;
         let denials = Arc::clone(&self.denials);
@@ -1035,6 +1042,7 @@ impl MemoryRecaller {
                 ToolContext::new(self.facts.cwd.clone(), self.facts.spill_dir.clone());
             context.timeout = self.facts.timeout;
             context.sandbox = self.child_sandbox();
+            context.accepts_images = self.facts.accepts_images;
             let facts = self.facts.clone();
             let max_turns = self.settings.extract_max_turns;
             let outcome = tokio::time::timeout_at(

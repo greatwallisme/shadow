@@ -20,7 +20,7 @@ pub mod session;
 
 pub use event::{
     Event, EventKind, ImageRefKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport,
-    consolidate_deltas, consolidate_deltas_for_version,
+    UserImagePart, consolidate_deltas, consolidate_deltas_for_version,
 };
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;

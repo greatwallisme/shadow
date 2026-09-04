@@ -134,6 +134,36 @@ pub(crate) fn accepts_images(capability: &shadow_provider::ProviderCapability) -
         .contains(&shadow_provider::capability::InputModality::Image)
 }
 
+/// Reads the optional `[provider.<active>] accept_images` override
+/// (contract 181): `None` keeps the provider capability's default; a
+/// non-boolean value is a classified startup error, never silently unset.
+pub(crate) fn accept_images_override(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<bool>, String> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let active = config.default_provider().unwrap_or("deepseek");
+    match config.get(&format!("provider.{active}.accept_images")) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(flag)) => Ok(Some(*flag)),
+        Some(other) => Err(format!(
+            "provider.{active}.accept_images must be a boolean, got `{other}`"
+        )),
+    }
+}
+
+/// The resolved image-acceptance bit (contract 181): the provider
+/// capability default overridden by `[provider.<active>] accept_images`.
+/// Errors fail startup at the entry points (type-strict discipline).
+pub(crate) fn resolve_accepts_images(
+    capability: &shadow_provider::ProviderCapability,
+    config: Option<&shadow_config::Config>,
+) -> Result<bool, String> {
+    let default = accepts_images(capability);
+    Ok(accept_images_override(config)?.unwrap_or(default))
+}
+
 /// The configured `provider.<name>.base_url` override. Every adapter keeps
 /// its official endpoint as the built-in default; this key exists for
 /// self-hosted gateways and compatible proxies (contracts 004/021/028).
@@ -450,6 +480,10 @@ impl ReconState {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the reconstruction is one match over every event kind's arm; splitting it would scatter the ReconState flow the 036 contract keeps visible"
+)]
 pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::ChatMessage> {
     let mut state = ReconState {
         messages: Vec::new(),
@@ -477,11 +511,30 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
             continue;
         }
         match &event.kind {
-            EventKind::UserPrompt { text } => {
+            EventKind::UserPrompt { text, images } => {
                 state.flush_pending_assistant();
-                state
-                    .messages
-                    .push(shadow_provider::ChatMessage::text("user", text));
+                if images.is_empty() {
+                    state
+                        .messages
+                        .push(shadow_provider::ChatMessage::text("user", text));
+                } else {
+                    // Contract 181 revision: an uploaded-image prompt replays
+                    // its parts face byte-for-byte — dropping the payloads
+                    // would change prefix bytes the provider already saw
+                    // (cache-prefix first law).
+                    let mut parts = vec![shadow_provider::ContentPart::Text { text: text.clone() }];
+                    parts.extend(
+                        images
+                            .iter()
+                            .map(|image| shadow_provider::ContentPart::Image {
+                                media_type: image.media_type.clone(),
+                                data: image.data_base64.clone(),
+                            }),
+                    );
+                    state
+                        .messages
+                        .push(shadow_provider::ChatMessage::user_parts(parts));
+                }
             }
             EventKind::Steer { instruction } => {
                 state.flush_pending_assistant();
@@ -2049,6 +2102,12 @@ pub async fn run(
     if let Err(e) = shadow_config::resolve_tool_limits(config.as_ref()) {
         return fail(json, &e, 2);
     }
+    let Ok(accepts_images) = resolve_accepts_images(provider.capability(), config.as_ref()) else {
+        let e = accept_images_override(config.as_ref())
+            .err()
+            .unwrap_or_default();
+        return fail(json, &e, 2);
+    };
     let context = gated_context(
         cwd.clone(),
         no_approve,
@@ -2057,7 +2116,7 @@ pub async fn run(
         sandbox,
         config.as_ref(),
         web_search,
-        accepts_images(provider.capability()),
+        accepts_images,
     );
     // Contract-156 registration rides the resolved context: web_search is
     // only in the table when the entry point resolved a provider credential.
@@ -2550,6 +2609,7 @@ mod tests {
                             kind: shadow_protocol::ImageRefKind::Image,
                             media_type: "image/png".to_owned(),
                             data: "aGVsbG8=".to_owned(),
+                            text: String::new(),
                         },
                     },
                 ),
@@ -2571,6 +2631,74 @@ mod tests {
                     .as_image()
                     .is_some_and(|(mt, data)| mt == "image/png" && data == "aGVsbG8=")),
             "the image part survives the roundtrip"
+        );
+    }
+
+    #[test]
+    fn test_uploaded_images_persist_and_resume_replays_parts() {
+        // Contract 181 revision: an upload persists through the UserPrompt
+        // event's additive `images` carrier and the resume reconstruction
+        // rebuilds the parts-face user message — dropping the payloads would
+        // mutate prefix bytes the provider already saw (cache-prefix first
+        // law), and the resumed session would silently lose the image input.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &id,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::UserPrompt {
+                        text: "what is this".to_owned(),
+                        images: vec![shadow_protocol::UserImagePart {
+                            media_type: "image/png".to_owned(),
+                            data_base64: "aGVsbG8=".to_owned(),
+                        }],
+                    },
+                ),
+            )
+            .expect("appends");
+        store
+            .append(
+                &id,
+                &event(
+                    2,
+                    "turn-1",
+                    EventKind::ToolCall {
+                        call_id: "call-i".to_owned(),
+                        tool_name: "read".to_owned(),
+                        arguments: serde_json::json!({ "path": "logo.png" }),
+                    },
+                ),
+            )
+            .expect("appends");
+        let loaded = store.resume(&id).expect("resume loads");
+        let messages = reconstruct_messages(&loaded.events);
+        let user_message = messages
+            .iter()
+            .find(|m| m.role == "user" && m.content_parts.is_some())
+            .expect("parts-face user message rebuilt");
+        assert!(
+            user_message
+                .content_parts
+                .as_ref()
+                .expect("parts")
+                .iter()
+                .any(|p| p
+                    .as_image()
+                    .is_some_and(|(mt, data)| mt == "image/png" && data == "aGVsbG8=")),
+            "the uploaded image survives the resume roundtrip byte-identically"
+        );
+        assert!(
+            user_message
+                .content_parts
+                .as_ref()
+                .expect("parts")
+                .iter()
+                .any(|p| p.as_text() == Some("what is this")),
+            "the text face rides the same parts message"
         );
     }
 
@@ -2597,6 +2725,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "pre-compaction history".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -2615,6 +2744,7 @@ mod tests {
                 "turn-2",
                 EventKind::UserPrompt {
                     text: "post-compaction prompt".to_owned(),
+                    images: Vec::new(),
                 },
             ),
         ];
@@ -2663,6 +2793,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -3025,6 +3156,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -3085,6 +3217,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -3123,6 +3256,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -3157,6 +3291,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -3347,6 +3482,60 @@ mod tests {
             .expect("limits resolve");
             assert_eq!(limits.turn_timeout, expected, "wiring for: {raw}");
         }
+    }
+
+    #[test]
+    fn test_accept_images_override_wiring() {
+        // Contract 181: `[provider.<active>] accept_images` overrides the
+        // capability default in both directions — `false` disables image
+        // input on a vision-claiming compatible endpoint, `true` enables it
+        // on a text-only default. A non-boolean value fails startup.
+        let disable_toml = toml::from_str::<toml::Table>(
+            "[provider]\ndefault = \"openai\"\n[provider.openai]\naccept_images = false\n",
+        )
+        .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(disable_toml)
+            .load()
+            .expect("config loads");
+        assert!(
+            !crate::run::resolve_accepts_images(
+                &shadow_provider::ProviderCapability::openai(),
+                Some(&config),
+            )
+            .expect("override resolves"),
+            "false disables image input on a vision-capable default"
+        );
+        let enable = toml::from_str::<toml::Table>("[provider.deepseek]\naccept_images = true\n")
+            .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(enable)
+            .load()
+            .expect("config loads");
+        assert!(
+            crate::run::resolve_accepts_images(
+                &shadow_provider::ProviderCapability::deepseek(),
+                Some(&config),
+            )
+            .expect("override resolves"),
+            "true enables image input on a text-only default"
+        );
+        let mistyped =
+            toml::from_str::<toml::Table>("[provider.deepseek]\naccept_images = \"yes\"\n")
+                .expect("parses global");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(mistyped)
+            .load()
+            .expect("config loads");
+        let error = crate::run::resolve_accepts_images(
+            &shadow_provider::ProviderCapability::deepseek(),
+            Some(&config),
+        )
+        .expect_err("non-boolean fails startup");
+        assert!(
+            error.contains("must be a boolean"),
+            "classified diagnostic: {error}"
+        );
     }
 
     #[test]
@@ -3626,7 +3815,7 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, context);
         agent.inject("hi").expect("injects");
         store
-            .append(&id, &agent.user_prompt_event("hi"))
+            .append(&id, &agent.user_prompt_event("hi", Vec::new()))
             .expect("prompt persisted");
         let err = agent
             .run_turn()
@@ -3826,6 +4015,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        images: Vec::new(),
                     },
                 ),
             )
@@ -3920,6 +4110,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        images: Vec::new(),
                     },
                 ),
             )
@@ -3971,6 +4162,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
+                        images: Vec::new(),
                     },
                 ),
             )
@@ -4188,6 +4380,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "go".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             turn_started_event(2, "turn-1"),
@@ -4247,6 +4440,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "继续".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             text_delta_event(4, "turn-2", "好"),
@@ -4284,6 +4478,7 @@ mod tests {
                     "turn-1",
                     EventKind::UserPrompt {
                         text: "go".to_owned(),
+                        images: Vec::new(),
                     },
                 ),
             )
@@ -5165,6 +5360,7 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: None,
             turn_timeout: None,
+            accepts_images: false,
         };
         let mut agent = apply_session_limits(agent, &limits);
         apply_project_instructions(&mut agent, None);
@@ -6700,6 +6896,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -6795,6 +6992,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(
@@ -6888,6 +7086,7 @@ mod tests {
                 "turn-1",
                 EventKind::UserPrompt {
                     text: "q".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             event(

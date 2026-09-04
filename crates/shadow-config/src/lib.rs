@@ -1120,6 +1120,12 @@ pub struct SessionLimits {
     pub max_output_tokens: Option<u64>,
     /// Opt-in whole-turn wall clock from `[agent] turn_timeout_secs`.
     pub turn_timeout: Option<std::time::Duration>,
+    /// Resolved image-acceptance bit (contract 181):
+    /// `[provider.<active>] accept_images` override ?? the supplied
+    /// capability default. `false` on an OpenAI-compatible endpoint without
+    /// vision (vLLM, Ollama, ...) stops image input before it can poison
+    /// history with requests the upstream 400s.
+    pub accepts_images: bool,
 }
 
 /// Reads one non-negative-integer config value; `None` when absent.
@@ -1245,6 +1251,21 @@ pub fn resolve_session_limits(
     capability_context_window: u64,
     config: Option<&Config>,
 ) -> Result<SessionLimits, String> {
+    resolve_session_limits_with_images(capability_context_window, true, config)
+}
+
+/// [`resolve_session_limits`] with the provider's image-acceptance default
+/// supplied by the caller (contract 181): the capability bit is the default,
+/// `[provider.<active>] accept_images` overrides it in either direction.
+///
+/// # Errors
+///
+/// Returns the first invalid override's diagnostic (naming its key).
+pub fn resolve_session_limits_with_images(
+    capability_context_window: u64,
+    capability_accepts_images: bool,
+    config: Option<&Config>,
+) -> Result<SessionLimits, String> {
     /// Reads one strictly positive integer; `None` when absent.
     fn read_positive_u64(config: &Config, key: &str) -> Result<Option<u64>, String> {
         match read_non_negative_u64(config, key)? {
@@ -1258,6 +1279,7 @@ pub fn resolve_session_limits(
             context_window: capability_context_window,
             max_output_tokens: None,
             turn_timeout: None,
+            accepts_images: capability_accepts_images,
         });
     };
     // The active provider resolves through the single default_provider
@@ -1272,10 +1294,24 @@ pub fn resolve_session_limits(
     let turn_timeout = read_non_negative_u64(config, "agent.turn_timeout_secs")?
         .filter(|value| *value > 0)
         .map(std::time::Duration::from_secs);
+    // `accept_images` overrides the capability bit either way (contract
+    // 181): `false` disables image input on a vision-claiming compatible
+    // endpoint, `true` enables it on a text-only default. A non-boolean
+    // value fails startup — never silently unset.
+    let accepts_images = match config.get(&format!("provider.{active}.accept_images")) {
+        None => capability_accepts_images,
+        Some(toml::Value::Boolean(flag)) => *flag,
+        Some(other) => {
+            return Err(format!(
+                "provider.{active}.accept_images must be a boolean, got `{other}`"
+            ));
+        }
+    };
     Ok(SessionLimits {
         context_window,
         max_output_tokens,
         turn_timeout,
+        accepts_images,
     })
 }
 

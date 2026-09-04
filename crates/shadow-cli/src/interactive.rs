@@ -287,6 +287,8 @@ async fn build_agent(
     // the classified startup error, never the gated_context panic the
     // other three entries pre-empt.
     shadow_config::resolve_tool_limits(config.as_ref())?;
+    let accepts_images =
+        crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,
@@ -295,7 +297,7 @@ async fn build_agent(
         sandbox,
         config.as_ref(),
         web_search,
-        crate::run::accepts_images(provider.capability()),
+        accepts_images,
     );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / rpc): web_search enters the table only with a resolved
@@ -4012,6 +4014,7 @@ mod tests {
                     turn_id: "turn-1".to_owned(),
                     kind: shadow_protocol::EventKind::UserPrompt {
                         text: "prior prompt".to_owned(),
+                        images: Vec::new(),
                     },
                 },
             )
@@ -4177,7 +4180,7 @@ mod tests {
         let prompt = loaded
             .events
             .iter()
-            .find(|e| matches!(&e.kind, shadow_protocol::EventKind::UserPrompt { text } if text == "帮我重构"))
+            .find(|e| matches!(&e.kind, shadow_protocol::EventKind::UserPrompt { text, .. } if text == "帮我重构"))
             .expect("UserPrompt persisted");
         assert_eq!(
             prompt.turn_id, "turn-1",
@@ -6092,7 +6095,7 @@ mod tests {
         let texts: Vec<&str> = prompts
             .iter()
             .filter_map(|e| match &e.kind {
-                shadow_protocol::EventKind::UserPrompt { text } => Some(text.as_str()),
+                shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -6127,7 +6130,7 @@ mod tests {
             .events
             .iter()
             .filter_map(|e| match &e.kind {
-                shadow_protocol::EventKind::UserPrompt { text } => Some(text.clone()),
+                shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -6188,6 +6191,7 @@ mod tests {
                 1u64,
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             (
@@ -6364,6 +6368,7 @@ mod tests {
                 1u64,
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
+                    images: Vec::new(),
                 },
             ),
             (
@@ -6777,7 +6782,7 @@ mod tests {
         let has_prompt = kinds.iter().any(|k| {
             matches!(
                 k,
-                shadow_protocol::EventKind::UserPrompt { text } if text == "post-compact prompt"
+                shadow_protocol::EventKind::UserPrompt { text, .. } if text == "post-compact prompt"
             )
         });
         assert!(
@@ -6860,7 +6865,7 @@ mod tests {
         assert!(
             child_loaded.events.iter().any(|e| matches!(
                 &e.kind,
-                shadow_protocol::EventKind::UserPrompt { text } if text == "success prompt"
+                shadow_protocol::EventKind::UserPrompt { text, .. } if text == "success prompt"
             )) && child_loaded.events.iter().any(|e| matches!(
                 &e.kind,
                 shadow_protocol::EventKind::Error { kind, .. } if kind == "provider"
@@ -6998,7 +7003,7 @@ mod tests {
         assert!(
             loaded.events.iter().any(|e| matches!(
                 &e.kind,
-                shadow_protocol::EventKind::UserPrompt { text } if text == "still parent"
+                shadow_protocol::EventKind::UserPrompt { text, .. } if text == "still parent"
             )),
             "the next prompt still lands in the parent after a fork failure"
         );
@@ -7089,7 +7094,7 @@ mod tests {
             assert!(
                 loaded.events.iter().any(|e| matches!(
                     &e.kind,
-                    shadow_protocol::EventKind::UserPrompt { text } if text == "parent alive"
+                    shadow_protocol::EventKind::UserPrompt { text, .. } if text == "parent alive"
                 )),
                 "the parent keeps receiving events after the failed compact"
             );

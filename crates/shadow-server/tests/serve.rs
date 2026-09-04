@@ -59,8 +59,14 @@ struct Fixture {
 
 impl Fixture {
     /// Builds the fixture with the given provider turns; `audit_enabled`
-    /// arms the serve audit face.
-    fn with_turns_and_audit(turns: Vec<Vec<ProviderChunk>>, audit_enabled: bool) -> Self {
+    /// arms the serve audit face. `accepts_images` flips the session's
+    /// image-acceptance bit (contract 181) — the serve assembly reads the
+    /// provider capability at startup, which the fixture mirrors here.
+    fn with_turns_and_audit_accepting(
+        turns: Vec<Vec<ProviderChunk>>,
+        audit_enabled: bool,
+        accepts_images: bool,
+    ) -> Self {
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
         let dir = TempDir::new().expect("temp store dir");
         let spill = TempDir::new().expect("temp spill dir");
@@ -71,6 +77,7 @@ impl Fixture {
         context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
             shadow_execpolicy::PermissionModel::default(),
         )));
+        context = context.with_accepts_images(accepts_images);
         let context = Arc::new(context);
         let harness = shadow_sdk::AgentHarness::new(
             provider,
@@ -104,6 +111,23 @@ impl Fixture {
     /// Builds the fixture with the given provider turns.
     fn with_turns(turns: Vec<Vec<ProviderChunk>>) -> Self {
         Self::with_turns_and_audit(turns, false)
+    }
+
+    /// Builds the fixture with the given provider turns, audit off.
+    fn with_turns_and_audit(turns: Vec<Vec<ProviderChunk>>, audit_enabled: bool) -> Self {
+        Self::with_turns_and_audit_accepting(turns, audit_enabled, false)
+    }
+
+    /// A vision-session fixture (contract 181): the tool context accepts
+    /// images, so an upload runs a real turn.
+    fn vision_single_reply() -> Self {
+        Self::with_turns_and_audit_accepting(
+            vec![vec![ProviderChunk::Text {
+                text: "hi from model".to_owned(),
+            }]],
+            false,
+            true,
+        )
     }
 
     /// The default scripted fixture: one turn replying "hi from model".
@@ -481,7 +505,7 @@ async fn test_serve_session_persisted_across_reconnect() {
         .events
         .iter()
         .filter_map(|e| match &e.kind {
-            shadow_protocol::EventKind::UserPrompt { text } => Some(text.as_str()),
+            shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -993,7 +1017,7 @@ async fn test_serve_empty_prompt_invalid_frame() {
         .events
         .iter()
         .filter_map(|e| match &e.kind {
-            shadow_protocol::EventKind::UserPrompt { text } => Some(text.as_str()),
+            shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -1655,10 +1679,11 @@ async fn test_ws_user_input_image_empty_degrades() {
 
 #[tokio::test]
 async fn test_ws_user_input_image_full_chain() {
-    // Contract 181 full chain: an image upload enters the turn's user
-    // message as content parts (verified through the persisted session
-    // events) while every streamed frame stays base64-free.
-    let fixture = Arc::new(Fixture::single_reply());
+    // Contract 181 full chain, ACCEPTED path (contract 181 revision): a
+    // vision session receives the upload, the turn runs, the persisted
+    // user_prompt event carries the image, and every streamed frame stays
+    // base64-free.
+    let fixture = Arc::new(Fixture::vision_single_reply());
     let token = "full-chain-token";
     let addr = fixture.spawn(token).await;
     let mut ws = connect(addr, token).await;
@@ -1673,25 +1698,11 @@ async fn test_ws_user_input_image_full_chain() {
         })],
     )
     .await;
-    // The fixture's assembly is a text-only session (the default tool
-    // context): the upload is rejected with the classified error BEFORE any
-    // turn runs — the upload gate surface, not a hung turn.
-    let frame = next_json(&mut ws).await.expect("error frame");
-    assert_eq!(frame["type"], "error", "gate error frame: {frame}");
-    assert!(
-        frame["kind"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("does not accept image inputs"),
-        "gate message surfaces: {frame}"
-    );
-    // The socket stays open: a following plain-text submission runs a turn
-    // normally (the gate rejects the upload, not the session).
-    send_input(&mut ws, "plain after reject").await;
     let frames = read_to_turn_completed(&mut ws).await;
     assert!(
-        frames.iter().any(|f| f["type"] == "turn_completed"),
-        "the session still drives turns after a rejected upload"
+        frames.iter().any(|f| f["type"] == "user_prompt"),
+        "the upload ran a real turn: {:?}",
+        frames.iter().map(|f| f["type"].clone()).collect::<Vec<_>>()
     );
     // The event frames never carry the base64 payload.
     let all_frames = frames
@@ -1701,5 +1712,67 @@ async fn test_ws_user_input_image_full_chain() {
     assert!(
         !all_frames.contains("iVBOR"),
         "base64 absent from the frame stream"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_user_input_image_media_type_whitelist() {
+    // Contract 181 revision: a media_type outside the four-value IANA
+    // whitelist is rejected before any decode, turn or history write — an
+    // arbitrary string must never ride into the providers' image blocks.
+    let fixture = Arc::new(Fixture::vision_single_reply());
+    let token = "whitelist-token";
+    let addr = fixture.spawn(token).await;
+    let mut ws = connect(addr, token).await;
+    send_input_image(
+        &mut ws,
+        "sneaky",
+        &[serde_json::json!({
+            "media_type": "text/html",
+            "data_base64": "PGh0bWw+aGk8L2h0bWw+"
+        })],
+    )
+    .await;
+    let frame = next_json(&mut ws).await.expect("frame");
+    assert_eq!(frame["type"], "error", "error frame: {frame}");
+    assert!(
+        frame["kind"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unsupported media type"),
+        "whitelist reason surfaces: {frame}"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_user_input_image_preflight_length_reject() {
+    // Contract 181 revision: a payload whose base64 length already exceeds
+    // the decode cap is rejected BEFORE the decode allocation.
+    let fixture = Arc::new(Fixture::vision_single_reply());
+    let token = "preflight-token";
+    let addr = fixture.spawn(token).await;
+    let mut ws = connect(addr, token).await;
+    // 5.4 MB of base64 — over the ~5 MB line cap the decode cap implies, so
+    // the length gate rejects BEFORE any decode allocation. The payload is
+    // padded 'A' (valid base64 for 4 MB) so the length gate, not the
+    // decoder, is provably the rejection surface.
+    let long_payload = "A".repeat(5_400_000);
+    send_input_image(
+        &mut ws,
+        "huge",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": long_payload
+        })],
+    )
+    .await;
+    let frame = next_json(&mut ws).await.expect("frame");
+    assert_eq!(frame["type"], "error", "error frame: {frame}");
+    assert!(
+        frame["kind"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeds the size limit"),
+        "length-cap reason surfaces: {frame}"
     );
 }

@@ -37,20 +37,34 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   data: String }`）；原 `content: Option<String>` 保留——纯文本消息零扰动，
   两字段二选一互斥（文本面读 `content`、多模态面读 `content_parts`，读侧归一器单源）。
 - **协议词汇表扩展（本合约是 173「协议词汇表零新增」红线的显式例外，例外入约）**：
-  `ToolResultRef` 增加 `Image { media_type: String, data: String }` 形态；会话
-  JSONL `version` 由 7 → 8（`CURRENT_SESSION_VERSION` 单源移动，shadow-contract
-  注册 v7→v8 迁移步骤）。base64 进 JSONL（用户定夺 Q2：CC sessionStorage.ts:1950
+  `ToolResultRef` 增加 `Image { kind, media_type, data, text }` 形态（`text` 携带
+  meta 行随图片同载体进历史与 provider 请求，可空）；`UserPrompt` 事件增加
+  additive 可选 `images` 字段（非空才序列化，纯文本提示零字节扰动）——上传图片
+  的持久化载体（resume 后上传图片原样重放的唯一词汇）。两者含图形态的
+  `min_session_version` 均报 8；会话 JSONL `version` 由 7 → 8
+  （`CURRENT_SESSION_VERSION` 单源移动，shadow-contract 注册 v7→v8 迁移步骤）。
+  base64 进 JSONL（用户定夺 Q2：CC sessionStorage.ts:1950
   与 codex policy.rs:26 两家原样落盘同型；resume 后图片仍可见；文件体积随图片
-  数量线性增长为已接受代价）。
+  数量线性增长为已接受代价）。旧头（<8）文件续写时按头版本降级投影：图片
+  reference → Inline 摘要行、上传图片字段丢弃（155「additive 事件 × append-only ×
+  头版本门」纪律的 v8 延续，防旧读者 Corrupt；新会话文件即 v8 头不受影响）。
 - **provider 适配器映射（按 provider 分治）**：Anthropic 线 tool_result content
   数组携带 `{type:'image', source:{type:'base64', data, media_type}}`（CC 同型，
-  FileReadTool.ts:655-671）。OpenAI 兼容线（红线内 `/chat/completions`）：
-  **tool 角色消息的 content part 只允许 text（OpenAPI schema
-  ChatCompletionRequestToolMessageContentPart oneOf 仅 Text 实证），图片必须拆段
-  映射**——tool 消息携带文本部分，紧随其后插入一条携带 `image_url`（data URL）
-  content parts 的 user 消息（官方 user 消息 image_url part 文档实证）；拆段是
-  适配器层投影，不改 core 消息模型。DeepSeek 线：当前线上 chat 模型无多模态输入
-  （官方模型表），read 图片分支恒报「模型不支持图片输入」，请求体与 181 之前一致。
+  FileReadTool.ts:656-668——CC 的图片 tool_result content 数组**只有 image block
+  不前置空文本块**；Anthropic Messages API 拒绝空 text block，parts 面 tool 消息
+  content 为 None 时不得合成 text:"" 块）。parts 面 user 消息独占一条 user 消息，
+  且**并入相邻 plain user 的合并 run 语义**（把其 blocks 并进 pending run 而非
+  跳过——尾随注入通道 lazy/steer/memory/todo 会紧随上传消息追加 plain user，
+  独立成条即产生相邻 user → roles must alternate 400）。OpenAI 兼容线
+  （红线内 `/chat/completions`）：**tool 角色消息的 content part 只允许 text
+  （OpenAPI schema ChatCompletionRequestToolMessageContentPart oneOf 仅 Text
+  实证），图片必须拆段映射**——tool 消息携带文本部分，紧随其后插入一条携带
+  `image_url`（data URL）content parts 的 user 消息（官方 user 消息 image_url
+  part 文档实证）；拆段是适配器层投影，不改 core 消息模型；投影产物为纯 wire
+  形（内部表示字段 `content_parts` 等不得残留在请求 JSON 上）。DeepSeek 线：
+  当前线上 chat 模型无多模态输入（官方模型表），read 图片分支恒报「模型不支持
+  图片输入」，请求体与 181 之前一致（build_body 原样序列化，纯文本会话逐字节
+  不变；parts 面 ChatMessage 对 deepseek 请求体零可达）。
 - **能力位**：`ProviderCapability` 新增 `input_modalities: Vec<InputModality>`
   （`Text` / `Image`；codex 同型，view_image.rs:92-101）。anthropic 与 openai
   兼容适配器声明含 Image，deepseek 声明仅 Text。core 读能力位（不读厂商名）
@@ -59,14 +73,25 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   （5MB base64 上限 × 3/4，CC apiLimits.ts:22-43）；超限等比缩放（保宽高比），
   仍超则 JPEG 逐级降质 80→60→40→20（CC imageResizer.ts:241-283 同型）；超限不报错，
   静默降质；meta 文本 `[Image: source: <path>, original WxH, displayed at WxH]`
-  附加在工具输出（CC 同型，imageResizer.ts:835-876）。解码/缩放/重编码用 `image`
-  crate（workspace 新增依赖，编码面仅 png/jpeg 输出）。
+  附加在工具输出（CC 同型，imageResizer.ts:835-876）。**media_type 单源判定**：
+  按实际编码产物定（JPEG 源未触发降质时重编码产物即 JPEG → 报 `image/jpeg`；
+  quality_note 空 ≠ png），wire/JSONL 声明与字节实际格式一致。**编码错误显式化**：
+  `encode`/`encode_jpeg` 检查 Result，编码失败走「非有效图片」错误面，禁止 `let _ =`
+  吞掉后产出空字节或误导性帽错误。解码/缩放/重编码用 `image`
+  crate（workspace 新增依赖，编码面仅 png/jpeg 输出）。**三级防线分工**：读取帽
+  （元数据层先拒超 64MiB 的文件，防巨型文件整读进内存；3.75MB 线帽之上、降质阶梯
+  之上——阶梯的输入正是超线帽的源文件，预检不得设在 3.75MB 否则阶梯失活）→
+  解码帽（image crate 512MiB 分配预算，超限走「非有效图片」错误面）→ 线帽
+  （编码产物 ≤3.75MB，超则等比缩放 + JPEG 阶梯）。
 - **server WS 协议**：`ClientMessage` 新增 `UserInputImage { text: String,
   images: Vec<ImagePart> }`（`ImagePart { media_type, data_base64 }`）。图片进当前
-  回合 user 消息 content parts（与文本同条消息）。server 侧帽：单图 base64 解码后
-  ≤3.75MB、单回合 ≤4 张。非多模态 provider 会话收到图片输入 → 既有 Error 事件
-  词汇表显式报错（零新 Error kind）。`images` 空数组时与 `UserInput{text}` 同型
-  处理（零图片词出现）。
+  回合 user 消息 content parts（与文本同条消息）。server 侧帽：单图 base64
+  解码前先按线长预拒（`data_base64.len()` 直查，防超帽帧先整量解码的瞬时分配）、
+  解码后 ≤3.75MB、单回合 ≤4 张；`media_type` 白名单四值
+  `{image/png, image/jpeg, image/gif, image/webp}`（spec 明文，非白名单值 →
+  拒绝错误帧，任意字符串不得直达 wire/历史/JSONL）。非多模态 provider 会话收到
+  图片输入 → 既有 Error 事件词汇表显式报错（零新 Error kind）。`images` 空数组时
+  与 `UserInput{text}` 同型处理（零图片词出现）。
 - **WebUI 上传控件**：shadow-webui `index.html`/`app.js` 文件选择 + 拖拽落 dropzone
   + 缩略图预览 + 发送时 base64 化走 `UserInputImage` 帧；零构建纪律不破
   （Vanilla JS，无 npm/bundler）。服务端拒绝（超帽/超张数）→ 错误帧回显。
@@ -79,9 +104,14 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - **渲染面**：TUI 时间线 ToolResult 块渲染摘要行（`[image: png 1.2MB → 640KB 缩放]`
   形态；不渲染像素；TUI 只订阅 Event 不决策不变量不变）；server 事件帧同型摘要
   （base64 不进 UI 面）。base64 物理字节在三面（审计 JSON/事件帧/TUI 时间线）
-  均零出现——唯一落盘面是会话 JSONL。
+  均零出现——唯一落盘面是会话 JSONL。**事件帧面投影单源**：WS `ServerFrame`
+  序列化 ToolResult 事件时 reference 为 Image 形态的，`data` 投影为摘要行
+  （`display_text` 单源），base64 不得进帧面（flatten 整量透传为违例形态）。
 - **resume 语义**：resume 后图片消息原样重放（wire v8 形态直读）；v7 旧文件迁移
-  零扰动。
+  零扰动。**上传图片同样原样重放**：上传图片持久化为 UserPrompt 事件 additive
+  `images` 字段，resume 重建臂读取该字段重建 parts 面 user 消息（与
+  reconstruct_tool_result 的 Image 臂同纪律）——resume 重建只丢字节即破坏缓存
+  前缀第一法则，上传面与工具结果面不得不对称。
 
 ## 边界
 
@@ -114,6 +144,14 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - 禁止在会话 JSONL 之外再落任何图片文件副本（单源：JSONL 即唯一落盘面）
 - 门控判定禁止读厂商名（capability 单源纪律，只读 `input_modalities`）
 - 禁止新增协议 Error kind 词汇（181 新增错误形态全部走既有 Error 词汇表）
+- 禁止 base64 进 WS 事件帧面（ServerFrame 序列化必须投影 Image reference 为
+  摘要行，渲染面决策条的单源延伸）
+- 禁止 Anthropic 线合成空 text content block（tool_result 与 user 面均然，
+  Messages API 拒绝空文本块；parts 面 content None 时零合成）
+- 禁止 openai 投影产物携带内部表示字段（content_parts 等非 schema 字段不得
+  残留在请求 JSON 上）
+- 禁止 subagent/子上下文漏复制 accepts_images（子代理图片门控与父会话同源，
+  clone_from 字段清单必须含该位）
 
 ## 完成条件
 
@@ -127,7 +165,8 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   假设 多模态模型（能力位含 Image）会话中存在 png 文件
   当 read 该 png
   那么 工具输出含 image content part（base64 与 media_type）与 meta 文本行
-  并且 provider 请求中该 tool 结果消息携带 image content part
+  并且 provider 请求中该 tool 结果消息携带 image content part 与 meta 文本
+  并且 图片 tool 消息经完整回合后消息面 meta 行非空（模型可见来源与尺寸）
 
 场景: read 图片尺寸超帽等比缩放并附 meta 行
   测试:
@@ -147,6 +186,24 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 read 该 png
   那么 输出 part 为 JPEG 重编码且输出字节不超 3.75MB
   并且 降质后仍不超帽时不报错
+
+场景: JPEG 源未降质时 media_type 与字节格式一致
+  测试:
+    过滤: test_read_image_jpeg_source_reports_jpeg_media_type
+    层级: 单元
+  假设 存在小于 3.75MB 的 jpg 文件（走源格式重编码路径）
+  当 read 该 jpg
+  那么 输出 part 的 media_type 为 image/jpeg（quality_note 空 ≠ png）
+  并且 wire 声明与 base64 解码后的实际字节格式一致
+
+场景: 图片读取入口前置读取帽
+  测试:
+    过滤: test_read_image_preflight_byte_cap
+    层级: 单元
+  假设 存在原始字节超 64MiB 读取帽的图片扩展名文件
+  当 read 该文件
+  那么 元数据层先拒（错误面显式），零整读进内存
+  并且 超线帽但未超读取帽的文件仍走降质阶梯（阶梯不失活）
 
 场景: 非多模态模型读图显式报错（critical）
   标签: critical
@@ -210,6 +267,34 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 产出审计记录、事件帧、TUI 时间线文本三面
   那么 三面输出均不含任何 base64 图片字节片段（审计红线）
   并且 审计记录图片仅以 {media_type, byte_len} 表达
+  并且 断言遍历含图片回合的全部事件（非空集合，防 last_events 空真）
+
+场景: WS 事件帧对图片 reference 投影摘要零 base64
+  测试:
+    过滤: test_audit_and_event_frames_image_bytes_absent
+    层级: 单元
+  假设 ToolResult 事件的 reference 为 Image 形态
+  当 ServerFrame 序列化该事件
+  那么 帧内 reference.data 为摘要行（display_text 单源）而非 base64
+  并且 帧序列化产物零 base64 图片字节
+
+场景: 上传图片持久化且 resume 后原样重放
+  测试:
+    过滤: test_uploaded_images_persist_and_resume_replays_parts
+    层级: 单元
+  假设 vision 会话经 submit_prompt_with_images 提交文本加一张 png
+  当 回合落盘后 resume 该会话并推进回合
+  那么 UserPrompt 事件携带 additive images 字段（media_type 与 base64 原样）
+  并且 resume 重建的 user 消息为 parts 面且图片字节与提交时一致
+
+场景: 旧头文件续写图片事件按头版本降级
+  测试:
+    过滤: test_image_events_downgrade_to_old_header
+    层级: 单元
+  假设 会话文件头版本 <8 且本批事件含图片 reference 或上传 images
+  当 append_batch 写入该文件
+  那么 图片 reference 降级为 Inline 摘要行、上传 images 字段丢弃
+  并且 写入行均为该头版本词汇（旧读者零 Corrupt）
 
 ### Rule: provider-mapping — 适配器 wire 映射
 
@@ -227,6 +312,14 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 纯文本会话（无任何图片消息）build_body
   那么 请求体与 181 之前形态逐字节一致
 
+场景: WS 事件帧投影与 TUI 摘要同源
+  测试:
+    过滤: test_app_js_mime_check_is_regex_test_call_form
+    层级: 单元
+  当 app.js 渲染附件条或转录文本
+  那么 文件名等外部字符串只经 textContent/createTextNode 进 DOM（零 innerHTML 拼接）
+  并且 MIME 检查为 regex.test 调用形态（零正则对象直接调用语法）
+
 场景: openai 兼容线 tool 文本加紧随 user image_url 拆段映射
   测试:
     过滤: test_openai_tool_image_splits_to_user_message
@@ -234,6 +327,16 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 含图片 tool 结果消息 build_body
   那么 wire 为 tool 消息（仅 text part）加紧随 user 消息（image_url data URL part）
   并且 tool 消息自身零 image 词汇
+  并且 parts 消息的请求 JSON 零内部表示字段（content_parts 不残留）
+
+场景: openai 兼容线相邻 user 不因 parts 面产生
+  测试:
+    过滤: test_anthropic_parts_user_joins_pending_run
+    层级: 单元
+  假设 含图片 tool 结果的 anthropic build_body
+  当 parts 面 tool 消息携带文本与图片
+  那么 该 tool_result content 数组为 [text(非空 meta), image]（零空 text 块）
+  并且 紧随的 plain user 尾随注入与 parts user 并入同一条 user 消息（零相邻 user）
 
 场景: deepseek 线请求体与 181 前一致
   测试:
@@ -249,10 +352,11 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   测试:
     过滤: test_ws_user_input_image_full_chain
     层级: 单元
-  假设 serve 模式多模态会话
+  假设 serve 模式多模态会话（夹具 with_accepts_images(true) 装配）
   当 WS 客户端发 UserInputImage（文本加一张 png base64）
   那么 当前回合 user 消息携带 image part 进入 provider 请求
   并且 事件帧序列含摘要行且 base64 零出现
+  并且 被接受上传的真实回合被断言（非门控拒绝路径）
 
 场景: server 侧尺寸与张数帽拒绝
   测试:
@@ -261,6 +365,20 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   当 单图解码后超 3.75MB 或单回合超 4 张的 UserInputImage 帧
   那么 返回既有 Error 词汇表的错误帧、被拒图片零进入消息历史
   并且 无新增 Error kind 词汇
+
+场景: server 侧 media_type 白名单拒绝
+  测试:
+    过滤: test_ws_user_input_image_media_type_whitelist
+    层级: 单元
+  当 media_type 不属 {image/png, image/jpeg, image/gif, image/webp} 的上传帧
+  那么 返回错误帧、该帧零进入消息历史与 JSONL
+
+场景: 上传面解码前线长预拒
+  测试:
+    过滤: test_ws_user_input_image_preflight_length_reject
+    层级: 单元
+  当 data_base64 线长超过解码后帽对应线长上界的上传帧
+  那么 解码前即拒绝（零整量解码分配）、返回错误帧
 
 场景: UserInputImage 空图片数组退化为纯文本
   测试:
@@ -278,6 +396,8 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   假设 消息历史含一条图片消息（base64 N 字节）
   当 估算 ctx 用量
   那么 估算值计入图片字节且与文本同用 CJK 加权口径单源
+  并且 keep_region 的边界成本与触发估算同口径（图片字节计入消息成本，
+  防 keep 区按摘要行近零成本保留巨型图片消息）
 
 场景: 历史内图片消息不可变
   测试:
@@ -304,5 +424,5 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - 图片 OCR/本地模型处理（红线：禁本地模型）
 
 <!-- lint-ack: bdd-implementation-detail-step — 三处触发词（read/推进回合/build_body）是行为级 API 步骤而非 UI 程序步骤，属启发词误报 -->
-<!-- lint-ack: decision-coverage — WebUI 上传控件为零构建静态资产（Vanilla JS），无 Rust 测试面；其行为由 server-upload Rule 三场景在 WS 协议层覆盖 -->
+<!-- lint-ack: decision-coverage — WebUI 上传控件为零构建静态资产（Vanilla JS），无 Rust 测试面；其行为由 server-upload Rule 场景在 WS 协议层覆盖，DOM 安全面由 test_app_js_mime_check_is_regex_test_call_form 结构断言钉住 -->
 <!-- lint-ack: external-io-error-strength — 解码失败/超帽/拒绝面各有错误场景覆盖 -->

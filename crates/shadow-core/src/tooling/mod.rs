@@ -495,12 +495,26 @@ async fn read_file_cancellable(path: &Path) -> std::io::Result<String> {
 
 /// Raw-byte read for the image branch (contract 181): regular files read on
 /// the blocking pool; non-regular files are rejected outright (an image is
-/// never a FIFO, and the byte pipeline cannot sanitize special files).
+/// never a FIFO, and the byte pipeline cannot sanitize special files). The
+/// pre-flight size cap rejects an over-cap file from its METADATA before any
+/// read (contract 181 revision: a giant file must never be read fully into
+/// memory just to be downscaled afterwards).
 async fn read_bytes_cancellable(path: &Path) -> std::io::Result<Vec<u8>> {
-    if !std::fs::metadata(path)?.file_type().is_file() {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
+        ));
+    }
+    if metadata.len() > image::MAX_SOURCE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds the {}-byte image read cap ({} bytes); downscale the file first",
+                image::MAX_SOURCE_FILE_BYTES,
+                metadata.len()
+            ),
         ));
     }
     let path = path.to_path_buf();
@@ -519,7 +533,10 @@ impl Tool for ReadTool {
         DEF.get_or_init(|| {
             def(
                 "read",
-                "Read the full contents of a file.",
+                "Read the full contents of a file. Image files (png, jpg, jpeg, \
+                 gif, webp) return the image itself as a visual block alongside a \
+                 meta line; this requires a multimodal model and fails on \
+                 text-only providers.",
                 serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
                 true,
                 true,
@@ -4197,6 +4214,63 @@ mod tests {
         assert!(
             message.contains("not a valid image"),
             "classified magic-bytes message: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_jpeg_source_reports_jpeg_media_type() {
+        // Contract 181 revision: the declared media type matches the ACTUAL
+        // encoded bytes — a JPEG source under the byte cap re-encodes through
+        // its own codec and reports image/jpeg (the empty quality note must
+        // not be read as png).
+        let (dir, _guard) = temp_dir();
+        let img = image::DynamicImage::new_rgb8(16, 16);
+        let file = dir.join("photo.jpg");
+        img.save_with_format(&file, image::ImageFormat::Jpeg)
+            .expect("jpeg encodes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let out = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect("small jpeg read succeeds without the ladder");
+        let parts = out.parts.as_ref().expect("parts face present");
+        let image_part = parts
+            .iter()
+            .find_map(|p| p.as_image())
+            .expect("image part present");
+        assert_eq!(
+            image_part.0, "image/jpeg",
+            "media type matches the actual bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_image_preflight_byte_cap() {
+        // Contract 181 revision: an over-cap image file is rejected from its
+        // METADATA before any read — the file body never enters memory. The
+        // read cap (64MiB) sits far above the wire cap so the downgrade
+        // ladder stays live for mid-size oversize sources.
+        let (dir, _guard) = temp_dir();
+        let file = dir.join("huge.png");
+        let oversized = vec![0xFFu8; crate::tooling::image::MAX_SOURCE_FILE_BYTES as usize + 1];
+        std::fs::write(&file, &oversized).expect("oversize file writes");
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_accepts_images(true);
+        let read = registry.get("read").expect("read registered");
+        let error = read
+            .run(&ctx, serde_json::json!({ "path": file.to_string_lossy() }))
+            .await
+            .expect_err("over-cap file rejected up front");
+        let ToolError::Execution { message, .. } = &error else {
+            panic!("execution error expected: {error:?}");
+        };
+        assert!(
+            message.contains("image read cap"),
+            "pre-flight cap message: {message}"
         );
     }
 

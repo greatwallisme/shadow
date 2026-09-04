@@ -952,15 +952,21 @@ fn flush_user_run(mapped: &mut Vec<Value>, pending: &mut Vec<Value>) {
 /// Projects one tool result's content onto the wire (contract 181): the
 /// plain-text face stays the string form — byte-identical to pre-181
 /// requests — while the parts face appends an Anthropic base64 image source
-/// block after each text segment (CC parity, FileReadTool.ts:655-671).
+/// block after each text segment (CC parity, FileReadTool.ts:656-668: the
+/// image tool_result content carries the image block, never an empty text
+/// block — the Messages API rejects empty text blocks).
 fn tool_result_content(message: &crate::provider::ChatMessage) -> Value {
     match &message.content_parts {
         None => json!(message.content.clone().unwrap_or_default()),
         Some(parts) => {
-            let mut content: Vec<Value> = vec![json!({
-                "type": "text",
-                "text": message.content.clone().unwrap_or_default(),
-            })];
+            let mut content: Vec<Value> = Vec::new();
+            let plain = message.content.clone().unwrap_or_default();
+            if !plain.is_empty() {
+                content.push(json!({
+                    "type": "text",
+                    "text": plain,
+                }));
+            }
             for part in parts {
                 match part {
                     crate::provider::ContentPart::Text { text } => {
@@ -1032,23 +1038,29 @@ fn map_messages<'a>(
         // other role ends (and flushes) the run below.
         if message.role == "user" && message.tool_calls.is_none() {
             // Contract 181: a parts-face user message (an uploaded image plus
-            // text) is its own user message — it cannot join the plain-text
-            // merge run because its blocks are not all text.
+            // text) JOINS the pending user run with its full block list —
+            // emitting it as its own message would leave a following
+            // tail-injected plain user (lazy / steer / memory / task-list
+            // reminder)
+            // adjacent, and the Messages API requires role alternation.
             if let Some(parts) = &message.content_parts {
-                flush_user_run(&mut mapped, &mut pending_user_texts);
-                let blocks = parts
-                    .iter()
-                    .map(|part| match part {
+                for part in parts {
+                    match part {
                         crate::provider::ContentPart::Text { text } => {
-                            json!({ "type": "text", "text": text })
+                            pending_user_texts.push(json!({ "type": "text", "text": text }));
                         }
-                        crate::provider::ContentPart::Image { media_type, data } => json!({
-                            "type": "image",
-                            "source": { "type": "base64", "media_type": media_type, "data": data },
-                        }),
-                    })
-                    .collect::<Vec<_>>();
-                mapped.push(json!({ "role": "user", "content": blocks }));
+                        crate::provider::ContentPart::Image { media_type, data } => {
+                            pending_user_texts.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                },
+                            }));
+                        }
+                    }
+                }
                 continue;
             }
             pending_user_texts.push(json!({

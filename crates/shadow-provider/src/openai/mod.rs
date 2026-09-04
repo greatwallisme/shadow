@@ -442,8 +442,15 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
                 .iter()
                 .any(|p| matches!(p, crate::provider::ContentPart::Image { .. }))
         });
-        // Serialize the message itself.
+        // Serialize the message itself, then strip the internal-representation
+        // field: `content_parts` is the core model's carrier, not Chat
+        // Completions schema — a parts message projects its wire content
+        // below, and the residue must not ride the request (contract 181
+        // revision: zero internal fields on the wire).
         let mut value = serde_json::to_value(message).unwrap_or_else(|_| json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.remove("content_parts");
+        }
         if message.role == "tool" && has_parts {
             // The tool face: content parts reduce to their joined text —
             // the tool message itself NEVER carries an image.
@@ -1108,5 +1115,58 @@ mod tests {
         let plain_projected = super::project_messages(std::slice::from_ref(&plain));
         // A plain message keeps its string-content serialization face.
         assert_eq!(plain_projected[0]["content"], serde_json::json!("plain"));
+    }
+
+    #[test]
+    fn test_openai_projection_strips_internal_parts_field() {
+        // Contract 181 revision: `content_parts` is the core model's
+        // internal carrier, not Chat Completions schema — the projection
+        // removes it from every parts message, so a strict endpoint never
+        // sees an unknown field.
+        let request = ChatRequest {
+            model: "gpt-5".to_owned(),
+            messages: vec![ChatMessage::tool_result_parts(
+                "call-i",
+                vec![
+                    crate::provider::ContentPart::Text {
+                        text: "[Image: logo.png]".to_owned(),
+                    },
+                    crate::provider::ContentPart::Image {
+                        media_type: "image/png".to_owned(),
+                        data: "aGVsbG8=".to_owned(),
+                    },
+                ],
+            )],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let projected = super::project_messages(&request.messages);
+        let serialized = serde_json::to_string(&projected).unwrap_or_default();
+        assert!(
+            !serialized.contains("content_parts"),
+            "the internal field never reaches the wire: {serialized}"
+        );
+        // A parts USER message gets the same strip.
+        let user_parts = ChatRequest {
+            model: "gpt-5".to_owned(),
+            messages: vec![ChatMessage::user_parts(vec![
+                crate::provider::ContentPart::Image {
+                    media_type: "image/png".to_owned(),
+                    data: "aGVsbG8=".to_owned(),
+                },
+            ])],
+            tools: None,
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        };
+        let projected_user = super::project_messages(&user_parts.messages);
+        let user_serialized = serde_json::to_string(&projected_user).unwrap_or_default();
+        assert!(
+            !user_serialized.contains("content_parts"),
+            "the internal field never reaches the wire: {user_serialized}"
+        );
     }
 }

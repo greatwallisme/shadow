@@ -593,11 +593,22 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             continue;
         }
         // The read-side normalizer covers the parts face (contract 181): a
-        // parts message compacts on its joined text — its image bytes have
-        // already been metered at the tool boundary, and history is
-        // immutable, so truncation of an image message degrades to its text.
+        // parts message compacts on its joined text. The image bytes count
+        // toward the message's cost at the SAME metering the trigger
+        // estimation uses (contract 181 revision) — metering the keep
+        // region on the summary text alone would let a multi-megabyte image
+        // message occupy the region at near-zero cost, and the rebuilt
+        // conversation would blow past the keep budget against the very
+        // provider limit the estimate exists to guard.
         let text = message.content_text();
-        let cost = estimate_tokens(&text);
+        let mut cost = estimate_tokens(&text);
+        if let Some(parts) = message.content_parts.as_ref() {
+            for part in parts {
+                if let Some((_, data)) = part.as_image() {
+                    cost += estimate_tokens(data);
+                }
+            }
+        }
         let kept = if cost > budget_left {
             // The boundary message carries only its remaining-budget prefix.
             let fitted = truncate_tokens(&text, budget_left);
@@ -917,12 +928,8 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
             // Under-estimating here would delay compaction past the
             // provider's context limit — the exact failure the metadata
             // accounting above exists to prevent.
-            if let Some(parts) = message.content_parts.as_ref() {
-                for part in parts {
-                    if let Some((_, data)) = part.as_image() {
-                        tokens += estimate_tokens(data);
-                    }
-                }
+            for (_, data) in message.image_parts() {
+                tokens += estimate_tokens(data);
             }
             if let Some(id) = message.tool_call_id.as_deref() {
                 tokens += estimate_tokens(id);

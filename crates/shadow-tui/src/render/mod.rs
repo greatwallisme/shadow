@@ -1476,7 +1476,18 @@ impl Model {
                 ref tool,
                 ref reason,
             } => self.apply_permission_denied(permission_kind, tool, reason),
-            EventKind::UserPrompt { text } => self.push_user_block(text),
+            EventKind::UserPrompt { text, images } => {
+                // Contract 181: an upload lands as text plus one summary
+                // notice per image (the timeline never renders pixels).
+                self.push_user_block(text);
+                for image in images {
+                    self.push_notice(Notice::info(format!(
+                        "[image {} {} bytes]",
+                        image.media_type,
+                        image.data_base64.len()
+                    )));
+                }
+            }
             EventKind::BashExec {
                 command,
                 output,
@@ -2088,6 +2099,7 @@ fn preview_scene_user() -> Model {
         turn_id: "preview".to_owned(),
         kind: EventKind::UserPrompt {
             text: "检查仓库状态".to_owned(),
+            images: Vec::new(),
         },
     });
     model

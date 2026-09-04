@@ -2363,11 +2363,20 @@ fn test_anthropic_tool_result_image_block() {
     );
     let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());
     let serialized = serde_json::to_string(&body).expect("serializes");
-    assert!(
-        serialized.contains(r#"{"source":{"data":"aGVsbG8=","media_type":"image/png","type":"base64"},"type":"image"}"#)
-            || serialized.contains(r#""type":"image""#) && serialized.contains("aGVsbG8="),
-        "an image source block is present: {serialized}"
+    // Structural assertion (contract 181 revision): the wire shape is
+    // pinned through the mapped content blocks, not through an OR of
+    // substring hits — a shape regression (image block without its source
+    // wrapper, wrong nesting) must fail this test.
+    let tool_result = &body["messages"][0]["content"][0]["content"];
+    assert_eq!(
+        tool_result[0]["type"], "text",
+        "the meta text block leads the tool_result content"
     );
+    assert_eq!(tool_result[0]["text"], "[Image: source: logo.png, 8x8]");
+    assert_eq!(tool_result[1]["type"], "image", "the image block follows");
+    assert_eq!(tool_result[1]["source"]["type"], "base64");
+    assert_eq!(tool_result[1]["source"]["media_type"], "image/png");
+    assert_eq!(tool_result[1]["source"]["data"], "aGVsbG8=");
     assert!(
         !serialized.contains("content_parts"),
         "the core field name never leaks to the wire: {serialized}"
@@ -2395,4 +2404,64 @@ fn test_anthropic_plain_text_session_bytes_unchanged() {
         !serialized.contains("content_parts"),
         "the parts field never serializes on the plain face: {serialized}"
     );
+}
+
+#[test]
+fn test_anthropic_parts_user_joins_pending_run() {
+    // Contract 181 revision: a parts-face user message (an uploaded image)
+    // JOINS the pending plain-user merge run. A following tail-injected
+    // plain user (lazy / steer / memory / task-list reminder) must merge
+    // into the SAME user message — two adjacent user messages violate the
+    // Messages API's roles-must-alternate rule.
+    let provider = provider();
+    let parts_user = ChatMessage::user_parts(vec![
+        crate::provider::ContentPart::Text {
+            text: "what is this".to_owned(),
+        },
+        crate::provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        },
+    ]);
+    let plain_follow = ChatMessage::text("user", "<system-reminder>tail</system-reminder>");
+    let body = provider.build_body(
+        &request(vec![parts_user, plain_follow]),
+        CacheControlOptions::default(),
+    );
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(
+        messages.len(),
+        1,
+        "the parts user and the tail user merge into ONE user message: {messages:?}"
+    );
+    assert_eq!(messages[0]["role"], "user");
+    let content = messages[0]["content"].as_array().expect("blocks");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "what is this");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[2]["type"], "text");
+    assert_eq!(
+        content[2]["text"],
+        "<system-reminder>tail</system-reminder>"
+    );
+}
+
+#[test]
+fn test_anthropic_image_tool_result_has_no_empty_text_block() {
+    // Contract 181 revision: the Messages API rejects empty text blocks — a
+    // parts-face tool message whose plain content is None must NOT synthesize
+    // a text:"" block (CC parity: the image tool_result carries the image
+    // block, nothing else, when there is no text).
+    let provider = provider();
+    let message = ChatMessage::tool_result_parts(
+        "call-i",
+        vec![crate::provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        }],
+    );
+    let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());
+    let content = &body["messages"][0]["content"][0]["content"];
+    assert_eq!(content.as_array().expect("blocks").len(), 1);
+    assert_eq!(content[0]["type"], "image");
 }

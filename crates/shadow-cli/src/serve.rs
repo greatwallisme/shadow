@@ -126,6 +126,8 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     shadow_config::resolve_tool_limits(config.as_ref())?;
     // `no_approve = false` is fixed for serve (see module docs): a remote
     // client never rides the operator's terminal trust override.
+    let accepts_images =
+        crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
     let context = crate::run::gated_context(
         cwd.clone(),
         false,
@@ -134,7 +136,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         sandbox,
         config.as_ref(),
         web_search,
-        crate::run::accepts_images(provider.capability()),
+        accepts_images,
     );
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;

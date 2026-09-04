@@ -31,7 +31,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use shadow_protocol::Event;
+use shadow_protocol::{Event, EventKind};
 use shadow_webui::WebAssets;
 
 use crate::auth::{TokenAuth, token_from_query};
@@ -207,6 +207,10 @@ const UPLOAD_MAX_BYTES: usize = 3_750_000;
 /// Images per submission cap (contract 181: four, one under the API
 /// five-image request cap).
 const UPLOAD_MAX_COUNT: usize = 4;
+/// The media-type whitelist (contract 181): the four IANA types the Anthropic
+/// and OpenAI image blocks both accept. Anything else is rejected before it
+/// can reach the wire, the message history, or the session JSONL.
+const UPLOAD_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 /// Decodes one uploaded image and enforces the caps. `Err` carries the
 /// operator-facing reason.
 fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String> {
@@ -218,6 +222,28 @@ fn validate_upload(images: &[ImagePart]) -> Result<Vec<(String, String)>, String
     }
     let mut decoded_images = Vec::with_capacity(images.len());
     for (index, image) in images.iter().enumerate() {
+        // Contract 181 revision: the media type is whitelisted — an
+        // arbitrary string must never ride into the providers' image blocks
+        // (an attacker-supplied type reaches the wire verbatim otherwise).
+        if !UPLOAD_MEDIA_TYPES.contains(&image.media_type.as_str()) {
+            return Err(format!(
+                "image #{index}: unsupported media type `{}` (allowed: png, jpeg, gif, webp)",
+                image.media_type
+            ));
+        }
+        // Pre-flight length rejection BEFORE any decode: a base64 payload
+        // larger than the cap can possibly produce is refused without the
+        // transient allocation of decoding it (contract 181 revision —
+        // decode-then-check let a 60 MB frame allocate ~45 MB just to be
+        // rejected). 4/3 is the exact base64 expansion factor.
+        let max_base64_len = UPLOAD_MAX_BYTES.div_ceil(3) * 4;
+        if image.data_base64.len() > max_base64_len {
+            return Err(format!(
+                "image #{index} exceeds the size limit (payload {} base64 bytes, \
+                 at most {max_base64_len} allowed)",
+                image.data_base64.len()
+            ));
+        }
         let raw = base64::engine::general_purpose::STANDARD
             .decode(&image.data_base64)
             .map_err(|e| format!("image #{index}: invalid base64: {e}"))?;
@@ -359,9 +385,26 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
 
 /// Renumbers one turn event's `seq` onto the session-wide counter (contract
 /// 123): the wire frame order is the session order, the loop-internal seq
-/// numbering never leaks onto the transport.
+/// numbering never leaks onto the transport. An image tool result projects
+/// its base64 payload DOWN to the summary line and an upload's image
+/// carrier is stripped from the frame at this boundary (contract 181
+/// revision: the frame face renders summaries, the raw bytes stay on the
+/// session JSONL face — the single on-disk image face).
 fn renumber(mut event: Event, state: &ServeState) -> Event {
     event.seq = state.next_seq();
+    match &mut event.kind {
+        EventKind::ToolResult {
+            reference: reference @ shadow_protocol::ToolResultRef::Image { .. },
+            ..
+        } => {
+            let summary = reference.display_text();
+            *reference = shadow_protocol::ToolResultRef::Inline(summary);
+        }
+        EventKind::UserPrompt { images, .. } if !images.is_empty() => {
+            images.clear();
+        }
+        _ => {}
+    }
     event
 }
 

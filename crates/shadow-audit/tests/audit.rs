@@ -50,6 +50,7 @@ fn test_audit_export() {
             1,
             EventKind::UserPrompt {
                 text: "hello".to_owned(),
+                images: Vec::new(),
             },
         ),
         event(
@@ -263,7 +264,10 @@ fn test_audit_rollout_projection_same_set() {
             tool: "bash".into(),
             reason: "no".into(),
         },
-        EventKind::UserPrompt { text: "hi".into() },
+        EventKind::UserPrompt {
+            text: "hi".into(),
+            images: Vec::new(),
+        },
         EventKind::Error {
             kind: "provider".into(),
             message: "boom".into(),
@@ -695,6 +699,7 @@ fn test_export_bytes_newline_terminated() {
         1,
         EventKind::UserPrompt {
             text: "q".to_owned(),
+            images: Vec::new(),
         },
     )];
     let bytes = AuditLog::export_bytes(&events).expect("export bytes");

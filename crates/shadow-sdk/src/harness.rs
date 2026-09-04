@@ -476,6 +476,7 @@ mod tests {
                 context_window: 500_000,
                 max_output_tokens: Some(4_096),
                 turn_timeout: Some(std::time::Duration::from_secs(1)),
+                accepts_images: false,
             },
         );
         assert_eq!(harness.agent.context_window(), 500_000);
@@ -532,6 +533,7 @@ mod tests {
                 context_window: 128_000,
                 max_output_tokens: None,
                 turn_timeout: None,
+                accepts_images: false,
             },
         );
         let prompt = harness.system_prompt().expect("baseline composed");

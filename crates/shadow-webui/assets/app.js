@@ -136,7 +136,7 @@
         appendEvent("notice", "at most " + MAX_IMAGES + " images per message");
         return;
       }
-      if (!/^image\//(file.type || "")) {
+      if (!/^image\//.test(file.type || "")) {
         appendEvent("notice", file.name + ": not an image");
         return;
       }

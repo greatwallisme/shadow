@@ -325,12 +325,23 @@ fn finish_outcome(
             if let Some(parts) = &output.parts
                 && parts.iter().any(|part| part.as_image().is_some())
             {
+                // The Text segments (the meta line) ride the SAME Image
+                // reference (contract 181 revision): the model sees source
+                // path and dimensions in the tool message, and the meta text
+                // persists beside the bytes. Kept verbatim, never joined
+                // away.
+                let meta = parts
+                    .iter()
+                    .filter_map(shadow_provider::ContentPart::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let image = parts.iter().find_map(|part| match part {
                     shadow_provider::ContentPart::Image { media_type, data } => {
                         Some(ToolResultRef::Image {
                             kind: shadow_protocol::ImageRefKind::Image,
                             media_type: media_type.clone(),
                             data: data.clone(),
+                            text: meta.clone(),
                         })
                     }
                     shadow_provider::ContentPart::Text { .. } => None,

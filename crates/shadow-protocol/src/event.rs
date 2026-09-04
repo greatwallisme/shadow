@@ -105,7 +105,18 @@ pub enum EventKind {
         reason: String,
     },
     /// A user message entering the session (audit of "messages").
-    UserPrompt { text: String },
+    /// `images` is the additive carrier of an uploaded image submission
+    /// (contract 181): it holds the verbatim `(media_type, base64)` pairs so
+    /// a resumed session can replay the parts-face user message the provider
+    /// already saw. Absent (and never serialized) for plain-text prompts, so
+    /// every pre-181 line is byte-identical.
+    UserPrompt {
+        text: String,
+        /// Uploaded image payloads (contract 181). Old session files
+        /// without it deserialize empty; the empty form never serializes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<UserImagePart>,
+    },
     /// A steering instruction was injected into the conversation
     /// (contract 044): recorded so a resumed session can reconstruct the
     /// `[system instruction]` message it produced.
@@ -490,6 +501,16 @@ impl EventKind {
     }
 }
 
+/// One uploaded image payload of an [`EventKind::UserPrompt`] (contract 181).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserImagePart {
+    /// IANA media type (`image/png` / `image/jpeg` / `image/gif` /
+    /// `image/webp`).
+    pub media_type: String,
+    /// Raw base64, no `data:` prefix.
+    pub data_base64: String,
+}
+
 /// The `type` discriminator value of [`ToolResultRef::Image`] (contract 181).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -527,6 +548,12 @@ pub enum ToolResultRef {
         media_type: String,
         /// Raw base64 bytes, no `data:` prefix.
         data: String,
+        /// The meta text line (`[Image: source: …]`, contract 181) riding
+        /// the SAME payload into history and every provider request — the
+        /// model sees source path and dimensions without a second lookup.
+        /// Empty on old-session deserialize (additive field).
+        #[serde(default)]
+        text: String,
     },
 }
 
@@ -568,9 +595,18 @@ impl ToolResultRef {
             Self::Inline(text) => text.clone(),
             Self::Spilled { path } => format!("[result spilled to {path}]"),
             Self::Image {
-                media_type, data, ..
+                media_type,
+                data,
+                text,
+                ..
             } => {
-                format!("[image {media_type} {} bytes]", data.len())
+                // The meta line (when present) IS the text face; the byte
+                // summary follows for the redacted summary surfaces.
+                if text.is_empty() {
+                    format!("[image {media_type} {} bytes]", data.len())
+                } else {
+                    format!("{text}\n[image {media_type} {} bytes]", data.len())
+                }
             }
         }
     }
@@ -734,9 +770,71 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
         text: String::new(),
     }
     .min_session_version();
+    // Pass 1 — v8 vocabulary (contract 181): an image tool result becomes
+    // its summary Inline line and an uploaded-images prompt loses the image
+    // carrier when the destination header predates v8 (the bytes stay out of
+    // a file whose schema never defined them — old readers see Corrupt
+    // otherwise). A v8-or-newer header passes through untouched.
+    let merged = if header_version < 8 {
+        merged
+            .into_iter()
+            .map(|event| {
+                let Event {
+                    seq,
+                    ts,
+                    turn_id,
+                    kind,
+                } = event;
+                let kind = match kind {
+                    EventKind::ToolResult {
+                        call_id,
+                        ok,
+                        tool_name,
+                        budget_kind,
+                        reference:
+                            ToolResultRef::Image {
+                                media_type,
+                                data,
+                                text,
+                                ..
+                            },
+                    } => EventKind::ToolResult {
+                        call_id,
+                        ok,
+                        tool_name,
+                        budget_kind,
+                        reference: ToolResultRef::Inline(
+                            ToolResultRef::Image {
+                                kind: ImageRefKind::Image,
+                                media_type,
+                                data,
+                                text,
+                            }
+                            .display_text(),
+                        ),
+                    },
+                    EventKind::UserPrompt { text, .. } => EventKind::UserPrompt {
+                        text,
+                        images: Vec::new(),
+                    },
+                    other => other,
+                };
+                Event {
+                    seq,
+                    ts,
+                    turn_id,
+                    kind,
+                }
+            })
+            .collect()
+    } else {
+        merged
+    };
     if header_version >= whole_block_version {
         return merged;
     }
+    // Pass 2 — pre-v6 headers additionally downgrade the whole-block kinds
+    // to their delta forms (contract 155 discipline, unchanged).
     merged
         .into_iter()
         .map(|event| {
@@ -792,6 +890,7 @@ mod tests {
             kind: ImageRefKind::Image,
             media_type: "image/png".to_owned(),
             data: "aGVsbG8=".to_owned(),
+            text: String::new(),
         };
         let json = serde_json::to_string(&image).unwrap_or_default();
         assert!(
@@ -1052,6 +1151,7 @@ mod tests {
                 2,
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
+                    images: Vec::new(),
                 },
             ),
         ];
@@ -1296,6 +1396,7 @@ mod tests {
                     kind: ImageRefKind::Image,
                     media_type: "image/png".to_owned(),
                     data: String::new(),
+                    text: String::new(),
                 },
             }
             .min_session_version(),

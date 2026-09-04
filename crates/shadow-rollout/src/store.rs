@@ -978,11 +978,15 @@ fn redact_event(event: &Event) -> Event {
             tool_name: tool_name.clone(),
             arguments: redact_tool_arguments(arguments),
         },
-        EventKind::UserPrompt { text } => EventKind::UserPrompt {
+        EventKind::UserPrompt { text, images } => EventKind::UserPrompt {
             // A user prompt can embed `api_key = sk-...` shaped text; the same
             // workspace-wide text redaction the audit pipeline applies scrubs
             // it before export (contract 049 — both surfaces sanitize it).
             text: shadow_audit::sanitize_text(text),
+            // The redacted export face (contract 181): the projection IS the
+            // export, so image payloads ride it verbatim like the session
+            // JSONL face (the audit record face is the one that redacts).
+            images: images.clone(),
         },
         EventKind::LazyInstructionInjected { path, content } => {
             EventKind::LazyInstructionInjected {
@@ -1359,6 +1363,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "hi".to_owned(),
+                        images: Vec::new(),
                     },
                 },
             )
@@ -1523,6 +1528,7 @@ mod tests {
             turn_id: "turn-1".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "go".to_owned(),
+                images: Vec::new(),
             },
         };
         let batch: Vec<Event> = vec![prompt, event(2, "b"), usage];
@@ -1653,6 +1659,7 @@ mod tests {
             turn_id: "ext".to_owned(),
             kind: EventKind::UserPrompt {
                 text: "external".to_owned(),
+                images: Vec::new(),
             },
         };
         let mut file = std::fs::OpenOptions::new()
@@ -1789,6 +1796,7 @@ mod tests {
                     turn_id: "t".to_owned(),
                     kind: EventKind::UserPrompt {
                         text: "the api_key=sk-abc123 was rejected".to_owned(),
+                        images: Vec::new(),
                     },
                 },
             )
@@ -2069,6 +2077,7 @@ mod tests {
                 turn_id: "t".to_owned(),
                 kind: EventKind::UserPrompt {
                     text: bearer.to_owned(),
+                    images: Vec::new(),
                 },
             },
             Event {
@@ -2385,6 +2394,75 @@ mod tests {
         assert!(
             write_pos < count_pos && count_pos < sync_pos,
             "the count advances after write_all and before the sync tolerance check — never only after a successful sync"
+        );
+    }
+
+    #[test]
+    fn test_image_events_downgrade_to_old_header() {
+        // Contract 181 revision: a batch carrying v8 image vocabulary
+        // destined for a pre-v8 header file downgrades — the image tool
+        // result lands as its summary Inline line, and the image carrier
+        // never enters a file whose schema cannot express it (old readers
+        // see only vocabulary they defined, never Corrupt).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session reads");
+        let downgraded = raw.replacen(
+            &format!("\"version\":{session_v8}", session_v8 = 8),
+            "\"version\":7",
+            1,
+        );
+        assert_ne!(
+            downgraded, raw,
+            "header version literal found and downgraded"
+        );
+        std::fs::write(&path, downgraded).expect("downgraded header writes");
+        let batch: Vec<Event> = vec![
+            Event {
+                seq: 1,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::ToolResult {
+                    call_id: "call-i".to_owned(),
+                    ok: true,
+                    tool_name: Some("read".to_owned()),
+                    budget_kind: Some("image".to_owned()),
+                    reference: shadow_protocol::ToolResultRef::Image {
+                        kind: shadow_protocol::ImageRefKind::Image,
+                        media_type: "image/png".to_owned(),
+                        data: "aGVsbG8=".to_owned(),
+                        text: "[Image: source: logo.png, 8x8]".to_owned(),
+                    },
+                },
+            },
+            Event {
+                seq: 2,
+                ts: Utc::now(),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::UserPrompt {
+                    text: "what is this".to_owned(),
+                    images: vec![shadow_protocol::UserImagePart {
+                        media_type: "image/png".to_owned(),
+                        data_base64: "aGVsbG8=".to_owned(),
+                    }],
+                },
+            },
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let on_disk = std::fs::read_to_string(&path).expect("file reads");
+        assert!(
+            !on_disk.contains("aGVsbG8="),
+            "no image base64 reaches the pre-v8 file: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("[image image/png"),
+            "the image summary line lands instead: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("data_base64"),
+            "the upload carrier never reaches the pre-v8 file"
         );
     }
 }

@@ -231,6 +231,10 @@ impl SubagentRuntime {
         child_context
             .web_search
             .clone_from(&self.context.web_search);
+        // Contract 181: the image gate is a session capability, not a
+        // parent-only flag — a child whose provider accepts images reads
+        // images under the same gate as the parent loop.
+        child_context.accepts_images = self.context.accepts_images;
         child_context.timeout = self.context.timeout;
         child_context
     }
@@ -841,6 +845,7 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
     let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
     base.permission.clone_from(&context.permission);
     base.sandbox.clone_from(&context.sandbox);
+    base.accepts_images = context.accepts_images;
     base.timeout = context.timeout;
     let runner = cli_runtime_with_boundary_and_specs(
         Arc::clone(&provider),

@@ -75,6 +75,14 @@ pub async fn run(no_approve: bool) -> ExitCode {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }
+    let accepts_images =
+        match crate::run::resolve_accepts_images(provider.capability(), config.as_ref()) {
+            Ok(flag) => flag,
+            Err(e) => {
+                crate::err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,
@@ -83,7 +91,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         sandbox,
         config.as_ref(),
         web_search,
-        crate::run::accepts_images(provider.capability()),
+        accepts_images,
     );
     // Contract-156 registration rides the resolved context (same order as
     // `run` / interactive): web_search enters the table only with a

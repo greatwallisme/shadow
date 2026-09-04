@@ -21,6 +21,13 @@ const MAX_PIXELS_PER_SIDE: u32 = 2000;
 /// 5MB base64 API limit × 3/4, apiLimits.ts:22-29).
 pub(crate) const MAX_RAW_BYTES: usize = 3_750_000;
 
+/// The pre-read cap on the SOURCE file (contract 181 revision, three-tier
+/// defense): files over this are rejected from their metadata before any
+/// read. It sits FAR above the wire cap — the ladder's whole job is inputs
+/// larger than [`MAX_RAW_BYTES`] — but bounds the read so a multi-gigabyte
+/// file never enters memory just to be downscaled.
+pub(crate) const MAX_SOURCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The JPEG re-encode quality ladder (CC parity: imageResizer.ts:241-283).
 const JPEG_QUALITY_LADDER: [u8; 4] = [80, 60, 40, 20];
 
@@ -52,7 +59,10 @@ pub(crate) enum ImageOutcome {
 /// imageResizer.ts:835-876) plus the base64 image part. Oversize inputs are
 /// proportionally downscaled to the pixel cap and, when still over the byte
 /// cap, re-encoded through the JPEG quality ladder — never an error
-/// (contract 181 decision: silent degradation).
+/// (contract 181 decision: silent degradation). The declared media type is
+/// the format of the ACTUAL encoded bytes (contract 181 revision: a JPEG
+/// source re-encoded through its own codec reports `image/jpeg` even when
+/// the quality ladder never ran).
 pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcome {
     let mut decoded = match image::load_from_memory(bytes) {
         Ok(decoded) => decoded,
@@ -73,14 +83,21 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
 
     // First attempt: keep the source format's encoder (gif/webp normalize to
     // png so the bytes stay self-describing for every adapter).
-    let mut quality_note = String::new();
-    let mut encoded = encode(&decoded, format_of(bytes));
+    let first_format = format_of(bytes);
+    let mut media_type = format_media_type(first_format);
+    let mut encoded = match encode(&decoded, first_format) {
+        Ok(bytes) => bytes,
+        Err(reason) => return ImageOutcome::NotAnImage(reason),
+    };
     if encoded.len() > MAX_RAW_BYTES {
         // Byte-cap ladder: re-encode as JPEG through descending qualities.
+        "image/jpeg".clone_into(&mut media_type);
         for quality in JPEG_QUALITY_LADDER {
-            encoded = encode_jpeg(&decoded, quality);
+            encoded = match encode_jpeg(&decoded, quality) {
+                Ok(bytes) => bytes,
+                Err(reason) => return ImageOutcome::NotAnImage(reason),
+            };
             if encoded.len() <= MAX_RAW_BYTES {
-                quality_note = format!("jpeg q{quality}");
                 break;
             }
         }
@@ -92,11 +109,6 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
     }
 
     let (display_w, display_h) = (decoded.width(), decoded.height());
-    let media_type = if quality_note.is_empty() {
-        "image/png".to_owned()
-    } else {
-        "image/jpeg".to_owned()
-    };
     let data = base64::engine::general_purpose::STANDARD.encode(&encoded);
     let meta = if (display_w, display_h) == (original_w, original_h) {
         format!(
@@ -128,15 +140,33 @@ fn format_of(bytes: &[u8]) -> image::ImageFormat {
     }
 }
 
-fn encode(decoded: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
-    let mut out = std::io::Cursor::new(Vec::new());
-    let _ = decoded.write_to(&mut out, format);
-    out.into_inner()
+/// The IANA media type an encoded `format` produces (contract 181 revision:
+/// the declaration must match the actual bytes, so it derives from the SAME
+/// format constant the encoder consumed).
+fn format_media_type(format: image::ImageFormat) -> String {
+    match format {
+        image::ImageFormat::Jpeg => "image/jpeg".to_owned(),
+        _ => "image/png".to_owned(),
+    }
 }
 
-fn encode_jpeg(decoded: &image::DynamicImage, quality: u8) -> Vec<u8> {
+/// An encoder failure is a "not a valid image" outcome, never empty bytes
+/// (contract 181 revision: swallowed encoder errors produced an empty
+/// payload that read as a cap failure — the real cause is surfaced instead).
+fn encode(decoded: &image::DynamicImage, format: image::ImageFormat) -> Result<Vec<u8>, String> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut out, format)
+        .map_err(|e| format!("encode failed: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn encode_jpeg(decoded: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = std::io::Cursor::new(Vec::new());
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-    let _ = decoded.clone().write_with_encoder(encoder);
-    out.into_inner()
+    decoded
+        .clone()
+        .write_with_encoder(encoder)
+        .map_err(|e| format!("jpeg encode failed: {e}"))?;
+    Ok(out.into_inner())
 }

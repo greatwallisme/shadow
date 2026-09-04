@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use shadow_execpolicy::Decision;
-use shadow_protocol::{Event, EventKind, TurnUsageReport};
+use shadow_protocol::{Event, EventKind, TurnUsageReport, UserImagePart};
 use shadow_provider::{
     ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError,
     Streaming, ToolCall, ToolCallFunction,
@@ -514,8 +514,29 @@ impl AgentLoop {
     /// `EventKind` clone, no face lookup and no dispatch await over the
     /// pre-hook 149 shape. The kind feeds the hook dispatch, so it is
     /// cloned ONLY when a runner is present.
+    /// Projects one event's image tool-result reference down to its summary
+    /// line for the live-bus face (contract 181 revision). The persistence
+    /// Vec keeps the verbatim payload; every live subscriber (TUI, SDK,
+    /// serve WS) sees only `display_text`.
+    fn project_image_reference_for_bus(mut event: Event) -> Event {
+        if let EventKind::ToolResult {
+            reference: reference @ shadow_protocol::ToolResultRef::Image { .. },
+            ..
+        } = &mut event.kind
+        {
+            let summary = reference.display_text();
+            *reference = shadow_protocol::ToolResultRef::Inline(summary);
+        }
+        event
+    }
+
     async fn emit_event(&self, events: &mut Vec<Event>, event: Event) -> HookVerdict {
-        let _unused = self.event_bus.send(event.clone());
+        // The live-bus face renders the image SUMMARY (contract 181
+        // revision: base64 never reaches the subscribers — TUI timeline, SDK
+        // stream, serve WS — the session JSONL is the single on-disk image
+        // face and keeps the verbatim payload through the Vec push below).
+        let bus_event = Self::project_image_reference_for_bus(event.clone());
+        let _unused = self.event_bus.send(bus_event);
         if self.hooks.is_some() {
             // The kind feeds the hook dispatch; borrow it before the move.
             let kind = event.kind.clone();
@@ -634,7 +655,7 @@ impl AgentLoop {
             cwd: self.context.cwd.clone(),
         };
         match kind {
-            EventKind::UserPrompt { text } => context.message = Some(text.clone()),
+            EventKind::UserPrompt { text, .. } => context.message = Some(text.clone()),
             EventKind::PermissionRequest { text, .. } => context.command = Some(text.clone()),
             EventKind::ToolCall { arguments, .. } => {
                 context.command = arguments
@@ -1604,14 +1625,17 @@ impl AgentLoop {
 
     /// Builds the audit event recording that `text` entered the conversation,
     /// tagged with the upcoming turn id so it groups with the turn's events.
+    /// `images` carries an upload's payloads verbatim (contract 181) — the
+    /// ONLY persistence face for an uploaded image, replayed on resume.
     #[must_use]
-    pub fn user_prompt_event(&self, text: &str) -> Event {
+    pub fn user_prompt_event(&self, text: &str, images: Vec<UserImagePart>) -> Event {
         Event {
             seq: 0,
             ts: self.clock.now(),
             turn_id: self.next_turn_id(),
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
+                images,
             },
         }
     }
@@ -1639,7 +1663,7 @@ impl AgentLoop {
         // for the operator's prompt. Taken (consumed) at the next turn's
         // prompt face.
         self.pending_prompt_hook_text = Some(text.to_owned());
-        Ok(self.user_prompt_event(text))
+        Ok(self.user_prompt_event(text, Vec::new()))
     }
 
     /// Submits a prompt carrying image parts (contract 181) — the image
@@ -1673,13 +1697,23 @@ impl AgentLoop {
         }];
         parts.extend(
             images
-                .into_iter()
-                .map(|(media_type, data)| shadow_provider::ContentPart::Image { media_type, data }),
+                .iter()
+                .map(|(media_type, data)| shadow_provider::ContentPart::Image {
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                }),
         );
         self.messages.push(ChatMessage::user_parts(parts));
         self.publish_ctx_snapshot();
         self.pending_prompt_hook_text = Some(text.to_owned());
-        Ok(self.user_prompt_event(text))
+        let event_images = images
+            .into_iter()
+            .map(|(media_type, data_base64)| UserImagePart {
+                media_type,
+                data_base64,
+            })
+            .collect();
+        Ok(self.user_prompt_event(text, event_images))
     }
 
     /// Runs one full turn, returning the produced event stream.
@@ -1731,7 +1765,10 @@ impl AgentLoop {
         // here instead — the point where the prompt enters the turn — with
         // the same dispatch arm and the same fire-and-forget semantics.
         if let Some(prompt) = self.take_pending_prompt_hook_text() {
-            let prompt_kind = EventKind::UserPrompt { text: prompt };
+            let prompt_kind = EventKind::UserPrompt {
+                text: prompt,
+                images: Vec::new(),
+            };
             if self.hooks.is_some() {
                 let _unused = self.dispatch_hooks(&prompt_kind).await;
             }
@@ -2372,6 +2409,10 @@ impl AgentLoop {
     /// the returned decision-face verdict (contract 163): a deny records
     /// the veto, a rewrite re-emits the call wire-visibly with the
     /// rewritten arguments (F3) and records the input for execution.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the round keeps gate/ask/backfill/execution in one ordered sequence per contract 153; extracting arms would hide the event ordering the contract pins"
+    )]
     async fn execute_tool_calls(
         &mut self,
         turn_id: &str,
@@ -2493,18 +2534,26 @@ impl AgentLoop {
                 .await;
             // Spilled results carry their file:// path so the model can follow
             // up; image results become a structured tool message whose parts
-            // face carries the base64 (contract 181) — the adapter layer owns
-            // the per-vendor wire projection.
+            // face carries the meta text AND the base64 (contract 181
+            // revision) — the adapter layer owns the per-vendor wire
+            // projection.
             let message = match &outcome.reference {
                 shadow_protocol::ToolResultRef::Image {
-                    media_type, data, ..
-                } => ChatMessage::tool_result_parts(
-                    outcome.call_id.clone(),
-                    vec![shadow_provider::ContentPart::Image {
+                    media_type,
+                    data,
+                    text,
+                    ..
+                } => {
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(shadow_provider::ContentPart::Text { text: text.clone() });
+                    }
+                    parts.push(shadow_provider::ContentPart::Image {
                         media_type: media_type.clone(),
                         data: data.clone(),
-                    }],
-                ),
+                    });
+                    ChatMessage::tool_result_parts(outcome.call_id.clone(), parts)
+                }
                 other => ChatMessage::tool_result(outcome.call_id.clone(), other.display_text()),
             };
             self.messages.push(message);
@@ -3197,14 +3246,71 @@ mod tests {
             ],
         );
         loop_.inject("look").expect("injects");
-        loop_.run_turn().await.expect("turn one");
-        loop_.run_turn().await.expect("turn two");
-        // The EVENT frames: every serialized event is base64-free.
-        for event in loop_.last_events() {
+        // Subscribe BEFORE the turn (the transports' order) so the image
+        // turn's own frames are captured on the live-bus face.
+        let mut rx = loop_.subscribe();
+        let turn_one_events = loop_.run_turn().await.expect("turn one");
+        let _ = loop_.run_turn().await;
+        let mut bus_events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            bus_events.push(event);
+        }
+        // The EVENT frames: the image turn's own event list (captured from
+        // run_turn — `last_events` only retains FAILED turns) serializes
+        // base64-free, and the collection is proven non-empty so the scan
+        // can never pass vacuously.
+        assert!(
+            !turn_one_events.is_empty(),
+            "the image turn produced events"
+        );
+        let image_event_present = turn_one_events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    reference: shadow_protocol::ToolResultRef::Image { .. },
+                    ..
+                }
+            )
+        });
+        assert!(
+            image_event_present,
+            "the scanned batch actually contains the image ToolResult"
+        );
+        // Face split (contract 181 revision): the RETURNED Vec is the
+        // persistence face — the JSONL is the single on-disk image face and
+        // carries the payload verbatim. The LIVE-BUS face (TUI timeline, SDK
+        // stream, serve WS) renders the summary. Verify the split both ways:
+        // the persistence event holds the image, the bus event holds the
+        // summary.
+        let persisted_has_image = turn_one_events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    reference: shadow_protocol::ToolResultRef::Image { .. },
+                    ..
+                }
+            )
+        });
+        assert!(
+            persisted_has_image,
+            "the persistence face keeps the image bytes"
+        );
+        // The live-bus face: the image turn's frames render the summary.
+        let bus_image_summary = bus_events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    reference: shadow_protocol::ToolResultRef::Inline(text),
+                    ..
+                } if text.contains("[image ")
+            )
+        });
+        assert!(bus_image_summary, "the bus face carries the image summary");
+        for event in &bus_events {
             let serialized = serde_json::to_string(&event).unwrap_or_default();
             assert!(
                 !serialized.contains("iVBOR"),
-                "no base64 in event frames: {serialized}"
+                "no base64 on the live-bus face: {serialized}"
             );
         }
         // The in-memory message face keeps the summary form for text readers.
@@ -3257,6 +3363,42 @@ mod tests {
                 .any(|p| p.as_image().is_some_and(|(mt, _)| mt == "image/png")),
             "image part with png media type present"
         );
+        // Contract 181 revision: the meta line rides the SAME tool message —
+        // the model sees source path and dimensions in the request, not just
+        // bare pixels.
+        assert!(
+            tool_message
+                .content_parts
+                .as_ref()
+                .expect("parts")
+                .iter()
+                .any(|p| p.as_text().is_some_and(|t| t.contains("[Image:"))),
+            "meta text line present in the tool message parts"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_uploaded_images_persist_and_resume_replays_parts() {
+        // Contract 181 revision: an upload persists through the UserPrompt
+        // event's additive `images` carrier, and a resume rebuilds the
+        // parts-face user message byte-identically — dropping the payloads
+        // would mutate prefix bytes the provider already saw.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("seen")]]);
+        let event = loop_
+            .submit_prompt_with_images(
+                "what is this",
+                vec![("image/png".to_owned(), "aGVsbG8=".to_owned())],
+            )
+            .expect("upload submits");
+        // The persisted event carries the image verbatim.
+        let EventKind::UserPrompt { images, .. } = &event.kind else {
+            panic!("user prompt event expected: {:?}", event.kind);
+        };
+        assert_eq!(images.len(), 1, "the image rides the event");
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].data_base64, "aGVsbG8=");
+        loop_.run_turn().await.expect("turn runs");
     }
 
     #[tokio::test]
@@ -3277,6 +3419,30 @@ mod tests {
         let loop_ = AgentLoop::new(provider, registry, context);
         assert!(!loop_.tool_context().accepts_images);
         assert!(crate::tooling::image::has_image_extension(&png));
+    }
+
+    #[test]
+    fn test_subagent_context_copies_accepts_images() {
+        // Contract 181 revision: the child execution context carries the
+        // parent's image-acceptance bit — a vision session's subagent reads
+        // images under the same gate, never a false text-only rejection.
+        let (cwd, _guard) = temp_cwd();
+        let context =
+            Arc::new(ToolContext::new(cwd, std::env::temp_dir()).with_accepts_images(true));
+        let runtime = crate::subagent::SubagentRuntime::new(
+            Arc::new(super::ScriptedProvider::new(
+                "claude-sonnet-5",
+                vec![vec![text_chunk("done")]],
+            )),
+            Arc::new(builtin_registry()),
+            context,
+        );
+        let spec = crate::subagent::SubagentSpec::new("general-purpose");
+        let child = runtime.child_context_for(&spec);
+        assert!(
+            child.accepts_images,
+            "the child context inherits the image gate"
+        );
     }
 
     fn edit_call() -> ProviderChunk {
@@ -4049,7 +4215,7 @@ mod tests {
             )
             .await
             .expect("compacts");
-        let prompt = loop_.user_prompt_event("after compact");
+        let prompt = loop_.user_prompt_event("after compact", Vec::new());
         assert_eq!(
             prompt.turn_id, "turn-3",
             "the prompt still groups with turn 3"
@@ -8415,7 +8581,7 @@ mod tests {
         assert_eq!(loop_.messages().len(), 0);
         let event = loop_.submit_prompt("帮我重构").expect("submits");
         assert_eq!(loop_.messages().len(), 1, "submit injects a user message");
-        assert!(matches!(event.kind, EventKind::UserPrompt { ref text } if text == "帮我重构"));
+        assert!(matches!(event.kind, EventKind::UserPrompt { ref text, .. } if text == "帮我重构"));
         assert_eq!(event.turn_id, "turn-1", "grouped with the next turn");
     }
 

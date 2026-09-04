@@ -98,7 +98,9 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             "permission_denied {permission_kind} {tool}: {}",
             sanitize_text(reason)
         ),
-        EventKind::UserPrompt { text } => {
+        EventKind::UserPrompt { text, .. } => {
+            // The `images` carrier is intentionally ignored here (contract
+            // 181 audit red line): the audit face never lands image bytes.
             format!("user_prompt: {}", sanitize_text(text))
         }
         EventKind::LazyInstructionInjected { path, .. } => {
