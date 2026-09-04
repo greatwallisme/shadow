@@ -449,9 +449,17 @@ fn apply_aggregate_budget(
             // outside the orchestrator with no result text) the spill is not
             // metered rather than triggering a disk read.
             ToolResultRef::Spilled { .. } => outcome.result_chars,
-            // An image result meters its base64 payload toward the aggregate
-            // budget: images share the per-turn char economy (contract 181).
-            ToolResultRef::Image { data, .. } => Some(data.len()),
+            // An image result is NOT metered against the aggregate TEXT
+            // budget (contract 181 revision, real-failure driver): the
+            // aggregate limit guards the provider's text economy (~200K
+            // chars ≈ 50K tokens), and metering a 163KB screenshot's base64
+            // (≈217K chars) against it degraded every real image read before
+            // the model ever saw the pixels. CC parity: images price as
+            // vision tokens, isolated from the tool-output text budget. The
+            // image's context pressure is bounded by the wire cap (3.75MB,
+            // tool face) and metered for compaction by the base64-byte
+            // estimate (session face) — both independent of this limit.
+            ToolResultRef::Image { .. } => None,
         };
         if let Some(size) = size {
             total += size;
@@ -1046,6 +1054,80 @@ mod tests {
         assert_eq!(
             spilled_result[0].budget_kind, "spilled",
             "spill is metered as chars, not bytes (300 bytes would trip 150)"
+        );
+    }
+
+    #[test]
+    fn test_image_result_excluded_from_aggregate_budget() {
+        // Contract 181 revision (real-failure driver: a 163KB screenshot's
+        // base64 is ~217K chars and degraded against the 200K aggregate
+        // before the model saw the pixels): an image result is NOT metered
+        // against the aggregate TEXT budget — images price as vision tokens
+        // (CC parity), bounded by the wire cap and metered for compaction
+        // instead.
+        let image = ToolCallOutcome {
+            call_id: "img".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Image {
+                kind: shadow_protocol::ImageRefKind::Image,
+                media_type: "image/png".to_owned(),
+                data: "aGVsbG8=".repeat(30_000), // 240K base64 chars, over any text cap
+                text: "[Image: source: logo.png, 8x8]".to_owned(),
+            },
+            budget_kind: "image".to_owned(),
+            result_chars: None,
+            refused_by_gate: false,
+        };
+        let result = super::apply_aggregate_budget(vec![image], 200_000);
+        assert_eq!(result[0].budget_kind, "image", "the image stays intact");
+        assert!(result[0].ok, "the image is never degraded by the text cap");
+        assert!(
+            matches!(result[0].reference, ToolResultRef::Image { .. }),
+            "the payload survives whole"
+        );
+
+        // The image must not poison the shared ledger for LATER text
+        // results either: a small text result after a huge image stays
+        // inline (images and text are isolated economies).
+        let image = ToolCallOutcome {
+            call_id: "img".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Image {
+                kind: shadow_protocol::ImageRefKind::Image,
+                media_type: "image/png".to_owned(),
+                data: "aGVsbG8=".repeat(30_000),
+                text: String::new(),
+            },
+            budget_kind: "image".to_owned(),
+            result_chars: None,
+            refused_by_gate: false,
+        };
+        let text = ToolCallOutcome {
+            call_id: "txt".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Inline("small".to_owned()),
+            budget_kind: "inline".to_owned(),
+            result_chars: Some(5),
+            refused_by_gate: false,
+        };
+        let result = super::apply_aggregate_budget(vec![image, text], 200_000);
+        assert_eq!(result[1].budget_kind, "inline", "text after a huge image");
+        assert!(result[1].ok, "text is not squeezed out by the image");
+
+        // Plain text results remain under the SAME cap (text semantics
+        // unchanged).
+        let big_text = ToolCallOutcome {
+            call_id: "big".to_owned(),
+            ok: true,
+            reference: ToolResultRef::Inline("x".repeat(250_000)),
+            budget_kind: "inline".to_owned(),
+            result_chars: Some(250_000),
+            refused_by_gate: false,
+        };
+        let result = super::apply_aggregate_budget(vec![big_text], 200_000);
+        assert_eq!(
+            result[0].budget_kind, "aggregate_degraded",
+            "text still respects the aggregate cap"
         );
     }
 

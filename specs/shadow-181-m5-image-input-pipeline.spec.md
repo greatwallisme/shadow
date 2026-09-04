@@ -101,6 +101,16 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - **缓存纪律**：图片 content parts 一经写入消息历史即不可变（005/044 既定纪律延续）；
   缩放降质只发生在进入历史前的工具执行面；历史内图片位于既有缓存断点之后，
   不破坏已建立断点。
+- **预算语义（2026-09-04 用户实图失败定夺：CC 同型，图片不占文本预算）**：图片
+  result **不计入回合聚合文本预算**（`apply_aggregate_budget` 对 Image reference
+  零计费）——聚合预算守的是 provider 上下文窗口的**文本**经济（200K 字符 ≈ 50K
+  token），一张 163KB 截图的 base64 即 21.7 万「字符」，若计入文本账本则单图必
+  degraded（真实故障：1661×986/163KB 截图 read 报「aggregate budget exceeded」，
+  CC/codex 同图可读——图片走 vision token 计价与文本预算隔离，shadow 应同型）。
+  图片的上下文占压由两条既有机制独立把守，与文本预算解耦：① 线帽（编码产物
+  ≤3.75MB）在工具执行面封顶单图；② 压缩估算（`estimate_tokens_messages`/
+  `keep_region` 按 base64 字节计价）在会话面把图片计入窗口占压、驱动压缩。图片
+  结果的 spill 预算同样豁免（`budget_kind="image"` 已不走文本 spill 管线）。
 - **渲染面**：TUI 时间线 ToolResult 块渲染摘要行（`[image: png 1.2MB → 640KB 缩放]`
   形态；不渲染像素；TUI 只订阅 Event 不决策不变量不变）；server 事件帧同型摘要
   （base64 不进 UI 面）。base64 物理字节在三面（审计 JSON/事件帧/TUI 时间线）
@@ -398,6 +408,16 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   那么 估算值计入图片字节且与文本同用 CJK 加权口径单源
   并且 keep_region 的边界成本与触发估算同口径（图片字节计入消息成本，
   防 keep 区按摘要行近零成本保留巨型图片消息）
+
+场景: 图片结果不计入回合聚合文本预算
+  测试:
+    过滤: test_image_result_excluded_from_aggregate_budget
+    层级: 单元
+  假设 单回合一个图片 tool 结果（base64 超过聚合文本上限）
+  当 apply_aggregate_budget 结账该回合
+  那么 图片结果零计费、零 degrade（照常 ok=true 携带完整 base64）
+  并且 其后同回合的文本结果不受该图挤占（图片与文本经济隔离）
+  并且 纯文本结果仍受同一聚合上限约束（文本预算语义不变）
 
 场景: 历史内图片消息不可变
   测试:
