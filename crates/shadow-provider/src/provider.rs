@@ -318,6 +318,13 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// Returns an error before any chunk is yielded when the request cannot be
     /// dispatched (auth, retries exhausted, circuit open).
     fn stream_chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<Streaming, ProviderError>>;
+
+    /// Swaps the reasoning effort for the rest of the session (contract 182):
+    /// the TUI `/effort` command's single write path. The next request the
+    /// adapter builds carries the new level; nothing is persisted. The
+    /// default is a deliberate no-op for adapters without an effort concept
+    /// (the scripted fixture): the call has no behavior to change there.
+    fn set_effort(&self, _effort: crate::openai::EffortLevel) {}
 }
 
 /// Builds a pinned, `Send` future for a provider stream implementation.

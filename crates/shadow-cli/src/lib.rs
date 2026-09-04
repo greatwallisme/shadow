@@ -204,13 +204,24 @@ pub fn permission_model(
     mode: &str,
     rules: shadow_execpolicy::rules::RuleFile,
 ) -> shadow_execpolicy::PermissionModel {
-    let policy = match mode {
-        "allow" => shadow_execpolicy::ApprovalPolicy::Never,
-        _ => shadow_execpolicy::ApprovalPolicy::Ask,
-    };
+    let (policy, never) = approval_policy_for_mode(mode);
     let mut model = shadow_execpolicy::PermissionModel::new(policy, rules);
-    model.set_no_approve(no_approve || mode == "never");
+    model.set_no_approve(no_approve || never);
     model
+}
+
+/// The mode-string → decision-layer mapping, the single source shared by the
+/// startup assembly and the runtime shift+tab cycle (contract 182). `allow`
+/// auto-approves would-ask operations (the `Never` approval policy);
+/// `never` denies them outright (ask + the no-approve override); anything
+/// else is the asking default.
+#[must_use]
+pub fn approval_policy_for_mode(mode: &str) -> (shadow_execpolicy::ApprovalPolicy, bool) {
+    match mode {
+        "allow" => (shadow_execpolicy::ApprovalPolicy::Never, false),
+        "never" => (shadow_execpolicy::ApprovalPolicy::Ask, true),
+        _ => (shadow_execpolicy::ApprovalPolicy::Ask, false),
+    }
 }
 
 /// Resolves the configured rules-file list (contract 139): the

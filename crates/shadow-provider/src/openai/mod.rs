@@ -16,6 +16,7 @@ pub mod sse;
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -178,6 +179,11 @@ pub struct OpenAIProvider {
     /// DeepSeek adapter (contract 080: both /chat/completions adapters share
     /// the same reliability constants from the crate-level single source).
     breaker: std::sync::Mutex<CircuitBreaker>,
+    /// Runtime effort override (contract 182): `None` falls back to the
+    /// constructor value. A TUI `/effort` swap lands here between turns and
+    /// reaches the wire on the next request — the deliberate session-only
+    /// semantics (config file untouched).
+    effort_override: RwLock<Option<EffortLevel>>,
 }
 
 impl OpenAIProvider {
@@ -200,7 +206,28 @@ impl OpenAIProvider {
             capability: ProviderCapability::openai(),
             client,
             breaker: std::sync::Mutex::new(CircuitBreaker::new()),
+            effort_override: RwLock::new(None),
         }
+    }
+
+    /// Swaps the reasoning effort for the rest of the session (contract 182):
+    /// the TUI `/effort` command's single write path. The next request body
+    /// carries the new level; the config file is never touched.
+    pub fn set_effort(&self, effort: EffortLevel) {
+        if let Ok(mut slot) = self.effort_override.write() {
+            *slot = Some(effort);
+        }
+    }
+
+    /// The effort the NEXT request will carry: the runtime override when set,
+    /// else the constructor value (contract 182 single read path).
+    #[must_use]
+    pub fn effort(&self) -> EffortLevel {
+        self.effort_override
+            .read()
+            .map_or(self.config.effort, |slot| {
+                slot.unwrap_or(self.config.effort)
+            })
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -251,9 +278,10 @@ impl OpenAIProvider {
         // Reasoning control (session-latched; flipping it changes request bytes
         // so the cache-break diagnostics can attribute the flip). The default
         // level is omitted so endpoints without a `reasoning_effort` parameter
-        // are not rejected, while an explicit level is still sent.
-        if self.config.effort != EffortLevel::default() {
-            body["reasoning_effort"] = json!(self.config.effort.reasoning_effort());
+        // are not rejected, while an explicit level is still sent. The value
+        // read here is the runtime override when one is set (contract 182).
+        if self.effort() != EffortLevel::default() {
+            body["reasoning_effort"] = json!(self.effort().reasoning_effort());
         }
         if self.config.fast {
             body["reasoning"] = json!({ "fast": true });
@@ -330,6 +358,12 @@ impl OpenAIProvider {
 }
 
 impl Provider for OpenAIProvider {
+    /// Routes the trait-level effort swap to the inherent setter (contract 182):
+    /// dynamic-dispatch callers reach the runtime override through here.
+    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+        Self::set_effort(self, effort);
+    }
+
     fn capability(&self) -> &ProviderCapability {
         &self.capability
     }
@@ -837,6 +871,28 @@ mod tests {
             provider.build_body(&request)["max_tokens"],
             serde_json::json!(200),
             "a caller-specified cap reaches the wire"
+        );
+    }
+
+    #[test]
+    fn test_openai_runtime_effort_override_reaches_wire() {
+        // Contract 182: a runtime effort swap after construction reaches the
+        // next request body — the session-only semantics the TUI /effort
+        // command relies on. The constructor value is replaced, not merged.
+        let provider = OpenAIProvider::new(
+            OpenAIProviderConfig::new("gpt-5").base_url("http://127.0.0.1:1".to_owned()),
+        );
+        assert!(
+            provider
+                .build_body(&mock_request())
+                .get("reasoning_effort")
+                .is_none()
+        );
+        provider.set_effort(EffortLevel::High);
+        assert_eq!(provider.effort(), EffortLevel::High);
+        assert_eq!(
+            provider.build_body(&mock_request())["reasoning_effort"],
+            serde_json::json!("high")
         );
     }
 

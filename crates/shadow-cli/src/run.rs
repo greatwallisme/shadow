@@ -63,7 +63,9 @@ fn load_fixture(path: &str) -> Result<Vec<Vec<ProviderChunk>>, String> {
 /// unset (or equal to the built-in default tier), and `Err` on a value
 /// [`EffortLevel`] cannot parse — a mistyped tier must fail at startup,
 /// never silently degrade to the endpoint default.
-fn resolve_effort(config: Option<&shadow_config::Config>) -> Result<Option<EffortLevel>, String> {
+pub(crate) fn resolve_effort(
+    config: Option<&shadow_config::Config>,
+) -> Result<Option<EffortLevel>, String> {
     let Some(value) = config.and_then(|c| c.get("effort.default")) else {
         return Ok(None);
     };

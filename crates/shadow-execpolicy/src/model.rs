@@ -183,6 +183,16 @@ impl PermissionModel {
         self.no_approve = NoApprove(no_approve);
     }
 
+    /// Replaces the approval policy in place (contract 182): the TUI
+    /// shift+tab mode cycle's single write path. The rules, the session
+    /// allowlist and the compiled heuristic tables are untouched — only the
+    /// ask/never decision layer flips, mirroring what the startup mapping in
+    /// the CLI's `permission_model()` would have built for the new mode
+    /// string.
+    pub fn set_policy(&mut self, policy: ApprovalPolicy) {
+        self.policy = policy;
+    }
+
     /// Evaluates a command through the three layers.
     ///
     /// Deny rules always win; then allow rules / session allowlist; then
@@ -819,6 +829,27 @@ mod tests {
 
     fn model() -> PermissionModel {
         PermissionModel::new(ApprovalPolicy::Ask, RuleFile::default())
+    }
+
+    #[test]
+    fn test_set_policy_swaps_decision_layer_in_place() {
+        // Contract 182: set_policy flips only the ask/never decision layer.
+        // An unknown command asks under the default policy, auto-approves
+        // after the swap, and the compiled heuristic tables stay intact —
+        // a dangerous command still classifies dangerous (its decision just
+        // follows the new policy).
+        let mut gate = model();
+        assert_eq!(gate.evaluate("unknown-tool-xyz").decision, Decision::Ask);
+        assert_eq!(gate.policy(), ApprovalPolicy::Ask);
+        gate.set_policy(ApprovalPolicy::Never);
+        assert_eq!(gate.evaluate("unknown-tool-xyz").decision, Decision::Allow);
+        assert_eq!(gate.policy(), ApprovalPolicy::Never);
+        // Heuristics untouched: the dangerous pattern still classifies as
+        // dangerous rather than degrading to unknown.
+        assert_eq!(gate.classify("rm -rf /"), Classification::Dangerous);
+        // Swapping back restores the asking behavior.
+        gate.set_policy(ApprovalPolicy::Ask);
+        assert_eq!(gate.evaluate("unknown-tool-xyz").decision, Decision::Ask);
     }
 
     #[test]

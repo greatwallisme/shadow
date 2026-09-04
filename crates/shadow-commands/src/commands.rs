@@ -79,6 +79,11 @@ pub enum Builtin {
     /// The host writes the topic file and index line through the same
     /// `MemoryStore` the extractor uses; missing text is a usage error.
     Remember,
+    /// `/effort [level]`: runtime reasoning-effort adjust (contract 182).
+    /// Host-driven like `/compact` — the interactive loop intercepts the
+    /// line at `route_submit` and applies the runtime state; this builtin
+    /// only serves non-interactive dispatchers with the usage summary.
+    Effort,
 }
 
 /// A slash-command dispatcher with built-ins and layered registrations.
@@ -97,6 +102,7 @@ impl CommandDispatcher {
         dispatcher.register("compact", Command::Builtin(Builtin::Compact));
         dispatcher.register("dream", Command::Builtin(Builtin::Dream));
         dispatcher.register("remember", Command::Builtin(Builtin::Remember));
+        dispatcher.register("effort", Command::Builtin(Builtin::Effort));
         dispatcher
     }
 
@@ -192,6 +198,14 @@ impl CommandDispatcher {
             Builtin::Remember => CommandResult::Output(
                 "remember: manual memory append triggered (contract 160)".to_owned(),
             ),
+            // Contract 182: in a non-interactive dispatcher there is no
+            // runtime effort state to adjust, so the builtin reports the
+            // usage contract instead. The interactive loop routes `/effort`
+            // lines before dispatch and never reaches this arm.
+            Builtin::Effort => CommandResult::Output(
+                "effort: usage `/effort <low|medium|high|max>` (session only);                  `/effort` alone shows the current level"
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -219,5 +233,34 @@ fn lua_text(sandbox: &LuaSandbox, value: mlua::Value) -> String {
                 Err(_) => fallback,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn test_builtin_exhaustiveness_after_effort() {
+        // Contract 182: adding `Effort` keeps the enum exhaustive — every
+        // existing builtin still dispatches with its original behavior.
+        let dispatcher = CommandDispatcher::new();
+        assert!(matches!(
+            dispatcher.dispatch_line("/status"),
+            CommandResult::Output(_)
+        ));
+        assert!(matches!(
+            dispatcher.dispatch_line("/help"),
+            CommandResult::Output(_)
+        ));
+        assert_eq!(
+            dispatcher.dispatch_line("/effort"),
+            dispatcher.dispatch("effort", "")
+        );
+        // Unknown commands still error.
+        assert!(matches!(
+            dispatcher.dispatch_line("/nope"),
+            CommandResult::Error(CommandError::UnknownCommand { .. })
+        ));
     }
 }

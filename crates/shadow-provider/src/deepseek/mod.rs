@@ -8,6 +8,7 @@ pub mod model_catalog;
 pub mod sse;
 
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::json;
@@ -79,6 +80,11 @@ pub struct DeepSeekProvider {
     capability: ProviderCapability,
     client: reqwest::Client,
     breaker: std::sync::Mutex<CircuitBreaker>,
+    /// Runtime effort override (contract 182): `None` falls back to the
+    /// constructor value. A TUI `/effort` swap lands here between turns and
+    /// reaches the wire on the next request — the deliberate session-only
+    /// semantics (config file untouched).
+    effort_override: RwLock<Option<EffortLevel>>,
 }
 
 impl DeepSeekProvider {
@@ -99,7 +105,26 @@ impl DeepSeekProvider {
             capability: ProviderCapability::deepseek(),
             client,
             breaker: std::sync::Mutex::new(CircuitBreaker::new()),
+            effort_override: RwLock::new(None),
         }
+    }
+
+    /// Swaps the reasoning effort for the rest of the session (contract 182):
+    /// the TUI `/effort` command's single write path. The next request body
+    /// carries the new level; the config file is never touched.
+    pub fn set_effort(&self, effort: EffortLevel) {
+        if let Ok(mut slot) = self.effort_override.write() {
+            *slot = Some(effort);
+        }
+    }
+
+    /// The effort the NEXT request will carry: the runtime override when set,
+    /// else the constructor value (contract 182 single read path).
+    #[must_use]
+    pub fn effort(&self) -> Option<EffortLevel> {
+        self.effort_override
+            .read()
+            .map_or(self.config.effort, |slot| slot.or(self.config.effort))
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -172,7 +197,7 @@ impl DeepSeekProvider {
         // an unset level is omitted so the endpoint default (high in thinking
         // mode) applies unchanged. Flipping the level changes request bytes,
         // which the cache-break diagnostics can attribute.
-        if let Some(effort) = self.config.effort {
+        if let Some(effort) = self.effort() {
             body["reasoning_effort"] = json!(effort.reasoning_effort_verbatim());
         }
         body
@@ -221,6 +246,12 @@ impl DeepSeekProvider {
 }
 
 impl Provider for DeepSeekProvider {
+    /// Routes the trait-level effort swap to the inherent setter (contract 182):
+    /// dynamic-dispatch callers reach the runtime override through here.
+    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+        Self::set_effort(self, effort);
+    }
+
     fn capability(&self) -> &ProviderCapability {
         &self.capability
     }

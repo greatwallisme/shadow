@@ -807,6 +807,59 @@ pub struct ApprovalDialog {
     pub text: String,
 }
 
+/// The runtime permission mode the status bar displays (contract 182). A
+/// render-layer display vocabulary: the CLI loop maps its runtime state and
+/// the provider's wire vocabulary onto this enum — `shadow-tui` never
+/// depends on the provider crate, so the projection lives at the injection
+/// boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Dangerous/unknown operations park an approval dialog (default).
+    #[default]
+    Ask,
+    /// Would-ask operations auto-approve.
+    Allow,
+    /// Would-ask operations deny without a dialog.
+    Never,
+}
+
+impl PermissionMode {
+    /// The status-bar label: the lowercase wire word (contract 182).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Allow => "allow",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// The runtime reasoning effort the status bar displays (contract 182).
+/// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
+/// at the CLI injection boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffortLevel {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
+impl EffortLevel {
+    /// The status-bar label: the lowercase wire word (contract 182).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -854,6 +907,13 @@ pub struct Model {
     /// event-projected display state, the status bar renders a yellow
     /// `dreaming...` while it holds.
     pub dreaming: bool,
+    /// The runtime permission mode the status bar mirrors (contract 182):
+    /// `ask` / `allow` / `never`, injected by the CLI loop from its own
+    /// runtime state — the render layer never decides, it only displays.
+    pub permission_mode: PermissionMode,
+    /// The runtime reasoning effort the status bar mirrors (contract 182):
+    /// injected by the CLI loop; `low` / `medium` / `high` / `max`.
+    pub effort: EffortLevel,
     /// Text deltas of the current run, buffered so they are applied in
     /// `TextDelta.index` order regardless of arrival order (contract 050).
     pending_text: Vec<(u32, String)>,
@@ -1218,6 +1278,8 @@ impl Model {
             completion: None,
             turn_count: 0,
             dreaming: false,
+            permission_mode: PermissionMode::Ask,
+            effort: EffortLevel::Medium,
             pending_text: Vec::new(),
             usage_in: 0,
             usage_out: 0,
@@ -2016,6 +2078,10 @@ pub struct Renderer {
 /// Standard breakpoint: full stats below it, progressive drops below 80/40.
 const STANDARD_BREAKPOINT: u16 = 80;
 const NARROW_BREAKPOINT: u16 = 40;
+/// Width from which the status bar's always-on permission-mode segment
+/// renders (contract 182): below it the segment would push the contract-131
+/// model+ctx hard floor past the line width, so the floor wins.
+const MODE_FLOOR_WIDTH: u16 = 25;
 
 /// The `?` help overlay rows (contract 131; `/clear` added by the contract
 /// 027 revision round): the full binding list, dim. The rows double as the
@@ -2919,23 +2985,55 @@ impl Renderer {
         }
     }
 
-    /// Footer: the contextual hint on the left (idle / running / exit
-    /// pending) and the width-degrading stats on the right (contract 131).
+    /// Footer: the runtime state segments on the left (permission mode +
+    /// effort, contract 182; then the transient exit/running hints) and the
+    /// width-degrading stats on the right (contract 131). The former
+    /// `? for shortcuts` / `? to close help` hints are removed (contract
+    /// 182, user decision) — the `?` key itself still toggles help.
     fn footer_line<'a>(&self, model: &Model, width: u16) -> Line<'a> {
-        // Extremely narrow terminals collapse the hint to `?` so the
-        // model+ctx hard floor still fits (contract 131).
-        let hint = if width < NARROW_BREAKPOINT {
-            "?"
-        } else if model.exit_pending {
-            "press ctrl+c again to exit"
-        } else if model.activity.running {
-            "ctrl+c to interrupt"
-        } else if model.help {
-            "? to close help"
-        } else {
-            "? for shortcuts"
+        let mut spans = Vec::new();
+        // Contract 182: the mode and effort lead the line at every width —
+        // the user's requirement is that the current state is always
+        // visible. `never` renders in the warning color so the most
+        // restrictive (and most surprising) mode stands out.
+        let mode_color = match model.permission_mode {
+            PermissionMode::Never => Some(Color::Red),
+            _ => None,
         };
-        let mut spans = vec![self.span(hint, Some(self.palette.dim))];
+        // Contract 182 width bands, driven by the contract-131 hard-floor
+        // arithmetic (the widest compact stats row is `deepseek ctx 100%`
+        // = 17 columns):
+        // - below MODE_FLOOR_WIDTH (25) the mode segment cannot fit before
+        //   the floor, so the floor wins and the mode segment yields;
+        // - from MODE_FLOOR_WIDTH up, the mode (3-5 cols) always fits;
+        // - from NARROW_BREAKPOINT (40) up, the effort segment joins. The
+        //   mode·effort separator itself never collapses — two bare words
+        //   would visually merge into one token (`askmedium`).
+        if width >= MODE_FLOOR_WIDTH {
+            spans.push(self.span(model.permission_mode.label(), mode_color));
+            if width >= NARROW_BREAKPOINT {
+                spans.push(Span::raw(" · "));
+                spans.push(self.span(model.effort.label(), Some(self.palette.dim)));
+            }
+        }
+        // Transient hints follow the state segments (the removed shortcuts
+        // hint's slot): exit confirmation and the running interrupt hint
+        // keep their former wording.
+        let hint = if model.exit_pending {
+            Some("press ctrl+c again to exit")
+        } else if model.activity.running {
+            Some("ctrl+c to interrupt")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            spans.push(Span::raw(if width < NARROW_BREAKPOINT {
+                " "
+            } else {
+                " · "
+            }));
+            spans.push(self.span(hint, Some(self.palette.dim)));
+        }
         // Same narrow philosophy as the segment separators below: on very
         // narrow terminals the hint gap collapses too, so the model+ctx
         // hard floor keeps its trailing `%` inside the width (contract 154).
@@ -3193,7 +3291,7 @@ mod tests {
     fn test_golden_frame_render() {
         // Contract 131 frame: one-line header (brand + model + provider), a
         // separator, the markdown timeline (`• ` bullet), the rule-bounded
-        // input band and the stats footer (`? for shortcuts` hint + stats).
+        // input band and the stats footer (`ask · medium` state + stats).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
@@ -3211,7 +3309,7 @@ mod tests {
                 "────────────────────────────────────────",
                 "❯                                       ",
                 "────────────────────────────────────────",
-                "? for shortcuts   deepseek·deepseek-chat",
+                "ask · medium   deepseek·deepseek-chat   ",
             ]
         );
     }
@@ -5215,8 +5313,8 @@ mod tests {
             "solid rule above the input row"
         );
         assert!(
-            lines[last].starts_with("? for shortcuts"),
-            "footer stays the last row"
+            lines[last].starts_with("ask · medium"),
+            "footer stays the last row and leads with the runtime state"
         );
         assert_eq!(
             lines[1],
@@ -5373,6 +5471,79 @@ mod tests {
                 .expect("ctx segment present");
             assert_eq!(seg.style.fg, want, "permille boundary at used={used}");
         }
+    }
+
+    #[test]
+    fn test_footer_renders_mode_and_effort_segments() {
+        // Contract 182: the runtime mode and effort lead the footer,
+        // separated by a fixed ` · `, at standard width.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let lines = render_lines(&mut model, 80, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.starts_with("ask · medium"), "footer: {footer:?}");
+        assert!(!footer.contains("shortcuts"), "footer: {footer:?}");
+    }
+
+    #[test]
+    fn test_footer_never_mode_warning_color() {
+        // Contract 182: `never` renders in the warning color (red) so the
+        // most restrictive mode stands out; the label stays lowercase.
+        let mut model = Model::new();
+        model.permission_mode = super::PermissionMode::Never;
+        let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::TrueColor);
+        let line = renderer.footer_line(&model, 80);
+        let mode_span = line
+            .spans
+            .iter()
+            .find(|span| span.content == "never")
+            .expect("never segment");
+        assert_eq!(mode_span.style.fg, Some(ratatui::style::Color::Red));
+    }
+
+    #[test]
+    fn test_footer_help_open_has_no_hint_text() {
+        // Contract 182: the `? to close help` hint is removed; help-open
+        // state leaves the state segments intact.
+        let mut model = Model::new();
+        model.help = true;
+        model.permission_mode = super::PermissionMode::Allow;
+        model.effort = super::EffortLevel::High;
+        let lines = render_lines(&mut model, 80, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.starts_with("allow · high"), "footer: {footer:?}");
+        assert!(!footer.contains("close help"), "footer: {footer:?}");
+        assert!(!footer.contains("shortcuts"), "footer: {footer:?}");
+    }
+
+    #[test]
+    fn test_footer_narrow_no_bare_question_hint() {
+        // Contract 182: the collapsed `?` hint is gone; at the narrow band
+        // (25..40) the footer leads with the mode alone — effort yields so
+        // the contract-131 model+ctx floor keeps its budget.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let lines = render_lines(&mut model, 30, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.starts_with("ask"), "footer: {footer:?}");
+        assert!(!footer.contains('?'), "no bare question mark: {footer:?}");
+    }
+
+    #[test]
+    fn test_footer_mode_effort_read_from_model_fields() {
+        // Contract 182: the footer is a pure projection of the injected
+        // Model fields — no global state read.
+        let mut model = Model::new();
+        model.permission_mode = super::PermissionMode::Allow;
+        model.effort = super::EffortLevel::Max;
+        let renderer = super::Renderer::new(super::Palette::default(), super::ColorMode::TrueColor);
+        let line = renderer.footer_line(&model, 80);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.starts_with("allow · max"), "footer: {text:?}");
     }
 
     #[test]

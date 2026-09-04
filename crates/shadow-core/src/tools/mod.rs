@@ -149,6 +149,17 @@ pub trait PermissionGate: Send + Sync + std::fmt::Debug {
     /// concept (the subagent restriction wrapper) simply ignore the request,
     /// which keeps the interactive loop free of concrete-gate downcasts.
     fn approve_for_session(&self, _command: &str) {}
+
+    /// Runtime approval-policy swap (contract 182): the TUI shift+tab mode
+    /// cycle's write path. The default is a no-op for gates with no policy
+    /// layer — same shape as `approve_for_session`, keeping the loop free of
+    /// concrete-gate downcasts.
+    fn set_policy(&self, _policy: shadow_execpolicy::ApprovalPolicy) {}
+
+    /// Runtime deny-override swap (contract 182): the `never` half of the
+    /// mode cycle — would-ask commands deny instead of parking a dialog.
+    /// Default no-op, same rationale as `set_policy`.
+    fn set_no_approve(&self, _no_approve: bool) {}
 }
 
 /// [`PermissionGate`] backed by the shared execution-policy model.
@@ -175,6 +186,36 @@ impl PolicyGate {
             Err(poisoned) => poisoned.into_inner().approve(command),
         }
     }
+
+    /// Swaps the approval policy in place (contract 182): the TUI shift+tab
+    /// mode cycle's runtime write path. Same lock discipline as `approve` —
+    /// a poisoned lock is recovered, never propagated.
+    pub fn set_policy(&self, policy: shadow_execpolicy::ApprovalPolicy) {
+        match self.0.write() {
+            Ok(mut model) => model.set_policy(policy),
+            Err(poisoned) => poisoned.into_inner().set_policy(policy),
+        }
+    }
+
+    /// Swaps the `--no-approve`-style deny override (contract 182): the
+    /// `never` mode half of the shift+tab cycle — would-ask commands deny
+    /// instead of parking a dialog.
+    pub fn set_no_approve(&self, no_approve: bool) {
+        match self.0.write() {
+            Ok(mut model) => model.set_no_approve(no_approve),
+            Err(poisoned) => poisoned.into_inner().set_no_approve(no_approve),
+        }
+    }
+
+    /// The currently active approval policy (contract 182): the read face
+    /// the TUI status bar mirrors.
+    #[must_use]
+    pub fn policy(&self) -> shadow_execpolicy::ApprovalPolicy {
+        match self.0.read() {
+            Ok(model) => model.policy(),
+            Err(poisoned) => poisoned.into_inner().policy(),
+        }
+    }
 }
 
 impl PermissionGate for PolicyGate {
@@ -187,6 +228,14 @@ impl PermissionGate for PolicyGate {
 
     fn approve_for_session(&self, command: &str) {
         self.approve(command);
+    }
+
+    fn set_policy(&self, policy: shadow_execpolicy::ApprovalPolicy) {
+        Self::set_policy(self, policy);
+    }
+
+    fn set_no_approve(&self, no_approve: bool) {
+        Self::set_no_approve(self, no_approve);
     }
 }
 

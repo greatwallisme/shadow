@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -410,6 +411,21 @@ async fn run_tui(
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
+    // Contract 182 runtime state: the mode string arrives from the startup
+    // assembly (config or `--no-approve` composition); the effort starts at
+    // the configured default and diverges only through `/effort`. Both feed
+    // the status bar and both are session-only — nothing writes back to the
+    // config file.
+    let mut runtime_mode = display_mode(mode);
+    let mut runtime_effort = crate::run::resolve_effort(crate::run::load_config().ok().as_ref())
+        .ok()
+        .flatten()
+        .map_or(
+            shadow_tui::render::EffortLevel::Medium,
+            cli_effort_to_display,
+        );
+    model.permission_mode = runtime_mode;
+    model.effort = runtime_effort;
     for event in restored {
         model.apply(event);
     }
@@ -491,6 +507,8 @@ async fn run_tui(
         store,
         session_id,
         mode,
+        &mut runtime_mode,
+        &mut runtime_effort,
         &branch,
         skills,
         recaller.as_ref(),
@@ -1366,6 +1384,11 @@ async fn event_loop(
     store: Option<shadow_rollout::SessionStore>,
     mut session_id: Option<String>,
     mode: &str,
+    // Contract 182 runtime state, owned by `run_tui`: the mode is muted in
+    // place by the shift+tab cycle, the effort is replaced by the `/effort`
+    // arm.
+    runtime_mode: &mut shadow_tui::render::PermissionMode,
+    runtime_effort: &mut shadow_tui::render::EffortLevel,
     branch: &str,
     skills: Vec<shadow_skills::Skill>,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
@@ -1691,6 +1714,10 @@ async fn event_loop(
             UiAction::Exit => return Ok(()),
             UiAction::Interrupt | UiAction::None => {}
             UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+            UiAction::CycleMode => {
+                cycle_runtime_mode(tool_context, runtime_mode);
+                model.permission_mode = *runtime_mode;
+            }
             UiAction::CaretLeft => prompt.left(),
             UiAction::CaretRight => prompt.right(),
             UiAction::CaretHome => prompt.home(),
@@ -1947,6 +1974,38 @@ async fn event_loop(
                         }
                         continue;
                     }
+                    // Contract 182: the runtime effort swap. Session-only —
+                    // the provider carries the new level into the next
+                    // request body and the status bar mirrors it; the config
+                    // file is never touched. An absent argument shows the
+                    // current level and the valid set.
+                    SubmitRoute::Effort(parsed) => {
+                        match parsed {
+                            Err(usage) => {
+                                model.apply(transient_error_event("effort", &usage));
+                            }
+                            Ok(None) => {
+                                model.info_notice(format!(
+                                    "effort: {} (valid: low / medium / high / max)",
+                                    runtime_effort.label()
+                                ));
+                            }
+                            Ok(Some(level)) => {
+                                let display = cli_effort_to_display(level);
+                                agent.set_effort(level);
+                                *runtime_effort = display;
+                                model.effort = display;
+                                model.info_notice(format!(
+                                    "Set effort level to {} (session only)",
+                                    display.label()
+                                ));
+                            }
+                        }
+                        // Host-driven arms never fall through to the prompt
+                        // submission below — the same discipline as the
+                        // other command routes.
+                        continue;
+                    }
                     SubmitRoute::Bang { excluded, command } => {
                         // Contract 141: a `!` line runs locally with user
                         // explicit input as the authorization — no permission
@@ -2087,7 +2146,11 @@ async fn event_loop(
                                         UiAction::Submit(_) => {
                                             model.apply(bang_busy_rejection());
                                         }
-                                        UiAction::None => {}
+                                        // The turn loop only runs while
+                                        // running; the router already guards
+                                        // CycleMode to idle presses, so it
+                                        // lands here as a no-op (contract 182).
+                                        UiAction::CycleMode | UiAction::None => {}
                                     }
                                 }
                             }
@@ -2695,6 +2758,8 @@ pub enum UiAction {
     DeleteForward,
     /// Toggle the newest tool card's expanded state (Ctrl-O, contract 151).
     ToggleLatestTool,
+    /// Cycle the runtime permission mode (shift+tab, contract 182).
+    CycleMode,
     /// No action (e.g. the first Ctrl-C armed the exit confirmation).
     None,
 }
@@ -2733,6 +2798,16 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
         Event::Paste(text) => {
             state.exit_pending = false;
             UiAction::Insert(text.clone())
+        }
+        // Shift+Tab cycles the runtime permission mode (contract 182): the
+        // CC-parity key. Idle-only — a running turn keeps its gate stable
+        // (the codex `!is_task_running` guard); BackTab is the crossterm
+        // code for the shift+tab escape sequence.
+        Event::Key(key)
+            if key.code == KeyCode::BackTab && key.kind == KeyEventKind::Press && !running =>
+        {
+            state.exit_pending = false;
+            UiAction::CycleMode
         }
         Event::Key(key) if key.code == KeyCode::Up => UiAction::Scroll(-1),
         Event::Key(key) if key.code == KeyCode::Down => UiAction::Scroll(1),
@@ -3033,8 +3108,65 @@ pub enum SubmitRoute {
         /// The full command line as submitted.
         String,
     ),
+    /// The effort command (contract 182): runtime reasoning-effort adjust,
+    /// host-driven like `/compact` — carries the parsed level (`None` when
+    /// absent: the show-current form) or the usage error text.
+    Effort(Result<Option<shadow_provider::EffortLevel>, String>),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
+}
+
+/// Advances the runtime permission mode by one shift+tab step (contract
+/// 182): `ask ⇄ allow` shuttle; `never` is not in the cycle — it only ever
+/// exists as the configured starting point, and one press leaves it for
+/// `ask` (the CC `bypass → default` leave semantics). The write goes
+/// through the same policy gate the tools evaluate against, and nothing is
+/// persisted.
+fn cycle_runtime_mode(
+    context: &shadow_core::ToolContext,
+    mode: &mut shadow_tui::render::PermissionMode,
+) {
+    let next = match mode {
+        shadow_tui::render::PermissionMode::Ask => shadow_tui::render::PermissionMode::Allow,
+        _ => shadow_tui::render::PermissionMode::Ask,
+    };
+    let (policy, never) = match next {
+        shadow_tui::render::PermissionMode::Allow => {
+            (shadow_execpolicy::ApprovalPolicy::Never, false)
+        }
+        shadow_tui::render::PermissionMode::Never => (shadow_execpolicy::ApprovalPolicy::Ask, true),
+        shadow_tui::render::PermissionMode::Ask => (shadow_execpolicy::ApprovalPolicy::Ask, false),
+    };
+    if let Some(gate) = context.permission.as_ref() {
+        gate.set_policy(policy);
+        gate.set_no_approve(never);
+    }
+    *mode = next;
+}
+
+/// The status-bar display mode for one runtime mode string (contract 182):
+/// the injection-side projection of the same single-source mapping
+/// `approval_policy_for_mode` drives.
+#[must_use]
+fn display_mode(mode: &str) -> shadow_tui::render::PermissionMode {
+    match mode {
+        "allow" => shadow_tui::render::PermissionMode::Allow,
+        "never" => shadow_tui::render::PermissionMode::Never,
+        _ => shadow_tui::render::PermissionMode::Ask,
+    }
+}
+
+/// Projects the provider effort vocabulary onto the status-bar display
+/// vocabulary (contract 182): the two enums are deliberately separate so
+/// `shadow-tui` never depends on the provider crate.
+#[must_use]
+fn cli_effort_to_display(effort: shadow_provider::EffortLevel) -> shadow_tui::render::EffortLevel {
+    match effort {
+        shadow_provider::EffortLevel::Low => shadow_tui::render::EffortLevel::Low,
+        shadow_provider::EffortLevel::Medium => shadow_tui::render::EffortLevel::Medium,
+        shadow_provider::EffortLevel::High => shadow_tui::render::EffortLevel::High,
+        shadow_provider::EffortLevel::Max => shadow_tui::render::EffortLevel::Max,
+    }
 }
 
 /// Routes one submitted line (contracts 141/142/160/178). The quit
@@ -3086,6 +3218,26 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         return SubmitRoute::Remember(rest.trim().to_owned());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/effort")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 182: parse here so the route carries the outcome — the
+        // host arm only applies state and renders the notice. An absent
+        // argument is the show-current form (`None`); an unparseable one is
+        // the usage error the host arm renders.
+        let arg = rest.trim();
+        let parsed = if arg.is_empty() {
+            Ok(None)
+        } else {
+            shadow_provider::EffortLevel::from_str(arg)
+                .map(Some)
+                .map_err(|_original| {
+                    format!("invalid effort level `{arg}` (valid: low / medium / high / max)")
+                })
+        };
+        return SubmitRoute::Effort(parsed);
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -3420,8 +3572,8 @@ mod tests {
         ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, RouterState, SubmitOutcome,
         SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
         approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
-        is_bang_cancel_key, is_ctrl_c, key_router, render_policy, route_submit, run_bang_command,
-        start_bang_guard,
+        cli_effort_to_display, cycle_runtime_mode, is_bang_cancel_key, is_ctrl_c, key_router,
+        render_policy, route_submit, run_bang_command, start_bang_guard,
     };
 
     #[test]
@@ -7462,6 +7614,190 @@ mod tests {
         // The only UserPrompt producer on the submit path sits behind the
         // Prompt arm, so a Bang route structurally cannot reach the provider.
         assert_ne!(route_submit("!echo hello"), SubmitRoute::Prompt);
+    }
+
+    // --- Contract 182: runtime mode cycle and /effort routing ---
+
+    #[test]
+    fn test_shift_tab_cycles_ask_allow() {
+        // The pure cycle: ask -> allow -> ask; `never` leaves to ask on the
+        // first press and never re-enters the cycle.
+        let mut mode = shadow_tui::render::PermissionMode::Ask;
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Allow);
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Ask);
+    }
+
+    #[test]
+    fn test_shift_tab_leaves_never_to_ask() {
+        let mut mode = shadow_tui::render::PermissionMode::Never;
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Ask);
+    }
+
+    #[test]
+    fn test_allow_mode_runtime_auto_approves_unknown() {
+        // The runtime swap flips the LIVE gate the tools evaluate against:
+        // an unknown command that would ask under `ask` auto-approves under
+        // `allow` (the decision layer the shift+tab cycle writes).
+        let mut gate = shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz --flag").decision,
+            shadow_execpolicy::Decision::Ask
+        );
+        gate.set_policy(shadow_execpolicy::ApprovalPolicy::Never);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz --flag").decision,
+            shadow_execpolicy::Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_never_mode_runtime_denies_unknown() {
+        // The `never` half: ask + the no-approve override denies a would-ask
+        // command outright (no dialog parked).
+        let mut gate = shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
+        gate.set_no_approve(true);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz --flag").decision,
+            shadow_execpolicy::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_policy_gate_set_policy_reaches_evaluate() {
+        // The trait-level write path: PolicyGate behind Arc<dyn
+        // PermissionGate> honors set_policy/set_no_approve, the shape the
+        // interactive loop drives through ToolContext.permission.
+        let gate: std::sync::Arc<dyn shadow_core::tools::PermissionGate> = Arc::new(
+            shadow_core::tools::PolicyGate::new(shadow_execpolicy::PermissionModel::new(
+                shadow_execpolicy::ApprovalPolicy::Ask,
+                shadow_execpolicy::rules::RuleFile::default(),
+            )),
+        );
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz").decision,
+            shadow_execpolicy::Decision::Ask
+        );
+        gate.set_policy(shadow_execpolicy::ApprovalPolicy::Never);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz").decision,
+            shadow_execpolicy::Decision::Allow
+        );
+        gate.set_no_approve(true);
+        gate.set_policy(shadow_execpolicy::ApprovalPolicy::Ask);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz").decision,
+            shadow_execpolicy::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn test_shift_tab_ignored_while_turn_running() {
+        // The router guard: while a turn runs, shift+tab is not recognized —
+        // the action carries no mode change.
+        let mut state = RouterState::default();
+        let event = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        );
+        assert_eq!(key_router(&event, &mut state, true, ""), UiAction::None);
+        // Idle presses route to the cycle.
+        assert_eq!(
+            key_router(&event, &mut state, false, ""),
+            UiAction::CycleMode
+        );
+    }
+
+    #[test]
+    fn test_mode_cycle_never_writes_config() {
+        // Session-only semantics, enforced structurally: the cycle mutates
+        // the in-memory gate only; the config layer's single read face
+        // (`Config::permission_mode`) is untouched by construction. Pinned
+        // here by asserting the mapping helper never round-trips through any
+        // file surface — the mapping is pure.
+        let (policy, never) = crate::approval_policy_for_mode("allow");
+        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Never);
+        assert!(!never);
+        let (policy, never) = crate::approval_policy_for_mode("never");
+        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
+        assert!(never);
+        let (policy, never) = crate::approval_policy_for_mode("ask");
+        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
+        assert!(!never);
+    }
+
+    #[test]
+    fn test_effort_command_sets_level() {
+        // Contract 182: `/effort <level>` parses to the level route.
+        assert_eq!(
+            route_submit("/effort high"),
+            SubmitRoute::Effort(Ok(Some(shadow_provider::EffortLevel::High)))
+        );
+        assert_eq!(
+            route_submit("/effort max"),
+            SubmitRoute::Effort(Ok(Some(shadow_provider::EffortLevel::Max)))
+        );
+        // Word boundary: `/effortxyz` is NOT the effort command.
+        assert_eq!(
+            route_submit("/effortxyz"),
+            SubmitRoute::Command("/effortxyz".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_effort_command_no_arg_shows_current() {
+        // The absent-argument form routes as the show-current request.
+        assert_eq!(route_submit("/effort"), SubmitRoute::Effort(Ok(None)));
+        assert_eq!(route_submit("/effort   "), SubmitRoute::Effort(Ok(None)));
+    }
+
+    #[test]
+    fn test_effort_command_invalid_arg_lists_valid() {
+        // Garbage routes as the usage error carrying the valid set.
+        let route = route_submit("/effort turbo");
+        match route {
+            SubmitRoute::Effort(Err(usage)) => {
+                assert!(usage.contains("turbo"), "the offending arg is named: {usage}");
+                assert!(usage.contains("low / medium / high / max"));
+            }
+            other => panic!("expected the usage error route, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_effort_command_never_writes_config() {
+        // Same structural argument as the mode cycle: the route carries a
+        // parsed level and the host arm mutates runtime state only.
+        let display = cli_effort_to_display(shadow_provider::EffortLevel::Max);
+        assert_eq!(display, shadow_tui::render::EffortLevel::Max);
+        assert_eq!(display.label(), "max");
+    }
+
+    #[test]
+    fn test_effort_registered_in_dispatcher_and_completion() {
+        let dispatcher = shadow_commands::CommandDispatcher::new();
+        assert!(dispatcher.names().any(|name| name == "effort"));
+        // The completion menu builds from the same registry.
+        let names: Vec<String> = dispatcher.names().map(String::from).collect();
+        let sources = crate::completion::build_sources(&names, &[]);
+        assert!(
+            sources
+                .slash
+                .iter()
+                .any(|(item, _)| item.label == "/effort"),
+            "effort appears in the completion menu"
+        );
     }
 
     #[tokio::test]

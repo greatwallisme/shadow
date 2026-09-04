@@ -9,6 +9,7 @@
 pub mod sse;
 
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -206,6 +207,11 @@ pub struct AnthropicProvider {
     /// (a warm-up failure flips to Failed and releases the latch in a single
     /// critical section — two locks could be observed half-updated).
     state: std::sync::Mutex<AdapterState>,
+    /// Runtime effort override (contract 182): `None` falls back to the
+    /// constructor value. Written by the TUI `/effort` command; the write
+    /// also resets the latch/warm-up pair so the next request rebuilds the
+    /// prefix at the new tier instead of tripping the consistency check.
+    effort_override: RwLock<Option<EffortLevel>>,
 }
 
 /// The request-shape configuration a request was built with.
@@ -285,7 +291,35 @@ impl AnthropicProvider {
             client,
             breaker: std::sync::Mutex::new(crate::backoff::CircuitBreaker::new()),
             state: std::sync::Mutex::new(AdapterState::default()),
+            effort_override: RwLock::new(None),
         }
+    }
+
+    /// Swaps the reasoning effort for the rest of the session (contract 182):
+    /// the TUI `/effort` command's single write path. A change from the
+    /// previously latched configuration resets the latch AND the warm-up
+    /// state inside ONE critical section — the warmed prefix was written
+    /// under the old budget, so the next request legitimately rebuilds the
+    /// cache at the new tier (the KV-cache discard the user accepted) instead
+    /// of being rejected by the consistency check.
+    pub fn set_effort(&self, effort: EffortLevel) {
+        let changed = self.effort() != Some(effort);
+        if let Ok(mut slot) = self.effort_override.write() {
+            *slot = Some(effort);
+        }
+        if changed && let Ok(mut state) = self.state.lock() {
+            state.latch = None;
+            state.warmup = WarmupState::NotWarmed;
+        }
+    }
+
+    /// The effort the NEXT request will carry: the runtime override when set,
+    /// else the constructor value (contract 182 single read path).
+    #[must_use]
+    pub fn effort(&self) -> Option<EffortLevel> {
+        self.effort_override
+            .read()
+            .map_or(self.config.effort, |slot| slot.or(self.config.effort))
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -521,7 +555,7 @@ impl AnthropicProvider {
             // The clamp keeps the block legal against THIS request's output
             // cap (contract 138); a cap too tight for even the API-minimum
             // budget omits the block entirely instead of guaranteeing a 400.
-            if let Some(budget) = thinking_budget_tokens(self.config.effort, max_tokens) {
+            if let Some(budget) = thinking_budget_tokens(self.effort(), max_tokens) {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             }
         }
@@ -584,7 +618,7 @@ impl AnthropicProvider {
     pub async fn warm_up(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         let snapshot = RequestConfigSnapshot {
             thinking: self.config.thinking,
-            effort: self.config.effort,
+            effort: self.effort(),
         };
         self.latch_config(&snapshot)?;
         // Official wire constraint (Prompt Caching Limitations): `max_tokens: 0`
@@ -674,6 +708,12 @@ impl AnthropicProvider {
 }
 
 impl Provider for AnthropicProvider {
+    /// Routes the trait-level effort swap to the inherent setter (contract 182):
+    /// dynamic-dispatch callers reach the runtime override through here.
+    fn set_effort(&self, effort: crate::openai::EffortLevel) {
+        Self::set_effort(self, effort);
+    }
+
     fn capability(&self) -> &ProviderCapability {
         &self.capability
     }
@@ -693,7 +733,7 @@ impl Provider for AnthropicProvider {
         Box::pin(async move {
             let snapshot = RequestConfigSnapshot {
                 thinking: self.config.thinking,
-                effort: self.config.effort,
+                effort: self.effort(),
             };
             // Warm the static prefix on the first real request so the follow-up
             // turn hits the cache instead of an inevitable all-miss first round

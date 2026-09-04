@@ -2471,3 +2471,58 @@ fn test_anthropic_image_tool_result_has_no_empty_text_block() {
     assert_eq!(content.as_array().expect("blocks").len(), 1);
     assert_eq!(content[0]["type"], "image");
 }
+
+#[test]
+fn test_anthropic_runtime_effort_resets_latch() {
+    // Contract 182: a runtime effort swap after a latched warm-up must
+    // reset the latch AND the warm-up state, so the next request rebuilds
+    // the prefix at the new tier instead of tripping the consistency check
+    // (the KV-cache discard the user accepted), and the thinking budget
+    // must follow the new tier.
+    // A thinking session: the effort tier reaches the wire only through the
+    // thinking budget (contract 094).
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        thinking: true,
+        ..AnthropicConfig::claude_sonnet()
+    });
+    // Simulate a warmed session latched at the constructor effort (None):
+    // the warm-up ran and recorded its snapshot.
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: true,
+            effort: None,
+        })
+        .expect("initial latch");
+    // A flip after the latch would be rejected without the reset.
+    let error = provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: true,
+            effort: Some(super::EffortLevel::Low),
+        })
+        .expect_err("flip rejected while latched");
+    assert!(error.to_string().contains("flip"));
+    // The runtime swap lands: latch + warm-up reset together.
+    provider.set_effort(super::EffortLevel::Low);
+    assert_eq!(provider.effort(), Some(super::EffortLevel::Low));
+    // The previously-rejected configuration is now accepted — the latch was
+    // released, not left stale.
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: true,
+            effort: Some(super::EffortLevel::Low),
+        })
+        .expect("relatched at the new tier");
+    // The thinking budget follows the new tier: low => 4_096 (the ladder,
+    // contract 135), well below the output cap.
+    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    assert_eq!(body["thinking"]["budget_tokens"], 4_096);
+    // Re-setting the SAME level is a no-op for the latch (no needless cache
+    // discard), so re-latching still holds.
+    provider.set_effort(super::EffortLevel::Low);
+    provider
+        .latch_config(&super::RequestConfigSnapshot {
+            thinking: true,
+            effort: Some(super::EffortLevel::Low),
+        })
+        .expect("same-level set keeps the latch");
+}

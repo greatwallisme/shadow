@@ -1634,6 +1634,14 @@ impl AgentLoop {
         self.provider.model()
     }
 
+    /// Swaps the provider's reasoning effort for the rest of the session
+    /// (contract 182): the TUI `/effort` command's controlled write path to
+    /// the private provider handle. Session-only — the next request body
+    /// carries the level, nothing is persisted.
+    pub fn set_effort(&self, effort: shadow_provider::EffortLevel) {
+        self.provider.set_effort(effort);
+    }
+
     /// The turn id the next `run_turn` will produce.
     #[must_use]
     pub fn next_turn_id(&self) -> String {
