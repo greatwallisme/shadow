@@ -372,7 +372,11 @@ mod tests {
         let anthropic = crate::anthropic::AnthropicProvider::new(
             crate::anthropic::AnthropicConfig::claude_sonnet(),
         );
-        let body = anthropic.build_body(&request, crate::anthropic::CacheControlOptions::default());
+        let body = anthropic.build_body(
+            &request,
+            crate::anthropic::CacheControlOptions::default(),
+            anthropic.effort(),
+        );
         assert!(
             body["system"]
                 .to_string()

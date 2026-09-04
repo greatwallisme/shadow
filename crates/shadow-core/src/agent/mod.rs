@@ -8600,6 +8600,7 @@ mod tests {
         let body = provider.build_body(
             &request,
             shadow_provider::anthropic::CacheControlOptions::default(),
+            provider.effort(),
         );
         let wire = body["messages"].as_array().expect("messages array");
         assert!(!wire.is_empty(), "compacted request messages are non-empty");
@@ -8782,6 +8783,7 @@ mod tests {
         let body = provider.build_body(
             &request,
             shadow_provider::anthropic::CacheControlOptions::default(),
+            provider.effort(),
         );
         let serialized = body.to_string();
         assert!(

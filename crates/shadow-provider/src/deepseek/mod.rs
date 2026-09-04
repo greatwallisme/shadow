@@ -113,18 +113,23 @@ impl DeepSeekProvider {
     /// the TUI `/effort` command's single write path. The next request body
     /// carries the new level; the config file is never touched.
     pub fn set_effort(&self, effort: EffortLevel) {
-        if let Ok(mut slot) = self.effort_override.write() {
-            *slot = Some(effort);
-        }
+        // Poisoned locks recover, never silently drop (the `PolicyGate`
+        // convention): a silent no-op would report success while doing
+        // nothing (review C6).
+        *self
+            .effort_override
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
     }
 
     /// The effort the NEXT request will carry: the runtime override when set,
     /// else the constructor value (contract 182 single read path).
     #[must_use]
     pub fn effort(&self) -> Option<EffortLevel> {
-        self.effort_override
-            .read()
-            .map_or(self.config.effort, |slot| slot.or(self.config.effort))
+        match self.effort_override.read() {
+            Ok(slot) => slot.or(self.config.effort),
+            Err(poisoned) => poisoned.into_inner().or(self.config.effort),
+        }
     }
 
     /// Creates a provider with an explicitly resolved key.

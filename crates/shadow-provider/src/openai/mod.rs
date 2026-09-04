@@ -214,20 +214,23 @@ impl OpenAIProvider {
     /// the TUI `/effort` command's single write path. The next request body
     /// carries the new level; the config file is never touched.
     pub fn set_effort(&self, effort: EffortLevel) {
-        if let Ok(mut slot) = self.effort_override.write() {
-            *slot = Some(effort);
-        }
+        // Poisoned locks recover, never silently drop (the `PolicyGate`
+        // convention): a silent no-op would report success while doing
+        // nothing (review C6).
+        *self
+            .effort_override
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
     }
 
     /// The effort the NEXT request will carry: the runtime override when set,
     /// else the constructor value (contract 182 single read path).
     #[must_use]
     pub fn effort(&self) -> EffortLevel {
-        self.effort_override
-            .read()
-            .map_or(self.config.effort, |slot| {
-                slot.unwrap_or(self.config.effort)
-            })
+        match self.effort_override.read() {
+            Ok(slot) => slot.unwrap_or(self.config.effort),
+            Err(poisoned) => poisoned.into_inner().unwrap_or(self.config.effort),
+        }
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -279,9 +282,12 @@ impl OpenAIProvider {
         // so the cache-break diagnostics can attribute the flip). The default
         // level is omitted so endpoints without a `reasoning_effort` parameter
         // are not rejected, while an explicit level is still sent. The value
-        // read here is the runtime override when one is set (contract 182).
-        if self.effort() != EffortLevel::default() {
-            body["reasoning_effort"] = json!(self.effort().reasoning_effort());
+        // read here is the runtime override when one is set (contract 182),
+        // bound once (review C8): two reads could straddle a concurrent
+        // swap and produce a check/value mismatch.
+        let effort = self.effort();
+        if effort != EffortLevel::default() {
+            body["reasoning_effort"] = json!(effort.reasoning_effort());
         }
         if self.config.fast {
             body["reasoning"] = json!({ "fast": true });

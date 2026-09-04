@@ -304,22 +304,29 @@ impl AnthropicProvider {
     /// of being rejected by the consistency check.
     pub fn set_effort(&self, effort: EffortLevel) {
         let changed = self.effort() != Some(effort);
-        if let Ok(mut slot) = self.effort_override.write() {
-            *slot = Some(effort);
-        }
-        if changed && let Ok(mut state) = self.state.lock() {
+        *self
+            .effort_override
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effort);
+        if changed {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.latch = None;
             state.warmup = WarmupState::NotWarmed;
         }
     }
 
     /// The effort the NEXT request will carry: the runtime override when set,
-    /// else the constructor value (contract 182 single read path).
+    /// else the constructor value (contract 182 single read path). Poisoned
+    /// reads recover the slot instead of degrading to the config value.
     #[must_use]
     pub fn effort(&self) -> Option<EffortLevel> {
-        self.effort_override
-            .read()
-            .map_or(self.config.effort, |slot| slot.or(self.config.effort))
+        match self.effort_override.read() {
+            Ok(slot) => slot.or(self.config.effort),
+            Err(poisoned) => poisoned.into_inner().or(self.config.effort),
+        }
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -463,7 +470,12 @@ impl AnthropicProvider {
     /// final content block (second-to-last message under `skipCacheWrite`),
     /// never on a thinking block.
     #[must_use]
-    pub fn build_body(&self, request: &ChatRequest, options: CacheControlOptions) -> Value {
+    pub fn build_body(
+        &self,
+        request: &ChatRequest,
+        options: CacheControlOptions,
+        effort: Option<EffortLevel>,
+    ) -> Value {
         let layout = self.plan_breakpoints(
             request.messages.len() - system_message_count(&request.messages),
             options,
@@ -555,7 +567,7 @@ impl AnthropicProvider {
             // The clamp keeps the block legal against THIS request's output
             // cap (contract 138); a cap too tight for even the API-minimum
             // budget omits the block entirely instead of guaranteeing a 400.
-            if let Some(budget) = thinking_budget_tokens(self.effort(), max_tokens) {
+            if let Some(budget) = thinking_budget_tokens(effort, max_tokens) {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             }
         }
@@ -639,6 +651,7 @@ impl AnthropicProvider {
             CacheControlOptions {
                 skip_cache_write: request.skip_cache_write,
             },
+            snapshot.effort,
         );
         // Official wire constraint: `max_tokens: 0` is mutually exclusive with
         // `stream: true`. The official default for `stream` is false, so
@@ -774,6 +787,12 @@ impl Provider for AnthropicProvider {
                 CacheControlOptions {
                     skip_cache_write: request.skip_cache_write,
                 },
+                // The snapshot's tier, not a fresh read (review C12): the
+                // body must match what latch_config just accepted, so a
+                // concurrent set_effort lands on the NEXT request instead of
+                // splitting the request across two tiers and tripping the
+                // flip check on the follow-up.
+                snapshot.effort,
             );
             // Bounded retries with backoff on transient errors — the same
             // reliability envelope as the DeepSeek/OpenAI adapters (HLD §7,

@@ -68,7 +68,11 @@ fn system_and_two_turns() -> ChatRequest {
 #[test]
 fn test_static_core_cache_control() {
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let system = body["system"].as_array().expect("system blocks");
     // The identity header (first line) is not cached.
     assert!(system[0].get("cache_control").is_none());
@@ -87,7 +91,11 @@ fn test_static_core_ttl_wire_value() {
     // and "1h"; the static system core breakpoint serializes as "1h" and the
     // raw-seconds form never appears anywhere in the body (contract 090).
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let system = body["system"].as_array().expect("system blocks");
     assert_eq!(system[1]["cache_control"]["ttl"], "1h");
     let serialized = body.to_string();
@@ -116,7 +124,11 @@ fn test_cache_ttl_no_raw_seconds() {
 #[test]
 fn test_tools_breakpoint_on_last_tool() {
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let tools = body["tools"].as_array().expect("tool table");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
@@ -156,7 +168,11 @@ fn test_wire_tools_no_function_wrapper() {
     // wrapper; every tool has top-level `name` and `input_schema` (contract
     // 096).
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let serialized = body.to_string();
     assert!(
         !serialized.contains("\"type\":\"function\""),
@@ -180,6 +196,7 @@ fn test_skip_cache_write_tools_translated_marker() {
         CacheControlOptions {
             skip_cache_write: true,
         },
+        provider.effort(),
     );
     let tools = body["tools"].as_array().expect("tool table");
     let last = tools.last().expect("last tool");
@@ -221,7 +238,7 @@ fn test_request_fixture_is_production_shape() {
         "fixture must not be Anthropic shape"
     );
     let provider = provider();
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let tools = body["tools"].as_array().expect("tool table");
     assert_eq!(tools[0]["name"], "read");
     assert_eq!(tools[0]["input_schema"], json!({ "type": "object" }));
@@ -248,7 +265,11 @@ fn test_pass_through_existing_anthropic_tool() {
 #[test]
 fn test_message_marker_placement() {
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let messages = body["messages"].as_array().expect("messages");
     // Exactly one marker, on the last message's final block.
     let markers: Vec<usize> = messages
@@ -281,6 +302,7 @@ fn test_skip_cache_write_marker_move() {
         CacheControlOptions {
             skip_cache_write: true,
         },
+        provider.effort(),
     );
     let messages = body["messages"].as_array().expect("messages");
     let markers: Vec<usize> = messages
@@ -311,6 +333,7 @@ fn test_skip_cache_write_no_top_level_field() {
         CacheControlOptions {
             skip_cache_write: true,
         },
+        provider.effort(),
     );
     assert!(
         body.get("cache_control").is_none(),
@@ -441,7 +464,11 @@ async fn test_warmup_failure_fallback() {
         "failed warm-up leaves the provider not warmed"
     );
     // The provider still builds normal request bodies (fallback mode).
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert!(body.get("model").is_some());
 }
 
@@ -488,7 +515,11 @@ fn test_max_tokens_zero_warmup_body() {
     // `max_tokens` to 0 → truncate messages to the shared prefix (contract
     // 094).
     let provider = provider();
-    let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let mut body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     if let Some(object) = body.as_object_mut() {
         object.remove("stream");
     }
@@ -531,7 +562,7 @@ fn test_all_leading_system_messages_reach_wire() {
         ChatMessage::text("system", "[file state] read: a.rs"),
         ChatMessage::text("user", "continue"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let system = body["system"].as_array().expect("system blocks");
     assert_eq!(system.len(), 4, "blocks: {system:?}");
     // Identity header + cached core keep their 028 shape.
@@ -557,7 +588,11 @@ fn test_max_tokens_default_semantic_split() {
     // output-cap fallback constant (contract 103 separation, shadow-144
     // landing of the 093 discipline).
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert_eq!(body["max_tokens"], 128_000);
     // Structural: the build path must not reference a summary cap at all,
     // and the deleted fallback constant must not return.
@@ -619,7 +654,11 @@ fn test_anthropic_default_max_tokens_uses_capability() {
     // shadow-144); an explicit request value still passes through untouched
     // (test_explicit_max_tokens_passthrough).
     let provider = provider();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert_eq!(
         body["max_tokens"],
         super::anthropic_capability().max_output_tokens
@@ -633,7 +672,7 @@ fn test_explicit_max_tokens_passthrough() {
     let provider = provider();
     let mut req = system_and_two_turns();
     req.max_tokens = Some(1000);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     assert_eq!(body["max_tokens"], 1000);
 }
 
@@ -657,7 +696,7 @@ fn test_no_system_message_still_places_marker() {
         ChatMessage::text("user", "a"),
         ChatMessage::text("assistant", "b"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     // No system blocks, but the tool marker and message marker remain.
     assert!(body.get("system").is_none());
     let messages = body["messages"].as_array().expect("messages");
@@ -696,7 +735,7 @@ fn test_thinking_block_never_marked() {
         ),
         ChatMessage::tool_result("call-1", "file contents"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     for (index, message) in messages.iter().enumerate() {
         for block in message["content"].as_array().expect("blocks") {
@@ -743,7 +782,7 @@ fn test_tool_messages_map_to_anthropic_blocks() {
         ),
         ChatMessage::tool_result("call-9", "file contents here"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     // The assistant message carries a tool_use block with parsed input.
     let assistant = &messages[1];
@@ -786,7 +825,7 @@ fn test_parallel_tool_results_merge_into_single_user_message() {
         ChatMessage::tool_result("call-a", "contents a"),
         ChatMessage::tool_result("call-b", "contents b"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     // user, assistant(tool_use x2), user(tool_result x2) = 3 messages total.
     assert_eq!(messages.len(), 3, "merged: {messages:?}");
@@ -1137,7 +1176,11 @@ fn test_warmup_body_omits_stream() {
     // 028 system-breakpoint shape must survive the transformation untouched
     // (contract 094).
     let provider = provider();
-    let mut body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let mut body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     if let Some(object) = body.as_object_mut() {
         object.remove("stream");
     }
@@ -1209,7 +1252,7 @@ fn test_warmup_preserves_message_marker_prefix() {
         ChatMessage::text("assistant", "reply"),
         ChatMessage::text("user", "second"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     // The default marker lives on the final message's last block.
     let marker_index = messages
@@ -1268,7 +1311,7 @@ fn test_warmup_prefix_alignment_tool_tail() {
         assistant.clone(),
         tool.clone(),
     ]);
-    let real = provider.build_body(&req, CacheControlOptions::default());
+    let real = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let mut warmup = real.clone();
     let prefix_end = {
         let messages = warmup["messages"].as_array().expect("messages");
@@ -1308,7 +1351,8 @@ fn test_warmup_prefix_alignment_tool_tail() {
         tool.clone(),
         ChatMessage::text("assistant", "done"),
     ]);
-    let real_trailing = provider.build_body(&trailing, CacheControlOptions::default());
+    let real_trailing =
+        provider.build_body(&trailing, CacheControlOptions::default(), provider.effort());
     let mut warmup_trailing = real_trailing.clone();
     let prefix_end = {
         let messages = warmup_trailing["messages"].as_array().expect("messages");
@@ -1971,7 +2015,11 @@ fn test_effort_never_serializes_reasoning_effort() {
         ..AnthropicConfig::claude_sonnet()
     });
     let needle: String = ["reasoning", "_effort"].concat();
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert!(
         body.get(&needle).is_none(),
         "body must not carry {needle}: {body}"
@@ -2020,7 +2068,7 @@ fn test_top_level_keys_match_official_reference() {
     ];
     for (label, config, options) in shapes {
         let provider = AnthropicProvider::new(config);
-        let body = provider.build_body(&system_and_two_turns(), options);
+        let body = provider.build_body(&system_and_two_turns(), options, provider.effort());
         for key in body.as_object().expect("object").keys() {
             assert!(
                 OFFICIAL_TOP_LEVEL_PARAMS.contains(&key.as_str()),
@@ -2109,7 +2157,11 @@ fn test_anthropic_thinking_budget_effort_ladder() {
             effort,
             ..AnthropicConfig::claude_sonnet()
         });
-        let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+        let body = provider.build_body(
+            &system_and_two_turns(),
+            CacheControlOptions::default(),
+            provider.effort(),
+        );
         assert_eq!(
             body["thinking"]["type"],
             json!("enabled"),
@@ -2151,7 +2203,7 @@ fn test_thinking_budget_clamped_below_max_tokens() {
             stream: true,
             skip_cache_write: false,
         };
-        let body = provider.build_body(&request, CacheControlOptions::default());
+        let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
         assert_eq!(body["max_tokens"], json!(max_tokens));
         assert_eq!(
             body["thinking"]["budget_tokens"],
@@ -2178,7 +2230,7 @@ fn test_thinking_dropped_when_budget_cannot_fit() {
         stream: true,
         skip_cache_write: false,
     };
-    let body = provider.build_body(&request, CacheControlOptions::default());
+    let body = provider.build_body(&request, CacheControlOptions::default(), provider.effort());
     assert!(
         body.get("thinking").is_none(),
         "no illegal thinking block under a 1024-token cap: {body}"
@@ -2195,7 +2247,11 @@ fn test_anthropic_effort_alone_does_not_enable_thinking() {
         effort: Some(EffortLevel::High),
         ..AnthropicConfig::claude_sonnet()
     });
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert!(
         body.get("thinking").is_none(),
         "no thinking block without the switch: {body}"
@@ -2217,7 +2273,7 @@ fn test_skip_marker_absent_on_single_message() {
     let options = CacheControlOptions {
         skip_cache_write: true,
     };
-    let body = provider.build_body(&req, options);
+    let body = provider.build_body(&req, options, provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 1);
     for block in messages[0]["content"].as_array().expect("blocks") {
@@ -2283,7 +2339,7 @@ fn test_consecutive_plain_user_messages_merge_into_single_user_message() {
             "<system-reminder>\nContents of /tmp/mod/AGENTS.md:\n\nbody\n</system-reminder>",
         ),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     // user, assistant, user(merged x2) = 3 messages, no consecutive users.
     assert_eq!(messages.len(), 3, "merged: {messages:?}");
@@ -2330,7 +2386,7 @@ fn test_user_run_order_preserved_around_tool_result() {
         ),
         ChatMessage::tool_result("call-a", "ok"),
     ]);
-    let body = provider.build_body(&req, CacheControlOptions::default());
+    let body = provider.build_body(&req, CacheControlOptions::default(), provider.effort());
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 3, "user, assistant(tool_use), user(result)");
     assert_eq!(messages[0]["role"], "user");
@@ -2363,7 +2419,11 @@ fn test_anthropic_tool_result_image_block() {
             },
         ],
     );
-    let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());
+    let body = provider.build_body(
+        &request(vec![message]),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let serialized = serde_json::to_string(&body).expect("serializes");
     // Structural assertion (contract 181 revision): the wire shape is
     // pinned through the mapped content blocks, not through an OR of
@@ -2396,7 +2456,7 @@ fn test_anthropic_plain_text_session_bytes_unchanged() {
         ChatMessage::tool_result("call-1", "file body"),
         ChatMessage::assistant_tool_calls(None, Vec::new()),
     ]);
-    let body = provider.build_body(&plain, CacheControlOptions::default());
+    let body = provider.build_body(&plain, CacheControlOptions::default(), provider.effort());
     let serialized = serde_json::to_string(&body).expect("serializes");
     assert!(
         !serialized.contains("\"type\":\"image\""),
@@ -2431,6 +2491,7 @@ fn test_anthropic_parts_user_joins_pending_run() {
     let body = provider.build_body(
         &request(vec![parts_user, plain_follow]),
         CacheControlOptions::default(),
+        provider.effort(),
     );
     let messages = body["messages"].as_array().expect("messages array");
     assert_eq!(
@@ -2466,7 +2527,11 @@ fn test_anthropic_image_tool_result_has_no_empty_text_block() {
             height: None,
         }],
     );
-    let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());
+    let body = provider.build_body(
+        &request(vec![message]),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     let content = &body["messages"][0]["content"][0]["content"];
     assert_eq!(content.as_array().expect("blocks").len(), 1);
     assert_eq!(content[0]["type"], "image");
@@ -2514,7 +2579,11 @@ fn test_anthropic_runtime_effort_resets_latch() {
         .expect("relatched at the new tier");
     // The thinking budget follows the new tier: low => 4_096 (the ladder,
     // contract 135), well below the output cap.
-    let body = provider.build_body(&system_and_two_turns(), CacheControlOptions::default());
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        provider.effort(),
+    );
     assert_eq!(body["thinking"]["budget_tokens"], 4_096);
     // Re-setting the SAME level is a no-op for the latch (no needless cache
     // discard), so re-latching still holds.
@@ -2525,4 +2594,47 @@ fn test_anthropic_runtime_effort_resets_latch() {
             effort: Some(super::EffortLevel::Low),
         })
         .expect("same-level set keeps the latch");
+}
+
+#[test]
+fn test_anthropic_body_matches_latched_effort_snapshot() {
+    // Contract 182 review C12: the request body is built from the SAME
+    // effort snapshot the latch accepted, not a second read. A concurrent
+    // set_effort landing mid-request changes the NEXT request, never splits
+    // this one across two tiers (which would trip the flip check on the
+    // follow-up with a persistent InvalidRequest).
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        thinking: true,
+        ..AnthropicConfig::claude_sonnet()
+    });
+    // stream_chat's snapshot step: one read, taken BEFORE the body build.
+    let snapshot = super::RequestConfigSnapshot {
+        thinking: provider.config.thinking,
+        effort: provider.effort(),
+    };
+    provider
+        .latch_config(&snapshot)
+        .expect("latch at the constructor tier");
+    // The runtime swap lands mid-request, AFTER the snapshot was taken.
+    provider.set_effort(super::EffortLevel::Low);
+    // The body is built from the SNAPSHOT: its budget is the latched tier's
+    // (None => the default ladder, 10_000), not the new Low tier's 4_096.
+    let body = provider.build_body(
+        &system_and_two_turns(),
+        CacheControlOptions::default(),
+        snapshot.effort,
+    );
+    assert_eq!(
+        body["thinking"]["budget_tokens"], 10_000,
+        "the body matches the latched snapshot, not the mid-flight swap"
+    );
+    // And the NEXT request latches at the new tier without a flip error —
+    // the failure mode this test pins out.
+    let next = super::RequestConfigSnapshot {
+        thinking: true,
+        effort: provider.effort(),
+    };
+    provider
+        .latch_config(&next)
+        .expect("no flip error on the follow-up request");
 }

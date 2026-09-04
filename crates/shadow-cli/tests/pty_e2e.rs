@@ -272,9 +272,9 @@ fn test_pty_e2e_session_scripted_keys() {
 
     // The TUI boots through the real backend: footer hint, input line and
     // header appear.
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(
-        boot.contains("medium") && boot.contains("ask"),
+        boot.contains("default") && boot.contains("ask"),
         "footer hint rendered through the real backend: {boot:?}"
     );
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
@@ -313,7 +313,7 @@ fn test_pty_e2e_bracketed_paste_chinese_input() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     child
@@ -361,7 +361,7 @@ fn test_pty_burst_keys_all_delivered() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "medium", Duration::from_secs(10));
+    wait_for(&reader, "default", Duration::from_secs(10));
 
     child
         .stdin
@@ -395,7 +395,7 @@ fn test_pty_quit_exits_without_stray_input() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "medium", Duration::from_secs(10));
+    wait_for(&reader, "default", Duration::from_secs(10));
     assert!(
         tree_has_shadow_binary(pgid),
         "the TUI booted into its idle loop"
@@ -437,7 +437,7 @@ fn test_pty_completion_menu_renders_live() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "medium", Duration::from_secs(10));
+    wait_for(&reader, "default", Duration::from_secs(10));
 
     child
         .stdin
@@ -483,7 +483,7 @@ fn test_pty_resize_redraws_idle_tui() {
     // Boot settles well inside the resizer's 10s delay, so the snapshot
     // below predates the winsize change: ANY later byte growth is the
     // idle redraw (no keystrokes are ever sent).
-    wait_for(&reader, "medium", Duration::from_secs(8));
+    wait_for(&reader, "default", Duration::from_secs(8));
     assert!(tree_has_shadow_binary(pgid), "the TUI booted");
     std::thread::sleep(Duration::from_millis(500));
     let before = reader.snapshot().len();
@@ -1034,7 +1034,7 @@ async fn test_pty_screen_shows_delta_during_suspended_turn() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     // Submit a prompt; the turn starts against the gateway.
@@ -1079,7 +1079,7 @@ async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     // Type the probe text, then Enter. The gateway parks the finish frame,
@@ -1122,7 +1122,7 @@ fn test_pty_ime_commit_full_word_visible() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
 
     child
@@ -1163,7 +1163,7 @@ async fn test_burst_renders_at_most_tick_rate() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
 
     child
@@ -1207,7 +1207,7 @@ async fn test_first_delta_visible_within_one_tick() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
 
     child
@@ -1321,7 +1321,7 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     child
@@ -1384,7 +1384,7 @@ async fn test_pty_ask_dialog_n_denies() {
         spawn_shadow_with_gateway_env(gateway.port, &[("SHADOW_PERMISSIONS__MODE", "ask")]);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let _boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let _boot = wait_for(&reader, "default", Duration::from_secs(10));
     child
         .stdin
         .as_mut()
@@ -1424,7 +1424,7 @@ async fn test_pty_caret_edit_lands_mid_word() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let _boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let _boot = wait_for(&reader, "default", Duration::from_secs(10));
 
     let paste = "\u{1b}[200~你好世界\u{1b}[201~";
     child
@@ -1558,7 +1558,7 @@ async fn zz_probe_display_stops_mid_turn() {
     let child = guard.0.as_mut().expect("child");
 
     std::fs::write("/tmp/zz_probe_pid.txt", format!("{}", child.id())).expect("pid");
-    let boot = wait_for(&reader, "medium", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
     assert!(boot.contains('❯'), "input rendered: {boot:?}");
 
     child

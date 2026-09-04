@@ -203,7 +203,7 @@ impl CommandDispatcher {
             // usage contract instead. The interactive loop routes `/effort`
             // lines before dispatch and never reaches this arm.
             Builtin::Effort => CommandResult::Output(
-                "effort: usage `/effort <low|medium|high|max>` (session only);                  `/effort` alone shows the current level"
+                "effort: usage `/effort <low|medium|high|max>` (session only); `/effort` alone shows the current level"
                     .to_owned(),
             ),
         }

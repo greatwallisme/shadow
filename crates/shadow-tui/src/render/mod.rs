@@ -837,14 +837,20 @@ impl PermissionMode {
 
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
-/// at the CLI injection boundary.
+/// at the CLI injection boundary. `Default` is a display-only tier: it means
+/// the endpoint decides (each adapter's unset semantics differ — deepseek
+/// thinking defaults high, openai medium, anthropic the default budget), so
+/// it is the only label that is truthful across all three adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EffortLevel {
     Low,
-    #[default]
     Medium,
     High,
     Max,
+    /// No configured tier: the wire omits `reasoning_effort` and the
+    /// endpoint default applies (review fix, contract 182).
+    #[default]
+    Default,
 }
 
 impl EffortLevel {
@@ -856,6 +862,7 @@ impl EffortLevel {
             Self::Medium => "medium",
             Self::High => "high",
             Self::Max => "max",
+            Self::Default => "default",
         }
     }
 }
@@ -1279,7 +1286,7 @@ impl Model {
             turn_count: 0,
             dreaming: false,
             permission_mode: PermissionMode::Ask,
-            effort: EffortLevel::Medium,
+            effort: EffortLevel::Default,
             pending_text: Vec::new(),
             usage_in: 0,
             usage_out: 0,
@@ -3018,13 +3025,33 @@ impl Renderer {
         }
         // Transient hints follow the state segments (the removed shortcuts
         // hint's slot): exit confirmation and the running interrupt hint
-        // keep their former wording.
-        let hint = if model.exit_pending {
+        // keep their former wording — but never at the cost of the
+        // contract-131 hard floor. The floor is measured, not assumed: the
+        // model+ctx segments depend on the width themselves (label form,
+        // percent form), so the stats spans are built first and the hint is
+        // priced against what actually remains. Degradation ladder
+        // (contract-154 keeps the trailing `%` inside the width): full text
+        // -> single `!` -> absent.
+        let stats = self.stats_spans(model, width);
+        let floor = stats.iter().map(Span::width).sum::<usize>() as u16;
+        let full_hint = if model.exit_pending {
             Some("press ctrl+c again to exit")
         } else if model.activity.running {
             Some("ctrl+c to interrupt")
         } else {
             None
+        };
+        let prefix = spans.iter().map(Span::width).sum::<usize>() as u16;
+        let sep: u16 = if width < NARROW_BREAKPOINT { 1 } else { 3 };
+        let hint = match full_hint {
+            Some(text) if prefix + sep + Span::raw(text).width() as u16 + sep + floor <= width => {
+                Some(text)
+            }
+            // Ladder rung 2: a single glyph keeps the state visible when the
+            // sentence does not fit. The final rung (no room at all, and the
+            // no-hint case) falls through to `None` — the floor wins.
+            Some(_) if prefix + sep + 1 + sep + floor <= width => Some("!"),
+            _ => None,
         };
         if let Some(hint) = hint {
             spans.push(Span::raw(if width < NARROW_BREAKPOINT {
@@ -3054,7 +3081,7 @@ impl Renderer {
                 " · "
             }));
         }
-        spans.extend(self.stats_spans(model, width));
+        spans.extend(stats);
         Line::from(spans)
     }
 
@@ -3291,7 +3318,7 @@ mod tests {
     fn test_golden_frame_render() {
         // Contract 131 frame: one-line header (brand + model + provider), a
         // separator, the markdown timeline (`• ` bullet), the rule-bounded
-        // input band and the stats footer (`ask · medium` state + stats).
+        // input band and the stats footer (`ask · default` state + stats).
         let mut model = Model::new();
         model.apply(turn_started());
         model.apply(text_delta(0, "Hello, world!\nSecond line."));
@@ -3309,7 +3336,7 @@ mod tests {
                 "────────────────────────────────────────",
                 "❯                                       ",
                 "────────────────────────────────────────",
-                "ask · medium   deepseek·deepseek-chat   ",
+                "ask · default   deepseek·deepseek-chat  ",
             ]
         );
     }
@@ -5313,7 +5340,7 @@ mod tests {
             "solid rule above the input row"
         );
         assert!(
-            lines[last].starts_with("ask · medium"),
+            lines[last].starts_with("ask · default"),
             "footer stays the last row and leads with the runtime state"
         );
         assert_eq!(
@@ -5476,13 +5503,94 @@ mod tests {
     #[test]
     fn test_footer_renders_mode_and_effort_segments() {
         // Contract 182: the runtime mode and effort lead the footer,
-        // separated by a fixed ` · `, at standard width.
+        // separated by a fixed ` · `, at standard width. The default tier is
+        // the unset-effort display: "the endpoint decides".
         let mut model = Model::new();
         model.apply(turn_started());
         let lines = render_lines(&mut model, 80, 8);
         let footer = lines.last().expect("footer row");
-        assert!(footer.starts_with("ask · medium"), "footer: {footer:?}");
+        assert!(footer.starts_with("ask · default"), "footer: {footer:?}");
         assert!(!footer.contains("shortcuts"), "footer: {footer:?}");
+    }
+
+    #[test]
+    fn test_footer_hint_yields_to_hard_floor() {
+        // Contract 182 review fix: at width 39 with a running turn, the
+        // interrupt hint must never squeeze the model+ctx hard floor — the
+        // trailing `%` stays inside the width (contract 154), the hint
+        // collapses to `!` or vanishes instead.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity.running = true;
+        model.stats = super::UiStats {
+            ctx_used: 1_100_000,
+            ctx_window: 967_000,
+            ..super::UiStats::default()
+        };
+        let lines = render_lines(&mut model, 39, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.contains("ctx 100%"), "floor intact: {footer:?}");
+        assert!(
+            footer.trim_end().ends_with('%'),
+            "percent sign intact: {footer:?}"
+        );
+        assert!(
+            !footer.contains("ctrl+c to interrupt"),
+            "full hint must yield at this width: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_footer_exit_hint_yields_floor_at_30() {
+        // Contract 182 review fix: at width 30 with exit armed, the full
+        // exit hint previously erased the entire model+ctx floor; now it
+        // degrades (single `!` or absent) and the floor stays complete.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.exit_pending = true;
+        model.stats = super::UiStats {
+            ctx_used: 1_100_000,
+            ctx_window: 967_000,
+            ..super::UiStats::default()
+        };
+        let lines = render_lines(&mut model, 30, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(footer.contains("ctx 100%"), "floor intact: {footer:?}");
+        assert!(
+            footer.trim_end().ends_with('%'),
+            "percent sign intact: {footer:?}"
+        );
+        assert!(
+            !footer.contains("press ctrl+c again to exit"),
+            "full hint must yield at this width: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_footer_hint_full_text_fits_at_wide() {
+        // The degradation ladder is width-driven, not a blanket removal: at
+        // standard width the full running hint still renders.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity.running = true;
+        model.stats = super::UiStats {
+            ctx_used: 1_100_000,
+            ctx_window: 967_000,
+            ..super::UiStats::default()
+        };
+        let lines = render_lines(&mut model, 100, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(
+            footer.contains("ctrl+c to interrupt"),
+            "full hint at wide width: {footer:?}"
+        );
+    }
+
+    #[test]
+    fn test_footer_default_effort_tier_label() {
+        // The new display tier's label is the lowercase `default`, distinct
+        // from every wire tier.
+        assert_eq!(super::EffortLevel::default().label(), "default");
     }
 
     #[test]

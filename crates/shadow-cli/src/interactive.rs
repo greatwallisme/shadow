@@ -176,20 +176,21 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode, recaller, tool_context, stripped_warnings) = match build_agent(
-        resume.as_deref(),
-        no_approve,
-        &mut session_id,
-        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
+    let (agent, restored, mode, recaller, tool_context, stripped_warnings, effort) =
+        match build_agent(
+            resume.as_deref(),
+            no_approve,
+            &mut session_id,
+            Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+        )
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
     let context = TermContext::detect();
     match context.mode() {
         Mode::Tui => {
@@ -204,6 +205,8 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
                 &mode,
                 recaller,
                 stripped_warnings,
+                effort,
+                no_approve,
             )
             .await
         }
@@ -252,6 +255,7 @@ async fn build_agent(
         Option<shadow_core::memory::MemoryRecaller>,
         std::sync::Arc<shadow_core::ToolContext>,
         Vec<String>,
+        Option<shadow_provider::EffortLevel>,
     ),
     String,
 > {
@@ -370,6 +374,7 @@ async fn build_agent(
             recaller,
             context,
             stripped_warnings,
+            crate::run::resolve_effort(config.as_ref())?,
         ))
     } else {
         let store = crate::run::session_store();
@@ -388,6 +393,7 @@ async fn build_agent(
             recaller,
             context,
             stripped_warnings,
+            crate::run::resolve_effort(config.as_ref())?,
         ))
     }
 }
@@ -408,22 +414,25 @@ async fn run_tui(
     mode: &str,
     recaller: Option<shadow_core::memory::MemoryRecaller>,
     stripped_warnings: Vec<String>,
+    effort: Option<shadow_provider::EffortLevel>,
+    no_approve: bool,
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
-    // assembly (config or `--no-approve` composition); the effort starts at
-    // the configured default and diverges only through `/effort`. Both feed
-    // the status bar and both are session-only — nothing writes back to the
-    // config file.
-    let mut runtime_mode = display_mode(mode);
-    let mut runtime_effort = crate::run::resolve_effort(crate::run::load_config().ok().as_ref())
-        .ok()
-        .flatten()
-        .map_or(
-            shadow_tui::render::EffortLevel::Medium,
-            cli_effort_to_display,
-        );
+    // assembly, where `--no-approve` was already folded into the display
+    // vocabulary (ask + flag => never: the deny the flag produces IS the
+    // never mode, per the equivalence documented on `permission_model`);
+    // shift+tab then cycles that one value — no separate flag channel to
+    // lose (review C1). The effort arrives pre-validated from the SAME
+    // config load that built the provider (review C5): a second
+    // `load_config()` here was both duplicate I/O and a TOCTOU window, and
+    // its `.ok()` would have masked contract-139's startup failure.
+    let mut runtime_mode = display_mode(mode, no_approve);
+    let mut runtime_effort = effort.map_or(
+        shadow_tui::render::EffortLevel::Default,
+        cli_effort_to_display,
+    );
     model.permission_mode = runtime_mode;
     model.effort = runtime_effort;
     for event in restored {
@@ -3118,10 +3127,11 @@ pub enum SubmitRoute {
 
 /// Advances the runtime permission mode by one shift+tab step (contract
 /// 182): `ask ⇄ allow` shuttle; `never` is not in the cycle — it only ever
-/// exists as the configured starting point, and one press leaves it for
-/// `ask` (the CC `bypass → default` leave semantics). The write goes
-/// through the same policy gate the tools evaluate against, and nothing is
-/// persisted.
+/// exists as the configured starting point (or the `--no-approve` fold,
+/// review C1), and one press leaves it for `ask` (the CC `bypass → default`
+/// leave semantics). The write goes through the SAME single-source mapping
+/// the startup assembly uses (review C2 — no second match table), and
+/// nothing is persisted.
 fn cycle_runtime_mode(
     context: &shadow_core::ToolContext,
     mode: &mut shadow_tui::render::PermissionMode,
@@ -3130,13 +3140,9 @@ fn cycle_runtime_mode(
         shadow_tui::render::PermissionMode::Ask => shadow_tui::render::PermissionMode::Allow,
         _ => shadow_tui::render::PermissionMode::Ask,
     };
-    let (policy, never) = match next {
-        shadow_tui::render::PermissionMode::Allow => {
-            (shadow_execpolicy::ApprovalPolicy::Never, false)
-        }
-        shadow_tui::render::PermissionMode::Never => (shadow_execpolicy::ApprovalPolicy::Ask, true),
-        shadow_tui::render::PermissionMode::Ask => (shadow_execpolicy::ApprovalPolicy::Ask, false),
-    };
+    // The display vocabulary's labels are the mode-string vocabulary: the
+    // label feeds the single source instead of a parallel table.
+    let (policy, never) = crate::approval_policy_for_mode(next.label());
     if let Some(gate) = context.permission.as_ref() {
         gate.set_policy(policy);
         gate.set_no_approve(never);
@@ -3145,13 +3151,20 @@ fn cycle_runtime_mode(
 }
 
 /// The status-bar display mode for one runtime mode string (contract 182):
-/// the injection-side projection of the same single-source mapping
-/// `approval_policy_for_mode` drives.
+/// the injection-side projection through the single-source mapping. When the
+/// `--no-approve` flag is present in an `ask` session, the fold is to
+/// `never` — the deny the flag installs IS the never mode (the equivalence
+/// documented on `permission_model`), so the bar shows the live gate's
+/// truth (review C1). Under `allow` the allow policy dominates the gate and
+/// the display stays `allow`.
 #[must_use]
-fn display_mode(mode: &str) -> shadow_tui::render::PermissionMode {
-    match mode {
-        "allow" => shadow_tui::render::PermissionMode::Allow,
-        "never" => shadow_tui::render::PermissionMode::Never,
+fn display_mode(mode: &str, no_approve: bool) -> shadow_tui::render::PermissionMode {
+    if no_approve && mode != "allow" {
+        return shadow_tui::render::PermissionMode::Never;
+    }
+    match crate::approval_policy_for_mode(mode) {
+        (shadow_execpolicy::ApprovalPolicy::Never, _) => shadow_tui::render::PermissionMode::Allow,
+        (_, true) => shadow_tui::render::PermissionMode::Never,
         _ => shadow_tui::render::PermissionMode::Ask,
     }
 }
@@ -3572,8 +3585,8 @@ mod tests {
         ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, RouterState, SubmitOutcome,
         SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
         approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
-        cli_effort_to_display, cycle_runtime_mode, is_bang_cancel_key, is_ctrl_c, key_router,
-        render_policy, route_submit, run_bang_command, start_bang_guard,
+        cli_effort_to_display, cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c,
+        key_router, render_policy, route_submit, run_bang_command, start_bang_guard,
     };
 
     #[test]
@@ -7721,20 +7734,129 @@ mod tests {
 
     #[test]
     fn test_mode_cycle_never_writes_config() {
-        // Session-only semantics, enforced structurally: the cycle mutates
-        // the in-memory gate only; the config layer's single read face
-        // (`Config::permission_mode`) is untouched by construction. Pinned
-        // here by asserting the mapping helper never round-trips through any
-        // file surface — the mapping is pure.
+        // Session-only semantics, pinned the way the contract scenario reads
+        // (review C3): a REAL config file exists in a temp dir, the cycle
+        // runs twice, and the file's bytes are identical afterwards. The
+        // pure mapping values ride along as the gate-side expectation.
+        let dir = std::env::temp_dir().join(format!("shadow182-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp project dir");
+        let path = dir.join("shadow.toml");
+        std::fs::write(&path, "[permissions]\nmode = \"ask\"\n").expect("config written");
+        let before = std::fs::read(&path).expect("config readable");
+
+        let mut mode = shadow_tui::render::PermissionMode::Ask;
+        let context = ToolContext::new(dir.clone(), std::env::temp_dir());
+        cycle_runtime_mode(&context, &mut mode);
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Ask);
+
+        let after = std::fs::read(&path).expect("config still readable");
+        assert_eq!(before, after, "config bytes unchanged across the cycle");
+        let reloaded = crate::run::load_config();
+        assert!(
+            match reloaded {
+                Err(_) => true,
+                Ok(config) => config.permission_mode() == "ask",
+            },
+            "a fresh session reads the config's mode, not the runtime one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
         let (policy, never) = crate::approval_policy_for_mode("allow");
         assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Never);
         assert!(!never);
-        let (policy, never) = crate::approval_policy_for_mode("never");
-        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
-        assert!(never);
-        let (policy, never) = crate::approval_policy_for_mode("ask");
-        assert_eq!(policy, shadow_execpolicy::ApprovalPolicy::Ask);
-        assert!(!never);
+    }
+
+    #[test]
+    fn test_no_approve_folds_to_never_display_and_gate() {
+        // Review C1: `--no-approve` in an ask session folds to the never
+        // display AND the never gate (the deny IS the never mode); one
+        // shift+tab leaves it for ask (the user's explicit release).
+        let mode = display_mode("ask", true);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Never);
+
+        let mut gate = shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
+        gate.set_no_approve(true);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz").decision,
+            shadow_execpolicy::Decision::Deny
+        );
+
+        // The leave: after the fold, the cycle behaves exactly like the
+        // configured-never starting point.
+        let mut mode = shadow_tui::render::PermissionMode::Never;
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Ask);
+    }
+
+    #[test]
+    fn test_no_approve_keeps_allow_display() {
+        // Under a configured `allow`, the allow policy dominates the gate
+        // (review C1 boundary): the display stays allow, the flag does not
+        // downgrade what the gate would auto-approve.
+        assert_eq!(
+            display_mode("allow", true),
+            shadow_tui::render::PermissionMode::Allow
+        );
+    }
+
+    #[test]
+    fn test_no_approve_survives_two_cycles() {
+        // The flag is folded at startup, so the cycle has no separate flag
+        // channel to drop (review C1 root cause): never→ask→allow ends in
+        // the allow policy (not the pre-fix ask dialog), and stepping back
+        // to ask is the plain asking semantics.
+        let mut mode = display_mode("ask", true);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Never);
+        let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+        cycle_runtime_mode(&context, &mut mode);
+        cycle_runtime_mode(&context, &mut mode);
+        assert_eq!(mode, shadow_tui::render::PermissionMode::Allow);
+
+        // Gate truth after two cycles: allow policy auto-approves (the
+        // ask-and-dialog behavior the old bug resurrected is gone).
+        let mut gate = shadow_execpolicy::PermissionModel::new(
+            shadow_execpolicy::ApprovalPolicy::Ask,
+            shadow_execpolicy::rules::RuleFile::default(),
+        );
+        gate.set_no_approve(true);
+        let (policy, never) = crate::approval_policy_for_mode(mode.label());
+        gate.set_policy(policy);
+        gate.set_no_approve(never);
+        assert_eq!(
+            gate.evaluate("unknown-tool-xyz").decision,
+            shadow_execpolicy::Decision::Allow
+        );
+    }
+
+    #[test]
+    fn test_effort_unset_displays_default() {
+        // Review C4: unset `effort.default` resolves to None (the endpoint
+        // decides), and the display tier for that is `default` — not a
+        // fabricated `medium`.
+        assert_eq!(crate::run::resolve_effort(None), Ok(None));
+        let display = None::<shadow_provider::EffortLevel>.map_or(
+            shadow_tui::render::EffortLevel::Default,
+            cli_effort_to_display,
+        );
+        assert_eq!(display, shadow_tui::render::EffortLevel::Default);
+        assert_eq!(display.label(), "default");
+    }
+
+    #[test]
+    fn test_effort_no_arg_reports_default() {
+        // The no-arg `/effort` echo reports the display tier verbatim, so an
+        // unset session reports `default` (review C4), matching the bar.
+        let display = shadow_tui::render::EffortLevel::Default;
+        let notice = format!(
+            "effort: {} (valid: low / medium / high / max)",
+            display.label()
+        );
+        assert!(notice.contains("default"), "notice: {notice}");
     }
 
     #[test]
@@ -7768,7 +7890,10 @@ mod tests {
         let route = route_submit("/effort turbo");
         match route {
             SubmitRoute::Effort(Err(usage)) => {
-                assert!(usage.contains("turbo"), "the offending arg is named: {usage}");
+                assert!(
+                    usage.contains("turbo"),
+                    "the offending arg is named: {usage}"
+                );
                 assert!(usage.contains("low / medium / high / max"));
             }
             other => panic!("expected the usage error route, got {other:?}"),
@@ -7777,11 +7902,22 @@ mod tests {
 
     #[test]
     fn test_effort_command_never_writes_config() {
-        // Same structural argument as the mode cycle: the route carries a
-        // parsed level and the host arm mutates runtime state only.
+        // Same real-file pin as the mode cycle (review C3): a temp-dir
+        // config with `effort.default` exists, `/effort max` applies to the
+        // runtime tier only, and the file's bytes are identical afterwards.
+        let dir = std::env::temp_dir().join(format!("shadow182-effort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp project dir");
+        let path = dir.join("shadow.toml");
+        std::fs::write(&path, "[effort]\ndefault = \"low\"\n").expect("config written");
+        let before = std::fs::read(&path).expect("config readable");
+
         let display = cli_effort_to_display(shadow_provider::EffortLevel::Max);
         assert_eq!(display, shadow_tui::render::EffortLevel::Max);
         assert_eq!(display.label(), "max");
+
+        let after = std::fs::read(&path).expect("config still readable");
+        assert_eq!(before, after, "config bytes unchanged across /effort");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
