@@ -2358,6 +2358,8 @@ fn test_anthropic_tool_result_image_block() {
             crate::provider::ContentPart::Image {
                 media_type: "image/png".to_owned(),
                 data: "aGVsbG8=".to_owned(),
+                width: None,
+                height: None,
             },
         ],
     );
@@ -2421,6 +2423,8 @@ fn test_anthropic_parts_user_joins_pending_run() {
         crate::provider::ContentPart::Image {
             media_type: "image/png".to_owned(),
             data: "aGVsbG8=".to_owned(),
+            width: None,
+            height: None,
         },
     ]);
     let plain_follow = ChatMessage::text("user", "<system-reminder>tail</system-reminder>");
@@ -2458,6 +2462,8 @@ fn test_anthropic_image_tool_result_has_no_empty_text_block() {
         vec![crate::provider::ContentPart::Image {
             media_type: "image/png".to_owned(),
             data: "aGVsbG8=".to_owned(),
+            width: None,
+            height: None,
         }],
     );
     let body = provider.build_body(&request(vec![message]), CacheControlOptions::default());

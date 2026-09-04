@@ -218,18 +218,41 @@ async fn test_anti_pollution() {
 
 #[test]
 fn test_ctx_estimate_counts_image_bytes() {
-    // Contract 181: the ctx estimate meters an image message through the
-    // read-side normalizer — the base64 payload counts (the same CJK-
-    // weighted single source as text), never a zero-cost image.
+    // Contract 181 revision: the ctx estimate prices an image part at the
+    // vision formula (w×h)/750 when dimensions ride the part, and at the
+    // conservative 2000 constant when they do not — NEVER at the base64
+    // length (transport encoding, not model input).
     let image_message = ChatMessage::tool_result_parts(
         "call-i",
         vec![shadow_provider::ContentPart::Image {
             media_type: "image/png".to_owned(),
             data: "x".repeat(4096),
+            width: Some(1661),
+            height: Some(986),
         }],
     );
     let with_image = estimate_tokens_messages(std::slice::from_ref(&image_message));
-    assert!(with_image >= 1024, "image bytes meter: {with_image}");
+    // (1661*986)/750 = 2185.3 → 2186 tokens, plus the meta text.
+    let expected = (1661_u64 * 986).div_ceil(750);
+    assert!(
+        with_image >= expected && with_image < expected + 100,
+        "resolution formula meters the image: {with_image} vs {expected}"
+    );
+    // No dimensions → the 2000 constant, independent of the payload size.
+    let dimless = ChatMessage::tool_result_parts(
+        "call-j",
+        vec![shadow_provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "x".repeat(500_000),
+            width: None,
+            height: None,
+        }],
+    );
+    let dimless_estimate = estimate_tokens_messages(std::slice::from_ref(&dimless));
+    assert!(
+        (2000..2200).contains(&dimless_estimate),
+        "dimensionless image falls back to the 2000 constant: {dimless_estimate}"
+    );
     let text_only = ChatMessage::text("tool", "");
     let baseline = estimate_tokens_messages(std::slice::from_ref(&text_only));
     assert!(with_image > baseline, "image outweighs an empty text face");
@@ -244,6 +267,8 @@ fn test_image_message_immutable_in_history() {
         vec![shadow_provider::ContentPart::Image {
             media_type: "image/png".to_owned(),
             data: "aGVsbG8=".to_owned(),
+            width: None,
+            height: None,
         }],
     );
     assert_eq!(image_message.content_text(), image_message.content_text());

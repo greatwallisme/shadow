@@ -529,6 +529,8 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                             .map(|image| shadow_provider::ContentPart::Image {
                                 media_type: image.media_type.clone(),
                                 data: image.data_base64.clone(),
+                                width: None,
+                                height: None,
                             }),
                     );
                     state
@@ -644,6 +646,8 @@ fn reconstruct_tool_result(
                 vec![shadow_provider::ContentPart::Image {
                     media_type: media_type.to_owned(),
                     data: data.to_owned(),
+                    width: None,
+                    height: None,
                 }],
             ));
         return;

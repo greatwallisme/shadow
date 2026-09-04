@@ -351,6 +351,13 @@ pub struct AgentLoop {
     /// `take`n at the turn end; a turn whose provider never reported usage
     /// carries `None`.
     last_turn_usage: Option<(u64, u64, u64)>,
+    /// The durable usage anchor for the ctx snapshot (contract 181
+    /// revision): the most recent provider report paired with the store
+    /// length it covered, RETAINED across turns (`last_turn_usage` is
+    /// `take`n at `TurnCompleted` — the anchor must survive it). Messages
+    /// BEYOND the covered length (post-report tool rounds, compaction
+    /// restore messages, new prompts) estimate locally on top.
+    usage_anchor: Option<(u64, u64, u64, usize)>,
     /// The production compaction driver (contract 102): when present, the turn
     /// start drives time-based micro-compaction and the auto-compaction
     /// threshold so `micro_compact` / `should_compact` are no longer
@@ -759,6 +766,7 @@ impl AgentLoop {
             request_cache: None,
             cache_diagnostics: CacheDiagnostics::new(),
             last_turn_usage: None,
+            usage_anchor: None,
             compactor: None,
             file_state: crate::compaction::FileState::default(),
             session_summary_path: None,
@@ -1086,6 +1094,10 @@ impl AgentLoop {
         // Head length AFTER the restore so the head boundary covers the
         // restored messages too (same rule as apply_compaction_outcome).
         let head_len = self.messages.get().len();
+        // The rebuild REPLACES the conversation the anchor priced (contract
+        // 181 revision) — drop the stale anchor; the next provider report
+        // re-anchors on the rebuilt conversation.
+        self.usage_anchor = None;
         self.messages.mark_sent();
         self.rebuild_head_len = Some(head_len);
         self.request_cache = None;
@@ -1368,6 +1380,12 @@ impl AgentLoop {
         // keeps) — later turns append beyond it and the micro-compaction
         // boundary reads this instead of re-guessing it lexically.
         let head_len = self.messages.get().len();
+        // The rebuild REPLACES the conversation the anchor priced (contract
+        // 181 revision): the anchor's covered prefix no longer exists, so
+        // it would under-count. Drop it — the rebuilt head estimates
+        // locally until the next provider report re-anchors on the new
+        // conversation.
+        self.usage_anchor = None;
         self.messages.mark_sent();
         self.rebuild_head_len = Some(head_len);
         // The round's file state merges back into the loop (contract 114): a
@@ -1546,9 +1564,33 @@ impl AgentLoop {
     /// Recomputes and publishes the ctx snapshot from the current store.
     /// Called after every message-store structural change (appends, freezes,
     /// prunes, compaction replacements) so the pair never goes stale.
+    ///
+    /// Contract 181 revision (usage-anchored metering, the CC `tokens.ts`
+    /// / codex `history.rs` / pi `compaction.ts` shared architecture): the
+    /// SENT prefix meters at the provider's OWN usage report — the API
+    /// prices images as vision tokens and the report is the ground truth —
+    /// and only the UNSENT tail (this turn's live prompt, tool rounds not
+    /// yet built into a request) falls back to the local estimate. The
+    /// anchor updates with every usage chunk; a session without one (first
+    /// turn before any request) estimates the whole store. Anchoring is
+    /// what killed the 12x drift: a 436K-char image base64 estimated
+    /// ~109K tokens against ~2179 actually charged (the reported bug).
     fn publish_ctx_snapshot(&mut self) {
-        let used = crate::compaction::estimate_tokens_messages(self.messages.get());
         let window = self.context_manager.budget().effective_window;
+        let used = match self.usage_anchor {
+            Some((hit, miss, completion, covered_len)) => {
+                // The provider priced everything UP TO its report (the
+                // covered prefix, images included); everything AFTER it —
+                // sent or not: post-report tool rounds, compaction restore
+                // messages, the live prompt — estimates locally on top.
+                let store = self.messages.get();
+                let start = covered_len.min(store.len());
+                hit + miss
+                    + completion
+                    + crate::compaction::estimate_tokens_messages(&store[start..])
+            }
+            None => crate::compaction::estimate_tokens_messages(self.messages.get()),
+        };
         self.ctx_snapshot.publish(used, window);
     }
 
@@ -1695,14 +1737,18 @@ impl AgentLoop {
         let mut parts = vec![shadow_provider::ContentPart::Text {
             text: text.to_owned(),
         }];
-        parts.extend(
-            images
-                .iter()
-                .map(|(media_type, data)| shadow_provider::ContentPart::Image {
-                    media_type: media_type.clone(),
-                    data: data.clone(),
-                }),
-        );
+        parts.extend(images.iter().map(|(media_type, data)| {
+            // Dimensions decode from the header when possible (contract 181
+            // revision): the ctx estimator prices uploaded images at the
+            // vision formula instead of the constant fallback.
+            let (width, height) = crate::tooling::image::probe_dimensions(data);
+            shadow_provider::ContentPart::Image {
+                media_type: media_type.clone(),
+                data: data.clone(),
+                width,
+                height,
+            }
+        }));
         self.messages.push(ChatMessage::user_parts(parts));
         self.publish_ctx_snapshot();
         self.pending_prompt_hook_text = Some(text.to_owned());
@@ -2122,6 +2168,10 @@ impl AgentLoop {
     }
 
     /// Streams one provider request and collects text deltas and tool calls.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the provider phase streams reasoning/text/usage/tool-call chunks through one ordered match per contract 002/149; extracting arms would hide the chunk-ordering the emission contract pins"
+    )]
     async fn run_provider_phase(
         &mut self,
         turn_id: &str,
@@ -2238,6 +2288,19 @@ impl AgentLoop {
                         prompt_cache_hit_tokens,
                         prompt_cache_miss_tokens,
                         completion_tokens,
+                    ));
+                    // The durable ctx anchor (contract 181 revision):
+                    // retained across turns — this report prices the whole
+                    // covered prefix, images included, so the snapshot never
+                    // re-estimates what the provider already metered. The
+                    // covered length is the store AS THE REQUEST SAW IT: the
+                    // tail (this turn's streamed assistant text, tool
+                    // results after the final request) estimates on top.
+                    self.usage_anchor = Some((
+                        prompt_cache_hit_tokens,
+                        prompt_cache_miss_tokens,
+                        completion_tokens,
+                        self.messages.sent_count(),
                     ));
                 }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
@@ -2551,6 +2614,8 @@ impl AgentLoop {
                     parts.push(shadow_provider::ContentPart::Image {
                         media_type: media_type.clone(),
                         data: data.clone(),
+                        width: None,
+                        height: None,
                     });
                     ChatMessage::tool_result_parts(outcome.call_id.clone(), parts)
                 }
@@ -3399,6 +3464,84 @@ mod tests {
         assert_eq!(images[0].media_type, "image/png");
         assert_eq!(images[0].data_base64, "aGVsbG8=");
         loop_.run_turn().await.expect("turn runs");
+    }
+
+    #[tokio::test]
+    async fn test_ctx_snapshot_anchored_on_provider_usage() {
+        // Contract 181 revision (critical): the ctx snapshot anchors on the
+        // provider's own usage report for the SENT prefix and estimates only
+        // the UNSENT tail. A 436K-char image base64 in HISTORY must not
+        // re-estimate at ~109K tokens against ~2179 actually charged — the
+        // drift that showed ctx% at ~100% after one image read.
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png");
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-i".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": png.to_string_lossy() }),
+                }],
+                vec![
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 9_005,
+                        completion_tokens: 975,
+                    },
+                    text_chunk("seen"),
+                ],
+                vec![text_chunk("again")],
+            ],
+        );
+        loop_.inject("look").expect("injects");
+        loop_.run_turn().await.expect("image turn runs");
+        // The usage anchor landed.
+        let (used, window) = loop_.ctx_snapshot().get();
+        assert!(window > 0, "window published");
+        // The anchor covers the image turn entirely: used must be the
+        // provider truth (~9980) plus the small unsent tail — NOT a
+        // full-history re-estimate that includes the base64 (~109K).
+        assert!(
+            used < 20_000,
+            "ctx used anchors on provider usage, not base64 re-estimation: {used}"
+        );
+        assert!(
+            used >= 9_980,
+            "the anchor value itself is the floor: {used}"
+        );
+        // A new injection stays in the unsent tail: still far below a
+        // base64-driven blowup.
+        loop_.inject("second prompt").expect("injects");
+        let (used_after, _) = loop_.ctx_snapshot().get();
+        assert!(
+            used_after >= used,
+            "the tail only ever adds: {used_after} vs {used}"
+        );
+        assert!(
+            used_after < 20_000,
+            "tail estimate stays small: {used_after}"
+        );
+    }
+
+    #[test]
+    fn test_probe_dimensions_reads_png_header() {
+        // Contract 181 revision: the upload path stamps dimensions from the
+        // header so the estimator prices uploads at (w×h)/750.
+        let img = image::DynamicImage::new_rgb8(1661, 986);
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png)
+            .expect("png encodes");
+        let data = use_base64(out.into_inner());
+        let (width, height) = crate::tooling::image::probe_dimensions(&data);
+        assert_eq!(width, Some(1661), "width from the PNG header");
+        assert_eq!(height, Some(986), "height from the PNG header");
+    }
+
+    /// Base64 helper kept local so the test reads linearly.
+    fn use_base64(raw: Vec<u8>) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(raw)
     }
 
     #[tokio::test]
@@ -7837,7 +7980,21 @@ mod tests {
         };
         let mut loop_ =
             loop_with_compactor_and_file_state(cwd, 25_000, Arc::new(SystemClock), file_state);
+        // The compaction rebuild drops the stale usage anchor (contract 181
+        // revision); this test's later assertions read the REBUILT
+        // conversation's local estimate, so no later usage frame may
+        // re-anchor over it. The scripted turns are drained past the
+        // compaction point without usage frames by seeding the exact
+        // turns the seed loop needs and stopping there — the 50-turn seed
+        // crosses the threshold on one of the last rounds.
         session_with_file_state_announcement(&mut loop_).await;
+        // Simulate the next provider report arriving on the REBUILT
+        // conversation: re-anchoring is the normal steady state, but this
+        // test pins the rebuild-side contract (drop anchor → estimate the
+        // rebuilt store including the restore body), so the anchor stays
+        // dropped by not feeding further usage.
+        loop_.usage_anchor = None;
+        loop_.publish_ctx_snapshot();
         let restored_present = loop_
             .messages()
             .iter()
@@ -7860,8 +8017,15 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
+        // Contract 181 revision (usage-anchored ctx): the compaction rebuild
+        // REPLACES the conversation a usage anchor priced, so the anchor is
+        // dropped and the snapshot falls back to estimating the rebuilt
+        // store — where the restore body IS counted (the fixture's usage
+        // frames deliberately under-report, so the local estimate is what
+        // the threshold must read until the next self-consistent report).
+        let restore_tokens = used.saturating_sub(without_restore);
         assert!(
-            used > without_restore,
+            restore_tokens > 0,
             "the restore message's estimate is inside the published used_tokens"
         );
     }

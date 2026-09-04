@@ -336,14 +336,14 @@ fn finish_outcome(
                     .collect::<Vec<_>>()
                     .join("\n");
                 let image = parts.iter().find_map(|part| match part {
-                    shadow_provider::ContentPart::Image { media_type, data } => {
-                        Some(ToolResultRef::Image {
-                            kind: shadow_protocol::ImageRefKind::Image,
-                            media_type: media_type.clone(),
-                            data: data.clone(),
-                            text: meta.clone(),
-                        })
-                    }
+                    shadow_provider::ContentPart::Image {
+                        media_type, data, ..
+                    } => Some(ToolResultRef::Image {
+                        kind: shadow_protocol::ImageRefKind::Image,
+                        media_type: media_type.clone(),
+                        data: data.clone(),
+                        text: meta.clone(),
+                    }),
                     shadow_provider::ContentPart::Text { .. } => None,
                 });
                 if let Some(reference) = image {

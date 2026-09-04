@@ -107,10 +107,23 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   token），一张 163KB 截图的 base64 即 21.7 万「字符」，若计入文本账本则单图必
   degraded（真实故障：1661×986/163KB 截图 read 报「aggregate budget exceeded」，
   CC/codex 同图可读——图片走 vision token 计价与文本预算隔离，shadow 应同型）。
-  图片的上下文占压由两条既有机制独立把守，与文本预算解耦：① 线帽（编码产物
-  ≤3.75MB）在工具执行面封顶单图；② 压缩估算（`estimate_tokens_messages`/
-  `keep_region` 按 base64 字节计价）在会话面把图片计入窗口占压、驱动压缩。图片
-  结果的 spill 预算同样豁免（`budget_kind="image"` 已不走文本 spill 管线）。
+  图片结果的 spill 预算同样豁免（`budget_kind="image"` 已不走文本 spill 管线）。
+- **ctx 计量架构（2026-09-04 用户定夺：三家同型 = usage 锚定 + 尾部估算）**：
+  ctx% 不再每次全量文本重估（旧架构与 provider 实报脱节 12 倍：436K base64 字符
+  按 1/4 计 ≈ 10.9 万 token，而 provider 实报该回合 miss 仅 9005）。新架构 =
+  **provider 真实 usage 锚定 + 锚后增量粗估**（CC `tokens.ts:230-260` /
+  codex `history.rs:387-404` / pi `compaction.ts:165-243` 三家同型）：① 锚 =
+  最近一次 provider 回报的 `hit + miss + completion`（图片由 API vision 计价含在
+  miss 内，session 实证 1661×986 图 API 实收 ≈ 2179 token，与 (w×h)/750 分毫不
+  差）；② 尾部 = 锚后未发送增量消息按文本粗估 + 图片常数计。锚随每个回合的
+  usage 更新；无锚（首轮未发送）时全量粗估。**图片估算公式（用户定夺）** =
+  `(width × height) / 750`（CC vision 官方公式，tokenEstimation.ts:459-460），
+  尺寸由 `ContentPart::Image` 携带（`width`/`height` 可选字段，serde skip 序列化
+  零 wire 扰动；read 管线解码时已知、上传面解析 header）；无尺寸回落保守常数
+  2000（CC `IMAGE_MAX_TOKEN_SIZE`，estimateTokens.ts:5）。**禁止按 base64 字符数
+  计图片 token**（CC tokenEstimation.ts:458-461 明文警告：1MB PDF ≈ 1.33M base64
+  字符 → 32.5 万估算 token，API 实收 ~2000）。`keep_region` 边界成本与触发估算
+  同口径（同一图片公式），压缩触发按 usage 锚 + 尾部的同一总量判定。
 - **渲染面**：TUI 时间线 ToolResult 块渲染摘要行（`[image: png 1.2MB → 640KB 缩放]`
   形态；不渲染像素；TUI 只订阅 Event 不决策不变量不变）；server 事件帧同型摘要
   （base64 不进 UI 面）。base64 物理字节在三面（审计 JSON/事件帧/TUI 时间线）
@@ -399,15 +412,26 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 
 ### Rule: regression — 估算面与全局回归
 
-场景: ctx 快照与 compaction 估算计入图片字节
+场景: ctx 快照按 usage 锚定加尾部估算（critical）
+  标签: critical
+  测试:
+    过滤: test_ctx_snapshot_anchored_on_provider_usage
+    层级: 单元
+  假设 一个已发送多回合的会话（provider 已回报 usage）与新注入的未发送消息
+  当 发布 ctx 快照
+  那么 锚 = 最近 provider 回报的 hit+miss+completion（图片含在实报内）
+  并且 尾部 = 锚后未发送增量的文本粗估加图片公式计价
+  并且 读图回合的 ctx% 与 provider 实报同量级（base64 字符计费零出现）
+
+场景: 图片按分辨率公式计价
   测试:
     过滤: test_ctx_estimate_counts_image_bytes
     层级: 单元
-  假设 消息历史含一条图片消息（base64 N 字节）
-  当 估算 ctx 用量
-  那么 估算值计入图片字节且与文本同用 CJK 加权口径单源
-  并且 keep_region 的边界成本与触发估算同口径（图片字节计入消息成本，
-  防 keep 区按摘要行近零成本保留巨型图片消息）
+  假设 一条消息携带携带尺寸的图片 part（w×h 已知）
+  当 估算该消息 token
+  那么 图片计 (w×h)/750（CC vision 官方公式）
+  并且 无尺寸图片回落保守常数 2000
+  并且 keep_region 与触发估算同口径（同一公式）
 
 场景: 图片结果不计入回合聚合文本预算
   测试:

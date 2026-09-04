@@ -479,7 +479,9 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
                             crate::provider::ContentPart::Text { text } => {
                                 json!({ "type": "text", "text": text })
                             }
-                            crate::provider::ContentPart::Image { media_type, data } => json!({
+                            crate::provider::ContentPart::Image {
+                                media_type, data, ..
+                            } => json!({
                                 "type": "image_url",
                                 "image_url": {
                                     "url": format!("data:{media_type};base64,{data}"),
@@ -502,14 +504,14 @@ pub(crate) fn project_messages(messages: &[crate::provider::ChatMessage]) -> Vec
                     parts
                         .iter()
                         .filter_map(|part| match part {
-                            crate::provider::ContentPart::Image { media_type, data } => {
-                                Some(json!({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": format!("data:{media_type};base64,{data}"),
-                                    },
-                                }))
-                            }
+                            crate::provider::ContentPart::Image {
+                                media_type, data, ..
+                            } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{media_type};base64,{data}"),
+                                },
+                            })),
                             crate::provider::ContentPart::Text { .. } => None,
                         })
                         .collect::<Vec<_>>()
@@ -1056,6 +1058,8 @@ mod tests {
                         crate::provider::ContentPart::Image {
                             media_type: "image/png".to_owned(),
                             data: "aGVsbG8=".to_owned(),
+                            width: None,
+                            height: None,
                         },
                     ],
                 ),
@@ -1098,6 +1102,8 @@ mod tests {
                 crate::provider::ContentPart::Image {
                     media_type: "image/jpeg".to_owned(),
                     data: "anM=".to_owned(),
+                    width: None,
+                    height: None,
                 },
             ])],
             tools: None,
@@ -1134,6 +1140,8 @@ mod tests {
                     crate::provider::ContentPart::Image {
                         media_type: "image/png".to_owned(),
                         data: "aGVsbG8=".to_owned(),
+                        width: None,
+                        height: None,
                     },
                 ],
             )],
@@ -1155,6 +1163,8 @@ mod tests {
                 crate::provider::ContentPart::Image {
                     media_type: "image/png".to_owned(),
                     data: "aGVsbG8=".to_owned(),
+                    width: None,
+                    height: None,
                 },
             ])],
             tools: None,

@@ -29,13 +29,22 @@ pub enum ContentPart {
     },
     /// A base64-encoded image (contract 181). The bytes entered the message
     /// history already downscaled/downgraded by the tool layer; history is
-    /// immutable afterwards (contracts 005/044).
+    /// immutable afterwards (contracts 005/044). `width`/`height` carry the
+    /// DISPLAYED pixel dimensions for the ctx estimator's vision formula
+    /// (contract 181 revision: `(w×h)/750`) — they are internal metadata,
+    /// never serialized (the wire image block is media_type + data only).
     Image {
         /// IANA media type (`image/png`, `image/jpeg`, `image/gif`,
         /// `image/webp` — the wire vocabulary CC's tool_result uses).
         media_type: String,
         /// Raw base64 (no `data:` prefix — the adapters add their wire form).
         data: String,
+        /// Displayed pixel width, when known (contract 181 revision).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Displayed pixel height, when known (contract 181 revision).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
 }
 
@@ -54,7 +63,24 @@ impl ContentPart {
     pub const fn as_image(&self) -> Option<(&str, &str)> {
         match self {
             Self::Text { .. } => None,
-            Self::Image { media_type, data } => Some((media_type.as_str(), data.as_str())),
+            Self::Image {
+                media_type, data, ..
+            } => Some((media_type.as_str(), data.as_str())),
+        }
+    }
+
+    /// The displayed `(width, height)` of an image part, when both are
+    /// known (contract 181 revision). `None` for text parts and for
+    /// images whose dimensions were never resolved.
+    #[must_use]
+    pub const fn as_image_dimensions(&self) -> Option<(u32, u32)> {
+        match (self,) {
+            (Self::Image {
+                width: Some(width),
+                height: Some(height),
+                ..
+            },) => Some((*width, *height)),
+            _ => None,
         }
     }
 }
@@ -178,7 +204,9 @@ impl ChatMessage {
                         ContentPart::Text { text } => {
                             joined.push_str(text);
                         }
-                        ContentPart::Image { media_type, data } => {
+                        ContentPart::Image {
+                            media_type, data, ..
+                        } => {
                             let _ = write!(joined, "[image {media_type} {} bytes]", data.len());
                         }
                     }

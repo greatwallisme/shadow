@@ -972,7 +972,9 @@ fn tool_result_content(message: &crate::provider::ChatMessage) -> Value {
                     crate::provider::ContentPart::Text { text } => {
                         content.push(json!({ "type": "text", "text": text }));
                     }
-                    crate::provider::ContentPart::Image { media_type, data } => {
+                    crate::provider::ContentPart::Image {
+                        media_type, data, ..
+                    } => {
                         content.push(json!({
                             "type": "image",
                             "source": {
@@ -1049,7 +1051,9 @@ fn map_messages<'a>(
                         crate::provider::ContentPart::Text { text } => {
                             pending_user_texts.push(json!({ "type": "text", "text": text }));
                         }
-                        crate::provider::ContentPart::Image { media_type, data } => {
+                        crate::provider::ContentPart::Image {
+                            media_type, data, ..
+                        } => {
                             pending_user_texts.push(json!({
                                 "type": "image",
                                 "source": {

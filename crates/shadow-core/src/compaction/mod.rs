@@ -52,6 +52,15 @@ pub const SESSION_MEMORY_MIN_TOKENS: u64 = 10_000;
 pub const SESSION_MEMORY_MIN_MESSAGES: usize = 5;
 /// Characters per token for the byte-level approximation.
 pub const CHARS_PER_TOKEN: u64 = 4;
+/// The token estimate for ONE image content part (contract 181 revision,
+/// CC parity): `compaction/estimateTokens.ts:5` and `tokenEstimation.ts:456`
+/// both price an image at the fixed `IMAGE_MAX_TOKEN_SIZE = 2000` — the
+/// `(w×h)/750` vision formula with the pipeline's 2000px cap reaching ~5333
+/// theoretical, taken conservatively at 2000 so auto-compact never fires
+/// late. NEVER meter an image at its base64 length: base64 is transport
+/// encoding, not model input (CC tokenEstimation.ts:458-461 warns a 1MB PDF
+/// would estimate ~325K tokens against ~2000 actually charged).
+pub const IMAGE_TOKEN_ESTIMATE: u16 = 2000;
 /// Time-based micro-compaction threshold: idle time after the last assistant
 /// message beyond which stale turn tails are dropped.
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
@@ -593,21 +602,14 @@ pub fn keep_region(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             continue;
         }
         // The read-side normalizer covers the parts face (contract 181): a
-        // parts message compacts on its joined text. The image bytes count
-        // toward the message's cost at the SAME metering the trigger
-        // estimation uses (contract 181 revision) — metering the keep
-        // region on the summary text alone would let a multi-megabyte image
-        // message occupy the region at near-zero cost, and the rebuilt
-        // conversation would blow past the keep budget against the very
-        // provider limit the estimate exists to guard.
+        // parts message compacts on its joined text. Each image counts at
+        // the vision formula / constant fallback (contract 181 revision) —
+        // the SAME metering the trigger estimation uses, so the keep region
+        // and the ctx snapshot can never disagree about what an image costs.
         let text = message.content_text();
         let mut cost = estimate_tokens(&text);
-        if let Some(parts) = message.content_parts.as_ref() {
-            for part in parts {
-                if let Some((_, data)) = part.as_image() {
-                    cost += estimate_tokens(data);
-                }
-            }
+        for part in message.content_parts.as_ref().into_iter().flatten() {
+            cost += image_token_estimate(part);
         }
         let kept = if cost > budget_left {
             // The boundary message carries only its remaining-budget prefix.
@@ -922,14 +924,14 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
         .iter()
         .map(|message| {
             let mut tokens = estimate_tokens(&message.content_text());
-            // Contract 181: image payload bytes meter at their base64 length
-            // (the summary in `content_text` deliberately carries only the
-            // byte count — the raw payload would never fit a display face).
-            // Under-estimating here would delay compaction past the
-            // provider's context limit — the exact failure the metadata
-            // accounting above exists to prevent.
-            for (_, data) in message.image_parts() {
-                tokens += estimate_tokens(data);
+            // Contract 181 revision: an image prices at the vision formula
+            // (w×h)/750 when its dimensions ride the part, at the CC-parity
+            // 2000 constant when they do not. NEVER at the base64 length —
+            // base64 is transport encoding, not model input (a 436K-char
+            // payload would estimate ~109K tokens against ~2179 actually
+            // charged; the real failure that drove this revision).
+            for part in message.content_parts.as_ref().into_iter().flatten() {
+                tokens += image_token_estimate(part);
             }
             if let Some(id) = message.tool_call_id.as_deref() {
                 tokens += estimate_tokens(id);
@@ -944,6 +946,21 @@ pub fn estimate_tokens_messages(messages: &[ChatMessage]) -> u64 {
             tokens
         })
         .sum()
+}
+
+/// The token estimate for ONE content part's image payload (contract 181
+/// revision): `(width × height) / 750` with dimensions, the CC-parity
+/// [`IMAGE_TOKEN_ESTIMATE`] constant without. CC vision pricing
+/// (`tokenEstimation.ts:459-460`); 0 for non-image parts.
+#[must_use]
+pub fn image_token_estimate(part: &shadow_provider::ContentPart) -> u64 {
+    match part.as_image_dimensions() {
+        Some((width, height)) => (u64::from(width) * u64::from(height)).div_ceil(750),
+        None if matches!(part, shadow_provider::ContentPart::Image { .. }) => {
+            u64::from(IMAGE_TOKEN_ESTIMATE)
+        }
+        None => 0,
+    }
 }
 
 /// Truncates text to at most `cap_tokens` on a character boundary, using the

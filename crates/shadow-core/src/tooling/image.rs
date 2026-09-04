@@ -63,6 +63,32 @@ pub(crate) enum ImageOutcome {
 /// the format of the ACTUAL encoded bytes (contract 181 revision: a JPEG
 /// source re-encoded through its own codec reports `image/jpeg` even when
 /// the quality ladder never ran).
+/// Decodes the pixel dimensions of a base64 image WITHOUT a full decode
+/// (contract 181 revision): the ctx estimator prices uploaded images at
+/// `(w×h)/750`, so the submission path stamps dimensions from the header.
+/// `None` when the payload is not a decodable image (the estimator falls
+/// back to its constant).
+#[must_use]
+pub(crate) fn probe_dimensions(base64_data: &str) -> (Option<u32>, Option<u32>) {
+    use base64::Engine as _;
+    // The dimension fields live in the first bytes of every supported
+    // format; 64 raw bytes covers PNG (IHDR at offset 16) and WebP (VP8X
+    // at offset 12..30) with room to spare.
+    let head = base64_data
+        .get(..88)
+        .and_then(|head| base64::engine::general_purpose::STANDARD.decode(head).ok());
+    let Some(head) = head else {
+        return (None, None);
+    };
+    match image::ImageReader::new(std::io::Cursor::new(&head)).with_guessed_format() {
+        Ok(reader) => match reader.into_dimensions() {
+            Ok((width, height)) => (Some(width), Some(height)),
+            Err(_) => (None, None),
+        },
+        Err(_) => (None, None),
+    }
+}
+
 pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcome {
     let mut decoded = match image::load_from_memory(bytes) {
         Ok(decoded) => decoded,
@@ -123,7 +149,12 @@ pub(crate) fn process_image(path: &std::path::Path, bytes: &[u8]) -> ImageOutcom
     };
     ImageOutcome::Parts(vec![
         ContentPart::Text { text: meta },
-        ContentPart::Image { media_type, data },
+        ContentPart::Image {
+            media_type,
+            data,
+            width: Some(display_w),
+            height: Some(display_h),
+        },
     ])
 }
 
