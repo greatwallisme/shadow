@@ -554,6 +554,17 @@ pub enum ToolResultRef {
         /// Empty on old-session deserialize (additive field).
         #[serde(default)]
         text: String,
+        /// Displayed pixel width (contract 181 revision): stamped by the
+        /// tool outcome face when the decode knew it, so the ctx estimator
+        /// prices the part at `(w×h)/750` across resume/replay. `None`
+        /// (and zero JSONL bytes, via skip-None) when never resolved —
+        /// additive on both directions: old files deserialize to `None`,
+        /// old readers ignore the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        /// Displayed pixel height (contract 181 revision). See `width`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
 }
 
@@ -581,6 +592,21 @@ impl ToolResultRef {
             Self::Image {
                 media_type, data, ..
             } => Some((media_type.as_str(), data.as_str())),
+        }
+    }
+
+    /// The displayed `(width, height)` of an image result, when both are
+    /// known (contract 181 revision): the ctx estimator prices the part at
+    /// `(w×h)/750` across resume/replay instead of the constant fallback.
+    #[must_use]
+    pub const fn as_image_dimensions(&self) -> Option<(u32, u32)> {
+        match (self,) {
+            (Self::Image {
+                width: Some(width),
+                height: Some(height),
+                ..
+            },) => Some((*width, *height)),
+            _ => None,
         }
     }
 
@@ -804,11 +830,17 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                         tool_name,
                         budget_kind,
                         reference: ToolResultRef::Inline(
+                            // Dimensions die with the image form: the v8
+                            // downgrade projects a summary line that never
+                            // carries them (old header schemas define no
+                            // dimension fields).
                             ToolResultRef::Image {
                                 kind: ImageRefKind::Image,
                                 media_type,
                                 data,
                                 text,
+                                width: None,
+                                height: None,
                             }
                             .display_text(),
                         ),
@@ -891,6 +923,8 @@ mod tests {
             media_type: "image/png".to_owned(),
             data: "aGVsbG8=".to_owned(),
             text: String::new(),
+            width: Some(1661),
+            height: Some(986),
         };
         let json = serde_json::to_string(&image).unwrap_or_default();
         assert!(
@@ -1397,6 +1431,8 @@ mod tests {
                     media_type: "image/png".to_owned(),
                     data: String::new(),
                     text: String::new(),
+                    width: None,
+                    height: None,
                 },
             }
             .min_session_version(),

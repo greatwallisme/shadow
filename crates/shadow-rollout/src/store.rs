@@ -2434,6 +2434,8 @@ mod tests {
                         media_type: "image/png".to_owned(),
                         data: "aGVsbG8=".to_owned(),
                         text: "[Image: source: logo.png, 8x8]".to_owned(),
+                        width: Some(8),
+                        height: Some(8),
                     },
                 },
             },

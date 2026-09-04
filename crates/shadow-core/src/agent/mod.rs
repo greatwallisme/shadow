@@ -454,6 +454,11 @@ struct ProviderPhase {
     /// (contract 136): replayed on the assistant tool-call message when the
     /// provider's capability declares the replay obligation.
     reasoning: String,
+    /// True when this phase's usage chunk anchored the ctx total (contract
+    /// 181 revision): the reply this phase streams is inside `completion`,
+    /// so the assistant message it becomes must join the anchor's covered
+    /// face instead of being estimated twice.
+    covers_reply: bool,
 }
 
 /// A memoized request body for the current turn (contract 068/076). The
@@ -1204,8 +1209,11 @@ impl AgentLoop {
         }
         // Auto-compaction threshold: at most ONE round per turn. A Busy mutex
         // or a summary failure is best-effort skipped (never aborts the turn).
-        // The threshold judgement counts the FULL store (the request includes
-        // the unsent tail); only the sent prefix is compacted.
+        // The threshold judgement reads the SAME usage-anchored total the ctx
+        // snapshot publishes (contract 181 revision): the anchored total IS
+        // the full-store metering when no anchor exists, and a full local
+        // re-estimate here would resurrect the old dual-track drift through
+        // the trigger side. Only the sent prefix is compacted.
         //
         // Consecutive-failure circuit breaker (contract 027 revision
         // 2026-09-02): after MAX_AUTO_COMPACTION_FAILURES consecutive failed
@@ -1214,7 +1222,7 @@ impl AgentLoop {
         // without it a sustained provider outage turns every turn into one
         // wasted summary request). A manual `/compact` never consults the
         // breaker; any successful auto round resets the count.
-        let used_tokens = crate::compaction::estimate_tokens_messages(self.messages.get());
+        let used_tokens = self.anchored_used_tokens();
         if !compactor.should_compact(used_tokens) {
             return;
         }
@@ -1577,7 +1585,18 @@ impl AgentLoop {
     /// ~109K tokens against ~2179 actually charged (the reported bug).
     fn publish_ctx_snapshot(&mut self) {
         let window = self.context_manager.budget().effective_window;
-        let used = match self.usage_anchor {
+        let used = self.anchored_used_tokens();
+        self.ctx_snapshot.publish(used, window);
+    }
+
+    /// The usage-anchored ctx total: the provider's own report for the
+    /// covered prefix plus the local estimate of everything AFTER it, or the
+    /// full local estimate when no anchor exists. THE single source for both
+    /// ctx% display and the auto-compaction threshold (contract 181
+    /// revision): two meterings for one number is the old dual-track drift
+    /// returning through the trigger side.
+    fn anchored_used_tokens(&self) -> u64 {
+        match self.usage_anchor {
             Some((hit, miss, completion, covered_len)) => {
                 // The provider priced everything UP TO its report (the
                 // covered prefix, images included); everything AFTER it —
@@ -1590,8 +1609,7 @@ impl AgentLoop {
                     + crate::compaction::estimate_tokens_messages(&store[start..])
             }
             None => crate::compaction::estimate_tokens_messages(self.messages.get()),
-        };
-        self.ctx_snapshot.publish(used, window);
+        }
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -2047,6 +2065,14 @@ impl AgentLoop {
             self.messages.push(message);
         }
         self.messages.mark_prefix_sent(new_sent);
+        // The repair shifted the conversation under the usage anchor's
+        // covered boundary (contract 181 revision): a gap-filler inserted
+        // below it moves already-priced messages right, so slicing the tail
+        // at the old index would re-estimate a message the report already
+        // covered. Drop the anchor — the rebuilt store estimates in full
+        // until the next usage report re-anchors (the same rule as the
+        // compaction rebuild points).
+        self.usage_anchor = None;
         // Insertions moved the rebuild boundary: shift the recorded length by
         // the net growth (the repair only inserts, never removes).
         if let Some(head) = prior_head {
@@ -2118,6 +2144,16 @@ impl AgentLoop {
                 // context, then freeze it (contract 005 immutability).
                 if let Some(text) = phase.assistant_text {
                     self.messages.push(ChatMessage::text("assistant", text));
+                    // The usage anchor already priced this reply inside
+                    // `completion` (contract 181 revision): when the message
+                    // lands exactly at the covered boundary, the boundary
+                    // moves past it — estimating it again would double-count.
+                    if phase.covers_reply
+                        && let Some((hit, miss, completion, covered_len)) = self.usage_anchor
+                        && covered_len == self.messages.get().len() - 1
+                    {
+                        self.usage_anchor = Some((hit, miss, completion, covered_len + 1));
+                    }
                     self.messages.mark_sent();
                     self.publish_ctx_snapshot();
                     // Track the assistant timestamp for the time-based
@@ -2150,6 +2186,16 @@ impl AgentLoop {
                 assistant_message.reasoning_content = Some(phase.reasoning);
             }
             self.messages.push(assistant_message);
+            // Same covered-face rule as the pure-text branch (contract 181
+            // revision): the tool-call announcement is the reply whose tokens
+            // the usage anchor's `completion` already priced, so it joins the
+            // covered face when it lands at the boundary index.
+            if phase.covers_reply
+                && let Some((hit, miss, completion, covered_len)) = self.usage_anchor
+                && covered_len == self.messages.get().len() - 1
+            {
+                self.usage_anchor = Some((hit, miss, completion, covered_len + 1));
+            }
             self.publish_ctx_snapshot();
             // Freeze AFTER the tool results are backfilled: freezing before
             // execution would leave a frozen `assistant_tool_calls` message
@@ -2184,6 +2230,11 @@ impl AgentLoop {
         let mut tool_calls = Vec::new();
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();
+        // True once this phase's usage chunk anchored the ctx total (contract
+        // 181 revision): the reply this phase streams is INSIDE `completion`,
+        // so the assistant message it becomes must join the anchor's covered
+        // face instead of being estimated a second time in the tail.
+        let mut phase_covers_reply = false;
         let mut stream = Box::pin(stream);
         loop {
             if self.is_cancelled() {
@@ -2293,15 +2344,26 @@ impl AgentLoop {
                     // retained across turns — this report prices the whole
                     // covered prefix, images included, so the snapshot never
                     // re-estimates what the provider already metered. The
-                    // covered length is the store AS THE REQUEST SAW IT: the
-                    // tail (this turn's streamed assistant text, tool
-                    // results after the final request) estimates on top.
+                    // covered face is the store AS THE REQUEST SAW IT:
+                    // `build_request` sends the WHOLE store (sent or not),
+                    // and no push happens between build and chunk arrival,
+                    // so the current store length IS the request face —
+                    // `sent_count` would under-cover by the unsent tail
+                    // (the first phase's live prompt is unsent yet priced).
                     self.usage_anchor = Some((
                         prompt_cache_hit_tokens,
                         prompt_cache_miss_tokens,
                         completion_tokens,
-                        self.messages.sent_count(),
+                        self.messages.get().len(),
                     ));
+                    // The anchor's covered face (contract 181 revision):
+                    // `completion` IS the reply now streaming in — the
+                    // assistant message that lands next in history must NOT
+                    // estimate a second time. Phase end re-anchors: this
+                    // flag tells the caller to shift the covered boundary
+                    // past that message when it arrives at the current
+                    // boundary index.
+                    phase_covers_reply = true;
                 }
                 Some(Err(error)) => return Err(LoopError::Provider(error)),
                 None => break,
@@ -2318,6 +2380,7 @@ impl AgentLoop {
             tool_calls,
             assistant_text: (!assistant_text.is_empty()).then_some(assistant_text),
             reasoning: reasoning_text,
+            covers_reply: phase_covers_reply,
         })
     }
 
@@ -2605,6 +2668,8 @@ impl AgentLoop {
                     media_type,
                     data,
                     text,
+                    width,
+                    height,
                     ..
                 } => {
                     let mut parts = Vec::new();
@@ -2614,8 +2679,11 @@ impl AgentLoop {
                     parts.push(shadow_provider::ContentPart::Image {
                         media_type: media_type.clone(),
                         data: data.clone(),
-                        width: None,
-                        height: None,
+                        // The dimensions the protocol reference carried ride
+                        // into history (contract 181 revision): (w×h)/750
+                        // pricing now reaches the read path, not only uploads.
+                        width: *width,
+                        height: *height,
                     });
                     ChatMessage::tool_result_parts(outcome.call_id.clone(), parts)
                 }
@@ -3542,6 +3610,258 @@ mod tests {
     fn use_base64(raw: Vec<u8>) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    #[tokio::test]
+    async fn test_read_image_dimensions_survive_protocol_roundtrip() {
+        // Contract 181 revision (critical): the dimensions the decode
+        // pipeline knew ride the protocol reference into history — the
+        // (w×h)/750 estimator formula reaches the read path instead of
+        // falling back to the constant for every read image.
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png"); // 8x8 fixture
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-i".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": png.to_string_lossy() }),
+                }],
+                vec![text_chunk("done")],
+            ],
+        );
+        loop_.inject("look").expect("injects");
+        loop_.run_turn().await.expect("image turn runs");
+        // The tool-result message's image part carries the dimensions.
+        let image_part = loop_
+            .messages()
+            .iter()
+            .find_map(|message| {
+                message
+                    .content_parts
+                    .as_ref()?
+                    .iter()
+                    .find(|part| matches!(part, shadow_provider::ContentPart::Image { .. }))
+            })
+            .expect("an image tool-result message entered history");
+        let (width, height) = image_part
+            .as_image_dimensions()
+            .expect("dimensions rode the protocol into history");
+        assert_eq!(width, 8, "width stamped through the protocol");
+        assert_eq!(height, 8, "height stamped through the protocol");
+        // The estimator prices the part at the resolution formula.
+        let expected = (8_u64 * 8).div_ceil(750);
+        assert_eq!(
+            crate::compaction::image_token_estimate(image_part),
+            expected,
+            "(w×h)/750 pricing reaches the read path"
+        );
+    }
+
+    #[test]
+    fn test_image_dimensions_roundtrip_resume() {
+        // Contract 181 revision: dimensions persist in the session JSONL
+        // (skip-None keeps the old shape byte-identical when unknown) and
+        // survive a serialize/deserialize round trip — resume replays the
+        // part with its dimensions intact.
+        let event = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::ToolResult {
+                call_id: "call-i".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                budget_kind: Some("image".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Image {
+                    kind: shadow_protocol::ImageRefKind::Image,
+                    media_type: "image/png".to_owned(),
+                    data: "aGVsbG8=".to_owned(),
+                    text: "[Image: source: logo.png, 8x8]".to_owned(),
+                    width: Some(1661),
+                    height: Some(986),
+                },
+            },
+        };
+        let json = serde_json::to_string(&event).expect("event serializes");
+        assert!(
+            json.contains(r#""width":1661"#) && json.contains(r#""height":986"#),
+            "known dimensions persist on the JSONL face: {json}"
+        );
+        let parsed: Event = serde_json::from_str(&json).expect("event parses");
+        let EventKind::ToolResult { reference, .. } = parsed.kind else {
+            panic!("tool result expected");
+        };
+        assert_eq!(
+            reference.as_image_dimensions(),
+            Some((1661, 986)),
+            "dimensions survive the round trip"
+        );
+        // The unknown-dimension shape stays byte-identical to the pre-
+        // revision form: no new bytes for None (skip-None).
+        let legacy = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::ToolResult {
+                call_id: "call-i".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                budget_kind: Some("image".to_owned()),
+                reference: shadow_protocol::ToolResultRef::Image {
+                    kind: shadow_protocol::ImageRefKind::Image,
+                    media_type: "image/png".to_owned(),
+                    data: "aGVsbG8=".to_owned(),
+                    text: "[Image: source: logo.png, 8x8]".to_owned(),
+                    width: None,
+                    height: None,
+                },
+            },
+        };
+        let legacy_json = serde_json::to_string(&legacy).expect("legacy serializes");
+        assert!(
+            !legacy_json.contains("width") && !legacy_json.contains("height"),
+            "unknown dimensions add zero bytes: {legacy_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_usage_anchor_covers_assistant_reply() {
+        // Contract 181 revision: `completion` IS the streamed reply, so the
+        // assistant message it becomes joins the anchor's covered face —
+        // without the shift, the tail re-estimates the same reply (double
+        // count).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 100,
+                        prompt_cache_miss_tokens: 1_000,
+                        completion_tokens: 2_000,
+                    },
+                    text_chunk("a reply of some length"),
+                ],
+                vec![text_chunk("second turn reply")],
+            ],
+        );
+        loop_.inject("prompt one").expect("injects");
+        loop_.run_turn().await.expect("first turn runs");
+        // The reply landed at the covered boundary and moved it: the tail
+        // beyond the covered face is empty, so the total is exactly the
+        // anchor — zero double-counted completion.
+        let (used, _) = loop_.ctx_snapshot().get();
+        let (hit, miss, completion, covered_len) = loop_.usage_anchor.expect("the anchor is set");
+        assert_eq!(
+            covered_len, 2,
+            "the boundary moved past user prompt + assistant reply"
+        );
+        assert_eq!(
+            used,
+            hit + miss + completion,
+            "no tail remains beyond the covered face: {used}"
+        );
+        // The failure path never shifts the anchor: an empty-response phase
+        // errors before any assistant message lands, and the NEXT usage
+        // report simply re-anchors from the request face.
+        loop_.inject("prompt two").expect("injects");
+        loop_.run_turn().await.expect("second turn runs");
+        let (_, _, _, covered_after) = loop_.usage_anchor.expect("anchor survives");
+        assert!(
+            covered_after >= covered_len,
+            "the boundary only moves forward: {covered_after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_compact_trigger_uses_anchored_total() {
+        // Contract 181 revision: the compaction trigger reads the SAME
+        // anchored total as the ctx snapshot — single source. The fixture's
+        // local full-store estimate (base64 inflated) would differ wildly
+        // from the anchored number; pinning equality pins the source.
+        let (cwd, _guard) = temp_cwd();
+        let png = write_png(&cwd, "logo.png");
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![
+                vec![ProviderChunk::ToolCall {
+                    call_id: "call-i".to_owned(),
+                    tool_name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": png.to_string_lossy() }),
+                }],
+                vec![
+                    ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 9_005,
+                        completion_tokens: 975,
+                    },
+                    text_chunk("seen"),
+                ],
+                vec![text_chunk("again")],
+            ],
+        );
+        loop_.inject("look").expect("injects");
+        loop_.run_turn().await.expect("image turn runs");
+        // The trigger judgement and the snapshot publish MUST read one
+        // number: structural guard over the single source.
+        let anchored = loop_.anchored_used_tokens();
+        let (published, _) = loop_.ctx_snapshot().get();
+        assert_eq!(
+            anchored, published,
+            "trigger and snapshot read the same anchored total: {anchored}"
+        );
+        let full_estimate = crate::compaction::estimate_tokens_messages(loop_.messages.get());
+        assert_ne!(
+            anchored, full_estimate,
+            "the two meterings genuinely differ here — equality would make the single-source pin vacuous: {anchored} vs {full_estimate}"
+        );
+        // The threshold judgement itself is the shared budget rule.
+        let budget = loop_.context_manager.budget();
+        assert_eq!(
+            budget.over_threshold(anchored),
+            anchored >= budget.autocompact_threshold,
+            "the trigger rule is unchanged; only its input is single-sourced"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alternation_repair_drops_usage_anchor() {
+        // Contract 181 revision: the alternation repair rebuilds the store
+        // and must drop the usage anchor like the compaction rebuilds do —
+        // a stale covered boundary would slice the tail mid-conversation.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = vision_loop(
+            &cwd,
+            vec![vec![
+                ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 500,
+                    completion_tokens: 50,
+                },
+                text_chunk("ok"),
+            ]],
+        );
+        loop_.inject("first").expect("injects");
+        loop_.run_turn().await.expect("first turn runs");
+        assert!(loop_.usage_anchor.is_some(), "the anchor is set");
+        // Force a genuine `[user, user]` adjacency (the repair's trigger):
+        // rebuild the store in the broken shape the timeout prune leaves
+        // behind, keeping the anchor live.
+        loop_.messages = crate::context::MessageStore::new();
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", "question one"));
+        loop_
+            .messages
+            .push(shadow_provider::ChatMessage::text("user", "question two"));
+        loop_.messages.mark_prefix_sent(2);
+        loop_.ensure_role_alternation();
+        assert!(
+            loop_.usage_anchor.is_none(),
+            "the repair drops the stale anchor"
+        );
     }
 
     #[tokio::test]

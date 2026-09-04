@@ -337,12 +337,21 @@ fn finish_outcome(
                     .join("\n");
                 let image = parts.iter().find_map(|part| match part {
                     shadow_provider::ContentPart::Image {
-                        media_type, data, ..
+                        media_type,
+                        data,
+                        width,
+                        height,
                     } => Some(ToolResultRef::Image {
                         kind: shadow_protocol::ImageRefKind::Image,
                         media_type: media_type.clone(),
                         data: data.clone(),
                         text: meta.clone(),
+                        // Contract 181 revision: the dimensions the decode
+                        // pipeline already knew ride the protocol reference —
+                        // the ctx estimator prices the part at (w×h)/750 and
+                        // resume replays them verbatim.
+                        width: *width,
+                        height: *height,
                     }),
                     shadow_provider::ContentPart::Text { .. } => None,
                 });
@@ -1073,6 +1082,8 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 data: "aGVsbG8=".repeat(30_000), // 240K base64 chars, over any text cap
                 text: "[Image: source: logo.png, 8x8]".to_owned(),
+                width: None,
+                height: None,
             },
             budget_kind: "image".to_owned(),
             result_chars: None,
@@ -1097,6 +1108,8 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 data: "aGVsbG8=".repeat(30_000),
                 text: String::new(),
+                width: None,
+                height: None,
             },
             budget_kind: "image".to_owned(),
             result_chars: None,

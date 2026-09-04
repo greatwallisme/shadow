@@ -40,8 +40,17 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   `ToolResultRef` 增加 `Image { kind, media_type, data, text }` 形态（`text` 携带
   meta 行随图片同载体进历史与 provider 请求，可空）；`UserPrompt` 事件增加
   additive 可选 `images` 字段（非空才序列化，纯文本提示零字节扰动）——上传图片
-  的持久化载体（resume 后上传图片原样重放的唯一词汇）。两者含图形态的
+  的持久化载体（resume 后上传图片原样重放的唯一词汇）。
+  **Image 形态再扩展 additive `width`/`height` 可选字段（2026-09-04 评审定夺：
+  尺寸单源走协议）**：`#[serde(default)]`，旧会话/旧读者双向零 Corrupt
+  （缺字段反序列化为 None、未知字段被忽略），`min_session_version` 保持 8；
+  `finish_outcome` 从 ContentPart 原样盖章（read 管线解码时已知）、历史回填与
+  resume 重建臂读回——尺寸经协议走完全程，ctx 分辨率公式对 read 路径真实生效
+  （修订前尺寸在 ToolResultRef 边界被剥、回填恒 None、公式对 read 恒落常数）。
+  两者含图形态的
   `min_session_version` 均报 8；会话 JSONL `version` 由 7 → 8
+  （`ChatMessage::image_parts()` 旧 base64 计价消费者已绝迹，随本修订删除——
+  其 base64 字符计价语义正是 ctx 计量条明令禁止的口径，留着即复诱因）
   （`CURRENT_SESSION_VERSION` 单源移动，shadow-contract 注册 v7→v8 迁移步骤）。
   base64 进 JSONL（用户定夺 Q2：CC sessionStorage.ts:1950
   与 codex policy.rs:26 两家原样落盘同型；resume 后图片仍可见；文件体积随图片
@@ -123,7 +132,18 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   2000（CC `IMAGE_MAX_TOKEN_SIZE`，estimateTokens.ts:5）。**禁止按 base64 字符数
   计图片 token**（CC tokenEstimation.ts:458-461 明文警告：1MB PDF ≈ 1.33M base64
   字符 → 32.5 万估算 token，API 实收 ~2000）。`keep_region` 边界成本与触发估算
-  同口径（同一图片公式），压缩触发按 usage 锚 + 尾部的同一总量判定。
+  同口径（同一图片公式）。
+  **锚覆盖面与压缩触发同源（2026-09-04 评审定夺）**：
+  ① 锚值 = `hit + miss + completion` 不变，但覆盖面必须钉准——usage 回报锚定
+  请求面的全量（`hit+miss` 计请求可见前缀、`completion` 计紧随其后入史的那条
+  assistant 消息），故该 assistant 消息恰落锚界时**索引前移一位**，completion
+  所计回复不得在尾部再估一次（修订前双计一份回复长度）；失败/空响应等无 usage
+  锚更新路径不前移。② 压缩触发与 ctx 快照**同一总量单源**：`should_compact`
+  读锚定总量（锚 + 尾部；无锚回落全量粗估），禁止回到全量本地重估的旧双轨
+  （修订前触发面全量重估与 spec 句子脱节，锚定只喂了显示面）。③ store 结构
+  变更必须废锚或平移：compaction 两重建点废锚之外，`ensure_role_alternation`
+  的边界下 gap-filler 插入同样重置锚界（修订前漏网，多计一条已计价消息）。
+  锚废后至下次 usage 回报前为全量粗估窗口（方向偏安全，下次回报自愈）。
 - **渲染面**：TUI 时间线 ToolResult 块渲染摘要行（`[image: png 1.2MB → 640KB 缩放]`
   形态；不渲染像素；TUI 只订阅 Event 不决策不变量不变）；server 事件帧同型摘要
   （base64 不进 UI 面）。base64 物理字节在三面（审计 JSON/事件帧/TUI 时间线）
@@ -144,6 +164,7 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - crates/shadow-protocol/src/**（ToolResultRef 图片形态、session version 8）
 - crates/shadow-core/src/tooling/mod.rs（read 图片分支）
 - crates/shadow-core/src/tools/mod.rs（ToolOutput 结构化输出形态）
+- crates/shadow-core/src/tools/orchestrator.rs（finish_outcome 尺寸盖章进协议 reference）
 - crates/shadow-core/src/agent/**（消息组装、门控、ctx 快照估算）
 - crates/shadow-core/src/compaction/**（多模态消息估算/投影）
 - crates/shadow-core/src/subagent/**（subagent 结果消息面）
@@ -422,6 +443,7 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   那么 锚 = 最近 provider 回报的 hit+miss+completion（图片含在实报内）
   并且 尾部 = 锚后未发送增量的文本粗估加图片公式计价
   并且 读图回合的 ctx% 与 provider 实报同量级（base64 字符计费零出现）
+  并且 compaction 重建后锚已废（快照回落全量粗估直至下次 usage 回报）
 
 场景: 图片按分辨率公式计价
   测试:
@@ -432,6 +454,52 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
   那么 图片计 (w×h)/750（CC vision 官方公式）
   并且 无尺寸图片回落保守常数 2000
   并且 keep_region 与触发估算同口径（同一公式）
+
+场景: 图片尺寸经协议走全程（critical）
+  标签: critical
+  测试:
+    过滤: test_read_image_dimensions_survive_protocol_roundtrip
+    层级: 单元
+  假设 多模态会话 read 一张已知尺寸的 png
+  当 工具结果经 finish_outcome 进协议 reference 并回填消息历史
+  那么 协议 ToolResultRef::Image 携带与解码产物一致的 width/height
+  并且 历史回填的消息图片 part 尺寸与协议一致（分辨率公式真实生效）
+  并且 provider 请求 JSON 零该二字段（adapter 面），JSONL 落盘含已知尺寸、
+  未知尺寸零新增字节（skip-None，旧形态逐字节不变）
+
+场景: resume 后图片尺寸原样重放
+  测试:
+    过滤: test_image_dimensions_roundtrip_resume
+    层级: 单元
+  假设 含尺寸的图片 tool result 已落会话 JSONL（version 8）
+  当 resume 该会话并重建消息
+  那么 重建的图片 part 尺寸与落盘时一致（缺字段旧会话反序列化为 None）
+
+场景: 锚界前移零双计 completion
+  测试:
+    过滤: test_usage_anchor_covers_assistant_reply
+    层级: 单元
+  假设 一个 usage 回报后 assistant 回复恰好入史
+  当 发布 ctx 快照
+  那么 锚界把该 assistant 消息含入覆盖面（尾部零重复估算同一份回复）
+  并且 失败与空响应路径不前移锚界
+
+场景: 压缩触发与 ctx 快照同源锚定总量
+  测试:
+    过滤: test_auto_compact_trigger_uses_anchored_total
+    层级: 单元
+  假设 会话锚定 provider 实报（远低于全量文本重估值）
+  当 锚定总量越过 auto-compact 阈值
+  那么 压缩触发读锚定总量（与 ctx 快照同一数字）
+  并且 全量本地重估不再参与触发判定（旧双轨禁绝）
+
+场景: gap-filler 插入重置锚界
+  测试:
+    过滤: test_alternation_repair_drops_usage_anchor
+    层级: 单元
+  假设 锚活跃时 ensure_role_alternation 在边界下插入 gap-filler
+  当 修复重建 store
+  那么 锚已重置（快照回落全量粗估，不再按旧锚界切片）
 
 场景: 图片结果不计入回合聚合文本预算
   测试:
@@ -466,6 +534,8 @@ TUI 粘贴/拖拽入口搁置（用户 2026-09-03 定夺；crossterm 0.28 `Event
 - 图片生成/输出（本合约只做输入面）
 - WebUI 之外的远程入口（ssh 面、rpc 面图片输入另立）
 - 图片 OCR/本地模型处理（红线：禁本地模型）
+- 锚值构成改为仅 hit+miss（2026-09-04 评审定夺：completion 属三家同型锚值的
+  一部分，只修覆盖面钉准，不翻原定夺）
 
 <!-- lint-ack: bdd-implementation-detail-step — 三处触发词（read/推进回合/build_body）是行为级 API 步骤而非 UI 程序步骤，属启发词误报 -->
 <!-- lint-ack: decision-coverage — WebUI 上传控件为零构建静态资产（Vanilla JS），无 Rust 测试面；其行为由 server-upload Rule 场景在 WS 协议层覆盖，DOM 安全面由 test_app_js_mime_check_is_regex_test_call_form 结构断言钉住 -->
