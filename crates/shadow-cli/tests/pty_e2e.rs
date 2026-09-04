@@ -1065,6 +1065,56 @@ async fn test_pty_screen_shows_delta_during_suspended_turn() {
     let _ = reader.snapshot();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
+    // The field report: after Enter, the submitted text kept sitting in the
+    // input bar until the reply arrived, reading as a missed Enter. The 176
+    // rework removed the turn-loop-head sync, so the Submit arm must
+    // sync-and-draw itself — the regression guard lives in
+    // `test_submit_arm_syncs_render_copy_before_routing`; this e2e pins the
+    // observable shape end to end: a submitted prompt starts a REAL turn
+    // against the provider and the loop keeps operating afterwards.
+    let gateway = live_stream_gateway::start().await;
+    let (child, reader) = spawn_shadow_with_gateway(gateway.port);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+
+    let boot = wait_for(&reader, "? for shortcuts", Duration::from_secs(10));
+    assert!(boot.contains('❯'), "input line rendered: {boot:?}");
+
+    // Type the probe text, then Enter. The gateway parks the finish frame,
+    // so the turn stays in flight through the assertion window.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"hello\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+
+    // The turn really ran: the provider got the request and its streamed
+    // delta rendered while the finish frame is still parked.
+    let screen = wait_for(&reader, "LIVE-DELTA-0", Duration::from_secs(10));
+    assert!(
+        gateway.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the turn actually ran against the gateway"
+    );
+    assert!(
+        screen.contains('❯'),
+        "the input bar stays rendered: {screen:?}"
+    );
+
+    // Release the finish frame and let the turn settle before teardown.
+    let released = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/release", gateway.port))
+        .send()
+        .await
+        .expect("release posted");
+    assert!(released.status().is_success());
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = reader.snapshot();
+}
+
 #[test]
 fn test_pty_ime_commit_full_word_visible() {
     // Contract 152 e2e: an IME whole-word commit renders every glyph and

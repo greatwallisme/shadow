@@ -1704,6 +1704,20 @@ async fn event_loop(
                 let text = text.trim().to_owned();
                 prompt.clear();
                 menu = None;
+                // The submit leaves the input bar in the SAME frame: the
+                // render copy syncs here, because the 176 rework removed the
+                // turn-loop-head draw — the turn loop's only sync point is
+                // the mid-turn input arm, so the submitted text would
+                // otherwise sit in the bar for the whole turn (it read as a
+                // missed Enter). The Input wake class keeps this an immediate
+                // draw; one frame per submit, the tick discipline untouched.
+                model.prompt.clear();
+                model.prompt.push_str(prompt.text());
+                model.prompt_caret = prompt.cursor();
+                model.completion = None;
+                if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                    terminal.draw(|frame| renderer.draw(frame, model))?;
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -6053,6 +6067,39 @@ mod tests {
         assert!(
             run_non_test.contains("agent.submit_prompt(&prompt)"),
             "run.rs submits through the same single entry"
+        );
+    }
+
+    #[test]
+    fn test_submit_arm_syncs_render_copy_before_routing() {
+        // The submitted line must leave the input bar in the SAME frame: the
+        // render-discipline rework (176) removed the turn-loop-head sync, so
+        // the Submit arm is the only point that clears the render copy before
+        // the turn runs — skipping it painted the submitted text in the input
+        // bar for the whole turn (field report: it read as a missed Enter).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        let arm = non_test
+            .split("UiAction::Submit(text) => {")
+            .nth(1)
+            .expect("the Submit arm exists in the interactive loop");
+        let head = arm
+            .split("match route_submit")
+            .next()
+            .expect("the arm head routes through route_submit");
+        assert!(
+            head.contains("model.prompt.clear()"),
+            "the Submit arm clears the render copy before routing"
+        );
+        assert!(
+            head.contains("model.completion = None"),
+            "the Submit arm closes the completion overlay's render copy"
+        );
+        assert!(
+            head.contains("render_policy(WakeKind::Input)"),
+            "the Submit arm draws through the Input wake class"
         );
     }
 
