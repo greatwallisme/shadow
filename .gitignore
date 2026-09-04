@@ -15,3 +15,10 @@ shadow.toml
 # Runtime session data
 .shadow/
 .shadow.local/
+
+# Debug/verification screenshots (defect evidence lives in session JSONL + memory, not the repo)
+fail.png
+img4readtest.png
+
+# planning-with-files session archives (process artifacts, never committed)
+.planning/
