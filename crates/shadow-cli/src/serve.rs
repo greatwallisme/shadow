@@ -100,6 +100,13 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
 /// system prompt a `shadow run` session would.
 async fn assemble_driver() -> Result<ServeRunner, String> {
     let config = crate::run::load_config().ok();
+    // Contract 184 F5: the hook section resolves BEFORE the provider is
+    // built, so a misconfigured hook surfaces as the config error it is —
+    // never masked behind a downstream provider diagnostic.
+    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return Err(e);
+    }
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let mut registry = shadow_core::tooling::builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));

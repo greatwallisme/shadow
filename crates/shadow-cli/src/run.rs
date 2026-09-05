@@ -2076,6 +2076,16 @@ pub async fn run(
     no_approve: bool,
 ) -> ExitCode {
     let config = load_config().ok();
+    // Contract 184 F5: the hook section resolves BEFORE the provider is
+    // built — a misconfigured hook is the operator's config problem and must
+    // surface as such, never masked behind a downstream provider diagnostic
+    // (the masked ordering made a broken local-layer TOML report "no API key
+    // configured" instead of the parse error naming the file and line).
+    // The resolved entries carry into the later `apply_hooks` through the
+    // same resolver; re-resolution is pure and cheap.
+    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
+        return fail(json, &e, 2);
+    }
     let provider = match build_provider(fixture.as_deref(), config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
@@ -3377,6 +3387,94 @@ mod tests {
             .expect("loads merged config");
         assert!(!config.project_trusted());
         assert!(config.project_instructions().is_empty());
+    }
+
+    #[test]
+    fn test_unreachable_hook_event_rejected() {
+        // Contract 184 F2: a producer-less hook event is a classified
+        // startup error naming the event and the reachable vocabulary.
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.session_end]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let err = shadow_config::hooks_from_config(Some(&config))
+            .expect_err("unreachable event rejected");
+        assert!(
+            err.contains("session_end") && err.contains("would never fire"),
+            "the error names the event: {err}"
+        );
+    }
+
+    #[test]
+    fn test_reachable_hook_events_still_accepted() {
+        // Contract 184 F2: the twelve reachable events resolve; the
+        // rejection set covers exactly the other four.
+        let reachable = [
+            "session_start",
+            "user_prompt_submit",
+            "pre_tool_use",
+            "post_tool_use",
+            "post_tool_use_failure",
+            "permission_request",
+            "permission_denied",
+            "post_compact",
+            "subagent_start",
+            "subagent_stop",
+            "stop",
+            "stop_failure",
+        ];
+        for event in reachable {
+            let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_global(
+                    toml::from_str(&format!("[hooks.{event}]\ncommand = \"echo x\"\n"))
+                        .expect("parses"),
+                )
+                .load()
+                .expect("loads");
+            let hooks = shadow_config::hooks_from_config(Some(&config))
+                .unwrap_or_else(|e| panic!("{event} rejected: {e}"));
+            assert_eq!(hooks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_config_error_precedes_provider_error() {
+        // Contract 184 F5: the run-entry pre-check rejects a misconfigured
+        // hook section BEFORE any provider construction — the surfaced
+        // error is the config diagnostic, never "no API key configured".
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.wrong_event]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        // The exact predicate the run entry uses; a provider would never be
+        // reached once this rejects.
+        let precheck = shadow_config::hooks_from_config(Some(&config));
+        assert!(precheck.is_err(), "the pre-check rejects the section");
+        assert!(
+            precheck.expect_err("named").contains("wrong_event"),
+            "the error names the config problem"
+        );
+    }
+
+    #[test]
+    fn test_array_syntax_error_names_single_section_rule() {
+        // Contract 184 F8: the [[hooks.<event>]] spelling states the
+        // one-section rule instead of a bare type complaint.
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[[hooks.pre_tool_use]]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let err = shadow_config::hooks_from_config(Some(&config)).expect_err("array rejected");
+        assert!(
+            err.contains("one hooks.<event> section"),
+            "the error states the rule: {err}"
+        );
     }
 
     #[test]
@@ -6999,7 +7097,7 @@ mod tests {
         // Downgrade the header to v5 in place: the pre-v6 resume case.
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":8", "\"version\":5", 1);
+        let downgraded = raw.replacen("\"version\":9", "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"

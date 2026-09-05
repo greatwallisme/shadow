@@ -19,6 +19,13 @@ use crate::out;
 )]
 pub async fn run(no_approve: bool) -> ExitCode {
     let config = crate::run::load_config().ok();
+    // Contract 184 F5: the hook section resolves BEFORE the provider is
+    // built, so a misconfigured hook surfaces as the config error it is —
+    // never masked behind a downstream provider diagnostic.
+    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return ExitCode::from(2);
+    }
     let provider = match crate::run::build_provider(None, config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
@@ -379,6 +386,10 @@ where
 }
 
 /// Handles one request line, always producing a well-formed JSON-RPC response.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per RPC method; the F3 compaction anchor wiring lives beside the arm it serves"
+)]
 async fn handle(
     agent: &mut AgentLoop,
     line: &str,
@@ -499,7 +510,16 @@ async fn handle(
                 )
                 .await
             {
-                Ok(events) => Ok(json!({ "ok": true, "events": events })),
+                Ok(events) => {
+                    // Contract 184 F3: the manual compaction face dispatches
+                    // hooks too — the Compaction events run through the same
+                    // emit anchor the auto path uses, so a `post_compact`
+                    // hook fires here exactly as it does on the automatic
+                    // rounds.
+                    let mut wired = Vec::with_capacity(events.len());
+                    agent.emit_events_through_anchor(&mut wired, events).await;
+                    Ok(json!({ "ok": true, "events": wired }))
+                }
                 Err(e) => Err(e.to_string()),
             }
         }

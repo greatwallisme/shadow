@@ -278,6 +278,13 @@ async fn build_agent(
         .map(crate::run::stripped_key_warnings)
         .unwrap_or_default();
     let provider = crate::run::build_provider(None, config.as_ref())?;
+    // Contract 184 F5: the hook section resolves BEFORE the provider is
+    // built, so a misconfigured hook surfaces as the config error it is —
+    // never masked behind a downstream provider diagnostic.
+    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
+        crate::err_out(format!("shadow: {e}"));
+        return Err(e);
+    }
     let model = provider.model().to_owned();
     let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -840,6 +847,13 @@ pub(crate) async fn run_compact_command(
         )
         .await
         .map_err(|e| e.to_string())?;
+    // Contract 184 F3: the manual compaction face dispatches hooks too — the
+    // round's `Compaction` events run through the emit anchor so a
+    // `post_compact` hook fires exactly as on the automatic rounds. The
+    // anchor's additions (hook failure records) join the persisted batch.
+    let mut wired = Vec::with_capacity(events.len());
+    agent.emit_events_through_anchor(&mut wired, events).await;
+    let events = wired;
     // Persist the compaction events into the child BEFORE the caller's
     // pointer switches: on failure the pointer stays on the parent, so no
     // half-switched state exists (contract 073).

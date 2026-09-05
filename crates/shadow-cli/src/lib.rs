@@ -548,12 +548,14 @@ enabled = false
 # connect_timeout_secs = 10
 
 # ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
-# 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上；事件名取 16 事件
-# 词汇表（session_start / session_end / user_prompt_submit / user_prompt_expansion
-# / pre_tool_use / post_tool_use / post_tool_use_failure / permission_request
-# / permission_denied / pre_compact / post_compact / subagent_start /
-# subagent_stop / stop / stop_failure / config_change）。
-# 命令形态四选一（同一段配多个形态是启动错误）：
+# 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
+# 当前可触发的事件名有 12 个：session_start / user_prompt_submit / pre_tool_use
+# / post_tool_use / post_tool_use_failure / permission_request / permission_denied
+# / post_compact / subagent_start / subagent_stop / stop / stop_failure。
+# 其余 4 个词汇表名字（session_end / user_prompt_expansion / pre_compact /
+# config_change）当前没有生产者，配置了会启动报错（合约 184）。
+# 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
+# 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 展开为回合 prompt）：
 #   command = "<shell 命令行>"        —— 经平台 shell 执行；上下文 JSON 写入 stdin
 #   [hooks.<event>.http]              —— 发一个 HTTP 请求
 #   url = "https://audit.example/hook"

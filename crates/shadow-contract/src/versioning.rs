@@ -139,6 +139,10 @@ impl ChangeLog {
 /// product actually carries, not an empty framework. The session v0→v1
 /// step mirrors the concrete migration in [`crate::migrate_header`].
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one registration block per shipped breaking change; the version history reads as a linear ledger"
+)]
 pub fn shipped_changelog() -> ChangeLog {
     let mut log = ChangeLog::new();
     // The v0→v1 session header migration really shipped (migrate_header).
@@ -272,6 +276,18 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive reference form on tool_result only — header identity, no data migration",
     )
     .expect("shipped session v8 migration registers");
+    // Contract 184: the `hook_failed` event kind joins the vocabulary —
+    // additive on EVENT lines only, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 9,
+            surface: Surface::Session,
+            description: "event vocabulary gains hook_failed (hook runtime failure record)"
+                .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v9 migration registers");
     log
 }
 

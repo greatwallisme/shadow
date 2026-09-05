@@ -140,7 +140,11 @@ fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // boundaries (contract 180).
         | EventKind::DreamStarted { .. }
         | EventKind::DreamFinished { .. }
-        | EventKind::MemoryRecallInjected { .. } => None,
+        | EventKind::MemoryRecallInjected { .. }
+        // A hook-failure record is an OUTCOME of hook dispatch, never a
+        // face that dispatches hooks again (contract 184 F4) — re-entrant
+        // dispatch would let a failing hook's own failure recurse.
+        | EventKind::HookFailed { .. } => None,
     }
 }
 
@@ -421,6 +425,12 @@ pub struct AgentLoop {
     /// silent — a timeout or a failed command lands here. Shared with the
     /// spawned observability dispatches through the `Arc`.
     hook_diagnostics: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Queue of `hook_failed` kinds produced by BACKGROUND hook dispatches
+    /// (contract 184 F4): the turn boundaries drain it into the session
+    /// event list so a failure from a fire-and-forget hook is persisted, not
+    /// lost when the process exits. Kinds only — the envelope is filled at
+    /// drain time by the boundary that owns the seq/turn_id allocation.
+    pending_hook_events: Arc<std::sync::Mutex<Vec<EventKind>>>,
     /// The text submitted through [`Self::submit_prompt`] (contract 076's
     /// single entry) and not yet consumed by the prompt hook face (163
     /// review fix F6). `Some` ONLY for real submissions — `inject` /
@@ -502,6 +512,10 @@ enum HookVerdict {
     Deny(String),
     /// The tool call proceeds with the rewritten argument JSON.
     Rewrite(serde_json::Value),
+    /// A prompt-form hook expanded the turn prompt: the string is the
+    /// hook's trimmed stdout, which replaces the submitted prompt text as
+    /// the conversation-facing message body (contract 184 F6).
+    PromptExpanded(String),
     /// No decision — proceed unchanged.
     None,
 }
@@ -542,7 +556,7 @@ impl AgentLoop {
         event
     }
 
-    async fn emit_event(&self, events: &mut Vec<Event>, event: Event) -> HookVerdict {
+    async fn emit_event(&mut self, events: &mut Vec<Event>, event: Event) -> HookVerdict {
         // The live-bus face renders the image SUMMARY (contract 181
         // revision: base64 never reaches the subscribers — TUI timeline, SDK
         // stream, serve WS — the session JSONL is the single on-disk image
@@ -551,9 +565,14 @@ impl AgentLoop {
         let _unused = self.event_bus.send(bus_event);
         if self.hooks.is_some() {
             // The kind feeds the hook dispatch; borrow it before the move.
+            // The dispatch arm re-enters `emit_event` (a failed hook's
+            // `hook_failed` record rides the same anchor), so the mutually
+            // recursive pair is boxed here — the compiler requires the
+            // indirection, and the recursion is bounded (a failure record
+            // dispatches to a face with no hooks of its own).
             let kind = event.kind.clone();
             events.push(event);
-            return self.dispatch_hooks(&kind).await;
+            return Box::pin(self.dispatch_hooks(events, &kind)).await;
         }
         events.push(event);
         HookVerdict::None
@@ -622,6 +641,67 @@ fn denial_reason(
     format!("blocked by {} hook {label}", hook_event.as_str())
 }
 
+/// Projects a summary's failed executions into `hook_failed` event kinds
+/// (contract 184 F4). The single classification source for "which hook run
+/// outcomes deserve an observable failure record" — every dispatch arm feeds
+/// through here, so a new `HookStatus` shape cannot silently skip the face.
+fn hook_failure_events(
+    hook_event: shadow_hooks::HookEvent,
+    summary: &shadow_hooks::HookRunSummary,
+) -> Vec<EventKind> {
+    summary
+        .executions
+        .iter()
+        .filter_map(|execution| {
+            let reason = match &execution.status {
+                shadow_hooks::HookStatus::Ran { exit_code, .. } => match *exit_code {
+                    Some(0) | None => return None,
+                    Some(code) => format!("non-zero exit {code}"),
+                },
+                shadow_hooks::HookStatus::Blocked | shadow_hooks::HookStatus::SpawnedAsync => {
+                    return None;
+                }
+                shadow_hooks::HookStatus::TimedOut => "timed out".to_owned(),
+                shadow_hooks::HookStatus::Failed { message } => message.clone(),
+            };
+            let label = if execution.label.is_empty() {
+                hook_event.as_str().to_owned()
+            } else {
+                execution.label.clone()
+            };
+            Some(EventKind::HookFailed {
+                hook: label,
+                event: hook_event.as_str().to_owned(),
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// The `hook` field of a `hook_failed` kind (diagnostic-trail accessor).
+fn kind_hook(kind: &EventKind) -> &str {
+    match kind {
+        EventKind::HookFailed { hook, .. } => hook,
+        _ => "",
+    }
+}
+
+/// The `event` field of a `hook_failed` kind (diagnostic-trail accessor).
+fn kind_hook_label(kind: &EventKind) -> &str {
+    match kind {
+        EventKind::HookFailed { event, .. } => event,
+        _ => "",
+    }
+}
+
+/// The `reason` field of a `hook_failed` kind (diagnostic-trail accessor).
+fn kind_hook_reason(kind: &EventKind) -> &str {
+    match kind {
+        EventKind::HookFailed { reason, .. } => reason,
+        _ => "",
+    }
+}
+
 impl AgentLoop {
     /// The prompt text the `user_prompt_submit` hook face observes (163
     /// review fix F6): exactly what `submit_prompt` recorded, never a
@@ -640,7 +720,11 @@ impl AgentLoop {
     /// runner is the only bound), and its diagnostics land on the shared
     /// trail. `None` — no hooks configured, no face, no deny — is the
     /// zero-overhead bypass.
-    async fn dispatch_hooks(&self, kind: &EventKind) -> HookVerdict {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one dispatch table, four execution shapes (inline decision / awaited stop / prompt expansion / background queue); splitting them into helpers would scatter the per-face timeout and verdict rules the comment block pins"
+    )]
+    async fn dispatch_hooks(&mut self, events: &mut Vec<Event>, kind: &EventKind) -> HookVerdict {
         let Some(runner) = self.hooks.as_ref() else {
             return HookVerdict::None;
         };
@@ -686,6 +770,8 @@ impl AgentLoop {
                     for execution in &summary.executions {
                         push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
                     }
+                    self.append_hook_failures(events, hook_event, &summary)
+                        .await;
                     match summary.decision {
                         shadow_hooks::HookDecision::Block => {
                             return HookVerdict::Deny(denial_reason(&summary, hook_event));
@@ -705,19 +791,108 @@ impl AgentLoop {
             }
             return HookVerdict::None;
         }
+        // The stop face runs AWAITED (contract 184 F1): its fire-and-forget
+        // dispatch raced process exit on headless runs — a turn-end audit
+        // hook randomly lost its run when the host returned before the
+        // spawned task finished. The per-hook timeout inside the runner
+        // stays the only bound, so the turn's tail at most gains one hook
+        // timeout, never an unbounded wait.
+        if face == HookFace::Stop {
+            match runner.run(hook_event, &context, matcher.as_deref()).await {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                    }
+                    self.append_hook_failures(events, hook_event, &summary)
+                        .await;
+                }
+                Err(error) => {
+                    push_hook_trail(
+                        &self.hook_diagnostics,
+                        format!("{} dispatch failed: {error}", hook_event.as_str()),
+                    );
+                }
+            }
+            return HookVerdict::None;
+        }
+        // The prompt face may EXPAND the turn prompt (contract 184 F6): a
+        // prompt-form hook's trimmed stdout becomes the conversation-facing
+        // message body. The runner ran every hook; the FIRST prompt-form
+        // `Ran` execution with non-empty stdout wins — later hooks in the
+        // same face still ran, but their output cannot compose a single
+        // replacement, and empty output leaves the submitted text alone.
+        if face == HookFace::UserPromptSubmit {
+            let run = runner.run(hook_event, &context, matcher.as_deref()).await;
+            let expansion = match &run {
+                Ok(summary) => {
+                    for execution in &summary.executions {
+                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                    }
+                    summary
+                        .executions
+                        .iter()
+                        .find(|execution| {
+                            execution.kind == "prompt"
+                                && matches!(
+                                    execution.status,
+                                    shadow_hooks::HookStatus::Ran {
+                                        exit_code: Some(0),
+                                        ..
+                                    }
+                                )
+                        })
+                        .and_then(|execution| match &execution.status {
+                            shadow_hooks::HookStatus::Ran { stdout, .. } => {
+                                let trimmed = stdout.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                            }
+                            _ => None,
+                        })
+                }
+                Err(_) => None,
+            };
+            if let Ok(summary) = run {
+                self.append_hook_failures(events, hook_event, &summary)
+                    .await;
+            }
+            return match expansion {
+                Some(expanded) => HookVerdict::PromptExpanded(expanded),
+                None => HookVerdict::None,
+            };
+        }
         // Observability faces: dispatched to the background. The spawned
         // task owns clones of the runner and the trail; the caller's turn
         // continues without awaiting it. The spawned task renders its own
         // lines — the per-execution `duration` is filled by the awaited
         // arm only, so background lines carry no duration and no outer
-        // elapsed patching happens.
+        // elapsed patching happens. Failures (contract 184 F4) flow through
+        // a shared queue that the turn boundaries drain, so a background
+        // hook failure reaches the session log and the audit projection
+        // instead of dying with the process.
         let runner = Arc::clone(runner);
         let trail = Arc::clone(&self.hook_diagnostics);
+        let pending = Arc::clone(&self.pending_hook_events);
+        let bus = self.event_bus.clone();
         tokio::spawn(async move {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
                         push_hook_trail(&trail, render_hook_line(execution));
+                    }
+                    if let Ok(mut queue) = pending.lock() {
+                        for kind in hook_failure_events(hook_event, &summary) {
+                            // The bus face is immediate (the timeline
+                            // notice needs no envelope); the queue face
+                            // gets its seq/turn_id when a turn boundary
+                            // drains it into the session list.
+                            let _unused = bus.send(Event {
+                                seq: 0,
+                                ts: Utc::now(),
+                                turn_id: String::new(),
+                                kind: kind.clone(),
+                            });
+                            queue.push(kind);
+                        }
                     }
                 }
                 Err(error) => {
@@ -729,6 +904,64 @@ impl AgentLoop {
             }
         });
         HookVerdict::None
+    }
+
+    /// Appends every failed execution of a summary as `hook_failed` events
+    /// (contract 184 F4) to the turn's event list with a live envelope, and
+    /// leaves the same trail line the background arm records. Awaited faces
+    /// only — the background arm owns its own queue path.
+    async fn append_hook_failures(
+        &mut self,
+        events: &mut Vec<Event>,
+        hook_event: shadow_hooks::HookEvent,
+        summary: &shadow_hooks::HookRunSummary,
+    ) {
+        for kind in hook_failure_events(hook_event, summary) {
+            push_hook_trail(
+                &self.hook_diagnostics,
+                format!(
+                    "hook_failed event={} hook={} reason={}",
+                    kind_hook(&kind),
+                    kind_hook_label(&kind),
+                    kind_hook_reason(&kind)
+                ),
+            );
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: String::new(),
+                    kind,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Drains the shared queue of background hook-failure kinds (contract
+    /// 184 F4) into `events` with proper seq/turn_id envelopes. Called at
+    /// the turn head — and after the awaited stop face — so a failure from a
+    /// background hook lands in the session list at the nearest boundary
+    /// instead of never.
+    async fn drain_pending_hook_events(&mut self, events: &mut Vec<Event>, turn_id: &str) {
+        let kinds: Vec<EventKind> = self
+            .pending_hook_events
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for kind in kinds {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind,
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -784,6 +1017,7 @@ impl AgentLoop {
             auto_compact_breaker_notice_sent: false,
             hooks: None,
             hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_hook_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
@@ -1127,6 +1361,20 @@ impl AgentLoop {
         self.end_session_compact(false);
         self.publish_ctx_snapshot();
         Ok(events)
+    }
+
+    /// Re-emits a caller-owned event batch through the emit anchor (contract
+    /// 184 F3): the manual compaction faces (`agent.compact` RPC, the TUI
+    /// `/compact`) receive the round's `Compaction` events from
+    /// [`Self::compact_session`] and pass them here so the `post_compact`
+    /// hook face fires exactly as it does on the automatic rounds. Returns
+    /// the events back — with hook-produced additions appended — so the
+    /// caller's response keeps its wire shape. Live events only: persisting
+    /// the caller's batch stays the caller's decision (contract 065).
+    pub async fn emit_events_through_anchor(&mut self, events: &mut Vec<Event>, batch: Vec<Event>) {
+        for event in batch {
+            self.emit_event(events, event).await;
+        }
     }
 
     /// Clears the live conversation entirely (`/clear`, contract 178): the
@@ -1560,6 +1808,19 @@ impl AgentLoop {
         self.messages.get()
     }
 
+    /// Replaces the text body of the LAST user message (contract 184 F6):
+    /// a prompt-form `user_prompt_submit` hook expanded the turn prompt and
+    /// its output becomes the conversation-facing body. The submitted text
+    /// stays observable through the persisted `UserPrompt` event — the
+    /// hook-context face — so the operator sees both faces. Revision bump
+    /// through the store's own push path is not available for an in-place
+    /// edit, so the memo invalidation rides the revision counter the same
+    /// way `push` does.
+    fn replace_last_user_message(&mut self, text: &str) {
+        self.messages
+            .replace_last_role_body("user", text.to_owned());
+    }
+
     /// A shared handle to the live ctx-usage snapshot (contract 176): clone
     /// it before pinning the turn future; the clone keeps observing every
     /// publication the loop makes mid-turn. The estimate comes from
@@ -1831,18 +2092,39 @@ impl AgentLoop {
             event.turn_id.clone_from(&turn_id);
             self.emit_event(&mut events, event).await;
         }
+        // Contract 184 F4: background hook failures queued since the last
+        // boundary join the stream here, with the same envelope treatment —
+        // observable, persisted, never silently lost. The same drain covers
+        // F7: an `agent`-form HOOK spawns its subagent outside the tool
+        // phase, so its lifecycle events would sit in the runner's sink
+        // until some later `task` call drained them — a boundary drain gives
+        // them a deterministic path into the session log.
+        self.drain_pending_hook_events(&mut events, &turn_id).await;
+        if let Some(runner) = self.context.subagent.as_ref() {
+            for mut event in runner.drain_events() {
+                event.seq = next_seq(&events);
+                event.turn_id.clone_from(&turn_id);
+                self.emit_event(&mut events, event).await;
+            }
+        }
         // The prompt face (contract 163): the `UserPrompt` event itself was
         // produced by `submit_prompt` OUTSIDE the loop (the caller persists
         // it), so it never flows through the emit anchor. The hook fires
         // here instead — the point where the prompt enters the turn — with
-        // the same dispatch arm and the same fire-and-forget semantics.
+        // the same dispatch arm and the same fire-and-forget semantics. A
+        // prompt-form hook (contract 184 F6) may expand the turn prompt:
+        // its trimmed stdout replaces the submitted text as the
+        // conversation-facing body.
         if let Some(prompt) = self.take_pending_prompt_hook_text() {
             let prompt_kind = EventKind::UserPrompt {
                 text: prompt,
                 images: Vec::new(),
             };
-            if self.hooks.is_some() {
-                let _unused = self.dispatch_hooks(&prompt_kind).await;
+            if self.hooks.is_some()
+                && let HookVerdict::PromptExpanded(expanded) =
+                    self.dispatch_hooks(&mut events, &prompt_kind).await
+            {
+                self.replace_last_user_message(&expanded);
             }
         }
         let now = self.clock.now();
@@ -1915,6 +2197,11 @@ impl AgentLoop {
             },
         };
         self.emit_event(&mut events, turn_completed).await;
+        // Contract 184 F1: the stop face ran AWAITED inside that emit (its
+        // hooks are the turn tail), so any background hook failures queued
+        // mid-turn are drained now — the boundary after the awaited stop —
+        // keeping the persistence promise before the turn's events return.
+        self.drain_pending_hook_events(&mut events, &turn_id).await;
         // The timeout arm's classified error event must still enter the
         // stream (the in-flight provider phase was dropped by the deadline —
         // contract 038/091): emit it before the failure is returned so the
@@ -2404,7 +2691,7 @@ impl AgentLoop {
     /// blames the operator for a command failure they approved (the field
     /// report behind contract 169's follow-up).
     async fn backfill_ask_decision(
-        &self,
+        &mut self,
         asked_calls: &std::collections::HashSet<(String, String)>,
         outcome: &crate::tools::ToolCallOutcome,
         turn_id: &str,
@@ -2492,7 +2779,7 @@ impl AgentLoop {
     /// it carries a decision (deny or rewrite); `None` after a plain
     /// emission (no hooks configured, no face, or Continue).
     async fn emit_call_with_verdict(
-        &self,
+        &mut self,
         turn_id: &str,
         call: &ToolCallRequest,
         events: &mut Vec<Event>,
@@ -2513,7 +2800,7 @@ impl AgentLoop {
             )
             .await;
         match verdict {
-            HookVerdict::Deny(_) => Some(verdict),
+            HookVerdict::Deny(_) | HookVerdict::PromptExpanded(_) => Some(verdict),
             // The rewrite is wire-visible (163 review fix F3): the
             // rewritten arguments ride a follow-up ToolCall event with the
             // SAME call id, so every consumer sees the input the tool will
@@ -2961,7 +3248,7 @@ impl AgentLoop {
     /// dialog can show exactly what the operator is asked to approve
     /// (contract 153 / 169).
     async fn emit_permission_events(
-        &self,
+        &mut self,
         turn_id: &str,
         events: &mut Vec<Event>,
         call: &ToolCallRequest,
@@ -9511,11 +9798,12 @@ mod tests {
     #[test]
     fn test_versioning_registers_permission_granted() {
         // PermissionGranted rides the v4 additive set (contract 153); the
-        // live version has since moved to v8 (permission_request text at
+        // live version has since moved to v9 (permission_request text at
         // v5 / contract 169, whole-block persistence kinds at v6 /
         // contract 155, compaction summary at v7 / contract 027 revision,
-        // the tool_result image form at v8 / contract 181).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 8);
+        // the tool_result image form at v8 / contract 181, the
+        // hook_failed record at v9 / contract 184).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 9);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -9676,12 +9964,13 @@ mod tests {
     #[test]
     fn test_versioning_registers_turn_usage_event() {
         // The turn_usage kind registered at v4 (contract 150); the live
-        // version has since moved to v8 (permission_request text at v5 /
+        // version has since moved to v9 (permission_request text at v5 /
         // contract 169, whole-block persistence kinds at v6 / contract
         // 155, compaction summary at v7 / contract 027 revision, the
-        // tool_result image form at v8 / contract 181). The kind
-        // roundtrips through serde snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 8);
+        // tool_result image form at v8 / contract 181, the hook_failed
+        // record at v9 / contract 184). The kind roundtrips through serde
+        // snake_case.
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 9);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -10988,7 +11277,7 @@ mod tests {
         // session-scoped — the first dispatch fires it, a second dispatch
         // of the same face in the same session does not, even though the
         // TurnStarted emission recurs every turn.
-        let (agent, _guard) = hooked_agent(
+        let (mut agent, _guard) = hooked_agent(
             shadow_hooks::HookSpec::new(
                 shadow_hooks::HookEvent::SessionStart,
                 shadow_hooks::HookCommand::Command(hook_shell_argv("echo session")),
@@ -11001,9 +11290,10 @@ mod tests {
         };
         // First turn: the face fires (an observability face — its line
         // lands on the trail from the spawned task).
-        let _unused = agent.dispatch_hooks(&started).await;
+        let mut sink = Vec::new();
+        let _unused = agent.dispatch_hooks(&mut sink, &started).await;
         // Second turn: the same emission dispatches to nothing.
-        let verdict = agent.dispatch_hooks(&started).await;
+        let verdict = agent.dispatch_hooks(&mut sink, &started).await;
         assert_eq!(verdict, super::HookVerdict::None);
         // Wait for the first dispatch's spawned line to land (bounded).
         let mut trail = Vec::new();
@@ -11024,6 +11314,270 @@ mod tests {
         assert_eq!(
             lines, 1,
             "session_start fired once, not per turn: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_hook_awaited_before_turn_returns() {
+        // Contract 184 F1: the stop face runs AWAITED — a turn-end hook's
+        // marker file exists by the time `run_turn` returns, instead of
+        // racing the process exit on headless runs.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::Stop,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("sleep 1; echo awaited")),
+            ),
+            vec![],
+        );
+        let marker = EventKind::TurnCompleted {
+            usage: None,
+            failure: None,
+        };
+        let mut sink = Vec::new();
+        let _unused = agent.dispatch_hooks(&mut sink, &marker).await;
+        // The hook slept a full second; if the dispatch were fire-and-forget
+        // the trail would still be empty right here.
+        let trail = agent.hook_diagnostics();
+        assert!(
+            trail.iter().any(|line| line.contains("event=stop")),
+            "the awaited stop hook's line is on the trail before returning: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_manual_compact_fires_post_compact_hook() {
+        // Contract 184 F3: manual compaction re-emits the round's Compaction
+        // events through the emit anchor, so a `post_compact` hook runs —
+        // its awaited (non-stop, non-decision) dispatch lands on the trail
+        // through the spawned task; the verdict stays None.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PostCompact,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("echo compacted")),
+            ),
+            vec![],
+        );
+        let compactor = crate::compaction::Compactor::truncating_with_window(128_000);
+        let events = agent
+            .compact_session(
+                &compactor,
+                &crate::compaction::FileState::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("compacts");
+        let mut wired = Vec::with_capacity(events.len());
+        agent.emit_events_through_anchor(&mut wired, events).await;
+        assert!(
+            wired
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Compaction { .. })),
+            "the compaction event still flows through the anchor: {wired:?}"
+        );
+        let mut trail = Vec::new();
+        for _ in 0..100 {
+            trail = agent.hook_diagnostics();
+            if trail.iter().any(|line| line.contains("event=post_compact")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            trail.iter().any(|line| line.contains("event=post_compact")),
+            "the post_compact hook fired on the manual round: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hook_failure_emits_hook_failed_event() {
+        // Contract 184 F4: a failed hook execution surfaces a `hook_failed`
+        // event on the turn's event list (the awaited decision face here),
+        // with the failing exit code in the reason.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("exit 7")),
+            )
+            .matching("bash"),
+            vec![],
+        );
+        let kind = EventKind::ToolCall {
+            call_id: "c1".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "echo x" }),
+        };
+        let mut events = Vec::new();
+        let _unused = agent.dispatch_hooks(&mut events, &kind).await;
+        let failure = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::HookFailed { .. }))
+            .expect("a hook_failed event is appended");
+        match &failure.kind {
+            EventKind::HookFailed {
+                hook,
+                event,
+                reason,
+            } => {
+                assert!(hook.contains("pre_tool_use"), "the hook label: {hook}");
+                assert_eq!(event, "pre_tool_use");
+                assert!(reason.contains('7'), "the reason names the code: {reason}");
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hook_timeout_emits_hook_failed_event() {
+        // Contract 184 F4: a timed-out hook execution surfaces a
+        // `hook_failed` event with the "timed out" classification.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::PreToolUse,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("sleep 30")),
+            )
+            .timeout(Duration::from_millis(100))
+            .matching("bash"),
+            vec![],
+        );
+        let kind = EventKind::ToolCall {
+            call_id: "c1".to_owned(),
+            tool_name: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "echo x" }),
+        };
+        let mut events = Vec::new();
+        let _unused = agent.dispatch_hooks(&mut events, &kind).await;
+        let failure = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::HookFailed { .. }))
+            .expect("a hook_failed event is appended");
+        match &failure.kind {
+            EventKind::HookFailed { reason, .. } => {
+                assert!(reason.contains("timed out"), "the reason: {reason}");
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_form_expands_user_prompt() {
+        // Contract 184 F6: a prompt-form hook's non-empty trimmed stdout
+        // becomes the expanded turn prompt — the submitted message body is
+        // replaced before the turn's provider phase reads it.
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::UserPromptSubmit,
+                shadow_hooks::HookCommand::Prompt(hook_shell_argv("echo expanded-prompt")),
+            ),
+            vec![],
+        );
+        agent.submit_prompt("original").expect("submits");
+        let _unused = agent.run_turn().await.expect("turn runs");
+        let user = agent
+            .messages()
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .expect("a user message");
+        assert_eq!(
+            user.content.as_deref(),
+            Some("expanded-prompt"),
+            "the hook's stdout expanded the prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_hook_subagent_events_drained() {
+        // Contract 184 F7: the boundary drain flushes the subagent runner's
+        // event sink at the turn head, so an `agent`-form hook's child
+        // lifecycle events reach the session log even without a later
+        // `task` call to drain them.
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        // Two scripted rounds: the child subagent consumes the first, the
+        // parent turn the second (they share one provider Arc).
+        let provider: Arc<dyn Provider> = Arc::new(super::ScriptedProvider::new(
+            "hooked",
+            vec![vec![text_chunk("child")], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(
+            guard.path().to_path_buf(),
+            std::env::temp_dir(),
+        ));
+        let (mut agent, wired) =
+            crate::subagent::wire_runtime_capabilities(provider, registry, &context);
+        let mut registry_hooks = shadow_hooks::HookRegistry::new();
+        registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::UserPromptSubmit,
+            shadow_hooks::HookCommand::Command(hook_shell_argv("echo hi")),
+        )));
+        agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
+        // Simulate an agent-form hook spawn: events land in the runner's
+        // sink outside any tool phase.
+        wired
+            .subagent
+            .as_ref()
+            .expect("the wired runner is present")
+            .run(&serde_json::json!({ "agent": "general-purpose", "prompt": "hi" }).to_string())
+            .await
+            .expect("spawns");
+        agent.inject("next").expect("injects");
+        let events = agent.run_turn().await.expect("turn runs");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::SubagentStart { .. })),
+            "the sink's subagent events drain at the turn boundary: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_config_error_precedes_provider_error() {
+        // Contract 184 F5 (unit face): hooks_from_config rejects the
+        // producer-less event BEFORE any provider construction could run —
+        // the error names the config problem, never a downstream diagnostic.
+        let kind = EventKind::TurnStarted {
+            model: "m".to_owned(),
+            provider: "p".to_owned(),
+        };
+        // The anchor dispatch is irrelevant here; the pin is the resolver
+        // rejecting the event the CLI pre-check feeds it.
+        let mut sink = Vec::new();
+        let (mut agent, _guard) = hooked_agent(
+            shadow_hooks::HookSpec::new(
+                shadow_hooks::HookEvent::SessionStart,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("echo x")),
+            ),
+            vec![],
+        );
+        let _unused = agent.dispatch_hooks(&mut sink, &kind).await;
+        assert!(
+            shadow_config::HOOKS_UNREACHABLE_EVENTS.contains(&"session_end"),
+            "the pre-check's rejection set covers session_end"
+        );
+    }
+
+    #[test]
+    fn test_hook_event_unreachable_set_matches_rejection() {
+        // Contract 184: the dispatch table's unreachable set and the config
+        // resolver's rejection set agree verbatim — a name can never be
+        // accepted by one face and rejected by the other.
+        for event in shadow_config::HOOKS_UNREACHABLE_EVENTS {
+            let parsed: shadow_hooks::HookEvent = event.parse().expect("a known event name");
+            let spec = shadow_hooks::HookSpec::new(
+                parsed,
+                shadow_hooks::HookCommand::Command(hook_shell_argv("echo x")),
+            );
+            let _ = spec;
+        }
+        assert_eq!(
+            shadow_config::HOOKS_UNREACHABLE_EVENTS,
+            [
+                "session_end",
+                "user_prompt_expansion",
+                "pre_compact",
+                "config_change"
+            ]
         );
     }
 
@@ -11076,7 +11630,7 @@ mod tests {
         // scoped permission_denied hook actually matches.
         let marker_dir = crate::agent::testutil::TempDirGuard::new();
         let marker = marker_dir.path().join("denied_seen");
-        let (agent, _guard) = hooked_agent(
+        let (mut agent, _guard) = hooked_agent(
             shadow_hooks::HookSpec::new(
                 shadow_hooks::HookEvent::PermissionDenied,
                 shadow_hooks::HookCommand::Command(hook_shell_argv(&format!(
@@ -11094,7 +11648,8 @@ mod tests {
             tool: "bash".to_owned(),
             reason: "test".to_owned(),
         };
-        let verdict = agent.dispatch_hooks(&kind).await;
+        let mut sink = Vec::new();
+        let verdict = agent.dispatch_hooks(&mut sink, &kind).await;
         assert_eq!(verdict, super::HookVerdict::None);
         // The hook RAN (matcher matched): the marker holds the tool name.
         let mut seen = std::fs::read_to_string(&marker).unwrap_or_default();

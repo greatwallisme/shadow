@@ -1650,6 +1650,19 @@ impl Model {
                     topics.join(", ")
                 )));
             }
+            // Contract 184 F4: a hook runtime failure is a warning-level
+            // timeline notice — the operation's outcome already flowed
+            // elsewhere (tool error / turn continuation), so this arm only
+            // makes the failure itself visible.
+            EventKind::HookFailed {
+                ref hook,
+                ref event,
+                ref reason,
+            } => {
+                self.push_notice(Notice::warn(format!(
+                    "hook {hook} failed on {event}: {reason}"
+                )));
+            }
         }
     }
 
@@ -6712,6 +6725,31 @@ mod dream_tests {
             TimelineBlock::Notice { message, .. } => message.contains(needle),
             _ => false,
         })
+    }
+
+    #[test]
+    fn test_tui_hook_failed_notice() {
+        // Contract 184 F4: a hook runtime failure projects as a warning
+        // notice naming the hook label — the failure is visible on the
+        // timeline without reading the error event that preceded it.
+        let mut model = Model::new();
+        model.apply(event(
+            1,
+            r#"{"type":"hook_failed","hook":"hooks.pre_tool_use","event":"pre_tool_use","reason":"non-zero exit 7"}"#,
+        ));
+        assert!(
+            last_notice_contains(&model, "hooks.pre_tool_use"),
+            "the notice names the hook"
+        );
+        assert!(
+            last_notice_contains(&model, "non-zero exit 7"),
+            "the notice carries the reason"
+        );
+        let warned = model.blocks.back().is_some_and(|block| match block {
+            TimelineBlock::Notice { level, .. } => matches!(level, NoticeLevel::Warn),
+            _ => false,
+        });
+        assert!(warned, "the notice level is warn");
     }
 
     #[test]

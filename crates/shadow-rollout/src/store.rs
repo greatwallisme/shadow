@@ -2273,7 +2273,10 @@ mod tests {
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads");
         let downgraded = raw.replacen(
-            &format!("\"version\":{session_v8}", session_v8 = 8),
+            &format!(
+                "\"version\":{v}",
+                v = shadow_protocol::CURRENT_SESSION_VERSION
+            ),
             "\"version\":5",
             1,
         );
@@ -2354,7 +2357,10 @@ mod tests {
         let store = SessionStore::new(&root);
         let id = store.create("deepseek-v4-flash").expect("creates");
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
-        assert_eq!(SessionStore::header_version(&path).expect("reads"), 8);
+        assert_eq!(
+            SessionStore::header_version(&path).expect("reads"),
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
         let missing = store.sessions_dir().join("no-such.jsonl");
         assert_eq!(
             SessionStore::header_version(&missing).expect("reads"),
@@ -2410,7 +2416,10 @@ mod tests {
         let path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&path).expect("session reads");
         let downgraded = raw.replacen(
-            &format!("\"version\":{session_v8}", session_v8 = 8),
+            &format!(
+                "\"version\":{v}",
+                v = shadow_protocol::CURRENT_SESSION_VERSION
+            ),
             "\"version\":7",
             1,
         );

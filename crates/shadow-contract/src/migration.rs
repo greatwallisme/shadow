@@ -120,6 +120,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             automatic: "header unchanged; tool_result references gain the additive image form"
                 .to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 9,
+                surface: Surface::Session,
+                description: "event vocabulary gains hook_failed (contract 184)".to_owned(),
+            },
+            // v8 -> v9 is additive on EVENT lines only: the new
+            // `hook_failed` kind appears only in EVENT lines and the HEADER
+            // is untouched, so the step is an identity on the header.
+            automatic: "header unchanged; event lines gain an additive hook_failed kind".to_owned(),
+        },
     ]
 }
 

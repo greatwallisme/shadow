@@ -274,6 +274,23 @@ pub enum EventKind {
         /// The injected reminder body (the full `<system-reminder>` form).
         content: String,
     },
+    /// A lifecycle hook failed at runtime (contract 184 F4): spawn failure,
+    /// non-zero exit, signal death, timeout, agent-spawn failure, or an
+    /// HTTP-transport failure. The hook channel's failures were previously
+    /// only visible on the in-memory diagnostics trail (no production
+    /// consumer) — this event makes every failure observable on the TUI
+    /// timeline, the session JSONL, and the audit projection alike, without
+    /// altering the operation's outcome (the failure policy still decides
+    /// whether the guarded operation proceeds).
+    HookFailed {
+        /// The operator-facing hook label (`hooks.<event>` for a
+        /// config-assembled hook, the event name otherwise).
+        hook: String,
+        /// The lifecycle event the hook was attached to.
+        event: String,
+        /// The classified failure reason (exit code, timeout, transport…).
+        reason: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -321,6 +338,7 @@ impl EventKind {
             Self::DreamStarted { .. } => "dream_started",
             Self::DreamFinished { .. } => "dream_finished",
             Self::MemoryRecallInjected { .. } => "memory_recall_injected",
+            Self::HookFailed { .. } => "hook_failed",
         }
     }
 
@@ -388,6 +406,9 @@ impl EventKind {
                 reference: ToolResultRef::Image { .. },
                 ..
             } => 8,
+            // A hook-failure record is v9 vocabulary (contract 184 F4): the
+            // event only appears when a hook failed at runtime.
+            Self::HookFailed { .. } => 9,
             _ => 1,
         }
     }
@@ -497,6 +518,10 @@ impl EventKind {
                 // MemoryRecallInjected covers.
                 | Self::DreamStarted { .. }
                 | Self::DreamFinished { .. }
+                // A hook runtime failure is an operator-facing execution fact
+                // outside the permission gate and the sandbox: which hook
+                // failed and why is audit-relevant (contract 184 F4).
+                | Self::HookFailed { .. }
         )
     }
 }
@@ -1454,12 +1479,13 @@ mod tests {
     #[test]
     fn test_session_version6_registration_and_roundtrip() {
         // v6 pinned the constant at the time; contract 181 moves it to 8
-        // (image tool results). Both whole-block kinds roundtrip through
-        // serde snake_case tagging. The migration registry lives in
+        // (image tool results) and contract 184 to 9 (the hook_failed
+        // record). Both whole-block kinds roundtrip through serde
+        // snake_case tagging. The migration registry lives in
         // shadow-contract (checked there — protocol has no internal
-        // dependencies); a future v9 header is refused with
+        // dependencies); a future v10 header is refused with
         // VersionTooNew by the existing migrate_header gate.
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 8);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 9);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1527,6 +1553,31 @@ mod tests {
     // lifecycle enters the audit projection through the single-source gate.
     // The projection-arm agreement is asserted on the shadow-audit side
     // (audit depends on protocol, never the reverse).
+    #[test]
+    fn test_hook_failed_min_session_version() {
+        // Contract 184 F4: the hook-failure record is v9 vocabulary and
+        // enters the audit projection — an operator-facing execution fact
+        // from outside the permission gate and the sandbox.
+        let kind = EventKind::HookFailed {
+            hook: "hooks.pre_tool_use".to_owned(),
+            event: "pre_tool_use".to_owned(),
+            reason: "non-zero exit 7".to_owned(),
+        };
+        assert_eq!(kind.min_session_version(), 9);
+        assert!(kind.is_audit_event());
+        assert_eq!(kind.type_name(), "hook_failed");
+        // The kind roundtrips through serde snake_case.
+        let event = Event {
+            seq: 1,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+        };
+        let line = serde_json::to_string(&event).expect("serializes");
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back, event);
+    }
+
     #[test]
     fn test_dream_events_in_audit_projection() {
         let started = EventKind::DreamStarted {

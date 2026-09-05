@@ -51,7 +51,11 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// v8 (contract 181): the `ToolResultRef::Image` form joins the vocabulary —
 /// only image-bearing tool results require a v8 writer; every text-only
 /// line serializes exactly as before and every v1..=7 file reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 8;
+///
+/// v9 (contract 184 F4): the `hook_failed` event kind joins the vocabulary —
+/// only hook runtime failures require a v9 writer; every other line
+/// serializes exactly as before and every v1..=8 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 9;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///
