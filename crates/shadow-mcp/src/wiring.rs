@@ -19,6 +19,87 @@ use crate::error::McpErrorKind;
 use crate::tool::register_mcp_tools;
 use shadow_core::tools::ToolRegistry;
 
+/// A successfully wired server's report (contract 183): the single source
+/// for every MCP-facing presentation surface — the `/mcp:<name>` completion
+/// entry, the local info panel and the rpc `mcp.servers` increment. Tool
+/// names are the post-guard survivor list (a 077 collision skip never
+/// appears), in registration order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct McpServerReport {
+    /// The configured server name.
+    pub name: String,
+    /// The transport label: `stdio`, `http` or `sse`.
+    pub transport: &'static str,
+    /// Whether tool output passes through unsanitized.
+    pub trusted: bool,
+    /// The registered tools, registration order.
+    pub tools: Vec<String>,
+}
+
+impl McpServerReport {
+    /// Derives the transport label from a wiring declaration: the same
+    /// `argv`-vs-`url` split (and the same `sse://` scheme judgment) the
+    /// dial itself uses, so the label can never disagree with the wire.
+    #[must_use]
+    pub fn transport_label(server: &McpWiringServer) -> &'static str {
+        if server.argv.is_some() {
+            "stdio"
+        } else if server
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("sse://"))
+        {
+            "sse"
+        } else {
+            "http"
+        }
+    }
+
+    /// The `/mcp:<name>` completion entry: label plus the fixed
+    /// `MCP · <transport> · N tools` description (contract 183 decision).
+    #[must_use]
+    pub fn completion_entry(&self) -> (String, String) {
+        (
+            format!("/mcp:{}", self.name),
+            format!("MCP · {} · {} tools", self.transport, self.tools.len()),
+        )
+    }
+
+    /// The local info panel for one server (contract 183 decision: local
+    /// rendering, no model turn). Lines, in order: header, transport +
+    /// trust (both the boolean and its `trusted`/`untrusted` reading), then
+    /// one line per tool.
+    #[must_use]
+    pub fn panel(&self) -> String {
+        let mut lines = vec![
+            format!("mcp server: {}", self.name),
+            format!(
+                "transport: {}  trusted: {} ({})",
+                self.transport,
+                self.trusted,
+                if self.trusted { "trusted" } else { "untrusted" }
+            ),
+            format!("tools ({}):", self.tools.len()),
+        ];
+        lines.extend(self.tools.iter().map(|tool| format!("  {tool}")));
+        lines.join("\n")
+    }
+
+    /// The overview line set for `/mcp` with no argument: one line per
+    /// wired server, or the empty-state message.
+    #[must_use]
+    pub fn overview(wired: &[McpServerReport]) -> String {
+        if wired.is_empty() {
+            return "no MCP servers connected".to_owned();
+        }
+        wired
+            .iter()
+            .map(|report| report.completion_entry().1 + " — " + &report.name)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// A per-server wiring outcome warning (contract 161 failure semantics):
 /// one line per failed server, naming the server and the error class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,35 +230,65 @@ impl McpWiringServer {
 /// warning: the handshake succeeded, so a silent skip here would read as a
 /// fully-wired server.
 ///
-/// Returns the per-server warnings (empty when every server wired).
+/// Returns the per-server warnings (empty when every server wired). See
+/// [`wire_mcp_servers_with_reports`] when the per-server reports are also
+/// needed (contract 183 presentation surfaces).
 pub async fn wire_mcp_servers(
     registry: &mut ToolRegistry,
     servers: &[McpWiringServer],
 ) -> Vec<McpWiringWarning> {
+    wire_mcp_servers_with_reports(registry, servers).await.1
+}
+
+/// [`wire_mcp_servers`] plus the per-server report (contract 183): every
+/// successfully wired server yields an [`McpServerReport`] (declaration
+/// order, post-guard tool list) alongside the same warnings the plain wire
+/// returns — the presentation surfaces and the warnings stay one wire.
+pub async fn wire_mcp_servers_with_reports(
+    registry: &mut ToolRegistry,
+    servers: &[McpWiringServer],
+) -> (Vec<McpServerReport>, Vec<McpWiringWarning>) {
+    let mut reports = Vec::new();
     let mut warnings = Vec::new();
     for server in servers {
         match wire_one_server(registry, server).await {
-            Ok(skipped) if skipped.is_empty() => {}
-            Ok(skipped) => warnings.push(McpWiringWarning {
-                server: server.name.clone(),
-                kind: "protocol",
-                message: format!(
-                    "tool(s) skipped by name collision (contract 077): {}",
-                    skipped.join(", ")
-                ),
-            }),
+            Ok(outcome) => {
+                if !outcome.skipped.is_empty() {
+                    warnings.push(McpWiringWarning {
+                        server: server.name.clone(),
+                        kind: "protocol",
+                        message: format!(
+                            "tool(s) skipped by name collision (contract 077): {}",
+                            outcome.skipped.join(", ")
+                        ),
+                    });
+                }
+                reports.push(McpServerReport {
+                    name: server.name.clone(),
+                    transport: McpServerReport::transport_label(server),
+                    trusted: server.trusted,
+                    tools: outcome.registered,
+                });
+            }
             Err(warning) => warnings.push(warning),
         }
     }
-    warnings
+    (reports, warnings)
 }
 
-/// Connects and registers one server; `Ok` carries the names the extension
-/// guard skipped, `Err` is the warning record.
+/// One wired server's registration outcome: the surviving tool names (the
+/// report's tool list) and the names the extension guard skipped (077).
+struct WireOutcome {
+    registered: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// Connects and registers one server; `Ok` carries the registration
+/// outcome, `Err` is the warning record.
 async fn wire_one_server(
     registry: &mut ToolRegistry,
     server: &McpWiringServer,
-) -> Result<Vec<String>, McpWiringWarning> {
+) -> Result<WireOutcome, McpWiringWarning> {
     let warn = |kind, message| McpWiringWarning {
         server: server.name.clone(),
         kind,
@@ -201,13 +312,27 @@ async fn wire_one_server(
                 ));
             }
         };
-    Ok(register_mcp_tools(
+    // The advertised list feeds the guard in advertisement order; the
+    // guard's returns split it into the registered survivors and the
+    // collision skips, so the report's tool list is exactly what landed in
+    // the registry — no post-hoc re-derivation from the registry.
+    let tools: Vec<crate::McpToolInfo> = tools;
+    let names: Vec<String> = tools.iter().map(|info| info.name.clone()).collect();
+    let skipped = register_mcp_tools(
         registry,
         &server.name,
         &Arc::new(Mutex::new(client)),
         tools,
         server.trusted,
-    ))
+    );
+    let registered = names
+        .into_iter()
+        .filter(|name| !skipped.contains(name))
+        .collect();
+    Ok(WireOutcome {
+        registered,
+        skipped,
+    })
 }
 
 /// Dials, handshakes and enumerates one server over a single connection.

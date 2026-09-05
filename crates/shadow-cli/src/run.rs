@@ -926,10 +926,13 @@ pub(crate) fn resolve_mcp_servers(
 /// (contract 161), the single wiring point the three entry points share.
 /// Per-server failures degrade that server only: one warning line to
 /// stderr, the rest of the registry and the session build as usual.
+/// Returns the wiring reports (contract 183): wired servers with their
+/// registered tools, plus the names of declared-but-failed servers so no
+/// presentation surface can pretend an unreachable server does not exist.
 pub(crate) async fn wire_mcp_into_registry(
     registry: &mut shadow_core::tools::ToolRegistry,
     config: Option<&shadow_config::Config>,
-) {
+) -> (Vec<shadow_mcp::McpServerReport>, Vec<String>) {
     let servers = match resolve_mcp_servers(config) {
         Ok(servers) => servers,
         Err(error) => {
@@ -937,19 +940,27 @@ pub(crate) async fn wire_mcp_into_registry(
             // the session keeps building (degradation, not abort), but the
             // user must see why no MCP tools are present.
             err_out(error);
-            return;
+            return (Vec::new(), Vec::new());
         }
     };
     if servers.is_empty() {
-        return;
+        return (Vec::new(), Vec::new());
     }
-    let warnings = shadow_mcp::wire_mcp_servers(registry, &servers).await;
-    for warning in warnings {
+    let declared: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
+    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(registry, &servers).await;
+    // Every warning stays on stderr exactly as before (the 077 collision
+    // skip included); the failed list is declaration minus wired, so only
+    // servers with no report at all count as unreachable.
+    for warning in &warnings {
         err_out(format!(
             "shadow: warning: mcp server `{}` failed ({}): {}",
             warning.server, warning.kind, warning.message
         ));
     }
+    let wired: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();
+    let mut failed = declared;
+    failed.retain(|name| !wired.contains(&name.as_str()));
+    (reports, failed)
 }
 
 /// This is the one CLI assembly factory — `run` and `rpc` both route

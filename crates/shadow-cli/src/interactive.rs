@@ -176,21 +176,30 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode, recaller, tool_context, stripped_warnings, effort) =
-        match build_agent(
-            resume.as_deref(),
-            no_approve,
-            &mut session_id,
-            Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
-        )
-        .await
-        {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                err_out(format!("shadow: {e}"));
-                return ExitCode::from(2);
-            }
-        };
+    let (
+        agent,
+        restored,
+        mode,
+        recaller,
+        tool_context,
+        stripped_warnings,
+        effort,
+        mcp_reports,
+        mcp_failed,
+    ) = match build_agent(
+        resume.as_deref(),
+        no_approve,
+        &mut session_id,
+        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+    )
+    .await
+    {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     let context = TermContext::detect();
     match context.mode() {
         Mode::Tui => {
@@ -207,6 +216,8 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
                 stripped_warnings,
                 effort,
                 no_approve,
+                mcp_reports,
+                mcp_failed,
             )
             .await
         }
@@ -256,6 +267,8 @@ async fn build_agent(
         std::sync::Arc<shadow_core::ToolContext>,
         Vec<String>,
         Option<shadow_provider::EffortLevel>,
+        Vec<shadow_mcp::McpServerReport>,
+        Vec<String>,
     ),
     String,
 > {
@@ -309,8 +322,10 @@ async fn build_agent(
     // provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     // Contract 161: declared MCP servers connect here (same order and
-    // degradation semantics as `run` / rpc).
-    crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // degradation semantics as `run` / rpc). The reports feed the `/mcp`
+    // presentation surfaces (contract 183).
+    let (mcp_reports, mcp_failed) =
+        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;
@@ -375,6 +390,8 @@ async fn build_agent(
             context,
             stripped_warnings,
             crate::run::resolve_effort(config.as_ref())?,
+            mcp_reports,
+            mcp_failed,
         ))
     } else {
         let store = crate::run::session_store();
@@ -394,6 +411,8 @@ async fn build_agent(
             context,
             stripped_warnings,
             crate::run::resolve_effort(config.as_ref())?,
+            mcp_reports,
+            mcp_failed,
         ))
     }
 }
@@ -416,6 +435,8 @@ async fn run_tui(
     stripped_warnings: Vec<String>,
     effort: Option<shadow_provider::EffortLevel>,
     no_approve: bool,
+    mcp_reports: Vec<shadow_mcp::McpServerReport>,
+    mcp_failed: Vec<String>,
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
@@ -521,6 +542,8 @@ async fn run_tui(
         &branch,
         skills,
         recaller.as_ref(),
+        mcp_reports.clone(),
+        mcp_failed,
     )
     .await;
     // The ONE normal-exit arm (shadow-146): every `UiAction::Exit` return
@@ -1401,6 +1424,10 @@ async fn event_loop(
     branch: &str,
     skills: Vec<shadow_skills::Skill>,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    // Contract 183: wiring reports + failed names feed the `/mcp` panel and
+    // the `/mcp:<name>` completion entries. Startup-captured, read-only.
+    mcp_reports: Vec<shadow_mcp::McpServerReport>,
+    mcp_failed: Vec<String>,
 ) -> std::io::Result<()> {
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
@@ -1521,11 +1548,12 @@ async fn event_loop(
     let mut last_key_at = std::time::Instant::now();
     // Contract 142 completion wiring: the dispatcher registry plus invocable
     // skills form the slash candidates; project files are scanned per
-    // keystroke under the entry cap.
+    // keystroke under the entry cap. Contract 183 adds the wired MCP
+    // servers as `/mcp:<name>` entries.
     let dispatcher = shadow_commands::CommandDispatcher::new();
     let dispatcher_names = dispatcher.names().map(str::to_owned).collect::<Vec<_>>();
     let slash_names = completion_slash_names(&dispatcher_names);
-    let sources = crate::completion::build_sources(&slash_names, &skills);
+    let sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -1660,15 +1688,26 @@ async fn event_loop(
                     continue;
                 }
                 crate::completion::KeyNav::ApplyEnter => {
-                    let submits = menu.as_ref().is_some_and(|(state, kinds)| {
-                        matches!(
-                            crate::completion::apply_selection(&mut prompt, state, kinds),
-                            Some(crate::completion::ApplyOutcome::Submit(_))
-                        )
+                    let outcome = menu.as_ref().and_then(|(state, kinds)| {
+                        crate::completion::apply_selection(&mut prompt, state, kinds)
                     });
-                    if submits {
+                    // Contract 183: an MCP entry applies as text on the
+                    // FIRST Enter (the line stays `/mcp:<name>`, which
+                    // re-matches its own menu entry — without the close the
+                    // menu would swallow every later Enter and the panel
+                    // could never be submitted).
+                    let mcps = matches!(
+                        outcome,
+                        Some(crate::completion::ApplyOutcome::Text)
+                            if prompt.text().starts_with("/mcp:")
+                    );
+                    let submits =
+                        matches!(outcome, Some(crate::completion::ApplyOutcome::Submit(_)));
+                    if mcps || submits {
                         // Fall through: this same Enter now submits the
-                        // command line through the ordinary path.
+                        // line through the ordinary path (command arm,
+                        // unknown-command notice or — for `/mcp:<name>` —
+                        // the host panel).
                         menu = None;
                     } else {
                         menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
@@ -1979,6 +2018,34 @@ async fn event_loop(
                             }
                             shadow_commands::CommandResult::Error(e) => {
                                 model.apply(transient_error_event("command", &e.to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                    // Contract 183: the local MCP panel. Everything the
+                    // operator sees comes from the wiring reports captured
+                    // at startup; the timeline never persists this (notice
+                    // events are transient) and no provider round runs.
+                    SubmitRoute::Mcp(arg) => {
+                        match mcp_panel_text(arg.as_deref(), &mcp_reports, &mcp_failed) {
+                            Ok(text) => {
+                                // One notice per line (contract 183
+                                // revision): a notice renders as a single
+                                // ratatui Span, which drops embedded
+                                // newline graphemes (the contract-152
+                                // fact) — the panel text would collapse
+                                // into one blob.
+                                for line in text.lines() {
+                                    model.info_notice(line);
+                                }
+                            }
+                            Err(name) => {
+                                model.apply(transient_error_event(
+                                    "mcp",
+                                    &format!(
+                                        "no MCP server named `{name}` (try /mcp for the list)"
+                                    ),
+                                ));
                             }
                         }
                         continue;
@@ -3121,6 +3188,14 @@ pub enum SubmitRoute {
     /// host-driven like `/compact` — carries the parsed level (`None` when
     /// absent: the show-current form) or the usage error text.
     Effort(Result<Option<shadow_provider::EffortLevel>, String>),
+    /// The MCP panel command (contract 183): a purely local presentation —
+    /// `None` renders the overview (all wired servers, or the empty state),
+    /// `Some(name)` renders one server's transport/trust/tool panel. No
+    /// model turn, no session event.
+    Mcp(
+        /// `None` = overview, `Some(name)` = single-server panel.
+        Option<String>,
+    ),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -3252,6 +3327,16 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         };
         return SubmitRoute::Effort(parsed);
     }
+    if let Some(rest) = trimmed.strip_prefix("/mcp").filter(|rest| {
+        rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+    }) {
+        // Contract 183: the local MCP panel — `/mcp`, `/mcp:<name>` and
+        // `/mcp <name>` are the same host arm. Word-boundary guarded like
+        // `/remember`: "/mcpdocs" is NOT this command (it falls through to
+        // the generic slash arm / unknown-command notice).
+        let arg = rest.strip_prefix(':').unwrap_or(rest).trim().to_owned();
+        return SubmitRoute::Mcp((!arg.is_empty()).then_some(arg));
+    }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
             excluded: true,
@@ -3290,6 +3375,38 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
             kind: kind.to_owned(),
             message: message.to_owned(),
         },
+    }
+}
+
+/// The `/mcp` panel text (contract 183): `None` = overview (one line per
+/// wired server, or the empty state; declared-but-failed servers surface
+/// here so an unreachable server never silently disappears), `Some(name)` =
+/// that server's panel. `Err` carries the unknown name.
+fn mcp_panel_text(
+    arg: Option<&str>,
+    reports: &[shadow_mcp::McpServerReport],
+    failed: &[String],
+) -> Result<String, String> {
+    match arg {
+        None => {
+            let mut lines = Vec::new();
+            if reports.is_empty() && failed.is_empty() {
+                lines.push("no MCP servers connected".to_owned());
+            } else {
+                if !reports.is_empty() {
+                    lines.push(shadow_mcp::McpServerReport::overview(reports));
+                }
+                for name in failed {
+                    lines.push(format!("(failed to connect: {name})"));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+        Some(name) => reports
+            .iter()
+            .find(|report| report.name == name)
+            .map(shadow_mcp::McpServerReport::panel)
+            .ok_or_else(|| name.to_owned()),
     }
 }
 
@@ -3586,7 +3703,8 @@ mod tests {
         SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
         approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
         cli_effort_to_display, cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c,
-        key_router, render_policy, route_submit, run_bang_command, start_bang_guard,
+        key_router, mcp_panel_text, render_policy, route_submit, run_bang_command,
+        start_bang_guard,
     };
 
     #[test]
@@ -3817,7 +3935,7 @@ mod tests {
         // every `/q`-style fuzzy prefix. Asserts through the SAME
         // completion_slash_names path the event loop uses.
         let names = completion_slash_names(&["status".to_owned(), "compact".to_owned()]);
-        let sources = crate::completion::build_sources(&names, &[]);
+        let sources = crate::completion::build_sources(&names, &[], &[]);
         let labels: Vec<String> = sources
             .slash
             .iter()
@@ -7926,7 +8044,7 @@ mod tests {
         assert!(dispatcher.names().any(|name| name == "effort"));
         // The completion menu builds from the same registry.
         let names: Vec<String> = dispatcher.names().map(String::from).collect();
-        let sources = crate::completion::build_sources(&names, &[]);
+        let sources = crate::completion::build_sources(&names, &[], &[]);
         assert!(
             sources
                 .slash
@@ -9667,5 +9785,105 @@ mod tests {
             "the exit pass still released its lock"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mcp_report(
+        name: &str,
+        transport: &'static str,
+        trusted: bool,
+        tools: &[&str],
+    ) -> shadow_mcp::McpServerReport {
+        shadow_mcp::McpServerReport {
+            name: name.to_owned(),
+            transport,
+            trusted,
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_route_prompt_mcp_prefix() {
+        // Contract 183: `/mcp` (overview), `/mcp <name>` (space form) and
+        // `/mcp:<name>` (colon form) route to the same host arm; the word
+        // boundary is guarded so "/mcpdocs" is NOT this command.
+        assert_eq!(route_submit("/mcp"), SubmitRoute::Mcp(None));
+        assert_eq!(
+            route_submit("/mcp docs-rs"),
+            SubmitRoute::Mcp(Some("docs-rs".to_owned()))
+        );
+        assert_eq!(
+            route_submit("/mcp:docs-rs"),
+            SubmitRoute::Mcp(Some("docs-rs".to_owned()))
+        );
+        assert_eq!(
+            route_submit("/mcpdocs"),
+            SubmitRoute::Command("/mcpdocs".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_mcp_overview_when_no_servers() {
+        // The empty state names the fact; nothing pretends a server exists.
+        let text = mcp_panel_text(None, &[], &[]).expect("overview renders");
+        assert!(text.contains("no MCP servers"), "{text}");
+    }
+
+    #[test]
+    fn test_mcp_unknown_server_error() {
+        // An unknown name is a visible error, not a silent empty panel.
+        let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
+        let err = mcp_panel_text(Some("nope"), &reports, &[]).expect_err("unknown name errors");
+        assert_eq!(err, "nope");
+    }
+
+    #[test]
+    fn test_mcp_panel_lists_transport_trust_tools() {
+        // The panel is the single-source renderer output: transport, trust
+        // and the registered tools in registration order.
+        let reports = vec![mcp_report("docs-rs", "stdio", false, &["a", "b"])];
+        let text = mcp_panel_text(Some("docs-rs"), &reports, &[]).expect("panel renders");
+        for needle in ["docs-rs", "stdio", "untrusted", "a", "b"] {
+            assert!(text.contains(needle), "{needle} missing from: {text}");
+        }
+        let a = text.find('a').expect("a present");
+        let b = text.find('b').expect("b present");
+        assert!(a < b, "tools render in registration order: {text}");
+    }
+
+    #[test]
+    fn test_mcp_panel_excludes_skipped_tools() {
+        // The report's tool list is the post-guard survivor list: a 077
+        // collision skip never reaches any presentation surface.
+        let reports = vec![mcp_report("x", "stdio", true, &["y"])];
+        let text = mcp_panel_text(Some("x"), &reports, &[]).expect("panel renders");
+        assert!(text.contains('y'), "{text}");
+        assert!(!text.contains("read"), "skipped tool leaked: {text}");
+    }
+
+    #[test]
+    fn test_mcp_panel_reports_failed_server() {
+        // A declared-but-failed server appears in the overview with a
+        // failure marker — it must not silently disappear.
+        let text = mcp_panel_text(None, &[], &["boom".to_owned()]).expect("overview renders");
+        assert!(text.contains("boom"), "{text}");
+        assert!(text.contains("failed"), "{text}");
+    }
+
+    #[test]
+    fn test_help_lists_mcp() {
+        // The completion description doubles as the discoverable help line:
+        // the entry itself carries the one-sentence explanation.
+        let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
+        let sources = crate::completion::build_sources(&[], &[], &reports);
+        let entry = sources
+            .slash
+            .iter()
+            .find(|(item, _)| item.label == "/mcp:docs-rs")
+            .expect("mcp entry present");
+        assert!(
+            entry.0.description.contains("MCP") && entry.0.description.contains("tools"),
+            "description carries the explanation: {:?}",
+            entry.0.description
+        );
     }
 }

@@ -98,8 +98,10 @@ pub async fn run(no_approve: bool) -> ExitCode {
     // resolved provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     // Contract 161: declared MCP servers connect here (same order and
-    // degradation semantics as `run` / interactive).
-    crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // degradation semantics as `run` / interactive). The reports ride the
+    // `mcp.servers` rpc method (contract 183).
+    let (mcp_reports, _mcp_failed) =
+        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / interactive.
     let flags = match crate::run::flag_state_from(config.as_ref()) {
@@ -182,7 +184,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
         // a notification (no `id`) is processed but never answered — both per
         // the JSON-RPC 2.0 spec (contract 052).
         let response = if line.trim_start().starts_with('[') {
-            handle_batch(&mut agent, &line, recaller.as_ref()).await
+            handle_batch(&mut agent, &line, recaller.as_ref(), &mcp_reports).await
         } else {
             process_single(
                 &mut agent,
@@ -190,6 +192,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
                 &mut deferred,
                 &line,
                 recaller.as_ref(),
+                &mcp_reports,
             )
             .await
         };
@@ -223,6 +226,7 @@ async fn process_single<R>(
     deferred: &mut std::collections::VecDeque<String>,
     line: &str,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    mcp_reports: &[shadow_mcp::McpServerReport],
 ) -> Option<String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -232,16 +236,16 @@ where
         .is_some_and(|value| value.get("id").is_none());
     if notification {
         if method_of(line) == "agent.run" {
-            handle_run_cancellable(agent, lines, deferred, line, recaller).await;
+            handle_run_cancellable(agent, lines, deferred, line, recaller, mcp_reports).await;
         } else {
-            handle(agent, line, recaller).await;
+            handle(agent, line, recaller, mcp_reports).await;
         }
         return None;
     }
     Some(if method_of(line) == "agent.run" {
-        handle_run_cancellable(agent, lines, deferred, line, recaller).await
+        handle_run_cancellable(agent, lines, deferred, line, recaller, mcp_reports).await
     } else {
-        handle(agent, line, recaller).await
+        handle(agent, line, recaller, mcp_reports).await
     })
 }
 
@@ -253,6 +257,7 @@ async fn handle_batch(
     agent: &mut AgentLoop,
     line: &str,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    mcp_reports: &[shadow_mcp::McpServerReport],
 ) -> Option<String> {
     let elements: Result<Vec<Value>, _> = serde_json::from_str(line);
     let Ok(elements) = elements else {
@@ -270,12 +275,14 @@ async fn handle_batch(
         let element_line = element.to_string();
         if element.get("id").is_none() {
             // A notification within the batch is processed but not answered.
-            let _ = handle(agent, &element_line, recaller).await;
+            let _ = handle(agent, &element_line, recaller, mcp_reports).await;
             continue;
         }
         responses.push(
-            serde_json::from_str::<Value>(&handle(agent, &element_line, recaller).await)
-                .unwrap_or(Value::Null),
+            serde_json::from_str::<Value>(
+                &handle(agent, &element_line, recaller, mcp_reports).await,
+            )
+            .unwrap_or(Value::Null),
         );
     }
     if responses.is_empty() {
@@ -309,6 +316,7 @@ async fn handle_run_cancellable<R>(
     deferred: &mut std::collections::VecDeque<String>,
     line: &str,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    _mcp_reports: &[shadow_mcp::McpServerReport],
 ) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -375,6 +383,7 @@ async fn handle(
     agent: &mut AgentLoop,
     line: &str,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    mcp_reports: &[shadow_mcp::McpServerReport],
 ) -> String {
     let parsed: Result<Value, serde_json::Error> = serde_json::from_str(line);
     let (id, method, params) = match parsed {
@@ -494,6 +503,11 @@ async fn handle(
                 Err(e) => Err(e.to_string()),
             }
         }
+        // Contract 183: the MCP presentation increment over rpc — the same
+        // reports the interactive `/mcp` panel shows, as JSON. Static
+        // startup data: servers connect once at wiring, so the snapshot is
+        // taken there and carried through.
+        "mcp.servers" => Ok(json!({ "servers": mcp_reports })),
         other => Err(format!("unknown method: {other}")),
     };
 
@@ -595,7 +609,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(&mut agent, "{not json}", None));
+            .block_on(handle(&mut agent, "{not json}", None, &[]));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32700);
     }
@@ -611,6 +625,7 @@ mod tests {
                 &mut agent,
                 r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
                 None,
+                &[],
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["id"], 1);
@@ -628,6 +643,7 @@ mod tests {
                 &mut agent,
                 r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#,
                 None,
+                &[],
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32000);
@@ -643,6 +659,7 @@ mod tests {
             &mut agent,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
             None,
+            &[],
         )
         .await;
         let value: serde_json::Value =
@@ -652,6 +669,7 @@ mod tests {
             &mut agent,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
             None,
+            &[],
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&run).expect("run response is JSON");
@@ -664,6 +682,7 @@ mod tests {
             &mut agent,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
             None,
+            &[],
         )
         .await;
         let value: serde_json::Value =
@@ -682,6 +701,7 @@ mod tests {
             &mut agent,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.reset"}"#,
             None,
+            &[],
         )
         .await;
         let value: serde_json::Value =
@@ -720,6 +740,7 @@ mod tests {
             &mut deferred,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
             None,
+            &[],
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
@@ -744,6 +765,7 @@ mod tests {
             &mut deferred,
             r#"{"jsonrpc":"2.0","method":"ping"}"#,
             None,
+            &[],
         )
         .await;
         assert!(
@@ -762,6 +784,7 @@ mod tests {
             &mut agent,
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
             None,
+            &[],
         )
         .await
         .expect("batch produces a response array");
@@ -809,6 +832,7 @@ mod tests {
             &mut agent,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":""}}"#,
             Some(&recaller),
+            &[],
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
@@ -825,8 +849,7 @@ mod tests {
         let response = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.inject","params":{"message":"hello world"}}"#,
-            Some(&recaller),
-        )
+            Some(&recaller), &[])
         .await;
         let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
         assert_eq!(value["result"]["ok"], true, "the valid inject passes");
@@ -894,8 +917,7 @@ mod tests {
         let injected = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"what role does the user have"}}"#,
-            Some(&recaller),
-        )
+            Some(&recaller), &[])
         .await;
         assert!(
             injected.contains("\"ok\":true"),
@@ -916,6 +938,7 @@ mod tests {
             &mut deferred,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
             Some(&recaller),
+            &[],
         )
         .await;
         assert!(
@@ -938,19 +961,20 @@ mod tests {
         let _ = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"what else does the user do"}}"#,
-            Some(&recaller),
-        )
+            Some(&recaller), &[])
         .await;
         let _ = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
             Some(&recaller),
+            &[],
         )
         .await;
         let _ = handle(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":5,"method":"agent.reset"}"#,
             Some(&recaller),
+            &[],
         )
         .await;
         assert!(
@@ -958,5 +982,38 @@ mod tests {
             "agent.reset clears the parked slot"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rpc_mcp_servers_increment() {
+        // Contract 183: the `mcp.servers` method exposes the wiring reports
+        // as JSON — name, transport, trust and the post-guard tool list.
+        let reports = vec![shadow_mcp::McpServerReport {
+            name: "docs-rs".to_owned(),
+            transport: "stdio",
+            trusted: false,
+            tools: vec!["a".to_owned(), "b".to_owned()],
+        }];
+        let mut agent = agent();
+        let response = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(handle(
+                &mut agent,
+                r#"{"jsonrpc":"2.0","id":9,"method":"mcp.servers"}"#,
+                None,
+                &reports,
+            ));
+        let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
+        let servers = value
+            .pointer("/result/servers")
+            .and_then(|v| v.as_array())
+            .expect("servers array present");
+        assert_eq!(servers.len(), 1, "{value}");
+        let server = &servers[0];
+        assert_eq!(server["name"], "docs-rs");
+        assert_eq!(server["transport"], "stdio");
+        assert_eq!(server["trusted"], false);
+        assert_eq!(server["tools"].as_array().map(Vec::len), Some(2));
+        assert_eq!(server["tools"][0], "a");
     }
 }

@@ -438,3 +438,131 @@ async fn test_mcp_remote_http_form_wires() {
 async fn serve_exchanges(listener: TcpListener) {
     while serve_one_http_exchange(&listener).await.is_ok() {}
 }
+
+/// Contract 183: transport labels derive from the same argv/url split (and
+/// the same `sse://` judgment) the dial uses.
+#[test]
+fn test_mcp_report_transport_labels() {
+    let stdio = McpWiringServer::stdio(
+        "s",
+        vec!["x".into()],
+        Vec::new(),
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        shadow_mcp::McpServerReport::transport_label(&stdio),
+        "stdio"
+    );
+    let http = McpWiringServer::remote(
+        "h",
+        "https://example.test/mcp",
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(shadow_mcp::McpServerReport::transport_label(&http), "http");
+    let sse = McpWiringServer::remote("e", "sse://example.test/mcp", false, Duration::from_secs(1));
+    assert_eq!(shadow_mcp::McpServerReport::transport_label(&sse), "sse");
+}
+
+/// Contract 183: the panel and completion entry render from the report —
+/// the single source the TUI surfaces consume.
+#[test]
+fn test_mcp_report_panel_and_entry() {
+    let report = shadow_mcp::McpServerReport {
+        name: "docs-rs".into(),
+        transport: "stdio",
+        trusted: false,
+        tools: vec!["a".into(), "b".into()],
+    };
+    let (label, description) = report.completion_entry();
+    assert_eq!(label, "/mcp:docs-rs");
+    assert_eq!(description, "MCP · stdio · 2 tools");
+    let panel = report.panel();
+    for needle in ["docs-rs", "stdio", "untrusted", "a", "b"] {
+        assert!(panel.contains(needle), "{needle} missing: {panel}");
+    }
+    let overview = shadow_mcp::McpServerReport::overview(&[report]);
+    assert!(overview.contains("docs-rs"), "{overview}");
+    assert!(overview.contains("MCP · stdio · 2 tools"), "{overview}");
+    assert_eq!(
+        shadow_mcp::McpServerReport::overview(&[]),
+        "no MCP servers connected"
+    );
+}
+
+/// Contract 183: the with-reports wire returns the same warnings as the
+/// plain wire plus one report per wired server whose tool list excludes a
+/// 077 collision skip.
+#[tokio::test]
+async fn test_mcp_wire_with_reports_skips_and_tools() {
+    let mut registry = builtin_registry();
+    // The mock advertises `echo_tool`; a pre-registered tool with the same
+    // name forces the 077 skip, so the report's list must stay empty.
+    let colliding = McpWiringServer::stdio(
+        "collider",
+        vec![mock_exe()],
+        Vec::new(),
+        false,
+        Duration::from_secs(10),
+    );
+    let (reports, warnings) =
+        shadow_mcp::wire_mcp_servers_with_reports(&mut registry, &[colliding]).await;
+    assert!(warnings.is_empty(), "first wire succeeds: {warnings:?}");
+    assert_eq!(reports[0].name, "collider");
+    assert!(reports[0].tools.contains(&"echo_tool".to_owned()));
+
+    // Rewire the same mock under a fresh registry that already owns
+    // `echo_tool`: the tool is skipped, the warning rides, the report's
+    // tool list is the survivor list (empty).
+    let mut registry2 = builtin_registry();
+    registry2.register(Arc::new(StaticProbe));
+    let again = McpWiringServer::stdio(
+        "collider2",
+        vec![mock_exe()],
+        Vec::new(),
+        false,
+        Duration::from_secs(10),
+    );
+    let (reports2, warnings2) =
+        shadow_mcp::wire_mcp_servers_with_reports(&mut registry2, &[again]).await;
+    assert!(
+        warnings2.iter().any(|w| w.kind == "protocol"),
+        "collision surfaces: {warnings2:?}"
+    );
+    assert!(
+        reports2[0].tools.is_empty(),
+        "skip excluded: {:?}",
+        reports2[0].tools
+    );
+}
+
+/// A minimal static tool used to occupy a name before an MCP wire.
+#[derive(Debug)]
+struct StaticProbe;
+
+impl shadow_core::tools::Tool for StaticProbe {
+    fn definition(&self) -> &shadow_core::tools::ToolDefinition {
+        static DEF: std::sync::OnceLock<shadow_core::tools::ToolDefinition> =
+            std::sync::OnceLock::new();
+        DEF.get_or_init(|| shadow_core::tools::ToolDefinition {
+            name: "echo_tool".to_owned(),
+            description: "occupies the name".to_owned(),
+            input_schema: json!({}),
+            is_concurrency_safe: true,
+            interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
+            external_output: false,
+            outer_timeout_arg: None,
+        })
+    }
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<shadow_core::tools::ToolOutput, shadow_core::tools::ToolError>,
+    > {
+        Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("probe")) })
+    }
+}

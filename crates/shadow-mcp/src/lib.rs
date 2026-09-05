@@ -21,7 +21,10 @@ pub use error::{McpError, McpErrorKind};
 pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
 pub use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
 pub use tool::{McpTool, register_mcp_tools, sanitize_for_context};
-pub use wiring::{McpWiringServer, McpWiringWarning, wire_mcp_servers};
+pub use wiring::{
+    McpServerReport, McpWiringServer, McpWiringWarning, wire_mcp_servers,
+    wire_mcp_servers_with_reports,
+};
 
 #[cfg(test)]
 mod tests;

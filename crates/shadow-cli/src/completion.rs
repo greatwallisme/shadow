@@ -34,6 +34,10 @@ pub enum ItemKind {
     },
     /// A project file or directory path.
     File,
+    /// A wired MCP server (contract 183): apply leaves `/mcp:<name>` in the
+    /// input line as editable text — no submit, no model turn (the host
+    /// renders the info panel when the line is submitted).
+    McpServer,
 }
 
 /// The candidate universe for slash menus (contract 142): the dispatcher
@@ -46,9 +50,15 @@ pub struct CompletionSources {
 
 /// Builds the slash sources (contract 142): every registered command plus
 /// every `user_invocable != false` skill; a skill that opts out of user
-/// invocation never appears in the menu.
+/// invocation never appears in the menu. `mcp` carries the wired-server
+/// reports (contract 183): each becomes a `/mcp:<name>` entry with the
+/// single-source description string.
 #[must_use]
-pub fn build_sources(command_names: &[String], skills: &[Skill]) -> CompletionSources {
+pub fn build_sources(
+    command_names: &[String],
+    skills: &[Skill],
+    mcp: &[shadow_mcp::McpServerReport],
+) -> CompletionSources {
     let mut slash: Vec<(CompletionItem, ItemKind)> = command_names
         .iter()
         .map(|name| {
@@ -72,6 +82,10 @@ pub fn build_sources(command_names: &[String], skills: &[Skill]) -> CompletionSo
                 body: Arc::from(skill.body.as_str()),
             },
         ));
+    }
+    for report in mcp {
+        let (label, description) = report.completion_entry();
+        slash.push((CompletionItem { label, description }, ItemKind::McpServer));
     }
     CompletionSources { slash }
 }
@@ -354,6 +368,13 @@ pub fn apply_selection(
             prompt.replace_text(&label);
             Some(ApplyOutcome::Submit(label))
         }
+        // An MCP entry applies as plain text (contract 183): the line
+        // `/mcp:<name>` stays editable (the operator may append a server
+        // name) and only the submit router decides the host panel.
+        ItemKind::McpServer => {
+            prompt.replace_text(&label);
+            Some(ApplyOutcome::Text)
+        }
     }
 }
 
@@ -446,7 +467,7 @@ mod tests {
 
     fn sources_with(names: &[&str]) -> CompletionSources {
         let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-        build_sources(&names, &[])
+        build_sources(&names, &[], &[])
     }
 
     #[test]
@@ -587,7 +608,7 @@ mod tests {
             skill("deploy", "ship it", true),
             skill("internal", "hidden", false),
         ];
-        let sources = build_sources(&["status".to_owned(), "help".to_owned()], &skills);
+        let sources = build_sources(&["status".to_owned(), "help".to_owned()], &skills, &[]);
         let (state, kinds) = refresh("/", &sources, Path::new(".")).expect("menu opens");
         let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
         assert!(
@@ -602,7 +623,7 @@ mod tests {
     fn test_fuzzy_subsequence_matches_command_names() {
         // Subsequence matching over the name field (contract 142): `cmp`
         // reaches `compact`, descriptions never match.
-        let sources = build_sources(&["compact".to_owned(), "status".to_owned()], &[]);
+        let sources = build_sources(&["compact".to_owned(), "status".to_owned()], &[], &[]);
         let (state, kinds) = refresh("/cmp", &sources, Path::new(".")).expect("menu opens");
         assert_eq!(state.selected_label(), Some("/compact"));
         assert_eq!(kinds.first(), Some(&ItemKind::Command));
@@ -678,5 +699,84 @@ mod tests {
             source_path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
             body: format!("body of {name}"),
         }
+    }
+
+    fn mcp_report(
+        name: &str,
+        transport: &'static str,
+        tools: &[&str],
+    ) -> shadow_mcp::McpServerReport {
+        shadow_mcp::McpServerReport {
+            name: name.to_owned(),
+            transport,
+            trusted: false,
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_completion_sources_include_mcp_servers() {
+        // Contract 183: every wired server becomes a `/mcp:<name>` entry
+        // with the single-source description; server entry order preserved.
+        let reports = vec![
+            mcp_report("docs-rs", "stdio", &["a"; 8]),
+            mcp_report("ctx", "http", &["b"; 5]),
+        ];
+        let sources = build_sources(&["status".to_owned()], &[], &reports);
+        let labels: Vec<&str> = sources
+            .slash
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        assert!(labels.contains(&"/mcp:docs-rs"), "{labels:?}");
+        assert!(labels.contains(&"/mcp:ctx"), "{labels:?}");
+        let ctx_entry = sources
+            .slash
+            .iter()
+            .find(|(item, _)| item.label == "/mcp:docs-rs")
+            .expect("docs-rs entry");
+        assert_eq!(ctx_entry.0.description, "MCP · stdio · 8 tools");
+        let ctx_entry = sources
+            .slash
+            .iter()
+            .find(|(item, _)| item.label == "/mcp:ctx")
+            .expect("ctx entry");
+        assert_eq!(ctx_entry.0.description, "MCP · http · 5 tools");
+    }
+
+    #[test]
+    fn test_mcp_entry_fuzzy_reachable() {
+        // The acceptance shape itself: `/d` reaches docs-rs, `/c` reaches
+        // context7 through the same subsequence matcher every other entry
+        // uses (no special-casing).
+        let reports = vec![
+            mcp_report("docs-rs", "stdio", &[]),
+            mcp_report("context7", "stdio", &[]),
+        ];
+        let sources = build_sources(&[], &[], &reports);
+        for (query, expected) in [("d", "/mcp:docs-rs"), ("c", "/mcp:context7")] {
+            let (state, kinds) = refresh(&format!("/{query}"), &sources, Path::new("."))
+                .unwrap_or_else(|| panic!("menu opens for {query}"));
+            let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
+            assert!(
+                labels.contains(&expected),
+                "query {query} must reach {expected}: {labels:?}"
+            );
+            assert!(kinds.iter().any(|k| matches!(k, ItemKind::McpServer)));
+        }
+    }
+
+    #[test]
+    fn test_mcp_entry_apply_is_local_text() {
+        // Selecting an MCP entry leaves `/mcp:<name>` editable in the input
+        // line — no submit, no model turn (contract 183 decision).
+        let reports = vec![mcp_report("docs-rs", "stdio", &[])];
+        let sources = build_sources(&[], &[], &reports);
+        let (state, kinds) = refresh("/mcp:doc", &sources, Path::new("."))
+            .expect("menu opens for the literal prefix");
+        let mut prompt = LineEdit::from_text("/mcp:doc");
+        let outcome = apply_selection(&mut prompt, &state, &kinds);
+        assert_eq!(outcome, Some(ApplyOutcome::Text));
+        assert_eq!(prompt.text(), "/mcp:docs-rs");
     }
 }

@@ -139,7 +139,10 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         accepts_images,
     );
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
-    crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // Contract 183: reports are the serve-side `mcp.servers` increment
+    // source; the failed list rides for parity with interactive/rpc.
+    let (_mcp_reports, _mcp_failed) =
+        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;
