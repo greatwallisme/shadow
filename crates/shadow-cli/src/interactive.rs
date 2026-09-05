@@ -1654,7 +1654,7 @@ async fn event_loop(
                 }
                 crate::completion::KeyNav::ApplyTab => {
                     if let Some((state, kinds)) = &menu {
-                        let _ = crate::completion::apply_selection(prompt.text_mut(), state, kinds);
+                        let _ = crate::completion::apply_selection(&mut prompt, state, kinds);
                     }
                     menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
                     continue;
@@ -1662,7 +1662,7 @@ async fn event_loop(
                 crate::completion::KeyNav::ApplyEnter => {
                     let submits = menu.as_ref().is_some_and(|(state, kinds)| {
                         matches!(
-                            crate::completion::apply_selection(prompt.text_mut(), state, kinds),
+                            crate::completion::apply_selection(&mut prompt, state, kinds),
                             Some(crate::completion::ApplyOutcome::Submit(_))
                         )
                     });
@@ -8215,7 +8215,7 @@ mod tests {
             route_submit("/status"),
             SubmitRoute::Command(line) if line == "/status"
         ));
-        let mut prompt = String::from("/sta");
+        let mut prompt = crate::editing::LineEdit::from_text("/sta");
         let state = shadow_tui::complete::CompletionState::new(vec![
             shadow_tui::complete::CompletionItem {
                 label: "/status".to_owned(),
@@ -8230,7 +8230,8 @@ mod tests {
                 "/status".to_owned()
             ))
         );
-        assert_eq!(prompt, "/status");
+        assert_eq!(prompt.text(), "/status");
+        assert_eq!(prompt.cursor(), "/status".len(), "caret at the tail");
         let dispatcher = shadow_commands::CommandDispatcher::new();
         let result = dispatcher.dispatch_line("/status");
         let output = result.output().expect("status dispatches with output");

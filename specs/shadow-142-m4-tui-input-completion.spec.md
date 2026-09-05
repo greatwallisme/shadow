@@ -162,6 +162,14 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   当 应用该 skill 候选并附加参数 "extra" 提交
   那么 进入 prompt 的文本为 skill 块包裹正文且尾部附 "extra"，不含 frontmatter
 
+场景: 展开后光标锚定行尾（2026-09-05 修订：实机测试揭出补全应用经可变字符串
+  旁路改写缓冲、光标留在旧缓冲尾，附加参数插进 skill 块中间且输入栏只渲染尾部
+  完全不可见；修复=补全应用一律走编辑器整体替换原语，光标同操作内锚定）
+  测试: test_skill_submission_expands_xml_block
+  测试: test_replace_text_anchors_caret_at_new_tail
+  当 应用 skill 候选展开为更长的块文本后继续键入参数
+  那么 插入点在行尾（光标等于缓冲长度），参数落在块闭合标签之后而非块内
+
 场景: Esc 关菜单不改文本
   测试: test_escape_closes_menu_without_text_change
   当 菜单打开时按 Esc

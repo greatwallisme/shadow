@@ -1,16 +1,10 @@
-# CLAUDE.md
+# shadow-webui — 内嵌 Web UI 资产（029）
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-# shadow-webui — 内嵌 Web UI 资产（合约 029）
-
-零构建 Vanilla JS（HLD 定案）：浏览器客户端是纯 HTML/JS/CSS，**无 bundler、无构建步骤、无框架**。
+零构建 Vanilla JS（HLD §5 定案）：浏览器客户端是纯 HTML/JS/CSS，**无 bundler、无构建步骤、无框架**。
 
 ## 结构
 
-- `assets/index.html` / `assets/app.js` / `assets/style.css` — 源文件即产物
-- `lib.rs` — 编译期 `include_str!` 内嵌进 `shadow` 二进制；`WebAssets` 按各自 MIME type 服务，
-  缺失文件报错而非崩溃。由 `shadow-server` 消费
+- `assets/index.html` / `assets/app.js` / `assets/style.css` — 源文件即产物；`lib.rs` 编译期 `include_str!` 内嵌进 `shadow` 二进制，由 `shadow-server` 消费
 
 ## 边界
 

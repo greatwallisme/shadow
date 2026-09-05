@@ -33,11 +33,16 @@ impl LineEdit {
         self.cursor
     }
 
-    /// Mutable buffer access for completion edits: the caret is reset to
-    /// the (new) tail — apply-selection rewrites the line as a whole.
-    pub fn text_mut(&mut self) -> &mut String {
+    /// Replaces the whole buffer, caret to the end (completion apply:
+    /// the expanded text rewrites the line as a whole). The caret moves
+    /// INSIDE the same operation, so a caller cannot strand it past the
+    /// new length — the 142 review defect (cursor pinned at the old tail,
+    /// the next insert landing mid-buffer inside the skill block) cannot
+    /// recur through this surface.
+    pub fn replace_text(&mut self, text: &str) {
+        self.buffer.clear();
+        self.buffer.push_str(text);
         self.cursor = self.buffer.len();
-        &mut self.buffer
     }
 
     /// Replaces the whole buffer, caret to the end (submit / clear paths).
@@ -171,6 +176,22 @@ mod tests {
         edit.backspace();
         assert_eq!(edit.text(), "你");
         assert_eq!(edit.cursor(), "你".len());
+    }
+
+    #[test]
+    fn test_replace_text_anchors_caret_at_new_tail() {
+        // The 142 review fix: replace_text moves the caret INSIDE the same
+        // operation. The defect shape — a `&mut String` bypass that left the
+        // caret at the old (shorter) tail, so the next insert landed
+        // mid-buffer inside a skill block, invisible above the input fold —
+        // is unreachable through this surface: after replacing "/i" (caret
+        // would sit at 2) with a longer body, an appended argument lands
+        // at the tail, never at offset 2.
+        let mut edit = LineEdit::from_text("/i");
+        edit.replace_text("<skill name=\"init\">\nbody\n</skill> ");
+        assert_eq!(edit.cursor(), edit.text().len());
+        edit.insert("all");
+        assert!(edit.text().ends_with("</skill> all"));
     }
 
     #[test]

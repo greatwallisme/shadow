@@ -1,13 +1,8 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-# shadow-commands — 斜杠命令系统（合约 014）
+# shadow-commands — 斜杠命令系统（014）
 
 ## 模块
 
-- `commands.rs` — 斜杠命令分派：内置（`/status`、`/help`）+ 用户命令（markdown 体或 Lua 脚本）；
-  插件命令隔离在 `plugin:<name>:<cmd>` 命名空间防碰撞；未知命令返回 `CommandError::UnknownCommand`
+- `commands.rs` — 斜杠命令分派：内置（`/status`、`/help`）+ 用户命令（markdown 体或 Lua 脚本）；插件命令隔离在 `plugin:<name>:<cmd>` 命名空间防碰撞；未知命令返回 `CommandError::UnknownCommand`
 - 内联 `tests`
 
 ## 边界

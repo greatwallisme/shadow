@@ -327,34 +327,41 @@ pub fn refresh(
 /// replace the trailing `@token` with the insert text, skills replace the
 /// whole buffer with the expanded block, commands replace it with the label
 /// and report [`ApplyOutcome::Submit`]. `None` when nothing is selected.
+///
+/// Takes the [`LineEdit`] itself, not a `&mut String`: every arm rewrites
+/// the buffer through one editor operation, so the caret is re-anchored
+/// inside the same call (the 142 review defect — a `&mut String` bypass
+/// left the caret at the old tail and the next insert landed mid-buffer,
+/// invisible above the input bar's fold — cannot recur through this
+/// signature).
 pub fn apply_selection(
-    prompt: &mut String,
+    prompt: &mut crate::editing::LineEdit,
     state: &CompletionState,
     kinds: &[ItemKind],
 ) -> Option<ApplyOutcome> {
     let label = state.selected_label()?.to_owned();
     match kinds.get(state.selected)? {
         ItemKind::File => {
-            truncate_at_token(prompt, '@');
-            prompt.push_str(&file_insert_text(&label));
+            prompt.replace_text(&truncate_at_token(prompt.text(), '@'));
+            prompt.insert(&file_insert_text(&label));
             Some(ApplyOutcome::Text)
         }
         ItemKind::Skill { name, body } => {
-            prompt.clear();
-            prompt.push_str(&expand_skill(name, body));
+            prompt.replace_text(&expand_skill(name, body));
             Some(ApplyOutcome::Text)
         }
         ItemKind::Command => {
-            prompt.clear();
-            prompt.push_str(&label);
+            prompt.replace_text(&label);
             Some(ApplyOutcome::Submit(label))
         }
     }
 }
 
-/// Truncates the prompt back to the last `@` token start (line head or after
+/// The prompt truncated back to the last `@` token start (line head or after
 /// whitespace), so a file application replaces the whole partial mention.
-fn truncate_at_token(prompt: &mut String, trigger: char) {
+/// Returns the kept prefix instead of mutating: the caller applies it through
+/// [`crate::editing::LineEdit::replace_text`], keeping the caret in sync.
+fn truncate_at_token(prompt: &str, trigger: char) -> String {
     let chars: Vec<char> = prompt.chars().collect();
     let cut = chars
         .iter()
@@ -362,9 +369,9 @@ fn truncate_at_token(prompt: &mut String, trigger: char) {
         .filter(|(index, ch)| **ch == trigger && (*index == 0 || chars[index - 1].is_whitespace()))
         .map(|(index, _)| index)
         .next_back();
-    if let Some(index) = cut {
-        let byte = chars[..index].iter().map(|ch| ch.len_utf8()).sum::<usize>();
-        prompt.truncate(byte);
+    match cut {
+        Some(index) => chars[..index].iter().collect(),
+        None => prompt.to_owned(),
     }
 }
 
@@ -413,6 +420,7 @@ mod tests {
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
+    use crate::editing::LineEdit;
 
     fn press(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new_with_kind(
@@ -479,41 +487,43 @@ mod tests {
     fn test_tab_applies_file_candidate_with_trailing_space() {
         // Tab applies the selection without submitting (contract 142): the
         // partial mention is replaced by the completed path plus a space.
-        let mut prompt = String::from("@Re");
+        let mut prompt = LineEdit::from_text("@Re");
         let state = CompletionState::new(vec![CompletionItem {
             label: "README.md".to_owned(),
             description: String::new(),
         }]);
         let outcome = apply_selection(&mut prompt, &state, &[ItemKind::File]);
         assert_eq!(outcome, Some(ApplyOutcome::Text));
-        assert_eq!(prompt, "README.md ");
+        assert_eq!(prompt.text(), "README.md ");
+        assert_eq!(prompt.cursor(), "README.md ".len(), "caret at the tail");
     }
 
     #[test]
     fn test_directory_candidate_appends_slash() {
         // A directory application keeps the `@` and adds the trailing slash
         // so the operator drills down (contract 142).
-        let mut prompt = String::from("see @src");
+        let mut prompt = LineEdit::from_text("see @src");
         let state = CompletionState::new(vec![CompletionItem {
             label: "src/".to_owned(),
             description: String::new(),
         }]);
         let outcome = apply_selection(&mut prompt, &state, &[ItemKind::File]);
         assert_eq!(outcome, Some(ApplyOutcome::Text));
-        assert_eq!(prompt, "see @src/");
+        assert_eq!(prompt.text(), "see @src/");
+        assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
     }
 
     #[test]
     fn test_space_path_quoted_on_apply() {
         // A path with spaces is applied quoted (contract 142): the mention
         // survives as one token.
-        let mut prompt = String::from("@my");
+        let mut prompt = LineEdit::from_text("@my");
         let state = CompletionState::new(vec![CompletionItem {
             label: "my notes.txt".to_owned(),
             description: String::new(),
         }]);
         let _ = apply_selection(&mut prompt, &state, &[ItemKind::File]);
-        assert_eq!(prompt, "\"my notes.txt\" ");
+        assert_eq!(prompt.text(), "\"my notes.txt\" ");
     }
 
     #[test]
@@ -603,7 +613,7 @@ mod tests {
         // A skill application expands the body (frontmatter stripped) into
         // the `<skill>` block with room for appended arguments
         // (contract 142).
-        let mut prompt = String::from("/deploy");
+        let mut prompt = LineEdit::from_text("/deploy");
         let state = CompletionState::new(vec![CompletionItem {
             label: "/deploy".to_owned(),
             description: String::new(),
@@ -615,12 +625,15 @@ mod tests {
         let outcome = apply_selection(&mut prompt, &state, &kinds);
         assert_eq!(outcome, Some(ApplyOutcome::Text));
         assert_eq!(
-            prompt,
+            prompt.text(),
             "<skill name=\"deploy\">\nShip the release.\n</skill> "
         );
+        // The caret must sit at the tail AFTER the expansion (the 142 review
+        // fix): appended arguments land after `</skill> `, never mid-block.
+        assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
         // The operator appends arguments before submitting.
-        prompt.push_str("extra");
-        assert!(prompt.ends_with("extra"));
+        prompt.insert("extra");
+        assert!(prompt.text().ends_with("extra"));
     }
 
     #[test]
@@ -629,9 +642,9 @@ mod tests {
         // key semantics).
         let prompt = String::from("/cmp");
         assert_eq!(nav_key(&press(KeyCode::Esc)), Some(KeyNav::Close));
-        let mut untouched = prompt.clone();
+        let mut untouched = LineEdit::from_text(prompt.as_str());
         let _ = apply_selection(&mut untouched, &CompletionState::default(), &[]);
-        assert_eq!(untouched, prompt, "no selection changes nothing");
+        assert_eq!(untouched.text(), prompt, "no selection changes nothing");
     }
 
     #[test]

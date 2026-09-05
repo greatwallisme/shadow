@@ -1,8 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-# shadow-agents — 自定义 agent 定义与优先级（合约 018）
+# shadow-agents — 自定义 agent 定义与优先级（018）
 
 ## 模块
 
