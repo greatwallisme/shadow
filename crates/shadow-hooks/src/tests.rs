@@ -1074,3 +1074,27 @@ async fn test_hook_timeout_kills_process_group() {
         "no surviving grandchild: {alive}"
     );
 }
+
+#[tokio::test]
+async fn test_signal_death_with_continue_announcement_is_failure() {
+    // Contract 184 F10: a hook that prints a `continue` announcement and then
+    // dies to a signal is a FAILURE — the announcement softens a zero exit,
+    // never a missing one.
+    let mut registry = HookRegistry::new();
+    registry.add(Hook::new(HookSpec::new(
+        HookEvent::PreToolUse,
+        HookCommand::Command(shell_argv("echo '{\"decision\":\"continue\"}'; kill -9 $$")),
+    )));
+    let runner = runner_with_env(registry, BTreeMap::new());
+    let mut context = ctx();
+    context.tool_name = Some("read".to_owned());
+    let summary = runner
+        .run(HookEvent::PreToolUse, &context, Some("read"))
+        .await
+        .expect("runs");
+    assert!(
+        matches!(&summary.executions[0].status, HookStatus::Failed { .. }),
+        "signal death with a continue announcement is a failure: {:?}",
+        summary.executions[0].status
+    );
+}

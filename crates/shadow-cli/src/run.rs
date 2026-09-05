@@ -566,6 +566,17 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                     .messages
                     .push(shadow_provider::ChatMessage::text("user", content));
             }
+            EventKind::HookContextInjected { content, .. } => {
+                // The hook additional-context body replays verbatim
+                // (contract 184 F6 revision): the same previously-sent
+                // prefix face as the lazy/reminder/recall channel — a
+                // resume that drops it changes bytes the provider already
+                // saw, and the live turn DID receive the context.
+                state.flush_pending_assistant();
+                state
+                    .messages
+                    .push(shadow_provider::ChatMessage::text("user", content));
+            }
             EventKind::MemoryRecallInjected { content, .. } => {
                 // The recalled-memory reminder replays verbatim (contract
                 // 160 revision): the same previously-sent prefix face — a
@@ -1538,6 +1549,17 @@ pub(crate) fn attach_compaction_inputs(agent: &mut AgentLoop, session_id: &str, 
 ///
 /// Returns the configuration error (parse / include / I/O) for callers that
 /// must surface it (config / doctor / reload).
+/// The F5 precheck, ONE source for all four entry modes (contract 184 F5
+/// revision): loads the config as a HARD error — a broken TOML is the
+/// operator's config problem and must name its file, never collapse to a
+/// default that the provider then masks with "no API key" — and resolves
+/// the hook section before any provider construction.
+pub(crate) fn precheck_hooks() -> Result<shadow_config::Config, String> {
+    let config = load_config().map_err(|e| format!("shadow: config error: {e}"))?;
+    shadow_config::hooks_from_config(Some(&config))?;
+    Ok(config)
+}
+
 pub(crate) fn load_config() -> Result<shadow_config::Config, shadow_config::ConfigError> {
     let loader = shadow_config::ConfigLoader::system();
     let trusted = crate::project_trusted_from_env(loader.env().as_ref());
@@ -2075,17 +2097,14 @@ pub async fn run(
     resume: Option<String>,
     no_approve: bool,
 ) -> ExitCode {
-    let config = load_config().ok();
-    // Contract 184 F5: the hook section resolves BEFORE the provider is
-    // built — a misconfigured hook is the operator's config problem and must
-    // surface as such, never masked behind a downstream provider diagnostic
-    // (the masked ordering made a broken local-layer TOML report "no API key
-    // configured" instead of the parse error naming the file and line).
-    // The resolved entries carry into the later `apply_hooks` through the
-    // same resolver; re-resolution is pure and cheap.
-    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
-        return fail(json, &e, 2);
-    }
+    // Contract 184 F5 (revision): the single precheck runs FIRST — config
+    // load errors (broken TOML included) and hook-section errors both
+    // surface before any provider construction, through the same function
+    // every entry mode uses.
+    let config = match precheck_hooks() {
+        Ok(config) => Some(config),
+        Err(e) => return fail(json, e.strip_prefix("shadow: ").unwrap_or(&e), 2),
+    };
     let provider = match build_provider(fixture.as_deref(), config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
@@ -2287,6 +2306,27 @@ pub async fn run(
             }
         }
     }
+    // Contract 184 F4 revision (exit reap): before the final persistence,
+    // reap completed / cancelled background hook dispatches and fold their
+    // failure records into the same batch — a background failure never dies
+    // with the process (CC finalizePendingAsyncHooks parity). Exit-path
+    // only: the turn flow and 013's fire-and-forget faces are untouched.
+    agent.reap_background_hook_failures();
+    let mut exit_reap: Vec<shadow_protocol::Event> = agent
+        .take_pending_hook_failures()
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| shadow_protocol::Event {
+            seq: events.last().map_or(1, |e| e.seq + 1) + index as u64,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: events
+                .last()
+                .map(|event| event.turn_id.clone())
+                .unwrap_or_default(),
+            kind,
+        })
+        .collect();
+    events.append(&mut exit_reap);
     // Persist the produced events to the session (append-only, one pass so a
     // long session is not re-scanned once per event). The recall event rides
     // the same batch AFTER the turn events.
@@ -2660,6 +2700,73 @@ mod tests {
                     .as_image()
                     .is_some_and(|(mt, data)| mt == "image/png" && data == "aGVsbG8=")),
             "the image part survives the roundtrip"
+        );
+    }
+
+    #[test]
+    fn test_hook_context_injected_persisted_and_replayed() {
+        // Contract 184 F6 revision: the hook additional-context body
+        // persists as a v10 event and the resume reconstruction replays it
+        // verbatim — the live turn and the resumed session carry the same
+        // conversation face (a resume that dropped it would change bytes
+        // the provider already saw).
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store
+            .append(
+                &id,
+                &event(
+                    1,
+                    "turn-1",
+                    EventKind::UserPrompt {
+                        text: "original".to_owned(),
+                        images: Vec::new(),
+                    },
+                ),
+            )
+            .expect("appends");
+        store
+            .append(
+                &id,
+                &event(
+                    2,
+                    "turn-1",
+                    EventKind::HookContextInjected {
+                        hook: "user_prompt_submit".to_owned(),
+                        event: "user_prompt_submit".to_owned(),
+                        content: "<system-reminder>hook context</system-reminder>".to_owned(),
+                    },
+                ),
+            )
+            .expect("appends");
+        // wire v10: the injected-context record needs the CURRENT version.
+        assert_eq!(
+            EventKind::HookContextInjected {
+                hook: String::new(),
+                event: String::new(),
+                content: String::new(),
+            }
+            .min_session_version(),
+            10
+        );
+        assert!(
+            EventKind::HookContextInjected {
+                hook: String::new(),
+                event: String::new(),
+                content: String::new(),
+            }
+            .is_audit_event()
+        );
+        let loaded = store.resume(&id).expect("resume loads");
+        let messages = reconstruct_messages(&loaded.events);
+        let replayed = messages.iter().any(|m| {
+            m.role == "user"
+                && m.content.as_deref() == Some("<system-reminder>hook context</system-reminder>")
+        });
+        assert!(
+            replayed,
+            "the injected context replays verbatim after resume: {messages:?}"
         );
     }
 
@@ -3458,6 +3565,65 @@ mod tests {
             precheck.expect_err("named").contains("wrong_event"),
             "the error names the config problem"
         );
+    }
+
+    #[test]
+    fn test_array_shape_check_precedes_unreachable_check() {
+        // Contract 184 F8 revision: `[[hooks.<unreachable-event>]]` reports
+        // the ARRAY guidance (the operator's actual mistake) rather than the
+        // reachability guidance, which would steer them onto other events
+        // with the same broken shape.
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[[hooks.session_end]]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let err = shadow_config::hooks_from_config(Some(&config)).expect_err("rejected");
+        assert!(
+            err.contains("array-of-tables syntax"),
+            "the array guidance wins: {err}"
+        );
+        assert!(
+            !err.contains("no producer"),
+            "the reachability guidance must not shadow the shape problem: {err}"
+        );
+    }
+
+    #[test]
+    fn test_broken_project_toml_is_a_hard_loader_error() {
+        // Contract 184 F5 revision: a broken project-layer TOML is a HARD
+        // loader error — the exact class the shared precheck propagates so
+        // the operator sees the parse failure naming their file, never the
+        // provider's "no API key configured" mask.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "not valid toml =====").expect("writes");
+        let broken = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .load();
+        assert!(broken.is_err(), "a broken project layer is a hard error");
+    }
+
+    #[test]
+    fn test_unreachable_event_error_lists_single_source_vocabulary() {
+        // Contract 184 F2 revision: the classified error's reachable list is
+        // DERIVED from `shadow_hooks::reachable_events` — the twelve names
+        // quoted match the single source exactly, so the message can never
+        // disagree with the rejection behavior.
+        let expected: Vec<&str> = shadow_hooks::reachable_events()
+            .into_iter()
+            .map(shadow_hooks::HookEvent::as_str)
+            .collect();
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_global(
+                toml::from_str("[hooks.session_end]\ncommand = \"echo x\"\n").expect("parses"),
+            )
+            .load()
+            .expect("loads");
+        let err = shadow_config::hooks_from_config(Some(&config)).expect_err("rejected");
+        for name in expected {
+            assert!(err.contains(name), "the message lists {name}: {err}");
+        }
     }
 
     #[test]
@@ -7097,7 +7263,7 @@ mod tests {
         // Downgrade the header to v5 in place: the pre-v6 resume case.
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":9", "\"version\":5", 1);
+        let downgraded = raw.replacen("\"version\":10", "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"

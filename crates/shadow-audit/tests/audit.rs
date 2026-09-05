@@ -576,6 +576,34 @@ fn test_audit_projects_bash_exec() {
 }
 
 #[test]
+fn test_audit_projects_hook_failed_summary() {
+    // Contract 184 F4 (review revision): the hook runtime failure projects a
+    // COMPLETE summary — hook label, lifecycle event, classified reason —
+    // not an empty line behind the kind name.
+    let event = Event {
+        seq: 9,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-3".to_owned(),
+        kind: EventKind::HookFailed {
+            hook: "hooks.pre_tool_use".to_owned(),
+            event: "pre_tool_use".to_owned(),
+            reason: "non-zero exit 7".to_owned(),
+        },
+    };
+    assert!(shadow_audit::is_audit_event(&event.kind));
+    let record = project(&event).expect("hook_failed projects");
+    assert_eq!(record.kind, "hook_failed");
+    assert_eq!(record.turn_id, "turn-3");
+    assert!(
+        record.summary.contains("hooks.pre_tool_use")
+            && record.summary.contains("pre_tool_use")
+            && record.summary.contains("non-zero exit 7"),
+        "label, event and reason all present: {}",
+        record.summary
+    );
+}
+
+#[test]
 fn test_dream_events_in_audit_projection() {
     // Contract 180 revision (2026-09-03 audit-in decision): the dream
     // lifecycle passes the single-source gate AND projects — trigger and

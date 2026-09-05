@@ -41,6 +41,68 @@ fn write_fixture(dir: &Path) -> PathBuf {
     path
 }
 
+fn temp_root_with_config(config: &str) -> (PathBuf, TempGuard) {
+    // The global layer is the ONLY path here that needs no project trust and
+    // no provider key: `$HOME/.shadow/shadow.toml` (HOME redirected to the
+    // temp root isolates the machine's real config).
+    let (dir, guard) = temp_root();
+    let shadow_dir = dir.join(".shadow");
+    std::fs::create_dir_all(&shadow_dir).expect("shadow dir");
+    std::fs::write(shadow_dir.join("shadow.toml"), config).expect("writes global layer");
+    (dir, guard)
+}
+
+#[test]
+fn test_unreachable_hook_event_rejected_before_provider() {
+    // Contract 184 F5: a misconfigured hook section fails the launch with
+    // the classified hook error, never the downstream "no API key" mask.
+    let (dir, _guard) = temp_root_with_config("[hooks.session_end]\ncommand = \"echo x\"\n");
+    let output = Command::new(binary())
+        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json"])
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("session_end"),
+        "the hook error names the event: {combined}"
+    );
+}
+
+#[test]
+fn test_broken_toml_surfaces_parse_error() {
+    // Contract 184 F5 revision: a broken local-layer TOML is a HARD error —
+    // the launch reports the config failure instead of masking it with the
+    // provider's "no API key configured".
+    let (dir, _guard) = temp_root_with_config("not valid toml =====");
+    let output = Command::new(binary())
+        .env("SHADOW_PROJECT_TRUST", "1")
+        .env("SHADOW_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["run", "hi", "--json"])
+        .output()
+        .expect("shadow run spawns");
+    assert_eq!(output.status.code(), Some(2), "classified exit");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("config error") || combined.to_lowercase().contains("toml"),
+        "the parse error names the config problem: {combined}"
+    );
+    assert!(
+        !combined.contains("no API key"),
+        "the provider mask must not appear: {combined}"
+    );
+}
+
 #[test]
 fn test_run_json_structured_output() {
     let (dir, _guard) = temp_root();

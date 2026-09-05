@@ -68,6 +68,10 @@ pub fn is_audit_event(kind: &EventKind) -> bool {
 /// Projects one session event into a sanitized audit record, or `None`
 /// when the event kind is not audited.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per audited event kind is the projection's single-source shape; splitting arms into helpers would scatter the kind table"
+)]
 pub fn project(event: &Event) -> Option<AuditRecord> {
     if !is_audit_event(&event.kind) {
         return None;
@@ -170,6 +174,26 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
             // the body still reaches the audit export through the rollout
             // redaction arm, sanitized there).
             format!("compaction {reason}/{strategy}: {tokens_before} -> {tokens_after} tokens")
+        }
+        EventKind::HookFailed {
+            hook,
+            event,
+            reason,
+        } => {
+            // The auditable fact is the hook runtime failure itself: which
+            // hook, on which lifecycle event, and why (contract 184 F4).
+            // The reason is the runner's classified message (exit code /
+            // timeout / transport), not raw child output.
+            format!("hook_failed {hook} on {event}: {}", sanitize_text(reason))
+        }
+        EventKind::HookContextInjected { hook, event, .. } => {
+            // Same face as the lazy/reminder/recall injection channel: the
+            // auditable fact is WHICH hook injected context after the
+            // prompt; the injected body is conversation content and never
+            // enters the summary line (contract 184 F6 revision audit face —
+            // the body reaches the export through the rollout redaction arm
+            // if ever, not here).
+            format!("hook_context_injected {hook} on {event}")
         }
         _ => String::new(),
     };

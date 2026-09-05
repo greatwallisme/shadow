@@ -1650,6 +1650,13 @@ impl Model {
                     topics.join(", ")
                 )));
             }
+            // Contract 184 F6 revision: hook-provided additional context
+            // folded to an info notice — the body itself is conversation
+            // content the model received (persisted + replayed elsewhere);
+            // the timeline only surfaces THAT it was injected.
+            EventKind::HookContextInjected { ref hook, .. } => {
+                self.push_notice(Notice::info(format!("Hook context injected: {hook}")));
+            }
             // Contract 184 F4: a hook runtime failure is a warning-level
             // timeline notice — the operation's outcome already flowed
             // elsewhere (tool error / turn continuation), so this arm only

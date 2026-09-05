@@ -272,19 +272,22 @@ async fn build_agent(
     ),
     String,
 > {
-    let config = crate::run::load_config().ok();
+    // Contract 184 F5 (revision): the single shared precheck runs FIRST —
+    // the precheck physically precedes `build_provider` in every entry mode,
+    // so a misconfigured hook or a broken config file surfaces as the config
+    // error it is, never masked behind a downstream provider diagnostic.
+    let config = match crate::run::precheck_hooks() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            crate::err_out(&e);
+            return Err(e);
+        }
+    };
     let stripped_warnings = config
         .as_ref()
         .map(crate::run::stripped_key_warnings)
         .unwrap_or_default();
     let provider = crate::run::build_provider(None, config.as_ref())?;
-    // Contract 184 F5: the hook section resolves BEFORE the provider is
-    // built, so a misconfigured hook surfaces as the config error it is —
-    // never masked behind a downstream provider diagnostic.
-    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
-        crate::err_out(format!("shadow: {e}"));
-        return Err(e);
-    }
     let model = provider.model().to_owned();
     let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1811,7 +1814,48 @@ async fn event_loop(
                     continue;
                 }
                 match route_submit(&text) {
-                    SubmitRoute::Quit => return Ok(()),
+                    SubmitRoute::Quit => {
+                        // Contract 184 F4 revision (exit reap): reap
+                        // completed / cancelled background hook dispatches
+                        // and persist the failure batch before the session
+                        // closes — a background failure never dies with the
+                        // process (CC finalizePendingAsyncHooks parity).
+                        // append_batch allocates the on-disk seqs itself;
+                        // the in-memory seq face here is just the event's
+                        // carry-along envelope.
+                        agent.reap_background_hook_failures();
+                        let failures = agent.take_pending_hook_failures();
+                        if !failures.is_empty()
+                            && let Some(sid) = session_id.as_deref()
+                            && let Some(store) = store.as_ref()
+                        {
+                            let (seq, last_turn_id) =
+                                store.load(sid).map_or((0, String::new()), |loaded| {
+                                    (
+                                        loaded.events.last().map_or(0, |e| e.seq),
+                                        loaded
+                                            .events
+                                            .last()
+                                            .map(|e| e.turn_id.clone())
+                                            .unwrap_or_default(),
+                                    )
+                                });
+                            let batch: Vec<shadow_protocol::Event> = failures
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, kind)| shadow_protocol::Event {
+                                    seq: seq + index as u64 + 1,
+                                    ts: shadow_core::agent::session_clock().now(),
+                                    turn_id: last_turn_id.clone(),
+                                    kind,
+                                })
+                                .collect();
+                            if let Err(e) = store.append_batch(sid, &batch) {
+                                model.warn_notice(format!("persist failed: {e}"));
+                            }
+                        }
+                        return Ok(());
+                    }
                     SubmitRoute::Prompt => {}
                     // Slash commands route to the command layer (contract
                     // 066): `/compact` drives the compaction path instead of

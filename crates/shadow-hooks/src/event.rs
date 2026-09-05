@@ -90,6 +90,33 @@ impl HookEvent {
     }
 }
 
+/// The events with a dispatch face in the core loop (contract 184 F2, F2
+/// revision): the vocabulary a `hooks.<event>` section can actually fire on.
+/// THE single source — the rejection set in shadow-config, the classified
+/// error message text, the example-file vocabulary note and both sides'
+/// guard tests all derive from this, so a 17th event joining the table
+/// extends every face at once. Kept in sync with shadow-core's
+/// `hook_face_for` by the dispatch-table guard test there. A free function
+/// beside [`HookEvent::all`] (same module-level convention as
+/// `allowed_decisions`).
+#[must_use]
+pub fn reachable_events() -> [HookEvent; 12] {
+    [
+        HookEvent::SessionStart,
+        HookEvent::UserPromptSubmit,
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::PostToolUseFailure,
+        HookEvent::PermissionRequest,
+        HookEvent::PermissionDenied,
+        HookEvent::PostCompact,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::Stop,
+        HookEvent::StopFailure,
+    ]
+}
+
 impl std::str::FromStr for HookEvent {
     type Err = String;
 

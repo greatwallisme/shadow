@@ -18,14 +18,15 @@ use crate::out;
     reason = "one-shot assembly + request loop: provider, limits, memory wiring and the exit drain read as one linear script; splitting it would hide the ordering constraints (limits before prompt, drain after the loop)"
 )]
 pub async fn run(no_approve: bool) -> ExitCode {
-    let config = crate::run::load_config().ok();
-    // Contract 184 F5: the hook section resolves BEFORE the provider is
-    // built, so a misconfigured hook surfaces as the config error it is —
-    // never masked behind a downstream provider diagnostic.
-    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
-        crate::err_out(format!("shadow: {e}"));
-        return ExitCode::from(2);
-    }
+    // Contract 184 F5 (revision): the single shared precheck — config load
+    // and hook section both validated before any provider construction.
+    let config = match crate::run::precheck_hooks() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            crate::err_out(&e);
+            return ExitCode::from(2);
+        }
+    };
     let provider = match crate::run::build_provider(None, config.as_ref()) {
         Ok(provider) => provider,
         Err(e) => {
@@ -465,6 +466,26 @@ async fn handle(
                         // a prefetch that `agent.inject` started (zero-wait
                         // — an unsettled selector is dropped).
                         consume_parked_recall_into(recaller, agent, &mut events).await;
+                        // Contract 184 F4 revision (exit reap): rpc owns no
+                        // session store, so reaped background failures ride
+                        // THIS response's event face — the last stream a
+                        // client sees before the process may exit.
+                        agent.reap_background_hook_failures();
+                        let mut reaped: Vec<shadow_protocol::Event> = agent
+                            .take_pending_hook_failures()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, kind)| shadow_protocol::Event {
+                                seq: events.last().map_or(1, |e| e.seq + 1) + index as u64,
+                                ts: shadow_core::agent::session_clock().now(),
+                                turn_id: events
+                                    .last()
+                                    .map(|event| event.turn_id.clone())
+                                    .unwrap_or_default(),
+                                kind,
+                            })
+                            .collect();
+                        events.append(&mut reaped);
                         Ok(json!({ "ok": true, "events": events }))
                     }
                     Err(shadow_core::agent::LoopError::Cancelled) => {

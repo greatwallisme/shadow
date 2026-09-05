@@ -190,14 +190,15 @@ enabled = false
 # 其余 4 个词汇表名字（session_end / user_prompt_expansion / pre_compact /
 # config_change）当前没有生产者，配置了会启动报错（合约 184）。
 # 命令形态四选一（同一段写多个形态时按 command > prompt > http > agent 取一，
-# 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 展开为回合 prompt）：
+# 不报错；prompt 形式仅支持 user_prompt_submit，其 stdout 作为附加上下文注入在
+# 原 prompt 之后，永不替换提交原文——合约 184 修订）：
 #   command = "<shell 命令行>"        —— 经平台 shell 执行；上下文 JSON 写入 stdin
 #   [hooks.<event>.http]              —— 发一个 HTTP 请求
 #   url = "https://audit.example/hook"
 #   method = "POST"                   # 可选，默认 GET
 #   [hooks.<event>.http.headers]      # 可选
 #   Authorization = "Bearer xxx"
-#   prompt = "<shell 命令行>"         —— stdout 即展开后的 prompt
+#   prompt = "<shell 命令行>"         —— stdout 注入为原 prompt 之后的附加上下文
 #   [hooks.<event>.agent]             —— 派生一个命名子代理
 #   name = "reviewer"
 #   prompt = "检查这次改动"

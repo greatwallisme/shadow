@@ -291,6 +291,24 @@ pub enum EventKind {
         /// The classified failure reason (exit code, timeout, transport…).
         reason: String,
     },
+    /// A prompt-form `user_prompt_submit` hook's stdout entered the
+    /// conversation as hook-provided additional context (contract 184 F6
+    /// revision: injection, not replacement — the claude-code parity shape).
+    /// The submitted prompt text stays the conversation's single source of
+    /// truth; this event records the context the model ACTUALLY received on
+    /// top of it, so the live turn, the session JSONL and the resume replay
+    /// all carry the same conversation face (the 172/174/160 audit line:
+    /// harness-injected content the model received must be persisted and
+    /// traceable).
+    HookContextInjected {
+        /// The operator-facing hook label that produced the context.
+        hook: String,
+        /// The lifecycle event the hook was attached to (`user_prompt_submit`).
+        event: String,
+        /// The full `<system-reminder>`-wrapped body injected after the
+        /// submitted prompt.
+        content: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -339,6 +357,7 @@ impl EventKind {
             Self::DreamFinished { .. } => "dream_finished",
             Self::MemoryRecallInjected { .. } => "memory_recall_injected",
             Self::HookFailed { .. } => "hook_failed",
+            Self::HookContextInjected { .. } => "hook_context_injected",
         }
     }
 
@@ -409,6 +428,10 @@ impl EventKind {
             // A hook-failure record is v9 vocabulary (contract 184 F4): the
             // event only appears when a hook failed at runtime.
             Self::HookFailed { .. } => 9,
+            // A hook additional-context injection is v10 vocabulary (contract
+            // 184 F6 revision): the event only appears when a prompt-form
+            // hook produced non-empty stdout.
+            Self::HookContextInjected { .. } => 10,
             _ => 1,
         }
     }
@@ -426,7 +449,8 @@ impl EventKind {
         match self {
             Self::LazyInstructionInjected { content, .. }
             | Self::TodoReminderInjected { content }
-            | Self::MemoryRecallInjected { content, .. } => Some(content),
+            | Self::MemoryRecallInjected { content, .. }
+            | Self::HookContextInjected { content, .. } => Some(content),
             _ => None,
         }
     }
@@ -522,6 +546,12 @@ impl EventKind {
                 // outside the permission gate and the sandbox: which hook
                 // failed and why is audit-relevant (contract 184 F4).
                 | Self::HookFailed { .. }
+                // Hook-provided additional context is harness-injected
+                // conversation content the model actually receives: the same
+                // audit face as the lazy/todo/recall injection channel
+                // (contract 184 F6 revision). The body is redacted at the
+                // export edge, not dropped here.
+                | Self::HookContextInjected { .. }
         )
     }
 }
@@ -814,6 +844,16 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
 /// the header knows them; a pre-v6 header downgrades them to the
 /// equivalent delta form. The function is idempotent for a fixed
 /// `header_version`.
+///
+/// Pass 3 (contract 184 F9) — vocabulary the destination header predates
+/// ENTIRELY (no old-form equivalent: the hook runtime records, v9+) is
+/// OMITTED. The kind's own `min_session_version()` is the single source:
+/// adding a new event kind extends the vocabulary automatically, no
+/// downgrade wiring to forget (the v9 HookFailed gap this closes — an
+/// omitted record is a bounded observability loss in an old file, while a
+/// foreign line is a `Corrupt` on every older reader).
+///
+/// The function is idempotent for a fixed `header_version`.
 #[must_use]
 pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> Vec<Event> {
     let merged = consolidate_deltas(events);
@@ -821,7 +861,12 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
         text: String::new(),
     }
     .min_session_version();
-    // Pass 1 — v8 vocabulary (contract 181): an image tool result becomes
+    // Pass 3 (omission) runs in the early-return arms below — AFTER every
+    // form conversion, so only kinds that still exceed the header once their
+    // old-form equivalents have been produced are dropped. Filtering before
+    // the conversions would kill whole-block runs the pre-v6 pass is about
+    // to convert back into old-vocabulary delta forms.
+    // Pass 1 — v8 form conversion (contract 181): an image tool result becomes
     // its summary Inline line and an uploaded-images prompt loses the image
     // carrier when the destination header predates v8 (the bytes stay out of
     // a file whose schema never defined them — old readers see Corrupt
@@ -888,7 +933,17 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
         merged
     };
     if header_version >= whole_block_version {
-        return merged;
+        // Pass 3 (contract 184 F9) — omit kinds the header predates with no
+        // old-form equivalent: the hook runtime records (v9+) never convert,
+        // so writing them into an older file would leave lines its schema
+        // never defined (older readers Corrupt). An omitted record is a
+        // bounded observability loss; a foreign line is a parse failure on
+        // every later read. min_session_version() is the single source —
+        // new vocabulary extends the downgrade automatically.
+        return merged
+            .into_iter()
+            .filter(|event| event.kind.min_session_version() <= header_version)
+            .collect();
     }
     // Pass 2 — pre-v6 headers additionally downgrade the whole-block kinds
     // to their delta forms (contract 155 discipline, unchanged).
@@ -1398,6 +1453,51 @@ mod tests {
     }
 
     #[test]
+    fn test_consolidate_for_version_omits_newer_vocabulary() {
+        // Pass 3 (contract 184 F9): kinds the destination header predates
+        // ENTIRELY are omitted — never written foreign. The hook runtime
+        // records (v9 HookFailed, v10 HookContextInjected) vanish from a
+        // v8 file instead of landing as lines its schema never defined
+        // (an old reader would Corrupt); a v9 header keeps HookFailed but
+        // drops HookContextInjected; the current version keeps both.
+        let batch = [
+            event(
+                1,
+                EventKind::HookFailed {
+                    hook: "hooks.pre_tool_use".to_owned(),
+                    event: "pre_tool_use".to_owned(),
+                    reason: "non-zero exit 7".to_owned(),
+                },
+            ),
+            event(
+                2,
+                EventKind::HookContextInjected {
+                    hook: "hooks.user_prompt_submit".to_owned(),
+                    event: "user_prompt_submit".to_owned(),
+                    content: "<system-reminder>x</system-reminder>".to_owned(),
+                },
+            ),
+            event(
+                3,
+                EventKind::TurnUsage {
+                    prompt_cache_hit_tokens: 1,
+                    prompt_cache_miss_tokens: 2,
+                    completion_tokens: 3,
+                },
+            ),
+        ];
+        let v8 = consolidate_deltas_for_version(&batch, 8);
+        assert_eq!(kinds(&v8), vec!["turn_usage"]);
+        let v9 = consolidate_deltas_for_version(&batch, 9);
+        assert_eq!(kinds(&v9), vec!["hook_failed", "turn_usage"]);
+        let v10 = consolidate_deltas_for_version(&batch, 10);
+        assert_eq!(
+            kinds(&v10),
+            vec!["hook_failed", "hook_context_injected", "turn_usage"]
+        );
+    }
+
+    #[test]
     fn test_min_session_version_pins_vocabulary_gates() {
         // The whole-block kinds are v6 vocabulary; the summary-bearing
         // Compaction is v7 (contract 027 revision); everything else has
@@ -1480,12 +1580,11 @@ mod tests {
     fn test_session_version6_registration_and_roundtrip() {
         // v6 pinned the constant at the time; contract 181 moves it to 8
         // (image tool results) and contract 184 to 9 (the hook_failed
-        // record). Both whole-block kinds roundtrip through serde
-        // snake_case tagging. The migration registry lives in
-        // shadow-contract (checked there — protocol has no internal
-        // dependencies); a future v10 header is refused with
-        // VersionTooNew by the existing migrate_header gate.
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 9);
+        // record) and to 10 (the hook additional-context record). Both
+        // whole-block kinds roundtrip through serde snake_case tagging. The
+        // migration registry lives in shadow-contract (checked there —
+        // protocol has no internal dependencies).
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 10);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),

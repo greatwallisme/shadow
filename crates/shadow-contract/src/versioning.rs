@@ -288,6 +288,20 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v9 migration registers");
+    // Contract 184 revision: the `hook_context_injected` event kind joins
+    // the vocabulary — additive on EVENT lines only, header identity, no
+    // data migration.
+    log.register(
+        BreakingChange {
+            version: 10,
+            surface: Surface::Session,
+            description:
+                "event vocabulary gains hook_context_injected (hook additional-context record)"
+                    .to_owned(),
+        },
+        "session: additive event kind only — header identity, no data migration",
+    )
+    .expect("shipped session v10 migration registers");
     log
 }
 

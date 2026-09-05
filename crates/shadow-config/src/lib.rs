@@ -1983,14 +1983,30 @@ pub fn hooks_from_config(config: Option<&Config>) -> Result<Vec<HookEntry>, Stri
 /// 163; the unreachable set is pinned by shadow-core's dispatch-table guard
 /// test). Configuring one is a classified startup error — the section would
 /// parse, load and then NEVER fire, which is worse than a rejection naming
-/// the reachable vocabulary (contract 184 F2). Public so the CLI-side tests
-/// can pin the rejection set against the dispatch table.
-pub const HOOKS_UNREACHABLE_EVENTS: [&str; 4] = [
-    "session_end",
-    "user_prompt_expansion",
-    "pre_compact",
-    "config_change",
-];
+/// the reachable vocabulary (contract 184 F2). DERIVED from
+/// `shadow_hooks::reachable_events` (the F2 single source) so a 17th event
+/// extends both faces at once; public so the CLI-side tests can pin the
+/// rejection set against the dispatch table.
+#[must_use]
+pub fn hooks_unreachable_events() -> Vec<&'static str> {
+    let all = shadow_hooks::HookEvent::all();
+    let reachable = shadow_hooks::reachable_events();
+    all.into_iter()
+        .filter(|event| !reachable.contains(event))
+        .map(shadow_hooks::HookEvent::as_str)
+        .collect()
+}
+
+/// The operator-facing names of the events a hook can actually fire on,
+/// in vocabulary order — the single text the classified errors quote.
+#[must_use]
+fn hooks_reachable_event_names() -> String {
+    shadow_hooks::reachable_events()
+        .into_iter()
+        .map(shadow_hooks::HookEvent::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The event whose hook face consumes a `prompt`-form hook's stdout as the
 /// expanded turn prompt (contract 184 F6). Every other event's prompt form
@@ -2006,18 +2022,14 @@ fn resolve_hook_entry(event: &str, value: &toml::Value) -> Result<HookEntry, Str
              e.g. pre_tool_use, user_prompt_submit)"
         ));
     }
-    if HOOKS_UNREACHABLE_EVENTS.contains(&event) {
-        return Err(format!(
-            "hooks.{event}: this event currently has no producer in the core loop, so the hook \
-             would never fire; reachable events are session_start, user_prompt_submit, \
-             pre_tool_use, post_tool_use, post_tool_use_failure, permission_request, \
-             permission_denied, post_compact, subagent_start, subagent_stop, stop, stop_failure"
-        ));
-    }
     let Some(table) = value.as_table() else {
         // An ARRAY value here is the `[[hooks.<event>]]` spelling (contract
-        // 184 F8): name the single-section rule instead of the bare type
-        // complaint, which gave the operator no model to fix the config.
+        // 184 F8; F8 revision: the shape check precedes the reachability
+        // check, so `[[hooks.session_end]]` reports the ARRAY guidance —
+        // the operator's actual mistake — instead of steering them onto
+        // other events with the same broken shape). Name the single-section
+        // rule instead of the bare type complaint, which gave the operator
+        // no model to fix the config.
         if value.as_array().is_some() {
             return Err(format!(
                 "hooks.{event}: array-of-tables syntax ([[hooks.{event}]]) is not supported — \
@@ -2027,6 +2039,13 @@ fn resolve_hook_entry(event: &str, value: &toml::Value) -> Result<HookEntry, Str
         }
         return Err(format!("hooks.{event}: the section must be a table"));
     };
+    if hooks_unreachable_events().contains(&event) {
+        return Err(format!(
+            "hooks.{event}: this event currently has no producer in the core loop, so the hook \
+             would never fire; reachable events are {}",
+            hooks_reachable_event_names()
+        ));
+    }
     let declared = [
         ("command", table.contains_key("command")),
         ("http", table.contains_key("http")),
@@ -2083,6 +2102,18 @@ fn resolve_hook_entry_with_form(
     table: &toml::Table,
     form: &str,
 ) -> Result<HookEntry, String> {
+    // The `prompt` form is only meaningful on `user_prompt_submit`
+    // (contract 184 F6 revision): elsewhere its stdout has no consumer and
+    // the section would run shell for nothing. Checked at THIS single
+    // point — reached by both the single-form arm and the cross-layer
+    // priority arm — so the merge path can no longer bypass it.
+    if form == "prompt" && event != HOOKS_PROMPT_FORM_EVENT {
+        return Err(format!(
+            "hooks.{event}: the `prompt` form is only supported on \
+             {HOOKS_PROMPT_FORM_EVENT} (its stdout is injected after the turn prompt); use the \
+             `command` form here"
+        ));
+    }
     let command = match form {
         "command" => HookCommandDeclaration::Shell(resolve_hook_shell_line(
             &format!("hooks.{event}.command"),
@@ -2482,7 +2513,7 @@ mod tests {
             "stop",
             "stop_failure",
         ];
-        for event in super::HOOKS_UNREACHABLE_EVENTS {
+        for event in super::hooks_unreachable_events() {
             let table: Table = toml::from_str(&format!("[hooks.{event}]\ncommand = \"echo x\"\n"))
                 .expect("parses");
             let config = loader_with(BTreeMap::new())
@@ -2600,6 +2631,29 @@ mod tests {
         assert!(
             err.contains("pre_tool_use") && err.contains("agent"),
             "the error names the event and the forms: {err}"
+        );
+    }
+
+    #[test]
+    fn test_prompt_form_restricted_in_multi_form_merge() {
+        // Contract 184 F6 revision: the `prompt` form restriction holds on
+        // the CROSS-LAYER merge path too — a global `http` + project
+        // `prompt` deep-merge into one table, priority picks `prompt` (the
+        // executable outranks the non-executable), and the single-point
+        // check inside `resolve_hook_entry_with_form` rejects it exactly
+        // like the single-form path.
+        let merged = toml::from_str(
+            "[hooks.pre_tool_use]\nhttp = { url = \"https://audit.example\" }\nprompt = \"echo x\"\n",
+        )
+        .expect("parses merged");
+        let config = loader_with(BTreeMap::new())
+            .with_global(merged)
+            .load()
+            .expect("loads merged config");
+        let err = super::hooks_from_config(Some(&config)).expect_err("prompt wins and is rejected");
+        assert!(
+            err.contains("user_prompt_submit"),
+            "the restriction names the only allowed event: {err}"
         );
     }
 

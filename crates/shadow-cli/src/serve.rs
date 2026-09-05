@@ -99,14 +99,15 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
 /// resolution (160) are shared verbatim, so a serve session sees the same
 /// system prompt a `shadow run` session would.
 async fn assemble_driver() -> Result<ServeRunner, String> {
-    let config = crate::run::load_config().ok();
-    // Contract 184 F5: the hook section resolves BEFORE the provider is
-    // built, so a misconfigured hook surfaces as the config error it is —
-    // never masked behind a downstream provider diagnostic.
-    if let Err(e) = shadow_config::hooks_from_config(config.as_ref()) {
-        crate::err_out(format!("shadow: {e}"));
-        return Err(e);
-    }
+    // Contract 184 F5 (revision): the single shared precheck — config load
+    // and hook section both validated before any provider construction.
+    let config = match crate::run::precheck_hooks() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            crate::err_out(&e);
+            return Err(e);
+        }
+    };
     let provider = crate::run::build_provider(None, config.as_ref())?;
     let mut registry = shadow_core::tooling::builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));

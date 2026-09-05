@@ -1064,3 +1064,42 @@ fn test_share_window_guard_uses_production_assembly() {
         "the guard never constructs a bare loop"
     );
 }
+
+#[test]
+fn test_interactive_precheck_precedes_provider() {
+    // Contract 184 F5 (review revision): in the interactive assembly the
+    // shared precheck PHYSICALLY precedes build_provider — the F5 promise
+    // (config errors surface before provider diagnostics) is an ordering
+    // property, so the guard pins the source order, not just existence.
+    let source = std::fs::read_to_string(format!(
+        "{}/../shadow-cli/src/interactive.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("interactive source reads");
+    let precheck = source
+        .find("crate::run::precheck_hooks()")
+        .expect("the shared precheck is wired");
+    let provider = source
+        .find("crate::run::build_provider(None, config.as_ref())")
+        .expect("the provider construction exists");
+    assert!(
+        precheck < provider,
+        "the precheck must run before build_provider in the interactive assembly"
+    );
+    // And run/rpc/serve route through the SAME precheck (single source).
+    for (file, marker) in [
+        ("run.rs", "precheck_hooks()"),
+        ("rpc.rs", "precheck_hooks()"),
+        ("serve.rs", "precheck_hooks()"),
+    ] {
+        let src = std::fs::read_to_string(format!(
+            "{}/../shadow-cli/src/{file}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|e| panic!("{file} reads: {e}"));
+        assert!(
+            src.contains(marker),
+            "{file} routes through the shared precheck"
+        );
+    }
+}

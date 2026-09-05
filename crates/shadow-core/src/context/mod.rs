@@ -136,24 +136,6 @@ impl MessageStore {
         self.revision += 1;
     }
 
-    /// Replaces the TEXT body of the last message with `role` (contract 184
-    /// F6): a prompt-form hook expanded the turn prompt. Parts-face messages
-    /// are left untouched — the expansion face only ever targets the plain
-    /// text message `submit_prompt` pushed. No-op when no such message
-    /// exists. Bumps the revision like any structural change so cached
-    /// request builders see the edit.
-    pub fn replace_last_role_body(&mut self, role: &str, text: String) {
-        for message in self.messages.iter_mut().rev() {
-            if message.role == role {
-                if message.content_parts.is_none() {
-                    message.content = Some(text);
-                    self.revision += 1;
-                }
-                return;
-            }
-        }
-    }
-
     /// Freezes every already-stored message.
     pub fn mark_sent(&mut self) {
         self.sent_count = self.messages.len();

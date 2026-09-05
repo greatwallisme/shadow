@@ -244,6 +244,34 @@ pub struct HookRunner {
     registry: Arc<HookRegistry>,
     env: Arc<dyn EnvSource>,
     agent_runner: Option<Arc<dyn AgentHookRunner>>,
+    /// The in-flight background dispatches (contract 184 F4 revision): one
+    /// entry per spawned async hook, holding the operator-facing label, the
+    /// lifecycle event and a completion slot the exit reaper awaits /
+    /// cancels. The exit reaper (CC `finalizePendingAsyncHooks` parity)
+    /// consumes it so a completed background failure is never lost to a
+    /// process exit and an in-flight one is cancelled LOUDLY (a
+    /// `cancelled` failure record) instead of silently dying.
+    in_flight: Arc<std::sync::Mutex<Vec<InFlightHook>>>,
+}
+
+/// One in-flight background hook dispatch (contract 184 F4 revision).
+#[derive(Clone, Debug)]
+pub struct InFlightHook {
+    /// The operator-facing hook label.
+    pub label: String,
+    /// The lifecycle event the hook was attached to.
+    pub event: HookEvent,
+    /// Completion slot: `Some(reason)` once the task finished (success or
+    /// classified failure), `None` while still running.
+    pub done: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl InFlightHook {
+    /// The classified completion reason, when done.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        self.done.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
 impl HookRunner {
@@ -254,6 +282,7 @@ impl HookRunner {
             registry,
             env: Arc::new(SystemEnv),
             agent_runner: None,
+            in_flight: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -413,6 +442,17 @@ impl HookRunner {
         };
         let matcher = hook.spec.matcher.clone();
         let env = Arc::clone(&self.env);
+        // Register the dispatch in the in-flight registry (contract 184 F4
+        // revision) so the exit reaper can observe / cancel it.
+        let label = execution_label_of(hook);
+        let done: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        if let Ok(mut flights) = self.in_flight.lock() {
+            flights.push(InFlightHook {
+                label,
+                event,
+                done: Arc::clone(&done),
+            });
+        }
         tokio::spawn(async move {
             let outcome = match tokio::time::timeout(task.timeout, task.run(env.as_ref())).await {
                 Ok(Ok(())) => "ok".to_owned(),
@@ -432,6 +472,9 @@ impl HookRunner {
                     detail
                 }
             };
+            if let Ok(mut slot) = done.lock() {
+                *slot = Some(outcome.clone());
+            }
             if let Some(sink) = rewake_sink
                 && let Ok(mut records) = sink.lock()
             {
@@ -442,6 +485,47 @@ impl HookRunner {
                 });
             }
         });
+    }
+
+    /// The exit reaper (contract 184 F4 revision, claude-code
+    /// `finalizePendingAsyncHooks` parity): removes every COMPLETED
+    /// dispatch — returning its classified reason — and cancels the ones
+    /// still running (their slot reads `cancelled`; the task itself dies
+    /// with the runtime). Never blocks on an in-flight hook, so the exit
+    /// path stays bounded. Not part of the turn flow: contract 013's
+    /// fire-and-forget discipline is untouched.
+    #[must_use]
+    pub fn reap_in_flight_public(&self) -> Vec<(String, HookEvent, String)> {
+        self.reap_in_flight()
+    }
+
+    /// The reaper proper (test-facing; see [`Self::reap_in_flight_public`]).
+    fn reap_in_flight(&self) -> Vec<(String, HookEvent, String)> {
+        let mut reaped = Vec::new();
+        if let Ok(mut flights) = self.in_flight.lock() {
+            flights.retain(|flight| {
+                let reason = flight.reason().unwrap_or_else(|| {
+                    // Still running: cancel loudly and reap the marker.
+                    if let Ok(mut slot) = flight.done.lock() {
+                        *slot = Some("cancelled".to_owned());
+                    }
+                    "cancelled".to_owned()
+                });
+                reaped.push((flight.label.clone(), flight.event, reason));
+                false
+            });
+        }
+        reaped
+    }
+}
+
+/// The operator-facing label of a registry hook: the configured label when
+/// present, the lifecycle event name otherwise (contract 163).
+fn execution_label_of(hook: &Hook) -> String {
+    if hook.spec.label.is_empty() {
+        hook.spec.event.as_str().to_owned()
+    } else {
+        hook.spec.label.clone()
     }
 }
 
@@ -548,10 +632,17 @@ fn interpret(event: HookEvent, exit_code: Option<i32>, stdout: String, stderr: &
     }
     if let Some(announcement) = parse_announcement(&stdout)
         && decisions.can_block
+        // A `blocked` announcement vetoes REGARDLESS of the exit code; a
+        // `continue` announcement can only SOFTEN a zero exit — it never
+        // whitewashes a signal death (F10: `None` exit code is a failure,
+        // so it falls through to the exit-code match below).
+        && exit_code.is_some()
     {
         match announcement.decision.as_deref() {
             Some("blocked") => return HookStatus::Blocked,
-            Some("continue") => return HookStatus::Ran { exit_code, stdout },
+            Some("continue") if exit_code == Some(0) => {
+                return HookStatus::Ran { exit_code, stdout };
+            }
             _ => {}
         }
     }

@@ -257,19 +257,19 @@ fn test_session_version_two_registered_and_v1_loads() {
 
 #[test]
 fn test_session_version_three_registered_and_v2_loads() {
-    // Contracts 141/150/169/155/027-rev/181/184: the session surface is at
-    // v9 (additive bash_exec, then turn_usage event kinds, then the
-    // permission_request `text` field, then the reasoning_text/
+    // Contracts 141/150/169/155/027-rev/181/184(+revision): the session
+    // surface is at v10 (additive bash_exec, then turn_usage event kinds,
+    // then the permission_request `text` field, then the reasoning_text/
     // assistant_text whole-block kinds, then the compaction `summary`
     // field, then the tool_result image reference form, then the
-    // hook_failed record); a v2 header still loads and migrates through
-    // the identity steps, and the changelog registers the shipped
-    // extensions. Versions are pinned to literals: these ARE the
-    // v2->..->v9 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 9);
+    // hook_failed record, then the hook_context_injected record); a v2
+    // header still loads and migrates through the identity steps, and the
+    // changelog registers the shipped extensions. Versions are pinned to
+    // literals: these ARE the v2->..->v10 steps.
+    assert_eq!(CURRENT_SESSION_VERSION, 10);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        9
+        10
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -283,23 +283,24 @@ fn test_session_version_three_registered_and_v2_loads() {
     let migrated = migrate_header(&v2).expect("v2 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![3, 4, 5, 6, 7, 8, 9],
-        "the v2->..->v9 identity steps apply"
+        vec![3, 4, 5, 6, 7, 8, 9, 10],
+        "the v2->..->v10 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 9);
+    assert_eq!(migrated.header["version"], 10);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
 #[test]
 fn test_session_version6_registration_and_roundtrip() {
-    // Contracts 155 + 027-rev + 181 + 184: v6 registers the two whole-block
-    // kinds, v7 the compaction `summary` field, v8 the tool_result
-    // image reference form and v9 the hook_failed record in BOTH the
-    // migration registry and the versioning changelog (pinned to literals —
-    // these ARE the v5->v6, v6->v7, v7->v8 and v8->v9 steps); the kinds
-    // roundtrip through serde snake_case tagging; a synthetic v10 header is
-    // refused with VersionTooNew (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 9);
+    // Contracts 155 + 027-rev + 181 + 184(+revision): v6 registers the two
+    // whole-block kinds, v7 the compaction `summary` field, v8 the
+    // tool_result image reference form, v9 the hook_failed record and v10
+    // the hook_context_injected record in BOTH the migration registry and
+    // the versioning changelog (pinned to literals — these ARE the v5->v6,
+    // v6->v7, v7->v8, v8->v9 and v9->v10 steps); the kinds roundtrip through
+    // serde snake_case tagging; a synthetic v11 header is refused with
+    // VersionTooNew (protection, not silent skip).
+    assert_eq!(CURRENT_SESSION_VERSION, 10);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
@@ -317,10 +318,14 @@ fn test_session_version6_registration_and_roundtrip() {
         migrations.iter().any(|step| step.change.version == 9),
         "migration registry carries the v9 hook_failed step"
     );
+    assert!(
+        migrations.iter().any(|step| step.change.version == 10),
+        "migration registry carries the v10 hook_context_injected step"
+    );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        9,
-        "changelog latest session version is the literal 9"
+        10,
+        "changelog latest session version is the literal 10"
     );
     for kind in [
         shadow_protocol::EventKind::ReasoningText {
@@ -344,23 +349,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v10 = json!({
+    let v11 = json!({
         "format": "shadow-session",
-        "version": 10,
+        "version": 11,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v10)
-        .expect_err("v10 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&v11)
+        .expect_err("v11 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 10,
-                current: 9
+                found: 11,
+                current: 10
             }
         ),
         "wrong refusal shape: {refused:?}"
@@ -373,7 +378,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     // records) migrates to the current version through the registered
     // identity steps — every event preserved verbatim, the additive forms
     // deserializing cleanly when absent (the additive default).
-    assert_eq!(CURRENT_SESSION_VERSION, 9);
+    assert_eq!(CURRENT_SESSION_VERSION, 10);
     let v7_header = json!({
         "format": "shadow-session",
         "version": 7,
@@ -389,7 +394,10 @@ fn test_v7_session_migrates_to_v8_untouched() {
     assert_eq!(migrated.len(), 2, "header + event, nothing dropped");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 9, "header bumped to the current version");
+    assert_eq!(
+        header["version"], 10,
+        "header bumped to the current version"
+    );
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
     // The image reference form itself roundtrips (absent in v7 lines, but
     // the v8 reader must accept it cleanly when present).

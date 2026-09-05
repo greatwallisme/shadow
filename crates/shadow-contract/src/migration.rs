@@ -131,6 +131,20 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             // is untouched, so the step is an identity on the header.
             automatic: "header unchanged; event lines gain an additive hook_failed kind".to_owned(),
         },
+        MigrationStep {
+            change: BreakingChange {
+                version: 10,
+                surface: Surface::Session,
+                description: "event vocabulary gains hook_context_injected (contract 184 revision)"
+                    .to_owned(),
+            },
+            // v9 -> v10 is additive on EVENT lines only: the new
+            // `hook_context_injected` kind appears only in EVENT lines and
+            // the HEADER is untouched, so the step is an identity on the
+            // header.
+            automatic: "header unchanged; event lines gain an additive hook_context_injected kind"
+                .to_owned(),
+        },
     ]
 }
 

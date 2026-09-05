@@ -20,6 +20,7 @@ mod http;
 mod registry;
 mod runner;
 
+pub use event::reachable_events;
 pub use event::{
     FailurePolicy, HookCommand, HookContext, HookEvent, HookMode, HttpHook, TimeoutPolicy,
 };
