@@ -14,11 +14,15 @@ use serde_json::Value as Json;
 
 use crate::sandbox::SandboxError;
 
-/// The header keys a script may set. Host, Content-Length and Connection are
-/// derived from the actual request by the single source (contract 081), so a
-/// script repeating them would silently conflict on the wire — rejected up
-/// front with a named error instead.
-const FORBIDDEN_HEADERS: [&str; 3] = ["host", "content-length", "connection"];
+/// The header keys a script may set: the single source's managed-framing
+/// list consulted directly (contract 081 third-revision fix — a second
+/// hand-maintained copy was the exact drift family 081 closes). Host,
+/// Content-Length and Connection are derived from the actual request by the
+/// single source, so a script repeating them would silently conflict on the
+/// wire — rejected up front with a named error instead.
+fn is_forbidden_header(name: &str) -> bool {
+    shadow_protocol::http::is_managed_header(name)
+}
 
 /// Installs the `shadow.http` module table.
 pub(super) fn install(lua: &Lua, sandbox_timeout: Duration) -> Result<Table, SandboxError> {
@@ -82,12 +86,14 @@ fn header_pairs(lua: &Lua, headers: Option<Value>) -> Result<Vec<(String, String
                 "http header `{name}` must map to a string"
             )));
         };
-        if FORBIDDEN_HEADERS
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved))
-        {
+        if is_forbidden_header(name) {
             return Err(mlua::Error::RuntimeError(format!(
                 "http header `{name}` is set by shadow itself and cannot be overridden"
+            )));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "http header `{name}` value contains control characters"
             )));
         }
         pairs.push((name.clone(), text.to_owned()));

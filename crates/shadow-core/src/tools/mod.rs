@@ -569,28 +569,66 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<ToolOutput, ToolError>>;
 }
 
+/// Where an extension tool came from (contract 164 fourth revision): the
+/// registry records the tier per extension slot so same-name arbitration is
+/// decided by DATA, not by call order. The hierarchy is fixed:
+/// `Mcp` and `LuaGlobal` are operator-side peers that never yield to
+/// `LuaProject`; `LuaProject` (the project layer, the direction the skills
+/// discovery order and the config layer merge follow) wins over
+/// `LuaGlobal`; nothing replaces a built-in or an MCP server tool (077).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExtensionTier {
+    /// A script from the operator's global lua directory: the lowest
+    /// extension authority.
+    LuaGlobal,
+    /// A script from the trusted project's lua directory: yields only to
+    /// nothing (the project-first direction skills discovery and the config
+    /// layer merge follow), but never takes over an MCP tool.
+    LuaProject,
+    /// An MCP server tool: the highest authority — refusing to be replaced
+    /// keeps a wired server's surface from silently vanishing when a script
+    /// reuses its name.
+    Mcp,
+}
+
+impl ExtensionTier {
+    /// The human-readable tier label for refusal diagnostics.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtensionTier::Mcp => "an MCP server tool",
+            ExtensionTier::LuaGlobal => "a global lua script",
+            ExtensionTier::LuaProject => "a project lua script",
+        }
+    }
+}
+
 /// The outcome of [`ToolRegistry::register_extension_replacing`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionRegisterOutcome {
     /// The tool registered into a free slot.
     Registered,
     /// The tool took over a slot an earlier extension registration held; the
-    /// payload names the replaced tool.
-    Replaced(String),
+    /// payload is the REPLACED tool's tier label.
+    Replaced(&'static str),
     /// The name is owned by a built-in and the registration was refused
     /// (077); the payload names the incumbent.
     RefusedByBuiltIn(String),
+    /// A higher-tier extension owns the name and does not yield (164 fourth
+    /// revision: MCP tools and global scripts are never replaced by a lower
+    /// tier); the payload names the incumbent's tier.
+    RefusedByTier(&'static str),
 }
 
 /// A registry of tools with a fixed insertion order (contract 006 §7.1).
 #[derive(Debug, Default)]
 pub struct ToolRegistry {
     tools: indexmap::IndexMap<String, Arc<dyn Tool>>,
-    /// Names registered through the extension channel (077). Built-in
-    /// registration never touches this set, so the replace-capable
-    /// extension path can tell an extension slot it may take over from a
-    /// built-in it must refuse.
-    extension_names: std::collections::BTreeSet<String>,
+    /// The extension tier per extension-registered name (077/164). Built-in
+    /// registration never touches this map, so the replace-capable
+    /// extension path can tell which slot it is looking at: an absent name
+    /// is a built-in, a present name carries its tier for arbitration.
+    extension_tiers: std::collections::BTreeMap<String, ExtensionTier>,
 }
 
 impl ToolRegistry {
@@ -618,35 +656,55 @@ impl ToolRegistry {
         if self.tools.contains_key(&name) {
             return Some(name);
         }
-        self.extension_names.insert(name.clone());
+        self.extension_tiers
+            .insert(name.clone(), ExtensionTier::Mcp);
         self.tools.insert(name, tool);
         None
     }
 
-    /// Registers an extension tool, replacing an earlier extension
-    /// registration of the same name (contract 164 third revision: the
-    /// project lua layer loads after the global layer and wins same-name
-    /// collisions, the same project-first direction the skills discovery
-    /// order and the config layer merge follow).
+    /// Registers an extension tool, arbitrating same-name collisions by the
+    /// caller's [`ExtensionTier`] (contract 164 fourth revision): a higher
+    /// tier replaces a lower one and the replacement is REPORTED; equal or
+    /// lower tiers are refused with the incumbent's tier named. The tier
+    /// hierarchy — not the call order — decides, so adding a layer or
+    /// reordering passes cannot silently flip the project-over-global
+    /// direction.
     ///
-    /// The 077 rule this preserves: a BUILT-IN is still untouchable — a name
-    /// owned by `register` is refused exactly like
-    /// [`Self::register_extension`], so no plugin tier can hijack an
-    /// incumbent built-in.
+    /// The 077 rule this preserves: a BUILT-IN is untouchable — a name owned
+    /// by `register` is refused exactly like [`Self::register_extension`],
+    /// and an MCP server tool never yields to a script tier, so a wired
+    /// server's surface cannot silently vanish.
     pub fn register_extension_replacing(
         &mut self,
         tool: Arc<dyn Tool>,
+        tier: ExtensionTier,
     ) -> ExtensionRegisterOutcome {
         let name = tool.definition().name.clone();
-        if self.tools.contains_key(&name) && !self.extension_names.contains(&name) {
-            // The slot belongs to a built-in: refused, same as 077.
-            return ExtensionRegisterOutcome::RefusedByBuiltIn(name);
-        }
-        let replaced = self.extension_names.contains(&name);
-        self.extension_names.insert(name.clone());
+        // A built-in owns the name: refused, same as 077. An extension owns
+        // it: only a STRICTLY higher tier takes it; equal or lower is
+        // refused with the incumbent named.
+        let incumbent_tier = self.extension_tiers.get(&name);
+        let replaced = match (self.tools.contains_key(&name), incumbent_tier.copied()) {
+            // Free slot: register. (A stray tier without a tool cannot occur
+            // — the two maps are only written together — and is treated the
+            // same way.)
+            (false, incumbent) => incumbent.is_some(),
+            // A built-in owns the name: refused, same as 077.
+            (true, None) => return ExtensionRegisterOutcome::RefusedByBuiltIn(name),
+            // An extension owns the name: only a STRICTLY higher tier takes
+            // it; equal or lower is refused with the incumbent named.
+            (true, Some(incumbent)) if tier > incumbent => true,
+            (true, Some(incumbent)) => {
+                return ExtensionRegisterOutcome::RefusedByTier(incumbent.label());
+            }
+        };
+        // The label is taken BEFORE the map entry is overwritten: the
+        // payload of `Replaced` is the REPLACED side's tier.
+        let incumbent_label = incumbent_tier.map_or("", |t| t.label());
+        self.extension_tiers.insert(name.clone(), tier);
         self.tools.insert(name.clone(), tool);
         if replaced {
-            ExtensionRegisterOutcome::Replaced(name)
+            ExtensionRegisterOutcome::Replaced(incumbent_label)
         } else {
             ExtensionRegisterOutcome::Registered
         }
@@ -934,9 +992,11 @@ pub(crate) fn file_url_path(url: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
 
-    use super::{SINGLE_RESULT_LIMIT_CHARS, materialize_result};
+    use super::{
+        SINGLE_RESULT_LIMIT_CHARS, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+        materialize_result,
+    };
     use shadow_protocol::ToolResultRef;
-
     #[test]
     fn test_result_inline_under_limit() {
         let dir = std::env::temp_dir().join("shadow-tools-inline");
@@ -1062,5 +1122,118 @@ mod tests {
         let skipped = registry.register_extension(static_tool("custom"));
         assert_eq!(skipped, None);
         assert_eq!(registry.len(), before + 1);
+    }
+
+    /// A named static tool for tier-arbitration tests.
+    struct NamedTool {
+        def: ToolDefinition,
+    }
+    impl std::fmt::Debug for NamedTool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NamedTool").finish()
+        }
+    }
+    impl Tool for NamedTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.def
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move { Ok(ToolOutput::ok("static")) })
+        }
+    }
+
+    #[test]
+    fn test_extension_tier_arbitration() {
+        use super::{ExtensionRegisterOutcome, ExtensionTier, InterruptBehavior, ToolRegistry};
+        use std::sync::Arc;
+        // Contract 164 fourth revision: same-name arbitration is decided by
+        // the recorded tier, not the call order — a project script replaces
+        // a global one; MCP tools and same-tier peers never yield.
+        fn named_tool(name: &str, description: &str) -> Arc<dyn Tool> {
+            Arc::new(NamedTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                },
+            })
+        }
+        let mut registry = ToolRegistry::new();
+        // A wired MCP server tool never yields to a script tier.
+        assert_eq!(
+            registry.register_extension_replacing(named_tool("search", "mcp"), ExtensionTier::Mcp),
+            ExtensionRegisterOutcome::Registered
+        );
+        let refused = registry.register_extension_replacing(
+            named_tool("search", "project"),
+            ExtensionTier::LuaProject,
+        );
+        assert_eq!(
+            refused,
+            ExtensionRegisterOutcome::RefusedByTier("an MCP server tool")
+        );
+        assert_eq!(
+            registry
+                .get("search")
+                .expect("survives")
+                .definition()
+                .description,
+            "mcp",
+            "the MCP tool survives a project-tier collision"
+        );
+        // Global then project: the strictly higher tier replaces and the
+        // replacement reports the REPLACED side's tier.
+        assert_eq!(
+            registry.register_extension_replacing(
+                named_tool("deploy", "global"),
+                ExtensionTier::LuaGlobal,
+            ),
+            ExtensionRegisterOutcome::Registered
+        );
+        assert_eq!(
+            registry.register_extension_replacing(
+                named_tool("deploy", "project"),
+                ExtensionTier::LuaProject,
+            ),
+            ExtensionRegisterOutcome::Replaced("a global lua script")
+        );
+        assert_eq!(
+            registry
+                .get("deploy")
+                .expect("present")
+                .definition()
+                .description,
+            "project",
+            "the project tool wins"
+        );
+        // Equal tiers never yield — and a lower tier cannot take back over.
+        assert_eq!(
+            registry.register_extension_replacing(
+                named_tool("deploy", "second global"),
+                ExtensionTier::LuaGlobal,
+            ),
+            ExtensionRegisterOutcome::RefusedByTier("a project lua script")
+        );
+        assert_eq!(
+            registry
+                .get("deploy")
+                .expect("present")
+                .definition()
+                .description,
+            "project",
+            "the refused registration leaves the incumbent in place"
+        );
+        // Free-slot registration still reads as Registered.
+        let outcome = registry
+            .register_extension_replacing(named_tool("fresh", "x"), ExtensionTier::LuaGlobal);
+        assert_eq!(outcome, ExtensionRegisterOutcome::Registered);
     }
 }

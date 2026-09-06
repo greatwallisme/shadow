@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 use shadow_core::tools::{ToolContext, ToolRegistry};
 
-use crate::{LUA_VENDORED, LuaSandbox, SandboxLimits, SandboxTier, register_lua_tools};
+use crate::{LUA_VENDORED, LuaSandbox, SandboxLimits, SandboxTier};
 
 /// Creates a unique temp root and returns a guard that removes it on drop.
 fn temp_root() -> (PathBuf, TempRootGuard) {
@@ -185,7 +185,19 @@ async fn test_lua_registers_tool() {
     // The registered tool enters the ToolRegistry and is callable.
     let mut registry = ToolRegistry::new();
     let sandbox = Arc::new(sandbox);
-    register_lua_tools(&mut registry, &sandbox, tools);
+    for tool in tools {
+        let tier = shadow_core::tools::ExtensionTier::LuaGlobal;
+        assert!(
+            matches!(
+                registry.register_extension_replacing(
+                    Arc::new(crate::LuaTool::new(Arc::clone(&sandbox), tool)),
+                    tier,
+                ),
+                shadow_core::tools::ExtensionRegisterOutcome::Registered,
+            ),
+            "free-slot registration succeeds"
+        );
+    }
     let tool = registry.get("greet").expect("tool registered");
     let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
     let output = tool
@@ -322,16 +334,21 @@ async fn test_lua_tool_collision_does_not_overwrite_builtin() {
             "#,
         )
         .expect("tool registers into the sandbox");
-    let tools = sandbox.take_registrations().tools;
+    let mut tools = sandbox.take_registrations().tools;
     assert_eq!(tools.len(), 1);
 
     let mut registry = shadow_core::tooling::builtin_registry();
     let builtin_count = registry.len();
-    let skipped = register_lua_tools(&mut registry, &Arc::new(sandbox), tools);
-    assert_eq!(
-        skipped,
-        vec!["bash".to_owned()],
-        "the collision is reported, not silently applied"
+    let outcome = registry.register_extension_replacing(
+        Arc::new(crate::LuaTool::new(Arc::new(sandbox), tools.remove(0))),
+        shadow_core::tools::ExtensionTier::LuaGlobal,
+    );
+    assert!(
+        matches!(
+            outcome,
+            shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_)
+        ),
+        "the collision is reported, not silently applied: {outcome:?}"
     );
     assert_eq!(registry.len(), builtin_count, "the built-in bash stays");
     // The registered `bash` is still the built-in: its definition's
@@ -363,6 +380,16 @@ fn test_extension_registration_uses_guard() {
             non_test.contains("register_extension"),
             "{rel} must register via the single-source extension guard"
         );
+        // The lua path must go through the tier-arbitrated variant so
+        // same-name collisions are decided by the registry, not the call
+        // order (contract 164 fourth revision). MCP keeps the skip-guard
+        // variant, so the assertion is per-file.
+        if rel.ends_with("shadow-lua/src/tool.rs") {
+            assert!(
+                non_test.contains("register_extension_replacing("),
+                "{rel} must register via the tier-arbitrated guard"
+            );
+        }
         assert!(
             !non_test.contains("registry.register("),
             "{rel} must not direct-insert into the registry"

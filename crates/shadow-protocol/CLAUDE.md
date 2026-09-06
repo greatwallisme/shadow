@@ -7,12 +7,14 @@
 - `event.rs` — `Event` / `EventKind`（serde 内部标签产生 `type` 判别符）；每事件一行：共享 envelope（`seq` / `ts` / `turn_id`）+ 变体字段
 - `session.rs` — `SessionHeader`（首行，`FORMAT_ID = "shadow-session"`）+ 会话 wire schema；`lib.rs` 的 `CURRENT_SESSION_VERSION` bump 必须伴随 `shadow-contract` 迁移步骤（HLD §2.5）
 - `redact.rs` — 敏感键清单单源：audit / config 显示 / rollout 导出 / ssh 日志全部 re-export 匹配这一份，**任何面不得自建清单漂移**
-- `http.rs` — 跨 crate 最小 HTTP 单源（081）：mcp / hooks / lua 消费，**禁止第四份手写客户端、禁止引入 reqwest**
+- `http.rs` — 跨 crate 最小 HTTP 单源（081）：mcp / hooks / lua 消费，**禁止第四份手写客户端、禁止引入 reqwest**；
+  https 分支走 rustls+ring+webpki-roots（081 第三轮修订，纯 Rust 零系统 OpenSSL；TLS 代码只落本模块一处）；
+  导出 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection）
 - `hashing.rs` / `gitprobe.rs` — 前缀指纹与 git 状态探测
 
 ## 边界（合约硬约束）
 
-- 零内部依赖、无 I/O、无业务逻辑：只是数据契约
+- 零内部依赖、无业务逻辑：事件/会话/redact/hash 面只是数据契约；**唯一例外是 `http.rs`**（081 单源，持有同步网络 I/O 与 rustls 依赖——该例外由合约 081 第三轮修订授权，不得向本 crate 其他模块扩散）
 - 新增事件变体 = 全系统词汇表扩展，须同步评审 TUI 渲染 / SDK RPC / server 转发 / rollout 持久化四个消费面
 - schema 变更受 shadow-034 契约冻结：v1 后只能走版本化迁移，禁止静默变更
 

@@ -89,19 +89,6 @@ impl Tool for LuaTool {
 /// (`ToolRegistry::register_extension`, contract 077): a tool redeclaring a
 /// built-in's name (`shadow.register_tool("bash", ...)`) is skipped, never
 /// allowed to hijack the incumbent. Returns the skipped tool names.
-pub fn register_lua_tools(
-    registry: &mut ToolRegistry,
-    sandbox: &Arc<LuaSandbox>,
-    tools: Vec<RegisteredTool>,
-) -> Vec<String> {
-    tools
-        .into_iter()
-        .filter_map(|tool| {
-            registry.register_extension(Arc::new(LuaTool::new(Arc::clone(sandbox), tool)))
-        })
-        .collect()
-}
-
 /// Maps a sandbox error into a tool error, carrying the tool name.
 fn lua_tool_error(tool: &str, error: &SandboxError) -> ToolError {
     ToolError::Execution {
@@ -140,31 +127,71 @@ pub fn register_user_tools(
     register_user_tools_ext(registry, dir, tier, limits).warnings
 }
 
-/// The extended loader result: diagnostics plus the names this directory's
-/// scripts REPLACED in the registry (contract 164 third revision — the
-/// project layer loads after the global layer and wins same-name collisions,
-/// so the caller can name the overridden global tool in a warning instead of
-/// letting a silent shadowing hide it).
+/// One replacement this loader performed, with BOTH sides named (contract
+/// 164 fourth revision): a bare tool name forced the caller to guess the
+/// incumbent's origin, misattributing intra-pass collisions to the other
+/// layer and hiding MCP-tool replacements entirely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverriddenTool {
+    /// The tool name both sides registered.
+    pub name: String,
+    /// Human label of the tier the REPLACED tool came from.
+    pub incumbent: &'static str,
+    /// The script file that performed the replacement.
+    pub replaced_by: String,
+}
+
+/// The extended loader result: diagnostics plus every replacement this
+/// directory's scripts performed, fully attributed.
 #[derive(Debug, Default)]
 pub struct UserToolsLoad {
     /// Per-script diagnostics (empty when every script loaded cleanly).
     pub warnings: Vec<String>,
-    /// Tool names whose earlier registration was replaced by this
-    /// directory's scripts.
-    pub overridden: Vec<String>,
+    /// Replacements performed by this directory's scripts.
+    pub overridden: Vec<OverriddenTool>,
 }
 
-/// [`register_user_tools`] with override reporting: same load semantics, but
-/// tools register through the replace-capable extension path so a
-/// later-loading layer takes over a same-name tool an earlier layer
-/// registered (built-ins stay untouchable — a name owned by `register` is
-/// still skipped and named).
+/// The registry tier matching a sandbox tier: the project directory speaks
+/// with project authority, the global directory with the operator's own.
+fn registry_tier(tier: SandboxTier) -> shadow_core::tools::ExtensionTier {
+    match tier {
+        SandboxTier::Project => shadow_core::tools::ExtensionTier::LuaProject,
+        SandboxTier::Global => shadow_core::tools::ExtensionTier::LuaGlobal,
+    }
+}
+
+/// [`register_user_tools`] with tier-aware registration and attributed
+/// replacement reporting: every tool enters through
+/// `register_extension_replacing` at this directory's registry tier, so the
+/// REGISTRY decides same-name arbitration (built-ins and MCP tools are
+/// refused by tier and named; a strictly lower incumbent is replaced and
+/// reported with both sides' origins).
+/// Names the stored-but-unconsumed hook/command registrations (review fix
+/// F9): they are recorded by the sandbox yet have no consumer in the tools
+/// channel, so their presence is surfaced, never silently dropped.
+fn report_stored_registrations(
+    registrations: &crate::register::Registrations,
+    script: &std::path::Path,
+    warnings: &mut Vec<String>,
+) {
+    if !registrations.hooks.is_empty() || !registrations.commands.is_empty() {
+        warnings.push(format!(
+            "{}: {} hook(s) and {} command(s) registered but ignored — the tools channel \
+             consumes shadow.register_tool only",
+            script.display(),
+            registrations.hooks.len(),
+            registrations.commands.len()
+        ));
+    }
+}
+
 pub fn register_user_tools_ext(
     registry: &mut ToolRegistry,
     dir: &std::path::Path,
     tier: SandboxTier,
     limits: &SandboxLimits,
 ) -> UserToolsLoad {
+    let registry_tier = registry_tier(tier);
     let mut load = UserToolsLoad::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return load;
@@ -219,15 +246,7 @@ pub fn register_user_tools_ext(
             ));
         }
         let registrations = sandbox.take_registrations();
-        if !registrations.hooks.is_empty() || !registrations.commands.is_empty() {
-            warnings.push(format!(
-                "{}: {} hook(s) and {} command(s) registered but ignored — the tools channel \
-                 consumes shadow.register_tool only",
-                script.display(),
-                registrations.hooks.len(),
-                registrations.commands.len()
-            ));
-        }
+        report_stored_registrations(&registrations, &script, warnings);
         let tools = registrations.tools;
         if tools.is_empty() {
             warnings.push(format!(
@@ -239,23 +258,37 @@ pub fn register_user_tools_ext(
         let sandbox = Arc::new(sandbox);
         for tool in tools {
             let name = tool.name.clone();
-            let outcome = registry
-                .register_extension_replacing(Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)));
+            let outcome = registry.register_extension_replacing(
+                Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)),
+                registry_tier,
+            );
             match outcome {
                 shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
-                // The name belonged to an earlier extension registration
-                // (the global layer, for the project pass): replaced, and
-                // the override is reported, never a silent shadowing.
-                shadow_core::tools::ExtensionRegisterOutcome::Replaced(owned) => {
-                    load.overridden.push(owned);
+                // A strictly lower-tier incumbent yielded: reported with
+                // BOTH sides' origins — never a silent or misattributed
+                // shadowing.
+                shadow_core::tools::ExtensionRegisterOutcome::Replaced(incumbent) => {
+                    load.overridden.push(OverriddenTool {
+                        name,
+                        incumbent,
+                        replaced_by: script.display().to_string(),
+                    });
                 }
                 // A built-in owns the name: refused and named (077).
-                shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(owned) => {
+                shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(_) => {
                     warnings.push(format!(
                         "{}: tool `{name}` not registered (a built-in tool owns that name)",
                         script.display()
                     ));
-                    let _ = owned;
+                }
+                // A same-or-higher-tier extension owns the name (an MCP
+                // server tool, or a script at this directory's own tier):
+                // refused and named with the incumbent's tier.
+                shadow_core::tools::ExtensionRegisterOutcome::RefusedByTier(incumbent) => {
+                    warnings.push(format!(
+                        "{}: tool `{name}` not registered (owned by {incumbent})",
+                        script.display()
+                    ));
                 }
             }
         }

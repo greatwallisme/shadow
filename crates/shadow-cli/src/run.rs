@@ -1093,8 +1093,7 @@ pub(crate) fn apply_session_limits(
 /// `%USERPROFILE%\.shadow\agents` (windows). No base at all yields `None`
 /// — never a cwd-relative path.
 pub(crate) fn global_agents_dir() -> Option<std::path::PathBuf> {
-    let base = crate::completion::global_skills_dir()?;
-    Some(base.parent().map_or(base.clone(), |p| p.join("agents")))
+    global_shadow_subdir("agents")
 }
 
 /// Builds the runtime feature-flag state from the `[flags]` section
@@ -1164,20 +1163,23 @@ async fn wire_lua_into_registry_with_global_dir(
     // security key); the gate covers where the scripts come from. `None`
     // config counts as UNTRUSTED (`is_some_and`, the same direction the
     // instructions gate reads — no config means no established trust).
-    // A tripped gate is a NAMED degradation (164 review fix F6): the
-    // operator set both switches and deserves the remedy hint, not a
-    // silent skip. The GLOBAL layer is the operator's own domain and loads
-    // regardless of project trust.
+    // The GLOBAL layer is the operator's own domain and loads regardless of
+    // project trust, so the "skipped" warning fires only when a project
+    // directory actually existed and was refused — otherwise it would
+    // contradict the global tools having loaded (164 fourth-revision fix).
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
-    if !trusted {
+    let global_dir = global_dir.filter(|dir| dir.is_dir());
+    let project_dir = trusted.then(|| cwd.join(".shadow").join("lua"));
+    // The warning fires when a project directory actually existed and was
+    // refused — not merely because the project is untrusted (that state
+    // with no scripts present is the normal default and must stay quiet).
+    if !trusted && project_dir.is_none() && cwd.join(".shadow").join("lua").is_dir() {
         crate::err_out(
-            "shadow: warning: lua tool scripts skipped — this project is untrusted; \
+            "shadow: warning: project lua tool scripts skipped — this project is untrusted; \
              set SHADOW_TRUST_PROJECT=1 to load .shadow/lua/"
                 .to_owned(),
         );
     }
-    let global_dir = global_dir.filter(|dir| dir.is_dir());
-    let project_dir = trusted.then(|| cwd.join(".shadow").join("lua"));
     if global_dir.is_none() && project_dir.is_none() {
         return Ok(());
     }
@@ -1191,8 +1193,20 @@ async fn wire_lua_into_registry_with_global_dir(
     let (owned_registry, warnings) = tokio::task::spawn_blocking(move || {
         let mut registry = owned_registry;
         let mut warnings = Vec::new();
-        // Global pass first: the project pass must be able to override its
-        // registrations, so it has to come later (164 third revision).
+        // Each pass is labeled so an override diagnostic names the layer the
+        // REPLACED tool came from (164 fourth-revision fix: a bare name made
+        // intra-pass collisions masquerade as cross-layer ones).
+        let report = |pass: &str, load: shadow_lua::UserToolsLoad, warnings: &mut Vec<String>| {
+            for warning in load.warnings {
+                warnings.push(format!("{pass}: {warning}"));
+            }
+            for overridden in load.overridden {
+                warnings.push(format!(
+                    "tool `{}` was replaced: {pass} script `{}` took over {}",
+                    overridden.name, overridden.replaced_by, overridden.incumbent
+                ));
+            }
+        };
         if let Some(dir) = global_dir {
             let load = shadow_lua::register_user_tools_ext(
                 &mut registry,
@@ -1200,9 +1214,7 @@ async fn wire_lua_into_registry_with_global_dir(
                 shadow_lua::SandboxTier::Global,
                 &shadow_lua::SandboxLimits::default(),
             );
-            for warning in load.warnings {
-                warnings.push(format!("global: {warning}"));
-            }
+            report("global", load, &mut warnings);
         }
         if let Some(dir) = project_dir {
             let load = shadow_lua::register_user_tools_ext(
@@ -1211,14 +1223,7 @@ async fn wire_lua_into_registry_with_global_dir(
                 shadow_lua::SandboxTier::Project,
                 &shadow_lua::SandboxLimits::default(),
             );
-            for warning in load.warnings {
-                warnings.push(warning);
-            }
-            for name in load.overridden {
-                warnings.push(format!(
-                    "tool `{name}` from the global lua dir was overridden by a project script"
-                ));
-            }
+            report("project", load, &mut warnings);
         }
         (registry, warnings)
     })
@@ -1231,13 +1236,20 @@ async fn wire_lua_into_registry_with_global_dir(
     Ok(())
 }
 
-/// The global lua scripts directory: `~/.shadow/lua` (unix) /
-/// `%USERPROFILE%\.shadow\lua` (windows), derived the same way
-/// [`global_agents_dir`] derives its directory. `None` when no home base is
-/// resolvable — never a cwd-relative path.
-fn global_lua_dir() -> Option<std::path::PathBuf> {
+/// A directory under the operator's global `.shadow` root: the shared
+/// derivation behind [`global_agents_dir`] and [`global_lua_dir`] (164
+/// fourth-revision fix: the third hand copy of this shape would have drifted
+/// the first time the root's resolution changed). `None` when no home base
+/// is resolvable — never a cwd-relative path.
+fn global_shadow_subdir(name: &str) -> Option<std::path::PathBuf> {
     let base = crate::completion::global_skills_dir()?;
-    Some(base.parent().map_or(base.clone(), |p| p.join("lua")))
+    Some(base.parent().map_or(base.clone(), |p| p.join(name)))
+}
+
+/// The global lua scripts directory: `~/.shadow/lua` (unix) /
+/// `%USERPROFILE%\.shadow\lua` (windows).
+fn global_lua_dir() -> Option<std::path::PathBuf> {
+    global_shadow_subdir("lua")
 }
 
 /// Discovers custom agent definitions (contract 164 review fixes F2+F4) and
@@ -7303,9 +7315,17 @@ mod tests {
         );
         assert!(global_load.overridden.is_empty(), "{global_load:?}");
         assert_eq!(
-            project_load.overridden,
-            vec!["dup".to_owned()],
+            project_load
+                .overridden
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dup"],
             "the project pass reports the overridden global tool"
+        );
+        assert_eq!(
+            project_load.overridden[0].incumbent, "a global lua script",
+            "the incumbent's tier is named"
         );
         assert_eq!(
             registry
@@ -7417,8 +7437,12 @@ mod tests {
             .expect("tool.rs readable");
         let production = tool_src.split("\n#[cfg(test)]").next().unwrap_or("");
         assert!(
-            production.contains("register_lua_tools("),
-            "register_user_tools (production) calls register_lua_tools"
+            production.contains("register_extension_replacing("),
+            "register_user_tools_ext (production) registers via the tier-arbitrated guard"
+        );
+        assert!(
+            production.contains("OverriddenTool {"),
+            "replacements are reported with both sides' origins (164 fourth revision)"
         );
         let run_production = run_rs_source_local();
         assert!(

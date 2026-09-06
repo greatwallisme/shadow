@@ -29,6 +29,21 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on one HTTP response head (64 KiB), same rationale.
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 
+/// The framing headers the single source derives from the actual request and
+/// therefore refuses from callers (contract 081 third-revision fix: the Lua
+/// bridge consults THIS list — a second hand-maintained copy was exactly the
+/// drift family 081 exists to close). Matching is ASCII case-insensitive.
+pub const MANAGED_HEADERS: [&str; 3] = ["host", "content-length", "connection"];
+
+/// True when `name` is one of the [`MANAGED_HEADERS`] (ASCII
+/// case-insensitive).
+#[must_use]
+pub fn is_managed_header(name: &str) -> bool {
+    MANAGED_HEADERS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 /// A minimally parsed HTTP/1.1 response: status code plus the decoded body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimalHttpResponse {
@@ -56,6 +71,15 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<MinimalHttpResponse, String> {
+    if method.is_empty()
+        || !method
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "{url}: invalid method `{method}` (must be a bare HTTP token)"
+        ));
+    }
     let (host, port, path, host_header) = parse_url(url)?;
     let https = parse_url_scheme(url)?;
     let addrs = (host.as_str(), port)
@@ -102,12 +126,15 @@ pub fn request(
     for (name, value) in headers {
         // Framing headers are derived from the actual request; a caller
         // repeating them would emit duplicate/conflicting values on the wire.
-        let managed = ["host", "content-length", "connection"]
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved));
-        if !managed {
-            let _ = write!(head, "{name}: {value}\r\n");
+        // Control characters would corrupt the framing or smuggle a second
+        // request — rejected, never escaped.
+        if is_managed_header(name)
+            || name.chars().any(is_ctl_char)
+            || value.chars().any(is_ctl_char)
+        {
+            continue;
         }
+        let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("\r\n");
     let raw = if https {
@@ -147,22 +174,27 @@ impl ReadWrite for TlsStream {}
 /// `UnexpectedEof` — rustls' strict-clean-close stance. Real-world servers
 /// (CDN fronts especially) do this routinely AFTER a complete response, and
 /// curl/reqwest tolerate it, so an `UnexpectedEof` with bytes already read
-/// is treated as end-of-stream here: HTTP framing (Content-Length / chunked)
-/// still guarantees body integrity, and a truncated stream fails in
-/// `parse_http_response` instead.
+/// is treated as end-of-stream here. Tolerance is NOT blindness: the raw
+/// bytes then go through the same framing validation as a clean close, so a
+/// stream truncated mid-body (declared Content-Length not reached, or the
+/// chunked terminator missing) still fails — in
+/// [`validate_response_framing`] right after the read, before any consumer
+/// sees a byte.
 fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut buf = [0_u8; 4096];
+    let mut saw_unexpected_eof = false;
     loop {
         match stream.read(&mut buf) {
             Ok(read) => {
                 if read == 0 {
-                    return Ok(raw);
+                    break;
                 }
                 raw.extend_from_slice(&buf[..read]);
             }
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
-                return Ok(raw);
+                saw_unexpected_eof = true;
+                break;
             }
             Err(error) => return Err(format!("{url}: read failed: {error}")),
         }
@@ -170,6 +202,43 @@ fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, Strin
             return Err(format!("{url}: response exceeded {MAX_BODY_BYTES} bytes"));
         }
     }
+    if saw_unexpected_eof {
+        validate_response_framing(&raw, url)?;
+    }
+    Ok(raw)
+}
+
+/// Rejects a raw response whose declared framing is not satisfied by the
+/// bytes actually read. Runs ONLY on the tolerant UnexpectedEof close: a
+/// clean EOF close means the server framed the response by closing, which is
+/// the legitimate "no Content-Length, no chunked" read-to-close family.
+fn validate_response_framing(raw: &[u8], url: &str) -> Result<(), String> {
+    let Some(head_end) = find_subslice(raw, b"\r\n\r\n") else {
+        return Err(format!(
+            "{url}: connection closed mid-response (no complete head)"
+        ));
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let body_read = raw.len() - head_end - 4;
+    if head
+        .lines()
+        .skip(1)
+        .any(|line| header_value_contains(line, "transfer-encoding", "chunked"))
+    {
+        // A chunked terminator is the CRLFCRLF that ends the `0\r\n` block;
+        // its absence means the body was cut before the final chunk.
+        if find_subslice(&raw[head_end + 4..], b"0\r\n\r\n").is_none() {
+            return Err(format!(
+                "{url}: chunked body truncated (no terminating chunk before the connection closed)"
+            ));
+        }
+    } else if content_length(&head).is_some_and(|length| body_read < length) {
+        let length = content_length(&head).unwrap_or_default();
+        return Err(format!(
+            "{url}: connection closed after {body_read} of {length} declared body bytes"
+        ));
+    }
+    Ok(())
 }
 
 /// A rustls client session over a connected TCP stream (pure-Rust TLS: the
@@ -179,20 +248,31 @@ fn read_bounded(stream: &mut impl ReadWrite, url: &str) -> Result<Vec<u8>, Strin
 /// writes drive the handshake implicitly.
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
+/// The shared TLS client configuration: root store (the full embedded
+/// webpki-roots CA set, decoded once per process) plus the verifier. Every
+/// https request reuses it — rebuilding the ~200-certificate store per call
+/// is pure per-request CPU tax on the blocking pool (contract 081
+/// third-revision fix). `ClientConfig` is `Send + Sync` and immutable once
+/// built, so a process-wide `OnceLock` is sound.
+fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    })
+}
+
 /// Completes the TLS handshake over `sock` for `host`, verifying the
 /// certificate chain against the embedded webpki-roots CA set.
 fn tls_handshake(sock: TcpStream, host: &str, url: &str) -> Result<TlsStream, String> {
-    // The config build is cheap enough to not warrant a lazy static for the
-    // plugin-scale call volume; constructing per request keeps the timeout
-    // bound obvious.
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     let name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("{url}: invalid server name `{host}`: {e}"))?;
-    let session = rustls::ClientConnection::new(Arc::new(config), name)
+    let session = rustls::ClientConnection::new(Arc::clone(tls_client_config()), name)
         .map_err(|e| format!("{url}: tls session failed: {e}"))?;
     let mut tls = rustls::StreamOwned::new(session, sock);
     tls.conn
@@ -245,6 +325,13 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// True for HTTP-invisible control characters (RFC 9110 §5.5 field value
+/// exclusions, CRLF included): a caller-supplied header carrying one must not
+/// reach the wire, where it corrupts framing or smuggles a second request.
+fn is_ctl_char(c: char) -> bool {
+    c.is_ascii_control()
 }
 
 /// Extracts a `Content-Length` header value, when present.
