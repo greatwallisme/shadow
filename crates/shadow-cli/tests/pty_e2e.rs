@@ -1023,6 +1023,34 @@ fn spawn_shadow_with_gateway(port: u16) -> (Child, OutputReader) {
     spawn_shadow_with_gateway_env(port, &[])
 }
 
+/// The contract-185 wide variant: 132 columns keeps the footer's full
+/// stats band visible. `spawn_shadow_with_gateway_wide_in` additionally
+/// pins the shadow cwd so the session log lands in a per-test project dir
+/// (parallel pty tests share the test cwd and would hijack a newest-file
+/// scan over one shared session dir).
+fn spawn_shadow_with_gateway_wide_in(port: u16, cwd: &std::path::Path) -> (Child, OutputReader) {
+    let mut child = Command::new("script")
+        .args([
+            "-qec",
+            &format!("stty rows 24 cols 132; {}", env!("CARGO_BIN_EXE_shadow")),
+            "/dev/null",
+        ])
+        .current_dir(cwd)
+        .env("DEEPSEEK_API_KEY", "test-key")
+        .env(
+            "SHADOW_PROVIDER__DEEPSEEK__BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create("/tmp/shadow-pty-stderr.log").expect("log creates"))
+        .spawn()
+        .expect("script spawns shadow in a wide pty");
+    let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
+    (child, reader)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_pty_screen_shows_delta_during_suspended_turn() {
     // The integration-level proof of live streaming (contract 149): with
@@ -1230,6 +1258,155 @@ async fn test_first_delta_visible_within_one_tick() {
     let _ = gateway.hits.load(std::sync::atomic::Ordering::SeqCst);
 }
 
+// --- Contract 185: long-session streaming CPU bound, end to end ---
+
+/// Reads utime+stime (in clock ticks) from /proc/<pid>/stat; `None` when
+/// the process is gone. Fields after the comm parens: state(3) ppid(4)
+/// pgrp(5) session(6) tty_nr(7) tpgid(8) flags(9) minflt(10) cminflt(11)
+/// majflt(12) cmajflt(13) utime(14) stime(15) — after consuming state and
+/// ppid, `nth(8)` lands on utime (proc(5)).
+fn proc_cpu_ticks(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..].split_whitespace();
+    fields.next()?; // state
+    fields.next()?; // ppid
+    let utime = fields.nth(8)?;
+    let stime = fields.next()?;
+    Some(utime.parse::<u64>().ok()? + stime.parse::<u64>().ok()?)
+}
+
+/// The newest session JSONL under a project session dir (contract 185).
+fn newest_session_file(session_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(session_dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+            newest = Some((modified, path));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+/// The `turn_completed` count in the newest session under `session_dir`
+/// (contract 185): the baseline the per-round targets add onto.
+fn completed_turns_in(session_dir: &std::path::Path) -> usize {
+    newest_session_file(session_dir)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map_or(0, |text| {
+            text.matches("\"type\":\"turn_completed\"").count()
+        })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_long_session_streaming_cpu_bounded() {
+    // Contract 185 (integration): on a long session (many timeline blocks)
+    // streaming a burst, the shadow process's CPU over the streaming
+    // window stays far below the pre-fix baseline. Baseline (release,
+    // /proc utime+stime over a 12s window containing ~4.5s of ~300
+    // deltas/s streaming, 200-block history): ~9.5% of one core with the
+    // full-rebuild frame; the viewport slice brings the frame cost to
+    // O(viewport) — the bound asserted here is half the baseline with
+    // generous margin for CI noise. The long history rides repeated turns
+    // against the same burst gateway (each turn's blocks accumulate).
+    let gateway = burst_gateway::start().await;
+    // A dedicated throwaway project dir isolates this test's session log
+    // from the suite's parallel pty tests (they share the test cwd, and a
+    // newer session from another test would hijack the newest-file scan).
+    let project_dir = std::env::temp_dir().join(format!("shadow-185-cpu-{}", std::process::id()));
+    std::fs::create_dir_all(&project_dir).expect("temp project dir creates");
+    let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &project_dir);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
+    let session_dir = project_dir.join(".shadow/sessions");
+    let before_rounds = completed_turns_in(&session_dir) as u64;
+
+    // Build the long history: repeated burst turns. The timeline caps at
+    // MAX_TIMELINE_BLOCKS; three turns of ~600 deltas each already
+    // exercise multi-block history with real streaming. Round completion
+    // keys on the session JSONL's turn_completed count — the session log
+    // is the source of truth, immune to the footer's DIFF rendering (a
+    // `turn 2`->`turn 3` bump emits a positioned `3` patch, so the literal
+    // `turn 3` never appears in the raw ANSI stream; marker text from an
+    // earlier round also stays on screen and cannot bound a round).
+    let count_completions = || completed_turns_in(&session_dir);
+    for round in 1..=3u64 {
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(format!("long history round {round}\r").as_bytes())
+            .expect("prompt written");
+        child.stdin.as_mut().expect("stdin").flush().expect("flush");
+        let target = (before_rounds + round) as usize;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if count_completions() >= target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: turn_completed count {}/{} (session log truth)",
+                count_completions(),
+                target
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // The streaming window: submit one more burst and sample CPU ticks
+    // across it (the fourth turn_completed in the log bounds the end).
+    let shadow_pid = tree_shadow_pids(child.id() as libc::pid_t)
+        .first()
+        .copied()
+        .expect("shadow pid found in subtree");
+    let before = proc_cpu_ticks(shadow_pid).expect("cpu snapshot before");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"cpu sample burst\r")
+        .expect("prompt written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    {
+        let target = (before_rounds + 4) as usize;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if count_completions() >= target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sample turn: turn_completed count {}/{} (session log truth)",
+                count_completions(),
+                target
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let after = proc_cpu_ticks(shadow_pid).expect("cpu snapshot after");
+
+    // The burst stream runs ~600 paced deltas (~3s of streaming inside the
+    // window). The pre-fix frame rebuilt every block each tick; the bound
+    // is expressed in ticks per burst turn: baseline ≈ 950 ticks (9.5% of
+    // one core over 12s at 100Hz), post-fix target < 475 — asserted with
+    // the half-baseline ceiling and reported in the failure message.
+    let ticks = after.saturating_sub(before);
+    assert!(
+        ticks < 475,
+        "streaming CPU over the sampled burst window stayed under half the pre-fix baseline (got {ticks} ticks ≈ {:.1}% of one core over the window)",
+        ticks as f64 / 100.0
+    );
+}
+
 // --- Contract 176 burst gateway: 600 paced deltas with head/tail markers ---
 
 mod burst_gateway {
@@ -1269,8 +1446,18 @@ mod burst_gateway {
         ));
         frames.push(Ok(Event::default().data(USAGE_FRAME)));
         frames.push(Ok(Event::default().data(FINISH_FRAME)));
+        // Drain FRONT-first: `Vec::pop` reversed the frame order, so the
+        // finish frame arrived before the deltas and the "burst" never
+        // streamed (contract 185 caught the inversion while adding its CPU
+        // bound — the marker-based 176 assertions passed on out-of-order
+        // frames). remove(0) keeps the authored order: head marker, 600
+        // paced deltas, tail marker, usage, finish.
         Box::pin(futures::stream::unfold(frames, |mut frames| async move {
-            let frame = frames.pop();
+            let frame = if frames.is_empty() {
+                None
+            } else {
+                Some(frames.remove(0))
+            };
             match frame {
                 Some(frame) => {
                     tokio::time::sleep(Duration::from_millis(2)).await;

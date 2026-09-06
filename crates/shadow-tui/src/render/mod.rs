@@ -621,7 +621,7 @@ pub(crate) fn bash_exec_row_texts(
 #[derive(Debug, Clone)]
 pub enum TimelineBlock {
     /// A user message (dark background block, `› ` prefix).
-    User { text: String },
+    User { text: String, height: BlockHeight },
     /// A tool invocation card merged into the chronological flow
     /// (contract 151): the card renders exactly where the ToolCall event
     /// landed, preserving the real thinking/execution order instead of a
@@ -633,6 +633,7 @@ pub enum TimelineBlock {
     Assistant {
         source: String,
         rendered: std::sync::OnceLock<Vec<Line<'static>>>,
+        height: BlockHeight,
     },
     /// A streamed chain-of-thought block (contract 137): dim plain text,
     /// never markdown-rendered and never merged into the visible assistant
@@ -648,9 +649,14 @@ pub enum TimelineBlock {
         /// delta must open a fresh block instead of appending here, so
         /// reasoning never merges across a tool round (contract 137).
         closed: bool,
+        height: BlockHeight,
     },
     /// A severity-carrying status notice.
-    Notice { level: NoticeLevel, message: String },
+    Notice {
+        level: NoticeLevel,
+        message: String,
+        height: BlockHeight,
+    },
     /// One `!` direct-exec block (contract 141): the `$ command` head line,
     /// the captured output body, and a terminal status row (`exit N` /
     /// `cancelled`). An excluded (`!!`) run renders with the dim palette so
@@ -675,6 +681,7 @@ pub enum TimelineBlock {
         /// shared by the height estimator and the styled renderer (contract
         /// 140 single-source discipline).
         rows: std::sync::OnceLock<Vec<String>>,
+        height: BlockHeight,
     },
 }
 
@@ -682,6 +689,47 @@ pub enum TimelineBlock {
 /// 052): oldest blocks are evicted so memory stays linear over a long
 /// session.
 const MAX_TIMELINE_BLOCKS: usize = 200;
+
+/// One block's memoized wrapped-row count keyed by width (contract 185):
+/// `Cell` over `(width, rows)` so `&self` height walks can fill it. A block
+/// whose content did not change and whose width did not change never
+/// re-wraps — the streaming frame's cost stops scaling with history length.
+#[derive(Debug, Default, Clone)]
+pub struct BlockHeight(std::cell::Cell<Option<(u16, usize)>>);
+
+impl BlockHeight {
+    /// The cached row count when it was measured at this exact width.
+    fn get(&self, width: u16) -> Option<usize> {
+        match self.0.get() {
+            Some((cached_width, rows)) if cached_width == width => Some(rows),
+            _ => None,
+        }
+    }
+
+    /// Stores the row count measured at `width`.
+    fn set(&self, width: u16, rows: usize) {
+        self.0.set(Some((width, rows)));
+    }
+
+    /// Drops the memo (the block's content mutated; contract 185).
+    fn invalidate(&self) {
+        self.0.set(None);
+    }
+}
+
+/// Test probe payload (contract 185): what one production viewport frame
+/// built — rows assembled and how many of them belonged to blocks strictly
+/// above the viewport (the regression signal for O(history) rebuilds).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct ViewportFrameStats {
+    /// Logical rows the frame assembled into lines.
+    pub(crate) built_rows: usize,
+    /// Blocks whose lines were assembled.
+    pub(crate) blocks_built: usize,
+    /// Assembled blocks that lie entirely above the viewport (must stay 0).
+    pub(crate) blocks_above_viewport_built: usize,
+}
 
 /// Candidate rows shown at once in the completion menu (contract 142
 /// decision: maxVisible = 5).
@@ -1316,6 +1364,24 @@ impl Model {
             .map(|(_, h)| h)
     }
 
+    /// Test probe (contract 185): how many blocks currently hold a row
+    /// cache hit at `width`. The per-block analog of
+    /// [`Model::wrapped_height_cache_debug`].
+    #[cfg(test)]
+    pub(crate) fn block_height_cache_hits(&self, width: u16) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| match block {
+                TimelineBlock::User { height, .. }
+                | TimelineBlock::Assistant { height, .. }
+                | TimelineBlock::Reasoning { height, .. }
+                | TimelineBlock::Notice { height, .. }
+                | TimelineBlock::BashExec { height, .. } => height.get(width).is_some(),
+                TimelineBlock::Tool(_) => false,
+            })
+            .count()
+    }
+
     /// Applies any buffered text deltas in `index` order to the text buffer.
     ///
     /// Called before any non-text event and before rendering, so out-of-order
@@ -1337,14 +1403,20 @@ impl Model {
         // The rendered-line cache is dropped so the next draw re-renders the
         // grown source (contract 071).
         match self.blocks.back_mut() {
-            Some(TimelineBlock::Assistant { source, rendered }) => {
+            Some(TimelineBlock::Assistant {
+                source,
+                rendered,
+                height,
+            }) => {
                 source.push_str(&streamed);
                 rendered.take();
+                height.invalidate();
             }
             _ => {
                 self.blocks.push_back(TimelineBlock::Assistant {
                     source: streamed,
                     rendered: std::sync::OnceLock::new(),
+                    height: BlockHeight::default(),
                 });
             }
         }
@@ -1371,6 +1443,7 @@ impl Model {
             excluded,
             timed_out,
             rows: std::sync::OnceLock::new(),
+            height: BlockHeight::default(),
         });
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
             self.blocks.pop_front();
@@ -1385,7 +1458,10 @@ impl Model {
     /// A user message is its own timeline block (dark background block,
     /// contract 131) — not a notice.
     fn push_user_block(&mut self, text: String) {
-        self.blocks.push_back(TimelineBlock::User { text });
+        self.blocks.push_back(TimelineBlock::User {
+            text,
+            height: BlockHeight::default(),
+        });
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
             self.blocks.pop_front();
         }
@@ -1433,17 +1509,22 @@ impl Model {
                 source: String::new(),
                 rendered: std::sync::OnceLock::new(),
                 closed: false,
+                height: BlockHeight::default(),
             });
             while self.blocks.len() > MAX_TIMELINE_BLOCKS {
                 self.blocks.pop_front();
             }
         }
         if let Some(TimelineBlock::Reasoning {
-            source, rendered, ..
+            source,
+            rendered,
+            height,
+            ..
         }) = self.blocks.back_mut()
         {
             source.push_str(text);
             rendered.take();
+            height.invalidate();
         }
         self.invalidate_wrapped_height();
     }
@@ -1845,84 +1926,112 @@ impl Model {
     /// mutation calls [`Model::invalidate_wrapped_height`].
     #[must_use]
     pub fn wrapped_height(&self) -> usize {
-        let width = self.content_width.max(1);
+        let width_u16 = self.content_width.max(1);
         if let Some((cached_width, cached)) = self.wrapped_height_cache.get()
-            && cached_width == width
+            && cached_width == width_u16
         {
             return cached;
         }
-        let width = width as usize;
+        let width = width_u16 as usize;
         let height = self
             .blocks
             .iter()
-            .map(|block| match block {
-                TimelineBlock::User { text } => text
-                    .split('\n')
+            .map(|block| Self::block_rows(block, width))
+            .sum::<usize>();
+        self.wrapped_height_cache.set(Some((width_u16, height)));
+        height
+    }
+
+    /// One block's wrapped-row count at `width`, memoized per block
+    /// (contract 185): the wrap only runs on a cache miss — a block whose
+    /// content and width are unchanged never re-wraps. The row counting
+    /// mirrors [`Renderer::content_lines`] row assembly exactly (140
+    /// single-source discipline preserved).
+    fn block_rows(block: &TimelineBlock, width: usize) -> usize {
+        let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
+        let block_height = match block {
+            TimelineBlock::User { height, .. }
+            | TimelineBlock::Assistant { height, .. }
+            | TimelineBlock::Reasoning { height, .. }
+            | TimelineBlock::Notice { height, .. }
+            | TimelineBlock::BashExec { height, .. } => Some(height),
+            TimelineBlock::Tool(_) => None,
+        };
+        if let Some(height) = block_height
+            && let Some(rows) = height.get(width_u16)
+        {
+            return rows;
+        }
+        // Tool cards cache on the card itself is deliberately skipped: the
+        // card's row family depends on expanded state which already carries
+        // its own cached pretty rows (071); wrap cost is per text row and
+        // bounded by EXPANDED_*_ROWS_CAP, so the tool arm recomputes its
+        // wraps on miss but stays capped (contract 185 boundary).
+        let rows = match block {
+            TimelineBlock::User { text, .. } => text
+                .split('\n')
+                .enumerate()
+                .map(|(index, line)| {
+                    let prefix = if index == 0 {
+                        USER_PREFIX_FIRST
+                    } else {
+                        USER_PREFIX_CONTINUATION
+                    };
+                    wrap_rows_ratatui([prefix, line], width)
+                })
+                .sum::<usize>(),
+            TimelineBlock::Assistant {
+                source, rendered, ..
+            } => {
+                let lines = rendered.get_or_init(|| render_markdown(source).lines);
+                lines
+                    .iter()
                     .enumerate()
                     .map(|(index, line)| {
-                        let prefix = if index == 0 {
-                            USER_PREFIX_FIRST
+                        let cells: Vec<&str> = line
+                            .spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect();
+                        if index == 0 {
+                            wrap_rows_ratatui(std::iter::once("\u{2022} ").chain(cells), width)
                         } else {
-                            USER_PREFIX_CONTINUATION
-                        };
-                        wrap_rows_ratatui([prefix, line], width)
+                            wrap_rows_ratatui(cells, width)
+                        }
                     })
-                    .sum::<usize>(),
-                TimelineBlock::Assistant { source, rendered } => {
-                    let lines = rendered.get_or_init(|| render_markdown(source).lines);
-                    lines
-                        .iter()
-                        .enumerate()
-                        .map(|(index, line)| {
-                            // Mirror the renderer's row assembly exactly: a
-                            // dim "• " bullet rides line 0 (content_lines),
-                            // so the measured cells include it — otherwise
-                            // a line that wraps only with the prefix
-                            // undercounts by a row.
-                            let cells: Vec<&str> = line
-                                .spans
-                                .iter()
-                                .map(|span| span.content.as_ref())
-                                .collect();
-                            if index == 0 {
-                                wrap_rows_ratatui(std::iter::once("\u{2022} ").chain(cells), width)
-                            } else {
-                                wrap_rows_ratatui(cells, width)
-                            }
-                        })
-                        .sum::<usize>()
-                }
-                TimelineBlock::Reasoning {
-                    source, rendered, ..
-                } => rendered
-                    .get_or_init(|| reasoning_row_texts(source))
-                    .iter()
-                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
-                    .sum::<usize>(),
-                TimelineBlock::Tool(card) => tool_card_row_texts(card, width)
-                    .iter()
-                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
-                    .sum::<usize>(),
-                TimelineBlock::Notice { level, message } => {
-                    wrap_rows_ratatui([notice_prefix(*level), message], width)
-                }
-                TimelineBlock::BashExec {
-                    command,
-                    output,
-                    exit_code,
-                    timed_out,
-                    rows,
-                    ..
-                } => rows
-                    .get_or_init(|| bash_exec_row_texts(command, output, *exit_code, *timed_out))
-                    .iter()
-                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
-                    .sum::<usize>(),
-            })
-            .sum::<usize>();
-        self.wrapped_height_cache
-            .set(Some((self.content_width.max(1), height)));
-        height
+                    .sum::<usize>()
+            }
+            TimelineBlock::Reasoning {
+                source, rendered, ..
+            } => rendered
+                .get_or_init(|| reasoning_row_texts(source))
+                .iter()
+                .map(|text| wrap_rows_ratatui([text.as_str()], width))
+                .sum::<usize>(),
+            TimelineBlock::Tool(card) => tool_card_row_texts(card, width)
+                .iter()
+                .map(|text| wrap_rows_ratatui([text.as_str()], width))
+                .sum::<usize>(),
+            TimelineBlock::Notice { level, message, .. } => {
+                wrap_rows_ratatui([notice_prefix(*level), message], width)
+            }
+            TimelineBlock::BashExec {
+                command,
+                output,
+                exit_code,
+                timed_out,
+                rows,
+                ..
+            } => rows
+                .get_or_init(|| bash_exec_row_texts(command, output, *exit_code, *timed_out))
+                .iter()
+                .map(|text| wrap_rows_ratatui([text.as_str()], width))
+                .sum::<usize>(),
+        };
+        if let Some(height) = block_height {
+            height.set(width_u16, rows);
+        }
+        rows
     }
 
     /// Toggles the expanded state of the card identified by `call_id`.
@@ -2025,6 +2134,7 @@ impl Model {
         self.blocks.push_back(TimelineBlock::Notice {
             level: notice.level,
             message: notice.message,
+            height: BlockHeight::default(),
         });
         while self.blocks.len() > MAX_TIMELINE_BLOCKS {
             self.blocks.pop_front();
@@ -2391,7 +2501,7 @@ impl Renderer {
         // no per-arm estimator to drift (blank-tail defect class removed).
         // Measured at the pane the content actually renders in.
         model.content_width = content_area.width;
-        let measured = self.measured_content_height(model, content_area.width);
+        let measured = Self::measured_content_height(model, content_area.width);
         model.set_measured_height(measured);
 
         frame.render_widget(Paragraph::new(self.header_line(model)), header);
@@ -2654,11 +2764,25 @@ impl Renderer {
     /// line list (the per-arm row-text estimates this replaced could drift
     /// wherever an arm styled its Lines differently from its row texts —
     /// the blank-tail defect class).
-    fn measured_content_height(&self, model: &Model, width: u16) -> usize {
-        let lines = self.content_lines(model, width);
-        let paragraph =
-            ratatui::widgets::Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
-        paragraph.line_count(width.max(1)).max(1)
+    fn measured_content_height(model: &Model, width: u16) -> usize {
+        // Contract 185: the measured height is the per-block cache sum —
+        // the same numbers wrapped_height memoizes — never a full line
+        // build. Width is seeded first so a stale content_width cannot
+        // serve mixed-width rows.
+        let prior = model.content_width.max(1);
+        if prior != width.max(1) {
+            // The caller seeds model.content_width before measuring; a
+            // mismatch here means an unseeded path, fall back to the
+            // memoized walk at the requested width via a temporary seed.
+            // (draw always seeds; this branch keeps the helper total.)
+            let height = model
+                .blocks
+                .iter()
+                .map(|b| Model::block_rows(b, width.max(1) as usize))
+                .sum::<usize>();
+            return height.max(1);
+        }
+        model.wrapped_height().max(1)
     }
 
     /// Renders markdown with the renderer's palette: the accent voice for
@@ -2677,6 +2801,51 @@ impl Renderer {
 
     /// The timeline content: user blocks (dark full-width background), the
     /// markdown-rendered assistant blocks, and severity notices.
+    /// Test probe (contract 185): renders one frame through the production
+    /// viewport path and reports what it built — total built rows and how
+    /// many blocks strictly above the viewport were built (must be zero).
+    #[cfg(test)]
+    pub(crate) fn viewport_frame_stats(
+        &self,
+        model: &mut Model,
+        width: u16,
+        viewport_rows: u16,
+    ) -> ViewportFrameStats {
+        let mut stats = ViewportFrameStats::default();
+        let width_num = width.max(1) as usize;
+        let max_scroll = model.max_scroll();
+        let scroll = if model.follow {
+            max_scroll
+        } else {
+            model.scroll.min(max_scroll)
+        } as usize;
+        let viewport_rows = viewport_rows.max(1) as usize;
+        let total: usize = model
+            .blocks
+            .iter()
+            .map(|block| Model::block_rows(block, width_num))
+            .sum();
+        let top = scroll.min(total.saturating_sub(viewport_rows));
+        let mut offset = 0usize;
+        for block in &model.blocks {
+            let rows = Model::block_rows(block, width_num);
+            let block_top = offset;
+            offset += rows;
+            if offset <= top {
+                continue;
+            }
+            let mut built = Vec::new();
+            self.push_block_lines(block, width_num, &mut built);
+            stats.built_rows += built.len();
+            stats.blocks_built += 1;
+            if block_top + rows <= top {
+                stats.blocks_above_viewport_built += 1;
+            }
+            break;
+        }
+        stats
+    }
+
     fn content_paragraph<'a>(
         &self,
         model: &'a mut Model,
@@ -2689,18 +2858,88 @@ impl Renderer {
         } else {
             model.scroll = model.scroll.min(model.max_scroll());
         }
-        let lines = self.content_lines(model, area.width);
+        // Contract 185: the frame builds ONLY from the block that straddles
+        // the viewport's top edge; blocks fully above contribute their cached
+        // row count to the running offset but build zero lines. The Paragraph
+        // scroll carries the straddler's wrapped-row offset, so ratatui wraps
+        // at most (straddler rows + viewport) rows instead of the whole
+        // timeline — byte-identical output (per-line wrapping is independent
+        // of preceding lines; the render loop stops at height+scroll rows).
+        let (lines, scroll) = self.viewport_lines(model, area.width, area.height);
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((model.scroll, 0))
+            .scroll((scroll, 0))
     }
 
+    /// The viewport-sliced line build (contract 185): walk blocks with the
+    /// per-block cached row counts, skip everything strictly above the
+    /// viewport, and build lines from the first intersecting block through
+    /// the last block the viewport bottom reaches. Returns the lines plus
+    /// the wrapped-row offset the Paragraph must scroll within the
+    /// straddling first block (the offset that lands the viewport's top row
+    /// exactly where the legacy full-build scroll did).
+    fn viewport_lines<'a>(
+        &self,
+        model: &Model,
+        width: u16,
+        viewport_rows: u16,
+    ) -> (Vec<Line<'a>>, u16) {
+        let width_num = width.max(1) as usize;
+        let max_scroll = model.max_scroll();
+        let scroll = if model.follow {
+            max_scroll
+        } else {
+            model.scroll.min(max_scroll)
+        } as usize;
+        let viewport_rows = viewport_rows.max(1) as usize;
+        let total: usize = model
+            .blocks
+            .iter()
+            .map(|block| Model::block_rows(block, width_num))
+            .sum();
+        let top = scroll.min(total.saturating_sub(viewport_rows));
+        let bottom = top + viewport_rows;
+        let mut lines: Vec<Line<'a>> = Vec::new();
+        let mut scroll_within: usize = 0;
+        let mut offset = 0usize;
+        let mut started = false;
+        for block in &model.blocks {
+            let rows = Model::block_rows(block, width_num);
+            let block_top = offset;
+            offset += rows;
+            if !started {
+                if offset <= top {
+                    continue;
+                }
+                scroll_within = top.saturating_sub(block_top);
+                started = true;
+            } else if block_top >= bottom {
+                break;
+            }
+            self.push_block_lines(block, width_num, &mut lines);
+        }
+        (lines, u16::try_from(scroll_within).unwrap_or(u16::MAX))
+    }
+
+    /// The full-timeline line build (contract 185 legacy path): the golden
+    /// comparison baseline for the viewport slice (test-only consumer).
+    #[cfg(test)]
     fn content_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
         let width = width as usize;
         let mut lines: Vec<Line<'a>> = Vec::new();
         for block in &model.blocks {
+            self.push_block_lines(block, width, &mut lines);
+        }
+        lines
+    }
+
+    /// Appends one block's styled rows to `lines` (the per-block unit the
+    /// full build and the viewport slice share — one row-assembly source,
+    /// contract 140/185).
+    fn push_block_lines(&self, block: &TimelineBlock, width: usize, lines: &mut Vec<Line<'_>>) {
+        {
             match block {
-                TimelineBlock::User { text } => {
+                TimelineBlock::User { text, .. } => {
                     // Full-width dark block (pi/claude-code user message),
                     // `› ` prefix on the first line.
                     let style = Style::new().bg(self.palette.user_bg);
@@ -2715,7 +2954,9 @@ impl Renderer {
                         lines.push(line);
                     }
                 }
-                TimelineBlock::Assistant { source, rendered } => {
+                TimelineBlock::Assistant {
+                    source, rendered, ..
+                } => {
                     let rendered_lines = rendered.get_or_init(|| self.markdown_lines(source));
                     for (index, md_line) in rendered_lines.iter().enumerate() {
                         let mut line = Line::default();
@@ -2741,7 +2982,7 @@ impl Renderer {
                 TimelineBlock::Tool(card) => {
                     lines.extend(self.tool_card_lines(card, width));
                 }
-                TimelineBlock::Notice { level, message } => {
+                TimelineBlock::Notice { level, message, .. } => {
                     let color = match level {
                         NoticeLevel::Info => Some(self.palette.accent),
                         NoticeLevel::Warn => Some(self.palette.warn),
@@ -2758,6 +2999,7 @@ impl Renderer {
                     excluded,
                     timed_out,
                     rows,
+                    ..
                 } => {
                     let row_texts = rows.get_or_init(|| {
                         bash_exec_row_texts(command, output, *exit_code, *timed_out)
@@ -2770,7 +3012,6 @@ impl Renderer {
                 }
             }
         }
-        lines
     }
 
     /// One dim chain-of-thought row (contract 137): the [`reasoning_row_texts`]
@@ -3290,6 +3531,29 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
             .draw(|frame| renderer.draw(frame, model))
+            .expect("draw frame");
+        buffer_lines(terminal.backend().buffer())
+    }
+
+    /// The legacy full-build content render (contract 185 golden
+    /// baseline): full content_lines + Paragraph scroll into the same
+    /// content-only area the production frame's content pane occupies —
+    /// the comparison isolates the content path from the frame chrome.
+    fn legacy_render_lines(model: &mut Model, width: u16, height: u16) -> Vec<String> {
+        use ratatui::widgets::{Paragraph, Wrap};
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let lines = renderer.content_lines(model, width);
+        let scroll = if model.follow {
+            model.max_scroll()
+        } else {
+            model.scroll.min(model.max_scroll())
+        };
+        let paragraph = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0));
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| frame.render_widget(paragraph.clone(), frame.area()))
             .expect("draw frame");
         buffer_lines(terminal.backend().buffer())
     }
@@ -6384,6 +6648,283 @@ mod tests {
             render_lines(&mut whole_model, 60, 20),
             "assistant replay is form-invariant"
         );
+    }
+    // --- Contract 185: per-block height cache + viewport-slice rendering ---
+
+    /// A Model carrying at least one block of every timeline variant, so
+    /// cache and slicing tests exercise all six arms (contract 185).
+    fn model_all_variants() -> Model {
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(user_prompt_event("问题一行\n第二行"));
+        model.apply(text_delta(
+            0,
+            &"回答文本，含中文与 English 混排。".repeat(20),
+        ));
+        model.apply(event(
+            2,
+            r#"{"type":"reasoning_delta","text":"思考过程文本"}"#,
+        ));
+        model.apply(event(
+            3,
+            r#"{"type":"tool_call","call_id":"c1","tool_name":"bash","arguments":{"command":"ls -la"}}"#,
+        ));
+        model.apply(event(
+            4,
+            r#"{"type":"tool_result","call_id":"c1","ok":true,"budget_kind":null,"reference":"done"}"#,
+        ));
+        model.apply(event(
+            5,
+            r#"{"type":"bash_exec","command":"echo hi","output":"hi","exit_code":0,"excluded":false,"timed_out":false}"#,
+        ));
+        model.flush_text();
+        model
+    }
+
+    /// Cacheable blocks (contract 185): every variant except Tool cards,
+    /// whose row family depends on expanded state and recomputes its wraps
+    /// on miss (bounded by the EXPANDED_* row caps).
+    fn cacheable_blocks(model: &Model) -> usize {
+        model
+            .blocks
+            .iter()
+            .filter(|b| !matches!(b, super::TimelineBlock::Tool(_)))
+            .count()
+    }
+
+    /// A `user_prompt` event helper (the main module already carries
+    /// `turn_started`/`text_delta`; prompts appear in dozens of tests so the
+    /// raw JSON stays in one place — contract 185 fixture hygiene).
+    fn user_prompt_event(text: &str) -> Event {
+        let escaped = serde_json::to_string(text).expect("text escapes to json");
+        event(
+            1,
+            &format!(r#"{{"type":"user_prompt","text":{escaped},"images":[]}}"#),
+        )
+    }
+
+    #[test]
+    fn test_block_height_cache_hit_no_rewrap() {
+        // Contract 185: with no block mutation, a second wrapped_height read
+        // at the same width serves every block from its per-block cache —
+        // zero re-wraps between the two reads (probe: the per-block debug
+        // handle reports a hit for every block).
+        let mut model = model_all_variants();
+        model.content_width = 100;
+        let first = model.wrapped_height();
+        assert!(first > 0);
+        assert_eq!(
+            model.block_height_cache_hits(100),
+            cacheable_blocks(&model),
+            "after the first read every cacheable block caches its row count at width 100"
+        );
+        // Repeated reads: still all hits, same total.
+        for _ in 0..5 {
+            assert_eq!(model.wrapped_height(), first);
+        }
+        assert_eq!(
+            model.block_height_cache_hits(100),
+            cacheable_blocks(&model),
+            "repeated reads add zero re-wraps"
+        );
+    }
+
+    #[test]
+    fn test_streaming_growth_invalidates_tail_block_only() {
+        // Contract 185: a streaming delta flush invalidates ONLY the tail
+        // assistant block's cache; every historical block stays cached.
+        let mut model = model_all_variants();
+        for i in 0..40 {
+            model.apply(user_prompt_event(&format!("历史问题 {i}")));
+            model.apply(text_delta(0, &format!("历史回答 {i}，一段足够长的文本。")));
+            model.flush_text();
+        }
+        model.content_width = 100;
+        let before = model.wrapped_height();
+        let historical = cacheable_blocks(&model) - 1;
+        assert_eq!(
+            model.block_height_cache_hits(100),
+            historical + 1,
+            "all cacheable blocks cached before the new delta"
+        );
+        model.apply(text_delta(0, "新增的流式增量文本。"));
+        model.flush_text();
+        assert!(
+            model.block_height_cache_hits(100) >= historical,
+            "historical blocks keep their caches after the tail grew"
+        );
+        assert!(
+            model.wrapped_height() >= before,
+            "height only grows with the tail block"
+        );
+    }
+
+    #[test]
+    fn test_resize_invalidates_block_cache() {
+        // Contract 185 (failure path): a width change invalidates every
+        // block's row cache and recomputes at the new width.
+        let mut model = model_all_variants();
+        model.content_width = 100;
+        let wide = model.wrapped_height();
+        assert_eq!(model.block_height_cache_hits(100), cacheable_blocks(&model));
+        model.content_width = 40;
+        let narrow = model.wrapped_height();
+        assert!(
+            narrow >= wide,
+            "narrower width wraps to at least as many rows"
+        );
+        assert_eq!(
+            model.block_height_cache_hits(40),
+            cacheable_blocks(&model),
+            "every cacheable block re-cached at the new width"
+        );
+    }
+
+    #[test]
+    fn test_viewport_slice_builds_only_visible_blocks() {
+        // Contract 185: at 200 blocks with a 40-row viewport pinned to the
+        // bottom (follow), one frame builds only the rows the viewport can
+        // show — blocks fully above the viewport build zero rows (probe
+        // counters).
+        let mut model = Model::new();
+        model.apply(turn_started());
+        for i in 0..199 {
+            model.apply(user_prompt_event(&format!("历史问题 {i}，长会话填充块")));
+            model.apply(text_delta(0, &format!("回答 {i} ")));
+            model.flush_text();
+        }
+        model.apply(text_delta(0, &"尾部流式内容。".repeat(40)));
+        model.flush_text();
+        model.content_width = 100;
+        model.content_height = 40;
+        model.follow = true;
+        let stats = Renderer::new(Palette::default(), ColorMode::TrueColor)
+            .viewport_frame_stats(&mut model, 100, 40);
+        assert!(
+            model.blocks.len() >= super::MAX_TIMELINE_BLOCKS,
+            "fixture reached the block cap (got {})",
+            model.blocks.len()
+        );
+        assert!(
+            stats.built_rows <= 40 + 50,
+            "built rows stay bounded by the viewport plus one straddling block (got {})",
+            stats.built_rows
+        );
+        assert!(
+            stats.blocks_above_viewport_built == 0,
+            "blocks fully above the viewport build zero rows"
+        );
+    }
+
+    #[test]
+    fn test_viewport_slice_matches_full_build_bytes() {
+        // Contract 185 (golden): for the same Model at the same width, the
+        // viewport-slice frame is byte-identical to the legacy full build +
+        // scroll render across follow and manual scroll positions. The
+        // comparison renders both paths into a bare content-sized frame —
+        // the chrome is identical by construction, so only the content
+        // path's bytes are compared.
+        let mut model = model_all_variants();
+        model.content_width = 40;
+        model.content_height = 6;
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        for follow in [true, false] {
+            for scroll in [0u16, 1, 3, 20] {
+                model.follow = follow;
+                model.scroll = scroll;
+                let (sliced_lines, slice_scroll) = renderer.viewport_lines(&model, 40, 6);
+                let sliced = {
+                    use ratatui::widgets::{Paragraph, Wrap};
+                    let paragraph = Paragraph::new(sliced_lines.clone())
+                        .wrap(Wrap { trim: false })
+                        .scroll((slice_scroll, 0));
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(40, 6)).expect("test terminal");
+                    terminal
+                        .draw(|frame| frame.render_widget(paragraph.clone(), frame.area()))
+                        .expect("draw frame");
+                    buffer_lines(terminal.backend().buffer())
+                };
+                let legacy = legacy_render_lines(&mut model, 40, 6);
+                assert_eq!(
+                    sliced, legacy,
+                    "follow={follow} scroll={scroll}: viewport slice is byte-identical"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_measure_uses_block_cache_not_full_build() {
+        // Contract 185 (structural): measured_content_height reads the
+        // per-block cache sum, not a full content_lines build; the frame's
+        // only line-build call site is the content paragraph.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("render source readable");
+        let non_test = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        let measure_start = non_test
+            .find("fn measured_content_height")
+            .expect("measured_content_height exists");
+        let measure_body = &non_test[measure_start..];
+        let measure_end = measure_body.find("\n    }").unwrap_or(measure_body.len());
+        let measure_body = &measure_body[..measure_end];
+        assert!(
+            !measure_body.contains("content_lines("),
+            "measured_content_height no longer builds content lines"
+        );
+        assert!(
+            measure_body.contains("block_height") || measure_body.contains("wrapped_height"),
+            "measured_content_height reads the per-block cache sum"
+        );
+        let draw_start = non_test.find("pub fn draw").expect("draw exists");
+        let draw_body = &non_test[draw_start..];
+        let draw_end = draw_body.find("\n    pub fn ").unwrap_or(draw_body.len());
+        let draw_body = &draw_body[..draw_end];
+        assert_eq!(
+            draw_body.matches("viewport_lines(").count()
+                + draw_body.matches("content_lines(").count(),
+            1,
+            "draw builds lines exactly once per frame (the viewport slice)"
+        );
+    }
+
+    #[test]
+    fn test_block_cache_invalidated_on_all_mutation_sites() {
+        // Contract 185 (structural guard, 071 lineage): every block-content
+        // mutation path invalidates the mutated block's row cache (the
+        // per-block analog of the 071 global invalidation list).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
+                .expect("render source readable");
+        let non_test = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        for site in [
+            "fn flush_text",
+            "fn apply_reasoning_delta",
+            "fn apply_tool_result",
+            "fn toggle_tool",
+            "fn toggle_all_tools",
+            "fn push_notice",
+        ] {
+            let body_start = non_test
+                .find(&format!("    pub {site}"))
+                .or_else(|| non_test.find(&format!("    {site}")))
+                .unwrap_or_else(|| panic!("{site} exists"));
+            let body = &non_test[body_start..];
+            let end = body.find("\n    }").unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains("invalidate_block_height")
+                    || body.contains("invalidate_wrapped_height"),
+                "{site} invalidates the affected block's row cache"
+            );
+        }
     }
 }
 
