@@ -77,7 +77,8 @@ async fn test_sse_head_bounded() {
         .write_all(b"GET /sse HTTP/1.1\r\nHost: t\r\n\r\n")
         .await
         .expect("writes GET");
-    let mut reader = tokio::io::BufReader::new(stream);
+    let mut reader: tokio::io::BufReader<Box<dyn crate::transport::SseIo>> =
+        tokio::io::BufReader::new(Box::new(stream));
     let error = crate::transport::read_endpoint_event_for_test(&mut reader, "bounded")
         .await
         .expect_err("the endless head trips the cap");

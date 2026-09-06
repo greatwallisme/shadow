@@ -8,7 +8,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
@@ -373,6 +375,54 @@ impl JsonRpcTransport for HttpTransport {
     }
 }
 
+/// Either face an SSE connection may take (contract 081 fourth revision):
+/// the plaintext TCP stream, or the same socket wrapped in tokio-rustls when
+/// the endpoint is https. Both halves are object-safe so the connect path,
+/// the reader loop and the reconnect path share one stream type.
+pub type SseFace = Box<dyn SseIo>;
+
+/// The duplex boundary `SseFace` erases: plain sockets and TLS sessions both
+/// implement tokio's `AsyncRead` + `AsyncWrite` + `Unpin`.
+pub trait SseIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl SseIo for TcpStream {}
+impl SseIo for tokio_rustls::client::TlsStream<TcpStream> {}
+
+/// Wraps a connected socket in a TLS session when the endpoint is https —
+/// the handshake MUST complete before the GET is written, closing the
+/// plaintext-dial-into-443 failure mode the review surfaced. Plaintext
+/// sockets pass through untouched.
+async fn sse_tls_face(
+    server: &str,
+    base_url: &str,
+    sock: TcpStream,
+    https: bool,
+    host: &str,
+) -> Result<SseFace, McpError> {
+    if !https {
+        return Ok(Box::new(sock));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
+        McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: invalid server name `{host}`: {e}"),
+        }
+    })?;
+    let tls = connector
+        .connect(name, sock)
+        .await
+        .map_err(|e| McpError::Transport {
+            server: server.to_owned(),
+            message: format!("{base_url}: tls handshake failed: {e}"),
+        })?;
+    Ok(Box::new(tls))
+}
+
 /// `SSE` transport: GET establishes a response stream, POST sends requests.
 #[derive(Debug)]
 pub struct SseTransport {
@@ -417,12 +467,18 @@ impl SseTransport {
                 server: server.to_owned(),
                 message: format!("{base_url}: {message}"),
             })?;
-        let mut stream = TcpStream::connect((host.as_str(), port))
+        // Contract 081 fourth revision: an https endpoint gets a TLS
+        // handshake BEFORE the GET is written — the plaintext-dial-into-443
+        // failure mode the review surfaced is closed at the only site that
+        // assumed every URL was plaintext.
+        let https = base_url.starts_with("https://");
+        let stream = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| McpError::Transport {
                 server: server.to_owned(),
                 message: format!("{base_url}: connect failed: {e}"),
             })?;
+        let mut face = sse_tls_face(server, base_url, stream, https, &host).await?;
         // The Host header carries the authority verbatim — explicit port and
         // IPv6 brackets included (RFC 9110 §7.2, the same discipline as the
         // protocol single source): dropping a non-default port breaks strict
@@ -430,18 +486,17 @@ impl SseTransport {
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
         );
-        stream
-            .write_all(request.as_bytes())
+        face.write_all(request.as_bytes())
             .await
             .map_err(|e| McpError::Transport {
                 server: server.to_owned(),
                 message: format!("{base_url}: write failed: {e}"),
             })?;
-        stream.flush().await.map_err(|e| McpError::Transport {
+        face.flush().await.map_err(|e| McpError::Transport {
             server: server.to_owned(),
             message: format!("{base_url}: flush failed: {e}"),
         })?;
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(face);
         let endpoint_path = read_endpoint_event(&mut reader, server)
             .await
             .map_err(|message| McpError::Transport {
@@ -451,16 +506,20 @@ impl SseTransport {
         // Resolve the endpoint path against the base authority — the
         // authority verbatim (port and IPv6 brackets kept), never a bare
         // host:port recombination that mangles `[::1]:8080` into `::1:8080`.
-        let message_url = if endpoint_path.starts_with("http://") {
-            endpoint_path
-        } else {
-            let endpoint = if endpoint_path.starts_with('/') {
+        // The endpoint scheme follows the BASE url's scheme: a relative
+        // endpoint on an https session resolves to https.
+        let message_url =
+            if endpoint_path.starts_with("http://") || endpoint_path.starts_with("https://") {
                 endpoint_path
             } else {
-                format!("/{endpoint_path}")
+                let endpoint = if endpoint_path.starts_with('/') {
+                    endpoint_path
+                } else {
+                    format!("/{endpoint_path}")
+                };
+                let scheme = if https { "https" } else { "http" };
+                format!("{scheme}://{authority}{endpoint}")
             };
-            format!("http://{authority}{endpoint}")
-        };
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(read_sse_loop(reader, tx));
         Ok(Self {
@@ -736,11 +795,10 @@ pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
     response_frames(body)
 }
 
-/// Test-visible alias for [`read_endpoint_event`] (private until contract
-/// 081 lifts the HTTP parsing into shadow-protocol).
-#[cfg(test)]
-pub(crate) async fn read_endpoint_event_for_test(
-    reader: &mut BufReader<tokio::net::TcpStream>,
+/// Test-visible alias for [`read_endpoint_event`] (the framing reader is
+/// generic over the stream face, contract 081 fourth revision).
+pub async fn read_endpoint_event_for_test(
+    reader: &mut BufReader<Box<dyn SseIo>>,
     server: &str,
 ) -> Result<String, String> {
     read_endpoint_event(reader, server).await
@@ -748,7 +806,7 @@ pub(crate) async fn read_endpoint_event_for_test(
 
 /// Reads the initial SSE `endpoint` event and returns the message path.
 async fn read_endpoint_event(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<Box<dyn SseIo>>,
     server: &str,
 ) -> Result<String, String> {
     // Consume the HTTP response head first. A server that closes the socket
@@ -850,7 +908,7 @@ async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
 /// spec) and forward responses; a structured JSON-RPC error keeps its code so
 /// the caller classifies it as a protocol error, not a transport failure.
 async fn read_sse_loop(
-    mut reader: BufReader<TcpStream>,
+    mut reader: BufReader<Box<dyn SseIo>>,
     tx: mpsc::Sender<(u64, Result<Value, McpError>)>,
 ) {
     let mut data_lines: Vec<String> = Vec::new();

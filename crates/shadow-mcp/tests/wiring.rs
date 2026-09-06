@@ -566,3 +566,41 @@ impl shadow_core::tools::Tool for StaticProbe {
         Box::pin(async { Ok(shadow_core::tools::ToolOutput::ok("probe")) })
     }
 }
+
+#[test]
+fn test_sse_scheme_rewrite_keeps_https_explicit() {
+    // Contract 081 fourth revision: `sse://` is the config dialect for the
+    // SSE transport and rewrites to its plaintext wire form; an explicit
+    // `https://` endpoint passes through untouched (TLS dial, never
+    // downgraded), and `http://` stays as-is.
+    let sse_plain =
+        McpWiringServer::remote("a", "sse://example.test/mcp", false, Duration::from_secs(1));
+    let config = sse_plain.to_server_config().expect("config builds");
+    assert_eq!(config.url.as_deref(), Some("http://example.test/mcp"));
+
+    let sse_tls = McpWiringServer::remote(
+        "b",
+        "sse://example.test:8443/mcp",
+        false,
+        Duration::from_secs(1),
+    );
+    let config = sse_tls.to_server_config().expect("config builds");
+    assert_eq!(
+        config.url.as_deref(),
+        Some("http://example.test:8443/mcp"),
+        "sse:// keeps the operator's port-scheme pairing"
+    );
+
+    let https = McpWiringServer::remote(
+        "c",
+        "https://example.test/mcp",
+        false,
+        Duration::from_secs(1),
+    );
+    let config = https.to_server_config().expect("config builds");
+    assert_eq!(
+        config.url.as_deref(),
+        Some("https://example.test/mcp"),
+        "an explicit https endpoint is never rewritten to plaintext"
+    );
+}

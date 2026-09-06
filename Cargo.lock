@@ -3338,6 +3338,7 @@ name = "shadow-mcp"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "rustls",
  "serde",
  "serde_json",
  "shadow-core",
@@ -3346,6 +3347,8 @@ dependencies = [
  "shadow-sanitize",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

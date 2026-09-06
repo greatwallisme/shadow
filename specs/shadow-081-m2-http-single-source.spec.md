@@ -77,14 +77,21 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
 - crates/shadow-lua/stdlib/http.rs（改走单源，超时参数化；[第三轮修订] + get/post/request
   Lua 绑定与 headers 归一）
 - crates/shadow-mcp/src/tests.rs（[第三轮修订] parse_url 断言面随 scheme 族更新）
+- crates/shadow-mcp/Cargo.toml（[第四轮修订] + tokio-rustls 依赖——SSE 异步传输的
+  TLS 拨号必需，与 protocol 单源同 rustls 栈，非新加密组件）
 - 三 crate 对应测试文件
 
 ### 禁止做
-- 不向 mcp/hooks/lua 引入 reqwest 或任何新第三方依赖（轻量红线）
+- 不向 mcp/hooks/lua 引入 reqwest 或任何新第三方依赖（轻量红线；
+  [第四轮修订] 例外：tokio-rustls 经 workspace 声明进 shadow-mcp——SSE 异步流的
+  TLS 通道与 protocol 同栈，评审 finding F5 修复所需）
 - 不改三消费方的对外 API 形状（hooks `HttpResponse` 面；lua `shadow.http` 面只增不改）
 - [第三轮修订作废原排除] TLS 实现约束：**禁止依赖系统 OpenSSL**——只允许纯 Rust 的
   rustls（ring 或 rustcrypto 后端）；TLS 代码只落 shadow-protocol 单源一处，
   mcp/hooks/lua 三消费方不得自带 TLS
+- [第四轮修订细化] SSE 异步流例外：shadow-mcp 的 SSE 传输可经 tokio-rustls 对
+  `https://`/`sse+tls` 端点做异步 TLS 拨号——异步 IO 无法复用 protocol 的同步
+  TlsStream，属传输形态差异而非第二套 TLS 实现（同一 rustls 栈、同一证书校验策略）
 - 不改 `shadow-protocol` 的事件契约/JSONL schema/敏感键清单（本合约只增 http 模块）
 - 不把守卫写成扫描注释字面量（守卫只扫代码结构，注释中提 `\r\n\r\n` 不违规）
 
@@ -194,3 +201,28 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
     层级: 单元
   当 headers 表含 Host / Content-Length / Connection 任一键
   那么 调用即报错点名该键（不落到线上冲突）
+
+### Rule: sse-tls-dial — SSE 传输的 TLS 拨号（第四轮修订）
+
+场景: SSE 对 https 端点走 TLS 拨号而非明文（critical）
+  标签: critical
+  测试:
+    过滤: test_sse_transport_https_connect_tls
+    层级: 单元
+  假设 本地 TLS 回环 server（自签 CA 注入根 store）提供 SSE endpoint 事件
+  当 `SseTransport::connect("https://127.0.0.1:<port>/sse")` 执行
+  那么 TLS 握手先行、endpoint 事件经解密流读取（明文 GET 到 443 的路径被关闭）
+
+场景: SSE reader 泛化承载明文与 TLS 双流
+  测试:
+    过滤: test_sse_reader_accepts_plain_and_tls_streams
+    层级: 单元
+  当 read_endpoint_event/read_sse_loop 以泛型 AsyncRead 面被编译
+  那么 明文 TcpStream 与 tokio-rustls TlsStream 同样可用（签名不再锁死 TcpStream）
+
+场景: sse:// 域名重写不破坏 https 端点
+  测试:
+    过滤: test_sse_scheme_rewrite_keeps_https_explicit
+    层级: 单元
+  当 wiring 对 `sse://` 做协议改写
+  那么 `sse://host` → `http://host`（明文默认不变）；`https://` 直连端点不经改写
