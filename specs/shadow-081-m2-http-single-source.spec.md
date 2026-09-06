@@ -31,6 +31,19 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   Cargo.toml:71，仅 shadow-provider 使用）。决策：mcp/hooks/lua 三处保持零重依赖
   （轻量红线），收敛的是**手写副本**，不是换库——单源后若未来需要 TLS，再在单源处
   一次性决策。mcp/hooks/lua 三 crate 的 Cargo.toml 不新增任何依赖项。
+- [081 第三轮修订] TLS 解禁（原 v1 plaintext-only 排除作废）：单源 https 分支用
+  **rustls + ring + webpki-roots**——纯 Rust 实现，**零系统 OpenSSL 依赖**，三平台
+  同源构建；该组合与 workspace 既有 reqwest(rustls-tls) 已拉入的 rustls 栈同源，
+  不引入新加密组件。证书校验走内嵌 webpki-roots CA 集（不读系统证书库）；
+  rustls `StreamOwned` 作连接适配，握手后复用与明文路径同一 `read_bounded` 有界读。
+  https 无显式端口默认 443（显式 `:80` 保持 80）。TLS 仅落单源一处；mcp/hooks/lua
+  三消费方仍然零 TLS 代码。
+- [081 第三轮修订] Lua `shadow.http` 面扩展（对齐 PRD §8.2 的 get/post/request/
+  headers/body 承诺，此前仅兑现 get）：`get(url, headers?)`、
+  `post(url, body?, headers?)`、`request(method, url, body?, headers?)` 三函数；
+  headers 为 string→string 表，Host/Content-Length/Connection 三帧键由单源自管、
+  脚本重名即具名拒绝；非 2xx 状态仍以错误上浮（既有 lua 桥接契约不变）。特权面
+  不变：仅 Global tier 可见。
 - **三消费方全部改走单源**：`post_json`（mcp）、`http::request`（hooks）、stdlib `http`
   模块（lua）删除各自的手写 connect/read/parse，改为调用单源 API；lua stdlib 的超时
   语义（沙箱超时约束）经参数传入。行为对齐 078 的解析语义（状态码上浮、chunked 解码、
@@ -53,19 +66,25 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
 ## 边界
 
 ### 允许修改
-- crates/shadow-protocol/src/http.rs（新模块：MinimalHttpResponse + request + 解析 + 守卫测试）
+- crates/shadow-protocol/src/http.rs（新模块：MinimalHttpResponse + request + 解析 + 守卫测试；
+  [第三轮修订] + rustls https 分支）
 - crates/shadow-protocol/src/lib.rs（mod 声明）
 - crates/shadow-protocol/Cargo.toml（tokio 依赖按需——protocol 目前零 tokio，若引入须
-  仅限该模块且说明理由；否则解析纯函数保持同步、IO 由消费方自持）
+  仅限该模块且说明理由；否则解析纯函数保持同步、IO 由消费方自持；
+  [第三轮修订] + rustls/webpki-roots 依赖，workspace root 增对应 workspace.dependencies 条目）
 - crates/shadow-mcp/src/transport.rs（post_json 改走单源）
 - crates/shadow-hooks/src/http.rs（request 改走单源）
-- crates/shadow-lua/stdlib/http.rs（改走单源，超时参数化）
+- crates/shadow-lua/stdlib/http.rs（改走单源，超时参数化；[第三轮修订] + get/post/request
+  Lua 绑定与 headers 归一）
+- crates/shadow-mcp/src/tests.rs（[第三轮修订] parse_url 断言面随 scheme 族更新）
 - 三 crate 对应测试文件
 
 ### 禁止做
 - 不向 mcp/hooks/lua 引入 reqwest 或任何新第三方依赖（轻量红线）
-- 不改三消费方的对外 API 形状（hooks `HttpResponse`、lua `shadow.http` 面不变）
-- 不在单源中做 TLS/HTTPS（v1 明确 plaintext-only；hooks http.rs 既有注释定案）
+- 不改三消费方的对外 API 形状（hooks `HttpResponse` 面；lua `shadow.http` 面只增不改）
+- [第三轮修订作废原排除] TLS 实现约束：**禁止依赖系统 OpenSSL**——只允许纯 Rust 的
+  rustls（ring 或 rustcrypto 后端）；TLS 代码只落 shadow-protocol 单源一处，
+  mcp/hooks/lua 三消费方不得自带 TLS
 - 不改 `shadow-protocol` 的事件契约/JSONL schema/敏感键清单（本合约只增 http 模块）
 - 不把守卫写成扫描注释字面量（守卫只扫代码结构，注释中提 `\r\n\r\n` 不违规）
 
@@ -135,3 +154,43 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   当 lua stdlib 模块面用例运行（http 模块改走单源后）
   那么 `test_all_stdlib_modules_available` 通过
   并且 `shadow.http` 对外面（`get_text` 超时参数化）与沙箱超时约束不变
+
+### Rule: https-and-lua-surface — TLS 解禁与 Lua 全参数面（第三轮修订）
+
+场景: https 请求经 rustls 成功返回（critical）
+  标签: critical
+  测试:
+    过滤: test_https_request_round_trip
+    层级: 单元
+  假设 本地 TLS 回环 server（自签 CA 注入根 store）
+  当 单源 `request("GET", "https://...")` 执行
+  那么 握手成功、状态码与 body 正确返回（与明文路径同一解析与 16MB 封顶）
+
+场景: https 无显式端口默认 443
+  测试:
+    过滤: test_parse_url_https_default_port
+    层级: 单元
+  当 `parse_url("https://host/x")` 解析
+  那么 端口为 443；`https://host:80/x` 保持 80；`http://host/x` 仍为 80
+
+场景: 非 http(s) scheme 被拒
+  测试:
+    过滤: test_parse_url_rejects_other_schemes
+    层级: 单元
+  当 `parse_url("ftp://host/x")` 等解析
+  那么 报错命名仅支持的 scheme 族（only http:// and https://）
+
+场景: 脚本可发 POST 带 body 与 headers
+  测试:
+    过滤: test_shadow_http_post_with_body_and_headers
+    层级: 单元
+  当 Lua 侧 `shadow.http.post(url, body, {["X-Tag"]="t"})` 与
+    `shadow.http.request("PUT", url, body)` 调用
+  那么 单源收到对应 method/body/header（对齐 PRD §8.2 全参数承诺）
+
+场景: 脚本重名帧键被具名拒绝
+  测试:
+    过滤: test_shadow_http_forbidden_headers_rejected
+    层级: 单元
+  当 headers 表含 Host / Content-Length / Connection 任一键
+  那么 调用即报错点名该键（不落到线上冲突）

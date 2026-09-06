@@ -606,6 +606,9 @@ enabled = false
 # 任一脚本报错只警告并跳过该脚本，不影响会话；enabled = false 或目录不
 # 存在时零开销。注意：脚本是可执行内容，只在项目受信时生效（同 AGENTS.md
 # 的信任门控；不受信时会给出跳过警告与 SHADOW_TRUST_PROJECT=1 提示）。
+# 同一双闸还控制全局插件目录 ~/.shadow/lua/（操作者自己的目录，不受项目
+# 信任门控，脚本额外获得 shadow.process / shadow.http 特权模块）；项目与
+# 全局注册同名工具时项目脚本胜出并警告点名著覆盖的全局工具。
 # [lua]
 # enabled = true
 

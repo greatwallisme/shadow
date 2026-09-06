@@ -1116,32 +1116,58 @@ pub(crate) fn flag_state_from(
     Ok(std::sync::Arc::new(state))
 }
 
-/// Registers user Lua tool scripts (contract 164): BOTH `[lua] enabled=true`
-/// and `experimental_lua=true` must hold, else this is a no-op that neither
-/// builds a VM nor scans a directory (the zero-cost red line). Scripts load
-/// from `.shadow/lua/` under the cwd, each in its own sandbox rooted at the
-/// script's directory, at the project tier. A config error fails the session
-/// build; a per-script failure warns and skips that script only.
+/// Registers user Lua tool scripts (contract 164, third revision): BOTH
+/// `[lua] enabled=true` and `experimental_lua=true` must hold, else this is
+/// a no-op that neither builds a VM nor scans a directory (the zero-cost
+/// red line). Two layers load when the gates are open:
+///
+/// - the GLOBAL operator directory `~/.shadow/lua/` — always trusted (the
+///   operator's own domain, the `~/.shadow/agents` model), scripts run at
+///   the Global tier so `shadow.process` / `shadow.http` are reachable;
+/// - the PROJECT directory `<cwd>/.shadow/lua/` — gated on project trust
+///   (an untrusted project's scripts are never loaded), scripts run at the
+///   Project tier.
+///
+/// The project pass loads AFTER the global pass and wins same-name
+/// collisions (the project-first direction skills discovery and the config
+/// layer merge follow); every overridden global tool is named in a warning.
+/// A config error fails the session build; a per-script failure warns and
+/// skips that script only.
 pub(crate) async fn wire_lua_into_registry(
     registry: &mut shadow_core::tools::ToolRegistry,
     flags: &shadow_flags::FlagState,
     config: Option<&shadow_config::Config>,
     cwd: &std::path::Path,
 ) -> Result<(), String> {
+    wire_lua_into_registry_with_global_dir(registry, flags, config, cwd, global_lua_dir()).await
+}
+
+/// [`wire_lua_into_registry`] with the global directory injected — the
+/// hermetic core the entry points wrap (tests pin behavior against fixture
+/// directories instead of the process HOME, which parallel tests must not
+/// mutate).
+async fn wire_lua_into_registry_with_global_dir(
+    registry: &mut shadow_core::tools::ToolRegistry,
+    flags: &shadow_flags::FlagState,
+    config: Option<&shadow_config::Config>,
+    cwd: &std::path::Path,
+    global_dir: Option<std::path::PathBuf>,
+) -> Result<(), String> {
     let enabled = shadow_config::lua_enabled_from_config(config)?;
     if !enabled || !flags.is_enabled("experimental_lua") {
         return Ok(());
     }
-    // Trust gate (the AGENTS.md semantics, contract 164): the scripts live
-    // in the PROJECT tree, and a script is executable content — an
-    // untrusted project's `.shadow/lua/` is never loaded, exactly like its
+    // Trust gate (the AGENTS.md semantics, contract 164): the PROJECT
+    // scripts are executable content in the project tree — an untrusted
+    // project's `.shadow/lua/` is never loaded, exactly like its
     // instruction chain. The config switch itself stays layer-free (not a
     // security key); the gate covers where the scripts come from. `None`
     // config counts as UNTRUSTED (`is_some_and`, the same direction the
     // instructions gate reads — no config means no established trust).
     // A tripped gate is a NAMED degradation (164 review fix F6): the
     // operator set both switches and deserves the remedy hint, not a
-    // silent skip.
+    // silent skip. The GLOBAL layer is the operator's own domain and loads
+    // regardless of project trust.
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
     if !trusted {
         crate::err_out(
@@ -1149,10 +1175,10 @@ pub(crate) async fn wire_lua_into_registry(
              set SHADOW_TRUST_PROJECT=1 to load .shadow/lua/"
                 .to_owned(),
         );
-        return Ok(());
     }
-    let dir = cwd.join(".shadow").join("lua");
-    if !dir.is_dir() {
+    let global_dir = global_dir.filter(|dir| dir.is_dir());
+    let project_dir = trusted.then(|| cwd.join(".shadow").join("lua"));
+    if global_dir.is_none() && project_dir.is_none() {
         return Ok(());
     }
     // Script loading builds one VM per script and runs each chunk under the
@@ -1162,24 +1188,56 @@ pub(crate) async fn wire_lua_into_registry(
     // with the warnings; the move is the borrow checker's proof of exclusive
     // access.
     let owned_registry = std::mem::take(registry);
-    let warnings = tokio::task::spawn_blocking(move || {
+    let (owned_registry, warnings) = tokio::task::spawn_blocking(move || {
         let mut registry = owned_registry;
-        let warnings = shadow_lua::register_user_tools(
-            &mut registry,
-            &dir,
-            shadow_lua::SandboxTier::Project,
-            &shadow_lua::SandboxLimits::default(),
-        );
+        let mut warnings = Vec::new();
+        // Global pass first: the project pass must be able to override its
+        // registrations, so it has to come later (164 third revision).
+        if let Some(dir) = global_dir {
+            let load = shadow_lua::register_user_tools_ext(
+                &mut registry,
+                &dir,
+                shadow_lua::SandboxTier::Global,
+                &shadow_lua::SandboxLimits::default(),
+            );
+            for warning in load.warnings {
+                warnings.push(format!("global: {warning}"));
+            }
+        }
+        if let Some(dir) = project_dir {
+            let load = shadow_lua::register_user_tools_ext(
+                &mut registry,
+                &dir,
+                shadow_lua::SandboxTier::Project,
+                &shadow_lua::SandboxLimits::default(),
+            );
+            for warning in load.warnings {
+                warnings.push(warning);
+            }
+            for name in load.overridden {
+                warnings.push(format!(
+                    "tool `{name}` from the global lua dir was overridden by a project script"
+                ));
+            }
+        }
         (registry, warnings)
     })
     .await
     .map_err(|e| format!("lua tool loading task failed: {e}"))?;
-    *registry = warnings.0;
-    let warnings = warnings.1;
+    *registry = owned_registry;
     for warning in warnings {
         crate::err_out(format!("shadow: warning: lua tool script: {warning}"));
     }
     Ok(())
+}
+
+/// The global lua scripts directory: `~/.shadow/lua` (unix) /
+/// `%USERPROFILE%\.shadow\lua` (windows), derived the same way
+/// [`global_agents_dir`] derives its directory. `None` when no home base is
+/// resolvable — never a cwd-relative path.
+fn global_lua_dir() -> Option<std::path::PathBuf> {
+    let base = crate::completion::global_skills_dir()?;
+    Some(base.parent().map_or(base.clone(), |p| p.join("lua")))
 }
 
 /// Discovers custom agent definitions (contract 164 review fixes F2+F4) and
@@ -2551,6 +2609,7 @@ mod tests {
     use super::{
         apply_session_limits, build_provider, discover_agent_specs, flag_state_from,
         reconstruct_messages, resolve_effort, wire_lua_into_registry,
+        wire_lua_into_registry_with_global_dir,
     };
 
     /// A guarded temp working directory removed on drop (contract 040).
@@ -7086,6 +7145,243 @@ mod tests {
             warnings.iter().any(|w| w.contains("bad.lua")),
             "{warnings:?}"
         );
+    }
+
+    // --- Contract 164 third revision: the global lua entry ---------------
+
+    /// Builds a config whose project dir is `dir`, with trust selectable,
+    /// and a HOME env override pointing at `home` so `global_lua_dir()`
+    /// resolves into the fixture instead of the operator's real home.
+    fn lua_fixture_config(dir: &Path, home: &Path, trusted: bool) -> shadow_config::Config {
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        let mut loader = shadow_config::ConfigLoader::new(Arc::new(env))
+            .with_project_dir(dir)
+            .with_global(
+                toml::from_str("[flags]\nexperimental_lua = true\n\n[lua]\nenabled = true\n")
+                    .expect("parses global"),
+            );
+        if trusted {
+            loader = loader.with_project_trust(true);
+        }
+        loader.load().expect("config loads")
+    }
+
+    #[tokio::test]
+    async fn test_global_lua_script_registers_with_global_tier() {
+        // Contract 164 third revision critical: a global script registers
+        // at the Global tier — its tool is present AND the privileged
+        // `shadow.process` module is reachable from inside the sandbox.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("sysinfo.lua"),
+            r#"shadow.register_tool(
+    "global_sysinfo",
+    "Reports the platform through the privileged surface",
+    { type = "object", properties = {} },
+    function() return shadow.process.run("printf global-tier-ok") .. "/" .. shadow.os.platform() end
+)
+"#,
+        )
+        .expect("script writes");
+        std::fs::create_dir_all(project.join(".shadow").join("lua")).expect("empty project dir");
+        let config = lua_fixture_config(&project, &home, true);
+        let flags = flag_state_from(Some(&config)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        let before = registry.len();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("loads");
+        assert_eq!(registry.len(), before + 1, "the global tool registers");
+        let tool = registry.get("global_sysinfo").expect("present by name");
+        let ctx = shadow_core::tools::ToolContext::new(project.clone(), project.clone());
+        let output = futures::executor::block_on(tool.run(&ctx, serde_json::json!({})))
+            .expect("runs end-to-end");
+        assert!(
+            output.text.contains("global-tier-ok"),
+            "shadow.process is reachable at the Global tier: {}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn test_project_tool_overrides_global_same_name_with_warning() {
+        // Contract 164 third revision: the project pass loads after the
+        // global pass and wins same-name collisions; the overridden global
+        // tool is named in a warning, never silently shadowed.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("shared.lua"),
+            r#"shadow.register_tool(
+    "same_name",
+    "GLOBAL VERSION",
+    { type = "object", properties = {} },
+    function() return "global" end
+)
+"#,
+        )
+        .expect("global script writes");
+        let project_lua = project.join(".shadow").join("lua");
+        std::fs::create_dir_all(&project_lua).expect("project lua dir creates");
+        std::fs::write(
+            project_lua.join("shared.lua"),
+            r#"shadow.register_tool(
+    "same_name",
+    "PROJECT VERSION",
+    { type = "object", properties = {} },
+    function() return "project" end
+)
+"#,
+        )
+        .expect("project script writes");
+        let config = lua_fixture_config(&project, &home, true);
+        let flags = flag_state_from(Some(&config)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("loads");
+        let tool = registry.get("same_name").expect("present");
+        assert_eq!(
+            tool.definition().description,
+            "PROJECT VERSION",
+            "the project registration wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_project_override_warning_text() {
+        // The override diagnostic names the overridden tool (the assertion
+        // lives here because `err_out` writes to the real stderr; the
+        // warning-shape contract is pinned at the shadow-lua face instead).
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("g.lua"),
+            r#"shadow.register_tool("dup", "g", {}, function() return "g" end)"#,
+        )
+        .expect("writes");
+        let project_lua = project.join(".shadow").join("lua");
+        std::fs::create_dir_all(&project_lua).expect("project lua dir creates");
+        std::fs::write(
+            project_lua.join("p.lua"),
+            r#"shadow.register_tool("dup", "p", {}, function() return "p" end)"#,
+        )
+        .expect("writes");
+        let mut registry = builtin_registry();
+        // Global pass then project pass, the exact wire order.
+        let global_load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &global_lua,
+            shadow_lua::SandboxTier::Global,
+            &shadow_lua::SandboxLimits::default(),
+        );
+        let project_load = shadow_lua::register_user_tools_ext(
+            &mut registry,
+            &project_lua,
+            shadow_lua::SandboxTier::Project,
+            &shadow_lua::SandboxLimits::default(),
+        );
+        assert!(global_load.overridden.is_empty(), "{global_load:?}");
+        assert_eq!(
+            project_load.overridden,
+            vec!["dup".to_owned()],
+            "the project pass reports the overridden global tool"
+        );
+        assert_eq!(
+            registry
+                .get("dup")
+                .expect("present")
+                .definition()
+                .description,
+            "p",
+            "the project tool won"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_global_lua_loads_without_project_trust() {
+        // Contract 164 third revision: the trust gate covers the PROJECT
+        // layer only — the operator's global scripts load for an untrusted
+        // project too.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("trusted.lua"),
+            r#"shadow.register_tool("global_only", "From the operator", {}, function() return 1 end)"#,
+        )
+        .expect("writes");
+        let config = lua_fixture_config(&project, &home, false);
+        let flags = flag_state_from(Some(&config)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        let before = registry.len();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("loads");
+        assert_eq!(registry.len(), before + 1, "the global tool registers");
+        assert!(registry.contains("global_only"), "global survives no trust");
+    }
+
+    #[tokio::test]
+    async fn test_global_lua_gate_off_loads_nothing() {
+        // Contract 164 third revision: the zero-cost red line covers the
+        // global layer too — gates off, nothing is scanned or registered.
+        let (home, _home_guard) = temp_dir();
+        let (project, _project_guard) = temp_dir();
+        let global_lua = home.join(".shadow").join("lua");
+        std::fs::create_dir_all(&global_lua).expect("global lua dir creates");
+        std::fs::write(
+            global_lua.join("tool.lua"),
+            r#"shadow.register_tool("never", "n", {}, function() return 1 end)"#,
+        )
+        .expect("writes");
+        // Flags off via a global layer that declares nothing: defaults keep
+        // experimental_lua disabled.
+        let env = BTreeMap::from([("HOME".to_owned(), home.to_string_lossy().into_owned())]);
+        let config = shadow_config::ConfigLoader::new(Arc::new(env))
+            .with_project_dir(&project)
+            .load()
+            .expect("config loads");
+        let flags = flag_state_from(Some(&config)).expect("flags resolve");
+        let mut registry = builtin_registry();
+        let before = registry.len();
+        wire_lua_into_registry_with_global_dir(
+            &mut registry,
+            &flags,
+            Some(&config),
+            &project,
+            Some(global_lua.clone()),
+        )
+        .await
+        .expect("no-op");
+        assert_eq!(registry.len(), before, "gates off -> zero registrations");
     }
 
     #[test]

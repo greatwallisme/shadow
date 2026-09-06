@@ -52,6 +52,17 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   register_lua_tools 注入（077 extension 守卫天然拒绝内建撞名并留痕）；
   脚本语法/注册错误逐条启动警告并跳过该脚本，不阻断会话；任一双条件不
   满足时不构建解释器不扫目录（零开销红线）
+- [164 第三轮修订] 全局 lua 入口（015 Global tier 生产接线）：全局目录
+  `~/.shadow/lua/`（HOME/USERPROFILE 派生，与 global_skills_dir 同形）与
+  项目目录同受 [lua] enabled + [flags] experimental_lua 双闸；全局层不受
+  项目信任门控（操作者自控目录，与 ~/.shadow/agents/、~/.shadow/skills/
+  同一信任模型）；全局脚本以 SandboxTier::Global 装载（获得 shadow.process
+  / shadow.http 特权模块，016 定案面），项目脚本维持 Project tier；
+  装载次序=先全局后项目，跨层同名工具时项目脚本胜出——后注册者覆盖先注
+  册者（与 skills 发现序/MCP 层合并的项目优先同向），被覆盖的全局工具以
+  具名警告留痕（`overridden by a project script`），内建撞名仍由 077 守
+  卫拒绝；全局层与项目层各自逐脚本独立容错（警告点名文件路径）
+<!-- lint-ack: decision-coverage — 全局入口三场景（全局工具可达/项目覆盖全局留痕/全局层不测项目信任）即本决策验证 -->
 - [164 评审修订] 信任门具名拒绝：不受信项目双闸全开时门拒绝以 stderr 警
   告呈现并提示 SHADOW_TRUST_PROJECT=1——门拒绝从不静默（F6）；信任读法用
   is_some_and（None config = 未建立信任，与指令链同向，F11）
@@ -93,6 +104,7 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
 
 ### 允许修改
 - crates/shadow-cli/src/run.rs
+- crates/shadow-cli/src/completion.rs
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/rpc.rs
 - crates/shadow-cli/src/serve.rs
@@ -239,6 +251,41 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   当 装载声明了 hook 与 command、且装载期产生 terminal 写出的脚本
   那么 register_user_tools 注册被存即弃但诊断点名数量；terminal 文本进
     诊断不进 stdout（装载工作经阻塞池执行，不钉 runtime worker）
+
+### Rule: global-lua-entry — 全局 lua 入口（第三轮修订）
+
+场景: 全局脚本以 Global tier 注册且特权模块可达（critical）
+  标签: critical
+  测试:
+    过滤: test_global_lua_script_registers_with_global_tier
+    层级: 集成
+  假设 HOME 下 .shadow/lua/ 含注册工具的合法脚本、双闸全开
+  当 组装注册表（项目目录为空目录）
+  那么 全局脚本工具以声明名注册在案且 shadow.process 在场（Global tier
+    特权面可达）
+
+场景: 项目脚本覆盖全局同名工具并留痕
+  测试:
+    过滤: test_project_tool_overrides_global_same_name_with_warning
+    层级: 集成
+  假设 全局与项目脚本注册同名工具
+  当 双闸全开且项目受信组装注册表
+  那么 项目版本胜出（描述为项目侧声明）、stderr 警告点名全局被覆盖
+
+场景: 全局层装载不受项目信任门控
+  测试:
+    过滤: test_global_lua_loads_without_project_trust
+    层级: 集成
+  假设 全局目录含合法脚本、双闸全开、项目不受信
+  当 组装注册表
+  那么 全局脚本工具照常注册（信任门只作用于项目层）
+
+场景: 全局层零开销红线与项目层同构
+  测试:
+    过滤: test_global_lua_gate_off_loads_nothing
+    层级: 集成
+  当 双闸任一关闭时组装注册表
+  那么 全局目录零扫描零注册（与项目层同一零开销红线）
 
 ### Rule: closure-guards — 暗坑排除守卫
 

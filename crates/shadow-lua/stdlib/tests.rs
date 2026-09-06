@@ -503,3 +503,93 @@ fn test_run_with_timeout_huge_value_no_panic() {
     );
     drop(guard);
 }
+
+#[test]
+fn test_shadow_http_post_with_body_and_headers() {
+    // The client keeps the socket open for the response, so the server
+    // cannot read to EOF: locate the CRLFCRLF head terminator to know where
+    // the Content-Length body starts.
+    fn find_head_end(raw: &[u8]) -> Option<usize> {
+        raw.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+    // Contract 081 third revision: the Lua bridge exposes the full
+    // method/header/body surface of the single source — a local echo server
+    // proves the POST body and custom header actually reach the wire.
+    use std::io::{Read as _, Write as _};
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener binds");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accepts");
+        // The client keeps the socket open for the response, so the server
+        // cannot read to EOF. Read the head first, then exactly
+        // Content-Length body bytes.
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let head_end = loop {
+            let read = sock.read(&mut buf).expect("reads");
+            request.extend_from_slice(&buf[..read]);
+            if let Some(pos) = find_head_end(&request) {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+        let content_length = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while request.len() < head_end + content_length {
+            let read = sock.read(&mut buf).expect("reads");
+            request.extend_from_slice(&buf[..read]);
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let has_tag = request.contains("X-Tag: probe");
+        let has_body = request.contains("payload");
+        let is_post = request.starts_with("POST ");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            if is_post && has_tag && has_body {
+                "ok"
+            } else {
+                "no"
+            }
+        );
+        sock.write_all(response.as_bytes()).expect("writes");
+        // The response carries Content-Length, so the client stops reading
+        // before any reset can race it.
+    });
+    let script = format!(
+        r#"return shadow.http.post("http://127.0.0.1:{}/x", "payload", {{["X-Tag"]="probe"}})"#,
+        addr.port()
+    );
+    let value = sandbox.eval(&script).expect("post round trip succeeds");
+    assert!(
+        matches!(&value, mlua::Value::String(v) if v.to_string_lossy() == "ok"),
+        "the server saw POST + body + header: {value:?}"
+    );
+    server.join().expect("server joins");
+}
+
+#[test]
+fn test_shadow_http_forbidden_headers_rejected() {
+    // Contract 081 third revision: Host / Content-Length / Connection are
+    // derived by the single source; a script repeating them is named and
+    // rejected before any bytes hit the wire.
+    let (sandbox, _guard) = sandbox(SandboxTier::Global);
+    for key in ["Host", "Content-Length", "Connection"] {
+        let script =
+            format!(r#"return shadow.http.post("http://127.0.0.1:1/x", nil, {{["{key}"]="x"}})"#);
+        let error = sandbox
+            .eval(&script)
+            .expect_err("the framed header key is rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(key),
+            "the error names the offending key `{key}`: {message}"
+        );
+    }
+}

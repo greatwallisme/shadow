@@ -331,11 +331,12 @@ fn test_parse_url_single_source_family() {
         error.contains("invalid port"),
         "names the malformed port: {error}"
     );
-    // Non-http scheme family.
-    let error = shadow_protocol::http::parse_url("https://host/x")
-        .expect_err("only http:// is supported by the single source");
+    // Unsupported scheme family (contract 081 revision): https is now a
+    // VALID single-source scheme, so the rejected family is everything else.
+    let error = shadow_protocol::http::parse_url("ftp://host/x")
+        .expect_err("only http(s):// is supported by the single source");
     assert!(
-        error.contains("only http://"),
+        error.contains("only http:// and https://"),
         "names the scheme family: {error}"
     );
 }

@@ -569,10 +569,28 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<ToolOutput, ToolError>>;
 }
 
+/// The outcome of [`ToolRegistry::register_extension_replacing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionRegisterOutcome {
+    /// The tool registered into a free slot.
+    Registered,
+    /// The tool took over a slot an earlier extension registration held; the
+    /// payload names the replaced tool.
+    Replaced(String),
+    /// The name is owned by a built-in and the registration was refused
+    /// (077); the payload names the incumbent.
+    RefusedByBuiltIn(String),
+}
+
 /// A registry of tools with a fixed insertion order (contract 006 §7.1).
 #[derive(Debug, Default)]
 pub struct ToolRegistry {
     tools: indexmap::IndexMap<String, Arc<dyn Tool>>,
+    /// Names registered through the extension channel (077). Built-in
+    /// registration never touches this set, so the replace-capable
+    /// extension path can tell an extension slot it may take over from a
+    /// built-in it must refuse.
+    extension_names: std::collections::BTreeSet<String>,
 }
 
 impl ToolRegistry {
@@ -600,8 +618,38 @@ impl ToolRegistry {
         if self.tools.contains_key(&name) {
             return Some(name);
         }
+        self.extension_names.insert(name.clone());
         self.tools.insert(name, tool);
         None
+    }
+
+    /// Registers an extension tool, replacing an earlier extension
+    /// registration of the same name (contract 164 third revision: the
+    /// project lua layer loads after the global layer and wins same-name
+    /// collisions, the same project-first direction the skills discovery
+    /// order and the config layer merge follow).
+    ///
+    /// The 077 rule this preserves: a BUILT-IN is still untouchable — a name
+    /// owned by `register` is refused exactly like
+    /// [`Self::register_extension`], so no plugin tier can hijack an
+    /// incumbent built-in.
+    pub fn register_extension_replacing(
+        &mut self,
+        tool: Arc<dyn Tool>,
+    ) -> ExtensionRegisterOutcome {
+        let name = tool.definition().name.clone();
+        if self.tools.contains_key(&name) && !self.extension_names.contains(&name) {
+            // The slot belongs to a built-in: refused, same as 077.
+            return ExtensionRegisterOutcome::RefusedByBuiltIn(name);
+        }
+        let replaced = self.extension_names.contains(&name);
+        self.extension_names.insert(name.clone());
+        self.tools.insert(name.clone(), tool);
+        if replaced {
+            ExtensionRegisterOutcome::Replaced(name)
+        } else {
+            ExtensionRegisterOutcome::Registered
+        }
     }
 
     /// Looks up a tool by name.

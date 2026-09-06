@@ -19,7 +19,9 @@ pub use register::{
     RegisteredCommand, RegisteredHook, RegisteredTool, RegistrationSummary, Registrations,
 };
 pub use sandbox::{LuaSandbox, SandboxError, SandboxLimits, SandboxTier, TerminalSink};
-pub use tool::{LuaTool, register_lua_tools, register_user_tools};
+pub use tool::{
+    LuaTool, UserToolsLoad, register_lua_tools, register_user_tools, register_user_tools_ext,
+};
 
 /// True when this build links the vendored Lua 5.4 sources (contract 015).
 ///

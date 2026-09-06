@@ -137,8 +137,37 @@ pub fn register_user_tools(
     tier: SandboxTier,
     limits: &SandboxLimits,
 ) -> Vec<String> {
+    register_user_tools_ext(registry, dir, tier, limits).warnings
+}
+
+/// The extended loader result: diagnostics plus the names this directory's
+/// scripts REPLACED in the registry (contract 164 third revision — the
+/// project layer loads after the global layer and wins same-name collisions,
+/// so the caller can name the overridden global tool in a warning instead of
+/// letting a silent shadowing hide it).
+#[derive(Debug, Default)]
+pub struct UserToolsLoad {
+    /// Per-script diagnostics (empty when every script loaded cleanly).
+    pub warnings: Vec<String>,
+    /// Tool names whose earlier registration was replaced by this
+    /// directory's scripts.
+    pub overridden: Vec<String>,
+}
+
+/// [`register_user_tools`] with override reporting: same load semantics, but
+/// tools register through the replace-capable extension path so a
+/// later-loading layer takes over a same-name tool an earlier layer
+/// registered (built-ins stay untouchable — a name owned by `register` is
+/// still skipped and named).
+pub fn register_user_tools_ext(
+    registry: &mut ToolRegistry,
+    dir: &std::path::Path,
+    tier: SandboxTier,
+    limits: &SandboxLimits,
+) -> UserToolsLoad {
+    let mut load = UserToolsLoad::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return load;
     };
     let mut scripts = entries
         .filter_map(Result::ok)
@@ -146,7 +175,7 @@ pub fn register_user_tools(
         .filter(|path| path.extension().is_some_and(|e| e == "lua"))
         .collect::<Vec<_>>();
     scripts.sort();
-    let mut warnings = Vec::new();
+    let warnings = &mut load.warnings;
     for script in scripts {
         let root = script.parent().map_or_else(
             || std::path::PathBuf::from("."),
@@ -207,13 +236,29 @@ pub fn register_user_tools(
             ));
             continue;
         }
-        let skipped = register_lua_tools(registry, &Arc::new(sandbox), tools);
-        for name in skipped {
-            warnings.push(format!(
-                "{}: tool `{name}` not registered (a built-in tool owns that name)",
-                script.display()
-            ));
+        let sandbox = Arc::new(sandbox);
+        for tool in tools {
+            let name = tool.name.clone();
+            let outcome = registry
+                .register_extension_replacing(Arc::new(LuaTool::new(Arc::clone(&sandbox), tool)));
+            match outcome {
+                shadow_core::tools::ExtensionRegisterOutcome::Registered => {}
+                // The name belonged to an earlier extension registration
+                // (the global layer, for the project pass): replaced, and
+                // the override is reported, never a silent shadowing.
+                shadow_core::tools::ExtensionRegisterOutcome::Replaced(owned) => {
+                    load.overridden.push(owned);
+                }
+                // A built-in owns the name: refused and named (077).
+                shadow_core::tools::ExtensionRegisterOutcome::RefusedByBuiltIn(owned) => {
+                    warnings.push(format!(
+                        "{}: tool `{name}` not registered (a built-in tool owns that name)",
+                        script.display()
+                    ));
+                    let _ = owned;
+                }
+            }
         }
     }
-    warnings
+    load
 }

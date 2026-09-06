@@ -18,6 +18,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
+# Pure-Rust TLS for the https branch of the single-source HTTP client
+# (contract 081 revision): rustls with the ring backend — no system OpenSSL,
+# no new crypto stack beyond what reqwest already pulls into the workspace.
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
 
 [lints]
 workspace = true
