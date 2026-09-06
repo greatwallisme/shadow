@@ -38,8 +38,9 @@ pub struct McpServerReport {
 
 impl McpServerReport {
     /// Derives the transport label from a wiring declaration: the same
-    /// `argv`-vs-`url` split (and the same `sse://` scheme judgment) the
-    /// dial itself uses, so the label can never disagree with the wire.
+    /// `argv`-vs-`url` split (and the same SSE scheme judgment, plaintext and
+    /// TLS dialects alike) the dial itself uses, so the label can never
+    /// disagree with the wire.
     #[must_use]
     pub fn transport_label(server: &McpWiringServer) -> &'static str {
         if server.argv.is_some() {
@@ -47,7 +48,7 @@ impl McpServerReport {
         } else if server
             .url
             .as_deref()
-            .is_some_and(|url| url.starts_with("sse://"))
+            .is_some_and(|url| url.starts_with("sse://") || url.starts_with("sse+tls://"))
         {
             "sse"
         } else {
@@ -193,20 +194,22 @@ impl McpWiringServer {
                 .url
                 .as_deref()
                 .ok_or_else(|| format!("mcp server `{}` declares no url", self.name))?;
-            let kind = if url.starts_with("sse://") {
+            let kind = if url.starts_with("sse://") || url.starts_with("sse+tls://") {
                 TransportKind::Sse
             } else {
                 TransportKind::StreamableHttp
             };
-            // An `sse://` scheme is the shadow config dialect for the SSE
-            // transport; the wire endpoint itself speaks http(s), so the
-            // scheme is rewritten for the transport dial. `sse://` implies
-            // plaintext the same way the wire scheme does — an `sse://host`
-            // endpoint stays `http://host` so the operator's port-scheme
-            // pairing survives the dialect rewrite; TLS endpoints are
-            // declared `https://` (streamable HTTP) or
-            // `sse://host:<tls-port>` per the operator's endpoint docs.
-            let url = url.replacen("sse://", "http://", 1);
+            // An `sse://` / `sse+tls://` scheme is the shadow config dialect
+            // for the SSE transport; the wire endpoint itself speaks
+            // http(s), so the scheme is rewritten for the transport dial.
+            // The dialect keeps the operator's port-scheme pairing: the
+            // plaintext form rewrites to `http://`, the TLS form to
+            // `https://` (never downgraded) — TLS for the SSE transport is
+            // reachable ONLY through `sse+tls://` (081 fifth revision; an
+            // explicit `https://` declares streamable HTTP, not SSE).
+            let url = url
+                .replacen("sse+tls://", "https://", 1)
+                .replacen("sse://", "http://", 1);
             McpServerConfig::http(self.name.clone(), kind, url)
         };
         let config = if self.trusted {

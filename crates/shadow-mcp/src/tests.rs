@@ -77,8 +77,9 @@ async fn test_sse_head_bounded() {
         .write_all(b"GET /sse HTTP/1.1\r\nHost: t\r\n\r\n")
         .await
         .expect("writes GET");
-    let mut reader: tokio::io::BufReader<Box<dyn crate::transport::SseIo>> =
-        tokio::io::BufReader::new(Box::new(stream));
+    // The alias is generic over the buffered stream: a plain TcpStream rides
+    // the same framing as the production SseFace (plaintext face).
+    let mut reader = tokio::io::BufReader::new(stream);
     let error = crate::transport::read_endpoint_event_for_test(&mut reader, "bounded")
         .await
         .expect_err("the endless head trips the cap");
@@ -435,4 +436,63 @@ fn test_response_frames_body_mode_family() {
             "body shape `{name}` resolves to its frame family"
         );
     }
+}
+
+#[tokio::test]
+async fn test_sse_transport_https_round_trip_tls() {
+    // Contract 081 fifth revision critical: the FULL https happy path — a
+    // local TLS loopback server (the pinned self-signed certificate, served
+    // via the test-only root injected through `SseTransport::tls_config`)
+    // hands out the SSE endpoint event and the transport reads it through
+    // the DECRYPTED stream, then resolves the message URL to https. The
+    // plaintext-listener negative case stays in the integration suite
+    // (`test_sse_transport_https_connect_tls`).
+    use crate::transport::SseTransport;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let cert =
+        CertificateDer::from(include_bytes!("../tests/fixtures/test-self-signed.der").to_vec());
+    let key = PrivateKeyDer::Pkcs8(
+        include_bytes!("../tests/fixtures/test-self-signed-key.der")
+            .to_vec()
+            .into(),
+    );
+    let server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server config builds");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accepts");
+        let mut tls = acceptor.accept(sock).await.expect("tls handshake");
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut buf).await.expect("reads GET head");
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /msg\n\n",
+        )
+        .await
+        .expect("writes SSE response over TLS");
+        tls.flush().await.expect("flushes TLS stream");
+    });
+    let transport = SseTransport::connect(
+        "probe",
+        &format!("https://127.0.0.1:{}/sse", addr.port()),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect("TLS SSE connect succeeds against the TLS loopback");
+    assert_eq!(
+        transport.message_url(),
+        format!("https://127.0.0.1:{}/msg", addr.port()),
+        "the endpoint resolves to https following the base scheme"
+    );
+    server.await.expect("server joins");
 }

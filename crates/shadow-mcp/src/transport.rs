@@ -8,8 +8,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    ReadBuf,
 };
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -375,38 +379,78 @@ impl JsonRpcTransport for HttpTransport {
     }
 }
 
-/// Either face an SSE connection may take (contract 081 fourth revision):
-/// the plaintext TCP stream, or the same socket wrapped in tokio-rustls when
-/// the endpoint is https. Both halves are object-safe so the connect path,
-/// the reader loop and the reconnect path share one stream type.
-pub type SseFace = Box<dyn SseIo>;
+/// Either face an SSE connection may take (contract 081 fifth revision): the
+/// plaintext TCP stream, or the same socket wrapped in tokio-rustls when the
+/// endpoint is https. An enum keeps the connect path, the reader loop and the
+/// reconnect path on one stream type without widening the public API with a
+/// trait alias or paying a virtual dispatch on every framed read. The TLS
+/// session is boxed so the two faces stay within one word of each other in
+/// size (plain socket vs multi-field TLS session); it is per-connection, so
+/// the single allocation is noise.
+enum SseFace {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
 
-/// The duplex boundary `SseFace` erases: plain sockets and TLS sessions both
-/// implement tokio's `AsyncRead` + `AsyncWrite` + `Unpin`.
-pub trait SseIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl SseIo for TcpStream {}
-impl SseIo for tokio_rustls::client::TlsStream<TcpStream> {}
+impl AsyncRead for SseFace {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(session) => Pin::new(session).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for SseFace {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(session) => Pin::new(session).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(session) => Pin::new(session).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(session) => Pin::new(session).poll_shutdown(cx),
+        }
+    }
+}
 
 /// Wraps a connected socket in a TLS session when the endpoint is https —
 /// the handshake MUST complete before the GET is written, closing the
 /// plaintext-dial-into-443 failure mode the review surfaced. Plaintext
-/// sockets pass through untouched.
+/// sockets pass through untouched. The trust face rides the passed
+/// `ClientConfig`: production builds it from the `shadow-protocol::http`
+/// single source, the TLS round-trip test injects its loopback root — the
+/// SSE dial itself never owns a second trust face (081 fifth revision).
 async fn sse_tls_face(
     server: &str,
     base_url: &str,
     sock: TcpStream,
     https: bool,
     host: &str,
+    config: Arc<rustls::ClientConfig>,
 ) -> Result<SseFace, McpError> {
     if !https {
-        return Ok(Box::new(sock));
+        return Ok(SseFace::Plain(sock));
     }
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let connector = tokio_rustls::TlsConnector::from(config);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
         McpError::Transport {
             server: server.to_owned(),
@@ -420,7 +464,7 @@ async fn sse_tls_face(
             server: server.to_owned(),
             message: format!("{base_url}: tls handshake failed: {e}"),
         })?;
-    Ok(Box::new(tls))
+    Ok(SseFace::Tls(Box::new(tls)))
 }
 
 /// `SSE` transport: GET establishes a response stream, POST sends requests.
@@ -434,6 +478,15 @@ pub struct SseTransport {
 }
 
 impl SseTransport {
+    /// The resolved POST endpoint — the endpoint event resolved against the
+    /// base scheme and authority. Test-visible via `#[doc(hidden)]`; the
+    /// https resolution it pins is contract-081 fifth-revision behavior.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn message_url(&self) -> &str {
+        &self.message_url
+    }
+
     /// Connects to `base_url` (bounded by `timeout`), discovering the message
     /// endpoint from the initial SSE `endpoint` event, and spawns a background
     /// reader for the response stream.
@@ -470,15 +523,22 @@ impl SseTransport {
         // Contract 081 fourth revision: an https endpoint gets a TLS
         // handshake BEFORE the GET is written — the plaintext-dial-into-443
         // failure mode the review surfaced is closed at the only site that
-        // assumed every URL was plaintext.
-        let https = base_url.starts_with("https://");
+        // assumed every URL was plaintext. The scheme verdict comes from the
+        // protocol single source (`is_https_url`), not a local prefix sniff.
+        let https = shadow_protocol::http::is_https_url(base_url).map_err(|message| {
+            McpError::Transport {
+                server: server.to_owned(),
+                message: format!("{base_url}: {message}"),
+            }
+        })?;
         let stream = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| McpError::Transport {
                 server: server.to_owned(),
                 message: format!("{base_url}: connect failed: {e}"),
             })?;
-        let mut face = sse_tls_face(server, base_url, stream, https, &host).await?;
+        let mut face =
+            sse_tls_face(server, base_url, stream, https, &host, Self::tls_config()).await?;
         // The Host header carries the authority verbatim — explicit port and
         // IPv6 brackets included (RFC 9110 §7.2, the same discipline as the
         // protocol single source): dropping a non-default port breaks strict
@@ -497,7 +557,7 @@ impl SseTransport {
             message: format!("{base_url}: flush failed: {e}"),
         })?;
         let mut reader = BufReader::new(face);
-        let endpoint_path = read_endpoint_event(&mut reader, server)
+        let endpoint_path = read_endpoint_event_generic(&mut reader, server)
             .await
             .map_err(|message| McpError::Transport {
                 server: server.to_owned(),
@@ -507,19 +567,21 @@ impl SseTransport {
         // authority verbatim (port and IPv6 brackets kept), never a bare
         // host:port recombination that mangles `[::1]:8080` into `::1:8080`.
         // The endpoint scheme follows the BASE url's scheme: a relative
-        // endpoint on an https session resolves to https.
-        let message_url =
-            if endpoint_path.starts_with("http://") || endpoint_path.starts_with("https://") {
+        // endpoint on an https session resolves to https. The absolute-endpoint
+        // verdict is the protocol single source's scheme predicate, not a
+        // third local prefix list.
+        let absolute = shadow_protocol::http::is_https_url(&endpoint_path).is_ok();
+        let message_url = if absolute {
+            endpoint_path
+        } else {
+            let endpoint = if endpoint_path.starts_with('/') {
                 endpoint_path
             } else {
-                let endpoint = if endpoint_path.starts_with('/') {
-                    endpoint_path
-                } else {
-                    format!("/{endpoint_path}")
-                };
-                let scheme = if https { "https" } else { "http" };
-                format!("{scheme}://{authority}{endpoint}")
+                format!("/{endpoint_path}")
             };
+            let scheme = if https { "https" } else { "http" };
+            format!("{scheme}://{authority}{endpoint}")
+        };
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(read_sse_loop(reader, tx));
         Ok(Self {
@@ -795,18 +857,24 @@ pub(crate) fn response_frames_for_test(body: &str) -> Vec<String> {
     response_frames(body)
 }
 
-/// Test-visible alias for [`read_endpoint_event`] (the framing reader is
-/// generic over the stream face, contract 081 fourth revision).
-pub async fn read_endpoint_event_for_test(
-    reader: &mut BufReader<Box<dyn SseIo>>,
+/// Test-visible alias for [`read_endpoint_event`] (contract 081 fourth
+/// revision). Generic over the buffered stream, mirroring the internal
+/// reader: the same framing serves the plaintext and TLS faces (integration
+/// tests exercise it over a plain `TcpStream`), while `SseFace` itself stays
+/// crate-private.
+#[doc(hidden)]
+pub async fn read_endpoint_event_for_test<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     server: &str,
 ) -> Result<String, String> {
-    read_endpoint_event(reader, server).await
+    read_endpoint_event_generic(reader, server).await
 }
 
-/// Reads the initial SSE `endpoint` event and returns the message path.
-async fn read_endpoint_event(
-    reader: &mut BufReader<Box<dyn SseIo>>,
+/// Reads the initial SSE `endpoint` event and returns the message path —
+/// generic over the buffered stream so the plaintext and TLS faces share one
+/// implementation.
+async fn read_endpoint_event_generic<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     server: &str,
 ) -> Result<String, String> {
     // Consume the HTTP response head first. A server that closes the socket
@@ -908,7 +976,7 @@ async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
 /// spec) and forward responses; a structured JSON-RPC error keeps its code so
 /// the caller classifies it as a protocol error, not a transport failure.
 async fn read_sse_loop(
-    mut reader: BufReader<Box<dyn SseIo>>,
+    mut reader: BufReader<SseFace>,
     tx: mpsc::Sender<(u64, Result<Value, McpError>)>,
 ) {
     let mut data_lines: Vec<String> = Vec::new();
@@ -1027,4 +1095,40 @@ pub fn initialize_params() -> Value {
         "capabilities": {},
         "clientInfo": { "name": "shadow", "version": env!("CARGO_PKG_VERSION") }
     })
+}
+
+// The SSE TLS trust face lives after the test-guard split point on purpose:
+// both arms below are seam code, and placing them before the first
+// `#[cfg(test)]` would truncate the structural guards' production-source
+// view (see test_transport_url_parsing_single_source).
+impl SseTransport {
+    /// The client trust face for the SSE TLS dial: the `shadow-protocol::http`
+    /// single source (webpki-roots, OnceLock-amortized). Production callers
+    /// always take the single source — the SSE dial never owns a second
+    /// `ClientConfig` (contract 081 fifth revision).
+    #[cfg(not(test))]
+    fn tls_config() -> Arc<rustls::ClientConfig> {
+        Arc::clone(shadow_protocol::http::tls_client_config())
+    }
+
+    /// Test-only trust face: a root store holding the pinned self-signed
+    /// loopback certificate, so the full https happy path is proven end to
+    /// end without widening the production API.
+    #[cfg(test)]
+    fn tls_config() -> Arc<rustls::ClientConfig> {
+        static TEST_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        Arc::clone(TEST_CONFIG.get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            let cert = rustls::pki_types::CertificateDer::from(
+                include_bytes!("../tests/fixtures/test-self-signed.der").to_vec(),
+            );
+            roots.add(cert).expect("the pinned test certificate parses");
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        }))
+    }
 }

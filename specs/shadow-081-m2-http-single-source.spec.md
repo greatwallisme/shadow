@@ -52,6 +52,24 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   测试内新增守卫测试 `test_single_http_client_source`——扫描三消费方源文件，
   断言不含 `read_to_end` + `split_once("\r\n\r\n")` 的手写 HTTP 解析组合（对齐 041
   fnv1a 守卫与 077 注册守卫的写法；守卫扫描源文件、不扫字面量注释）。
+- [081 第五轮修订] 评审 11 findings 处置（五项决策，均有场景绑定）：
+  **信任面单源**——第四轮的 `sse_tls_face` 每次连接自建 `RootCertStore`+
+  `ClientConfig`（每连接重付 ~200 CA 解码 CPU 税，且与 protocol 的 OnceLock 摊销
+  单源漂移成两条信任面）→ `tls_client_config()` 升 pub 共享 `Arc<ClientConfig>`
+  （场景 `test_tls_trust_face_single_source` 守卫 + `test_sse_transport_https_round_trip_tls`）；
+  **scheme 判定单源**——第四轮在 mcp 侧两处本地 `starts_with("https://")` 嗅探
+  （违 087 单源纪律）→ protocol 新导出 `is_https_url`（场景
+  `test_transport_url_parsing_single_source` 家族延伸）；**配置可达性**——第四轮
+  TLS 分支在生产配置面不可达（`sse://` 一律改写 `http://`，wiring 注释还向运维
+  承诺不存在的 `sse://host:<tls-port>` TLS 语义）→ 新增 `sse+tls://` 方言
+  （`sse://host:<tls-port>` 的误导注释废除），config 白名单同步（场景
+  `test_sse_scheme_rewrite_keeps_https_explicit`）；**正向验收**——第四轮 spec
+  场景按字面不可实现（自签 CA 注入所需能力不存在，实际只有负向测试）→ 测试专用
+  自签证书 fixture + cfg(test) 根注入 seam + 全链路正向单测（场景
+  `test_sse_transport_https_round_trip_tls`）；**面收敛**——`Box<dyn SseIo>`
+  trait 型擦除（公共 API 扩面 + 每读虚分发）→ crate 私有 `SseFace` 枚举 +
+  framing 泛型化，`read_endpoint_event_for_test` 泛型签名回归 cfg-test-别名家族
+  纪律（场景 `test_sse_reader_accepts_plain_and_tls_streams`）。
 - 既有行为零变化（`test_hook_http_kind_label` / `test_streamable_http_connect` /
   `test_all_stdlib_modules_available`）：hooks、mcp、lua stdlib 三面既有测试不回归。
 
@@ -76,9 +94,16 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
 - crates/shadow-hooks/src/http.rs（request 改走单源）
 - crates/shadow-lua/stdlib/http.rs（改走单源，超时参数化；[第三轮修订] + get/post/request
   Lua 绑定与 headers 归一）
-- crates/shadow-mcp/src/tests.rs（[第三轮修订] parse_url 断言面随 scheme 族更新）
+- crates/shadow-mcp/src/tests.rs（[第三轮修订] parse_url 断言面随 scheme 族更新；
+  [第五轮修订] + SSE over TLS 全链路正向单测）
 - crates/shadow-mcp/Cargo.toml（[第四轮修订] + tokio-rustls 依赖——SSE 异步传输的
   TLS 拨号必需，与 protocol 单源同 rustls 栈，非新加密组件）
+- crates/shadow-mcp/tests/fixtures/（[第五轮修订] + 测试专用自签证书 DER 一对——
+  SAN=127.0.0.1 的纯叶子证书，仅测试信任面，生产仍走 webpki-roots 单源）
+- crates/shadow-config/src/lib.rs（[第五轮修订] mcp.servers url scheme 白名单 +
+  `sse+tls://` 方言）
+- crates/shadow-protocol/CLAUDE.md / crates/shadow-mcp/CLAUDE.md（[第五轮修订]
+  TLS 单源条款与传输描述随实现同步）
 - 三 crate 对应测试文件
 
 ### 禁止做
@@ -87,15 +112,22 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   TLS 通道与 protocol 同栈，评审 finding F5 修复所需）
 - 不改三消费方的对外 API 形状（hooks `HttpResponse` 面；lua `shadow.http` 面只增不改）
 - [第三轮修订作废原排除] TLS 实现约束：**禁止依赖系统 OpenSSL**——只允许纯 Rust 的
-  rustls（ring 或 rustcrypto 后端）；TLS 代码只落 shadow-protocol 单源一处，
+  rustls（ring 或 rustcrypto 后端）；同步 TLS 实现只落 shadow-protocol 单源一处，
   mcp/hooks/lua 三消费方不得自带 TLS
 - [第四轮修订细化] SSE 异步流例外：shadow-mcp 的 SSE 传输可经 tokio-rustls 对
-  `https://`/`sse+tls` 端点做异步 TLS 拨号——异步 IO 无法复用 protocol 的同步
-  TlsStream，属传输形态差异而非第二套 TLS 实现（同一 rustls 栈、同一证书校验策略）
+  `https://` 端点做异步 TLS 拨号——异步 IO 无法复用 protocol 的同步
+  TlsStream，属传输形态差异而非第二套 TLS 实现（同一 rustls 栈）
+- [第五轮修订收紧] **信任面单源**：SSE TLS 拨号的 `ClientConfig`（根证书库+校验
+  策略）必须取自 `shadow_protocol::http::tls_client_config()`（[第五轮修订] 升为
+  pub）；mcp 侧**禁止**自建 `RootCertStore`/`ClientConfig`——config 里第二次出现
+  即为违规；scheme 判定走 `shadow_protocol::http::is_https_url` 单源，消费方
+  **禁止**本地 `starts_with("https://")` 嗅探
 - 不改 `shadow-protocol` 的事件契约/JSONL schema/敏感键清单（本合约只增 http 模块）
 - 不把守卫写成扫描注释字面量（守卫只扫代码结构，注释中提 `\r\n\r\n` 不违规）
 
 ## 完成条件
+
+<!-- lint-ack: decision-coverage — 第五轮修订决策段为评审处置记录，每项决策的验证场景已用反引号内联标注（test_tls_trust_face_single_source / test_sse_transport_https_round_trip_tls / test_sse_scheme_rewrite_keeps_https_explicit / test_sse_reader_accepts_plain_and_tls_streams），启发词未跨段连接属误报 -->
 
 ### Rule: single-http-source — 手写 HTTP 客户端有且仅有一份
 
@@ -154,6 +186,14 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   当 `test_single_http_client_source` 守卫在三消费方任一文件重新引入手写解析时运行
   那么 守卫失败（read_to_end + split_once("\r\n\r\n") 组合被拒绝，含未来新代码）
 
+场景: TLS 信任面单源守卫封死第二套信任面（负例，第五轮修订）
+  测试:
+    过滤: test_tls_trust_face_single_source
+    层级: 单元
+  当 `test_tls_trust_face_single_source` 守卫在三消费方任一文件重新自建
+    RootCertStore 或 ClientConfig 时运行
+  那么 守卫失败（信任面必须取 shadow_protocol::http::tls_client_config 单源）
+
 场景: lua stdlib http 行为不回归（负例）
   测试:
     过滤: test_all_stdlib_modules_available
@@ -202,27 +242,40 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
   当 headers 表含 Host / Content-Length / Connection 任一键
   那么 调用即报错点名该键（不落到线上冲突）
 
-### Rule: sse-tls-dial — SSE 传输的 TLS 拨号（第四轮修订）
+### Rule: sse-tls-dial — SSE 传输的 TLS 拨号（第四轮修订，第五轮修订收紧）
 
-场景: SSE 对 https 端点走 TLS 拨号而非明文（critical）
+场景: SSE 对明文 listener 冒充的 https 端点在自身 TLS 栈内失败（critical）
   标签: critical
   测试:
     过滤: test_sse_transport_https_connect_tls
     层级: 单元
-  假设 本地 TLS 回环 server（自签 CA 注入根 store）提供 SSE endpoint 事件
+  假设 明文 TCP listener 冒充 https 端点
   当 `SseTransport::connect("https://127.0.0.1:<port>/sse")` 执行
-  那么 TLS 握手先行、endpoint 事件经解密流读取（明文 GET 到 443 的路径被关闭）
+  那么 连接在其自身 TLS 栈内失败且报错以 tls handshake / server name 名义命名
+    （明文 GET 写入 443 的旧路径被关闭）
+
+场景: SSE over TLS 全链路正向（critical）
+  标签: critical
+  测试:
+    过滤: test_sse_transport_https_round_trip_tls
+    层级: 单元
+  假设 本地 TLS 回环 server（测试专用自签证书经 cfg(test) 根注入）提供 endpoint 事件
+  当 `SseTransport::connect("https://127.0.0.1:<port>/sse")` 执行
+  那么 TLS 握手先行、endpoint 事件经解密流读取、message_url 解析为 https
+    （明文 GET 到 443 的路径被关闭）
 
 场景: SSE reader 泛化承载明文与 TLS 双流
   测试:
     过滤: test_sse_reader_accepts_plain_and_tls_streams
     层级: 单元
-  当 read_endpoint_event/read_sse_loop 以泛型 AsyncRead 面被编译
+  当 read_endpoint_event 以泛型 AsyncRead 面被编译
   那么 明文 TcpStream 与 tokio-rustls TlsStream 同样可用（签名不再锁死 TcpStream）
 
-场景: sse:// 域名重写不破坏 https 端点
+场景: sse:// 与 sse+tls:// 方言改写不破坏端点
   测试:
     过滤: test_sse_scheme_rewrite_keeps_https_explicit
     层级: 单元
-  当 wiring 对 `sse://` 做协议改写
-  那么 `sse://host` → `http://host`（明文默认不变）；`https://` 直连端点不经改写
+  当 wiring 对 SSE 方言做协议改写
+  那么 `sse://host` → `http://host`（明文默认不变）；`sse+tls://host` →
+    `https://host`（TLS 永不降级，SSE over TLS 的唯一配置入口）；
+    `https://` 直连端点不经改写（声明 streamable HTTP）

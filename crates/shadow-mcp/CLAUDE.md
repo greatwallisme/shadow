@@ -1,6 +1,6 @@
 # shadow-mcp — MCP 客户端（012）
 
-连接 Model Context Protocol 服务器，三传输（`transport.rs` 单文件）：`stdio` / `streamable HTTP` / `SSE`。远端工具经与内置工具**相同的 `shadow_core::Tool` schema 与审批管道**暴露（`tool/`）。
+连接 Model Context Protocol 服务器，三传输（`transport.rs` 单文件）：`stdio` / `streamable HTTP` / `SSE`（`sse://` 明文、`sse+tls://` TLS——经 tokio-rustls，信任面取 `shadow_protocol::http::tls_client_config()` 单源，081 第五轮修订）。远端工具经与内置工具**相同的 `shadow_core::Tool` schema 与审批管道**暴露（`tool/`）。
 
 ## 信任分级与安全边界
 

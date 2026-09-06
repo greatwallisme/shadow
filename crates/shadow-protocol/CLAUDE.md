@@ -8,8 +8,10 @@
 - `session.rs` — `SessionHeader`（首行，`FORMAT_ID = "shadow-session"`）+ 会话 wire schema；`lib.rs` 的 `CURRENT_SESSION_VERSION` bump 必须伴随 `shadow-contract` 迁移步骤（HLD §2.5）
 - `redact.rs` — 敏感键清单单源：audit / config 显示 / rollout 导出 / ssh 日志全部 re-export 匹配这一份，**任何面不得自建清单漂移**
 - `http.rs` — 跨 crate 最小 HTTP 单源（081）：mcp / hooks / lua 消费，**禁止第四份手写客户端、禁止引入 reqwest**；
-  https 分支走 rustls+ring+webpki-roots（081 第三轮修订，纯 Rust 零系统 OpenSSL；TLS 代码只落本模块一处）；
-  导出 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection）
+  https 分支走 rustls+ring+webpki-roots（081 第三轮修订，纯 Rust 零系统 OpenSSL）；同步 TLS 实现只落本模块一处；
+  `tls_client_config()` 公开导出共享 `Arc<ClientConfig>`——mcp SSE 异步拨号（tokio-rustls，081 第五轮修订授权的唯一例外）
+  亦从本单源取信任面，**任何消费方不得自建根证书库/ClientConfig**；
+  另导出 `is_https_url`（scheme 判定单源）与 `MANAGED_HEADERS`/`is_managed_header` 单源自管帧键清单（Host/Content-Length/Connection）
 - `hashing.rs` / `gitprobe.rs` — 前缀指纹与 git 状态探测
 
 ## 边界（合约硬约束）

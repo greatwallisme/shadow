@@ -1669,9 +1669,9 @@ async fn test_sse_transport_https_connect_tls() {
 #[tokio::test]
 async fn test_sse_reader_accepts_plain_and_tls_streams() {
     // Contract 081 fourth revision: the SSE framing reader is generic over
-    // the stream face — the SAME SseFace type serves the plaintext and the
-    // TLS path, so the framing code cannot grow a stream-type fork.
-    use shadow_mcp::transport::{SseFace, SseIo};
+    // the stream face — the same framing serves the plaintext TcpStream (this
+    // test) and the tokio-rustls TlsStream (the round-trip test above), so
+    // the framing code cannot grow a stream-type fork.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("binds");
@@ -1679,14 +1679,7 @@ async fn test_sse_reader_accepts_plain_and_tls_streams() {
     let server = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.expect("accepts");
         let (mut read, mut write) = sock.into_split();
-        let mut head = Vec::new();
-        let mut byte = [0_u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            if read.read(&mut byte).await.unwrap_or(0) == 0 {
-                break;
-            }
-            head.push(byte[0]);
-        }
+        read_http_head(&mut read).await;
         let _ = write
             .write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /msg\n\n",
@@ -1701,8 +1694,7 @@ async fn test_sse_reader_accepts_plain_and_tls_streams() {
     sock.write_all(b"GET /sse HTTP/1.1\r\nHost: t\r\n\r\n")
         .await
         .expect("writes GET");
-    let mut reader: tokio::io::BufReader<Box<dyn SseIo>> =
-        tokio::io::BufReader::new(Box::new(sock));
+    let mut reader = tokio::io::BufReader::new(sock);
     let endpoint = shadow_mcp::transport::read_endpoint_event_for_test(&mut reader, "probe")
         .await
         .expect("reads the endpoint event");
@@ -1711,8 +1703,4 @@ async fn test_sse_reader_accepts_plain_and_tls_streams() {
         "the plaintext face serves the SSE framing"
     );
     server.await.expect("server joins");
-    // The TLS face is the same SseIo boundary exercised by
-    // test_sse_transport_https_connect_tls (handshake-first) and the
-    // type-level impls above — one reader, two stream faces.
-    let _ = std::marker::PhantomData::<SseFace>;
 }

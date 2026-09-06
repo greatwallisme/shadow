@@ -569,10 +569,13 @@ impl shadow_core::tools::Tool for StaticProbe {
 
 #[test]
 fn test_sse_scheme_rewrite_keeps_https_explicit() {
-    // Contract 081 fourth revision: `sse://` is the config dialect for the
-    // SSE transport and rewrites to its plaintext wire form; an explicit
-    // `https://` endpoint passes through untouched (TLS dial, never
-    // downgraded), and `http://` stays as-is.
+    // Contract 081 fifth revision: `sse://` and `sse+tls://` are the config
+    // dialects for the SSE transport; each rewrites to its wire form
+    // (`http://` / `https://`) keeping the operator's port-scheme pairing.
+    // An explicit `https://` declares streamable HTTP and passes through
+    // untouched (never downgraded), and `http://` stays as-is. The TLS SSE
+    // dial is reachable through `sse+tls://` — the rewrite table is the one
+    // place the dialect meets the wire.
     let sse_plain =
         McpWiringServer::remote("a", "sse://example.test/mcp", false, Duration::from_secs(1));
     let config = sse_plain.to_server_config().expect("config builds");
@@ -580,19 +583,37 @@ fn test_sse_scheme_rewrite_keeps_https_explicit() {
 
     let sse_tls = McpWiringServer::remote(
         "b",
-        "sse://example.test:8443/mcp",
+        "sse+tls://example.test:8443/mcp",
         false,
         Duration::from_secs(1),
     );
     let config = sse_tls.to_server_config().expect("config builds");
     assert_eq!(
         config.url.as_deref(),
-        Some("http://example.test:8443/mcp"),
+        Some("https://example.test:8443/mcp"),
+        "sse+tls rewrites to the https wire form, never downgraded"
+    );
+    assert_eq!(
+        config.kind,
+        shadow_mcp::TransportKind::Sse,
+        "sse+tls picks the SSE transport"
+    );
+
+    let sse_port_plain = McpWiringServer::remote(
+        "c",
+        "sse://example.test:8080/mcp",
+        false,
+        Duration::from_secs(1),
+    );
+    let config = sse_port_plain.to_server_config().expect("config builds");
+    assert_eq!(
+        config.url.as_deref(),
+        Some("http://example.test:8080/mcp"),
         "sse:// keeps the operator's port-scheme pairing"
     );
 
     let https = McpWiringServer::remote(
-        "c",
+        "d",
         "https://example.test/mcp",
         false,
         Duration::from_secs(1),

@@ -254,7 +254,12 @@ type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 /// is pure per-request CPU tax on the blocking pool (contract 081
 /// third-revision fix). `ClientConfig` is `Send + Sync` and immutable once
 /// built, so a process-wide `OnceLock` is sound.
-fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
+///
+/// Public since the 081 fifth revision: the async SSE dial
+/// (`shadow-mcp`) builds its `TlsConnector` from THIS config so the trust
+/// face — root store and verification policy — stays single-sourced; the
+/// synchronous HTTP path uses it directly.
+pub fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CONFIG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -428,6 +433,18 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// bracket).
 pub fn parse_url(url: &str) -> Result<(String, u16, String, String), String> {
     parse_url_with_scheme_default(url, parse_url_scheme(url)?)
+}
+
+/// Whether `url` is an https URL — the TLS branch selector, single-sourced so
+/// consumers (e.g. shadow-mcp's SSE dial) never re-sniff the scheme locally.
+/// `http://` and `https://` are the only accepted schemes; the URL is
+/// otherwise validated by [`parse_url`].
+///
+/// # Errors
+///
+/// Returns the same scheme error as [`parse_url`] for any other prefix.
+pub fn is_https_url(url: &str) -> Result<bool, String> {
+    parse_url_scheme(url)
 }
 
 /// [`parse_url`] with the scheme-selected default port: an https URL without
@@ -644,6 +661,37 @@ mod tests {
             assert!(
                 !non_test.contains("split_once(\"\\r\\n\\r\\n\")"),
                 "{rel} must not hand-split the HTTP head; use shadow_protocol::http"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tls_trust_face_single_source() {
+        // Structural guard (contract 081 fifth revision): the TLS trust face
+        // — root store + client config — is owned once, here. A consumer
+        // building its own RootCertStore/ClientConfig re-pays the ~200-CA
+        // decode per connection and drifts into a second trust policy (the
+        // exact dual-source the SSE dial review surfaced).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for rel in [
+            "crates/shadow-mcp/src/transport.rs",
+            "crates/shadow-hooks/src/http.rs",
+            "crates/shadow-lua/stdlib/http.rs",
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect("source readable");
+            let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            assert!(
+                !non_test.contains("RootCertStore"),
+                "{rel} must not build its own root store; use \
+                 shadow_protocol::http::tls_client_config"
+            );
+            assert!(
+                !non_test.contains("ClientConfig::builder()"),
+                "{rel} must not build its own client config; use \
+                 shadow_protocol::http::tls_client_config"
             );
         }
     }

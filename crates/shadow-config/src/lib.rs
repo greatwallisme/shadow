@@ -1580,9 +1580,9 @@ pub const MCP_DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// (stdio) or a `url` (remote); declaring both, or keys from both forms
 /// mixed in one section, is a classified error naming the server and the
 /// offending keys. `url` scheme picks the remote transport: `http://` /
-/// `https://` stream over streamable HTTP, `sse://` over SSE; any other
-/// scheme is a classified error. `connect_timeout_secs` must be a strictly
-/// positive integer.
+/// `https://` stream over streamable HTTP, `sse://` over SSE (plaintext) and
+/// `sse+tls://` over SSE (TLS); any other scheme is a classified error.
+/// `connect_timeout_secs` must be a strictly positive integer.
 ///
 /// # Errors
 ///
@@ -1639,10 +1639,11 @@ fn resolve_mcp_declaration(
                 .ok_or_else(|| format!("{key_url} must be a string, got `{url_value}`"))?;
             if !(url.starts_with("http://")
                 || url.starts_with("https://")
-                || url.starts_with("sse://"))
+                || url.starts_with("sse://")
+                || url.starts_with("sse+tls://"))
             {
                 return Err(format!(
-                    "{key_url} must use http://, https:// or sse:// scheme, got `{url}`"
+                    "{key_url} must use http://, https://, sse:// or sse+tls:// scheme, got `{url}`"
                 ));
             }
             // A remote section carrying stdio-form keys is the same
