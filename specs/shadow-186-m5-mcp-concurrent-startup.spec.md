@@ -51,6 +51,60 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   每次启动强制查询 npm registry（实测 2~3s）；固定版本启动最快」（镜像守卫
   test_shadow_toml_example_is_byte_mirror_of_sample 自动同步）。
 
+2026-09-07 评审修订（14 findings 全修复，原地修订留痕）：
+
+- `mcp add` CLI 形态修订：stdio 命令不再用 `--command` 选项（clap 规定
+  trailing_var_arg 只能用于最后一个位置参数，选项写法在 debug build 解析即 panic、
+  release 下静默错解），改为 `--` 分隔的末尾位置参数
+  `shadow mcp add <name> [--env K=V]... -- <argv...>`（docker/cargo 惯例，`--` 后
+  一切原样收进 argv 含 `-` 开头参数）；`shadow-contract` 的 CLI 冻结面描述同步。
+- `mcp` 家族入口运行形态：dispatch 已在 `#[tokio::main]` runtime 内，`mcp_cmd` 改为
+  async 直接 await，禁止自建 `Runtime::new()+block_on`（嵌套建 runtime 在 runtime
+  线程上必 panic，add/refresh/list/remove 四动作全部不可用）。
+- 声明写入单源化：`write_declaration` 禁止手拼 TOML 字符串（env 元素引号不包整元素
+  产出非法 TOML、name/argv 含引号或点号时坏文件），改经 `toml` 序列化器生成 section；
+  重复声明检查前移到握手之前（避免握手成功后才发现重复、留下孤儿目录条目），且已存在
+  配置文件解析失败时拒绝追加（不往坏文件上叠写）。
+- `mcp add` 握手失败必须打印失败原因（warning kind + message 到 stderr）再退出码 1，
+  静默退出为违例（场景 test_mcp_add_failure_keeps_declaration_out 的「报告传输类
+  错误」断言落地）。
+- 目录缓存存储三修：条目文件按声明指纹寻址（`<fingerprint>.json`，真·fingerprint
+  addressed——按名字 ASCII 清洗寻址在 `a/b` 与 `a_b` 上碰撞互相覆盖）；写盘走
+  tmp+rename 原子替换（对齐 reload baseline 纪律，崩溃不留半截 JSON）；握手成功但
+  工具表为空时删除旧条目而非短路（server 升级后合法空表时旧工具不得经目录复活，
+  目录是派生缓存必须可被新握手结果收敛）。`list` 面改为读目录摘要（server 名+工具数），
+  不再按文件名 stem 反推。
+- interactive 警告通道分流：wiring 警告（kind/message 明细）在 run/rpc/serve 聚合面
+  保持 stderr 输出；interactive 事件循环臂内一律走 timeline notice 通道，禁止在
+  alternate screen + raw mode 内 `err_out` 直写 stderr（本仓 phantom-row 纪律，
+  persist_turn_tail 先例）。
+- 握手排队计入连接预算：`handshake_all` 的 Semaphore 许可等待与握手共用
+  `connect_timeout` 总预算（从排队开始计时；纯握手超时仍由内层超时先行报出更精确
+  的文本）——限流 4 下第 5 台之后的等待不再无上界，尾部 server 最坏在
+  `connect_timeout` 内得到确定结果（成功或 budget 超时）。
+- 全命中落地零重建分流：wiring 臂仅当存在非 reserved 的新注册（目录 miss 的 server
+  真实进表）时执行 `toolset_changed_rebuild` 与补全表重建；目录全命中的会话前缀字节
+  未变，schema memo 保持有效，落地零重建。
+- wiring 臂装配快照安全降级：`layers` 取值从 `expect` 改为 if-let 降级（装配层尚未
+  填充时跳过重建并给出 notice），消除对「装配总在循环前完成」这一隐式约定的 panic
+  依赖。
+- `/mcp` 面板 connecting 中间态：wiring 未落地且声明非空时面板显示 connecting 提示
+  （声明数），不再以空 reports 显示误导性的「no MCP servers connected」；落地后恢复
+  原面板形态。
+- 目录测试串行化形态：依赖 HOME 交换的目录集成测试改为同步 `#[test]` +
+  `Runtime::block_on`，锁覆盖整个阻塞窗口（async 测试在首个 await 前取又立即放锁的
+  形态对 set_var 全局态无保护，是活的 flake 源）。
+- 结构守卫真实化：`test_guard_mcp_registration_runs_in_event_loop_arm` 的切分 needle
+  必须与源码真实文本匹配（当前 needle `IdleWake::McpWiring => {` 与真实
+  `IdleWake::McpWiring(joined) => {` 不匹配，rsplit 无命中返回整串致守卫恒真）；
+  守卫对 needle 缺失必须 fail 而非退化为全文件扫描。守卫形态纪律：needle 命中为 0
+  时 panic（结构守卫以「真实切出目标区段」为前提，失配即测试缺陷）。
+- `mcp refresh` 错误语义分流：`refresh <name>` 的「no such declared server」仅表示
+  该名字不在声明中；声明级解析失败（单个坏 section）不得整体吞掉其余健康 server 的
+  刷新——逐台刷新、失败逐台报告，整体报错仅限配置不可加载。
+
+<!-- lint-ack: decision-coverage — 目录测试串行化与结构守卫真实化为测试基建决策，其验证面即守卫测试自身（场景 test_guard_mcp_registration_runs_in_event_loop_arm），不另设产品行为场景 -->
+
 ## 边界
 
 ### 允许修改
@@ -62,7 +116,16 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 - crates/shadow-cli/src/interactive.rs（后台接线任务 + 事件循环 wiring 臂）
 - crates/shadow-cli/src/run.rs（`wire_mcp_into_registry` 分段 + 聚合形态）
 - crates/shadow-cli/src/rpc.rs、crates/shadow-cli/src/serve.rs（调用点随迁）
-- crates/shadow-core/src/tooling/**（`register_mcp_tools` 调用面随迁）
+- crates/shadow-cli/src/mcp_cmd.rs（mcp 子命令实现）
+- crates/shadow-cli/src/lib.rs（McpAction clap 形态与 dispatch 接线）
+- crates/shadow-cli/tests/invariant_guards.rs、crates/shadow-cli/tests/cli_contract.rs（守卫与冻结面测试随迁）
+- crates/shadow-contract/src/cli.rs（`mcp` 命令冻结面描述随 `--` 形态同步）
+- crates/shadow-mcp/src/catalog.rs（目录缓存：指纹寻址 + 原子写 + 空表收敛）
+- crates/shadow-mcp/tests/wiring.rs（目录集成测试形态与新增场景）
+- crates/shadow-mcp/src/bin/mock_server.rs（测试替身开关随新增场景扩展）
+<!-- lint-ack: boundary-entry-point — shadow-contract/cli.rs 是冻结面载体非独立可测入口（其验证即 cli_contract 回归），mock_server 是测试替身载体非被测入口 -->
+<!-- lint-ack: verification-metadata-suggestion — 排队预算场景已带 层级:集成 + 替身: mock stdio（限流排队语义由 mock 计算验证）；「预算」措辞触发启发式残留 -->
+- crates/shadow-core/src/memory/mod.rs、crates/shadow-core/src/prompt/mod.rs、crates/shadow-core/src/subagent/**、crates/shadow-core/src/tooling/mod.rs、crates/shadow-core/src/tools/orchestrator.rs（`get` 迁移的既有调用面随迁）
 - shadow.toml.example（MCP 段注释）
 - specs/shadow-186-m5-mcp-concurrent-startup.spec.md（本合约）
 - 受影响合约的原地修订：012（接线语义）、161（装配序）、183（报告时机）、005（schema
@@ -76,6 +139,11 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
 - 禁止修改 077 冲突守卫语义（`register_extension` 的跳过逻辑）与 164 层级仲裁。
 - 禁止改动 run/rpc/serve 的「首请求前工具表完整」语义。
 - 禁止引入 dormant/required 分级与工具目录缓存（排除范围，理由见下）。
+- 禁止在 interactive 事件循环内 `err_out` 直写 stderr（alternate screen phantom-row
+  纪律；wiring 警告走 timeline notice）。
+- 禁止在 dispatch 的 async 上下文内自建 tokio Runtime（`mcp_cmd` 改 async 直接 await）。
+- 禁止手拼 TOML 生成配置 section（`write_declaration` 经 toml 序列化单源）。
+- 禁止按 server 名清洗寻址目录条目（条目按声明指纹寻址，防碰撞覆盖）。
 
 ## 排除范围
 
@@ -114,6 +182,15 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   那么 s1 与 s3 的工具注册成功
   并且 s2 出现在 failed 列表且不产生报告
 
+场景: 握手排队计入连接预算
+  测试: test_handshake_queue_wait_bounded_by_connect_budget
+  层级: 集成
+  替身: mock stdio MCP server（握手延迟与排队位可编程）
+  假设 五台 server 声明（限流 4）且第 5 台在最坏排队位
+  当 全部握手执行
+  那么 第 5 台在 connect_timeout 预算内得到确定结果（成功或超时）
+  并且 纯握手超时先行报出时错误文本仍含更精确的握手超时描述
+
 ### 规则: interactive-first-frame — interactive 首帧不等 MCP
 
 场景: 首帧先于 MCP 就绪渲染
@@ -146,6 +223,35 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   当 wiring 臂消费失败报告
   那么 timeline 出现 mcp `<name>` failed 通知
   并且 会话不中断、后续回合可继续提交
+  并且 失败明细不经 stderr 直写（alternate screen phantom-row 纪律）
+
+场景: 全命中落地零重建
+  测试: test_catalog_all_hit_landing_skips_rebuild
+  假设 全部声明 server 目录命中（工具 T0 已在表）
+  当 wiring 臂消费握手结果
+  那么 schema memo 保持有效（不发生 toolset_changed_rebuild）
+  并且 timeline 无 ready 通知
+
+场景: 部分命中只对真实新注册重建
+  测试: test_partial_catalog_hit_rebuilds_only_on_new_registration
+  假设 两台声明 server 一台目录命中一台 miss 且握手成功
+  当 wiring 臂消费握手结果
+  那么 miss server 工具经注册进表且发生一次 toolset_changed_rebuild
+  并且 timeline 仅对 miss server 出现 ready 通知
+
+场景: wiring 臂在装配层未就绪时安全降级
+  测试: test_wiring_arm_degrades_when_layers_unfilled
+  假设 wiring 臂触发时装配层快照尚未填充
+  当 臂体执行
+  那么 跳过 prompt 重建且 timeline 出现说明性 notice
+  并且 不 panic、事件循环继续
+
+场景: /mcp 面板在 wiring 未落地时显示连接中状态
+  测试: test_mcp_panel_shows_connecting_before_landing
+  假设 声明了两台 server 且握手未完成
+  当 首帧后落地前执行 /mcp
+  那么 面板显示 connecting 提示（含声明数）
+  并且 不显示 no MCP servers connected（误导性空态）
 
 ### 规则: entry-semantic-parity — run/rpc/serve 语义不变
 
@@ -238,6 +344,22 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   那么 目录条目按声明指纹落盘
   并且 下次启动同指纹可读取
 
+场景: 目录条目按声明指纹寻址且不因同名清洗碰撞
+  测试: test_catalog_entries_fingerprint_addressed_no_collision
+  层级: 集成
+  替身: mock stdio MCP server
+  假设 两个声明名清洗后同文件名（如 a/b 与 a_b）的 server 先后握手
+  当 各自落盘目录条目
+  那么 条目文件按声明指纹寻址（`<fingerprint>.json`），两个条目文件独立存在互不覆盖
+  并且 各自 load 按声明指纹读回自己的工具集
+
+场景: 空工具表握手收敛删除旧条目
+  测试: test_empty_toolset_handshake_removes_stale_catalog
+  假设 一个 server 的目录条目存在（旧工具非空）
+  当 该 server 升级后握手成功且 tools/list 返回空表
+  那么 旧目录条目被删除
+  并且 下次启动不再经目录读到旧工具（降级迟到注册）
+
 ### 规则: mcp-cli — 未启动预接线命令面
 
 场景: add 握手成功后写配置与目录
@@ -245,8 +367,9 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
     过滤: test_mcp_add_handshakes_catalogs_then_writes
     层级: 集成
   假设 一个 mock stdio server 已就绪
-  当 shadow mcp add <name> --command <argv> 执行
+  当 shadow mcp add <name> --env K=V -- <argv> 执行
   那么 目录条目按指纹落盘且声明写入配置层
+  并且 写入的 shadow.toml 可被 ConfigLoader 原样解析（合法 TOML）
   并且 stdout 报告工具数量
   并且 下次会话启动 T0 即含该 server 工具
 
@@ -255,7 +378,22 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   假设 目标端口无监听
   当 shadow mcp add <name> --url <dead> 执行
   那么 退出码非 0 且配置层无该声明
-  并且 报告传输类错误
+  并且 stderr 报告传输类错误（含 kind 与 message，非静默退出）
+
+场景: add 拒绝重复声明且在握手前发现
+  测试: test_mcp_add_rejects_duplicate_before_handshake
+  假设 配置层已有同名 [mcp.servers.<name>] 段
+  当 shadow mcp add <name> ... 执行
+  那么 以重复声明错误退出（退出码 2）
+  并且 不发生握手、不产生目录条目
+
+场景: add 写入的声明 env 元素为合法 TOML 字符串
+  测试: test_mcp_add_declaration_env_toml_roundtrip
+  假设 已声明环境变量对 "API_KEY=abc" 与可用目标 server
+  当 add 命令带该 --env 对执行成功
+  当 重新加载该配置文件
+  那么 env 解析为 ["API_KEY=abc"]（整元素引号包裹）
+  并且 不出现非法 TOML 解析错误
 
 场景: refresh 重握手并刷新条目
   测试: test_mcp_refresh_rehandshakes_and_updates
@@ -263,6 +401,15 @@ CPU 保护取限流而非 codex 的无上限 join（实测 8 核 10 server：无
   当 shadow mcp refresh <name> 执行
   那么 条目按新握手结果重写
   并且 失败时删除条目（下会话降级迟到注册）
+
+场景: refresh 未知名字报错但部分失败不吞掉健康 server
+  测试: test_mcp_refresh_unknown_name_and_per_server_isolation
+  假设 声明含 docs 与 web 两台且目录含未知名 ghost 的刷新请求
+  当 shadow mcp refresh ghost 执行
+  那么 报 no such declared server 且退出码 1
+  当 shadow mcp refresh（全量）执行且 web 握手失败
+  那么 docs 条目仍被刷新（健康 server 不被个别失败拖累）
+  并且 web 报失败并删除其条目
 
 场景: list 与 remove 维护目录
   测试: test_mcp_list_and_remove_faces

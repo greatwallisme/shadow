@@ -72,6 +72,11 @@ pub fn cli_surface() -> CliContract {
                 // The `mcp` sub-actions (add/refresh/list/remove) are a
                 // nested clap subcommand group: the top-level command
                 // carries no flags of its own (contract 186 revision).
+                // `add`'s stdio command rides the trailing `-- <argv>`
+                // positional (clap forbids trailing_var_arg on an
+                // option), so its flags are `--url` / `--env` /
+                // `--trusted` / `--connect-timeout-secs` / `--global`
+                // only — the nested surface, not frozen here.
                 name: "mcp".to_owned(),
                 flags: Vec::new(),
             },

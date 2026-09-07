@@ -123,32 +123,44 @@ async fn read_http_head_and_body(socket: &mut TcpStream) -> String {
 
 /// Rule: config-wiring — a stdio server configured to the real mock binary
 /// appears in the registry with its tools enumerable.
-#[tokio::test]
-async fn test_mcp_stdio_server_tools_registered() {
-    let registry = builtin_registry();
-    let builtin_len = registry.len();
-    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
-    assert!(warnings.is_empty(), "no warnings: {warnings:?}");
-    assert!(
-        registry.get("echo_tool").is_some(),
-        "the mock's tool registers under its advertised name"
-    );
-    assert_eq!(registry.len(), builtin_len + 1, "exactly one tool added");
-    let definition = registry
-        .get("echo_tool")
-        .expect("tool")
-        .definition()
-        .clone();
-    assert_eq!(definition.description, "Echo the message argument");
-    assert!(
-        registry
-            .names()
-            .iter()
-            .position(|n| n == "echo_tool")
-            .unwrap_or(0)
-            >= builtin_len,
-        "MCP tools register after the built-ins"
-    );
+#[test]
+fn test_mcp_stdio_server_tools_registered() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let builtin_len = registry.len();
+            let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
+            assert!(warnings.is_empty(), "no warnings: {warnings:?}");
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the mock's tool registers under its advertised name"
+            );
+            assert_eq!(registry.len(), builtin_len + 1, "exactly one tool added");
+            let definition = registry
+                .get("echo_tool")
+                .expect("tool")
+                .definition()
+                .clone();
+            assert_eq!(definition.description, "Echo the message argument");
+            assert!(
+                registry
+                    .names()
+                    .iter()
+                    .position(|n| n == "echo_tool")
+                    .unwrap_or(0)
+                    >= builtin_len,
+                "MCP tools register after the built-ins"
+            );
+        });
 }
 
 /// Rule: config-wiring — the declared `env` reaches the spawned child. The
@@ -157,60 +169,85 @@ async fn test_mcp_stdio_server_tools_registered() {
 /// tool output names the value the wiring face configured — the exact break
 /// the contract-161 review caught (the declaration's env stranded in the
 /// wiring face, the child spawned without it).
-#[tokio::test]
-async fn test_mcp_stdio_env_reaches_child_process() {
-    let registry = builtin_registry();
-    let server = McpWiringServer::stdio(
-        "env-probe",
-        vec![
-            mock_exe(),
-            "--echo-env".to_owned(),
-            "WIRE_ENV_PROBE".to_owned(),
-        ],
-        vec![("WIRE_ENV_PROBE".to_owned(), "wired-value".to_owned())],
-        true,
-        Duration::from_secs(10),
-    );
-    let warnings = wire_mcp_servers(&registry, &[server]).await;
-    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
-    let tool = registry.get("echo_tool").expect("registered");
-    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    let output = tool
-        .run(&context, json!({ "message": "ignored" }))
-        .await
-        .expect("call succeeds");
-    assert_eq!(
-        output.text, "WIRE_ENV_PROBE=wired-value",
-        "the child process received the declared env value: {:?}",
-        output.text
-    );
+#[test]
+fn test_mcp_stdio_env_reaches_child_process() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let server = McpWiringServer::stdio(
+                "env-probe",
+                vec![
+                    mock_exe(),
+                    "--echo-env".to_owned(),
+                    "WIRE_ENV_PROBE".to_owned(),
+                ],
+                vec![("WIRE_ENV_PROBE".to_owned(), "wired-value".to_owned())],
+                true,
+                Duration::from_secs(10),
+            );
+            let warnings = wire_mcp_servers(&registry, &[server]).await;
+            assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+            let tool = registry.get("echo_tool").expect("registered");
+            let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            let output = tool
+                .run(&context, json!({ "message": "ignored" }))
+                .await
+                .expect("call succeeds");
+            assert_eq!(
+                output.text, "WIRE_ENV_PROBE=wired-value",
+                "the child process received the declared env value: {:?}",
+                output.text
+            );
+        });
 }
 
 /// Rule: config-wiring — a tool the registration guard skips by name
 /// collision (contract 077; the mock's `echo_tool` colliding with a
 /// pre-registered incumbent) surfaces as a wiring warning naming the
 /// skipped tool, not a silent count shortfall on a "successful" server.
-#[tokio::test]
-async fn test_mcp_name_collision_surfaces_warning() {
-    let registry = builtin_registry();
-    // Pre-register an incumbent under the mock's advertised name so every
-    // tool of this server loses the contract-077 guard comparison.
-    registry.register(std::sync::Arc::new(IncumbentTool));
-    let before = registry.len();
-    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
-    assert_eq!(warnings.len(), 1, "one collision warning: {warnings:?}");
-    assert_eq!(warnings[0].server, "mock");
-    assert_eq!(warnings[0].kind, "protocol");
-    assert!(
-        warnings[0].message.contains("echo_tool") && warnings[0].message.contains("collision"),
-        "the warning names the skipped tool: {}",
-        warnings[0].message
-    );
-    assert_eq!(
-        registry.len(),
-        before,
-        "the incumbent keeps its slot; nothing replaced"
-    );
+#[test]
+fn test_mcp_name_collision_surfaces_warning() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            // Pre-register an incumbent under the mock's advertised name so every
+            // tool of this server loses the contract-077 guard comparison.
+            registry.register(std::sync::Arc::new(IncumbentTool));
+            let before = registry.len();
+            let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
+            assert_eq!(warnings.len(), 1, "one collision warning: {warnings:?}");
+            assert_eq!(warnings[0].server, "mock");
+            assert_eq!(warnings[0].kind, "protocol");
+            assert!(
+                warnings[0].message.contains("echo_tool")
+                    && warnings[0].message.contains("collision"),
+                "the warning names the skipped tool: {}",
+                warnings[0].message
+            );
+            assert_eq!(
+                registry.len(),
+                before,
+                "the incumbent keeps its slot; nothing replaced"
+            );
+        });
 }
 
 /// A minimal incumbent tool occupying `echo_tool`'s name for the collision
@@ -281,18 +318,30 @@ fn test_mcp_register_has_production_caller_structural() {
 /// Rule: orphan-closure — the full chain: a model-issued call reaches the
 /// mock over the wire and the mock's reply lands in the tool output (both
 /// the enumeration and the invocation ride the wired registry).
-#[tokio::test]
-async fn test_mcp_end_to_end_tool_invocation() {
-    let registry = builtin_registry();
-    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
-    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
-    let tool = registry.get("echo_tool").expect("registered");
-    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    let output = tool
-        .run(&context, json!({ "message": "wire" }))
-        .await
-        .expect("call succeeds");
-    assert_eq!(output.text, "hello wire", "the mock's reply lands verbatim");
+#[test]
+fn test_mcp_end_to_end_tool_invocation() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
+            assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+            let tool = registry.get("echo_tool").expect("registered");
+            let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            let output = tool
+                .run(&context, json!({ "message": "wire" }))
+                .await
+                .expect("call succeeds");
+            assert_eq!(output.text, "hello wire", "the mock's reply lands verbatim");
+        });
 }
 
 /// Rule: config-wiring — a server whose command does not exist degrades
@@ -328,38 +377,50 @@ async fn test_mcp_single_server_failure_degrades() {
 
 /// Rule: config-wiring — a handshake that never completes within
 /// `connect_timeout` is a classified timeout: one warning, registry intact.
-#[tokio::test]
-async fn test_mcp_connect_timeout_classified() {
-    // A listener that accepts but never answers: the handshake hangs until
-    // the wiring timeout fires.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accepts");
-        // Hold the connection open without ever responding.
-        let mut sink = [0u8; 64];
-        while socket.read(&mut sink).await.is_ok_and(|n| n > 0) {}
-    });
-    let registry = builtin_registry();
-    let slow = McpWiringServer::remote(
-        "slow-server",
-        format!("http://{addr}/mcp"),
-        false,
-        Duration::from_millis(300),
-    );
-    let warnings = wire_mcp_servers(&registry, &[slow]).await;
-    assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
-    assert_eq!(warnings[0].server, "slow-server");
-    assert_eq!(warnings[0].kind, "transport", "timeout is transport-class");
-    assert!(
-        warnings[0].message.contains("timed out"),
-        "the warning names the timeout: {}",
-        warnings[0].message
-    );
-    assert!(
-        registry.get("echo_tool").is_none(),
-        "nothing registered from the failed server"
-    );
+#[test]
+fn test_mcp_connect_timeout_classified() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // A listener that accepts but never answers: the handshake hangs until
+            // the wiring timeout fires.
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accepts");
+                // Hold the connection open without ever responding.
+                let mut sink = [0u8; 64];
+                while socket.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            let registry = builtin_registry();
+            let slow = McpWiringServer::remote(
+                "slow-server",
+                format!("http://{addr}/mcp"),
+                false,
+                Duration::from_millis(300),
+            );
+            let warnings = wire_mcp_servers(&registry, &[slow]).await;
+            assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
+            assert_eq!(warnings[0].server, "slow-server");
+            assert_eq!(warnings[0].kind, "transport", "timeout is transport-class");
+            assert!(
+                warnings[0].message.contains("timed out"),
+                "the warning names the timeout: {}",
+                warnings[0].message
+            );
+            assert!(
+                registry.get("echo_tool").is_none(),
+                "nothing registered from the failed server"
+            );
+        });
 }
 
 /// Rule: call-path — untrusted server output is sanitized and wrapped in
@@ -416,30 +477,42 @@ async fn test_mcp_tool_call_permission_gated() {
 
 /// Drives the remote (streamable HTTP) form end to end over a real local
 /// listener: enumeration and invocation both land in the registry.
-#[tokio::test]
-async fn test_mcp_remote_http_form_wires() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let addr = listener.local_addr().expect("addr");
-    // One POST per exchange: initialize, notifications/initialized,
-    // tools/list during wiring, then tools/call per invocation. Serve until
-    // the listener dies at test end.
-    tokio::spawn(serve_exchanges(listener));
-    let registry = builtin_registry();
-    let remote = McpWiringServer::remote(
-        "remote-mock",
-        format!("http://{addr}/mcp"),
-        true,
-        Duration::from_secs(10),
-    );
-    let warnings = wire_mcp_servers(&registry, &[remote]).await;
-    assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
-    let tool = registry.get("echo_tool").expect("remote tool registers");
-    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
-    let output = tool
-        .run(&context, json!({ "message": "remote" }))
-        .await
-        .expect("call succeeds");
-    assert_eq!(output.text, "hello from remote");
+#[test]
+fn test_mcp_remote_http_form_wires() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let addr = listener.local_addr().expect("addr");
+            // One POST per exchange: initialize, notifications/initialized,
+            // tools/list during wiring, then tools/call per invocation. Serve until
+            // the listener dies at test end.
+            tokio::spawn(serve_exchanges(listener));
+            let registry = builtin_registry();
+            let remote = McpWiringServer::remote(
+                "remote-mock",
+                format!("http://{addr}/mcp"),
+                true,
+                Duration::from_secs(10),
+            );
+            let warnings = wire_mcp_servers(&registry, &[remote]).await;
+            assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
+            let tool = registry.get("echo_tool").expect("remote tool registers");
+            let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+            let output = tool
+                .run(&context, json!({ "message": "remote" }))
+                .await
+                .expect("call succeeds");
+            assert_eq!(output.text, "hello from remote");
+        });
 }
 
 /// Serves request/response exchanges until the listener dies, mirroring
@@ -503,47 +576,59 @@ fn test_mcp_report_panel_and_entry() {
 /// Contract 183: the with-reports wire returns the same warnings as the
 /// plain wire plus one report per wired server whose tool list excludes a
 /// 077 collision skip.
-#[tokio::test]
-async fn test_mcp_wire_with_reports_skips_and_tools() {
-    let registry = builtin_registry();
-    // The mock advertises `echo_tool`; a pre-registered tool with the same
-    // name forces the 077 skip, so the report's list must stay empty.
-    let colliding = McpWiringServer::stdio(
-        "collider",
-        vec![mock_exe()],
-        Vec::new(),
-        false,
-        Duration::from_secs(10),
-    );
-    let (reports, warnings) =
-        shadow_mcp::wire_mcp_servers_with_reports(&registry, &[colliding]).await;
-    assert!(warnings.is_empty(), "first wire succeeds: {warnings:?}");
-    assert_eq!(reports[0].name, "collider");
-    assert!(reports[0].tools.contains(&"echo_tool".to_owned()));
+#[test]
+fn test_mcp_wire_with_reports_skips_and_tools() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            // The mock advertises `echo_tool`; a pre-registered tool with the same
+            // name forces the 077 skip, so the report's list must stay empty.
+            let colliding = McpWiringServer::stdio(
+                "collider",
+                vec![mock_exe()],
+                Vec::new(),
+                false,
+                Duration::from_secs(10),
+            );
+            let (reports, warnings) =
+                shadow_mcp::wire_mcp_servers_with_reports(&registry, &[colliding]).await;
+            assert!(warnings.is_empty(), "first wire succeeds: {warnings:?}");
+            assert_eq!(reports[0].name, "collider");
+            assert!(reports[0].tools.contains(&"echo_tool".to_owned()));
 
-    // Rewire the same mock under a fresh registry that already owns
-    // `echo_tool`: the tool is skipped, the warning rides, the report's
-    // tool list is the survivor list (empty).
-    let registry2 = builtin_registry();
-    registry2.register(Arc::new(StaticProbe));
-    let again = McpWiringServer::stdio(
-        "collider2",
-        vec![mock_exe()],
-        Vec::new(),
-        false,
-        Duration::from_secs(10),
-    );
-    let (reports2, warnings2) =
-        shadow_mcp::wire_mcp_servers_with_reports(&registry2, &[again]).await;
-    assert!(
-        warnings2.iter().any(|w| w.kind == "protocol"),
-        "collision surfaces: {warnings2:?}"
-    );
-    assert!(
-        reports2[0].tools.is_empty(),
-        "skip excluded: {:?}",
-        reports2[0].tools
-    );
+            // Rewire the same mock under a fresh registry that already owns
+            // `echo_tool`: the tool is skipped, the warning rides, the report's
+            // tool list is the survivor list (empty).
+            let registry2 = builtin_registry();
+            registry2.register(Arc::new(StaticProbe));
+            let again = McpWiringServer::stdio(
+                "collider2",
+                vec![mock_exe()],
+                Vec::new(),
+                false,
+                Duration::from_secs(10),
+            );
+            let (reports2, warnings2) =
+                shadow_mcp::wire_mcp_servers_with_reports(&registry2, &[again]).await;
+            assert!(
+                warnings2.iter().any(|w| w.kind == "protocol"),
+                "collision surfaces: {warnings2:?}"
+            );
+            assert!(
+                reports2[0].tools.is_empty(),
+                "skip excluded: {:?}",
+                reports2[0].tools
+            );
+        });
 }
 
 /// A minimal static tool used to occupy a name before an MCP wire.
@@ -638,189 +723,228 @@ fn test_sse_scheme_rewrite_keeps_https_explicit() {
 /// Rule: concurrent-handshake — contract 186. A delayed s2 completing LAST
 /// must not reorder registration: the tool-table insertion and the report
 /// list both follow DECLARATION order regardless of completion order.
-#[tokio::test]
-async fn test_wire_mcp_servers_concurrent_declaration_order() {
-    let registry = builtin_registry();
-    // s2 stalls 400ms; s1 and s3 answer immediately. Concurrent handshakes
-    // therefore COMPLETE out of declaration order (s1, s3, then s2).
-    let delayed = |name: &str| {
-        McpWiringServer::stdio(
-            name,
-            vec![mock_exe(), "--startup-delay".to_owned(), "400".to_owned()],
-            Vec::new(),
-            true,
-            Duration::from_secs(10),
-        )
-    };
-    // All three mocks advertise the SAME `echo_tool`, so the contract-077
-    // guard keeps only the FIRST declaration's copy — the surviving slots
-    // (one tool, from s1) plus two collision warnings naming the losing
-    // servers in declaration order is exactly the concurrent face's
-    // contract: same outcome as the serial face, order preserved.
-    let servers = vec![
-        mock_server("s1", true),
-        delayed("s2"),
-        mock_server("s3", true),
-    ];
-    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| report.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s1", "s2", "s3"],
-        "the report list keeps declaration order despite s2 finishing last"
-    );
-    assert_eq!(
-        warnings
-            .iter()
-            .map(|warning| warning.server.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s2", "s3"],
-        "collision warnings follow declaration order (s2/s3 lose to s1)"
-    );
-    assert!(
-        registry.get("echo_tool").is_some(),
-        "the first declaration's tool survives"
-    );
+#[test]
+fn test_wire_mcp_servers_concurrent_declaration_order() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let registry = builtin_registry();
+            // s2 stalls 400ms; s1 and s3 answer immediately. Concurrent handshakes
+            // therefore COMPLETE out of declaration order (s1, s3, then s2).
+            let delayed = |name: &str| {
+                McpWiringServer::stdio(
+                    name,
+                    vec![mock_exe(), "--startup-delay".to_owned(), "400".to_owned()],
+                    Vec::new(),
+                    true,
+                    Duration::from_secs(10),
+                )
+            };
+            // All three mocks advertise the SAME `echo_tool`, so the contract-077
+            // guard keeps only the FIRST declaration's copy — the surviving slots
+            // (one tool, from s1) plus two collision warnings naming the losing
+            // servers in declaration order is exactly the concurrent face's
+            // contract: same outcome as the serial face, order preserved.
+            let servers = vec![
+                mock_server("s1", true),
+                delayed("s2"),
+                mock_server("s3", true),
+            ];
+            let (reports, warnings) =
+                shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+            assert_eq!(
+                reports
+                    .iter()
+                    .map(|report| report.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["s1", "s2", "s3"],
+                "the report list keeps declaration order despite s2 finishing last"
+            );
+            assert_eq!(
+                warnings
+                    .iter()
+                    .map(|warning| warning.server.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["s2", "s3"],
+                "collision warnings follow declaration order (s2/s3 lose to s1)"
+            );
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the first declaration's tool survives"
+            );
+        });
 }
 
 /// Rule: concurrent-handshake — the semaphore bound. With
 /// `MCP_CONNECT_CONCURRENCY` permits and five delayed servers, at most that
 /// many handshakes may be in flight at once; all five still complete.
-#[tokio::test]
-async fn test_mcp_connect_semaphore_caps_concurrency() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[test]
+fn test_mcp_connect_semaphore_caps_concurrency() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    static PEAK: AtomicUsize = AtomicUsize::new(0);
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
 
-    // Five HTTP servers whose handshake handler tracks concurrent entries:
-    // each accepted initialize connection increments IN_FLIGHT, records the
-    // peak, stalls 150ms, then answers.
-    async fn serve_tracked(listener: TcpListener) {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let request = read_http_head_and_body(&mut socket).await;
-            let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
-            PEAK.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let id = request
-                .rsplit("\r\n\r\n")
-                .next()
-                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
-                .and_then(|frame| frame.get("id").cloned())
-                .unwrap_or(json!(0));
-            let body = if request.contains("initialize") {
-                json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "mock-bounded", "version": "1.0" }
-                    }
-                })
-            } else if request.contains("tools/list") {
-                json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": { "tools": [] }
-                })
-            } else {
-                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-            };
-            let payload = body.to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-            let _ = socket.shutdown().await;
-            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        // Five HTTP servers whose handshake handler tracks concurrent entries:
+        // each accepted initialize connection increments IN_FLIGHT, records the
+        // peak, stalls 150ms, then answers.
+        async fn serve_tracked(listener: TcpListener) {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_http_head_and_body(&mut socket).await;
+                let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+                PEAK.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let id = request
+                    .rsplit("\r\n\r\n")
+                    .next()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .and_then(|frame| frame.get("id").cloned())
+                    .unwrap_or(json!(0));
+                let body = if request.contains("initialize") {
+                    json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-bounded", "version": "1.0" }
+                        }
+                    })
+                } else if request.contains("tools/list") {
+                    json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "tools": [] }
+                    })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                };
+                let payload = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            }
         }
-    }
 
-    let mut servers = Vec::new();
-    for index in 0..5 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(serve_tracked(listener));
-        servers.push(McpWiringServer::remote(
-            format!("b{index}"),
-            format!("http://127.0.0.1:{port}/mcp"),
-            true,
-            Duration::from_secs(10),
-        ));
-    }
-    let registry = builtin_registry();
-    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
-    assert!(warnings.is_empty(), "all five wire: {warnings:?}");
-    assert_eq!(reports.len(), 5, "every server completes");
-    assert!(
-        PEAK.load(Ordering::SeqCst) <= shadow_mcp::MCP_CONNECT_CONCURRENCY,
-        "in-flight handshakes never exceed the bound: {}",
-        PEAK.load(Ordering::SeqCst)
-    );
-    assert!(
-        PEAK.load(Ordering::SeqCst) > 1,
-        "the wiring really ran concurrently (peak {})",
-        PEAK.load(Ordering::SeqCst)
-    );
+        let mut servers = Vec::new();
+        for index in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(serve_tracked(listener));
+            servers.push(McpWiringServer::remote(
+                format!("b{index}"),
+                format!("http://127.0.0.1:{port}/mcp"),
+                true,
+                Duration::from_secs(10),
+            ));
+        }
+        let registry = builtin_registry();
+        let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+        assert!(warnings.is_empty(), "all five wire: {warnings:?}");
+        assert_eq!(reports.len(), 5, "every server completes");
+        assert!(
+            PEAK.load(Ordering::SeqCst) <= shadow_mcp::MCP_CONNECT_CONCURRENCY,
+            "in-flight handshakes never exceed the bound: {}",
+            PEAK.load(Ordering::SeqCst)
+        );
+        assert!(
+            PEAK.load(Ordering::SeqCst) > 1,
+            "the wiring really ran concurrently (peak {})",
+            PEAK.load(Ordering::SeqCst)
+        );
+
+    });
 }
 
 /// Rule: concurrent-handshake — one failing server degrades alone. s2
 /// points at a dead port; s1 and s3 still register their tools and s2 lands
 /// in the warnings with no report.
-#[tokio::test]
-async fn test_concurrent_wiring_degrades_failed_server_only() {
-    // Reserve a port then drop the listener: connections to it fail fast.
-    let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let dead_port = dead.local_addr().expect("addr").port();
-    drop(dead);
+#[test]
+fn test_concurrent_wiring_degrades_failed_server_only() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // Reserve a port then drop the listener: connections to it fail fast.
+            let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let dead_port = dead.local_addr().expect("addr").port();
+            drop(dead);
 
-    let servers = vec![
-        mock_server("s1", true),
-        McpWiringServer::remote(
-            "s2",
-            format!("http://127.0.0.1:{dead_port}/mcp"),
-            true,
-            Duration::from_secs(10),
-        ),
-        mock_server("s3", true),
-    ];
-    let registry = builtin_registry();
-    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| report.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s1", "s3"],
-        "the two healthy servers report"
-    );
-    // Two warnings: s2's transport failure plus s3's echo_tool collision
-    // with s1 (both mocks advertise the same name — the 077 guard at work
-    // alongside the degradation path).
-    assert_eq!(warnings.len(), 2, "failure + collision warn: {warnings:?}");
-    assert_eq!(warnings[0].server, "s2");
-    assert_eq!(
-        warnings[0].kind, "transport",
-        "a dead port classifies as transport"
-    );
-    assert_eq!(warnings[1].server, "s3");
-    assert_eq!(
-        warnings[1].kind, "protocol",
-        "the collision warning rides the protocol class"
-    );
-    // Both healthy mocks advertise `echo_tool`; the first (s1) survives the
-    // 077 guard — one tool lands, proving registration proceeded past the
-    // failed server exactly as the serial face would.
-    assert!(
-        registry.get("echo_tool").is_some(),
-        "the healthy servers' tools registered"
-    );
+            let servers = vec![
+                mock_server("s1", true),
+                McpWiringServer::remote(
+                    "s2",
+                    format!("http://127.0.0.1:{dead_port}/mcp"),
+                    true,
+                    Duration::from_secs(10),
+                ),
+                mock_server("s3", true),
+            ];
+            let registry = builtin_registry();
+            let (reports, warnings) =
+                shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+            assert_eq!(
+                reports
+                    .iter()
+                    .map(|report| report.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["s1", "s3"],
+                "the two healthy servers report"
+            );
+            // Two warnings: s2's transport failure plus s3's echo_tool collision
+            // with s1 (both mocks advertise the same name — the 077 guard at work
+            // alongside the degradation path).
+            assert_eq!(warnings.len(), 2, "failure + collision warn: {warnings:?}");
+            assert_eq!(warnings[0].server, "s2");
+            assert_eq!(
+                warnings[0].kind, "transport",
+                "a dead port classifies as transport"
+            );
+            assert_eq!(warnings[1].server, "s3");
+            assert_eq!(
+                warnings[1].kind, "protocol",
+                "the collision warning rides the protocol class"
+            );
+            // Both healthy mocks advertise `echo_tool`; the first (s1) survives the
+            // 077 guard — one tool lands, proving registration proceeded past the
+            // failed server exactly as the serial face would.
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the healthy servers' tools registered"
+            );
+        });
 }
 
 /// Guard (contract 186): the wiring's production source pins the
@@ -910,27 +1034,32 @@ fn test_catalog_fingerprint_matches_declaration_shape() {
     );
 }
 
-#[tokio::test]
-async fn test_handshake_success_persists_catalog() {
-    // The lock is dropped before the first `.await`: guard the HOME swap
-    // synchronously, then release (set_var is process-global, the await
-    // must not hold the mutex guard).
-    {
-        let _lock = CATALOG_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
+#[test]
+fn test_handshake_success_persists_catalog() {
+    // Sync test + block_on: the lock covers the WHOLE window including the
+    // runtime execution (an async test would have to release the guard
+    // before the first await, leaving the process-global HOME swap
+    // unprotected against sibling tests — the flake this shape replaces).
+    let _lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = CatalogHome::new();
-    let server = mock_server("persisted", true);
-    let registry = builtin_registry();
-    let (reports, warnings) =
-        shadow_mcp::wire_mcp_servers_with_reports(&registry, std::slice::from_ref(&server)).await;
-    assert!(warnings.is_empty(), "wires: {warnings:?}");
-    assert_eq!(reports.len(), 1);
-    // The landing persisted the advertised catalog under the fingerprint.
-    let entry = shadow_mcp::catalog::load(&server).expect("catalog entry persisted");
-    assert_eq!(entry.server, "persisted");
-    assert!(!entry.tools.is_empty(), "the advertised tools are recorded");
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let server = mock_server("persisted", true);
+            let registry = builtin_registry();
+            let (reports, warnings) =
+                shadow_mcp::wire_mcp_servers_with_reports(&registry, std::slice::from_ref(&server))
+                    .await;
+            assert!(warnings.is_empty(), "wires: {warnings:?}");
+            assert_eq!(reports.len(), 1);
+            // The landing persisted the advertised catalog under the
+            // fingerprint.
+            let entry = shadow_mcp::catalog::load(&server).expect("catalog entry persisted");
+            assert_eq!(entry.server, "persisted");
+            assert!(!entry.tools.is_empty(), "the advertised tools are recorded");
+        });
 }
 
 #[test]
@@ -994,4 +1123,150 @@ fn test_reserved_tool_reports_unreachable_before_landing() {
         message.contains("handshake"),
         "the handshake state is named: {message}"
     );
+}
+
+#[test]
+fn test_catalog_entries_fingerprint_addressed_no_collision() {
+    // Contract 186 revision: entries are addressed by the declaration
+    // FINGERPRINT, not the name — two distinct names whose characters
+    // sanitize to the same filename (`a/b` vs `a_b`) must never overwrite
+    // each other, and each `load` reads back its own tool set.
+    let _lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    let slash = McpWiringServer::stdio(
+        "a/b",
+        vec![mock_exe(), "--one".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(10),
+    );
+    let underscore = McpWiringServer::stdio(
+        "a_b",
+        vec![mock_exe(), "--two".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(10),
+    );
+    assert_ne!(
+        shadow_mcp::catalog::declaration_fingerprint(&slash),
+        shadow_mcp::catalog::declaration_fingerprint(&underscore),
+        "distinct declarations address distinct entries"
+    );
+    shadow_mcp::catalog::store(
+        &slash,
+        &[shadow_mcp::McpToolInfo {
+            name: "slash_tool".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    shadow_mcp::catalog::store(
+        &underscore,
+        &[shadow_mcp::McpToolInfo {
+            name: "underscore_tool".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    let slash_entry = shadow_mcp::catalog::load(&slash).expect("the slash-named entry survives");
+    let underscore_entry =
+        shadow_mcp::catalog::load(&underscore).expect("the underscore-named entry survives");
+    assert_eq!(slash_entry.tools[0].name, "slash_tool");
+    assert_eq!(underscore_entry.tools[0].name, "underscore_tool");
+}
+
+#[test]
+fn test_empty_toolset_handshake_removes_stale_catalog() {
+    // Contract 186 revision: an EMPTY advertised surface is a valid
+    // upgrade state — `store` must converge the derived cache by REMOVING
+    // the stale entry, never resurrecting the old tools through the next
+    // session's T0 face.
+    let _lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    let server = mock_server("upgraded", true);
+    shadow_mcp::catalog::store(
+        &server,
+        &[shadow_mcp::McpToolInfo {
+            name: "old_tool".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    assert!(
+        shadow_mcp::catalog::load(&server).is_some(),
+        "precondition: the pre-upgrade entry exists"
+    );
+    // The upgraded server advertises zero tools under the SAME declaration.
+    shadow_mcp::catalog::store(&server, &[]);
+    assert!(
+        shadow_mcp::catalog::load(&server).is_none(),
+        "the empty toolset removed the stale entry"
+    );
+    assert!(
+        shadow_mcp::catalog::load_by_name("upgraded").is_none(),
+        "the list face no longer sees the removed entry"
+    );
+}
+
+#[test]
+fn test_handshake_queue_wait_bounded_by_connect_budget() {
+    // Sync + block_on: the lock covers the WHOLE window including the
+    // runtime execution — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await
+    // (no isolation).
+    let _catalog_home_lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            // Contract 186 revision: the queue wait shares the server's
+            // connect_timeout budget — the 5th server behind the limit-4 window
+            // times out with a QUEUE-NAMING message instead of waiting unbounded
+            // for earlier slots to burn their budgets. A six-slot stack of
+            // --startup-delay servers would take 2 full rounds; the assertion is
+            // on the failing server's message, not the clock.
+            let servers: Vec<McpWiringServer> = (1..=5)
+                .map(|index| {
+                    McpWiringServer::stdio(
+                        format!("queued{index}"),
+                        vec![mock_exe(), "--startup-delay".to_owned(), "1500".to_owned()],
+                        Vec::new(),
+                        true,
+                        Duration::from_millis(500),
+                    )
+                })
+                .collect();
+            let started = std::time::Instant::now();
+            let outcomes = shadow_mcp::handshake_all(&servers).await;
+            let elapsed = started.elapsed();
+            let last = outcomes.last().expect("five outcomes");
+            let Err(warning) = &last.result else {
+                panic!("the queued server must fail its budget: {last:?}");
+            };
+            // The budget bounds the verdict either way: an inner handshake
+            // timeout names the precise elapsed budget, the queue-naming text
+            // appears when the permit wait itself exhausts it. What the contract
+            // pins is the BOUND: the 5th server's total wall clock stays inside
+            // ONE budget window plus the occupied slots' own timeouts — never a
+            // second full round of the earlier servers' budgets.
+            assert!(
+                warning.message.contains("queued") || warning.message.contains("timed out"),
+                "the message names a bounded timeout: {}",
+                warning.message
+            );
+            assert!(
+                elapsed >= Duration::from_millis(500),
+                "the budget window actually elapsed: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "the budget bounds the total wall clock (not 2 delay rounds): {elapsed:?}"
+            );
+        });
 }

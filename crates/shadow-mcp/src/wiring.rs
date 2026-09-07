@@ -295,14 +295,46 @@ pub struct HandshakeOutcome {
 /// arm in this same order, so the tool-table bytes and the report list are
 /// identical to the serial face. One server's failure degrades that server
 /// only (its outcome carries the warning).
+///
+/// The queue wait shares the server's `connect_timeout` budget (contract
+/// 186 revision): a server queued behind the limit-4 window waits for a
+/// permit under `tokio::time::timeout`, so its total time-to-verdict is
+/// bounded even when every earlier slot burns the full budget. A pure
+/// handshake timeout still surfaces the inner, more precise message
+/// first; the budget timeout names the queue wait.
 pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome> {
     let semaphore = Arc::new(Semaphore::new(MCP_CONNECT_CONCURRENCY));
     let mut futures = Vec::with_capacity(servers.len());
     for server in servers {
         let permit = Arc::clone(&semaphore);
         futures.push(async move {
-            let _permit = permit.acquire_owned().await;
-            handshake_one(server).await
+            let wait = tokio::time::timeout(server.connect_timeout, permit.acquire_owned()).await;
+            match wait {
+                // A permit arrived within the budget: run the inner
+                // handshake (its own timeout keeps the precise message).
+                Ok(Ok(permit)) => {
+                    let _permit = permit;
+                    handshake_one(server).await
+                }
+                // The budget expired while queued: the wait itself is the
+                // failure (the contract-186 queue-bounded face).
+                Err(_elapsed) => Err(McpWiringWarning {
+                    server: server.name.clone(),
+                    kind: "transport",
+                    message: format!(
+                        "queued behind the concurrency limit; connection budget of {:?} \
+                         expired before a handshake slot freed",
+                        server.connect_timeout
+                    ),
+                }),
+                // The semaphore is only closed by process teardown; a
+                // defensive warning keeps the arm total without a panic.
+                Ok(Err(_closed)) => Err(McpWiringWarning {
+                    server: server.name.clone(),
+                    kind: "transport",
+                    message: "handshake concurrency semaphore closed".to_owned(),
+                }),
+            }
         });
     }
     let resolved = futures::future::join_all(futures).await;

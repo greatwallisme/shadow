@@ -94,11 +94,15 @@ pub enum Command {
 pub enum McpAction {
     /// Declare a server, verify its handshake, and persist its tool
     /// catalog — the next session sees its tools from the first request.
+    ///
+    /// The stdio command is everything after `--` (clap forbids
+    /// trailing_var_arg on an option): `shadow mcp add docs -- npx -y
+    /// @org/server`. Exactly one of `-- <argv>` / `--url` is required.
     Add {
         /// The server name (as it appears in `[mcp.servers.<name>]`).
         name: String,
-        /// The stdio command + args, e.g. `-- npx -y @org/server`.
-        #[arg(long, num_args = 1.., trailing_var_arg = true)]
+        /// The stdio command + args, after `--` (e.g. `-- npx -y @org/server`).
+        #[arg(last = true)]
         command: Option<Vec<String>>,
         /// The remote endpoint URL (`http(s)://` or `sse://`).
         #[arg(long)]
@@ -245,7 +249,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             {
                 return code;
             }
-            mcp_cmd(action)
+            mcp_cmd(action).await
         }
     }
 }
@@ -253,9 +257,11 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
 /// The `shadow mcp` entry (contract 186 revision): add verifies the
 /// handshake and persists the catalog before the declaration lands;
 /// refresh re-runs that face for declared servers; list and remove are
-/// catalog-housekeeping faces. See `crates/shadow-cli/src/mcp_cmd.rs`.
-fn mcp_cmd(action: McpAction) -> ExitCode {
-    crate::mcp_cmd::run(action)
+/// catalog-housekeeping faces. Async because dispatch already runs inside
+/// the process runtime — a nested `Runtime::new()` would panic here. See
+/// `crates/shadow-cli/src/mcp_cmd.rs`.
+async fn mcp_cmd(action: McpAction) -> ExitCode {
+    crate::mcp_cmd::run(action).await
 }
 
 /// Builds the shared permission model for this invocation, applying the

@@ -954,7 +954,13 @@ pub(crate) async fn wire_mcp_into_registry(
     let Some(servers) = declared_mcp_servers(config) else {
         return (Vec::new(), Vec::new());
     };
-    let (reports, failed) = land_mcp_wiring(registry, &servers, handshake_for(&servers).await, &[]);
+    let (reports, failed, _warnings) = land_mcp_wiring(
+        registry,
+        &servers,
+        handshake_for(&servers).await,
+        &[],
+        McpWarningsFace::Stderr,
+    );
     (reports, failed)
 }
 
@@ -991,12 +997,24 @@ async fn handshake_for(
 /// Consumes the handshake outcomes: registration in declaration order,
 /// warning lines, and the failed-server list (contract 186 registration
 /// half — the same single implementation the aggregate face runs).
+///
+/// `warnings_face` picks where the wiring warnings go (contract 186
+/// revision): `Stderr` keeps the aggregate run/rpc/serve face (headless,
+/// no alternate screen); the interactive event-loop arm passes `Notice`
+/// — a raw stderr write inside the alternate screen corrupts the ratatui
+/// grid offset (the phantom-row class), so the warnings ride the timeline
+/// channel instead and the caller renders them.
 pub(crate) fn land_mcp_wiring(
     registry: &shadow_core::tools::ToolRegistry,
     servers: &[shadow_mcp::McpWiringServer],
     outcomes: Vec<shadow_mcp::HandshakeOutcome>,
     reserved: &[(String, Vec<shadow_mcp::ReservedHandle>)],
-) -> (Vec<shadow_mcp::McpServerReport>, Vec<String>) {
+    warnings_face: McpWarningsFace,
+) -> (
+    Vec<shadow_mcp::McpServerReport>,
+    Vec<String>,
+    Vec<shadow_mcp::McpWiringWarning>,
+) {
     // The reserved face (contract 186 revision): a server whose handshake
     // succeeded AND whose tools rode the wire from T0 connects its
     // reserved slots in place — no registry mutation beyond the identical
@@ -1033,19 +1051,38 @@ pub(crate) fn land_mcp_wiring(
     let declared: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
     let (reports, warnings) =
         shadow_mcp::register_wired(registry, servers, outcomes, &reserved_names);
-    // Every warning stays on stderr exactly as before (the 077 collision
-    // skip included); the failed list is declaration minus wired, so only
-    // servers with no report at all count as unreachable.
-    for warning in &warnings {
-        err_out(format!(
-            "shadow: warning: mcp server `{}` failed ({}): {}",
-            warning.server, warning.kind, warning.message
-        ));
-    }
+    // The failed list is declaration minus wired, so only servers with no
+    // report at all count as unreachable.
     let wired: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();
     let mut failed = declared;
     failed.retain(|name| !wired.contains(&name.as_str()));
-    (reports, failed)
+    // Warning face (contract 186 revision): the headless aggregate face
+    // prints each warning to stderr; the interactive face returns them so
+    // the event-loop arm can land them on the timeline (never a raw
+    // stderr write inside the alternate screen).
+    match warnings_face {
+        McpWarningsFace::Stderr => {
+            for warning in &warnings {
+                err_out(format!(
+                    "shadow: warning: mcp server `{}` failed ({}): {}",
+                    warning.server, warning.kind, warning.message
+                ));
+            }
+        }
+        McpWarningsFace::Timeline => {}
+    }
+    (reports, failed, warnings)
+}
+
+/// Where [`land_mcp_wiring`] sends its wiring warnings (contract 186
+/// revision): stderr for the headless faces, the timeline channel for the
+/// interactive event-loop arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpWarningsFace {
+    /// Headless faces (run/rpc/serve): print each warning to stderr.
+    Stderr,
+    /// Interactive arm: return the warnings; the caller renders them.
+    Timeline,
 }
 
 /// The interactive entry's background MCP wiring (contract 186): the

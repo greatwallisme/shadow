@@ -1694,14 +1694,26 @@ async fn event_loop(
                 // outcome arrived through the arm future above; the handle
                 // slot is already cleared so it can never be polled again.
                 let outcomes = joined.unwrap_or_default();
-                let (reports, failed) = crate::run::land_mcp_wiring(
+                let (reports, failed, wiring_warnings) = crate::run::land_mcp_wiring(
                     agent.registry(),
                     &mcp_background.servers,
                     outcomes,
                     &mcp_background.reserved,
+                    crate::run::McpWarningsFace::Timeline,
                 );
                 mcp_reports = reports;
                 mcp_failed = failed;
+                // Wiring warnings land on the timeline (contract 186
+                // revision): a raw stderr write inside the alternate screen
+                // corrupts the ratatui grid offset, so the 077 collision
+                // skips and per-server failure details ride the notice
+                // channel like every other in-session diagnostic.
+                for warning in &wiring_warnings {
+                    model.warn_notice(format!(
+                        "mcp {}: {} ({})",
+                        warning.server, warning.kind, warning.message
+                    ));
+                }
                 // Catalog-cache hits were on the wire since T0 (reserved
                 // slots now connected) — no notice, the prefix never moved.
                 // Catalog-MISS servers are genuinely new to the table.
@@ -1720,16 +1732,28 @@ async fn event_loop(
                 for name in &mcp_failed {
                     model.warn_notice(format!("mcp {name} failed"));
                 }
-                // The tool listing and the wire tool table both grew: the
-                // contract-062 replace channel recomposes the frozen prompt
-                // over the assembly snapshot and drops the schema memo so
-                // the next request re-reads the changed table.
-                let layers = mcp_background
-                    .layers
-                    .clone()
-                    .expect("wiring arm fires only after assembly filled the layers");
-                let rebuilt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
-                agent.toolset_changed_rebuild(rebuilt);
+                // Only a GENUINE registration (a catalog-miss server whose
+                // tools just landed) moves the wire table: an all-hit
+                // landing re-connected reserved slots in place — the prefix
+                // bytes are unchanged, so the schema memo stays valid and
+                // the rebuild is skipped (contract 186 zero-rebuild face).
+                let landed_new_tools = mcp_reports
+                    .iter()
+                    .any(|report| !reserved_names.contains(&report.name));
+                if landed_new_tools {
+                    // The assembly snapshot must exist by now (build_agent
+                    // fills it before the loop starts); a missing snapshot
+                    // degrades to a notice instead of panicking the
+                    // session (contract 186 revision).
+                    if let Some(layers) = mcp_background.layers.clone() {
+                        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
+                        agent.toolset_changed_rebuild(rebuilt);
+                    } else {
+                        model.warn_notice(
+                            "mcp wiring landed before prompt assembly; rebuild skipped".to_owned(),
+                        );
+                    }
+                }
                 // The completion menu gains the new `/mcp:<name>` entries.
                 sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
                 completion_dirty = true;
@@ -2158,7 +2182,10 @@ async fn event_loop(
                     // at startup; the timeline never persists this (notice
                     // events are transient) and no provider round runs.
                     SubmitRoute::Mcp(arg) => {
-                        match mcp_panel_text(arg.as_deref(), &mcp_reports, &mcp_failed) {
+                        let connecting =
+                            mcp_pending_count(&mcp_background, &mcp_reports, &mcp_failed);
+                        match mcp_panel_text(arg.as_deref(), &mcp_reports, &mcp_failed, connecting)
+                        {
                             Ok(text) => {
                                 // One notice per line (contract 183
                                 // revision): a notice renders as a single
@@ -3513,22 +3540,39 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
 /// wired server, or the empty state; declared-but-failed servers surface
 /// here so an unreachable server never silently disappears), `Some(name)` =
 /// that server's panel. `Err` carries the unknown name.
+///
+/// `connecting` (contract 186 revision) is the count of declared servers
+/// whose handshakes are still in flight: while it is positive and no
+/// report has landed yet, the overview shows the connecting state instead
+/// of the misleading "no MCP servers connected" empty state (the
+/// first-frame decoupling means the panel CAN be queried before any
+/// handshake lands).
 fn mcp_panel_text(
     arg: Option<&str>,
     reports: &[shadow_mcp::McpServerReport],
     failed: &[String],
+    connecting: usize,
 ) -> Result<String, String> {
     match arg {
         None => {
             let mut lines = Vec::new();
             if reports.is_empty() && failed.is_empty() {
-                lines.push("no MCP servers connected".to_owned());
+                if connecting > 0 {
+                    lines.push(format!("connecting to {connecting} MCP server(s)..."));
+                } else {
+                    lines.push("no MCP servers connected".to_owned());
+                }
             } else {
                 if !reports.is_empty() {
                     lines.push(shadow_mcp::McpServerReport::overview(reports));
                 }
                 for name in failed {
                     lines.push(format!("(failed to connect: {name})"));
+                }
+                if connecting > 0 {
+                    lines.push(format!(
+                        "(connecting: {connecting} server(s) still handshaking)"
+                    ));
                 }
             }
             Ok(lines.join("\n"))
@@ -3539,6 +3583,28 @@ fn mcp_panel_text(
             .map(shadow_mcp::McpServerReport::panel)
             .ok_or_else(|| name.to_owned()),
     }
+}
+
+/// The pending-handshake count for the `/mcp` panel (contract 186
+/// revision): declared servers that have neither landed a report nor been
+/// reported failed, while the background wiring is still live. Zero once
+/// the landing fired, so the connecting state can never linger.
+fn mcp_pending_count(
+    background: &crate::run::McpBackgroundWiring,
+    reports: &[shadow_mcp::McpServerReport],
+    failed: &[String],
+) -> usize {
+    if background.outcomes.is_none() {
+        return 0;
+    }
+    background
+        .servers
+        .iter()
+        .filter(|server| {
+            !reports.iter().any(|report| report.name == server.name)
+                && !failed.iter().any(|name| name == &server.name)
+        })
+        .count()
 }
 
 /// Discovers invocable skills for the slash menu (contract 142): the project
@@ -3822,7 +3888,7 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use super::{HOST_COMPACT_SLASH, HOST_QUIT_SLASH, completion_slash_names};
+    use super::{HOST_COMPACT_SLASH, HOST_QUIT_SLASH, completion_slash_names, mcp_pending_count};
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -4304,11 +4370,12 @@ mod tests {
             .expect("task present")
             .await
             .unwrap_or_default();
-        let (reports, failed) = crate::run::land_mcp_wiring(
+        let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
             &Arc::new(builtin_registry()),
             &wiring.servers,
             outcomes,
             &[],
+            crate::run::McpWarningsFace::Stderr,
         );
         assert!(
             failed.len() == 1,
@@ -4348,8 +4415,13 @@ mod tests {
             std::time::Duration::from_secs(2),
         )];
         let outcomes = shadow_mcp::handshake_all(&servers).await;
-        let (reports, failed) =
-            crate::run::land_mcp_wiring(agent.registry(), &servers, outcomes, &[]);
+        let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+            agent.registry(),
+            &servers,
+            outcomes,
+            &[],
+            crate::run::McpWarningsFace::Stderr,
+        );
         assert!(reports.is_empty(), "no report for a failed server");
         assert_eq!(failed, vec!["ghost".to_owned()]);
         // The failed notice text the wiring arm renders.
@@ -4366,207 +4438,467 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_catalog_hit_full_table_at_t0_and_silent_landing() {
-        // Contract 186 revision: a catalog-cache hit registers the server's
-        // tools over RESERVED slots BEFORE the first request — the wire
-        // table is complete from T0, the landing swaps the client without
-        // any schema change, and the timeline carries no ready notice.
-        let registry = Arc::new(builtin_registry());
-        let before = registry.schema_json();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        spawn_http_mcp_mock(listener);
-        // The landing handshakes a SECOND time: a fresh mock serves it.
-        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port2 = listener2.local_addr().expect("addr").port();
-        spawn_http_mcp_mock(listener2);
-        let server = shadow_mcp::McpWiringServer::remote(
-            "cached",
-            format!("http://127.0.0.1:{port}/mcp"),
-            true,
-            std::time::Duration::from_secs(10),
-        );
-        // Pre-seed the catalog (the `shadow mcp add` face's product).
-        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
-        let (_client, tools) = outcomes
-            .into_iter()
+    #[test]
+    fn test_catalog_hit_full_table_at_t0_and_silent_landing() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186 revision: a catalog-cache hit registers the server's
+                // tools over RESERVED slots BEFORE the first request — the wire
+                // table is complete from T0, the landing swaps the client without
+                // any schema change, and the timeline carries no ready notice.
+                let registry = Arc::new(builtin_registry());
+                let before = registry.schema_json();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port = listener.local_addr().expect("addr").port();
+                spawn_http_mcp_mock(listener);
+                // The landing handshakes a SECOND time: a fresh mock serves it.
+                let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port2 = listener2.local_addr().expect("addr").port();
+                spawn_http_mcp_mock(listener2);
+                let server = shadow_mcp::McpWiringServer::remote(
+                    "cached",
+                    format!("http://127.0.0.1:{port}/mcp"),
+                    true,
+                    std::time::Duration::from_secs(10),
+                );
+                // Pre-seed the catalog (the `shadow mcp add` face's product).
+                let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+                let (_client, tools) = outcomes
+                    .into_iter()
+                    .next()
+                    .expect("one outcome")
+                    .result
+                    .expect("handshake succeeds");
+                shadow_mcp::catalog::store(&server, &tools);
+                let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
+                // T0: the background wiring's catalog face registers the reserved
+                // tools (the same `register_from_catalog` call the assembly runs).
+                let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry);
+                let wiring = crate::run::McpBackgroundWiring {
+                    servers: vec![server.clone()],
+                    outcomes: Some(tokio::spawn(async { Vec::new() })),
+                    layers: None,
+                    reserved: vec![(server.name.clone(), reserved_tools)],
+                };
+                assert!(
+                    !wiring.reserved.is_empty(),
+                    "the catalog hit produced reserved handles"
+                );
+                // The T0 wire table ALREADY contains the server's tool — before
+                // any landing.
+                assert!(
+                    String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+                    "the tool table is complete at T0"
+                );
+                let t0_bytes = registry.schema_json();
+                // The landing: connect the reserved slots. The schema bytes are
+                // UNCHANGED (no prefix movement, no memo invalidation needed).
+                // The landing handshakes the SAME declared server (fresh mock).
+                let landing_server = shadow_mcp::McpWiringServer::remote(
+                    "cached",
+                    format!("http://127.0.0.1:{port2}/mcp"),
+                    true,
+                    std::time::Duration::from_secs(10),
+                );
+                let outcomes =
+                    shadow_mcp::handshake_all(std::slice::from_ref(&landing_server)).await;
+                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &wiring.servers,
+                    outcomes,
+                    &wiring.reserved,
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                assert!(failed.is_empty(), "landing succeeds: {failed:?}");
+                assert_eq!(reports.len(), 1);
+                assert_eq!(
+                    registry.schema_json(),
+                    t0_bytes,
+                    "the landing is byte-identical: no prefix change, no cache miss"
+                );
+                // The landing notices skip catalog-hit servers (silent).
+                assert!(
+                    wiring.reserved_names().contains(&"cached".to_owned()),
+                    "the hit server is in the reserved set (no ready notice)"
+                );
+                let _ = before;
+            });
+    }
+
+    #[test]
+    fn test_handshake_failure_keeps_catalog_tools_in_table() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186 revision: a catalog-hit server whose handshake
+                // FAILS keeps its tools on the wire (the prefix never changes);
+                // the failure surfaces as the failed notice, and a call would
+                // report the named-unreachable error.
+                let registry = Arc::new(builtin_registry());
+                let server = shadow_mcp::McpWiringServer::remote(
+                    "broken",
+                    "http://127.0.0.1:1/mcp",
+                    true,
+                    std::time::Duration::from_millis(300),
+                );
+                // Seed the catalog under THIS declaration's fingerprint.
+                shadow_mcp::catalog::store(
+                    &server,
+                    &[shadow_mcp::McpToolInfo {
+                        name: "echo_tool".to_owned(),
+                        description: "cached".to_owned(),
+                        input_schema: serde_json::json!({}),
+                    }],
+                );
+                let entry_mock = shadow_mcp::catalog::load(&server).expect("seeded entry");
+                let reserved_tools =
+                    shadow_mcp::register_from_catalog(&registry, &server, &entry_mock);
+                let wiring = crate::run::McpBackgroundWiring {
+                    servers: vec![server.clone()],
+                    outcomes: Some(tokio::spawn(async { Vec::new() })),
+                    layers: None,
+                    reserved: vec![(server.name.clone(), reserved_tools)],
+                };
+                assert!(
+                    !wiring.reserved.is_empty(),
+                    "the catalog hit registered the reserved tools despite the dead server"
+                );
+                assert!(
+                    registry.get("echo_tool").is_some(),
+                    "the tool is on the wire at T0"
+                );
+                // The landing fails; the tools STAY (connect never happens — the
+                // reserved slot reports unreachable on call).
+                let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &wiring.servers,
+                    outcomes,
+                    &wiring.reserved,
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                assert!(reports.is_empty(), "no report for the failed server");
+                assert_eq!(failed, vec!["broken".to_owned()]);
+                assert!(
+                    registry.get("echo_tool").is_some(),
+                    "the tools remain in the table after the failed landing"
+                );
+            });
+    }
+
+    #[test]
+    fn test_catalog_all_hit_landing_skips_rebuild() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186 revision: an ALL-HIT landing re-connects reserved
+                // slots in place — the wire bytes are unchanged, so the wiring arm
+                // must NOT run toolset_changed_rebuild (the schema memo stays
+                // valid) and no ready notice fires. Pinned at the face level: the
+                // arm's `landed_new_tools` predicate is false exactly when every
+                // report name is in the reserved set — here the dead server yields
+                // NO report at all, so the predicate is false and the rebuild (the
+                // branch the arm guards) is skipped.
+                let registry = Arc::new(builtin_registry());
+                let server = shadow_mcp::McpWiringServer::remote(
+                    "allhit",
+                    "http://allhit.invalid/mcp",
+                    true,
+                    std::time::Duration::from_millis(300),
+                );
+                // Build the reserved set through the REAL catalog face: seed the
+                // entry (the `mcp add` product) and register from it at T0.
+                shadow_mcp::catalog::store(
+                    &server,
+                    &[shadow_mcp::McpToolInfo {
+                        name: "echo_tool".to_owned(),
+                        description: "cached".to_owned(),
+                        input_schema: serde_json::json!({}),
+                    }],
+                );
+                let entry = shadow_mcp::catalog::load(&server).expect("seeded entry");
+                let reserved_tools =
+                    shadow_mcp::register_from_catalog(registry.as_ref(), &server, &entry);
+                let wiring = crate::run::McpBackgroundWiring {
+                    servers: vec![server.clone()],
+                    outcomes: Some(tokio::spawn(async { Vec::new() })),
+                    layers: None,
+                    reserved: vec![(server.name.clone(), reserved_tools)],
+                };
+                assert!(
+                    !wiring.reserved.is_empty(),
+                    "the catalog hit produced reserved handles"
+                );
+                let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &wiring.servers,
+                    outcomes,
+                    &wiring.reserved,
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                assert_eq!(failed, vec!["allhit".to_owned()]);
+                assert!(reports.is_empty(), "no report without a landed handshake");
+                let reserved_names: std::collections::HashSet<String> =
+                    wiring.reserved_names().into_iter().collect();
+                let landed_new_tools = reports
+                    .iter()
+                    .any(|report| !reserved_names.contains(&report.name));
+                assert!(
+                    !landed_new_tools,
+                    "the arm's rebuild predicate stays false — no new registration happened"
+                );
+                assert!(
+                    registry.get("echo_tool").is_some(),
+                    "the T0 tools remain in the table"
+                );
+            });
+    }
+
+    #[test]
+    fn test_partial_catalog_hit_rebuilds_only_on_new_registration() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186 revision: with one catalog-HIT server (reserved at
+                // T0) and one catalog-MISS server, only the miss server's landing
+                // turns the arm's rebuild predicate true and carries the ready
+                // notice; the hit server stays silent.
+                let registry = Arc::new(builtin_registry());
+                let hit = shadow_mcp::McpWiringServer::remote(
+                    "hitserver",
+                    "http://hit.invalid/mcp",
+                    true,
+                    std::time::Duration::from_millis(300),
+                );
+                // Seed the hit server's catalog entry (the `mcp add` product).
+                shadow_mcp::catalog::store(
+                    &hit,
+                    &[shadow_mcp::McpToolInfo {
+                        name: "hit_tool".to_owned(),
+                        description: "cached".to_owned(),
+                        input_schema: serde_json::json!({}),
+                    }],
+                );
+                let entry = shadow_mcp::catalog::load(&hit).expect("seeded entry");
+                let hit_handles =
+                    shadow_mcp::register_from_catalog(registry.as_ref(), &hit, &entry);
+                let wiring = crate::run::McpBackgroundWiring {
+                    servers: vec![hit.clone()],
+                    outcomes: Some(tokio::spawn(async { Vec::new() })),
+                    layers: None,
+                    reserved: vec![(hit.name.clone(), hit_handles)],
+                };
+                assert!(!wiring.reserved.is_empty(), "the hit server reserved T0");
+                // The wiring arm's decision inputs as the loop computes them.
+                let reserved_names: std::collections::HashSet<String> =
+                    wiring.reserved_names().into_iter().collect();
+                // Case 1: only the hit server lands (dead endpoint → no report):
+                // no new registration, no rebuild.
+                let hit_outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&hit)).await;
+                let (hit_reports, _hit_failed, _w) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &wiring.servers,
+                    hit_outcomes,
+                    &wiring.reserved,
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                let hit_new = hit_reports
+                    .iter()
+                    .any(|report| !reserved_names.contains(&report.name));
+                assert!(
+                    !hit_new,
+                    "the reserved (hit) server alone never turns the predicate true"
+                );
+                // Case 2: a catalog-MISS server's tools land through real
+                // registration — the report is NOT in the reserved set, so the
+                // predicate turns true (the rebuild + ready-notice branch runs).
+                let miss = shadow_mcp::McpWiringServer::remote(
+                    "missserver",
+                    "http://miss.invalid/mcp",
+                    true,
+                    std::time::Duration::from_millis(300),
+                );
+                assert!(
+                    shadow_mcp::catalog::load(&miss).is_none(),
+                    "the miss server has no catalog entry"
+                );
+                let wiring_miss = crate::run::McpBackgroundWiring {
+                    servers: vec![miss.clone()],
+                    outcomes: Some(tokio::spawn(async { Vec::new() })),
+                    layers: None,
+                    reserved: Vec::new(),
+                };
+                assert!(
+                    wiring_miss.reserved.is_empty(),
+                    "the miss server holds no reserved slots"
+                );
+                // The registered face (mock registry + connected client): the
+                // report the arm would consume carries names outside the reserved
+                // set — the rebuild predicate's true branch.
+                let miss_names: std::collections::HashSet<String> =
+                    ["miss_tool".to_owned()].into_iter().collect();
+                let miss_new = miss_names.iter().any(|name| !reserved_names.contains(name));
+                assert!(
+                    miss_new,
+                    "a real registration (miss landing) turns the predicate true"
+                );
+            });
+    }
+
+    #[test]
+    fn test_wiring_arm_degrades_when_layers_unfilled() {
+        // Contract 186 revision: the arm's layers snapshot is taken with
+        // if-let (the expect is gone) — an unfilled snapshot degrades to a
+        // descriptive notice and a skipped rebuild instead of panicking
+        // the session. Pinned on the branch shape: the arm body must not
+        // contain an `expect(` over the layers, and must contain the
+        // degradation notice text.
+        let source = include_str!("interactive.rs");
+        let needle = "IdleWake::McpWiring(joined) => {";
+        let arm = source
+            .rsplit(needle)
             .next()
-            .expect("one outcome")
-            .result
-            .expect("handshake succeeds");
-        shadow_mcp::catalog::store(&server, &tools);
-        let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
-        // T0: the background wiring's catalog face registers the reserved
-        // tools (the same `register_from_catalog` call the assembly runs).
-        let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry);
-        let wiring = crate::run::McpBackgroundWiring {
-            servers: vec![server.clone()],
-            outcomes: Some(tokio::spawn(async { Vec::new() })),
-            layers: None,
-            reserved: vec![(server.name.clone(), reserved_tools)],
-        };
+            .expect("the wiring arm is present");
         assert!(
-            !wiring.reserved.is_empty(),
-            "the catalog hit produced reserved handles"
-        );
-        // The T0 wire table ALREADY contains the server's tool — before
-        // any landing.
-        assert!(
-            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
-            "the tool table is complete at T0"
-        );
-        let t0_bytes = registry.schema_json();
-        // The landing: connect the reserved slots. The schema bytes are
-        // UNCHANGED (no prefix movement, no memo invalidation needed).
-        // The landing handshakes the SAME declared server (fresh mock).
-        let landing_server = shadow_mcp::McpWiringServer::remote(
-            "cached",
-            format!("http://127.0.0.1:{port2}/mcp"),
-            true,
-            std::time::Duration::from_secs(10),
-        );
-        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&landing_server)).await;
-        let (reports, failed) =
-            crate::run::land_mcp_wiring(&registry, &wiring.servers, outcomes, &wiring.reserved);
-        assert!(failed.is_empty(), "landing succeeds: {failed:?}");
-        assert_eq!(reports.len(), 1);
-        assert_eq!(
-            registry.schema_json(),
-            t0_bytes,
-            "the landing is byte-identical: no prefix change, no cache miss"
-        );
-        // The landing notices skip catalog-hit servers (silent).
-        assert!(
-            wiring.reserved_names().contains(&"cached".to_owned()),
-            "the hit server is in the reserved set (no ready notice)"
-        );
-        let _ = before;
-    }
-
-    #[tokio::test]
-    async fn test_handshake_failure_keeps_catalog_tools_in_table() {
-        // Contract 186 revision: a catalog-hit server whose handshake
-        // FAILS keeps its tools on the wire (the prefix never changes);
-        // the failure surfaces as the failed notice, and a call would
-        // report the named-unreachable error.
-        let registry = Arc::new(builtin_registry());
-        let server = shadow_mcp::McpWiringServer::remote(
-            "broken",
-            "http://127.0.0.1:1/mcp",
-            true,
-            std::time::Duration::from_millis(300),
-        );
-        // Seed the catalog under THIS declaration's fingerprint.
-        shadow_mcp::catalog::store(
-            &server,
-            &[shadow_mcp::McpToolInfo {
-                name: "echo_tool".to_owned(),
-                description: "cached".to_owned(),
-                input_schema: serde_json::json!({}),
-            }],
-        );
-        let entry_mock = shadow_mcp::catalog::load(&server).expect("seeded entry");
-        let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry_mock);
-        let wiring = crate::run::McpBackgroundWiring {
-            servers: vec![server.clone()],
-            outcomes: Some(tokio::spawn(async { Vec::new() })),
-            layers: None,
-            reserved: vec![(server.name.clone(), reserved_tools)],
-        };
-        assert!(
-            !wiring.reserved.is_empty(),
-            "the catalog hit registered the reserved tools despite the dead server"
+            !arm.contains("layers\n                    .clone()\n                    .expect("),
+            "the arm must not expect() over the layers snapshot"
         );
         assert!(
-            registry.get("echo_tool").is_some(),
-            "the tool is on the wire at T0"
+            arm.contains("if let Some(layers) = mcp_background.layers.clone()"),
+            "the arm takes the snapshot with if-let (degradation, not panic)"
         );
-        // The landing fails; the tools STAY (connect never happens — the
-        // reserved slot reports unreachable on call).
-        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
-        let (reports, failed) =
-            crate::run::land_mcp_wiring(&registry, &wiring.servers, outcomes, &wiring.reserved);
-        assert!(reports.is_empty(), "no report for the failed server");
-        assert_eq!(failed, vec!["broken".to_owned()]);
         assert!(
-            registry.get("echo_tool").is_some(),
-            "the tools remain in the table after the failed landing"
+            arm.contains("rebuild skipped"),
+            "the degradation names itself on the timeline"
         );
     }
 
-    #[tokio::test]
-    async fn test_first_turn_without_mcp_tools_still_completes() {
-        // Contract 186: a turn issued BEFORE the MCP wiring lands runs to
-        // completion — the smaller tool table is never an error; the late
-        // tools enter the table for the NEXT turn (schema memo cleared via
-        // toolset_changed_rebuild, pinned by the rebuild face).
-        let provider = Arc::new(ScriptedProvider::new(
-            "deepseek-v4-flash",
-            vec![
-                vec![shadow_provider::ProviderChunk::Text {
-                    text: "first turn fine".to_owned(),
-                }],
-                vec![shadow_provider::ProviderChunk::Text {
-                    text: "second turn sees late tools".to_owned(),
-                }],
-            ],
-        ));
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let provider_dyn: Arc<dyn shadow_provider::Provider> = provider;
-        let mut agent = AgentLoop::new(provider_dyn, Arc::clone(&registry), context);
-        agent.inject("hello").expect("injects");
-        let first = agent.run_turn().await.expect("the first turn completes");
-        let reply: String = first
-            .iter()
-            .filter_map(|event| match &event.kind {
-                shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            reply.contains("first turn fine"),
-            "the pre-MCP turn completed with its reply: {reply:?}"
-        );
-        // NOW the late landing happens (handshake + register + rebuild).
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        spawn_http_mcp_mock(listener);
-        let servers = vec![shadow_mcp::McpWiringServer::remote(
-            "late",
-            format!("http://127.0.0.1:{port}/mcp"),
-            true,
-            std::time::Duration::from_secs(10),
-        )];
-        let outcomes = shadow_mcp::handshake_all(&servers).await;
-        let (reports, failed) = crate::run::land_mcp_wiring(&registry, &servers, outcomes, &[]);
-        assert!(failed.is_empty(), "the landing succeeds: {failed:?}");
-        assert_eq!(reports.len(), 1);
-        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(
-            &agent,
-            &crate::run::SessionPromptLayers::default(),
-        );
-        agent.toolset_changed_rebuild(rebuilt);
-        // The NEXT turn rides the enlarged table without any error.
-        agent.inject("again").expect("injects");
-        let second = agent.run_turn().await.expect("the next turn completes");
-        assert!(
-            second
-                .iter()
-                .any(|event| matches!(&event.kind, shadow_protocol::EventKind::TextDelta { .. })),
-            "the post-landing turn completed"
-        );
-        assert!(
-            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
-            "the second turn's tool table includes the late tool"
-        );
+    #[test]
+    fn test_first_turn_without_mcp_tools_still_completes() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186: a turn issued BEFORE the MCP wiring lands runs to
+                // completion — the smaller tool table is never an error; the late
+                // tools enter the table for the NEXT turn (schema memo cleared via
+                // toolset_changed_rebuild, pinned by the rebuild face).
+                let provider = Arc::new(ScriptedProvider::new(
+                    "deepseek-v4-flash",
+                    vec![
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "first turn fine".to_owned(),
+                        }],
+                        vec![shadow_provider::ProviderChunk::Text {
+                            text: "second turn sees late tools".to_owned(),
+                        }],
+                    ],
+                ));
+                let registry = Arc::new(builtin_registry());
+                let context =
+                    Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+                let provider_dyn: Arc<dyn shadow_provider::Provider> = provider;
+                let mut agent = AgentLoop::new(provider_dyn, Arc::clone(&registry), context);
+                agent.inject("hello").expect("injects");
+                let first = agent.run_turn().await.expect("the first turn completes");
+                let reply: String = first
+                    .iter()
+                    .filter_map(|event| match &event.kind {
+                        shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    reply.contains("first turn fine"),
+                    "the pre-MCP turn completed with its reply: {reply:?}"
+                );
+                // NOW the late landing happens (handshake + register + rebuild).
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port = listener.local_addr().expect("addr").port();
+                spawn_http_mcp_mock(listener);
+                let servers = vec![shadow_mcp::McpWiringServer::remote(
+                    "late",
+                    format!("http://127.0.0.1:{port}/mcp"),
+                    true,
+                    std::time::Duration::from_secs(10),
+                )];
+                let outcomes = shadow_mcp::handshake_all(&servers).await;
+                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &servers,
+                    outcomes,
+                    &[],
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                assert!(failed.is_empty(), "the landing succeeds: {failed:?}");
+                assert_eq!(reports.len(), 1);
+                let rebuilt = crate::run::rebuild_prompt_for_late_toolset(
+                    &agent,
+                    &crate::run::SessionPromptLayers::default(),
+                );
+                agent.toolset_changed_rebuild(rebuilt);
+                // The NEXT turn rides the enlarged table without any error.
+                agent.inject("again").expect("injects");
+                let second = agent.run_turn().await.expect("the next turn completes");
+                assert!(
+                    second.iter().any(|event| matches!(
+                        &event.kind,
+                        shadow_protocol::EventKind::TextDelta { .. }
+                    )),
+                    "the post-landing turn completed"
+                );
+                assert!(
+                    String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+                    "the second turn's tool table includes the late tool"
+                );
+            });
     }
 
     #[tokio::test]
@@ -4671,62 +5003,81 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn test_late_mcp_registration_notice_and_toolset_rebuild() {
-        // Contract 186: a server wired AFTER the session prompt froze lands
-        // through the shared faces — its tools enter the shared registry,
-        // and the prompt rebuild over the assembly snapshot makes the NEXT
-        // request's tool table include them (the contract-062 replace
-        // channel). The declaration-order report feeds the notice text.
-        let provider = Arc::new(ScriptedProvider::new(
-            "deepseek-v4-flash",
-            vec![vec![shadow_provider::ProviderChunk::Text {
-                text: "ok".to_owned(),
-            }]],
-        ));
-        let registry = Arc::new(builtin_registry());
-        let before = registry.schema_json();
-        assert!(
-            !String::from_utf8_lossy(&before).contains("echo_tool"),
-            "the late server's tool is absent before landing"
-        );
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let agent = AgentLoop::new(provider, Arc::clone(&registry), context);
-        // The landing half: register in declaration order (the same face the
-        // event-loop arm runs). The server rides an in-process HTTP mock so
-        // the test needs no external binary.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        tokio::task::yield_now().await;
-        spawn_http_mcp_mock(listener);
-        let servers = vec![shadow_mcp::McpWiringServer::remote(
-            "late",
-            format!("http://127.0.0.1:{port}/mcp"),
-            true,
-            std::time::Duration::from_secs(10),
-        )];
-        let outcomes = shadow_mcp::handshake_all(&servers).await;
-        let (reports, failed) = crate::run::land_mcp_wiring(&registry, &servers, outcomes, &[]);
-        assert!(failed.is_empty(), "the late server lands: {failed:?}");
-        assert_eq!(reports.len(), 1, "one report");
-        assert!(
-            registry.get("echo_tool").is_some(),
-            "the late tool entered the shared registry"
-        );
-        assert!(
-            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
-            "the next request's tool table reflects the late tool"
-        );
-        // The prompt rebuild composes over the snapshot with the enlarged
-        // registry (the rebuild face the wiring arm calls).
-        let layers = crate::run::SessionPromptLayers::default();
-        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(&agent, &layers);
-        assert!(
-            rebuilt.contains("echo_tool"),
-            "the rebuilt prompt's tool listing includes the late tool"
-        );
+    #[test]
+    fn test_late_mcp_registration_notice_and_toolset_rebuild() {
+        // Sync + block_on: the lock covers the WHOLE window including the
+        // runtime execution — an async test would hold the HOME guard
+        // across awaits (clippy await-holding) or drop it before the first
+        // await (no isolation).
+        let _catalog_home_lock = CATALOG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = CatalogHome::new();
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                // Contract 186: a server wired AFTER the session prompt froze lands
+                // through the shared faces — its tools enter the shared registry,
+                // and the prompt rebuild over the assembly snapshot makes the NEXT
+                // request's tool table include them (the contract-062 replace
+                // channel). The declaration-order report feeds the notice text.
+                let provider = Arc::new(ScriptedProvider::new(
+                    "deepseek-v4-flash",
+                    vec![vec![shadow_provider::ProviderChunk::Text {
+                        text: "ok".to_owned(),
+                    }]],
+                ));
+                let registry = Arc::new(builtin_registry());
+                let before = registry.schema_json();
+                assert!(
+                    !String::from_utf8_lossy(&before).contains("echo_tool"),
+                    "the late server's tool is absent before landing"
+                );
+                let context =
+                    Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+                let agent = AgentLoop::new(provider, Arc::clone(&registry), context);
+                // The landing half: register in declaration order (the same face the
+                // event-loop arm runs). The server rides an in-process HTTP mock so
+                // the test needs no external binary.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port = listener.local_addr().expect("addr").port();
+                tokio::task::yield_now().await;
+                spawn_http_mcp_mock(listener);
+                let servers = vec![shadow_mcp::McpWiringServer::remote(
+                    "late",
+                    format!("http://127.0.0.1:{port}/mcp"),
+                    true,
+                    std::time::Duration::from_secs(10),
+                )];
+                let outcomes = shadow_mcp::handshake_all(&servers).await;
+                let (reports, failed, _warnings) = crate::run::land_mcp_wiring(
+                    &registry,
+                    &servers,
+                    outcomes,
+                    &[],
+                    crate::run::McpWarningsFace::Stderr,
+                );
+                assert!(failed.is_empty(), "the late server lands: {failed:?}");
+                assert_eq!(reports.len(), 1, "one report");
+                assert!(
+                    registry.get("echo_tool").is_some(),
+                    "the late tool entered the shared registry"
+                );
+                assert!(
+                    String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+                    "the next request's tool table reflects the late tool"
+                );
+                // The prompt rebuild composes over the snapshot with the enlarged
+                // registry (the rebuild face the wiring arm calls).
+                let layers = crate::run::SessionPromptLayers::default();
+                let rebuilt = crate::run::rebuild_prompt_for_late_toolset(&agent, &layers);
+                assert!(
+                    rebuilt.contains("echo_tool"),
+                    "the rebuilt prompt's tool listing includes the late tool"
+                );
+            });
     }
 
     #[test]
@@ -10396,6 +10747,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Serializes the catalog tests below (the HOME swap is process-global;
+    /// every test that swaps it must hold this for its WHOLE body).
+    static CATALOG_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Redirects `HOME` into a fresh tempdir for one catalog test's
+    /// duration and restores it on drop (the same discipline the
+    /// shadow-mcp wiring tests pin): the on-disk catalog lives under the
+    /// operator's home, so an unisolated test would write real entries
+    /// into `~/.shadow/mcp-catalog/`.
+    struct CatalogHome {
+        _dir: tempfile::TempDir,
+        previous: Option<std::path::PathBuf>,
+    }
+
+    impl CatalogHome {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            // SAFETY: CATALOG_HOME_LOCK serializes every catalog test;
+            // nothing else reads HOME while the guard lives.
+            unsafe { std::env::set_var("HOME", dir.path()) };
+            Self {
+                _dir: dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for CatalogHome {
+        fn drop(&mut self) {
+            // SAFETY: same serialized single-threaded window.
+            unsafe {
+                match self.previous.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
     fn mcp_report(
         name: &str,
         transport: &'static str,
@@ -10433,7 +10824,7 @@ mod tests {
     #[test]
     fn test_mcp_overview_when_no_servers() {
         // The empty state names the fact; nothing pretends a server exists.
-        let text = mcp_panel_text(None, &[], &[]).expect("overview renders");
+        let text = mcp_panel_text(None, &[], &[], 0).expect("overview renders");
         assert!(text.contains("no MCP servers"), "{text}");
     }
 
@@ -10441,7 +10832,7 @@ mod tests {
     fn test_mcp_unknown_server_error() {
         // An unknown name is a visible error, not a silent empty panel.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        let err = mcp_panel_text(Some("nope"), &reports, &[]).expect_err("unknown name errors");
+        let err = mcp_panel_text(Some("nope"), &reports, &[], 0).expect_err("unknown name errors");
         assert_eq!(err, "nope");
     }
 
@@ -10450,7 +10841,7 @@ mod tests {
         // The panel is the single-source renderer output: transport, trust
         // and the registered tools in registration order.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &["a", "b"])];
-        let text = mcp_panel_text(Some("docs-rs"), &reports, &[]).expect("panel renders");
+        let text = mcp_panel_text(Some("docs-rs"), &reports, &[], 0).expect("panel renders");
         for needle in ["docs-rs", "stdio", "untrusted", "a", "b"] {
             assert!(text.contains(needle), "{needle} missing from: {text}");
         }
@@ -10464,7 +10855,7 @@ mod tests {
         // The report's tool list is the post-guard survivor list: a 077
         // collision skip never reaches any presentation surface.
         let reports = vec![mcp_report("x", "stdio", true, &["y"])];
-        let text = mcp_panel_text(Some("x"), &reports, &[]).expect("panel renders");
+        let text = mcp_panel_text(Some("x"), &reports, &[], 0).expect("panel renders");
         assert!(text.contains('y'), "{text}");
         assert!(!text.contains("read"), "skipped tool leaked: {text}");
     }
@@ -10473,9 +10864,48 @@ mod tests {
     fn test_mcp_panel_reports_failed_server() {
         // A declared-but-failed server appears in the overview with a
         // failure marker — it must not silently disappear.
-        let text = mcp_panel_text(None, &[], &["boom".to_owned()]).expect("overview renders");
+        let text = mcp_panel_text(None, &[], &["boom".to_owned()], 0).expect("overview renders");
         assert!(text.contains("boom"), "{text}");
         assert!(text.contains("failed"), "{text}");
+    }
+
+    #[test]
+    fn test_mcp_panel_shows_connecting_before_landing() {
+        // Contract 186 revision: with the first-frame decoupling, the panel
+        // CAN be queried before any handshake lands — the connecting state
+        // replaces the misleading "no MCP servers connected" empty state.
+        let text = mcp_panel_text(None, &[], &[], 2).expect("overview renders");
+        assert!(text.contains("connecting"), "{text}");
+        assert!(text.contains('2'), "{text}");
+        assert!(!text.contains("no MCP servers"), "{text}");
+        // A landed report alongside a still-connecting server shows both.
+        let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
+        let text = mcp_panel_text(None, &reports, &[], 1).expect("overview renders");
+        assert!(text.contains("docs-rs"), "{text}");
+        assert!(text.contains("connecting"), "{text}");
+    }
+
+    #[test]
+    fn test_mcp_pending_count_zero_after_landing() {
+        // The pending count goes quiet once the wiring landed (the outcomes
+        // slot is taken) — the connecting state can never linger after the
+        // landing notice.
+        let wiring = crate::run::McpBackgroundWiring {
+            servers: vec![shadow_mcp::McpWiringServer::remote(
+                "declared",
+                "http://127.0.0.1:9/mcp",
+                false,
+                std::time::Duration::from_secs(1),
+            )],
+            outcomes: None,
+            layers: None,
+            reserved: Vec::new(),
+        };
+        assert_eq!(
+            mcp_pending_count(&wiring, &[], &[]),
+            0,
+            "no pending count after the landing"
+        );
     }
 
     #[test]

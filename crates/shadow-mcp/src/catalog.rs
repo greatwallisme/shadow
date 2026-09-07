@@ -88,29 +88,45 @@ pub struct CatalogEntry {
 pub fn load(server: &crate::McpWiringServer) -> Option<CatalogEntry> {
     let dir = catalog_dir()?;
     let fingerprint = declaration_fingerprint(server);
-    let bytes = std::fs::read(entry_path(&dir, &server.name)).ok()?;
+    let bytes = std::fs::read(entry_path(&dir, &fingerprint)).ok()?;
     let entry: CatalogEntry = serde_json::from_slice(&bytes).ok()?;
     (entry.fingerprint == fingerprint && !entry.tools.is_empty()).then_some(entry)
 }
 
-/// Reads a cached catalog by NAME (the `shadow mcp list` face): the
-/// entry's fingerprint is checked by the caller when it matters; here the
-/// name-keyed lookup is the point.
+/// Reads a cached catalog by SERVER NAME (the `shadow mcp list` face):
+/// the directory is scanned and every entry whose recorded server matches
+/// the name is returned. The name is diagnostic metadata (the entries are
+/// fingerprint-addressed, so a renamed server's old entry lingers under
+/// the old name until `remove`/`refresh` collects it).
 #[must_use]
 pub fn load_by_name(server_name: &str) -> Option<CatalogEntry> {
-    let dir = catalog_dir()?;
-    let bytes = std::fs::read(entry_path(&dir, server_name)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    entries()
+        .into_iter()
+        .find(|entry| entry.server == server_name)
 }
 
 /// Persists a server's advertised catalog after a successful handshake.
-/// Best-effort: a write failure degrades to no-cache (the next session
-/// re-reads through the handshake) and is invisible to the session.
+///
+/// The entry file is addressed by the DECLARATION FINGERPRINT (not the
+/// name): two distinct names whose characters sanitize to the same file
+/// (`a/b` vs `a_b`) must never overwrite each other, and a name edit is
+/// itself a fingerprint change, so the fingerprint is the only collision
+/// free address. The write is atomic (tmp + rename): a crash mid-write
+/// leaves the previous entry intact, never a torn JSON. An EMPTY tool
+/// list removes any existing entry instead of short-circuiting: a server
+/// that legitimately upgraded to zero tools must converge the derived
+/// cache (the stale tools must not resurrect through the next session's
+/// T0 face). Best-effort overall: a write failure degrades to no-cache.
 pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     let Some(dir) = catalog_dir() else {
         return;
     };
+    let fingerprint = declaration_fingerprint(server);
+    let path = entry_path(&dir, &fingerprint);
     if tools.is_empty() {
+        // The convergence face: an empty advertised surface is a valid
+        // state, and the previous entry must not survive it.
+        let _ = std::fs::remove_file(&path);
         return;
     }
     if std::fs::create_dir_all(&dir).is_err() {
@@ -118,62 +134,103 @@ pub fn store(server: &crate::McpWiringServer, tools: &[McpToolInfo]) {
     }
     let entry = CatalogEntry {
         server: server.name.clone(),
-        fingerprint: declaration_fingerprint(server),
+        fingerprint: fingerprint.clone(),
         tools: tools.to_vec(),
     };
     let Ok(bytes) = serde_json::to_vec_pretty(&entry) else {
         return;
     };
-    let _ = std::fs::write(entry_path(&dir, &server.name), bytes);
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&temp);
 }
 
-/// Removes a server's catalog entry (the `refresh` failure path and the
-/// user-facing reset). Missing file is fine.
+/// Removes one server's catalog entries — every fingerprint-addressed
+/// entry whose recorded server name matches (the `refresh` failure path
+/// and the user-facing reset). Missing files are fine; a stale entry
+/// captured under an older fingerprint of the same server is collected
+/// too (a name-keyed reset must not leave orphans behind).
 pub fn remove(server_name: &str) {
-    if let Some(dir) = catalog_dir() {
-        let _ = std::fs::remove_file(entry_path(&dir, server_name));
+    let Some(dir) = catalog_dir() else {
+        return;
+    };
+    for path in entry_files(&dir) {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(entry) = serde_json::from_slice::<CatalogEntry>(&bytes)
+            && entry.server == server_name
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
-/// Lists every cached server name (the `shadow mcp list` face).
+/// Lists the persisted catalog summaries (the `shadow mcp list` face):
+/// one per entry file, parsed so the report carries the recorded server
+/// name and tool count rather than a filename stem guess.
 #[must_use]
-pub fn list() -> Vec<String> {
+pub fn list() -> Vec<CatalogSummary> {
+    let mut summaries: Vec<CatalogSummary> = entries()
+        .into_iter()
+        .map(|entry| CatalogSummary {
+            server: entry.server,
+            tools: entry.tools.len(),
+        })
+        .collect();
+    summaries.sort_by(|a, b| a.server.cmp(&b.server));
+    summaries.dedup_by(|a, b| a.server == b.server);
+    summaries
+}
+
+/// One listed catalog entry (the `shadow mcp list` projection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSummary {
+    /// The server name recorded at capture time.
+    pub server: String,
+    /// The number of tools the entry holds.
+    pub tools: usize,
+}
+
+/// Reads every parsable catalog entry in the directory.
+fn entries() -> Vec<CatalogEntry> {
     let Some(dir) = catalog_dir() else {
         return Vec::new();
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
+    entry_files(&dir)
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .collect()
+}
+
+/// Every catalog entry file (fingerprint-addressed `<fingerprint>.json`),
+/// sorted for a deterministic scan order.
+fn entry_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
-            } else {
-                None
-            }
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy().len() == 16)
         })
         .collect();
-    names.sort();
-    names
+    files.sort();
+    files
 }
 
-/// The per-server entry path: the sanitized server name (`<name>.json`).
-/// A name containing path separators is rejected by the same ASCII-safe
-/// sanitization the session store uses for ids.
-fn entry_path(dir: &std::path::Path, server_name: &str) -> PathBuf {
-    let safe: String = server_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    dir.join(format!("{safe}.json"))
+/// The per-entry path: fingerprint-addressed (`<fingerprint>.json`). The
+/// fingerprint is hex (16 lowercase chars), so the address needs no
+/// sanitization and two distinct declarations can never collide on one
+/// file.
+fn entry_path(dir: &std::path::Path, fingerprint: &str) -> PathBuf {
+    dir.join(format!("{fingerprint}.json"))
 }
 
 /// Reorders advertised tools into a stable key order for schema rendering

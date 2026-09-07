@@ -7,19 +7,28 @@
 //! (the KV-cache prefix is complete from turn one — the catalog cache's
 //! whole point). `refresh` re-runs that face for declared servers; `list`
 //! and `remove` are the catalog-housekeeping faces.
+//!
+//! The command family runs inside the process runtime (dispatch is
+//! already async): a nested `Runtime::new()` here would panic on the
+//! runtime worker thread.
 
-use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use shadow_mcp::McpWiringServer;
 
 /// Runs one `shadow mcp` action.
-#[must_use]
-pub fn run(action: crate::McpAction) -> ExitCode {
-    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime for the mcp command");
-    runtime.block_on(async {
-        match action {
-            crate::McpAction::Add {
+pub async fn run(action: crate::McpAction) -> ExitCode {
+    match action {
+        crate::McpAction::Add {
+            name,
+            command,
+            url,
+            env_vars,
+            trusted,
+            connect_timeout_secs,
+            global,
+        } => {
+            add(
                 name,
                 command,
                 url,
@@ -27,27 +36,17 @@ pub fn run(action: crate::McpAction) -> ExitCode {
                 trusted,
                 connect_timeout_secs,
                 global,
-            } => {
-                add(
-                    name,
-                    command,
-                    url,
-                    env_vars,
-                    trusted,
-                    connect_timeout_secs,
-                    global,
-                )
-                .await
-            }
-            crate::McpAction::Refresh { name } => refresh(name.as_deref()).await,
-            crate::McpAction::List => list(),
-            crate::McpAction::Remove { name } => remove(&name),
+            )
+            .await
         }
-    })
+        crate::McpAction::Refresh { name } => refresh(name.as_deref()).await,
+        crate::McpAction::List => list(),
+        crate::McpAction::Remove { name } => remove(&name),
+    }
 }
 
 /// Builds the wiring server from the add arguments (exactly one of
-/// `--command` / `--url`).
+/// `-- <argv>` / `--url`).
 #[allow(
     clippy::too_many_arguments,
     reason = "the clap action struct fans out into named parameters; each is one declaration field"
@@ -83,14 +82,23 @@ async fn add(
             std::time::Duration::from_secs(connect_timeout_secs),
         ),
         (Some(_), Some(_)) => {
-            crate::err_out("shadow mcp add: --command and --url are mutually exclusive");
+            crate::err_out(
+                "shadow mcp add: --url and the `-- <argv>` command form are mutually exclusive",
+            );
             return ExitCode::from(2);
         }
         (None, None) => {
-            crate::err_out("shadow mcp add: one of --command or --url is required");
+            crate::err_out("shadow mcp add: one of `-- <argv>` or --url is required");
             return ExitCode::from(2);
         }
     };
+    // The duplicate-declaration check runs BEFORE the handshake: a name
+    // already declared must fail cheaply (exit 2), never after a live
+    // handshake left an orphan catalog entry behind.
+    if let Err(e) = check_duplicate(&name, global) {
+        crate::err_out(format!("shadow mcp add: {e}"));
+        return ExitCode::from(2);
+    }
     // Handshake + catalog BEFORE the declaration lands: a server that
     // cannot be reached is reported here, not at every future startup.
     let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
@@ -98,8 +106,17 @@ async fn add(
         crate::err_out("shadow mcp add: no handshake ran");
         return ExitCode::from(1);
     };
-    let Ok((_client, tools)) = outcome.result else {
-        return ExitCode::from(1);
+    // A failed handshake names its failure class and message on stderr —
+    // a silent nonzero exit would leave the operator guessing.
+    let (_client, tools) = match outcome.result {
+        Ok(pair) => pair,
+        Err(warning) => {
+            crate::err_out(format!(
+                "shadow mcp add {}: handshake failed ({}): {}",
+                warning.server, warning.kind, warning.message
+            ));
+            return ExitCode::from(1);
+        }
     };
     shadow_mcp::catalog::store(&server, &tools);
     // The declaration lands in the chosen config layer.
@@ -121,63 +138,154 @@ async fn add(
     }
 }
 
-/// Writes the `[mcp.servers.<name>]` declaration into the chosen layer's
-/// shadow.toml, appending when the file exists.
-fn write_declaration(name: &str, server: &McpWiringServer, global: bool) -> Result<(), String> {
-    let path = if global {
-        shadow_config::platform_global_config_path()
-            .ok_or_else(|| "global home directory unavailable".to_owned())?
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("cwd unavailable: {e}"))?
-            .join("shadow.toml")
-    };
-    let mut section = format!("\n[mcp.servers.{name}]\n");
-    if let Some(argv) = &server.argv {
-        let _ = writeln!(section, "command = {:?}", argv[0]);
-        if argv.len() > 1 {
-            let args: Vec<String> = argv[1..].iter().map(|a| format!("{a:?}")).collect();
-            let _ = writeln!(section, "args = [{}]", args.join(", "));
-        }
-        if !server.env.is_empty() {
-            let envs: Vec<String> = server
-                .env
-                .iter()
-                .map(|(k, v)| format!("{k}={v:?}"))
-                .collect();
-            let _ = writeln!(section, "env = [{}]", envs.join(", "));
-        }
-    }
-    if let Some(url) = &server.url {
-        let _ = writeln!(section, "url = {url:?}");
-    }
-    if server.trusted {
-        section.push_str("trusted = true\n");
-    }
-    let _ = writeln!(
-        section,
-        "connect_timeout_secs = {}",
-        server.connect_timeout.as_secs()
-    );
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if existing.contains(&format!("[mcp.servers.{name}]")) {
+/// Whether `[mcp.servers.<name>]` is already declared in the target
+/// layer's shadow.toml. The check parses the file: an UNPARSABLE target
+/// file is also a refusal (appending to a broken file would compound the
+/// damage), reported with the parse error.
+fn check_duplicate(name: &str, global: bool) -> Result<(), String> {
+    let path = declaration_path(global)?;
+    let existing = read_target_config(&path)?;
+    if declares_server(&existing, name) {
         return Err(format!(
             "server `{name}` is already declared in {}; edit it there or `shadow mcp remove {name}` first",
             path.display()
         ));
     }
-    if !existing.ends_with('\n') && !existing.is_empty() {
-        existing.push('\n');
+    Ok(())
+}
+
+/// Whether a parsed shadow.toml declares `[mcp.servers.<name>]`: dotted
+/// section headers nest, so the containment check descends the two
+/// intermediate tables instead of one flat dotted key.
+fn declares_server(config: &toml::Table, name: &str) -> bool {
+    config
+        .get("mcp")
+        .and_then(toml::Value::as_table)
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(toml::Value::as_table)
+        .is_some_and(|servers| servers.contains_key(name))
+}
+
+/// The shadow.toml path the declaration lands in for this invocation.
+fn declaration_path(global: bool) -> Result<std::path::PathBuf, String> {
+    if global {
+        shadow_config::platform_global_config_path()
+            .ok_or_else(|| "global home directory unavailable".to_owned())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("cwd unavailable: {e}"))?
+            .join("shadow.toml"))
     }
-    existing.push_str(&section);
+}
+
+/// Reads the target config file for the duplicate check. A missing file
+/// is an empty table (nothing declared yet); an UNPARSABLE file is an
+/// error — the add face never appends to a broken config.
+fn read_target_config(path: &std::path::Path) -> Result<toml::Table, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    toml::from_str(&text).map_err(|e| format!("{} is not valid TOML: {e}", path.display()))
+}
+
+/// Writes the `[mcp.servers.<name>]` declaration into the chosen layer's
+/// shadow.toml, appending when the file exists.
+///
+/// The section is produced by the toml serializer (never hand-built
+/// strings): an env value containing quotes or a name that needs quoting
+/// round-trips as valid TOML, so the very next config load cannot fail on
+/// what `mcp add` wrote.
+fn write_declaration(name: &str, server: &McpWiringServer, global: bool) -> Result<(), String> {
+    let path = declaration_path(global)?;
+    let existing = read_target_config(&path)?;
+    if declares_server(&existing, name) {
+        return Err(format!(
+            "server `{name}` is already declared in {}; edit it there or `shadow mcp remove {name}` first",
+            path.display()
+        ));
+    }
+
+    // The declaration is built as a standalone toml document, then its
+    // rendered section text is appended to the human-managed file (the
+    // file's existing layout and comments are preserved).
+    let mut declaration = toml::Table::new();
+    let mut section = toml::Table::new();
+    if let Some(argv) = &server.argv {
+        section.insert("command".to_owned(), toml::Value::String(argv[0].clone()));
+        if argv.len() > 1 {
+            section.insert(
+                "args".to_owned(),
+                toml::Value::Array(
+                    argv[1..]
+                        .iter()
+                        .map(|arg| toml::Value::String(arg.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if !server.env.is_empty() {
+            section.insert(
+                "env".to_owned(),
+                toml::Value::Array(
+                    server
+                        .env
+                        .iter()
+                        .map(|(key, value)| toml::Value::String(format!("{key}={value}")))
+                        .collect(),
+                ),
+            );
+        }
+    }
+    if let Some(url) = &server.url {
+        section.insert("url".to_owned(), toml::Value::String(url.clone()));
+    }
+    if server.trusted {
+        section.insert("trusted".to_owned(), toml::Value::Boolean(true));
+    }
+    section.insert(
+        "connect_timeout_secs".to_owned(),
+        toml::Value::Integer(i64::try_from(server.connect_timeout.as_secs()).unwrap_or(i64::MAX)),
+    );
+    let mut servers = toml::Table::new();
+    servers.insert(name.to_owned(), toml::Value::Table(section));
+    declaration.insert("mcp".to_owned(), {
+        let mut mcp = toml::Table::new();
+        mcp.insert("servers".to_owned(), toml::Value::Table(servers));
+        toml::Value::Table(mcp)
+    });
+
+    // Render and trim to the `[mcp.servers.<name>]` section body: the
+    // document header line stays out of the appended fragment.
+    let rendered = toml::to_string(&declaration)
+        .map_err(|e| format!("declaration serialization failed: {e}"))?;
+    let section_text = rendered
+        .strip_prefix("[mcp.servers]\n")
+        .unwrap_or(&rendered);
+    if !section_text.starts_with("[mcp.servers.") {
+        return Err("declaration serialization produced no section".to_owned());
+    }
+
+    let mut updated = std::fs::read_to_string(&path).unwrap_or_default();
+    if !updated.ends_with('\n') && !updated.is_empty() {
+        updated.push('\n');
+    }
+    updated.push('\n');
+    updated.push_str(section_text);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&path, existing).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    std::fs::write(&path, updated).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Re-handshakes declared servers and refreshes their catalog entries.
+///
+/// Per-server isolation (contract 186 revision): one server's handshake
+/// failure removes that server's entry and reports the failure, but never
+/// withholds the refresh of the remaining healthy servers. A whole-config
+/// load failure is the only case that stops the face entirely.
 async fn refresh(name: Option<&str>) -> ExitCode {
     let config = match crate::run::precheck_hooks() {
         Ok(config) => config,
@@ -235,14 +343,16 @@ async fn refresh(name: Option<&str>) -> ExitCode {
 
 /// Lists the persisted catalog entries.
 fn list() -> ExitCode {
-    let names = shadow_mcp::catalog::list();
-    if names.is_empty() {
+    let summaries = shadow_mcp::catalog::list();
+    if summaries.is_empty() {
         crate::out("no cataloged MCP servers");
         return ExitCode::SUCCESS;
     }
-    for name in names {
-        let tools = shadow_mcp::catalog::load_by_name(&name).map_or(0, |entry| entry.tools.len());
-        crate::out(format!("mcp {name}: {tools} tool(s) cataloged"));
+    for summary in summaries {
+        crate::out(format!(
+            "mcp {}: {} tool(s) cataloged",
+            summary.server, summary.tools
+        ));
     }
     ExitCode::SUCCESS
 }
@@ -253,4 +363,26 @@ fn remove(name: &str) -> ExitCode {
     shadow_mcp::catalog::remove(name);
     crate::out(format!("mcp {name}: catalog entry removed"));
     ExitCode::SUCCESS
+}
+
+/// The declaration-writing face for integration tests: the project-layer
+/// write the `add` action performs after its handshake (the tests drive
+/// the real serializer — never a parallel hand-built copy).
+///
+/// # Errors
+///
+/// Surfaces the same classified write failures the add face reports.
+pub fn write_declaration_for_test(server: &McpWiringServer) -> Result<(), String> {
+    write_declaration(&server.name, server, false)
+}
+
+/// The duplicate-declaration face for integration tests: the same check
+/// the `add` action runs BEFORE its handshake (project layer).
+///
+/// # Errors
+///
+/// Surfaces the same duplicate/parsable-file refusals the add face
+/// reports.
+pub fn check_duplicate_for_test(name: &str) -> Result<(), String> {
+    check_duplicate(name, false)
 }

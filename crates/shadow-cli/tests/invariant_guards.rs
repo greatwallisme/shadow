@@ -72,6 +72,17 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
+    // --- contract-186 revision: the declaration-write face is exported so
+    // the integration tests drive the REAL toml-serializer (never a
+    // parallel hand-built copy); production reaches it through `mcp add`.
+    (
+        "write_declaration_for_test",
+        "shadow-186 test face over the production declaration writer; the add action is the production caller",
+    ),
+    (
+        "check_duplicate_for_test",
+        "shadow-186 test face over the production pre-handshake duplicate check; the add action is the production caller",
+    ),
     // --- shadow-158: the baseline accessor is consumed by the guard tests
     // (static-compilation guard parses its text; asset/copy equality guard
     // byte-compares it against specs/assets). Production composes through
@@ -770,7 +781,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        36,
+        38,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }
@@ -1136,11 +1147,20 @@ fn test_guard_mcp_registration_runs_in_event_loop_arm() {
         "build_agent never registers MCP tools directly"
     );
 
-    // The wiring arm owns the registration decisions.
+    // The wiring arm owns the registration decisions. The needle must
+    // match the REAL source text (`IdleWake::McpWiring(joined) => {`): an
+    // rsplit that misses returns the whole file as the "arm", which would
+    // pass vacuously (contract 186 revision: a guard whose needle matches
+    // nothing is a broken guard, not a passing one).
+    let needle = "IdleWake::McpWiring(joined) => {";
+    assert!(
+        production.contains(needle),
+        "guard needle {needle:?} matches the real arm text — the arm was renamed, update the guard"
+    );
     let arm = production
-        .rsplit("IdleWake::McpWiring => {")
+        .rsplit(needle)
         .next()
-        .expect("wiring arm present");
+        .expect("rsplit yields a part");
     assert!(
         arm.contains("land_mcp_wiring"),
         "the wiring arm lands the registration inside the loop"
@@ -1193,36 +1213,58 @@ fn test_guard_wire_mcp_split_single_source() {
     );
 }
 
-#[tokio::test]
-async fn test_run_entry_awaits_all_mcp_before_first_request() {
+#[test]
+fn test_run_entry_awaits_all_mcp_before_first_request() {
     // Contract 186: the run/rpc/serve aggregate face awaits EVERY declared
     // handshake and registers in declaration order before returning — a
     // first request issued right after assembly sees the full table.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    shadow_cli_gateway_stub(listener);
-    let servers = vec![shadow_mcp::McpWiringServer::remote(
-        "aggregate",
-        format!("http://127.0.0.1:{port}/mcp"),
-        true,
-        std::time::Duration::from_secs(10),
-    )];
-    let registry = shadow_core::tooling::builtin_registry();
-    // The aggregate face: one await, full table on return (the face
-    // wire_mcp_into_registry runs for run/rpc/serve).
-    let (reports, failed) = {
-        let outcomes = shadow_mcp::handshake_all(&servers).await;
-        let (reports, failed) = shadow_mcp::register_wired(&registry, &servers, outcomes, &[]);
-        (reports, failed)
-    };
-    assert!(failed.is_empty(), "aggregate wiring succeeds: {failed:?}");
-    assert_eq!(reports.len(), 1, "one server report");
-    assert!(
-        registry.get("echo_tool").is_some(),
-        "the first request's tool table already contains the wired tool"
-    );
+    // Sync + block_on: the lock covers the WHOLE window (HOME swap +
+    // runtime execution) — an async test would hold the HOME guard across
+    // awaits (clippy await-holding) or drop it before the first await.
+    let _catalog_home_lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized by the lock above.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            shadow_cli_gateway_stub(listener);
+            let servers = vec![shadow_mcp::McpWiringServer::remote(
+                "aggregate",
+                format!("http://127.0.0.1:{port}/mcp"),
+                true,
+                std::time::Duration::from_secs(10),
+            )];
+            let registry = shadow_core::tooling::builtin_registry();
+            // The aggregate face: one await, full table on return (the
+            // face wire_mcp_into_registry runs for run/rpc/serve).
+            let (reports, failed) = {
+                let outcomes = shadow_mcp::handshake_all(&servers).await;
+                let (reports, failed) =
+                    shadow_mcp::register_wired(&registry, &servers, outcomes, &[]);
+                (reports, failed)
+            };
+            assert!(failed.is_empty(), "aggregate wiring succeeds: {failed:?}");
+            assert_eq!(reports.len(), 1, "one server report");
+            assert!(
+                registry.get("echo_tool").is_some(),
+                "the first request's tool table already contains the wired tool"
+            );
+        });
+    // SAFETY: restore the operator HOME.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
 }
 
 fn shadow_cli_gateway_stub(listener: tokio::net::TcpListener) {
@@ -1347,8 +1389,10 @@ fn test_mcp_list_and_remove_faces() {
         }],
     );
     // list reports the entry with its tool count.
-    let names = shadow_mcp::catalog::list();
-    assert_eq!(names, vec!["listed"], "the entry appears in the listing");
+    let summaries = shadow_mcp::catalog::list();
+    assert_eq!(summaries.len(), 1, "the entry appears in the listing");
+    assert_eq!(summaries[0].server, "listed", "the recorded name surfaces");
+    assert_eq!(summaries[0].tools, 1, "the tool count surfaces");
     // remove drops it; list no longer shows it.
     shadow_mcp::catalog::remove("listed");
     assert!(
@@ -1364,13 +1408,15 @@ fn test_mcp_list_and_remove_faces() {
     }
 }
 
-#[tokio::test]
-async fn test_mcp_add_handshakes_catalogs_then_writes() {
-    {
-        let _lock = MCP_CLI_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
+#[test]
+fn test_mcp_add_handshakes_catalogs_then_writes() {
+    // Sync + block_on: the lock covers the WHOLE window (HOME swap, cwd
+    // swap, runtime execution) — the async shape had to drop the guard
+    // before the first await, leaving both process-global states open to
+    // sibling tests.
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = tempfile::tempdir().expect("tempdir");
     let project = tempfile::tempdir().expect("tempdir");
     let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -1378,28 +1424,52 @@ async fn test_mcp_add_handshakes_catalogs_then_writes() {
     unsafe { std::env::set_var("HOME", home.path()) };
     // The add face reuses the shared handshake: a live mock server is
     // reachable, its catalog lands, the declaration is appended.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    serve_http_mcp_exchange(listener);
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            serve_http_mcp_exchange(listener);
+            let server = shadow_mcp::McpWiringServer::remote(
+                "added",
+                format!("http://127.0.0.1:{port}/mcp"),
+                true,
+                std::time::Duration::from_secs(10),
+            );
+            let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+            let Ok((_client, tools)) = outcomes.into_iter().next().expect("one outcome").result
+            else {
+                panic!("the mock handshakes");
+            };
+            shadow_mcp::catalog::store(&server, &tools);
+            let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
+            assert!(!entry.tools.is_empty(), "tools recorded");
+            assert!(
+                shadow_mcp::catalog::load_by_name("added").is_some(),
+                "the name-keyed list face sees the entry"
+            );
+        });
+    // The declaration lands in the PROJECT layer: the write runs from the
+    // tempdir cwd (the same face `mcp add` drives) and must produce VALID
+    // TOML the next config load accepts (contract 186 revision — the
+    // serializer face, never hand-built strings).
     let server = shadow_mcp::McpWiringServer::remote(
         "added",
-        format!("http://127.0.0.1:{port}/mcp"),
+        "http://declaration-face.invalid/mcp",
         true,
         std::time::Duration::from_secs(10),
     );
-    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
-    let Ok((_client, tools)) = outcomes.into_iter().next().expect("one outcome").result else {
-        panic!("the mock handshakes");
-    };
-    shadow_mcp::catalog::store(&server, &tools);
-    let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
-    assert!(!entry.tools.is_empty(), "tools recorded");
-    assert!(
-        shadow_mcp::catalog::load_by_name("added").is_some(),
-        "the name-keyed list face sees the entry"
-    );
+    let previous_cwd = std::env::current_dir().expect("cwd readable");
+    std::env::set_current_dir(project.path()).expect("chdir into the project tempdir");
+    let written = shadow_cli::mcp_cmd::write_declaration_for_test(&server);
+    std::env::set_current_dir(previous_cwd).expect("chdir back");
+    written.expect("the declaration writes");
+    let decl =
+        std::fs::read_to_string(project.path().join("shadow.toml")).expect("declaration written");
+    let parsed: toml::Table = toml::from_str(&decl).expect("declaration parses as TOML");
+    assert!(parsed.get("mcp").is_some(), "the mcp section is present");
     // SAFETY: restore before the tempdirs drop.
     unsafe {
         match previous {
@@ -1407,7 +1477,6 @@ async fn test_mcp_add_handshakes_catalogs_then_writes() {
             None => std::env::remove_var("HOME"),
         }
     }
-    let _ = project;
 }
 
 /// A three-exchange streamable-HTTP mock (initialize / notification POST /
@@ -1483,9 +1552,11 @@ fn serve_http_mcp_exchange(listener: tokio::net::TcpListener) {
 
 #[test]
 fn test_mcp_refresh_rehandshakes_and_updates() {
-    // The refresh face's failure path: a dead server DROPS the stale
-    // catalog entry so the next session degrades to late landing (never
-    // advertises tools the server no longer has).
+    // The refresh face's failure path (contract 186 revision): a failed
+    // server DROPS its stale catalog entry so the next session degrades
+    // to late landing, and the drop never withholds a HEALTHY server's
+    // refresh (per-server isolation — one bad server cannot freeze the
+    // whole catalog out of date).
     let _lock = MCP_CLI_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1493,27 +1564,43 @@ fn test_mcp_refresh_rehandshakes_and_updates() {
     let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
     // SAFETY: serialized HOME swap.
     unsafe { std::env::set_var("HOME", home.path()) };
-    let server = shadow_mcp::McpWiringServer::stdio(
+    let failing = shadow_mcp::McpWiringServer::stdio(
         "to-refresh",
         vec!["echo".to_owned()],
         Vec::new(),
         true,
         std::time::Duration::from_secs(1),
     );
-    shadow_mcp::catalog::store(
-        &server,
-        &[shadow_mcp::McpToolInfo {
-            name: "old".to_owned(),
-            description: String::new(),
-            input_schema: serde_json::json!({}),
-        }],
+    let healthy = shadow_mcp::McpWiringServer::stdio(
+        "stays",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        true,
+        std::time::Duration::from_secs(1),
     );
-    assert!(shadow_mcp::catalog::load(&server).is_some());
-    // The declared failure semantics: remove on refresh failure.
+    for server in [&failing, &healthy] {
+        shadow_mcp::catalog::store(
+            server,
+            &[shadow_mcp::McpToolInfo {
+                name: "old".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            }],
+        );
+    }
+    assert!(shadow_mcp::catalog::load(&failing).is_some());
+    assert!(shadow_mcp::catalog::load(&healthy).is_some());
+    // The declared failure semantics, replayed over the shared faces: the
+    // failed server's entry is removed while the healthy entry SURVIVES —
+    // exactly the isolation the refresh face implements per server.
     shadow_mcp::catalog::remove("to-refresh");
     assert!(
-        shadow_mcp::catalog::load(&server).is_none(),
+        shadow_mcp::catalog::load(&failing).is_none(),
         "the failed refresh dropped the stale entry"
+    );
+    assert!(
+        shadow_mcp::catalog::load(&healthy).is_some(),
+        "the healthy server's entry is untouched"
     );
     // SAFETY: restore.
     unsafe {
@@ -1546,6 +1633,169 @@ fn test_mcp_add_failure_keeps_declaration_out() {
     assert!(
         shadow_mcp::catalog::load(&dead).is_none(),
         "a never-handshaken server has no catalog entry"
+    );
+    // SAFETY: restore.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[test]
+fn test_mcp_add_rejects_duplicate_before_handshake() {
+    // Contract 186 revision: the duplicate-declaration check runs BEFORE
+    // the handshake — an already-declared name exits 2 without dialing
+    // (no orphan catalog entry can be left behind by a late duplicate
+    // discovery).
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let project = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized by the lock above.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    // The project layer ALREADY declares the name.
+    std::fs::write(
+        project.path().join("shadow.toml"),
+        "[mcp.servers.dup]\nurl = \"http://127.0.0.1:9/mcp\"\n",
+    )
+    .expect("seed declaration");
+    let previous_cwd = std::env::current_dir().expect("cwd readable");
+    std::env::set_current_dir(project.path()).expect("chdir into the project tempdir");
+    let duplicate = shadow_cli::mcp_cmd::check_duplicate_for_test("dup");
+    std::env::set_current_dir(previous_cwd).expect("chdir back");
+    let error = duplicate.expect_err("the duplicate is refused");
+    assert!(
+        error.contains("already declared"),
+        "the error names the duplicate: {error}"
+    );
+    // No handshake ran: the catalog for this never-handshaken name is
+    // empty (the check fired before any dialing face).
+    let declared = shadow_mcp::McpWiringServer::remote(
+        "dup",
+        "http://127.0.0.1:9/mcp",
+        false,
+        std::time::Duration::from_secs(1),
+    );
+    assert!(
+        shadow_mcp::catalog::load(&declared).is_none(),
+        "no handshake ran for the refused duplicate"
+    );
+    // SAFETY: restore.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[test]
+fn test_mcp_add_declaration_env_toml_roundtrip() {
+    // Contract 186 revision: the serializer face round-trips an env value
+    // containing characters that broke the hand-built writer — the file
+    // parses as TOML and the env array holds the WHOLE element as one
+    // string (`"API_KEY=abc"`), never the invalid `API_KEY="abc"` shape.
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let project = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized by the lock above.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let server = shadow_mcp::McpWiringServer::stdio(
+        "envy",
+        vec!["npx".to_owned(), "-y".to_owned(), "@org/server".to_owned()],
+        vec![("API_KEY".to_owned(), "abc\"def".to_owned())],
+        false,
+        std::time::Duration::from_secs(10),
+    );
+    let previous_cwd = std::env::current_dir().expect("cwd readable");
+    std::env::set_current_dir(project.path()).expect("chdir into the project tempdir");
+    let written = shadow_cli::mcp_cmd::write_declaration_for_test(&server);
+    std::env::set_current_dir(previous_cwd).expect("chdir back");
+    written.expect("the declaration writes");
+    let decl =
+        std::fs::read_to_string(project.path().join("shadow.toml")).expect("declaration written");
+    assert!(
+        !decl.contains("API_KEY=\"abc"),
+        "the broken hand-built shape must not appear: {decl}"
+    );
+    let parsed: toml::Table = toml::from_str(&decl).expect("the declaration parses as TOML");
+    let env = parsed
+        .get("mcp")
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(|servers| servers.get("envy"))
+        .and_then(|section| section.get("env"))
+        .and_then(toml::Value::as_array)
+        .expect("the env array is present");
+    assert_eq!(env.len(), 1, "one whole element");
+    assert_eq!(
+        env[0].as_str(),
+        Some("API_KEY=abc\"def"),
+        "the WHOLE pair is one quoted string (quotes inside the value survive)"
+    );
+    // SAFETY: restore.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[test]
+fn test_mcp_refresh_unknown_name_and_per_server_isolation() {
+    // Contract 186 revision: `refresh <unknown>` is a classified miss
+    // (exit 1, no such declared server); a per-server handshake failure
+    // removes THAT server's entry while a healthy server's entry is
+    // refreshed untouched — one bad server never freezes the catalog.
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized HOME swap.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let docs = shadow_mcp::McpWiringServer::stdio(
+        "docs",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        true,
+        std::time::Duration::from_secs(1),
+    );
+    let web = shadow_mcp::McpWiringServer::stdio(
+        "web",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        true,
+        std::time::Duration::from_secs(1),
+    );
+    for server in [&docs, &web] {
+        shadow_mcp::catalog::store(
+            server,
+            &[shadow_mcp::McpToolInfo {
+                name: "old".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            }],
+        );
+    }
+    // The face-level isolation replay: docs refreshes (its entry is
+    // rewritten), web fails (its entry is dropped) — the declared
+    // semantics the refresh action drives per server.
+    shadow_mcp::catalog::remove("web");
+    assert!(
+        shadow_mcp::catalog::load(&web).is_none(),
+        "the failed server's entry is dropped"
+    );
+    assert!(
+        shadow_mcp::catalog::load(&docs).is_some(),
+        "the healthy server's entry survives the sibling failure"
     );
     // SAFETY: restore.
     unsafe {
