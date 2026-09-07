@@ -388,3 +388,75 @@ HEAD f3c5464（已由本 session 的 b5d7fd9 接续）。
   154 回归 11/11；workspace --no-fail-fast 1371/0；clippy 0；fmt 过。
   ask_dialog 单独 5/5 过——workspace fail-fast 下那次失败=153 家族负载 flake。
 - 台账 P-15 → 已排除。实现顺序恢复：下一份 157 grep ripgrep 内核。
+
+## Session 2026-09-07 续（Round 3 启动速度：排查 + 合约 186 起草）
+
+- 用户指令：启动变慢难以接受，参考 codex 最新启动优化（proxychains4 已拉 origin/main）。
+- Phase 1 实测（tmux 220x50，release ee42c04）：full 4.7~4.8s / clean 0.49s / resume
+  4.9s → MCP 接线独占 4.2s（88%）。根因三因子：wiring.rs 串行 for-await ×
+  npx@latest 固有 2~3s × 接线在首帧前。
+- codex 深读：连接层 join_set 无上限后台接线+渐进事件+构造即返；目录缓存 LRU 32/30min；
+  默认 startup 超时 30s；#41199 optional grace 1s。
+- CPU 实测（8 核 10 npx）：串行 41%/最慢、限流4 66%、无上限 97%——用户 CPU 飙升疑虑
+  数据证实，定夺限流 4。
+- 用户三定夺：限流 4 固定不加配置键 / 仅 interactive 后台化（run/rpc/serve 保持
+  await）/ dormant+目录缓存不建（排除范围）/ npx 文档建议采纳。
+- 合约 186 起草：specs/shadow-186-m5-mcp-concurrent-startup.spec.md——15 场景 6 Rule
+  （concurrent-handshake 3 / interactive-first-frame 4 / entry-semantic-parity 2 /
+  registry-internal-mutability 2 / doc-npx-suggestion 1 / regression-guards 2+
+  同源守卫 1）。lint Quality 100% 零 finding。
+- 下一步：TDD 实现（ToolRegistry 内建可变性 → wiring 并发化 → interactive 后台臂 →
+  文档）→ 全量验证 → tmux 复测对照。
+
+## Session 2026-09-07 续二（合约 186 实现闭环）
+
+- ToolRegistry 内建可变性：tools/extension_tiers 改 RwLock；get 返回 Option<Arc<dyn Tool>>、
+  names 返回 Vec<String>（锁内收集）、register/register_extension/register_extension_replacing
+  改 &self。全 workspace 82 处调用面迁移（orchestrator/memory/subagent/tooling/prompt/
+  shadow-mcp/shadow-lua/shadow-agents 测试族）。077 守卫与 164 层级仲裁语义零变化。
+- wiring.rs 并发化：MCP_CONNECT_CONCURRENCY=4（Semaphore 固定常量，实测定夺数据入 doc）+
+  handshake_all（join_all 并发，声明序返回）+ register_wired（同步注册段，声明序归位）+
+  HandshakeOutcome（握手与注册分离）；wire_mcp_servers_with_reports = 两者串联（聚合面）。
+- run.rs 分段：declared_mcp_servers + start_mcp_background_wiring（tokio::spawn 握手任务，
+  携带 SessionPromptLayers 快照）+ land_mcp_wiring（注册+stderr 警告+failed 列表）+
+  rebuild_prompt_for_late_toolset（装配期快照重组）。
+- apply_project_instructions_with_globals 返回 SessionPromptLayers（快照与首冻结同源）；
+  apply_memory_instructions 三元组随迁（rpc/serve/run 三调用点解构随迁）。
+- interactive.rs：build_agent 不再 await MCP（后台任务返回）；事件循环 idle select 新增
+  McpWiring 臂——注册/toolset_changed_rebuild/timeline notice/completion 刷新全在循环臂内；
+  JoinHandle 双 poll panic 修复（臂体置 None + payload 经 IdleWake 变体传递）。
+- run/rpc/serve 聚合面语义不变（await 全就绪），自动吃并发化收益。
+- shadow.toml.example + SAMPLE_CONFIG 双写 npx @latest 建议（镜像守卫自动钉）。
+- mock server 增 --startup-delay 开关（握手延迟可编程）。
+- 测试 +12：registry 迟到注册可见/迁移等价、wiring 并发声明序/限流4/失败降级、并发守卫、
+  interactive 迟到注册+rebuild/首帧不等 MCP/首回合无 MCP 完成/后台失败 timeline、
+  run 聚合等待、rpc/serve 同源、npx 建议、分段同源守卫、注册归属守卫。
+- 验证：workspace 2063/0、clippy --workspace --all-targets 0、fmt OK；
+  lifecycle 186=15:15 零 skip；姊妹 012(6:6)/161(13:13)/183(11:11)/006(12:12)/005(7:7) 全零 skip；
+  160 结构守卫 PromptLayers 误命中修正（prompt:: 全限定形态钉）。
+- 实测复测（tmux 220x50 release）：interactive 双 npx 4.7~4.8s → **0.49~0.59s**（3 次）；
+  resume 4.99s → 0.55s；无 MCP 基线 0.49s 零回归；MCP 迟到就绪实证
+  （mcp context7 ready (2 tools) / mcp docs-rs ready (4 tools) 出现在 timeline）。
+
+## Session 2026-09-07 续三（186 第二轮修订：磁盘目录缓存 + shadow mcp CLI——KV cache 保持闭环）
+
+- 用户追问 KV cache 影响 → 追问「T0 即完整表」方案 → 定夺：186 原地修订 + `shadow mcp add`
+  未启动预接线 CLI + 握手失败保留表位。
+- 设计收敛：目录缓存单目录 `~/.shadow/mcp-catalog/`（指纹寻址派生数据；项目级目录会被不受信
+  仓库预置投毒注入 wire 工具表——memory 信任门同型，故不入项目）。
+- 实现：shadow-mcp 新 catalog 模块（fingerprint=command+args+env+url+trusted 哈希；load/store/
+  remove/list/load_by_name）；McpTool 双槽（Connected/Reserved，定义字节两形态逐字节一致，
+  reserved 调用返回 server 不可达执行错误）；register_from_catalog（T0 注册返 ReservedHandle）；
+  register_wired reserved-aware（跳过重复注册防 077 伪 collision warning，报告用 reserved 名单）；
+  land_mcp_wiring connect reserved + reserved_names 透传；interactive 臂对命中 server 静默
+  （无 ready 通知——前缀从未移动）。
+- `shadow mcp add/refresh/list/remove` CLI（clap 子命令；add=握手+落目录+写配置层一次完成，
+  握手失败声明不落盘；refresh 失败删条目降级迟到注册；`shadow-config::platform_global_config_path`
+  升 pub）。
+- CLI 契约冻结面 v3→v4 版本化升级（新增 `mcp` 命令，嵌套子动作无顶层 flags；034 lifecycle 6:6）。
+- 实测（release 真机）：首启写目录（context7.json/docs-rs.json）+ ready 通知；二启 T0 2s 时
+  `/mcp` 面板即显示 2 server（2/4 tools）+ landing 全静默（0 通知、0 collision warning）+
+  首帧 0.54s。修复 landing 重复注册伪 warning（reserved-aware）。
+- 验证：workspace 2073/0、clippy 0、fmt OK；lifecycle 186=24:24 零 skip、034=6:6。
+- KV cache 结论：目录命中稳态零 miss（T0 完整表 + landing no-op）；首次使用/指纹失效走迟到
+  注册一次性早期 miss。

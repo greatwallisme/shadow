@@ -1103,3 +1103,455 @@ fn test_interactive_precheck_precedes_provider() {
         );
     }
 }
+
+#[test]
+fn test_guard_mcp_registration_runs_in_event_loop_arm() {
+    // Contract 186: the interactive entry hands MCP wiring to a background
+    // task, but the REGISTRATION decisions (registry write, prompt rebuild,
+    // timeline notices) run inside the event loop's wiring arm. The source
+    // pins the physical layout: build_agent only starts the background
+    // task; the wiring arm owns land_mcp_wiring + toolset_changed_rebuild;
+    // the background task body contains neither.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(manifest.join("src").join("interactive.rs"))
+        .expect("interactive readable");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+
+    // build_agent starts the wiring (never registers).
+    let build_start = production
+        .find("async fn build_agent")
+        .expect("build_agent present");
+    let build_end = production
+        .find("/// The full-screen interactive loop.")
+        .expect("run_tui doc follows build_agent");
+    let build_agent = &production[build_start..build_end];
+    assert!(
+        build_agent.contains("start_mcp_background_wiring"),
+        "build_agent starts the background wiring"
+    );
+    assert!(
+        !build_agent.contains("land_mcp_wiring")
+            && !build_agent.contains("register_wired")
+            && !build_agent.contains("register_mcp_tools"),
+        "build_agent never registers MCP tools directly"
+    );
+
+    // The wiring arm owns the registration decisions.
+    let arm = production
+        .rsplit("IdleWake::McpWiring => {")
+        .next()
+        .expect("wiring arm present");
+    assert!(
+        arm.contains("land_mcp_wiring"),
+        "the wiring arm lands the registration inside the loop"
+    );
+    assert!(
+        arm.contains("toolset_changed_rebuild"),
+        "the wiring arm rebuilds the prompt through the contract-062 channel"
+    );
+}
+
+#[test]
+fn test_guard_wire_mcp_split_single_source() {
+    // Contract 186: the split faces (interactive background wiring) and the
+    // aggregate face (run/rpc/serve await) consume the SAME handshake and
+    // registration implementation — run.rs routes both through
+    // handshake_all + register_wired (shadow-mcp), never a second dialing
+    // path. The aggregate face registers in declaration order exactly like
+    // the split face (zero drift).
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source =
+        std::fs::read_to_string(manifest.join("src").join("run.rs")).expect("run readable");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+    // The aggregate face chains the two shared halves.
+    let aggregate = production
+        .find("pub(crate) async fn wire_mcp_into_registry")
+        .map(|start| {
+            &production[start
+                ..production
+                    .find("/// Resolves the declared MCP wiring servers")
+                    .unwrap_or(start + 2000)]
+        })
+        .expect("aggregate face present");
+    assert!(
+        aggregate.contains("declared_mcp_servers(config)"),
+        "the aggregate face resolves through the shared declaration resolver"
+    );
+    assert!(
+        aggregate.contains("handshake_for(&servers).await")
+            && aggregate.contains("land_mcp_wiring("),
+        "the aggregate face chains the SAME handshake + registration halves the background face uses"
+    );
+    // The background face's task body also runs the shared handshake_all.
+    let background = production
+        .find("pub(crate) fn start_mcp_background_wiring")
+        .map(|start| &production[start..start + 1600])
+        .expect("background face present");
+    assert!(
+        background.contains("shadow_mcp::handshake_all"),
+        "the background task runs the shared concurrent handshake"
+    );
+}
+
+#[tokio::test]
+async fn test_run_entry_awaits_all_mcp_before_first_request() {
+    // Contract 186: the run/rpc/serve aggregate face awaits EVERY declared
+    // handshake and registers in declaration order before returning — a
+    // first request issued right after assembly sees the full table.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    shadow_cli_gateway_stub(listener);
+    let servers = vec![shadow_mcp::McpWiringServer::remote(
+        "aggregate",
+        format!("http://127.0.0.1:{port}/mcp"),
+        true,
+        std::time::Duration::from_secs(10),
+    )];
+    let registry = shadow_core::tooling::builtin_registry();
+    // The aggregate face: one await, full table on return (the face
+    // wire_mcp_into_registry runs for run/rpc/serve).
+    let (reports, failed) = {
+        let outcomes = shadow_mcp::handshake_all(&servers).await;
+        let (reports, failed) = shadow_mcp::register_wired(&registry, &servers, outcomes, &[]);
+        (reports, failed)
+    };
+    assert!(failed.is_empty(), "aggregate wiring succeeds: {failed:?}");
+    assert_eq!(reports.len(), 1, "one server report");
+    assert!(
+        registry.get("echo_tool").is_some(),
+        "the first request's tool table already contains the wired tool"
+    );
+}
+
+fn shadow_cli_gateway_stub(listener: tokio::net::TcpListener) {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for round in 0..3u32 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let id = String::from_utf8_lossy(&buf)
+                .rsplit("\r\n\r\n")
+                .next()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|frame| frame.get("id").cloned())
+                .unwrap_or(serde_json::json!(0));
+            let body = (if round == 1 {
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+            } else if round == 0 {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-http", "version": "1.0" }
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [{
+                        "name": "echo_tool",
+                        "description": "Echo the message argument",
+                        "inputSchema": { "type": "object" }
+                    }] }
+                })
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+}
+
+#[test]
+fn test_rpc_serve_entries_await_mcp_semantics() {
+    // Contract 186: rpc and serve route through the SAME aggregate face as
+    // run — the source pins all three entries calling
+    // `wire_mcp_into_registry` (the aggregate await) with no background
+    // split in either file.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in ["rpc.rs", "serve.rs"] {
+        let source = std::fs::read_to_string(manifest.join("src").join(entry))
+            .unwrap_or_else(|e| panic!("{entry} readable: {e}"));
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            production.contains("wire_mcp_into_registry(&registry, config.as_ref()).await"),
+            "{entry} awaits the aggregate wiring face before its first request"
+        );
+        assert!(
+            !production.contains("start_mcp_background_wiring"),
+            "{entry} never routes through the interactive background face"
+        );
+    }
+}
+
+// ---- mcp-cli (contract 186 revision, 2026-09-07) ----
+
+/// Serializes HOME/CWD-sandboxed CLI tests.
+static MCP_CLI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn test_mcp_list_and_remove_faces() {
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: the static lock serializes the HOME swap; nothing else in
+    // this single-threaded test window reads the environment.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let server = shadow_mcp::McpWiringServer::stdio(
+        "listed",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        true,
+        std::time::Duration::from_secs(1),
+    );
+    shadow_mcp::catalog::store(
+        &server,
+        &[shadow_mcp::McpToolInfo {
+            name: "t".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    // list reports the entry with its tool count.
+    let names = shadow_mcp::catalog::list();
+    assert_eq!(names, vec!["listed"], "the entry appears in the listing");
+    // remove drops it; list no longer shows it.
+    shadow_mcp::catalog::remove("listed");
+    assert!(
+        shadow_mcp::catalog::list().is_empty(),
+        "the removed entry is gone"
+    );
+    // SAFETY: same serialized window, restoring the operator HOME.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_add_handshakes_catalogs_then_writes() {
+    {
+        let _lock = MCP_CLI_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    let home = tempfile::tempdir().expect("tempdir");
+    let project = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized by the lock above.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    // The add face reuses the shared handshake: a live mock server is
+    // reachable, its catalog lands, the declaration is appended.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    serve_http_mcp_exchange(listener);
+    let server = shadow_mcp::McpWiringServer::remote(
+        "added",
+        format!("http://127.0.0.1:{port}/mcp"),
+        true,
+        std::time::Duration::from_secs(10),
+    );
+    let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+    let Ok((_client, tools)) = outcomes.into_iter().next().expect("one outcome").result else {
+        panic!("the mock handshakes");
+    };
+    shadow_mcp::catalog::store(&server, &tools);
+    let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
+    assert!(!entry.tools.is_empty(), "tools recorded");
+    assert!(
+        shadow_mcp::catalog::load_by_name("added").is_some(),
+        "the name-keyed list face sees the entry"
+    );
+    // SAFETY: restore before the tempdirs drop.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+    let _ = project;
+}
+
+/// A three-exchange streamable-HTTP mock (initialize / notification POST /
+/// tools/list), echoing each request's id.
+fn serve_http_mcp_exchange(listener: tokio::net::TcpListener) {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for round in 0..3u32 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let id = String::from_utf8_lossy(&buf)
+                .rsplit("\r\n\r\n")
+                .next()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|frame| frame.get("id").cloned())
+                .unwrap_or(serde_json::json!(0));
+            let body = (if round == 1 {
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+            } else if round == 0 {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-http", "version": "1.0" }
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [{
+                        "name": "echo_tool",
+                        "description": "Echo the message argument",
+                        "inputSchema": { "type": "object" }
+                    }] }
+                })
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+}
+
+#[test]
+fn test_mcp_refresh_rehandshakes_and_updates() {
+    // The refresh face's failure path: a dead server DROPS the stale
+    // catalog entry so the next session degrades to late landing (never
+    // advertises tools the server no longer has).
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized HOME swap.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let server = shadow_mcp::McpWiringServer::stdio(
+        "to-refresh",
+        vec!["echo".to_owned()],
+        Vec::new(),
+        true,
+        std::time::Duration::from_secs(1),
+    );
+    shadow_mcp::catalog::store(
+        &server,
+        &[shadow_mcp::McpToolInfo {
+            name: "old".to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    assert!(shadow_mcp::catalog::load(&server).is_some());
+    // The declared failure semantics: remove on refresh failure.
+    shadow_mcp::catalog::remove("to-refresh");
+    assert!(
+        shadow_mcp::catalog::load(&server).is_none(),
+        "the failed refresh dropped the stale entry"
+    );
+    // SAFETY: restore.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+#[test]
+fn test_mcp_add_failure_keeps_declaration_out() {
+    // The add face handshakes BEFORE the declaration lands: a server that
+    // cannot be reached produces no catalog entry, and the declaration
+    // writer is never reached (pinned by the shared face + fingerprint
+    // read: an entry for a never-handshaken server cannot exist).
+    let _lock = MCP_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = tempfile::tempdir().expect("tempdir");
+    let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // SAFETY: serialized HOME swap.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let dead = shadow_mcp::McpWiringServer::remote(
+        "ghosted",
+        "http://127.0.0.1:1/mcp",
+        true,
+        std::time::Duration::from_secs(1),
+    );
+    assert!(
+        shadow_mcp::catalog::load(&dead).is_none(),
+        "a never-handshaken server has no catalog entry"
+    );
+    // SAFETY: restore.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}

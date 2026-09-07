@@ -5431,7 +5431,7 @@ mod tests {
             "deepseek-v4-flash",
             vec![vec![slow_call]],
         ));
-        let mut registry = builtin_registry();
+        let registry = builtin_registry();
         registry.register(Arc::new(SlowTool));
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
@@ -5699,7 +5699,7 @@ mod tests {
             "deepseek-v4-flash",
             vec![vec![slow_call]],
         ));
-        let mut registry = builtin_registry();
+        let registry = builtin_registry();
         registry.register(Arc::new(SlowTool));
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
@@ -5737,7 +5737,7 @@ mod tests {
             "deepseek-v4-flash",
             vec![vec![slow_call], vec![text_chunk("ok")]],
         ));
-        let mut registry = builtin_registry();
+        let registry = builtin_registry();
         registry.register(Arc::new(SlowTool));
         let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
         let mut loop_ = AgentLoop::new(provider, Arc::new(registry), context)
@@ -6960,7 +6960,7 @@ mod tests {
         // the exact shape the next turn's prune removes. The follow-up
         // request must alternate roles and end on the fresh prompt.
         let (cwd, _guard) = temp_cwd();
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(SlowTool));
         let provider = Arc::new(
             RequestCapturingProvider::default().with_first_response(vec![
@@ -7036,7 +7036,7 @@ mod tests {
         // repaired pair straddles the sent boundary and the gap-filler joins
         // the frozen prefix while the fresh prompt stays unsent.
         let (cwd, _guard) = temp_cwd();
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(SlowTool));
         let provider = Arc::new(
             RequestCapturingProvider::default().with_first_response(vec![

@@ -445,7 +445,7 @@ fn test_result_budget_charges_bytes_once() {
 /// A runtime whose child registry carries a `static` tool answering
 /// `output` (contract 113 tool-only shapes).
 fn answer_tool_runtime(provider: Arc<dyn Provider>, output: &str) -> Arc<SubagentRuntime> {
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     registry.register(Arc::new(StaticTool::with_output("static", output)));
     let registry = Arc::new(registry);
     Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
@@ -679,7 +679,7 @@ fn tool_spec() -> SubagentSpec {
 
 /// A runtime whose child registry carries the `static` tool.
 fn tool_runtime(provider: Arc<dyn Provider>) -> Arc<SubagentRuntime> {
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     registry.register(Arc::new(StaticTool::new("static")));
     let registry = Arc::new(registry);
     Arc::new(SubagentRuntime::new(provider, registry, temp_context()).with_specs(vec![tool_spec()]))
@@ -935,7 +935,7 @@ async fn test_task_runner_caps_and_events() {
 #[test]
 fn test_child_registry_filters_tools() {
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     registry.register(Arc::new(StaticTool::new("read")));
     registry.register(Arc::new(StaticTool::new("edit")));
     registry.register(Arc::new(StaticTool::new("bash")));
@@ -947,7 +947,8 @@ fn test_child_registry_filters_tools() {
         ..SubagentSpec::new("restricted")
     };
     let child = runtime.child_registry(&spec);
-    let names: Vec<&str> = child.names().collect();
+    let owned = child.names();
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
     assert_eq!(names, vec!["read"]);
     // Empty allow-list keeps the parent registry.
     let spec = SubagentSpec::new("open");
@@ -1327,7 +1328,7 @@ fn bounded_tool_runtime(
     max_turns: u32,
     boundary: super::ChildBoundary,
 ) -> Arc<SubagentRuntime> {
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     registry.register(Arc::new(StaticTool::with_output(
         "static",
         "the tool answer",

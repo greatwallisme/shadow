@@ -109,7 +109,7 @@ pub async fn run(no_approve: bool) -> ExitCode {
     // degradation semantics as `run` / interactive). The reports ride the
     // `mcp.servers` rpc method (contract 183).
     let (mcp_reports, _mcp_failed) =
-        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+        crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / interactive.
     let flags = match crate::run::flag_state_from(config.as_ref()) {
@@ -155,9 +155,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
-    let (memory_store, memory_settings) =
+    let (memory_store, memory_settings, _) =
         match crate::run::apply_memory_instructions(&mut agent, config.as_ref()) {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => {
                 crate::err_out(format!("shadow: {e}"));
                 return ExitCode::from(2);

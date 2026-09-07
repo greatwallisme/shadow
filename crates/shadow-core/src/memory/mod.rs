@@ -217,10 +217,10 @@ const WRITING_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 /// reflection child and the recall selector all narrow through this one
 /// builder, and the boundary stays registry-level by construction).
 fn restricted_child_registry(registry: &ToolRegistry) -> ToolRegistry {
-    let mut child_registry = ToolRegistry::new();
+    let child_registry = ToolRegistry::new();
     for name in EXTRACTION_TOOLS {
         if let Some(tool) = registry.get(name) {
-            child_registry.register(Arc::clone(tool));
+            child_registry.register(tool);
         }
     }
     child_registry
@@ -1439,10 +1439,10 @@ async fn run_recall_selector(
     tool_timeout: Duration,
     cwd: PathBuf,
 ) -> RecallSelection {
-    let mut child_registry = ToolRegistry::new();
+    let child_registry = ToolRegistry::new();
     for name in ["read", "grep", "glob"] {
         if let Some(tool) = registry.get(name) {
-            child_registry.register(Arc::clone(tool));
+            child_registry.register(tool);
         }
     }
     // The selector gets the session cwd (the store and the project it

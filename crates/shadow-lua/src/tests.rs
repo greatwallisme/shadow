@@ -183,7 +183,7 @@ async fn test_lua_registers_tool() {
     assert_eq!(tools[0].name, "greet");
 
     // The registered tool enters the ToolRegistry and is callable.
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     let sandbox = Arc::new(sandbox);
     for tool in tools {
         let tier = shadow_core::tools::ExtensionTier::LuaGlobal;
@@ -337,7 +337,7 @@ async fn test_lua_tool_collision_does_not_overwrite_builtin() {
     let mut tools = sandbox.take_registrations().tools;
     assert_eq!(tools.len(), 1);
 
-    let mut registry = shadow_core::tooling::builtin_registry();
+    let registry = shadow_core::tooling::builtin_registry();
     let builtin_count = registry.len();
     let outcome = registry.register_extension_replacing(
         Arc::new(crate::LuaTool::new(Arc::new(sandbox), tools.remove(0))),

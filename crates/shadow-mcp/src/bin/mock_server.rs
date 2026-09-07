@@ -81,6 +81,10 @@ struct MockOptions {
     /// variable of the mock's own environment — the wiring face's `env`
     /// propagation probe (contract 161 review fix).
     echo_env: Option<String>,
+    /// Milliseconds to stall the FIRST response (contract 186): a
+    /// programmable handshake latency so concurrent-wiring tests can prove
+    /// ordering and bound behavior against a server that answers slowly.
+    startup_delay_ms: Option<u64>,
 }
 
 impl MockOptions {
@@ -99,7 +103,16 @@ impl MockOptions {
             .position(|arg| arg == "--echo-env")
             .and_then(|index| args.get(index + 1))
             .cloned();
-        Self { prefix, echo_env }
+        let startup_delay_ms = args
+            .iter()
+            .position(|arg| arg == "--startup-delay")
+            .and_then(|index| args.get(index + 1))
+            .and_then(|value| value.parse().ok());
+        Self {
+            prefix,
+            echo_env,
+            startup_delay_ms,
+        }
     }
 }
 
@@ -124,6 +137,7 @@ fn main() {
     let options = MockOptions::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
+    let mut answered_any = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -139,6 +153,13 @@ fn main() {
         let Some(id) = request.get("id").cloned() else {
             continue;
         };
+        // The startup delay fires once before the FIRST response and never
+        // again: it models a slow-to-handshake server, not a slow tool
+        // (contract 186 probe).
+        if !answered_any && let Some(ms) = options.startup_delay_ms {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        answered_any = true;
         let response = handle(&request, &options);
         let mut out = stdout.lock();
         if options.prefix != Prefix::None {

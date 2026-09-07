@@ -243,16 +243,15 @@ impl SubagentRuntime {
     /// registry with the spec's allow/deny lists.
     #[must_use]
     pub fn child_registry(&self, spec: &SubagentSpec) -> ToolRegistry {
-        let mut child = ToolRegistry::new();
+        let child = ToolRegistry::new();
         for tool in self.registry.names() {
-            let Some(registered) = self.registry.get(tool) else {
+            let Some(registered) = self.registry.get(&tool) else {
                 continue;
             };
-            let allowed =
-                spec.allowed_tools.is_empty() || spec.allowed_tools.iter().any(|name| name == tool);
-            let denied = spec.disallowed_tools.iter().any(|name| name == tool);
+            let allowed = spec.allowed_tools.is_empty() || spec.allowed_tools.contains(&tool);
+            let denied = spec.disallowed_tools.contains(&tool);
             if allowed && !denied {
-                child.register(Arc::clone(registered));
+                child.register(registered);
             }
         }
         child

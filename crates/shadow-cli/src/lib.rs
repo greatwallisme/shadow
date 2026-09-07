@@ -11,6 +11,7 @@
 mod completion;
 pub mod editing;
 pub mod interactive;
+pub mod mcp_cmd;
 pub mod rpc;
 pub mod run;
 pub mod serve;
@@ -76,6 +77,57 @@ pub enum Command {
         /// Write the audit file here instead of the default directory.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+    },
+    /// Manage MCP servers (contract 186 revision): configure, catalog and
+    /// inspect without starting a session — a server added here is
+    /// handshaken immediately, its tool catalog persisted, and the next
+    /// `shadow` startup rides the full advertised table from turn one.
+    Mcp {
+        /// The subcommand: add / refresh / list / remove.
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+/// The `shadow mcp` sub-actions (contract 186 revision).
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Declare a server, verify its handshake, and persist its tool
+    /// catalog — the next session sees its tools from the first request.
+    Add {
+        /// The server name (as it appears in `[mcp.servers.<name>]`).
+        name: String,
+        /// The stdio command + args, e.g. `-- npx -y @org/server`.
+        #[arg(long, num_args = 1.., trailing_var_arg = true)]
+        command: Option<Vec<String>>,
+        /// The remote endpoint URL (`http(s)://` or `sse://`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Extra environment for the stdio child, `KEY=VALUE` form.
+        #[arg(long = "env")]
+        env_vars: Vec<String>,
+        /// Pass tool output through unsanitized (default: sanitized).
+        #[arg(long)]
+        trusted: bool,
+        /// The handshake timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        connect_timeout_secs: u64,
+        /// Write to the GLOBAL config layer instead of the project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Re-handshake one (or all) declared server(s) and refresh the
+    /// persisted catalog — use after a server upgrade changes its tools.
+    Refresh {
+        /// The server name; omitted means every declared server.
+        name: Option<String>,
+    },
+    /// List the persisted catalog entries with their tool counts.
+    List,
+    /// Remove a server's declaration (project layer) and catalog entry.
+    Remove {
+        /// The server name to remove.
+        name: String,
     },
 }
 
@@ -187,7 +239,23 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             }
             audit_cmd(&session_id, out)
         }
+        Some(Command::Mcp { action }) => {
+            if let Some(code) =
+                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "mcp", NO_FLAGS)
+            {
+                return code;
+            }
+            mcp_cmd(action)
+        }
     }
+}
+
+/// The `shadow mcp` entry (contract 186 revision): add verifies the
+/// handshake and persists the catalog before the declaration lands;
+/// refresh re-runs that face for declared servers; list and remove are
+/// catalog-housekeeping faces. See `crates/shadow-cli/src/mcp_cmd.rs`.
+fn mcp_cmd(action: McpAction) -> ExitCode {
+    crate::mcp_cmd::run(action)
 }
 
 /// Builds the shared permission model for this invocation, applying the
@@ -538,6 +606,9 @@ enabled = false
 # 可选键：trusted = true 时工具输出直通（默认 false，输出经数据边界清洗）；
 #         connect_timeout_secs = 10（默认 10，严格正整数，握手超时上限）
 # 单台服务器连接失败只产生一条启动警告，不影响其余服务器与会话建立。
+# 启动速度提示：多台服务器并发握手（上限 4）；交互模式下后台接线、首屏
+# 不等它们就绪。用 npx 时建议省去 `@latest` 后缀——每次启动强制查询
+# npm registry 需 2~3 秒，固定版本从本地缓存启动最快。
 # [mcp.servers.docs]
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
@@ -934,6 +1005,26 @@ mod tests {
         assert!(
             sample.contains("TAVILY_API_KEY") && sample.contains("BOCHA_API_KEY"),
             "example env-var names document the recommended shape"
+        );
+    }
+
+    #[test]
+    fn test_example_mcp_section_advises_against_latest() {
+        // Contract 186: the MCP section documents the concurrent-handshake
+        // startup face and advises against the `@latest` npx suffix (each
+        // forced registry lookup measured 2-3s at startup).
+        let sample = include_str!("../../../shadow.toml.example");
+        assert!(
+            sample.contains("@latest"),
+            "the sample names the @latest suffix cost"
+        );
+        assert!(
+            sample.contains("npm registry"),
+            "the sample explains the registry lookup cost"
+        );
+        assert!(
+            sample.contains("上限 4"),
+            "the sample documents the concurrency bound"
         );
     }
 

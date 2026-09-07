@@ -125,19 +125,28 @@ async fn read_http_head_and_body(socket: &mut TcpStream) -> String {
 /// appears in the registry with its tools enumerable.
 #[tokio::test]
 async fn test_mcp_stdio_server_tools_registered() {
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     let builtin_len = registry.len();
-    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
     assert!(warnings.is_empty(), "no warnings: {warnings:?}");
     assert!(
         registry.get("echo_tool").is_some(),
         "the mock's tool registers under its advertised name"
     );
     assert_eq!(registry.len(), builtin_len + 1, "exactly one tool added");
-    let definition = registry.get("echo_tool").expect("tool").definition();
+    let definition = registry
+        .get("echo_tool")
+        .expect("tool")
+        .definition()
+        .clone();
     assert_eq!(definition.description, "Echo the message argument");
     assert!(
-        registry.names().position(|n| n == "echo_tool").unwrap_or(0) >= builtin_len,
+        registry
+            .names()
+            .iter()
+            .position(|n| n == "echo_tool")
+            .unwrap_or(0)
+            >= builtin_len,
         "MCP tools register after the built-ins"
     );
 }
@@ -150,7 +159,7 @@ async fn test_mcp_stdio_server_tools_registered() {
 /// wiring face, the child spawned without it).
 #[tokio::test]
 async fn test_mcp_stdio_env_reaches_child_process() {
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     let server = McpWiringServer::stdio(
         "env-probe",
         vec![
@@ -162,7 +171,7 @@ async fn test_mcp_stdio_env_reaches_child_process() {
         true,
         Duration::from_secs(10),
     );
-    let warnings = wire_mcp_servers(&mut registry, &[server]).await;
+    let warnings = wire_mcp_servers(&registry, &[server]).await;
     assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
     let tool = registry.get("echo_tool").expect("registered");
     let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
@@ -183,12 +192,12 @@ async fn test_mcp_stdio_env_reaches_child_process() {
 /// skipped tool, not a silent count shortfall on a "successful" server.
 #[tokio::test]
 async fn test_mcp_name_collision_surfaces_warning() {
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     // Pre-register an incumbent under the mock's advertised name so every
     // tool of this server loses the contract-077 guard comparison.
     registry.register(std::sync::Arc::new(IncumbentTool));
     let before = registry.len();
-    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
     assert_eq!(warnings.len(), 1, "one collision warning: {warnings:?}");
     assert_eq!(warnings[0].server, "mock");
     assert_eq!(warnings[0].kind, "protocol");
@@ -274,8 +283,8 @@ fn test_mcp_register_has_production_caller_structural() {
 /// the enumeration and the invocation ride the wired registry).
 #[tokio::test]
 async fn test_mcp_end_to_end_tool_invocation() {
-    let mut registry = builtin_registry();
-    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    let registry = builtin_registry();
+    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
     assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
     let tool = registry.get("echo_tool").expect("registered");
     let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
@@ -291,7 +300,7 @@ async fn test_mcp_end_to_end_tool_invocation() {
 /// server's tools register, and wiring returns normally.
 #[tokio::test]
 async fn test_mcp_single_server_failure_degrades() {
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     let dead = McpWiringServer::stdio(
         "dead-server",
         vec!["/nonexistent/shadow-mcp-mock-nowhere".to_owned()],
@@ -299,7 +308,7 @@ async fn test_mcp_single_server_failure_degrades() {
         false,
         Duration::from_secs(10),
     );
-    let warnings = wire_mcp_servers(&mut registry, &[dead, mock_server("alive", true)]).await;
+    let warnings = wire_mcp_servers(&registry, &[dead, mock_server("alive", true)]).await;
     assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
     assert_eq!(warnings[0].server, "dead-server");
     assert_eq!(
@@ -331,14 +340,14 @@ async fn test_mcp_connect_timeout_classified() {
         let mut sink = [0u8; 64];
         while socket.read(&mut sink).await.is_ok_and(|n| n > 0) {}
     });
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     let slow = McpWiringServer::remote(
         "slow-server",
         format!("http://{addr}/mcp"),
         false,
         Duration::from_millis(300),
     );
-    let warnings = wire_mcp_servers(&mut registry, &[slow]).await;
+    let warnings = wire_mcp_servers(&registry, &[slow]).await;
     assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
     assert_eq!(warnings[0].server, "slow-server");
     assert_eq!(warnings[0].kind, "transport", "timeout is transport-class");
@@ -357,8 +366,8 @@ async fn test_mcp_connect_timeout_classified() {
 /// the contract-033 data boundary before entering the tool output.
 #[tokio::test]
 async fn test_mcp_untrusted_output_sanitized_boundary() {
-    let mut registry = builtin_registry();
-    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", false)]).await;
+    let registry = builtin_registry();
+    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", false)]).await;
     assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
     let tool = registry.get("echo_tool").expect("registered");
     let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
@@ -386,8 +395,8 @@ async fn test_mcp_untrusted_output_sanitized_boundary() {
 /// headless ask semantics: no gate means deny).
 #[tokio::test]
 async fn test_mcp_tool_call_permission_gated() {
-    let mut registry = builtin_registry();
-    let warnings = wire_mcp_servers(&mut registry, &[mock_server("mock", true)]).await;
+    let registry = builtin_registry();
+    let warnings = wire_mcp_servers(&registry, &[mock_server("mock", true)]).await;
     assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
     let tool = registry.get("echo_tool").expect("registered");
     let mut context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
@@ -415,14 +424,14 @@ async fn test_mcp_remote_http_form_wires() {
     // tools/list during wiring, then tools/call per invocation. Serve until
     // the listener dies at test end.
     tokio::spawn(serve_exchanges(listener));
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     let remote = McpWiringServer::remote(
         "remote-mock",
         format!("http://{addr}/mcp"),
         true,
         Duration::from_secs(10),
     );
-    let warnings = wire_mcp_servers(&mut registry, &[remote]).await;
+    let warnings = wire_mcp_servers(&registry, &[remote]).await;
     assert!(warnings.is_empty(), "wiring succeeds: {warnings:?}");
     let tool = registry.get("echo_tool").expect("remote tool registers");
     let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
@@ -496,7 +505,7 @@ fn test_mcp_report_panel_and_entry() {
 /// 077 collision skip.
 #[tokio::test]
 async fn test_mcp_wire_with_reports_skips_and_tools() {
-    let mut registry = builtin_registry();
+    let registry = builtin_registry();
     // The mock advertises `echo_tool`; a pre-registered tool with the same
     // name forces the 077 skip, so the report's list must stay empty.
     let colliding = McpWiringServer::stdio(
@@ -507,7 +516,7 @@ async fn test_mcp_wire_with_reports_skips_and_tools() {
         Duration::from_secs(10),
     );
     let (reports, warnings) =
-        shadow_mcp::wire_mcp_servers_with_reports(&mut registry, &[colliding]).await;
+        shadow_mcp::wire_mcp_servers_with_reports(&registry, &[colliding]).await;
     assert!(warnings.is_empty(), "first wire succeeds: {warnings:?}");
     assert_eq!(reports[0].name, "collider");
     assert!(reports[0].tools.contains(&"echo_tool".to_owned()));
@@ -515,7 +524,7 @@ async fn test_mcp_wire_with_reports_skips_and_tools() {
     // Rewire the same mock under a fresh registry that already owns
     // `echo_tool`: the tool is skipped, the warning rides, the report's
     // tool list is the survivor list (empty).
-    let mut registry2 = builtin_registry();
+    let registry2 = builtin_registry();
     registry2.register(Arc::new(StaticProbe));
     let again = McpWiringServer::stdio(
         "collider2",
@@ -525,7 +534,7 @@ async fn test_mcp_wire_with_reports_skips_and_tools() {
         Duration::from_secs(10),
     );
     let (reports2, warnings2) =
-        shadow_mcp::wire_mcp_servers_with_reports(&mut registry2, &[again]).await;
+        shadow_mcp::wire_mcp_servers_with_reports(&registry2, &[again]).await;
     assert!(
         warnings2.iter().any(|w| w.kind == "protocol"),
         "collision surfaces: {warnings2:?}"
@@ -623,5 +632,366 @@ fn test_sse_scheme_rewrite_keeps_https_explicit() {
         config.url.as_deref(),
         Some("https://example.test/mcp"),
         "an explicit https endpoint is never rewritten to plaintext"
+    );
+}
+
+/// Rule: concurrent-handshake — contract 186. A delayed s2 completing LAST
+/// must not reorder registration: the tool-table insertion and the report
+/// list both follow DECLARATION order regardless of completion order.
+#[tokio::test]
+async fn test_wire_mcp_servers_concurrent_declaration_order() {
+    let registry = builtin_registry();
+    // s2 stalls 400ms; s1 and s3 answer immediately. Concurrent handshakes
+    // therefore COMPLETE out of declaration order (s1, s3, then s2).
+    let delayed = |name: &str| {
+        McpWiringServer::stdio(
+            name,
+            vec![mock_exe(), "--startup-delay".to_owned(), "400".to_owned()],
+            Vec::new(),
+            true,
+            Duration::from_secs(10),
+        )
+    };
+    // All three mocks advertise the SAME `echo_tool`, so the contract-077
+    // guard keeps only the FIRST declaration's copy — the surviving slots
+    // (one tool, from s1) plus two collision warnings naming the losing
+    // servers in declaration order is exactly the concurrent face's
+    // contract: same outcome as the serial face, order preserved.
+    let servers = vec![
+        mock_server("s1", true),
+        delayed("s2"),
+        mock_server("s3", true),
+    ];
+    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1", "s2", "s3"],
+        "the report list keeps declaration order despite s2 finishing last"
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .map(|warning| warning.server.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s2", "s3"],
+        "collision warnings follow declaration order (s2/s3 lose to s1)"
+    );
+    assert!(
+        registry.get("echo_tool").is_some(),
+        "the first declaration's tool survives"
+    );
+}
+
+/// Rule: concurrent-handshake — the semaphore bound. With
+/// `MCP_CONNECT_CONCURRENCY` permits and five delayed servers, at most that
+/// many handshakes may be in flight at once; all five still complete.
+#[tokio::test]
+async fn test_mcp_connect_semaphore_caps_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    // Five HTTP servers whose handshake handler tracks concurrent entries:
+    // each accepted initialize connection increments IN_FLIGHT, records the
+    // peak, stalls 150ms, then answers.
+    async fn serve_tracked(listener: TcpListener) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_head_and_body(&mut socket).await;
+            let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let id = request
+                .rsplit("\r\n\r\n")
+                .next()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|frame| frame.get("id").cloned())
+                .unwrap_or(json!(0));
+            let body = if request.contains("initialize") {
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-bounded", "version": "1.0" }
+                    }
+                })
+            } else if request.contains("tools/list") {
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [] }
+                })
+            } else {
+                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+            };
+            let payload = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut servers = Vec::new();
+    for index in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(serve_tracked(listener));
+        servers.push(McpWiringServer::remote(
+            format!("b{index}"),
+            format!("http://127.0.0.1:{port}/mcp"),
+            true,
+            Duration::from_secs(10),
+        ));
+    }
+    let registry = builtin_registry();
+    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+    assert!(warnings.is_empty(), "all five wire: {warnings:?}");
+    assert_eq!(reports.len(), 5, "every server completes");
+    assert!(
+        PEAK.load(Ordering::SeqCst) <= shadow_mcp::MCP_CONNECT_CONCURRENCY,
+        "in-flight handshakes never exceed the bound: {}",
+        PEAK.load(Ordering::SeqCst)
+    );
+    assert!(
+        PEAK.load(Ordering::SeqCst) > 1,
+        "the wiring really ran concurrently (peak {})",
+        PEAK.load(Ordering::SeqCst)
+    );
+}
+
+/// Rule: concurrent-handshake — one failing server degrades alone. s2
+/// points at a dead port; s1 and s3 still register their tools and s2 lands
+/// in the warnings with no report.
+#[tokio::test]
+async fn test_concurrent_wiring_degrades_failed_server_only() {
+    // Reserve a port then drop the listener: connections to it fail fast.
+    let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = dead.local_addr().expect("addr").port();
+    drop(dead);
+
+    let servers = vec![
+        mock_server("s1", true),
+        McpWiringServer::remote(
+            "s2",
+            format!("http://127.0.0.1:{dead_port}/mcp"),
+            true,
+            Duration::from_secs(10),
+        ),
+        mock_server("s3", true),
+    ];
+    let registry = builtin_registry();
+    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(&registry, &servers).await;
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1", "s3"],
+        "the two healthy servers report"
+    );
+    // Two warnings: s2's transport failure plus s3's echo_tool collision
+    // with s1 (both mocks advertise the same name — the 077 guard at work
+    // alongside the degradation path).
+    assert_eq!(warnings.len(), 2, "failure + collision warn: {warnings:?}");
+    assert_eq!(warnings[0].server, "s2");
+    assert_eq!(
+        warnings[0].kind, "transport",
+        "a dead port classifies as transport"
+    );
+    assert_eq!(warnings[1].server, "s3");
+    assert_eq!(
+        warnings[1].kind, "protocol",
+        "the collision warning rides the protocol class"
+    );
+    // Both healthy mocks advertise `echo_tool`; the first (s1) survives the
+    // 077 guard — one tool lands, proving registration proceeded past the
+    // failed server exactly as the serial face would.
+    assert!(
+        registry.get("echo_tool").is_some(),
+        "the healthy servers' tools registered"
+    );
+}
+
+/// Guard (contract 186): the wiring's production source pins the
+/// concurrency discipline — the Semaphore constant exists with the
+/// declared value, and the handshake path fans out through `join_all`
+/// (no per-server serial await loop over the connection face).
+#[test]
+fn test_guard_mcp_wiring_concurrency_limited() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source =
+        std::fs::read_to_string(manifest.join("src").join("wiring.rs")).expect("wiring readable");
+    let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+    assert!(
+        production.contains("pub const MCP_CONNECT_CONCURRENCY: usize = 4"),
+        "the concurrency constant is declared at 4 (no config key by decision)"
+    );
+    assert!(
+        production.contains("Semaphore::new(MCP_CONNECT_CONCURRENCY)"),
+        "handshakes ride the declared semaphore bound"
+    );
+    assert!(
+        production.contains("futures::future::join_all"),
+        "handshakes fan out concurrently (declaration order restored on return)"
+    );
+}
+
+// ---- catalog-cache (contract 186 revision, 2026-09-07) ----
+
+use std::sync::Mutex as StdMutex;
+
+/// Serializes HOME-sandboxed catalog tests (set_var is process-global).
+static CATALOG_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// Redirects `HOME` into a fresh tempdir for the test's duration and
+/// restores it on drop (the same unsafe discipline the ssh tests pin).
+struct CatalogHome {
+    _dir: tempfile::TempDir,
+    previous: Option<std::path::PathBuf>,
+}
+
+impl CatalogHome {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let previous = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        // SAFETY: the static lock serializes every catalog test; nothing
+        // else reads HOME while the guard lives.
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        Self {
+            _dir: dir,
+            previous,
+        }
+    }
+}
+
+impl Drop for CatalogHome {
+    fn drop(&mut self) {
+        // SAFETY: same serialized single-threaded window.
+        unsafe {
+            match self.previous.take() {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_catalog_fingerprint_matches_declaration_shape() {
+    let a = mock_server("same", true);
+    let b = mock_server("same", true);
+    assert_eq!(
+        shadow_mcp::catalog::declaration_fingerprint(&a),
+        shadow_mcp::catalog::declaration_fingerprint(&b),
+        "identical declarations share the fingerprint"
+    );
+    let c = McpWiringServer::stdio(
+        "same",
+        vec![mock_exe(), "--other".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(10),
+    );
+    assert_ne!(
+        shadow_mcp::catalog::declaration_fingerprint(&a),
+        shadow_mcp::catalog::declaration_fingerprint(&c),
+        "a changed command invalidates the fingerprint"
+    );
+}
+
+#[tokio::test]
+async fn test_handshake_success_persists_catalog() {
+    // The lock is dropped before the first `.await`: guard the HOME swap
+    // synchronously, then release (set_var is process-global, the await
+    // must not hold the mutex guard).
+    {
+        let _lock = CATALOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    let _home = CatalogHome::new();
+    let server = mock_server("persisted", true);
+    let registry = builtin_registry();
+    let (reports, warnings) =
+        shadow_mcp::wire_mcp_servers_with_reports(&registry, std::slice::from_ref(&server)).await;
+    assert!(warnings.is_empty(), "wires: {warnings:?}");
+    assert_eq!(reports.len(), 1);
+    // The landing persisted the advertised catalog under the fingerprint.
+    let entry = shadow_mcp::catalog::load(&server).expect("catalog entry persisted");
+    assert_eq!(entry.server, "persisted");
+    assert!(!entry.tools.is_empty(), "the advertised tools are recorded");
+}
+
+#[test]
+fn test_fingerprint_mismatch_degrades_to_late_landing() {
+    let _lock = CATALOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = CatalogHome::new();
+    let mut server = mock_server("drifted", true);
+    // A catalog entry captured under the OLD command.
+    shadow_mcp::catalog::store(
+        &server,
+        &[shadow_mcp::McpToolInfo {
+            name: "stale_tool".to_owned(),
+            description: "captured before the edit".to_owned(),
+            input_schema: serde_json::json!({}),
+        }],
+    );
+    assert!(
+        shadow_mcp::catalog::load(&server).is_some(),
+        "precondition: entry exists"
+    );
+    // The declaration is edited: the fingerprint moves, the entry misses.
+    server = McpWiringServer::stdio(
+        "drifted",
+        vec![mock_exe(), "--changed".to_owned()],
+        Vec::new(),
+        true,
+        Duration::from_secs(10),
+    );
+    assert!(
+        shadow_mcp::catalog::load(&server).is_none(),
+        "the edited declaration no longer reads the stale catalog"
+    );
+}
+
+#[test]
+fn test_reserved_tool_reports_unreachable_before_landing() {
+    let tool = shadow_mcp::McpTool::reserved(
+        "ghost",
+        shadow_mcp::McpToolInfo {
+            name: "echo_tool".to_owned(),
+            description: "reserved".to_owned(),
+            input_schema: serde_json::json!({}),
+        },
+        true,
+    );
+    let context = ToolContext::new(std::env::temp_dir(), std::env::temp_dir());
+    let result = futures::executor::block_on(shadow_core::tools::Tool::run(
+        &tool,
+        &context,
+        serde_json::json!({"message": "x"}),
+    ));
+    let err = result.expect_err("a reserved slot cannot serve a call");
+    let message = match err {
+        shadow_core::tools::ToolError::Execution { message, .. } => message,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert!(message.contains("ghost"), "the server is named: {message}");
+    assert!(
+        message.contains("handshake"),
+        "the handshake state is named: {message}"
     );
 }

@@ -176,30 +176,21 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (
-        agent,
-        restored,
-        mode,
-        recaller,
-        tool_context,
-        stripped_warnings,
-        effort,
-        mcp_reports,
-        mcp_failed,
-    ) = match build_agent(
-        resume.as_deref(),
-        no_approve,
-        &mut session_id,
-        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            err_out(format!("shadow: {e}"));
-            return ExitCode::from(2);
-        }
-    };
+    let (agent, restored, mode, recaller, tool_context, stripped_warnings, effort, mcp_background) =
+        match build_agent(
+            resume.as_deref(),
+            no_approve,
+            &mut session_id,
+            Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+        )
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                err_out(format!("shadow: {e}"));
+                return ExitCode::from(2);
+            }
+        };
     let context = TermContext::detect();
     match context.mode() {
         Mode::Tui => {
@@ -216,8 +207,7 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
                 stripped_warnings,
                 effort,
                 no_approve,
-                mcp_reports,
-                mcp_failed,
+                mcp_background,
             )
             .await
         }
@@ -267,8 +257,7 @@ async fn build_agent(
         std::sync::Arc<shadow_core::ToolContext>,
         Vec<String>,
         Option<shadow_provider::EffortLevel>,
-        Vec<shadow_mcp::McpServerReport>,
-        Vec<String>,
+        crate::run::McpBackgroundWiring,
     ),
     String,
 > {
@@ -331,11 +320,13 @@ async fn build_agent(
     // `run` / rpc): web_search enters the table only with a resolved
     // provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
-    // Contract 161: declared MCP servers connect here (same order and
-    // degradation semantics as `run` / rpc). The reports feed the `/mcp`
-    // presentation surfaces (contract 183).
-    let (mcp_reports, mcp_failed) =
-        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    // Contract 186: declared MCP servers NO LONGER block the first frame.
+    // The interactive entry resolves the declaration here and hands the
+    // concurrent handshakes to a background task; the event loop's wiring
+    // arm lands the registration, the prompt rebuild and the timeline
+    // notice when each batch is ready (run/rpc/serve keep the aggregate
+    // await face — their one-shot execution needs the full table first).
+    let mut mcp_background = crate::run::start_mcp_background_wiring(&registry, config.as_ref());
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;
@@ -370,8 +361,12 @@ async fn build_agent(
     // never a silent default), render the index layer into the composed
     // prompt, and build the turn-end recaller over the SAME store with the
     // SAME resolution.
-    let (memory_store, memory_settings) =
+    let (memory_store, memory_settings, prompt_layers) =
         crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
+    // Contract 186: the wiring arm's prompt rebuild composes over THIS
+    // snapshot (the exact strings the freeze just used) — only the tool
+    // listing moves when the background MCP lands.
+    mcp_background.layers = Some(prompt_layers);
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
         shadow_core::memory::MemoryRecaller::new(
             store, settings, provider, &agent, registry, boundary,
@@ -400,8 +395,7 @@ async fn build_agent(
             context,
             stripped_warnings,
             crate::run::resolve_effort(config.as_ref())?,
-            mcp_reports,
-            mcp_failed,
+            mcp_background,
         ))
     } else {
         let store = crate::run::session_store();
@@ -421,8 +415,7 @@ async fn build_agent(
             context,
             stripped_warnings,
             crate::run::resolve_effort(config.as_ref())?,
-            mcp_reports,
-            mcp_failed,
+            mcp_background,
         ))
     }
 }
@@ -445,8 +438,7 @@ async fn run_tui(
     stripped_warnings: Vec<String>,
     effort: Option<shadow_provider::EffortLevel>,
     no_approve: bool,
-    mcp_reports: Vec<shadow_mcp::McpServerReport>,
-    mcp_failed: Vec<String>,
+    mcp_background: crate::run::McpBackgroundWiring,
 ) -> ExitCode {
     let branch = current_branch();
     let mut model = Model::new();
@@ -552,8 +544,7 @@ async fn run_tui(
         &branch,
         skills,
         recaller.as_ref(),
-        mcp_reports.clone(),
-        mcp_failed,
+        mcp_background,
     )
     .await;
     // The ONE normal-exit arm (shadow-146): every `UiAction::Exit` return
@@ -1410,6 +1401,16 @@ enum IdleWake {
     /// next turn. The payload is intentionally unused here: the idle loop
     /// never renders a dialog (no turn owns the gate while idle).
     Approval,
+    /// The background MCP handshakes settled (contract 186): the idle arm
+    /// lands the registration, rebuilds the prompt over the enlarged
+    /// toolset and notices the timeline. IDLE ONLY by construction — the
+    /// mid-turn select holds `&mut agent` in the run future, so the landing
+    /// (which reads `agent.registry()` and rebuilds the prompt) is
+    /// structurally impossible mid-turn; a slow `npx` child completing
+    /// during a turn lands right after that turn ends. The payload is the
+    /// joined handshake outcome (a `None` join means the task panicked or
+    /// was cancelled — degrade to an empty landing).
+    McpWiring(Option<Vec<shadow_mcp::HandshakeOutcome>>),
 }
 
 #[allow(
@@ -1441,11 +1442,15 @@ async fn event_loop(
     branch: &str,
     skills: Vec<shadow_skills::Skill>,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    // Contract 183: wiring reports + failed names feed the `/mcp` panel and
-    // the `/mcp:<name>` completion entries. Startup-captured, read-only.
-    mcp_reports: Vec<shadow_mcp::McpServerReport>,
-    mcp_failed: Vec<String>,
+    // Contract 186: the background MCP wiring rides the loop; its arm lands
+    // the registration (declaration order), the prompt rebuild and the
+    // timeline notices, then feeds the `/mcp` panel and the `/mcp:<name>`
+    // completion entries (contract 183 surfaces).
+    mut mcp_background: crate::run::McpBackgroundWiring,
 ) -> std::io::Result<()> {
+    // Contract 183 surfaces, landed by the wiring arm below.
+    let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
+    let mut mcp_failed: Vec<String> = Vec::new();
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
@@ -1570,7 +1575,7 @@ async fn event_loop(
     let dispatcher = shadow_commands::CommandDispatcher::new();
     let dispatcher_names = dispatcher.names().map(str::to_owned).collect::<Vec<_>>();
     let slash_names = completion_slash_names(&dispatcher_names);
-    let sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
+    let mut sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -1649,6 +1654,25 @@ async fn event_loop(
                 signal.expect("gate sender outlives the interactive session");
                 IdleWake::Approval
             }
+            // The arm future must CONSTRUCT safely even after the task was
+            // consumed (tokio::select! builds every arm expression before
+            // the preconditions gate polling): a taken handle rides
+            // `pending()`, which never fires, and the precondition skips
+            // polling it entirely. The await is wrapped so a JoinHandle is
+            // never polled after completion (tokio panics on that): the
+            // winning wake TAKES the handle inside the arm body, so the
+            // next select sees `None`.
+            outcome = async {
+                match mcp_background.outcomes.as_mut() {
+                    Some(task) => Some(task.await.unwrap_or_default()),
+                    None => None,
+                }
+            }, if !mcp_background.is_empty() => {
+                // The task handle is consumed so the select condition goes
+                // quiet and the handle is never polled again.
+                mcp_background.outcomes = None;
+                IdleWake::McpWiring(outcome)
+            }
         };
         let event = match idle {
             IdleWake::Debounce => {
@@ -1660,6 +1684,55 @@ async fn event_loop(
                 // drains the slot as Deny). Drawing nothing here keeps the
                 // idle frame unchanged.
                 model.approval = None;
+                continue;
+            }
+            IdleWake::McpWiring(joined) => {
+                // Contract 186: the background handshakes are ready. The
+                // registration, the prompt rebuild and the timeline notices
+                // all happen HERE, inside the loop (the registry write and
+                // the `&mut agent` both belong to the loop side). The
+                // outcome arrived through the arm future above; the handle
+                // slot is already cleared so it can never be polled again.
+                let outcomes = joined.unwrap_or_default();
+                let (reports, failed) = crate::run::land_mcp_wiring(
+                    agent.registry(),
+                    &mcp_background.servers,
+                    outcomes,
+                    &mcp_background.reserved,
+                );
+                mcp_reports = reports;
+                mcp_failed = failed;
+                // Catalog-cache hits were on the wire since T0 (reserved
+                // slots now connected) — no notice, the prefix never moved.
+                // Catalog-MISS servers are genuinely new to the table.
+                let reserved_names: std::collections::HashSet<String> =
+                    mcp_background.reserved_names().into_iter().collect();
+                for report in mcp_reports
+                    .iter()
+                    .filter(|r| !reserved_names.contains(&r.name))
+                {
+                    model.warn_notice(format!(
+                        "mcp {} ready ({} tools)",
+                        report.name,
+                        report.tools.len()
+                    ));
+                }
+                for name in &mcp_failed {
+                    model.warn_notice(format!("mcp {name} failed"));
+                }
+                // The tool listing and the wire tool table both grew: the
+                // contract-062 replace channel recomposes the frozen prompt
+                // over the assembly snapshot and drops the schema memo so
+                // the next request re-reads the changed table.
+                let layers = mcp_background
+                    .layers
+                    .clone()
+                    .expect("wiring arm fires only after assembly filled the layers");
+                let rebuilt = crate::run::rebuild_prompt_for_late_toolset(agent, &layers);
+                agent.toolset_changed_rebuild(rebuilt);
+                // The completion menu gains the new `/mcp:<name>` entries.
+                sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
+                completion_dirty = true;
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -4170,6 +4243,333 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_interactive_first_frame_precedes_mcp_ready() {
+        // Contract 186: the interactive assembly STARTS the wiring without
+        // awaiting it — the first frame draws while the handshakes are
+        // still running. Pinned on the assembly face: `build_agent`'s
+        // source contains no MCP await (the wiring task is detached), and
+        // `start_mcp_background_wiring` returns with the task still
+        // pending (a 500ms-delayed handshake outlives the call).
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let build_start = production
+            .find("async fn build_agent")
+            .expect("build_agent present");
+        let build_end = production
+            .find("/// The full-screen interactive loop.")
+            .expect("run_tui doc follows build_agent");
+        let build_agent = &production[build_start..build_end];
+        assert!(
+            !build_agent.contains("wire_mcp_into_registry"),
+            "build_agent never awaits the aggregate MCP wiring"
+        );
+        assert!(
+            build_agent.contains("start_mcp_background_wiring"),
+            "build_agent starts the background wiring instead"
+        );
+        // A delayed handshake outlives the START call: the returned wiring
+        // reports itself as still pending (not empty).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let delayed = |name: String| {
+            shadow_mcp::McpWiringServer::remote(
+                name,
+                format!("http://127.0.0.1:{port}/mcp"),
+                true,
+                std::time::Duration::from_secs(1),
+            )
+        };
+        let servers = vec![delayed("slow".to_owned())];
+        let task_servers = servers.clone();
+        let wiring = crate::run::McpBackgroundWiring {
+            servers,
+            outcomes: Some(tokio::spawn(async move {
+                shadow_mcp::handshake_all(&task_servers).await
+            })),
+            layers: None,
+            reserved: Vec::new(),
+        };
+        assert!(
+            !wiring.is_empty(),
+            "the wiring is still pending right after the start call — the first frame does not wait for it"
+        );
+        // The event loop's arm consumes the outcome once it settles (the
+        // same landing face the previous test pins).
+        let outcomes = wiring
+            .outcomes
+            .expect("task present")
+            .await
+            .unwrap_or_default();
+        let (reports, failed) = crate::run::land_mcp_wiring(
+            &Arc::new(builtin_registry()),
+            &wiring.servers,
+            outcomes,
+            &[],
+        );
+        assert!(
+            failed.len() == 1,
+            "the unbacked port fails as designed (delayed server timing out): {failed:?}"
+        );
+        let _ = reports;
+        // Keep the listener alive until after the handshake attempt.
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn test_background_mcp_failure_lands_on_timeline() {
+        // Contract 186: a server that fails its handshake produces the
+        // failed-list entry (the wiring arm turns it into a timeline
+        // notice) while the healthy servers still land — the session
+        // continues either way (pinned by the landing face plus a failed
+        // next-turn run).
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "session survives".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        // Reserve a port then drop the listener: dialing it fails fast.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_port = dead.local_addr().expect("addr").port();
+        drop(dead);
+        let servers = vec![shadow_mcp::McpWiringServer::remote(
+            "ghost",
+            format!("http://127.0.0.1:{dead_port}/mcp"),
+            true,
+            std::time::Duration::from_secs(2),
+        )];
+        let outcomes = shadow_mcp::handshake_all(&servers).await;
+        let (reports, failed) =
+            crate::run::land_mcp_wiring(agent.registry(), &servers, outcomes, &[]);
+        assert!(reports.is_empty(), "no report for a failed server");
+        assert_eq!(failed, vec!["ghost".to_owned()]);
+        // The failed notice text the wiring arm renders.
+        let notice = format!("mcp {} failed", failed[0]);
+        assert_eq!(notice, "mcp ghost failed");
+        // The session continues: the next turn runs unaffected.
+        agent.inject("still here").expect("injects");
+        let events = agent.run_turn().await.expect("the session continues");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(&event.kind, shadow_protocol::EventKind::TextDelta { .. })),
+            "the turn after a failed landing completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_catalog_hit_full_table_at_t0_and_silent_landing() {
+        // Contract 186 revision: a catalog-cache hit registers the server's
+        // tools over RESERVED slots BEFORE the first request — the wire
+        // table is complete from T0, the landing swaps the client without
+        // any schema change, and the timeline carries no ready notice.
+        let registry = Arc::new(builtin_registry());
+        let before = registry.schema_json();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        spawn_http_mcp_mock(listener);
+        // The landing handshakes a SECOND time: a fresh mock serves it.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port2 = listener2.local_addr().expect("addr").port();
+        spawn_http_mcp_mock(listener2);
+        let server = shadow_mcp::McpWiringServer::remote(
+            "cached",
+            format!("http://127.0.0.1:{port}/mcp"),
+            true,
+            std::time::Duration::from_secs(10),
+        );
+        // Pre-seed the catalog (the `shadow mcp add` face's product).
+        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+        let (_client, tools) = outcomes
+            .into_iter()
+            .next()
+            .expect("one outcome")
+            .result
+            .expect("handshake succeeds");
+        shadow_mcp::catalog::store(&server, &tools);
+        let entry = shadow_mcp::catalog::load(&server).expect("catalog persisted");
+        // T0: the background wiring's catalog face registers the reserved
+        // tools (the same `register_from_catalog` call the assembly runs).
+        let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry);
+        let wiring = crate::run::McpBackgroundWiring {
+            servers: vec![server.clone()],
+            outcomes: Some(tokio::spawn(async { Vec::new() })),
+            layers: None,
+            reserved: vec![(server.name.clone(), reserved_tools)],
+        };
+        assert!(
+            !wiring.reserved.is_empty(),
+            "the catalog hit produced reserved handles"
+        );
+        // The T0 wire table ALREADY contains the server's tool — before
+        // any landing.
+        assert!(
+            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+            "the tool table is complete at T0"
+        );
+        let t0_bytes = registry.schema_json();
+        // The landing: connect the reserved slots. The schema bytes are
+        // UNCHANGED (no prefix movement, no memo invalidation needed).
+        // The landing handshakes the SAME declared server (fresh mock).
+        let landing_server = shadow_mcp::McpWiringServer::remote(
+            "cached",
+            format!("http://127.0.0.1:{port2}/mcp"),
+            true,
+            std::time::Duration::from_secs(10),
+        );
+        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&landing_server)).await;
+        let (reports, failed) =
+            crate::run::land_mcp_wiring(&registry, &wiring.servers, outcomes, &wiring.reserved);
+        assert!(failed.is_empty(), "landing succeeds: {failed:?}");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            registry.schema_json(),
+            t0_bytes,
+            "the landing is byte-identical: no prefix change, no cache miss"
+        );
+        // The landing notices skip catalog-hit servers (silent).
+        assert!(
+            wiring.reserved_names().contains(&"cached".to_owned()),
+            "the hit server is in the reserved set (no ready notice)"
+        );
+        let _ = before;
+    }
+
+    #[tokio::test]
+    async fn test_handshake_failure_keeps_catalog_tools_in_table() {
+        // Contract 186 revision: a catalog-hit server whose handshake
+        // FAILS keeps its tools on the wire (the prefix never changes);
+        // the failure surfaces as the failed notice, and a call would
+        // report the named-unreachable error.
+        let registry = Arc::new(builtin_registry());
+        let server = shadow_mcp::McpWiringServer::remote(
+            "broken",
+            "http://127.0.0.1:1/mcp",
+            true,
+            std::time::Duration::from_millis(300),
+        );
+        // Seed the catalog under THIS declaration's fingerprint.
+        shadow_mcp::catalog::store(
+            &server,
+            &[shadow_mcp::McpToolInfo {
+                name: "echo_tool".to_owned(),
+                description: "cached".to_owned(),
+                input_schema: serde_json::json!({}),
+            }],
+        );
+        let entry_mock = shadow_mcp::catalog::load(&server).expect("seeded entry");
+        let reserved_tools = shadow_mcp::register_from_catalog(&registry, &server, &entry_mock);
+        let wiring = crate::run::McpBackgroundWiring {
+            servers: vec![server.clone()],
+            outcomes: Some(tokio::spawn(async { Vec::new() })),
+            layers: None,
+            reserved: vec![(server.name.clone(), reserved_tools)],
+        };
+        assert!(
+            !wiring.reserved.is_empty(),
+            "the catalog hit registered the reserved tools despite the dead server"
+        );
+        assert!(
+            registry.get("echo_tool").is_some(),
+            "the tool is on the wire at T0"
+        );
+        // The landing fails; the tools STAY (connect never happens — the
+        // reserved slot reports unreachable on call).
+        let outcomes = shadow_mcp::handshake_all(std::slice::from_ref(&server)).await;
+        let (reports, failed) =
+            crate::run::land_mcp_wiring(&registry, &wiring.servers, outcomes, &wiring.reserved);
+        assert!(reports.is_empty(), "no report for the failed server");
+        assert_eq!(failed, vec!["broken".to_owned()]);
+        assert!(
+            registry.get("echo_tool").is_some(),
+            "the tools remain in the table after the failed landing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_first_turn_without_mcp_tools_still_completes() {
+        // Contract 186: a turn issued BEFORE the MCP wiring lands runs to
+        // completion — the smaller tool table is never an error; the late
+        // tools enter the table for the NEXT turn (schema memo cleared via
+        // toolset_changed_rebuild, pinned by the rebuild face).
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "first turn fine".to_owned(),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "second turn sees late tools".to_owned(),
+                }],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let provider_dyn: Arc<dyn shadow_provider::Provider> = provider;
+        let mut agent = AgentLoop::new(provider_dyn, Arc::clone(&registry), context);
+        agent.inject("hello").expect("injects");
+        let first = agent.run_turn().await.expect("the first turn completes");
+        let reply: String = first
+            .iter()
+            .filter_map(|event| match &event.kind {
+                shadow_protocol::EventKind::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reply.contains("first turn fine"),
+            "the pre-MCP turn completed with its reply: {reply:?}"
+        );
+        // NOW the late landing happens (handshake + register + rebuild).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        spawn_http_mcp_mock(listener);
+        let servers = vec![shadow_mcp::McpWiringServer::remote(
+            "late",
+            format!("http://127.0.0.1:{port}/mcp"),
+            true,
+            std::time::Duration::from_secs(10),
+        )];
+        let outcomes = shadow_mcp::handshake_all(&servers).await;
+        let (reports, failed) = crate::run::land_mcp_wiring(&registry, &servers, outcomes, &[]);
+        assert!(failed.is_empty(), "the landing succeeds: {failed:?}");
+        assert_eq!(reports.len(), 1);
+        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(
+            &agent,
+            &crate::run::SessionPromptLayers::default(),
+        );
+        agent.toolset_changed_rebuild(rebuilt);
+        // The NEXT turn rides the enlarged table without any error.
+        agent.inject("again").expect("injects");
+        let second = agent.run_turn().await.expect("the next turn completes");
+        assert!(
+            second
+                .iter()
+                .any(|event| matches!(&event.kind, shadow_protocol::EventKind::TextDelta { .. })),
+            "the post-landing turn completed"
+        );
+        assert!(
+            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+            "the second turn's tool table includes the late tool"
+        );
+    }
+
+    #[tokio::test]
     async fn test_interactive_agent_loop_wired() {
         // The interactive mode drives the same AgentLoop as run/rpc and folds
         // its events into the render model, so a submitted prompt produces a
@@ -4195,6 +4595,153 @@ mod tests {
             "the interactive render model carries the reply: {}",
             model.text.content()
         );
+    }
+
+    /// An in-process streamable-HTTP MCP mock for the landing test: three
+    /// exchanges (initialize, the initialized notification POST, tools/list)
+    /// echoing each request's id, one accepted connection per exchange.
+    fn spawn_http_mcp_mock(listener: tokio::net::TcpListener) {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            // Three exchanges: initialize, the notifications/initialized POST
+            // (no id — answered with an empty result; the client only needs
+            // the 2xx), then tools/list.
+            for round in 0..3u32 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let id = String::from_utf8_lossy(&buf)
+                    .rsplit("\r\n\r\n")
+                    .next()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .and_then(|frame| frame.get("id").cloned())
+                    .unwrap_or(serde_json::json!(0));
+                let body = (if round == 1 {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                } else if round == 0 {
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-http", "version": "1.0" }
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "tools": [{
+                            "name": "echo_tool",
+                            "description": "Echo the message argument",
+                            "inputSchema": { "type": "object" }
+                        }] }
+                    })
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn test_late_mcp_registration_notice_and_toolset_rebuild() {
+        // Contract 186: a server wired AFTER the session prompt froze lands
+        // through the shared faces — its tools enter the shared registry,
+        // and the prompt rebuild over the assembly snapshot makes the NEXT
+        // request's tool table include them (the contract-062 replace
+        // channel). The declaration-order report feeds the notice text.
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let before = registry.schema_json();
+        assert!(
+            !String::from_utf8_lossy(&before).contains("echo_tool"),
+            "the late server's tool is absent before landing"
+        );
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, Arc::clone(&registry), context);
+        // The landing half: register in declaration order (the same face the
+        // event-loop arm runs). The server rides an in-process HTTP mock so
+        // the test needs no external binary.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::task::yield_now().await;
+        spawn_http_mcp_mock(listener);
+        let servers = vec![shadow_mcp::McpWiringServer::remote(
+            "late",
+            format!("http://127.0.0.1:{port}/mcp"),
+            true,
+            std::time::Duration::from_secs(10),
+        )];
+        let outcomes = shadow_mcp::handshake_all(&servers).await;
+        let (reports, failed) = crate::run::land_mcp_wiring(&registry, &servers, outcomes, &[]);
+        assert!(failed.is_empty(), "the late server lands: {failed:?}");
+        assert_eq!(reports.len(), 1, "one report");
+        assert!(
+            registry.get("echo_tool").is_some(),
+            "the late tool entered the shared registry"
+        );
+        assert!(
+            String::from_utf8_lossy(&registry.schema_json()).contains("echo_tool"),
+            "the next request's tool table reflects the late tool"
+        );
+        // The prompt rebuild composes over the snapshot with the enlarged
+        // registry (the rebuild face the wiring arm calls).
+        let layers = crate::run::SessionPromptLayers::default();
+        let rebuilt = crate::run::rebuild_prompt_for_late_toolset(&agent, &layers);
+        assert!(
+            rebuilt.contains("echo_tool"),
+            "the rebuilt prompt's tool listing includes the late tool"
+        );
+    }
+
+    #[test]
+    fn test_late_registration_notice_text_shape() {
+        // Contract 186: the wiring arm's timeline notice shapes.
+        let report = shadow_mcp::McpServerReport {
+            name: "docs-rs".to_owned(),
+            transport: "stdio",
+            trusted: true,
+            tools: vec!["a".to_owned(), "b".to_owned()],
+        };
+        let notice = format!("mcp {} ready ({} tools)", report.name, report.tools.len());
+        assert_eq!(notice, "mcp docs-rs ready (2 tools)");
+        let failed = "context7";
+        assert_eq!(format!("mcp {failed} failed"), "mcp context7 failed");
     }
 
     #[test]
@@ -8831,7 +9378,11 @@ mod tests {
             .split("\n#[cfg(test)]")
             .next()
             .unwrap_or(&run_source);
-        let constructions = production.matches("PromptLayers {").count();
+        // The fully-qualified form (contract 186 revision): the substring
+        // `PromptLayers {` alone also matches the `SessionPromptLayers`
+        // snapshot struct the late-MCP rebuild added, so the guard pins the
+        // composer's construction by its crate-qualified spelling.
+        let constructions = production.matches("prompt::PromptLayers {").count();
         assert_eq!(
             constructions, 1,
             "exactly one PromptLayers construction in production run.rs"

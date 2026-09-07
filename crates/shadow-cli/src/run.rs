@@ -940,10 +940,31 @@ pub(crate) fn resolve_mcp_servers(
 /// Returns the wiring reports (contract 183): wired servers with their
 /// registered tools, plus the names of declared-but-failed servers so no
 /// presentation surface can pretend an unreachable server does not exist.
+///
+/// Contract 186: the aggregate face for the run / rpc / serve entries —
+/// handshakes run concurrently under `MCP_CONNECT_CONCURRENCY` and the
+/// full table lands before the first request. The interactive entry uses
+/// the split faces ([`start_mcp_background_wiring`]'s
+/// `declared_mcp_servers` + [`land_mcp_wiring`]) over the same
+/// implementation.
 pub(crate) async fn wire_mcp_into_registry(
-    registry: &mut shadow_core::tools::ToolRegistry,
+    registry: &shadow_core::tools::ToolRegistry,
     config: Option<&shadow_config::Config>,
 ) -> (Vec<shadow_mcp::McpServerReport>, Vec<String>) {
+    let Some(servers) = declared_mcp_servers(config) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (reports, failed) = land_mcp_wiring(registry, &servers, handshake_for(&servers).await, &[]);
+    (reports, failed)
+}
+
+/// Resolves the declared MCP wiring servers (contract 186 split face):
+/// `None` when nothing is declared or the declaration is unusable — the
+/// unusable case already emitted its config-error line (degradation, not
+/// abort; the session keeps building without MCP tools).
+pub(crate) fn declared_mcp_servers(
+    config: Option<&shadow_config::Config>,
+) -> Option<Vec<shadow_mcp::McpWiringServer>> {
     let servers = match resolve_mcp_servers(config) {
         Ok(servers) => servers,
         Err(error) => {
@@ -951,14 +972,67 @@ pub(crate) async fn wire_mcp_into_registry(
             // the session keeps building (degradation, not abort), but the
             // user must see why no MCP tools are present.
             err_out(error);
-            return (Vec::new(), Vec::new());
+            return None;
         }
     };
-    if servers.is_empty() {
-        return (Vec::new(), Vec::new());
+    (!servers.is_empty()).then_some(servers)
+}
+
+/// Runs every declared handshake concurrently (contract 186) — the half a
+/// background task owns. Registration never happens here: it lands in the
+/// caller ([`land_mcp_wiring`]) so the interactive entry can keep the
+/// registry write inside its event-loop arm.
+async fn handshake_for(
+    servers: &[shadow_mcp::McpWiringServer],
+) -> Vec<shadow_mcp::HandshakeOutcome> {
+    shadow_mcp::handshake_all(servers).await
+}
+
+/// Consumes the handshake outcomes: registration in declaration order,
+/// warning lines, and the failed-server list (contract 186 registration
+/// half — the same single implementation the aggregate face runs).
+pub(crate) fn land_mcp_wiring(
+    registry: &shadow_core::tools::ToolRegistry,
+    servers: &[shadow_mcp::McpWiringServer],
+    outcomes: Vec<shadow_mcp::HandshakeOutcome>,
+    reserved: &[(String, Vec<shadow_mcp::ReservedHandle>)],
+) -> (Vec<shadow_mcp::McpServerReport>, Vec<String>) {
+    // The reserved face (contract 186 revision): a server whose handshake
+    // succeeded AND whose tools rode the wire from T0 connects its
+    // reserved slots in place — no registry mutation beyond the identical
+    // definition, no prefix change, no notice.
+    let reserved_by_server: std::collections::HashMap<&str, &Vec<shadow_mcp::ReservedHandle>> =
+        reserved
+            .iter()
+            .map(|(name, handles)| (name.as_str(), handles))
+            .collect();
+    for (server, outcome) in servers.iter().zip(&outcomes) {
+        if let Ok((client, _tools)) = &outcome.result
+            && let Some(handles) = reserved_by_server.get(server.name.as_str())
+        {
+            for handle in *handles {
+                handle.connect(registry, client);
+            }
+        }
     }
+    // Catalog-miss servers still land the classic way: register_wired
+    // registers their tools now (one early-session prefix change — the
+    // pre-revision behavior). Reserved servers ride the report face only.
+    let reserved_names: Vec<(String, Vec<String>)> = reserved
+        .iter()
+        .map(|(name, handles)| {
+            (
+                name.clone(),
+                handles
+                    .iter()
+                    .map(|handle| handle.name().to_owned())
+                    .collect(),
+            )
+        })
+        .collect();
     let declared: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
-    let (reports, warnings) = shadow_mcp::wire_mcp_servers_with_reports(registry, &servers).await;
+    let (reports, warnings) =
+        shadow_mcp::register_wired(registry, servers, outcomes, &reserved_names);
     // Every warning stays on stderr exactly as before (the 077 collision
     // skip included); the failed list is declaration minus wired, so only
     // servers with no report at all count as unreachable.
@@ -972,6 +1046,95 @@ pub(crate) async fn wire_mcp_into_registry(
     let mut failed = declared;
     failed.retain(|name| !wired.contains(&name.as_str()));
     (reports, failed)
+}
+
+/// The interactive entry's background MCP wiring (contract 186): the
+/// resolved declaration paired with the task running every handshake
+/// concurrently. The event loop's wiring arm awaits the handle, then lands
+/// the registration through [`land_mcp_wiring`] INSIDE the loop — the
+/// registry write, the prompt rebuild and the timeline notice all stay on
+/// the loop's side of the boundary (TUI renders, the loop decides).
+pub(crate) struct McpBackgroundWiring {
+    /// The resolved declaration (empty when nothing usable was declared —
+    /// the config-error line already went to stderr).
+    pub servers: Vec<shadow_mcp::McpWiringServer>,
+    /// The concurrent handshake task, taken once by the event loop's wiring
+    /// arm (`None` after it landed, so the select condition goes quiet).
+    pub outcomes: Option<tokio::task::JoinHandle<Vec<shadow_mcp::HandshakeOutcome>>>,
+    /// The assembly-time prompt layer snapshot (contract 158 discipline):
+    /// the rebuild composes over THESE frozen strings plus the loop's live
+    /// registry, so a mid-session disk change can never flip a session
+    /// layer while only the tool listing grows. Filled after the memory
+    /// assembly (`None` until then — a landing before the prompt exists
+    /// would rebuild from an incomplete snapshot).
+    pub layers: Option<SessionPromptLayers>,
+    /// The T0 reserved handles per server (contract 186 revision): the
+    /// catalog-cache hits registered RESERVED tools before the first
+    /// request; the landing connects them in place. Only servers WITH a
+    /// catalog entry appear — catalog-missing servers land the classic
+    /// late-registration way.
+    pub reserved: Vec<(String, Vec<shadow_mcp::ReservedHandle>)>,
+}
+
+impl McpBackgroundWiring {
+    /// True when there is nothing left to land (no declaration survived, or
+    /// the wiring arm already consumed the task).
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty() || self.outcomes.is_none()
+    }
+
+    /// The server names whose tools rode the wire from T0 (catalog-cache
+    /// hits): the landing notices skip them — their tools never appeared
+    /// or disappeared, so there is nothing to announce.
+    pub fn reserved_names(&self) -> Vec<String> {
+        self.reserved
+            .iter()
+            .filter(|(_, handles)| !handles.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
+/// Starts the background wiring for the interactive entry (contract 186):
+/// resolves the declaration, spawns the concurrent handshakes, and returns
+/// immediately — the first frame never waits on an `npx` child. The task is
+/// detached except for the handle: a session that exits before the
+/// handshakes finish simply drops it (tokio aborts the task; the spawned
+/// stdio children ride their `kill_on_drop`).
+pub(crate) fn start_mcp_background_wiring(
+    registry: &shadow_core::tools::ToolRegistry,
+    config: Option<&shadow_config::Config>,
+) -> McpBackgroundWiring {
+    let servers = declared_mcp_servers(config).unwrap_or_default();
+    // The T0 face (contract 186 revision): a catalog-cache hit registers
+    // the server's advertised tools over RESERVED slots BEFORE the first
+    // request — the prompt and the wire table are complete from the start,
+    // so the landing cannot invalidate the prompt-cache prefix.
+    let mut reserved: Vec<(String, Vec<shadow_mcp::ReservedHandle>)> = Vec::new();
+    for server in &servers {
+        if let Some(entry) = shadow_mcp::catalog::load(server) {
+            let tools = shadow_mcp::register_from_catalog(registry, server, &entry);
+            if !tools.is_empty() {
+                reserved.push((server.name.clone(), tools));
+            }
+        }
+    }
+    if servers.is_empty() {
+        return McpBackgroundWiring {
+            servers,
+            outcomes: None,
+            layers: None,
+            reserved,
+        };
+    }
+    let handshake_servers = servers.clone();
+    let outcomes = tokio::spawn(async move { shadow_mcp::handshake_all(&handshake_servers).await });
+    McpBackgroundWiring {
+        servers,
+        outcomes: Some(outcomes),
+        layers: None,
+        reserved,
+    }
 }
 
 /// This is the one CLI assembly factory — `run` and `rpc` both route
@@ -1903,6 +2066,7 @@ pub(crate) fn apply_memory_instructions(
     (
         Option<shadow_memory::MemoryStore>,
         Option<shadow_config::MemorySettings>,
+        SessionPromptLayers,
     ),
     String,
 > {
@@ -1920,7 +2084,7 @@ pub(crate) fn apply_memory_instructions(
     let layer = assembly
         .as_ref()
         .map_or_else(String::new, |assembly| assembly.layer.clone());
-    apply_project_instructions_with_globals(
+    let layers = apply_project_instructions_with_globals(
         agent,
         config,
         shadow_instructions::InstructionLoader::platform_global_dir(),
@@ -1937,7 +2101,7 @@ pub(crate) fn apply_memory_instructions(
         err_out(format!("shadow: warning: {warning}"));
     }
     let settings = memory_store.is_some().then_some(settings);
-    Ok((memory_store, settings))
+    Ok((memory_store, settings, layers))
 }
 
 /// Renders the `<project-context>` layer for one assembly, degrading to an
@@ -1959,6 +2123,46 @@ fn project_context_layer_or_warn(
             String::new()
         }
     }
+}
+
+/// The five text layers of the session prompt, captured at assembly time
+/// (contract 186): the late-toolset rebuild composes over these frozen
+/// strings plus the loop's live registry, so only the `{{TOOLS}}` listing
+/// moves when the background MCP wiring lands — the 158 snapshot discipline
+/// (a session-stable layer never re-reads disk mid-session) holds unchanged.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionPromptLayers {
+    /// Trusted `[project] instructions` joined with newlines.
+    pub user_instructions: String,
+    /// The rendered AGENTS.md chain layer.
+    pub project_context: String,
+    /// The rendered memory index layer.
+    pub memory: String,
+    /// The rendered skills listing layer.
+    pub skills: String,
+    /// The rendered subagent catalogue layer.
+    pub agents: String,
+}
+
+/// Rebuilds the session prompt for a LATE toolset change (contract 186):
+/// the background MCP wiring landed tools after the session prompt froze,
+/// so the `{{TOOLS}}` listing must recompose over the now-larger registry
+/// through the contract-062 replace channel (`toolset_changed_rebuild`).
+/// The non-tool layers ride the assembly-time snapshot; the tool listing,
+/// working directory, frozen date and environment come off the loop — the
+/// same single-source composition the first freeze used.
+pub(crate) fn rebuild_prompt_for_late_toolset(
+    agent: &AgentLoop,
+    layers: &SessionPromptLayers,
+) -> String {
+    compose_session_prompt(
+        agent,
+        &layers.user_instructions,
+        &layers.project_context,
+        &layers.memory,
+        &layers.skills,
+        &layers.agents,
+    )
 }
 
 /// Composes the session system prompt over an already-resolved layer triple
@@ -2025,7 +2229,7 @@ pub(crate) fn apply_project_instructions_with_globals(
     global_dir: Option<std::path::PathBuf>,
     memory_layer: &str,
     skills_global_dir: Option<std::path::PathBuf>,
-) {
+) -> SessionPromptLayers {
     let instructions = config.map_or_else(Vec::new, shadow_config::Config::project_instructions);
     let joined = instructions.join("\n");
     let trusted = config.is_some_and(shadow_config::Config::project_trusted);
@@ -2056,6 +2260,16 @@ pub(crate) fn apply_project_instructions_with_globals(
         &agents,
     );
     agent.set_system_prompt(prompt);
+    // Contract 186 snapshot: the exact layer strings this freeze composed
+    // — the late-toolset rebuild (background MCP landing) recomposes over
+    // these same strings, so only the tool listing moves.
+    SessionPromptLayers {
+        user_instructions: joined,
+        project_context,
+        memory: memory_layer.to_owned(),
+        skills,
+        agents,
+    }
 }
 
 /// Renders the agents listing layer (contract 164 review fix F1): the
@@ -2240,7 +2454,7 @@ pub async fn run(
     // Contract 161: declared MCP servers connect here, after the built-ins
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
     // that server only.
-    wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+    wire_mcp_into_registry(&registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
     let flags = match flag_state_from(config.as_ref()) {
@@ -2281,9 +2495,9 @@ pub async fn run(
     // fail the run here — a zero cadence is a classified startup error, never
     // a silent default), render the index layer over it, and let the same
     // store feed the turn-end recaller below.
-    let (memory_store, memory_settings) =
+    let (memory_store, memory_settings, _) =
         match apply_memory_instructions(&mut agent, config.as_ref()) {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(e) => return fail(json, &e, 2),
         };
     // The recaller forks the assembled session (provider, registry, prompt
@@ -4222,18 +4436,18 @@ mod tests {
         // err_out channel's exit-code-free path — the registry keeps every
         // built-in, the assembly returns, no panic), while the absent-config
         // face performs zero wiring at all.
-        let mut registry = builtin_registry();
+        let registry = builtin_registry();
         let before = registry.len();
         let config = mcp_config_with_dead_server();
-        super::wire_mcp_into_registry(&mut registry, Some(&config)).await;
+        super::wire_mcp_into_registry(&registry, Some(&config)).await;
         assert_eq!(
             registry.len(),
             before,
             "the failed server registers nothing; the built-ins are intact"
         );
         // Absent config: the zero-surface face (no connections attempted).
-        let mut registry = builtin_registry();
-        super::wire_mcp_into_registry(&mut registry, None).await;
+        let registry = builtin_registry();
+        super::wire_mcp_into_registry(&registry, None).await;
         assert_eq!(registry.len(), before, "no config, no wiring");
     }
 

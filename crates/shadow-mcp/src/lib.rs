@@ -9,6 +9,7 @@
 //! (contract 012 安全边界). Transport failures surface as typed
 //! [`McpError`]s that map to session error events.
 
+pub mod catalog;
 pub mod client;
 pub mod error;
 pub mod protocol;
@@ -22,7 +23,8 @@ pub use protocol::{McpToolInfo, RpcRequest, RpcResponse};
 pub use shadow_sanitize::EXTERNAL_DATA_BOUNDARY as DATA_BOUNDARY;
 pub use tool::{McpTool, register_mcp_tools, sanitize_for_context};
 pub use wiring::{
-    McpServerReport, McpWiringServer, McpWiringWarning, wire_mcp_servers,
+    HandshakeOutcome, MCP_CONNECT_CONCURRENCY, McpServerReport, McpWiringServer, McpWiringWarning,
+    ReservedHandle, handshake_all, register_from_catalog, register_wired, wire_mcp_servers,
     wire_mcp_servers_with_reports,
 };
 

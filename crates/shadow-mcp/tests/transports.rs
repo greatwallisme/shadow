@@ -215,9 +215,9 @@ async fn assert_registration_order(config: &McpServerConfig) {
         let mut guard = client.lock().await;
         guard.list_tools().await.expect("lists tools")
     };
-    let mut registry = builtin_registry();
-    let _skipped = register_mcp_tools(&mut registry, &config.name, &client, tools, config.trusted);
-    let names: Vec<String> = registry.names().map(str::to_owned).collect();
+    let registry = builtin_registry();
+    let _skipped = register_mcp_tools(&registry, &config.name, &client, tools, config.trusted);
+    let names: Vec<String> = registry.names();
     let builtin = names
         .iter()
         .position(|n| n == "read")
@@ -440,10 +440,10 @@ async fn test_collision_does_not_overwrite_builtin() {
         .await
         .expect("client builds (no request is made)"),
     ));
-    let mut registry = shadow_core::tooling::builtin_registry();
+    let registry = shadow_core::tooling::builtin_registry();
     let builtin_count = registry.len();
     let skipped = register_mcp_tools(
-        &mut registry,
+        &registry,
         "collide",
         &client,
         vec![McpToolInfo {

@@ -22,7 +22,7 @@ pub mod image;
 /// Builds the registry with the built-in tool set in fixed insertion order.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     registry.register(Arc::new(ReadTool));
     registry.register(Arc::new(LsTool));
     registry.register(Arc::new(GrepTool));
@@ -3141,7 +3141,7 @@ async fn approve_or_cancelled(
 /// Routes a tool call to its registry entry (router layer).
 #[must_use]
 pub fn route(registry: &ToolRegistry, call: &ToolCallRequest) -> Option<Arc<dyn Tool>> {
-    registry.get(&call.tool_name).cloned()
+    registry.get(&call.tool_name)
 }
 
 #[cfg(test)]
@@ -3291,10 +3291,7 @@ mod tests {
         let (dir, guard) = temp_dir();
         let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
         let path = super::TodoTool::todo_path(&dir);
-        let tool = builtin_registry()
-            .get("todo")
-            .map(Arc::clone)
-            .expect("todo registered");
+        let tool = builtin_registry().get("todo").expect("todo registered");
         (ctx, path, tool, guard)
     }
 
@@ -4332,7 +4329,8 @@ mod tests {
     #[test]
     fn test_builtin_tools_registered_in_order() {
         let registry = builtin_registry();
-        let names: Vec<&str> = registry.names().collect();
+        let owned = registry.names();
+        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(
             names,
             vec![
@@ -6085,9 +6083,13 @@ mod tests {
         assert!(
             registry.get("ssh").is_some(),
             "ssh must be registered: {:?}",
-            registry.names().collect::<Vec<_>>()
+            registry.names()
         );
-        let def = registry.get("ssh").expect("ssh present").definition();
+        let def = registry
+            .get("ssh")
+            .expect("ssh present")
+            .definition()
+            .clone();
         assert_eq!(def.name, "ssh");
         let schema = &def.input_schema;
         let actions = schema["properties"]["action"]["enum"]
@@ -7429,7 +7431,8 @@ mod tests {
         ];
         let mut first = builtin_registry();
         super::register_web_tools(&mut first, true);
-        let names: Vec<&str> = first.names().collect();
+        let owned = first.names();
+        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(
             &names[..expected_prefix.len()],
             &expected_prefix,
@@ -7443,7 +7446,8 @@ mod tests {
         // Gated-off build: web_fetch only.
         let mut second = builtin_registry();
         super::register_web_tools(&mut second, false);
-        let gated: Vec<&str> = second.names().collect();
+        let owned = second.names();
+        let gated: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(
             &gated[expected_prefix.len()..],
             &["web_fetch"],
@@ -7453,8 +7457,9 @@ mod tests {
         let defs = |registry: &ToolRegistry| -> Vec<String> {
             registry
                 .names()
+                .iter()
                 .map(|name| {
-                    let def = registry.get(name).expect("known").definition();
+                    let def = registry.get(name).expect("known").definition().clone();
                     format!("{}|{}|{}", def.name, def.description, def.input_schema)
                 })
                 .collect()

@@ -621,14 +621,22 @@ pub enum ExtensionRegisterOutcome {
 }
 
 /// A registry of tools with a fixed insertion order (contract 006 §7.1).
+///
+/// Internal mutability (contract 186): the maps ride `RwLock`s so a
+/// registry shared as `Arc<ToolRegistry>` accepts late registrations — the
+/// interactive entry wires MCP servers on a background task and lands their
+/// tools from the event-loop arm while the same `Arc` is already held by
+/// the agent loop, the orchestrator and the prompt composer. Locks are
+/// short-lived (single map operation); no guard is ever held across an
+/// `.await`.
 #[derive(Debug, Default)]
 pub struct ToolRegistry {
-    tools: indexmap::IndexMap<String, Arc<dyn Tool>>,
+    tools: std::sync::RwLock<indexmap::IndexMap<String, Arc<dyn Tool>>>,
     /// The extension tier per extension-registered name (077/164). Built-in
     /// registration never touches this map, so the replace-capable
     /// extension path can tell which slot it is looking at: an absent name
     /// is a built-in, a present name carries its tier for arbitration.
-    extension_tiers: std::collections::BTreeMap<String, ExtensionTier>,
+    extension_tiers: std::sync::RwLock<std::collections::BTreeMap<String, ExtensionTier>>,
 }
 
 impl ToolRegistry {
@@ -639,8 +647,11 @@ impl ToolRegistry {
     }
 
     /// Registers a tool, preserving insertion order.
-    pub fn register(&mut self, tool: Arc<dyn Tool>) {
-        self.tools.insert(tool.definition().name.clone(), tool);
+    pub fn register(&self, tool: Arc<dyn Tool>) {
+        self.tools
+            .write()
+            .expect("tool registry lock")
+            .insert(tool.definition().name.clone(), tool);
     }
 
     /// Registers an extension tool (lua / MCP / future plugin sources),
@@ -651,14 +662,24 @@ impl ToolRegistry {
     /// registration path; every extension source MUST go through this guard
     /// so a Project-tier plugin can never replace a built-in by redeclaring
     /// its name. Returns the skipped tool's name on collision.
-    pub fn register_extension(&mut self, tool: Arc<dyn Tool>) -> Option<String> {
+    pub fn register_extension(&self, tool: Arc<dyn Tool>) -> Option<String> {
         let name = tool.definition().name.clone();
-        if self.tools.contains_key(&name) {
+        if self
+            .tools
+            .write()
+            .expect("tool registry lock")
+            .contains_key(&name)
+        {
             return Some(name);
         }
         self.extension_tiers
+            .write()
+            .expect("extension tier lock")
             .insert(name.clone(), ExtensionTier::Mcp);
-        self.tools.insert(name, tool);
+        self.tools
+            .write()
+            .expect("tool registry lock")
+            .insert(name, tool);
         None
     }
 
@@ -675,7 +696,7 @@ impl ToolRegistry {
     /// and an MCP server tool never yields to a script tier, so a wired
     /// server's surface cannot silently vanish.
     pub fn register_extension_replacing(
-        &mut self,
+        &self,
         tool: Arc<dyn Tool>,
         tier: ExtensionTier,
     ) -> ExtensionRegisterOutcome {
@@ -683,8 +704,19 @@ impl ToolRegistry {
         // A built-in owns the name: refused, same as 077. An extension owns
         // it: only a STRICTLY higher tier takes it; equal or lower is
         // refused with the incumbent named.
-        let incumbent_tier = self.extension_tiers.get(&name);
-        let replaced = match (self.tools.contains_key(&name), incumbent_tier.copied()) {
+        let incumbent_tier = self
+            .extension_tiers
+            .read()
+            .expect("extension tier lock")
+            .get(&name)
+            .copied();
+        let replaced = match (
+            self.tools
+                .read()
+                .expect("tool registry lock")
+                .contains_key(&name),
+            incumbent_tier,
+        ) {
             // Free slot: register. (A stray tier without a tool cannot occur
             // — the two maps are only written together — and is treated the
             // same way.)
@@ -701,8 +733,14 @@ impl ToolRegistry {
         // The label is taken BEFORE the map entry is overwritten: the
         // payload of `Replaced` is the REPLACED side's tier.
         let incumbent_label = incumbent_tier.map_or("", |t| t.label());
-        self.extension_tiers.insert(name.clone(), tier);
-        self.tools.insert(name.clone(), tool);
+        self.extension_tiers
+            .write()
+            .expect("extension tier lock")
+            .insert(name.clone(), tier);
+        self.tools
+            .write()
+            .expect("tool registry lock")
+            .insert(name.clone(), tool);
         if replaced {
             ExtensionRegisterOutcome::Replaced(incumbent_label)
         } else {
@@ -710,33 +748,49 @@ impl ToolRegistry {
         }
     }
 
-    /// Looks up a tool by name.
+    /// Looks up a tool by name. Returns an owned `Arc` clone: the map rides
+    /// a lock, so a borrowed tool reference cannot outlive the read guard.
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools.get(name)
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools
+            .read()
+            .expect("tool registry lock")
+            .get(name)
+            .cloned()
     }
 
     /// True when a tool with `name` is registered.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tools
+            .read()
+            .expect("tool registry lock")
+            .contains_key(name)
     }
 
-    /// The registered tool names in insertion order.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.tools.keys().map(String::as_str)
+    /// The registered tool names in insertion order. Collected to owned
+    /// `String`s: the map rides a lock, so borrowed keys cannot outlive the
+    /// read guard.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.tools
+            .read()
+            .expect("tool registry lock")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// The number of registered tools.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.tools.read().expect("tool registry lock").len()
     }
 
     /// True when no tools are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.tools.read().expect("tool registry lock").is_empty()
     }
 
     /// Serializes the tool table to an OpenAI-compatible `tools` array.
@@ -746,6 +800,8 @@ impl ToolRegistry {
     #[must_use]
     pub fn schema(&self) -> Vec<serde_json::Value> {
         self.tools
+            .read()
+            .expect("tool registry lock")
             .values()
             .map(|tool| {
                 serde_json::json!({
@@ -993,8 +1049,8 @@ pub(crate) fn file_url_path(url: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
 
     use super::{
-        SINGLE_RESULT_LIMIT_CHARS, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
-        materialize_result,
+        InterruptBehavior, SINGLE_RESULT_LIMIT_CHARS, Tool, ToolContext, ToolDefinition, ToolError,
+        ToolOutput, ToolRegistry, materialize_result,
     };
     use shadow_protocol::ToolResultRef;
     #[test]
@@ -1100,11 +1156,12 @@ mod tests {
                 },
             })
         }
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(static_tool("read"));
         registry.register(static_tool("grep"));
         registry.register(static_tool("edit"));
-        let names: Vec<&str> = registry.names().collect();
+        let owned = registry.names();
+        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(names, vec!["read", "grep", "edit"]);
         // Byte-stable schema across serializations.
         let a = registry.schema_json();
@@ -1122,6 +1179,128 @@ mod tests {
         let skipped = registry.register_extension(static_tool("custom"));
         assert_eq!(skipped, None);
         assert_eq!(registry.len(), before + 1);
+    }
+
+    #[test]
+    fn test_registry_late_registration_visible_through_shared_arc() {
+        // Contract 186: the registry carries internal mutability so an
+        // `Arc<ToolRegistry>` shared by the agent loop, the orchestrator and
+        // the prompt composer accepts a LATE registration — the shape the
+        // interactive entry's background MCP wiring lands through. Every
+        // holder must observe the tool immediately after the write.
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct StaticTool {
+            def: ToolDefinition,
+        }
+        impl Tool for StaticTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.def
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move { Ok(ToolOutput::ok("static")) })
+            }
+        }
+        fn static_tool(name: &str) -> Arc<dyn Tool> {
+            Arc::new(StaticTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                },
+            })
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(static_tool("read"));
+        let observer = Arc::clone(&registry);
+        assert!(
+            observer.get("late").is_none(),
+            "the late tool is absent before the background write"
+        );
+        registry.register_extension(static_tool("late"));
+        assert!(
+            observer.get("late").is_some(),
+            "the shared Arc observes the late registration"
+        );
+        assert_eq!(registry.names(), vec!["read".to_owned(), "late".to_owned()]);
+        assert_eq!(
+            registry.schema().len(),
+            2,
+            "the serialized table reflects the late tool"
+        );
+        assert_eq!(
+            registry.schema()[1]
+                .pointer("/function/name")
+                .and_then(serde_json::Value::as_str),
+            Some("late"),
+            "schema order follows registration order"
+        );
+    }
+
+    #[test]
+    fn test_registry_get_migration_equivalence() {
+        // Contract 186: `get` returns an owned `Arc<dyn Tool>` clone (the
+        // map rides a lock, a borrowed reference cannot outlive the read
+        // guard) — lookup semantics stay equivalent to the pre-migration
+        // borrowed shape: found tools carry their definition and unknown
+        // names stay `None`.
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct StaticTool {
+            def: ToolDefinition,
+        }
+        impl Tool for StaticTool {
+            fn definition(&self) -> &ToolDefinition {
+                &self.def
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move { Ok(ToolOutput::ok("static")) })
+            }
+        }
+        fn static_tool(name: &str) -> Arc<dyn Tool> {
+            Arc::new(StaticTool {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                },
+            })
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(static_tool("bash"));
+        let found = registry.get("bash");
+        assert_eq!(
+            found.as_ref().map(|tool| tool.definition().name.as_str()),
+            Some("bash"),
+            "a registered name resolves with its definition"
+        );
+        assert!(found.is_some());
+        assert!(
+            registry.get("missing").is_none(),
+            "an unknown name stays absent"
+        );
+        assert!(registry.contains("bash"));
+        assert!(!registry.contains("missing"));
     }
 
     /// A named static tool for tier-arbitration tests.
@@ -1166,7 +1345,7 @@ mod tests {
                 },
             })
         }
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         // A wired MCP server tool never yields to a script tier.
         assert_eq!(
             registry.register_extension_replacing(named_tool("search", "mcp"), ExtensionTier::Mcp),

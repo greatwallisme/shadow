@@ -301,12 +301,12 @@ pub fn baseline_text() -> &'static str {
 pub fn registry_tool_pairs(registry: &crate::tools::ToolRegistry) -> Vec<(String, String)> {
     registry
         .names()
-        .map(|name| {
-            let definition = registry
-                .get(name)
-                .expect("registered tool has definition")
-                .definition();
-            (definition.name.clone(), definition.description.clone())
+        .iter()
+        .filter_map(|name| {
+            registry.get(name).map(|tool| {
+                let definition = tool.definition();
+                (definition.name.clone(), definition.description.clone())
+            })
         })
         .collect()
 }
@@ -943,10 +943,9 @@ mod tests {
         // The single-source collector returns (name, description) in
         // insertion order — the same order the wire tool table serializes.
         let mut registry = crate::tooling::builtin_registry();
-        let expected: Vec<&str> = {
-            crate::tooling::register_web_tools(&mut registry, false);
-            registry.names().collect()
-        };
+        crate::tooling::register_web_tools(&mut registry, false);
+        let owned = registry.names();
+        let expected: Vec<&str> = owned.iter().map(String::as_str).collect();
         let pairs = registry_tool_pairs(&registry);
         let names: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, expected.as_slice());

@@ -150,7 +150,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // Contract 183: reports are the serve-side `mcp.servers` increment
     // source; the failed list rides for parity with interactive/rpc.
     let (_mcp_reports, _mcp_failed) =
-        crate::run::wire_mcp_into_registry(&mut registry, config.as_ref()).await;
+        crate::run::wire_mcp_into_registry(&registry, config.as_ref()).await;
     // Contract 164: user Lua tool scripts register last (the double-gated
     // experimental channel), same failure semantics as `run` / rpc.
     let flags = crate::run::flag_state_from(config.as_ref())?;
@@ -186,7 +186,7 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // prompt, and resolves the store + typed settings the recaller builds
     // over. Invalid `[memory]` config fails the serve startup with the same
     // classified diagnostics — never a silent empty-layer session.
-    let (memory_store, memory_settings) =
+    let (memory_store, memory_settings, _) =
         crate::run::apply_memory_instructions(&mut agent, config.as_ref())?;
     // The turn-end recaller (contract 160): serve sessions observe completed
     // turns exactly like `shadow run` does. The exit-drain arm (`drain` /

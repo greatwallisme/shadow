@@ -26,9 +26,31 @@ pub fn sanitize_for_context(text: &str) -> String {
 #[derive(Debug)]
 pub struct McpTool {
     server_name: String,
-    client: Arc<tokio::sync::Mutex<McpClient>>,
+    client: ClientSlot,
     definition: ToolDefinition,
     trusted: bool,
+}
+
+/// The shared client behind one server's tools (contract 186 revision):
+/// `Connected` is the historical shape; `Reserved` is the T0 face a
+/// catalog-cache hit registers with — the advertised definition is
+/// complete from the first request (the wire prefix never changes), and
+/// the client fills the slot when the handshake lands. A call racing the
+/// handshake (or hitting a server that never completes) fails with the
+/// named-unreachable execution error, never a panic.
+#[derive(Clone)]
+enum ClientSlot {
+    Connected(Arc<tokio::sync::Mutex<McpClient>>),
+    Reserved,
+}
+
+impl std::fmt::Debug for ClientSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connected(_) => f.write_str("Connected"),
+            Self::Reserved => f.write_str("Reserved"),
+        }
+    }
 }
 
 impl McpTool {
@@ -37,6 +59,26 @@ impl McpTool {
     pub fn new(
         server_name: impl Into<String>,
         client: Arc<tokio::sync::Mutex<McpClient>>,
+        info: McpToolInfo,
+        trusted: bool,
+    ) -> Self {
+        Self::with_slot(server_name, ClientSlot::Connected(client), info, trusted)
+    }
+
+    /// Wraps one advertised tool over a RESERVED slot (contract 186
+    /// revision): the definition rides the catalog cache (identical bytes
+    /// to the eventual connected form, so the wire prefix is stable); the
+    /// handshake swaps the slot through [`McpTool::connect_reserved`].
+    #[must_use]
+    pub fn reserved(server_name: impl Into<String>, info: McpToolInfo, trusted: bool) -> Self {
+        Self::with_slot(server_name, ClientSlot::Reserved, info, trusted)
+    }
+
+    /// The shared constructor: the definition is IDENTICAL for both slot
+    /// shapes — the catalog path must produce byte-stable wire entries.
+    fn with_slot(
+        server_name: impl Into<String>,
+        client: ClientSlot,
         info: McpToolInfo,
         trusted: bool,
     ) -> Self {
@@ -58,6 +100,16 @@ impl McpTool {
             definition,
             trusted,
         }
+    }
+
+    /// Swaps a reserved slot to its connected client (the landing path).
+    /// The definition is untouched: the wire face never changes.
+    pub fn connect_reserved(&mut self, client: Arc<tokio::sync::Mutex<McpClient>>) {
+        debug_assert!(
+            matches!(self.client, ClientSlot::Reserved),
+            "connect_reserved on an already-connected tool"
+        );
+        self.client = ClientSlot::Connected(client);
     }
 }
 
@@ -93,7 +145,20 @@ impl Tool for McpTool {
                     Decision::Allow => {}
                 }
             }
-            let mut client = self.client.lock().await;
+            // The reserved face (contract 186 revision): a call before the
+            // handshake landed (or against a server that never completes)
+            // reports the named server as unreachable — the model can
+            // retry later in the session, and the wire prefix is untouched.
+            let ClientSlot::Connected(client) = &self.client else {
+                return Err(ToolError::Execution {
+                    tool: self.definition.name.clone(),
+                    message: format!(
+                        "server {} is not reachable yet (handshake pending or failed)",
+                        self.server_name
+                    ),
+                });
+            };
+            let mut client = client.lock().await;
             let text = client
                 .call_tool(&self.definition.name, args)
                 .await
@@ -137,7 +202,7 @@ impl Tool for McpTool {
 /// the incumbent — a server advertising `read` must never hijack the built-in
 /// file reader for the whole session. Returns the skipped tool names.
 pub fn register_mcp_tools(
-    registry: &mut ToolRegistry,
+    registry: &ToolRegistry,
     server_name: &str,
     client: &Arc<tokio::sync::Mutex<McpClient>>,
     tools: Vec<McpToolInfo>,

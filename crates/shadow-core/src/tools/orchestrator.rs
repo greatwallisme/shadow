@@ -91,7 +91,7 @@ impl ToolOrchestrator {
         let mut resolved = Vec::new();
         for call in calls {
             let original_order = call.original_order;
-            match self.registry.get(&call.tool_name).cloned() {
+            match self.registry.get(&call.tool_name) {
                 None => {
                     outcomes[original_order] = Some(ToolCallOutcome {
                         call_id: call.call_id.clone(),
@@ -577,7 +577,7 @@ mod tests {
     async fn test_ordered_result_backfill() {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         for i in 0..3 {
             registry.register(read_tool(
                 &format!("t{i}"),
@@ -614,7 +614,7 @@ mod tests {
     async fn test_concurrency_admission_gate() {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(read_tool(
             "r1",
             "a",
@@ -639,7 +639,7 @@ mod tests {
     async fn test_single_result_over_limit() {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(read_tool(
             "big",
             &"z".repeat(60_000),
@@ -750,7 +750,7 @@ mod tests {
     async fn test_write_tools_serialized() {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(write_tool("w1", Arc::clone(&concurrent), Arc::clone(&max)));
         registry.register(write_tool("w2", Arc::clone(&concurrent), Arc::clone(&max)));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
@@ -765,7 +765,7 @@ mod tests {
     async fn test_aggregate_over_limit() {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         let big = "z".repeat(70_000);
         registry.register(read_tool(
             "big1",
@@ -819,7 +819,7 @@ mod tests {
     async fn test_interrupt_timeout_aborts() {
         // A `Cancel` tool is subject to the per-call timeout: on expiry the
         // future is dropped and `tool timed out` is backfilled (contract 067).
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(SlowTool {
             def: ToolDefinition {
                 name: "slow".to_owned(),
@@ -850,7 +850,7 @@ mod tests {
         // concurrency at PARALLEL_LIMIT and every call completes (contract 043).
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(read_tool(
             "r",
             "v",
@@ -937,7 +937,7 @@ mod tests {
             }
         }
 
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(PanicWrite));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (ctx, _guard) = temp_ctx();
@@ -961,7 +961,7 @@ mod tests {
         // later results degrade (contract 043).
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         let big = "z".repeat(60_000);
         registry.register(read_tool(
             "big",
@@ -1309,7 +1309,7 @@ mod tests {
         // just structurally present (contract 067).
         let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(TimedSlowTool::new(
             "b",
             InterruptBehavior::Block,
@@ -1358,7 +1358,7 @@ mod tests {
         // proving the exemption is keyed on the ask mark, not the tool.
         let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(TimedSlowTool::new(
             "slow",
             InterruptBehavior::Cancel,
@@ -1400,7 +1400,7 @@ mod tests {
         // returns its real output — no timeout is applied (contract 067).
         let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(TimedSlowTool::new(
             "slow",
             InterruptBehavior::Block,
@@ -1431,7 +1431,7 @@ mod tests {
         // 067).
         let start = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let finish = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(TimedSlowTool::new(
             "slow",
             InterruptBehavior::Cancel,
@@ -1462,7 +1462,7 @@ mod tests {
         let finish_b = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let start_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let finish_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(TimedSlowTool::new(
             "block",
             InterruptBehavior::Block,
@@ -1612,7 +1612,7 @@ mod tests {
         let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let text = "中".repeat(crate::tools::SINGLE_RESULT_LIMIT_CHARS + 1);
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(read_tool("cjk", &text, concurrent, max));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (ctx, _guard) = temp_ctx();
@@ -1663,7 +1663,7 @@ mod tests {
         // text rides the same contract-033 chokepoint as its success text —
         // invisible bidi characters are stripped and the boundary wrapper
         // prefixes the message before it reaches the model.
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(FailingExternalTool));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
         let (ctx, _guard) = temp_ctx();

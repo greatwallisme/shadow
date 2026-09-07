@@ -855,3 +855,83 @@ capture-pane 真实截屏）四卡形态全命中。合约原地修订 151（三
   警告；fmt 通过。
 - 流程纠偏：修复 006 新决策的 coverage 警告时曾先加 lint-ack 豁免，用户
   质疑后撤回，改补两守卫场景 + 真实结构守卫测试举证。
+
+### 2026-09-07 Round 3 启动速度排查（Phase 1 根因取证，systematic-debugging）
+
+**用户反馈**：shadow 启动变慢，难以接受。参考指示：最新版 codex 对启动速度做了优化（已通过
+proxychains4 拉取 origin/main 至 121f91fd，2026-09-07）。
+
+**实测启动时间线（release ee42c04，tmux 220x50，❯ 提示符=可交互）**：
+
+| 场景 | 启动到可交互 |
+| --- | --- |
+| A：完整配置（docs-rs + context7 双 npx MCP） | **4.7~4.8s**（两次复测 4.80/4.69） |
+| B：干净 HOME 无 MCP | **0.49s** |
+| resume 432K 会话 | 4.99s（MCP 阻塞不分冷热） |
+| resume 368K/213 行会话 | 4.88s |
+
+**结论：MCP 接线独占 ~4.2s（88%）；非 MCP 启动路径 0.49s（二进制加载 6ms + 键盘探测
+≤100ms 有界 + 配置/装配 ~0.4s）本身健康。**
+
+**根因链（三因子叠加，全部实证）**：
+
+1. **串行接线**（wiring.rs:256 `wire_mcp_servers_with_reports` 的 for-await）：server 2
+   等 server 1 完整握手（spawn+initialize+list_tools）才启动。2×npx 成本相加。
+2. **接线在首帧之前**（interactive.rs build_agent:338 → run_tui 之后才有 TerminalGuard/
+   首帧）：MCP 冷启动整体阻塞终端出现。
+3. **npx 固有慢**：`npx -y pkg@latest` 单次 2.0~3.1s（@latest 强制 registry 网络检查，
+   波动可至 6.8s）；用户配置 `connect_timeout_secs = 120`——网络差时串行双 npx 可拖
+   至 10s+，即「难以接受」的体感来源。
+   （裸 node 启动仅 34ms；慢的是 npx 解析层，非 node 本身。）
+
+**codex 最新启动优化机制（已读源码取证）**：
+
+- `tool_catalog.rs` `capture_binding_with_metadata`：`join_all` 并发连接全部 server；
+- required/optional 分级：required 阻塞等完；optional 给 1s grace
+  （`mcp_optional_startup_grace_ms` 可配，#41199）超时 omit 后台续连；
+- `tool_catalog_cache_context`：跨会话工具目录缓存，`has_cached_tools()` 命中即先行；
+- TUI 先行系列（#38639/#38641/#38642）：provisional composer 启动期即可编辑，
+  session 初始化后台化；probe 读有界（时间+字节）。
+
+**shadow 侧修复可行性锚点（已核实）**：
+
+- `ToolRegistry` 目前 `Arc<ToolRegistry>` + `&mut self` register（无内建可变性）；
+  `.get()` 调用面 13 处（生产 ~5 处）。
+- 迟到工具集更新通道已存在：`schema_memo: Arc<RwLock<Option<Vec<u8>>>>` +
+  `toolset_changed_rebuild`（合约 062，先例=159 AGENTS.md 热重载 run.rs:6312 同形）。
+- 系统提示词含 `{{TOOLS}}` 展区 → 迟到注册后必须 rebuild prompt（该函数即为此设计）。
+- 键盘探测 100ms 有界，非瓶颈，不动。
+
+**Round 3 用户定夺（2026-09-07）**：
+- 并发上限：限流 4 固定（Semaphore，不加配置键）；用户质疑 CPU 飙升经实证支持
+  （10 并发 97% vs 限流4 66% vs 串行 41%/最慢）。
+- 入口分层：仅 interactive 后台化（首帧不等 MCP）；run/rpc/serve 保持 await 全就绪
+  （一次性执行模式工具必须先于首请求），自动吃并发化收益（串行和→max）。
+- dormant/目录缓存不建（用户问询后定）：012/161 从未建过非架构禁止；限流已解 CPU、
+  迟到注册已解可用性；进程级缓存对 shadow 一会话一进程模型恒空，daemon 化再立项。
+- npx @latest 文档建议：采纳（shadow.toml.example MCP 段注释 + 字节镜像守卫同步）。
+
+**codex 深读补充（connection_manager.rs:630-680 / tool_catalog_cache.rs / rmcp_client.rs:91）**：
+- 非 dormant server 全部 join_set.spawn（无并发上限），dormant 才 tokio::spawn 延后；
+  构造函数立即返回不阻塞调用方；后台任务逐 server 渐进发 McpStartupUpdateEvent。
+- DEFAULT_STARTUP_TIMEOUT=30s（shadow 用户配 120s）。
+- 目标架构（合约 186）：事件循环新增 wiring_rx 臂——后台任务只做握手（Semaphore(4)
+  并发），注册/prompt 重建/timeline 提示在事件循环臂内做（守「TUI 只渲染不决策」与
+  &mut agent 归属）；注册序=声明序（005 schema 字节序/183 报告序不变）；
+  toolset_changed_rebuild(&self) 已可从共享路径调用；ToolRegistry 需内建可变性
+  （RwLock 化，get() 改返回 Option<Arc<dyn Tool>>，13 处调用面随迁）。
+
+**合约 186 实现要点（2026-09-07）**：
+- `tokio::select!` 的臂 future 表达式每轮 select 都会重新构造（precondition 只 gate poll 不 gate
+  构造）——臂内 `.expect()` 在资源被消费后必 panic；安全形态 = async 块内 match None→pending，
+  且获胜臂体内立即清空资源槽（`outcomes = None`），payload 经枚举变体传出。
+- `tokio::JoinHandle` 完成后再次 poll 会 panic（`JoinHandle polled after completion`，tokio 1.53
+  debug 断言）——select! 多臂轮转下「别的臂先就绪→下一轮重新 poll 已完成 JoinHandle」是真实触达
+  路径，tmux 实机才暴露（单测都是臂立即获胜的形状，复现形状≠生产形状又一例）。
+- `env!("CARGO_BIN_EXE_*")` 只在集成测试目标可用，lib 内联测试引用编译失败——lib 内测试用
+  内嵌 TcpListener HTTP mock 替代（3 交换：initialize/initialized 通知 POST/tools/list，逐请求
+  echo id）。
+- HTTP MCP 传输的 notifications/initialized 是独立 POST 新连接——mock 轮次数必须算上它，
+  少一轮表现为 `sending notifications/initialized failed: Connection refused`。
+- 结构守卫子串匹配的误命中：`PromptLayers {` 会命中 `SessionPromptLayers {`（160 单通道守卫
+  4≠1 假红）——守卫钉全限定形态 `prompt::PromptLayers {`。

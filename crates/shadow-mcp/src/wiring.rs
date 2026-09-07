@@ -3,21 +3,41 @@
 //! contract-012 registration face.
 //!
 //! One assembly point, shared by every entry point (run / interactive /
-//! rpc): each configured server connects in declaration order —
-//! `initialize` → `tools/list` → [`register_mcp_tools`] — and a failure
-//! degrades that server only. A failed server never aborts the session: it
-//! produces one warning naming the server and the error class, and the rest
-//! of the registry (and the session) builds as usual.
+//! rpc): each configured server connects — `initialize` → `tools/list` →
+//! [`register_mcp_tools`] — and a failure degrades that server only. A
+//! failed server never aborts the session: it produces one warning naming
+//! the server and the error class, and the rest of the registry (and the
+//! session) builds as usual.
+//!
+//! Contract 186 splits the wiring in two faces over one implementation:
+//! handshakes run CONCURRENTLY (bounded by [`MCP_CONNECT_CONCURRENCY`]) so
+//! two `npx`-spawned servers no longer pay their startup costs serially,
+//! while registration stays in DECLARATION order — the tool-table schema
+//! bytes (contract 005) and the report order (contract 183) must not drift
+//! with completion order. [`handshake_all`] is awaitable on a background
+//! task (the interactive entry lands its results from the event-loop arm);
+//! [`register_wired`] is the synchronous registration half; the classic
+//! [`wire_mcp_servers_with_reports`] remains the two chained together for
+//! the run / rpc / serve entries whose one-shot execution needs the full
+//! table before the first request.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::client::{McpClient, McpServerConfig, TransportKind};
 use crate::error::McpErrorKind;
 use crate::tool::register_mcp_tools;
 use shadow_core::tools::ToolRegistry;
+
+/// The concurrency bound for server handshakes (contract 186): handshakes
+/// are spawn-bound work (an `npx` child costs 2-3s of node startup), and an
+/// unbounded fan-out measured 97% peak system CPU on an 8-core host with 10
+/// servers where a bound of 4 held 66% — the bound protects heavy
+/// configurations without changing the typical 2-5 server case (which never
+/// saturates it). A fixed constant by decision; no configuration key.
+pub const MCP_CONNECT_CONCURRENCY: usize = 4;
 
 /// A successfully wired server's report (contract 183): the single source
 /// for every MCP-facing presentation surface — the `/mcp:<name>` completion
@@ -237,7 +257,7 @@ impl McpWiringServer {
 /// [`wire_mcp_servers_with_reports`] when the per-server reports are also
 /// needed (contract 183 presentation surfaces).
 pub async fn wire_mcp_servers(
-    registry: &mut ToolRegistry,
+    registry: &ToolRegistry,
     servers: &[McpWiringServer],
 ) -> Vec<McpWiringWarning> {
     wire_mcp_servers_with_reports(registry, servers).await.1
@@ -247,51 +267,55 @@ pub async fn wire_mcp_servers(
 /// successfully wired server yields an [`McpServerReport`] (declaration
 /// order, post-guard tool list) alongside the same warnings the plain wire
 /// returns — the presentation surfaces and the warnings stay one wire.
+/// Handshakes run concurrently under [`MCP_CONNECT_CONCURRENCY`]; the
+/// registry face is the same one the interactive entry lands through
+/// (contract 186 — `&ToolRegistry`, internal mutability).
 pub async fn wire_mcp_servers_with_reports(
-    registry: &mut ToolRegistry,
+    registry: &ToolRegistry,
     servers: &[McpWiringServer],
 ) -> (Vec<McpServerReport>, Vec<McpWiringWarning>) {
-    let mut reports = Vec::new();
-    let mut warnings = Vec::new();
+    let outcomes = handshake_all(servers).await;
+    register_wired(registry, servers, outcomes, &[])
+}
+
+/// One server's completed handshake (contract 186): the connected client
+/// paired with its advertised tools on success, or the warning record the
+/// registration half replays. Detached from the registry so a background
+/// task can run every handshake while the event loop owns registration.
+#[derive(Debug)]
+pub struct HandshakeOutcome {
+    /// The handshake result: the shared client and the advertised tool
+    /// list, or the failure warning.
+    pub result: Result<(Arc<Mutex<McpClient>>, Vec<crate::McpToolInfo>), McpWiringWarning>,
+}
+
+/// Handshakes every declared server CONCURRENTLY, bounded by
+/// [`MCP_CONNECT_CONCURRENCY`] (contract 186), returning the outcomes in
+/// DECLARATION order — the interactive entry registers from the event-loop
+/// arm in this same order, so the tool-table bytes and the report list are
+/// identical to the serial face. One server's failure degrades that server
+/// only (its outcome carries the warning).
+pub async fn handshake_all(servers: &[McpWiringServer]) -> Vec<HandshakeOutcome> {
+    let semaphore = Arc::new(Semaphore::new(MCP_CONNECT_CONCURRENCY));
+    let mut futures = Vec::with_capacity(servers.len());
     for server in servers {
-        match wire_one_server(registry, server).await {
-            Ok(outcome) => {
-                if !outcome.skipped.is_empty() {
-                    warnings.push(McpWiringWarning {
-                        server: server.name.clone(),
-                        kind: "protocol",
-                        message: format!(
-                            "tool(s) skipped by name collision (contract 077): {}",
-                            outcome.skipped.join(", ")
-                        ),
-                    });
-                }
-                reports.push(McpServerReport {
-                    name: server.name.clone(),
-                    transport: McpServerReport::transport_label(server),
-                    trusted: server.trusted,
-                    tools: outcome.registered,
-                });
-            }
-            Err(warning) => warnings.push(warning),
-        }
+        let permit = Arc::clone(&semaphore);
+        futures.push(async move {
+            let _permit = permit.acquire_owned().await;
+            handshake_one(server).await
+        });
     }
-    (reports, warnings)
+    let resolved = futures::future::join_all(futures).await;
+    resolved
+        .into_iter()
+        .map(|result| HandshakeOutcome { result })
+        .collect()
 }
 
-/// One wired server's registration outcome: the surviving tool names (the
-/// report's tool list) and the names the extension guard skipped (077).
-struct WireOutcome {
-    registered: Vec<String>,
-    skipped: Vec<String>,
-}
-
-/// Connects and registers one server; `Ok` carries the registration
-/// outcome, `Err` is the warning record.
-async fn wire_one_server(
-    registry: &mut ToolRegistry,
+/// Dials, handshakes and enumerates one server over a single connection.
+async fn handshake_one(
     server: &McpWiringServer,
-) -> Result<WireOutcome, McpWiringWarning> {
+) -> Result<(Arc<Mutex<McpClient>>, Vec<crate::McpToolInfo>), McpWiringWarning> {
     let warn = |kind, message| McpWiringWarning {
         server: server.name.clone(),
         kind,
@@ -315,27 +339,147 @@ async fn wire_one_server(
                 ));
             }
         };
-    // The advertised list feeds the guard in advertisement order; the
-    // guard's returns split it into the registered survivors and the
-    // collision skips, so the report's tool list is exactly what landed in
-    // the registry — no post-hoc re-derivation from the registry.
-    let tools: Vec<crate::McpToolInfo> = tools;
-    let names: Vec<String> = tools.iter().map(|info| info.name.clone()).collect();
-    let skipped = register_mcp_tools(
-        registry,
-        &server.name,
-        &Arc::new(Mutex::new(client)),
-        tools,
-        server.trusted,
-    );
-    let registered = names
-        .into_iter()
-        .filter(|name| !skipped.contains(name))
-        .collect();
-    Ok(WireOutcome {
-        registered,
-        skipped,
-    })
+    Ok((Arc::new(Mutex::new(client)), tools))
+}
+
+/// Registers the handshake outcomes in declaration order (contract 186):
+/// the synchronous half of the wiring, callable from the event-loop arm
+/// with the registry the session already shares. A failed outcome becomes
+/// its warning; a successful one lands its tools through the contract-077
+/// guard and yields its report.
+pub fn register_wired(
+    registry: &ToolRegistry,
+    servers: &[McpWiringServer],
+    outcomes: Vec<HandshakeOutcome>,
+    reserved_tools: &[(String, Vec<String>)],
+) -> (Vec<McpServerReport>, Vec<McpWiringWarning>) {
+    let mut reports = Vec::new();
+    let mut warnings = Vec::new();
+    for (server, outcome) in servers.iter().zip(outcomes) {
+        let (client, tools) = match outcome.result {
+            Ok(pair) => pair,
+            Err(warning) => {
+                warnings.push(warning);
+                continue;
+            }
+        };
+        // The catalog write (contract 186 revision): this handshake's
+        // advertised surface becomes the NEXT session's T0 table.
+        // Best-effort and AFTER the fingerprint: a fresh catalog entry is
+        // the happy path, an existing entry with the same fingerprint is
+        // byte-identical, a stale one (server upgraded under the same
+        // declaration) is refreshed here.
+        crate::catalog::store(server, &tools);
+        // The reserved face (contract 186 revision): a T0 catalog hit
+        // already has these tools in the registry over reserved slots —
+        // the landing CONNECTED them before this loop, so re-registering
+        // here would trip the 077 guard against THIS server's own tools
+        // and fake a collision warning. The report carries the reserved
+        // names instead of re-deriving from the registry.
+        if let Some((_, reserved_names)) =
+            reserved_tools.iter().find(|(name, _)| *name == server.name)
+        {
+            reports.push(McpServerReport {
+                name: server.name.clone(),
+                transport: McpServerReport::transport_label(server),
+                trusted: server.trusted,
+                tools: reserved_names.clone(),
+            });
+            continue;
+        }
+        // The advertised list feeds the guard in advertisement order; the
+        // guard's returns split it into the registered survivors and the
+        // collision skips, so the report's tool list is exactly what
+        // landed in the registry — no post-hoc re-derivation.
+        let names: Vec<String> = tools.iter().map(|info| info.name.clone()).collect();
+        let skipped = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
+        if !skipped.is_empty() {
+            warnings.push(McpWiringWarning {
+                server: server.name.clone(),
+                kind: "protocol",
+                message: format!(
+                    "tool(s) skipped by name collision (contract 077): {}",
+                    skipped.join(", ")
+                ),
+            });
+        }
+        reports.push(McpServerReport {
+            name: server.name.clone(),
+            transport: McpServerReport::transport_label(server),
+            trusted: server.trusted,
+            tools: names
+                .into_iter()
+                .filter(|name| !skipped.contains(name))
+                .collect(),
+        });
+    }
+    (reports, warnings)
+}
+
+/// Registers one server's tools from its CACHED catalog at T0 (contract
+/// 186 revision): every advertised tool enters the registry over a
+/// RESERVED slot — the definition bytes are identical to the eventual
+/// connected form, so the session prompt and the wire table are complete
+/// from the first request and never change. Returns the landing handles
+/// (advertisement order); a collision skip (077) takes the tool out of
+/// both the registry and the handle list, exactly like the connected face.
+#[must_use]
+pub fn register_from_catalog(
+    registry: &ToolRegistry,
+    server: &McpWiringServer,
+    entry: &crate::catalog::CatalogEntry,
+) -> Vec<ReservedHandle> {
+    let mut handles = Vec::new();
+    for info in &entry.tools {
+        let name = info.name.clone();
+        let reserved =
+            crate::tool::McpTool::reserved(server.name.clone(), info.clone(), server.trusted);
+        // The guard decides placement (077): a skip leaves both faces out.
+        if registry
+            .register_extension(Arc::new(reserved) as Arc<dyn shadow_core::tools::Tool>)
+            .is_none()
+        {
+            handles.push(ReservedHandle {
+                server: server.name.clone(),
+                name,
+                info: info.clone(),
+                trusted: server.trusted,
+            });
+        }
+    }
+    handles
+}
+
+/// One reserved tool's landing handle: everything needed to construct the
+/// identical connected `McpTool` and install it once the handshake lands.
+#[derive(Debug)]
+pub struct ReservedHandle {
+    server: String,
+    name: String,
+    info: crate::McpToolInfo,
+    trusted: bool,
+}
+
+impl ReservedHandle {
+    /// Installs the connected form over the reserved registry entry (same
+    /// name, same definition bytes — the wire face is untouched). The
+    /// name is already owned by THIS server's reserved entry (077 ran at
+    /// T0), so the direct insert cannot displace anyone else.
+    pub fn connect(&self, registry: &ToolRegistry, client: &Arc<Mutex<McpClient>>) {
+        let tool = crate::tool::McpTool::new(
+            self.server.clone(),
+            Arc::clone(client),
+            self.info.clone(),
+            self.trusted,
+        );
+        registry.register(Arc::new(tool) as Arc<dyn shadow_core::tools::Tool>);
+    }
+
+    /// The tool name this handle lands.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// Dials, handshakes and enumerates one server over a single connection.

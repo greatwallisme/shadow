@@ -1104,6 +1104,33 @@ fn platform_global_config(env: &dyn EnvSource) -> Option<PathBuf> {
         .map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
+/// The global configuration file path for the current platform
+/// (`<HOME>/.shadow/shadow.toml` / `<USERPROFILE>\.shadow\shadow.toml`),
+/// the write target for surfaces that append to the global layer (the
+/// `shadow mcp add --global` face, contract 186 revision). `None` when
+/// the home directory is unset or empty — the same unset-discipline the
+/// private env-source twin applies (an empty home would resolve against
+/// the process CWD and let a repository-planted file impersonate the
+/// trusted global layer).
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("shadow.toml"))
+}
+
+/// The windows twin (`<USERPROFILE>\.shadow\shadow.toml`).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("shadow.toml"))
+}
+
 /// The session boundary parameters resolved at ONE assembly point and
 /// shared by the CLI and SDK surfaces (shadow-143/144/147): the effective
 /// context window, the optional output-cap override and the opt-in
