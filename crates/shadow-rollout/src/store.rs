@@ -1137,6 +1137,7 @@ mod tests {
                 index: 0,
                 text: text.to_owned(),
             },
+            origin: None,
         }
     }
 
@@ -1365,6 +1366,7 @@ mod tests {
                         text: "hi".to_owned(),
                         images: Vec::new(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends user prompt");
@@ -1380,6 +1382,7 @@ mod tests {
                         tool_name: "bash".to_owned(),
                         arguments: serde_json::json!({ "command": "echo hi", "api_key": "sk-abc" }),
                     },
+                    origin: None,
                 },
             )
             .expect("appends tool call");
@@ -1491,6 +1494,7 @@ mod tests {
                 kind: "provider".to_owned(),
                 message: "auth failed: api_key=sk-live-abcdef token=tok-123".to_owned(),
             },
+            origin: None,
         };
         store.append(&id, &error).expect("appends");
         let exported = store.export(&id, ExportFormat::Jsonl).expect("exports");
@@ -1521,6 +1525,7 @@ mod tests {
                 prompt_cache_miss_tokens: 1,
                 completion_tokens: 1,
             },
+            origin: None,
         };
         let prompt = Event {
             seq: 1,
@@ -1530,6 +1535,7 @@ mod tests {
                 text: "go".to_owned(),
                 images: Vec::new(),
             },
+            origin: None,
         };
         let batch: Vec<Event> = vec![prompt, event(2, "b"), usage];
         store.append_batch(&id, &batch).expect("batch appends");
@@ -1661,6 +1667,7 @@ mod tests {
                 text: "external".to_owned(),
                 images: Vec::new(),
             },
+            origin: None,
         };
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -1798,6 +1805,7 @@ mod tests {
                         text: "the api_key=sk-abc123 was rejected".to_owned(),
                         images: Vec::new(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends user prompt");
@@ -2041,6 +2049,7 @@ mod tests {
                             "command": "curl -H 'Authorization: Bearer sk-live-abc123' https://api"
                         }),
                     },
+                    origin: None,
                 },
             )
             .expect("appends");
@@ -2070,6 +2079,7 @@ mod tests {
                     tool_name: "bash".to_owned(),
                     arguments: serde_json::json!({ "command": format!("curl -H '{bearer}'") }),
                 },
+                origin: None,
             },
             Event {
                 seq: 2,
@@ -2079,6 +2089,7 @@ mod tests {
                     text: bearer.to_owned(),
                     images: Vec::new(),
                 },
+                origin: None,
             },
             Event {
                 seq: 3,
@@ -2089,6 +2100,7 @@ mod tests {
                     tool: "bash".to_owned(),
                     reason: bearer.to_owned(),
                 },
+                origin: None,
             },
         ] {
             store.append(&id, &event).expect("appends");
@@ -2119,6 +2131,7 @@ mod tests {
                         tool_name: "bash".to_owned(),
                         arguments: serde_json::json!({ "command": "ls -la" }),
                     },
+                    origin: None,
                 },
             )
             .expect("appends");
@@ -2144,6 +2157,7 @@ mod tests {
             kind: EventKind::ReasoningDelta {
                 text: text.to_owned(),
             },
+            origin: None,
         };
         let text = |seq: u64, chunk: &str| Event {
             seq,
@@ -2153,6 +2167,7 @@ mod tests {
                 index: 0,
                 text: chunk.to_owned(),
             },
+            origin: None,
         };
         let batch = vec![
             reasoning(1, "think "),
@@ -2203,6 +2218,7 @@ mod tests {
                 index,
                 text: chunk.to_owned(),
             },
+            origin: None,
         };
         let batch = vec![
             fragment(1, 0, "你"),
@@ -2242,6 +2258,7 @@ mod tests {
                 kind: EventKind::ReasoningDelta {
                     text: "w".to_owned(),
                 },
+                origin: None,
             })
             .collect();
         store.append_batch(&id, &batch).expect("batch appends");
@@ -2293,6 +2310,7 @@ mod tests {
                 kind: EventKind::ReasoningDelta {
                     text: "think ".to_owned(),
                 },
+                origin: None,
             },
             Event {
                 seq: 2,
@@ -2301,6 +2319,7 @@ mod tests {
                 kind: EventKind::ReasoningDelta {
                     text: "more".to_owned(),
                 },
+                origin: None,
             },
             Event {
                 seq: 3,
@@ -2310,6 +2329,7 @@ mod tests {
                     index: 0,
                     text: "你好".to_owned(),
                 },
+                origin: None,
             },
             Event {
                 seq: 4,
@@ -2319,6 +2339,7 @@ mod tests {
                     index: 0,
                     text: "，世界".to_owned(),
                 },
+                origin: None,
             },
         ];
         store.append_batch(&id, &batch).expect("batch appends");
@@ -2447,6 +2468,7 @@ mod tests {
                         height: Some(8),
                     },
                 },
+                origin: None,
             },
             Event {
                 seq: 2,
@@ -2459,6 +2481,7 @@ mod tests {
                         data_base64: "aGVsbG8=".to_owned(),
                     }],
                 },
+                origin: None,
             },
         ];
         store.append_batch(&id, &batch).expect("batch appends");

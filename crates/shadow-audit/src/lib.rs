@@ -138,6 +138,26 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
         EventKind::SubagentStop { subagent_id, ok } => {
             format!("subagent_stop {subagent_id} ok={ok}")
         }
+        // Contract 187: the usage rollup and the cache-guard warning are
+        // operator-facing execution facts — the cost and the prefix-stability
+        // law both audit. The attribution (subagent id / agent name) rides
+        // the summary.
+        EventKind::SubagentUsage {
+            subagent_id,
+            agent_name,
+            prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens,
+            completion_tokens,
+            rounds,
+            duration_ms,
+        } => format!(
+            "subagent_usage {agent_name} ({subagent_id}) rounds={rounds} in={prompt_cache_hit_tokens}+{prompt_cache_miss_tokens} out={completion_tokens} ms={duration_ms}"
+        ),
+        EventKind::SubagentCacheGuard {
+            agent_name,
+            previous,
+            current,
+        } => format!("subagent_cache_guard {agent_name} {previous:#x}->{current:#x}"),
         EventKind::BashExec {
             command,
             exit_code,

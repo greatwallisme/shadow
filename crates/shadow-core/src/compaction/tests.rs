@@ -1013,6 +1013,7 @@ fn test_file_state_rebuilt_from_session_events() {
                     path: "/tmp/notes.md".to_owned(),
                 },
             },
+            origin: None,
         },
         shadow_protocol::Event {
             seq: 2,
@@ -1025,6 +1026,7 @@ fn test_file_state_rebuilt_from_session_events() {
                 budget_kind: Some("inline".to_owned()),
                 reference: shadow_protocol::ToolResultRef::Inline("text".to_owned()),
             },
+            origin: None,
         },
         shadow_protocol::Event {
             seq: 3,
@@ -1039,6 +1041,7 @@ fn test_file_state_rebuilt_from_session_events() {
                     path: "/tmp/notes.md".to_owned(),
                 },
             },
+            origin: None,
         },
     ];
     let state = super::file_state_from_events(&events);
@@ -1068,6 +1071,7 @@ fn test_file_state_from_events_dedup_deterministic() {
                 path: path.to_owned(),
             },
         },
+        origin: None,
     };
     let mut events = vec![spilled("/b"), spilled("/a"), spilled("/b")];
     let state = super::file_state_from_events(&events);
@@ -1097,6 +1101,7 @@ fn test_file_state_from_events_caps_read_paths() {
             budget_kind: Some("spilled".to_owned()),
             reference: shadow_protocol::ToolResultRef::Spilled { path },
         },
+        origin: None,
     };
     let total = super::FILE_STATE_MAX_PATHS + 64;
     let events: Vec<_> = (0..total)
@@ -1148,6 +1153,7 @@ fn event_with_turn(turn_id: &str) -> shadow_protocol::Event {
             model: "test".to_owned(),
             provider: "test".to_owned(),
         },
+        origin: None,
     }
 }
 

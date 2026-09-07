@@ -148,7 +148,12 @@ fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // The same outcome discipline applies to a hook additional-context
         // record (contract 184 F6 revision): it is PRODUCED by the prompt
         // face, never a dispatch trigger of its own.
-        | EventKind::HookContextInjected { .. } => None,
+        | EventKind::HookContextInjected { .. }
+        // Subagent observability records (contract 187) are summary/warning
+        // bookkeeping, not lifecycle boundaries: the subagent_start /
+        // subagent_stop faces already cover the delegation lifecycle.
+        | EventKind::SubagentUsage { .. }
+        | EventKind::SubagentCacheGuard { .. } => None,
     }
 }
 
@@ -979,6 +984,7 @@ impl AgentLoop {
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind,
+                origin: None,
             };
             let _unused = self.event_bus.send(event.clone());
             events.push(event);
@@ -1005,6 +1011,7 @@ impl AgentLoop {
                     ts: self.clock.now(),
                     turn_id: turn_id.to_owned(),
                     kind,
+                    origin: None,
                 },
             )
             .await;
@@ -1649,6 +1656,7 @@ impl AgentLoop {
                         MAX_AUTO_FAILURES = crate::compaction::MAX_AUTO_COMPACTION_FAILURES,
                     ),
                 },
+                origin: None,
             },
         )
         .await;
@@ -1673,6 +1681,7 @@ impl AgentLoop {
                     kind: "compaction_failed".to_owned(),
                     message: err.to_string(),
                 },
+                origin: None,
             },
         )
         .await;
@@ -1880,6 +1889,7 @@ impl AgentLoop {
             kind: EventKind::Steer {
                 instruction: instruction.to_owned(),
             },
+            origin: None,
         });
         Ok(())
     }
@@ -2043,6 +2053,7 @@ impl AgentLoop {
                 text: text.to_owned(),
                 images,
             },
+            origin: None,
         }
     }
 
@@ -2182,10 +2193,12 @@ impl AgentLoop {
         // until some later `task` call drained them — a boundary drain gives
         // them a deterministic path into the session log.
         self.drain_pending_hook_events(&mut events, &turn_id).await;
+        // Contract 187 attribution: seq is assigned, turn_id is NOT
+        // overwritten — the child's lifecycle events group under their own
+        // subagent_id with origin records riding along.
         if let Some(runner) = self.context.subagent.as_ref() {
             for mut event in runner.drain_events() {
                 event.seq = next_seq(&events);
-                event.turn_id.clone_from(&turn_id);
                 self.emit_event(&mut events, event).await;
             }
         }
@@ -2225,6 +2238,7 @@ impl AgentLoop {
                         ts,
                         turn_id: turn_id.clone(),
                         kind,
+                        origin: None,
                     },
                 )
                 .await;
@@ -2239,6 +2253,7 @@ impl AgentLoop {
                 model: self.provider.model().to_owned(),
                 provider: self.provider.name().to_owned(),
             },
+            origin: None,
         };
         self.emit_event(&mut events, started).await;
 
@@ -2298,6 +2313,7 @@ impl AgentLoop {
                     }),
                 failure: failure_kind.clone(),
             },
+            origin: None,
         };
         self.emit_event(&mut events, turn_completed).await;
         // Contract 184 F1: the stop face ran AWAITED inside that emit (its
@@ -2318,6 +2334,7 @@ impl AgentLoop {
                     kind: "interrupted".to_owned(),
                     message: "turn timed out".to_owned(),
                 },
+                origin: None,
             };
             self.emit_event(&mut events, timeout_event).await;
         }
@@ -2524,6 +2541,7 @@ impl AgentLoop {
                                 kind,
                                 message: error.to_string(),
                             },
+                            origin: None,
                         },
                     )
                     .await;
@@ -2656,6 +2674,7 @@ impl AgentLoop {
                                 index: *text_index,
                                 text: text.clone(),
                             },
+                            origin: None,
                         },
                     )
                     .await;
@@ -2689,6 +2708,7 @@ impl AgentLoop {
                             ts: self.clock.now(),
                             turn_id: turn_id.to_owned(),
                             kind: EventKind::ReasoningDelta { text: text.clone() },
+                            origin: None,
                         },
                     )
                     .await;
@@ -2727,6 +2747,7 @@ impl AgentLoop {
                             prompt_cache_miss_tokens,
                             completion_tokens,
                         },
+                        origin: None,
                     };
                     self.emit_event(events, usage_event).await;
                     // Capture for the turn's `TurnCompleted` terminal event
@@ -2822,6 +2843,7 @@ impl AgentLoop {
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind: decision,
+                origin: None,
             },
         )
         .await;
@@ -2872,6 +2894,7 @@ impl AgentLoop {
                         budget_kind: Some("error".to_owned()),
                         reference: shadow_protocol::ToolResultRef::Inline(text),
                     },
+                    origin: None,
                 },
             )
             .await;
@@ -2899,6 +2922,7 @@ impl AgentLoop {
                         tool_name: call.tool_name.clone(),
                         arguments: call.arguments.clone(),
                     },
+                    origin: None,
                 },
             )
             .await;
@@ -2920,6 +2944,7 @@ impl AgentLoop {
                             tool_name: call.tool_name.clone(),
                             arguments: input.clone(),
                         },
+                        origin: None,
                     },
                 )
                 .await;
@@ -3026,10 +3051,14 @@ impl AgentLoop {
         // errors) into the parent turn's stream so the session log records
         // them (contract 026). Without this drain the events would sit in the
         // runner, never reaching the JSONL.
+        // Contract 187 attribution: the child keeps its subagent_id as
+        // turn_id AND carries the origin record — the drain-era overwrite
+        // (which collapsed attribution to positional inference) is gone.
+        // Only seq is assigned here: the parent stream stays globally
+        // ordered while per-event attribution survives intact.
         if let Some(runner) = self.context.subagent.as_ref() {
             for mut event in runner.drain_events() {
                 event.seq = next_seq(events);
-                event.turn_id = turn_id.to_string();
                 self.emit_event(events, event).await;
             }
         }
@@ -3051,6 +3080,7 @@ impl AgentLoop {
                         budget_kind: Some(outcome.budget_kind.clone()),
                         reference: outcome.reference.clone(),
                     },
+                    origin: None,
                 },
             )
             .await;
@@ -3197,6 +3227,7 @@ impl AgentLoop {
                         path: denial.clone(),
                         reason: "over-cap / unreadable / non-regular".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .await;
@@ -3213,6 +3244,7 @@ impl AgentLoop {
                         path: doc.path.display().to_string(),
                         content: body.clone(),
                     },
+                    origin: None,
                 },
             )
             .await;
@@ -3302,6 +3334,7 @@ impl AgentLoop {
                 kind: EventKind::TodoReminderInjected {
                     content: body.clone(),
                 },
+                origin: None,
             },
         )
         .await;
@@ -3393,6 +3426,7 @@ impl AgentLoop {
                 ts: self.clock.now(),
                 turn_id: turn_id.to_owned(),
                 kind,
+                origin: None,
             },
         )
         .await;
@@ -4081,6 +4115,7 @@ mod tests {
                     height: Some(986),
                 },
             },
+            origin: None,
         };
         let json = serde_json::to_string(&event).expect("event serializes");
         assert!(
@@ -4116,6 +4151,7 @@ mod tests {
                     height: None,
                 },
             },
+            origin: None,
         };
         let legacy_json = serde_json::to_string(&legacy).expect("legacy serializes");
         assert!(
@@ -5297,6 +5333,7 @@ mod tests {
                     agent_name: "worker".to_owned(),
                     subagent_id: "sub-1".to_owned(),
                 },
+                origin: None,
             };
             let stop = shadow_protocol::Event {
                 seq: 2,
@@ -5306,6 +5343,7 @@ mod tests {
                     subagent_id: "sub-1".to_owned(),
                     ok: true,
                 },
+                origin: None,
             };
             self.spawned
                 .lock()
@@ -5360,11 +5398,11 @@ mod tests {
             |event| matches!(&event.kind, EventKind::SubagentStop { subagent_id, ok } if subagent_id == "sub-1" && *ok),
         );
         assert!(stop, "subagent_stop must reach the parent stream");
-        // The drained child lifecycle events are re-tagged with the parent
-        // turn's id (session grouping). The assertion references the parent
-        // turn id, never the event's own value — the old `x == x` form was a
-        // tautology (contract 040).
-        let parent_turn = "turn-1";
+        // The drained child lifecycle events keep their own turn ids
+        // (contract 187 attribution revision of the 040 anti-tautology: the
+        // assertion references the CHILD turn id, never the event's own
+        // runtime value).
+        let child_turn = "child";
         assert!(
             events
                 .iter()
@@ -5372,16 +5410,17 @@ mod tests {
                     &event.kind,
                     EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. }
                 ))
-                .all(|event| event.turn_id == parent_turn),
-            "drained events are re-tagged with the parent turn id"
+                .all(|event| event.turn_id == child_turn),
+            "drained events keep their child turn id (contract 187)"
         );
     }
 
     #[tokio::test]
     async fn test_drained_event_turn_id_retagged() {
-        // A drained subagent event (originally `turn_id = "child"`) must be
-        // re-tagged with the parent turn id when it enters the parent stream
-        // (contract 026 / 040): each event is asserted against the parent turn
+        // A drained subagent event keeps its OWN turn id (contract 187
+        // revision of the 026/040 retag: the drain-era overwrite collapsed
+        // attribution to positional inference) and now carries the origin
+        // record instead — each event is asserted against the child turn
         // string, never against itself.
         let (cwd, _guard) = temp_cwd();
         let task_call = ProviderChunk::ToolCall {
@@ -5400,7 +5439,6 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("delegate the thing").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
-        let parent_turn = "turn-1";
         let mut saw_drained = false;
         for event in &events {
             if matches!(
@@ -5408,7 +5446,10 @@ mod tests {
                 EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. }
             ) {
                 saw_drained = true;
-                assert_eq!(event.turn_id, parent_turn, "drained event re-tagged");
+                assert_eq!(
+                    event.turn_id, "child",
+                    "drained event keeps its own turn id (contract 187)"
+                );
             }
         }
         assert!(
@@ -6186,10 +6227,18 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.inject("delegate the thing").expect("injects");
         let events = loop_.run_turn().await.expect("turn succeeds");
-        let parent_turn = "turn-1";
+        // Contract 187: the parent's own events carry the parent turn id,
+        // the drained child's keep their own — seq contiguity is the
+        // invariant under test and still holds across the mixed stream.
         assert!(
-            events.iter().all(|e| e.turn_id == parent_turn),
-            "all events carry the parent turn id"
+            events
+                .iter()
+                .filter(|e| !matches!(
+                    &e.kind,
+                    EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. }
+                ))
+                .all(|e| e.turn_id == "turn-1"),
+            "parent events carry the parent turn id"
         );
         let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
         for pair in seqs.windows(2) {
@@ -8299,6 +8348,7 @@ mod tests {
                 tokens_after: 5,
                 summary: None,
             },
+            origin: None,
         }];
         loop_.set_compact_counter(crate::compaction::last_compact_index(&historical));
         // The FIRST round fired after seeding must continue the family at
@@ -9906,8 +9956,9 @@ mod tests {
         // contract 155, compaction summary at v7 / contract 027 revision,
         // the tool_result image form at v8 / contract 181, the
         // hook_failed record at v9 / contract 184, the
-        // hook_context_injected record at v10 / contract 184 revision).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 10);
+        // hook_context_injected record at v10 / contract 184 revision, the
+        // subagent observability records at v11 / contract 187).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 11);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -9916,6 +9967,7 @@ mod tests {
                 permission_kind: "shell".to_owned(),
                 tool: "bash".to_owned(),
             },
+            origin: None,
         };
         let json = serde_json::to_string(&event).expect("serializes");
         assert!(
@@ -10073,9 +10125,10 @@ mod tests {
         // 155, compaction summary at v7 / contract 027 revision, the
         // tool_result image form at v8 / contract 181, the hook_failed
         // record at v9 / contract 184, the hook_context_injected record at
-        // v10 / contract 184 revision). The kind roundtrips through serde
+        // v10 / contract 184 revision, the subagent observability records
+        // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 10);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 11);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -10085,6 +10138,7 @@ mod tests {
                 prompt_cache_miss_tokens: 2,
                 completion_tokens: 3,
             },
+            origin: None,
         };
         let json = serde_json::to_string(&event).expect("serializes");
         assert!(
@@ -10146,6 +10200,7 @@ mod tests {
                 kind: EventKind::Steer {
                     instruction: i.to_string(),
                 },
+                origin: None,
             });
         }
         match rx.recv().await {

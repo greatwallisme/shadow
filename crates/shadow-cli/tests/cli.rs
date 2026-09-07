@@ -556,6 +556,7 @@ fn test_cli_resume_session() {
                     index: 0,
                     text: "restored".to_owned(),
                 },
+                origin: None,
             },
         )
         .expect("event appends");
@@ -913,6 +914,7 @@ fn seed_session(dir: &Path, session_id: &str) {
                 text: "audited question".to_owned(),
                 images: Vec::new(),
             },
+            origin: None,
         },
         Event {
             seq: 2,
@@ -923,6 +925,7 @@ fn seed_session(dir: &Path, session_id: &str) {
                 tool_name: "bash".to_owned(),
                 arguments: serde_json::json!({ "command": "run deploy", "api_key": "sk-seed-secret" }),
             },
+            origin: None,
         },
     ];
     let mut lines = serde_json::to_string(&header).expect("header serializes");

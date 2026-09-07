@@ -975,6 +975,7 @@ fn persist_turn_tail(
 /// The flush runs OFF the event loop (a dedicated blocking task owns the
 /// fsync), so a slow disk never stalls rendering, keys or live-stream
 /// consumption.
+
 #[derive(Debug)]
 struct LiveTurnFlusher {
     /// The contiguous run of events (seq = next_seq, next_seq+1, ...) that
@@ -1056,6 +1057,29 @@ fn closed_run_prefix(events: &[shadow_protocol::Event]) -> Option<usize> {
         }
     }
     cut
+}
+
+/// The contract-187 summary-persistence predicate: whether a live event
+/// belongs in the session JSONL during mid-turn streaming. A subagent's
+/// payload stream (text/reasoning deltas, its tool calls/results) stays
+/// live-only — TUI progress without disk noise — while every lifecycle and
+/// usage record persists. Parent events all persist (None origin, and the
+/// subagent lifecycle kinds ride their own origin).
+fn persists_mid_turn(
+    kind: &shadow_protocol::EventKind,
+    origin: Option<&shadow_protocol::EventOrigin>,
+) -> bool {
+    if origin.is_none() {
+        return true;
+    }
+    matches!(
+        kind,
+        shadow_protocol::EventKind::SubagentStart { .. }
+            | shadow_protocol::EventKind::SubagentStop { .. }
+            | shadow_protocol::EventKind::SubagentUsage { .. }
+            | shadow_protocol::EventKind::SubagentCacheGuard { .. }
+            | shadow_protocol::EventKind::Error { .. }
+    )
 }
 
 impl LiveTurnFlusher {
@@ -1945,6 +1969,7 @@ async fn event_loop(
                                     ts: shadow_core::agent::session_clock().now(),
                                     turn_id: last_turn_id.clone(),
                                     kind,
+                                    origin: None,
                                 })
                                 .collect();
                             if let Err(e) = store.append_batch(sid, &batch) {
@@ -2078,6 +2103,7 @@ async fn event_loop(
                             kind: shadow_protocol::EventKind::DreamStarted {
                                 trigger: "manual".to_owned(),
                             },
+                            origin: None,
                         };
                         model.apply(started.clone());
                         model.flush_text();
@@ -2135,6 +2161,7 @@ async fn event_loop(
                                 ok: report.ok,
                                 summary: report.text.clone(),
                             },
+                            origin: None,
                         };
                         model.apply(finished.clone());
                         model.flush_text();
@@ -2535,6 +2562,7 @@ async fn event_loop(
                                                 topics: injection.stems,
                                                 content: injection.body,
                                             },
+                                        origin: None,
                                         };
                                         if let Some(store) = &store {
                                             persist_turn_tail(
@@ -2771,7 +2799,12 @@ async fn event_loop(
                                     ) {
                                         model.activity.streaming = true;
                                     }
-                                    if store.is_some() {
+                                    if store.is_some()
+                                        && persists_mid_turn(
+                                            &first.kind,
+                                            first.origin.as_ref(),
+                                        )
+                                    {
                                         flusher.push(first.clone());
                                     }
                                     model.apply(first);
@@ -2789,7 +2822,12 @@ async fn event_loop(
                                                 ) {
                                                     model.activity.streaming = true;
                                                 }
-                                                if store.is_some() {
+                                                if store.is_some()
+                                                    && persists_mid_turn(
+                                                        &event.kind,
+                                                        event.origin.as_ref(),
+                                                    )
+                                                {
                                                     flusher.push(event.clone());
                                                 }
                                                 model.apply(event);
@@ -3533,6 +3571,7 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
             kind: kind.to_owned(),
             message: message.to_owned(),
         },
+        origin: None,
     }
 }
 
@@ -3727,6 +3766,7 @@ pub fn bash_exec_event(
             excluded,
             timed_out: result.timed_out,
         },
+        origin: None,
     }
 }
 
@@ -5269,6 +5309,7 @@ mod tests {
                         text: "prior prompt".to_owned(),
                         images: Vec::new(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends prompt");
@@ -5283,6 +5324,7 @@ mod tests {
                         index: 0,
                         text: "prior reply".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends reply");
@@ -5670,6 +5712,7 @@ mod tests {
                 index: u32::try_from(seq - 1).unwrap_or(0),
                 text: text.to_owned(),
             },
+            origin: None,
         };
         // Mid-turn window landed seq 1..=3 (a synchronous flush attempt —
         // the lane is not needed for the predicate under test). The two
@@ -5687,6 +5730,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         });
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 3, "the closer lands the whole run");
@@ -5705,6 +5749,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         };
         let events = vec![
             event(1, "a"),
@@ -5754,6 +5799,7 @@ mod tests {
                 index: u32::try_from(seq - 1).unwrap_or(0),
                 text: text.to_string(),
             },
+            origin: None,
         };
         // 1..=5 arrive and land; the receiver then lags over 6..=30 and
         // resumes at 31..=35.
@@ -5772,6 +5818,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         });
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 6, "the closer lands the whole run");
@@ -5798,6 +5845,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         };
         let mut returned: Vec<_> = (1..=35).map(|seq| event(seq, 'a')).collect();
         returned.insert(5, usage);
@@ -5844,6 +5892,7 @@ mod tests {
                 index: u32::try_from(seq - 1).unwrap_or(0),
                 text: text.to_owned(),
             },
+            origin: None,
         };
         // 1 landed; 2..=3 pending; a gap parked 31; nothing else. The
         // single delta is an open run: it holds until the closing usage
@@ -5859,6 +5908,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         });
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 2, "the closer lands the run");
@@ -5893,6 +5943,7 @@ mod tests {
             kind: shadow_protocol::EventKind::ReasoningDelta {
                 text: text.to_owned(),
             },
+            origin: None,
         };
         let closed = |seq: u64| shadow_protocol::Event {
             seq,
@@ -5903,6 +5954,7 @@ mod tests {
                 tool_name: "bash".to_owned(),
                 arguments: serde_json::Value::Null,
             },
+            origin: None,
         };
         // Window 1: the reasoning block streams in, no closing event yet.
         flusher.push(reasoning(1, "The user wants "));
@@ -5943,6 +5995,7 @@ mod tests {
                 index,
                 text: "x".to_owned(),
             },
+            origin: None,
         };
         for (seq, index) in (1u64..).zip(0u32..) {
             if seq > 3 {
@@ -5966,6 +6019,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         });
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 4, "block + closer land together");
@@ -5995,6 +6049,7 @@ mod tests {
                 index: 0,
                 text: "x".to_owned(),
             },
+            origin: None,
         };
         flusher.push(event(1));
         flusher.push(event(2));
@@ -6009,6 +6064,7 @@ mod tests {
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
             },
+            origin: None,
         });
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 3, "the closer lands the run");
@@ -6104,6 +6160,7 @@ mod tests {
                 index: 0,
                 text: "a".to_owned(),
             },
+            origin: None,
         }];
         let (tx, displaced) = lane.send(first.clone());
         assert!(displaced.is_none(), "the first send displaces nothing");
@@ -6117,6 +6174,7 @@ mod tests {
                 index: 1,
                 text: "b".to_owned(),
             },
+            origin: None,
         }]);
         let displaced = displaced.expect("the in-flight batch is displaced");
         assert_eq!(
@@ -6352,9 +6410,13 @@ mod tests {
         let arm = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
-        let body = &source[arm..arm + 3600];
+        let body = &source[arm..arm + 4600];
         for anchor in [
             "live_seq = first.seq",
+            // The 187 summary-persistence predicate wraps both pushes (the
+            // fmt-folded call form: only the function name is anchored —
+            // the argument face is pinned by the semantic test below).
+            "persists_mid_turn(",
             "flusher.push(first.clone())",
             "model.apply(first)",
             "live_seq = event.seq",
@@ -6447,6 +6509,7 @@ mod tests {
                 prompt_cache_miss_tokens: 300,
                 completion_tokens: 120,
             },
+            origin: None,
         };
         model.apply(usage);
         assert_eq!(model.stats.tokens_in, 1000, "live in-flight update");
@@ -7496,6 +7559,7 @@ mod tests {
                         ts: chrono::Utc::now(),
                         turn_id: "turn-1".to_owned(),
                         kind,
+                        origin: None,
                     },
                 )
                 .expect("appends");
@@ -7564,6 +7628,7 @@ mod tests {
                         ts: chrono::Utc::now(),
                         turn_id,
                         kind,
+                        origin: None,
                     },
                 )
                 .expect("appends");
@@ -7621,6 +7686,7 @@ mod tests {
                         index: 0,
                         text: "hello".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends");
@@ -7673,6 +7739,7 @@ mod tests {
                         ts: chrono::Utc::now(),
                         turn_id: "turn-1".to_owned(),
                         kind,
+                        origin: None,
                     },
                 )
                 .expect("appends");
@@ -7893,6 +7960,7 @@ mod tests {
                             index: 0,
                             text: format!("line {i}"),
                         },
+                        origin: None,
                     },
                 )
                 .expect("appends");
@@ -7969,6 +8037,7 @@ mod tests {
                         index: 0,
                         text: "child continuation".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("child append");
@@ -8103,6 +8172,7 @@ mod tests {
                         index: 0,
                         text: "seed line".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("seeds parent");
@@ -8326,6 +8396,7 @@ mod tests {
                 tokens_after: 5,
                 summary: None,
             },
+            origin: None,
         };
         let append_err = store.append_batch(blocked, &[event]);
         assert!(
@@ -8459,6 +8530,7 @@ mod tests {
                             index: i,
                             text: format!("parent {i}"),
                         },
+                        origin: None,
                     },
                 )
                 .expect("appends");
@@ -8479,6 +8551,7 @@ mod tests {
                         index: 0,
                         text: "child own".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("child appends");
@@ -8535,6 +8608,7 @@ mod tests {
                         index: 0,
                         text: "seed".to_owned(),
                     },
+                    origin: None,
                 },
             )
             .expect("appends");
@@ -9945,6 +10019,7 @@ mod tests {
                     index: i as u32,
                     text: "x".to_owned(),
                 },
+                origin: None,
             })
             .collect();
         // A closing event (any non-delta) seals the run so the batch lands.
@@ -9956,6 +10031,7 @@ mod tests {
                 usage: None,
                 failure: None,
             },
+            origin: None,
         });
         let pushed = events.len();
         // The same per-event shape the drain loop uses.
@@ -10094,7 +10170,7 @@ mod tests {
         let arm = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
-        let body = &source[arm..arm + 4200];
+        let body = &source[arm..arm + 5200];
         assert!(
             body.contains("TryRecvError::Lagged(n)"),
             "the drain loop has a Lagged arm"
@@ -10606,6 +10682,7 @@ mod tests {
             kind: shadow_protocol::EventKind::DreamStarted {
                 trigger: "manual".to_owned(),
             },
+            origin: None,
         };
         let finished = shadow_protocol::Event {
             seq: 0,
@@ -10615,6 +10692,7 @@ mod tests {
                 ok: report.ok,
                 summary: report.text.clone(),
             },
+            origin: None,
         };
         store
             .append_batch(&sid, &[started, finished])

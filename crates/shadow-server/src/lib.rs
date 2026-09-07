@@ -474,6 +474,7 @@ async fn emit_error(socket: &mut WebSocket, state: &ServeState, kind: &str, mess
             kind: kind.to_owned(),
             message: message.to_owned(),
         },
+        origin: None,
     };
     send_event(socket, event).await
 }

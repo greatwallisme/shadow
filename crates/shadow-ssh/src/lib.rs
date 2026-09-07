@@ -655,6 +655,7 @@ fn ssh_event(seq: u64, turn_id: &str, kind: &str, message: &str) -> Event {
             kind: kind.to_owned(),
             message: message.to_owned(),
         },
+        origin: None,
     }
 }
 

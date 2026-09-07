@@ -302,6 +302,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v10 migration registers");
+    // Contract 187: subagent observability — the `Event` struct gains the
+    // additive `origin` attribution field (absent keys deserialize None on
+    // every pre-187 line) and the `subagent_usage` / `subagent_cache_guard`
+    // kinds join. Additive on EVENT lines only, header identity, no data
+    // migration.
+    log.register(
+        BreakingChange {
+            version: 11,
+            surface: Surface::Session,
+            description: "subagent observability: event origin field + usage/cache-guard kinds (contract 187)"
+                .to_owned(),
+        },
+        "session: additive event field and kinds only — header identity, no data migration",
+    )
+    .expect("shipped session v11 migration registers");
     log
 }
 

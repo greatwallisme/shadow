@@ -753,6 +753,7 @@ pub fn compaction_events(
             tokens_after: outcome.tokens_after,
             summary,
         },
+        origin: None,
     }]
 }
 

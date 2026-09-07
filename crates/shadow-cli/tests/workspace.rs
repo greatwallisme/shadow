@@ -141,6 +141,7 @@ fn test_deps_smoke_tokio_serde() {
                 index: 0,
                 text: "hello".to_owned(),
             },
+            origin: None,
         };
         let json = serde_json::to_string(&original).expect("serializes");
         let decoded: Event = serde_json::from_str(&json).expect("deserializes");

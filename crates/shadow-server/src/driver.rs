@@ -441,6 +441,7 @@ impl ServeDriver for ServeHarness {
                                                  the session file keeps the full stream"
                                             ),
                                         },
+                                        origin: None,
                                     })
                                     .await;
                             }

@@ -206,6 +206,7 @@ fn quiet_turn_events(seq_base: u64, text: &str) -> Vec<Event> {
                 model: "test-model".to_owned(),
                 provider: "scripted".to_owned(),
             },
+            origin: None,
         },
         Event {
             seq: seq_base + 1,
@@ -215,6 +216,7 @@ fn quiet_turn_events(seq_base: u64, text: &str) -> Vec<Event> {
                 index: 0,
                 text: text.to_owned(),
             },
+            origin: None,
         },
     ]
 }
@@ -232,6 +234,7 @@ fn write_call_event(seq: u64, path: &Path, contents: &str) -> Event {
                 "content": contents,
             }),
         },
+        origin: None,
     }
 }
 

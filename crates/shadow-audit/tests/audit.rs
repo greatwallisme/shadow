@@ -11,6 +11,21 @@ fn event(seq: u64, kind: EventKind) -> Event {
         ts: Utc::now(),
         turn_id: format!("t-{seq}"),
         kind,
+        origin: None,
+    }
+}
+
+fn event_with_origin(seq: u64, kind: EventKind) -> Event {
+    Event {
+        seq,
+        ts: Utc::now(),
+        turn_id: "sub-1".to_owned(),
+        kind,
+        origin: Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+        }),
     }
 }
 
@@ -542,6 +557,7 @@ fn test_audit_projects_bash_exec() {
             excluded: false,
             timed_out: false,
         },
+        origin: None,
     };
     assert!(shadow_audit::is_audit_event(&event.kind));
     let record = project(&event).expect("bash_exec projects");
@@ -570,6 +586,7 @@ fn test_audit_projects_bash_exec() {
             excluded: false,
             timed_out: true,
         },
+        origin: None,
     };
     let record = project(&timed_out).expect("times out projects");
     assert!(record.summary.contains("timeout"), "{}", record.summary);
@@ -589,6 +606,7 @@ fn test_audit_projects_hook_failed_summary() {
             event: "pre_tool_use".to_owned(),
             reason: "non-zero exit 7".to_owned(),
         },
+        origin: None,
     };
     assert!(shadow_audit::is_audit_event(&event.kind));
     let record = project(&event).expect("hook_failed projects");
@@ -737,4 +755,88 @@ fn test_export_bytes_newline_terminated() {
         "the export ends with a newline terminator: {text:?}"
     );
     assert_eq!(text.lines().count(), 1);
+}
+
+#[test]
+fn test_subagent_usage_in_audit_projection() {
+    // Contract 187: the usage rollup projects with its attribution intact —
+    // the audit face records the delegation cost and the owning subagent.
+    let event = event_with_origin(
+        1,
+        shadow_protocol::EventKind::SubagentUsage {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            prompt_cache_hit_tokens: 1_000,
+            prompt_cache_miss_tokens: 200,
+            completion_tokens: 350,
+            rounds: 2,
+            duration_ms: 4_500,
+        },
+    );
+    assert!(shadow_audit::is_audit_event(&event.kind));
+    let record = project(&event).expect("usage projects");
+    assert!(record.summary.contains("subagent_usage reviewer (sub-1)"));
+    assert!(record.summary.contains("rounds=2"));
+}
+
+#[test]
+fn test_subagent_cache_guard_in_audit_projection() {
+    // The drift warning is an operator-facing prefix-stability fact —
+    // auditable with the two fingerprints.
+    let event = event_with_origin(
+        2,
+        shadow_protocol::EventKind::SubagentCacheGuard {
+            agent_name: "reviewer".to_owned(),
+            previous: 0xdead,
+            current: 0xbeef,
+        },
+    );
+    assert!(shadow_audit::is_audit_event(&event.kind));
+    let record = project(&event).expect("guard projects");
+    assert!(record.summary.contains("subagent_cache_guard reviewer"));
+}
+
+#[test]
+fn test_spawn_records_depth_in_audit() {
+    // Contract 187 depth-chain face: the origin record's depth field rides
+    // the audit-adjacent Event stream so a spawn tree (0 -> 1 -> 2) is
+    // reconstructable from the records.
+    let root = Event {
+        turn_id: "sub-a".to_owned(),
+        origin: Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-a".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        }),
+        ..event(
+            3,
+            EventKind::SubagentStart {
+                agent_name: "worker".to_owned(),
+                subagent_id: "sub-a".to_owned(),
+            },
+        )
+    };
+    let grandchild = Event {
+        turn_id: "sub-b".to_owned(),
+        origin: Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-b".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 2,
+        }),
+        ..event(
+            4,
+            EventKind::SubagentStart {
+                agent_name: "worker".to_owned(),
+                subagent_id: "sub-b".to_owned(),
+            },
+        )
+    };
+    assert!(shadow_audit::is_audit_event(&root.kind));
+    assert!(shadow_audit::is_audit_event(&grandchild.kind));
+    let depths: Vec<u32> = [&root, &grandchild]
+        .iter()
+        .filter_map(|e| e.origin.as_ref())
+        .map(|o| o.depth)
+        .collect();
+    assert_eq!(depths, vec![1, 2], "depth chain is reconstructable");
 }

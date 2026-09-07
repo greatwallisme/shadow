@@ -28,6 +28,28 @@ pub struct Event {
     pub turn_id: String,
     /// Variant payload. `type` tag is produced by internal tagging.
     pub kind: EventKind,
+    /// The subagent this event originated from (contract 187). `None` for
+    /// parent-produced events and for every pre-v11 session line — additive,
+    /// so older records deserialize with no key on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<EventOrigin>,
+}
+
+/// Field-level attribution for a subagent-produced event (contract 187):
+/// the single carrier that makes every child event attributable without
+/// positional inference (the drain-era `turn_id` overwrite is gone — the
+/// child keeps its `subagent_id` as `turn_id` AND carries this record).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventOrigin {
+    /// The spawned subagent's id (same value the child's events carry as
+    /// `turn_id`).
+    pub subagent_id: String,
+    /// The agent definition name the child spawned from.
+    pub agent_name: String,
+    /// Nesting depth of the child: the parent loop spawns at depth 1, its
+    /// children at depth 2 (the depth-2 grandchild is the v1 default ceiling,
+    /// contract 187 depth guard).
+    pub depth: u32,
 }
 
 /// Discriminated event payload (HLD §2.3).
@@ -309,6 +331,41 @@ pub enum EventKind {
         /// submitted prompt.
         content: String,
     },
+    /// A subagent's terminal usage rollup (contract 187): the four token
+    /// counts summed over the child's request rounds plus the turn count and
+    /// wall-clock duration. Emitted once, right before the child's
+    /// `subagent_stop` — the summary-persistence face of contract 187's
+    /// summary-only disk policy (per-delta child progress is live-bus-only,
+    /// never a JSONL line).
+    SubagentUsage {
+        /// The spawned subagent's id (attribution face).
+        subagent_id: String,
+        /// The agent definition name the child spawned from.
+        agent_name: String,
+        /// Prompt tokens the child's rounds served from the provider cache.
+        prompt_cache_hit_tokens: u64,
+        /// Prompt tokens the child's rounds did not serve from cache.
+        prompt_cache_miss_tokens: u64,
+        /// Completion (output) tokens the child produced.
+        completion_tokens: u64,
+        /// Completed request rounds the child consumed.
+        rounds: u32,
+        /// Wall-clock duration of the whole delegation, milliseconds.
+        duration_ms: u64,
+    },
+    /// A subagent's prompt-prefix fingerprint drifted within one session
+    /// (contract 187): the same agent name previously spawned with a
+    /// different composed prefix hash — the child's first round will miss
+    /// the provider cache where earlier same-name spawns hit. Warning-only:
+    /// recorded on every consumer face, never blocking the spawn.
+    SubagentCacheGuard {
+        /// The agent definition name that drifted.
+        agent_name: String,
+        /// The fingerprint of the previous same-name spawn this session.
+        previous: u64,
+        /// The fingerprint this spawn composed.
+        current: u64,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -358,6 +415,8 @@ impl EventKind {
             Self::MemoryRecallInjected { .. } => "memory_recall_injected",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookContextInjected { .. } => "hook_context_injected",
+            Self::SubagentUsage { .. } => "subagent_usage",
+            Self::SubagentCacheGuard { .. } => "subagent_cache_guard",
         }
     }
 
@@ -432,6 +491,10 @@ impl EventKind {
             // 184 F6 revision): the event only appears when a prompt-form
             // hook produced non-empty stdout.
             Self::HookContextInjected { .. } => 10,
+            // Subagent observability records are v11 vocabulary (contract
+            // 187): the usage rollup appears once per completed delegation
+            // and the cache guard only when a prefix fingerprint drifted.
+            Self::SubagentUsage { .. } | Self::SubagentCacheGuard { .. } => 11,
             _ => 1,
         }
     }
@@ -552,6 +615,12 @@ impl EventKind {
                 // (contract 184 F6 revision). The body is redacted at the
                 // export edge, not dropped here.
                 | Self::HookContextInjected { .. }
+                // Subagent observability records are operator-facing
+                // execution facts (contract 187): the usage rollup and the
+                // cache-guard warning audit the delegation cost and the
+                // prefix-stability law, both attribution-preserved.
+                | Self::SubagentUsage { .. }
+                | Self::SubagentCacheGuard { .. }
         )
     }
 }
@@ -748,6 +817,7 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                     Pending::Reasoning => EventKind::ReasoningText { text },
                     Pending::Text { head, .. } => EventKind::AssistantText { index: head, text },
                 },
+                origin: head.origin,
             });
         }
     }
@@ -880,6 +950,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                     ts,
                     turn_id,
                     kind,
+                    origin,
                 } = event;
                 let kind = match kind {
                     EventKind::ToolResult {
@@ -926,6 +997,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                     ts,
                     turn_id,
                     kind,
+                    origin,
                 }
             })
             .collect()
@@ -955,6 +1027,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                 ts,
                 turn_id,
                 kind,
+                origin,
             } = event;
             let kind = match kind {
                 EventKind::ReasoningText { text } => EventKind::ReasoningDelta { text },
@@ -966,6 +1039,7 @@ pub fn consolidate_deltas_for_version(events: &[Event], header_version: u32) -> 
                 ts,
                 turn_id,
                 kind,
+                origin,
             }
         })
         .collect()
@@ -985,6 +1059,7 @@ mod tests {
             .unwrap_or_default(),
             turn_id: "turn-1".to_owned(),
             kind,
+            origin: None,
         }
     }
 
@@ -1579,12 +1654,13 @@ mod tests {
     #[test]
     fn test_session_version6_registration_and_roundtrip() {
         // v6 pinned the constant at the time; contract 181 moves it to 8
-        // (image tool results) and contract 184 to 9 (the hook_failed
-        // record) and to 10 (the hook additional-context record). Both
-        // whole-block kinds roundtrip through serde snake_case tagging. The
-        // migration registry lives in shadow-contract (checked there —
-        // protocol has no internal dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 10);
+        // (image tool results), contract 184 to 9 (the hook_failed record)
+        // and to 10 (the hook additional-context record), contract 187 to
+        // 11 (subagent observability). Whole-block kinds roundtrip through
+        // serde snake_case tagging. The migration registry lives in
+        // shadow-contract (checked there — protocol has no internal
+        // dependencies).
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 11);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1671,6 +1747,7 @@ mod tests {
             ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
             turn_id: "turn-1".to_owned(),
             kind,
+            origin: None,
         };
         let line = serde_json::to_string(&event).expect("serializes");
         let back: Event = serde_json::from_str(&line).expect("roundtrips");
@@ -1688,5 +1765,148 @@ mod tests {
         };
         assert!(started.is_audit_event(), "DreamStarted is audited");
         assert!(finished.is_audit_event(), "DreamFinished is audited");
+    }
+
+    // Contract 187: the origin attribution field and the subagent
+    // observability kinds are v11 vocabulary, additive on every older line.
+
+    fn v11_event(seq: u64, kind: EventKind, origin: Option<EventOrigin>) -> Event {
+        Event {
+            seq,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin,
+        }
+    }
+
+    #[test]
+    fn test_origin_additive_serialization() {
+        // A parent event carries no origin: the key never serializes, so a
+        // pre-187 reader sees byte-identical lines.
+        let parent = v11_event(
+            1,
+            EventKind::Steer {
+                instruction: "go".to_owned(),
+            },
+            None,
+        );
+        let line = serde_json::to_string(&parent).expect("serializes");
+        assert!(
+            !line.contains("origin"),
+            "a None origin must not serialize: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back.origin, None);
+        assert_eq!(back, parent);
+
+        // An origin-bearing event roundtrips with the full record.
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "general-purpose".to_owned(),
+            depth: 1,
+        };
+        let child = v11_event(
+            2,
+            EventKind::TextDelta {
+                index: 0,
+                text: "hi".to_owned(),
+            },
+            Some(origin),
+        );
+        let line = serde_json::to_string(&child).expect("serializes");
+        assert!(
+            line.contains("\"origin\""),
+            "a Some origin always serializes: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back, child);
+    }
+
+    #[test]
+    fn test_origin_absent_key_deserializes_none() {
+        // A pre-v11 line (no origin key) reads back with origin = None —
+        // the zero-migration compatibility face (contract 187).
+        let legacy = r#"{"seq":1,"ts":"2023-11-14T22:13:20Z","turn_id":"turn-1","kind":{"type":"steer","instruction":"go"}}"#;
+        let back: Event = serde_json::from_str(legacy).expect("reads");
+        assert_eq!(back.origin, None);
+        assert_eq!(
+            back.kind,
+            EventKind::Steer {
+                instruction: "go".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn test_subagent_observability_kinds_v11() {
+        let usage = EventKind::SubagentUsage {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "general-purpose".to_owned(),
+            prompt_cache_hit_tokens: 1_000,
+            prompt_cache_miss_tokens: 200,
+            completion_tokens: 350,
+            rounds: 2,
+            duration_ms: 4_500,
+        };
+        assert_eq!(usage.min_session_version(), 11);
+        assert!(usage.is_audit_event());
+        assert_eq!(usage.type_name(), "subagent_usage");
+
+        let guard = EventKind::SubagentCacheGuard {
+            agent_name: "reviewer".to_owned(),
+            previous: 0xdead_beef,
+            current: 0xfeed_face,
+        };
+        assert_eq!(guard.min_session_version(), 11);
+        assert!(guard.is_audit_event());
+        assert_eq!(guard.type_name(), "subagent_cache_guard");
+    }
+
+    #[test]
+    fn test_v11_events_downgrade_to_v10_header() {
+        // Writing into a v10-header file omits the v11 kinds (min_session_version
+        // is the single downgrade source, contract 184 F9 discipline) and keeps
+        // origin-bearing lines verbatim: origin is an Event FIELD, not a kind,
+        // so the omission pass never sees it and old readers deserialize the
+        // line with origin absent (serde default).
+        let usage = v11_event(
+            1,
+            EventKind::SubagentUsage {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "general-purpose".to_owned(),
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+                rounds: 1,
+                duration_ms: 4,
+            },
+            None,
+        );
+        let guarded = Event {
+            origin: Some(EventOrigin {
+                subagent_id: "sub-2".to_owned(),
+                agent_name: "reviewer".to_owned(),
+                depth: 1,
+            }),
+            ..v11_event(
+                2,
+                EventKind::TextDelta {
+                    index: 0,
+                    text: "x".to_owned(),
+                },
+                None,
+            )
+        };
+        let downgraded = consolidate_deltas_for_version(&[usage, guarded], 10);
+        assert_eq!(downgraded.len(), 1, "only the v11-only kind is omitted");
+        assert_eq!(
+            downgraded[0].seq, 2,
+            "the origin-bearing v1-kind line stays"
+        );
+        assert!(
+            downgraded[0].origin.is_some(),
+            "origin is an Event field: it survives the downgrade pass untouched"
+        );
     }
 }

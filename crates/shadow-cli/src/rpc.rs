@@ -483,6 +483,7 @@ async fn handle(
                                     .map(|event| event.turn_id.clone())
                                     .unwrap_or_default(),
                                 kind,
+                                origin: None,
                             })
                             .collect();
                         events.append(&mut reaped);
@@ -597,6 +598,7 @@ async fn consume_parked_recall_into(
                 topics: injection.stems,
                 content: injection.body,
             },
+            origin: None,
         });
     }
 }

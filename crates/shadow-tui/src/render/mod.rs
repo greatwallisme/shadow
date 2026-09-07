@@ -379,6 +379,32 @@ pub struct ToolCard {
     attached_notices: Vec<String>,
 }
 
+/// One live subagent progress row (contract 187), stored in the model's
+/// side table keyed by subagent id — parallel to `tool_index`, so the
+/// `Tool` timeline variant's size stays untouched (the 185 large-variant
+/// discipline).
+#[derive(Debug, Clone)]
+pub struct SubagentRow {
+    /// The rendered label face: `{agent_name} ({description})` — composed
+    /// once at start so the row stays one allocation.
+    pub label: String,
+    /// Terminal state, set by the stop/usage records: `(ok, duration_ms,
+    /// tokens)`.
+    pub done: Option<SubagentDone>,
+}
+
+/// The terminal fold of one subagent row (contract 187): rendered as the
+/// row's `Done · duration · tokens · ok` face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentDone {
+    /// Whether the delegation ended successfully.
+    pub ok: bool,
+    /// Wall-clock duration of the delegation, milliseconds.
+    pub duration_ms: u64,
+    /// Output tokens the child produced.
+    pub completion_tokens: u64,
+}
+
 impl ToolCard {
     /// Creates a collapsed card from a `ToolCall` event payload.
     #[must_use]
@@ -957,6 +983,10 @@ pub struct Model {
     /// injected by the interactive loop — the model carries display state
     /// only, matching stays pure in [`crate::complete`].
     pub completion: Option<crate::complete::CompletionState>,
+    /// Live subagent rows keyed by subagent id (contract 187): the side
+    /// table the `task` card renderer reads — kept OUT of `ToolCard` so the
+    /// timeline variant's size is unchanged.
+    pub subagent_rows: std::collections::BTreeMap<String, SubagentRow>,
     /// Number of `TurnStarted` events folded (displayed in the stats).
     pub turn_count: u64,
     /// Whether a dream (memory consolidation) pass is in flight (contract
@@ -1220,7 +1250,11 @@ fn capped_row_family(total: usize, cap: usize) -> Option<(usize, usize)> {
 /// both capped families end in a `… (+N 行)` elision row so the operator
 /// always sees how much was withheld.
 #[must_use]
-fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
+fn tool_card_row_texts(
+    card: &ToolCard,
+    subagent_rows: &[(String, bool)],
+    _width: usize,
+) -> Vec<String> {
     let mut rows = Vec::new();
     let marker = match &card.result {
         None => "\u{25cf}",
@@ -1245,6 +1279,10 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
         }
         for notice in &card.attached_notices {
             rows.push(format!("  \u{23bf} {notice}"));
+        }
+        for (label, done) in subagent_rows {
+            let face = if *done { "\u{2713}" } else { "\u{23f3}" };
+            rows.push(format!("  \u{23bf} {face} {label}"));
         }
         return rows;
     }
@@ -1284,6 +1322,10 @@ fn tool_card_row_texts(card: &ToolCard, _width: usize) -> Vec<String> {
     }
     for notice in &card.attached_notices {
         rows.push(format!("  \u{23bf} {notice}"));
+    }
+    for (label, done) in subagent_rows {
+        let face = if *done { "\u{2713}" } else { "\u{23f3}" };
+        rows.push(format!("  \u{23bf} {face} {label}"));
     }
     rows
 }
@@ -1326,6 +1368,7 @@ impl Model {
             scroll: 0,
             activity: Activity::idle(),
             prompt: String::new(),
+            subagent_rows: std::collections::BTreeMap::new(),
             prompt_caret: 0,
             stats: UiStats::default(),
             help: false,
@@ -1686,15 +1729,29 @@ impl Model {
                 self.push_notice(Notice::info(format!("Memory {action}: {memory_path}")));
             }
             EventKind::SubagentStart {
-                agent_name,
-                subagent_id,
-            } => self.push_notice(Notice::info(format!(
-                "Subagent started: {agent_name} ({subagent_id})"
-            ))),
+                ref agent_name,
+                ref subagent_id,
+            } => self.apply_subagent_start(agent_name, subagent_id),
             EventKind::SubagentStop {
                 ref subagent_id,
                 ok,
-            } => self.push_subagent_stop_notice(subagent_id, ok),
+            } => self.apply_subagent_stop(subagent_id, ok),
+            // Contract 187: the usage rollup folds into the running row's
+            // Done face and the cache-guard drift raises a warning — both
+            // operator-facing facts on the timeline.
+            EventKind::SubagentUsage {
+                ref subagent_id,
+                completion_tokens,
+                duration_ms,
+                ..
+            } => self.apply_subagent_usage(subagent_id, completion_tokens, duration_ms),
+            EventKind::SubagentCacheGuard {
+                ref agent_name,
+                previous,
+                current,
+            } => self.push_notice(Notice::warn(format!(
+                "Subagent {agent_name}: prefix fingerprint drifted ({previous:#x} -> {current:#x}), cache will miss"
+            ))),
             EventKind::SuspiciousContent { source, findings } => {
                 self.apply_suspicious_content(&source, &findings);
             }
@@ -1789,6 +1846,99 @@ impl Model {
         self.push_notice(Notice::info(format!(
             "Subagent finished: {subagent_id} ok={ok}"
         )));
+    }
+
+    /// Projects a `subagent_start` into the most recent `task` card's live
+    /// row list (contract 187): the running row renders name, description,
+    /// elapsed and last action while the delegation runs. A card with no
+    /// `task` match (a resumed session, an evicted card) degrades to the
+    /// plain started notice — the lifecycle record is never lost.
+    fn apply_subagent_start(&mut self, agent_name: &str, subagent_id: &str) {
+        // The description comes from the most recent `task` card's own
+        // arguments (the tool's prompt/description face). No card (resumed
+        // session / evicted) means nowhere to render the live row: the
+        // start degrades to the notice and the side table stays clean, so
+        // the stop/usage arms fall through to their notices consistently.
+        let description = self.blocks.iter().rev().find_map(|block| match block {
+            TimelineBlock::Tool { card, .. } if card.tool_name == "task" => {
+                let summary = tool_arg_summary("task", &card.arguments);
+                (!summary.is_empty()).then_some(summary)
+            }
+            _ => None,
+        });
+        let Some(description) = description else {
+            self.push_notice(Notice::info(format!(
+                "Subagent started: {agent_name} ({subagent_id})"
+            )));
+            return;
+        };
+        self.subagent_rows.insert(
+            subagent_id.to_owned(),
+            SubagentRow {
+                label: format!("{agent_name} ({description})"),
+                done: None,
+            },
+        );
+        self.invalidate_task_card_heights();
+    }
+
+    /// Projects a `subagent_stop` into the row's terminal fold (contract
+    /// 187): the running row becomes its `Done · duration · tokens · ok`
+    /// face once the usage record arrives. Falls back to the plain notice
+    /// when no live row matches.
+    fn apply_subagent_stop(&mut self, subagent_id: &str, ok: bool) {
+        if let Some(row) = self.subagent_rows.get_mut(subagent_id) {
+            let done = row.done.get_or_insert(SubagentDone {
+                ok,
+                duration_ms: 0,
+                completion_tokens: 0,
+            });
+            done.ok = ok;
+            self.invalidate_task_card_heights();
+        } else {
+            self.push_subagent_stop_notice(subagent_id, ok);
+        }
+    }
+
+    /// Projects a `subagent_usage` rollup into the row's terminal fold
+    /// (contract 187): duration and tokens ride the same `Done` face the
+    /// stop event armed.
+    fn apply_subagent_usage(
+        &mut self,
+        subagent_id: &str,
+        completion_tokens: u64,
+        duration_ms: u64,
+    ) {
+        if let Some(row) = self.subagent_rows.get_mut(subagent_id) {
+            let done = row.done.get_or_insert(SubagentDone {
+                ok: true,
+                duration_ms: 0,
+                completion_tokens: 0,
+            });
+            done.duration_ms = duration_ms;
+            done.completion_tokens = completion_tokens;
+            self.invalidate_task_card_heights();
+        } else {
+            self.push_notice(Notice::info(format!(
+                "Subagent {subagent_id}: {completion_tokens} output tokens, {:.1}s",
+                f64::from(u32::try_from(duration_ms).unwrap_or(u32::MAX)) / 1000.0
+            )));
+        }
+    }
+
+    /// Invalidates every `task` card's block-height memo (contract 187):
+    /// the subagent rows render inside the task card, so a row change moves
+    /// the card's row count. Narrowed to task cards — other tools' caches
+    /// stay warm.
+    fn invalidate_task_card_heights(&mut self) {
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool { card, height } = block
+                && card.tool_name == "task"
+            {
+                height.invalidate();
+            }
+        }
+        self.invalidate_wrapped_height();
     }
 
     /// Renders the lazy instruction channel's two observable facts (contract
@@ -1943,7 +2093,7 @@ impl Model {
         let height = self
             .blocks
             .iter()
-            .map(|block| Self::block_rows(block, width))
+            .map(|block| Self::block_rows(block, &self.subagent_rows, width))
             .sum::<usize>();
         self.wrapped_height_cache.set(Some((width_u16, height)));
         height
@@ -1954,7 +2104,11 @@ impl Model {
     /// content and width are unchanged never re-wraps. The row counting
     /// mirrors [`Renderer::content_lines`] row assembly exactly (140
     /// single-source discipline preserved).
-    fn block_rows(block: &TimelineBlock, width: usize) -> usize {
+    fn block_rows(
+        block: &TimelineBlock,
+        subagent_rows: &std::collections::BTreeMap<String, SubagentRow>,
+        width: usize,
+    ) -> usize {
         let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
         let block_height = match block {
             TimelineBlock::User { height, .. }
@@ -2040,10 +2194,16 @@ impl Model {
                 .iter()
                 .map(|text| wrap_rows_ratatui([text.as_str()], width))
                 .sum::<usize>(),
-            TimelineBlock::Tool { card, .. } => tool_card_row_texts(card, width)
-                .iter()
-                .map(|text| wrap_rows_ratatui([text.as_str()], width))
-                .sum::<usize>(),
+            TimelineBlock::Tool { card, .. } => {
+                let live: Vec<(String, bool)> = subagent_rows
+                    .values()
+                    .map(|row| (row.label.clone(), row.done.is_some()))
+                    .collect();
+                tool_card_row_texts(card, &live, width)
+                    .iter()
+                    .map(|text| wrap_rows_ratatui([text.as_str()], width))
+                    .sum::<usize>()
+            }
             TimelineBlock::Notice { level, message, .. } => {
                 wrap_rows_ratatui([notice_prefix(*level), message], width)
             }
@@ -2316,6 +2476,7 @@ fn preview_scene_header() -> Model {
             model: "deepseek-v4-flash".to_owned(),
             provider: "deepseek".to_owned(),
         },
+        origin: None,
     });
     model.activity = Activity {
         running: true,
@@ -2338,6 +2499,7 @@ fn preview_scene_user() -> Model {
             text: "检查仓库状态".to_owned(),
             images: Vec::new(),
         },
+        origin: None,
     });
     model
 }
@@ -2353,6 +2515,7 @@ fn preview_scene_markdown() -> Model {
             index: 0,
             text: "# 状态\n\n- `git status` 有 2 个改动\n- **需要提交**\n".to_owned(),
         },
+        origin: None,
     });
     model
 }
@@ -2369,6 +2532,7 @@ fn preview_scene_tool() -> Model {
             tool_name: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "git status" }),
         },
+        origin: None,
     });
     model.apply(Event {
         seq: 5,
@@ -2381,6 +2545,7 @@ fn preview_scene_tool() -> Model {
             budget_kind: None,
             reference: ToolResultRef::Inline(" M crates/shadow-tui/src/render/mod.rs\n".to_owned()),
         },
+        origin: None,
     });
     model
 }
@@ -2396,6 +2561,7 @@ fn preview_scene_stats() -> Model {
             model: "deepseek-v4-flash".to_owned(),
             provider: "deepseek".to_owned(),
         },
+        origin: None,
     });
     model.stats = UiStats {
         ctx_used: 55_000,
@@ -2808,7 +2974,7 @@ impl Renderer {
             let height = model
                 .blocks
                 .iter()
-                .map(|b| Model::block_rows(b, width.max(1) as usize))
+                .map(|b| Model::block_rows(b, &model.subagent_rows, width.max(1) as usize))
                 .sum::<usize>();
             return height.max(1);
         }
@@ -2846,7 +3012,7 @@ impl Renderer {
         let (top, bottom) = Self::resolve_viewport(model, width, viewport_rows);
         let mut offset = 0usize;
         for block in &model.blocks {
-            let rows = Model::block_rows(block, width_num);
+            let rows = Model::block_rows(block, &model.subagent_rows, width_num);
             let block_top = offset;
             offset += rows;
             if offset <= top {
@@ -2911,7 +3077,7 @@ impl Renderer {
         let mut offset = 0usize;
         let mut started = false;
         for block in &model.blocks {
-            let rows = Model::block_rows(block, width_num);
+            let rows = Model::block_rows(block, &model.subagent_rows, width_num);
             let block_top = offset;
             offset += rows;
             if !started {
@@ -2944,7 +3110,7 @@ impl Renderer {
             let total: usize = model
                 .blocks
                 .iter()
-                .map(|block| Model::block_rows(block, width_u16 as usize))
+                .map(|block| Model::block_rows(block, &model.subagent_rows, width_u16 as usize))
                 .sum();
             let scroll = if model.follow {
                 model.max_scroll()
@@ -3081,7 +3247,7 @@ impl Renderer {
     /// gains a row cap — both capped families end in a `… (+N 行)` elision
     /// row so the operator always sees how much was withheld.
     fn tool_card_lines<'a>(&self, card: &ToolCard, width: usize) -> Vec<Line<'a>> {
-        let plain = tool_card_row_texts(card, width);
+        let plain = tool_card_row_texts(card, &[], width);
         self.styled_card_rows(card, plain)
     }
 
@@ -4940,6 +5106,7 @@ mod tests {
                 excluded: false,
                 timed_out: false,
             },
+            origin: None,
         };
         let expected_kind = direct_event.kind.clone();
         direct.apply(direct_event);
@@ -5568,6 +5735,7 @@ mod tests {
                 prompt_cache_miss_tokens: miss,
                 completion_tokens: completion,
             },
+            origin: None,
         }
     }
 
@@ -6816,12 +6984,12 @@ mod tests {
         let fresh_rows: Vec<usize> = fresh
             .blocks
             .iter()
-            .map(|b| Model::block_rows(b, 40))
+            .map(|b| Model::block_rows(b, &model.subagent_rows, 40))
             .collect();
         let resized_rows: Vec<usize> = model
             .blocks
             .iter()
-            .map(|b| Model::block_rows(b, 40))
+            .map(|b| Model::block_rows(b, &model.subagent_rows, 40))
             .collect();
         assert_eq!(
             resized_rows, fresh_rows,
@@ -6882,7 +7050,11 @@ mod tests {
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         // The measured per-block rows must equal the drawn line count of
         // the same block at the same width.
-        let measured = Model::block_rows(model.blocks.back().expect("user block"), 40);
+        let measured = Model::block_rows(
+            model.blocks.back().expect("user block"),
+            &model.subagent_rows,
+            40,
+        );
         let drawn = {
             use ratatui::widgets::{Paragraph, Wrap};
             let mut lines = Vec::new();
@@ -7194,7 +7366,7 @@ mod command_text_render_177 {
             "mid withheld (not rendered at all): {text}"
         );
         let card = tool_cards_of(&model)[0];
-        let rows = super::tool_card_row_texts(card, 100);
+        let rows = super::tool_card_row_texts(card, &[], 100);
         assert!(rows.iter().any(|r| r.contains("out-99")), "head row kept");
         assert!(rows.iter().any(|r| r.contains("(+300")));
         assert_eq!(rows.len(), 1 + 1 + 200, "head+args+200 capped result rows");
@@ -7320,7 +7492,7 @@ mod command_text_render_177 {
         model.toggle_tool("call_1");
         let card = tool_cards_of(&model)[0];
         assert!(card.result.as_ref().expect("result present").diff.is_some());
-        let rows = super::tool_card_row_texts(card, 100);
+        let rows = super::tool_card_row_texts(card, &[], 100);
         let rendered = &rows[1 + tool_card_argument_rows(card)..];
         assert_eq!(rendered.len(), 250, "all diff rows present, none withheld");
         assert!(
@@ -7352,6 +7524,16 @@ mod dream_tests {
             r#"{{"seq":{seq},"ts":"2026-09-02T00:00:00Z","turn_id":"turn-1","kind":{kind}}}"#
         ))
         .expect("valid event json")
+    }
+
+    fn typed_event(seq: u64, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        }
     }
 
     /// True when the LAST timeline block is a notice carrying `needle`.
@@ -7432,5 +7614,131 @@ mod dream_tests {
                 && last_notice_contains(&model, "api-gateway"),
             "the notice names the injected topics"
         );
+    }
+
+    // Contract 187: the task card renders one live row per running
+    // subagent — a check face while running, a check face after the Done
+    // fold — and unknown-card events degrade to notices.
+    #[test]
+    fn test_tui_subagent_live_row() {
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-task".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "prompt": "review the cache discipline" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-9".to_owned(),
+            },
+        ));
+        let row = model.subagent_rows.get("sub-9").expect("live row exists");
+        assert!(
+            row.label.contains("reviewer") && row.label.contains("review the cache discipline"),
+            "the row label carries name + description: {}",
+            row.label
+        );
+        assert!(row.done.is_none(), "the row is running");
+        // The task card's row family shows the running face.
+        let live: Vec<(String, bool)> = model
+            .subagent_rows
+            .values()
+            .map(|r| (r.label.clone(), r.done.is_some()))
+            .collect();
+        let rows = tool_card_row_texts(tool_card_of(&model), &live, 100);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains('\u{23f3}') && r.contains("reviewer")),
+            "running row shows the hourglass face: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_tui_subagent_done_fold() {
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-task".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "prompt": "review" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-9".to_owned(),
+            },
+        ));
+        model.apply(typed_event(
+            3,
+            EventKind::SubagentUsage {
+                subagent_id: "sub-9".to_owned(),
+                agent_name: "reviewer".to_owned(),
+                prompt_cache_hit_tokens: 1_000,
+                prompt_cache_miss_tokens: 200,
+                completion_tokens: 350,
+                rounds: 2,
+                duration_ms: 4_500,
+            },
+        ));
+        model.apply(typed_event(
+            4,
+            EventKind::SubagentStop {
+                subagent_id: "sub-9".to_owned(),
+                ok: true,
+            },
+        ));
+        let row = model.subagent_rows.get("sub-9").expect("row exists");
+        let done = row.done.expect("terminal fold set");
+        assert!(done.ok);
+        assert_eq!(done.duration_ms, 4_500);
+        assert_eq!(done.completion_tokens, 350);
+    }
+
+    #[test]
+    fn test_tui_subagent_unknown_card_degrades_to_notice() {
+        // A start with no task card (resumed session / evicted card)
+        // degrades to the plain notice — the lifecycle record is never
+        // dropped.
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-7".to_owned(),
+            },
+        ));
+        assert!(
+            last_notice_contains(&model, "Subagent started: reviewer"),
+            "the degraded notice names the agent"
+        );
+        // The stop arm rides the same fallback once the row is unknown.
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStop {
+                subagent_id: "sub-7".to_owned(),
+                ok: false,
+            },
+        ));
+        assert!(
+            last_notice_contains(&model, "Subagent finished: sub-7 ok=false"),
+            "the degraded stop notice keeps the ok face"
+        );
+    }
+
+    fn tool_card_of(model: &Model) -> &ToolCard {
+        for block in &model.blocks {
+            if let TimelineBlock::Tool { card, .. } = block {
+                return card;
+            }
+        }
+        panic!("no tool card in the timeline");
     }
 }

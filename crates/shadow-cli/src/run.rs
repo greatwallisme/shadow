@@ -2623,6 +2623,7 @@ pub async fn run(
                         topics: injection.stems,
                         content: injection.body,
                     },
+                    origin: None,
                 });
             }
         }
@@ -2645,6 +2646,7 @@ pub async fn run(
                 .map(|event| event.turn_id.clone())
                 .unwrap_or_default(),
             kind,
+            origin: None,
         })
         .collect();
     events.append(&mut exit_reap);
@@ -2822,12 +2824,14 @@ pub(crate) async fn run_exit_dream(
         kind: shadow_protocol::EventKind::DreamStarted {
             trigger: "exit".to_owned(),
         },
+        origin: None,
     };
     let finished = shadow_protocol::Event {
         seq: 0,
         ts: shadow_core::agent::session_clock().now(),
         turn_id: "dream".to_owned(),
         kind: shadow_protocol::EventKind::DreamFinished { ok, summary: text },
+        origin: None,
     };
     if let Some((store, session_id)) = session {
         let _ = store.append_batch(session_id, &[started, finished]);
@@ -3166,6 +3170,7 @@ mod tests {
             ts: Utc::now(),
             turn_id: turn_id.to_owned(),
             kind,
+            origin: None,
         }
     }
 
@@ -3381,6 +3386,7 @@ mod tests {
                 topics: injection.stems,
                 content: injection.body,
             },
+            origin: None,
         });
         store
             .append_batch(&sid, &events)
@@ -7834,7 +7840,7 @@ mod tests {
         // Downgrade the header to v5 in place: the pre-v6 resume case.
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":10", "\"version\":5", 1);
+        let downgraded = raw.replacen("\"version\":11", "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"

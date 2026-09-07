@@ -86,5 +86,6 @@ pub fn suspicious_content_event(seq: u64, turn_id: &str, source: &str, report: &
             source: source.to_owned(),
             findings: report.finding_labels(),
         },
+        origin: None,
     }
 }

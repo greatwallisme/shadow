@@ -347,6 +347,7 @@ impl AgentHarness {
                 kind: "interrupted".to_owned(),
                 message: "turn cancelled by user".to_owned(),
             },
+            origin: None,
         }
     }
 }

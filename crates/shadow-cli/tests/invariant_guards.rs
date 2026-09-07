@@ -72,6 +72,18 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
+    // --- contract-187: the explicit-depth entries are the forward-wiring
+    // face for parallel fan-out (contract 188) and external embedders;
+    // production reaches them through the depth-1 wrappers (`run` delegates
+    // to `run_at_depth(·, 1)`, `child_registry` to `child_registry_at_depth(·, 1)`).
+    (
+        "run_at_depth",
+        "shadow-187 explicit-depth spawn entry; the depth-1 `run` wrapper is the current production caller",
+    ),
+    (
+        "child_registry_at_depth",
+        "shadow-187 depth-aware registry composition; the depth-1 `child_registry` wrapper is the current production caller",
+    ),
     // --- contract-186 revision: the declaration-write face is exported so
     // the integration tests drive the REAL toml-serializer (never a
     // parallel hand-built copy); production reaches it through `mcp add`.
@@ -781,7 +793,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        38,
+        40,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }
@@ -818,6 +830,7 @@ fn event(seq: u64, turn_id: &str, kind: Kind) -> Event {
                 text: text.to_owned(),
             },
         },
+        origin: None,
     }
 }
 
@@ -830,6 +843,7 @@ fn error(seq: u64, turn_id: &str) -> Event {
             kind: "interrupted".to_owned(),
             message: "turn timed out".to_owned(),
         },
+        origin: None,
     }
 }
 

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use shadow_protocol::event::EventOrigin;
 use shadow_protocol::{Event, EventKind, ToolResultRef};
 use shadow_provider::{ChatMessage, Provider};
 use thiserror::Error;
@@ -59,6 +60,15 @@ pub struct SubagentSpec {
     /// Optional turn cap for the child.
     pub max_turns: Option<u32>,
 }
+
+/// The nesting-depth ceiling (contract 187 depth guard): the parent loop
+/// spawns at depth 1, its children at depth 2 — the default allows exactly
+/// one grandchild generation. A child whose next spawn would exceed the
+/// ceiling gets `task` filtered OUT of its registry (structural, never an
+/// error path: the model simply cannot recurse further, the same shape CC's
+/// tool-list filtering takes). Single source: the production runtime reads
+/// this constant, never a literal.
+pub const DEFAULT_MAX_DEPTH: u32 = 2;
 
 impl SubagentSpec {
     /// A permissive default spec under `name`.
@@ -141,6 +151,15 @@ pub struct SubagentRuntime {
     clock: Arc<dyn Clock>,
     specs: Vec<SubagentSpec>,
     boundary: ChildBoundary,
+    /// The nesting-depth ceiling (contract 187): `DEFAULT_MAX_DEPTH` unless
+    /// overridden.
+    max_depth: u32,
+    /// The session's per-agent-name prefix fingerprints (contract 187):
+    /// `agent_name -> fingerprint`. A second spawn of the same name whose
+    /// composed prefix hash differs from the recorded one emits the
+    /// `subagent_cache_guard` warning — the child's first round will miss
+    /// where earlier same-name spawns hit.
+    fingerprints: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 impl SubagentRuntime {
@@ -159,6 +178,8 @@ impl SubagentRuntime {
             clock: Arc::new(SystemClock),
             specs: Vec::new(),
             boundary: ChildBoundary::default(),
+            max_depth: DEFAULT_MAX_DEPTH,
+            fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -173,6 +194,14 @@ impl SubagentRuntime {
     #[must_use]
     pub fn with_child_boundary(mut self, boundary: ChildBoundary) -> Self {
         self.boundary = boundary;
+        self
+    }
+
+    /// Overrides the nesting-depth ceiling (contract 187). Unset keeps
+    /// [`DEFAULT_MAX_DEPTH`].
+    #[must_use]
+    pub fn with_max_depth(mut self, max_depth: u32) -> Self {
+        self.max_depth = max_depth;
         self
     }
 
@@ -243,8 +272,26 @@ impl SubagentRuntime {
     /// registry with the spec's allow/deny lists.
     #[must_use]
     pub fn child_registry(&self, spec: &SubagentSpec) -> ToolRegistry {
+        self.child_registry_at_depth(spec, 1)
+    }
+
+    /// [`Self::child_registry`] at an explicit nesting depth (contract 187
+    /// depth guard): a child whose OWN spawns would exceed the ceiling
+    /// (`depth >= max_depth`) gets the `task` tool filtered OUT of its
+    /// registry — the recursion guard is structural tool absence, not an
+    /// error the model has to recover from. The parent loop's own registry
+    /// is untouched: it always spawns at depth 1 against the full ceiling.
+    #[must_use]
+    pub fn child_registry_at_depth(&self, spec: &SubagentSpec, depth: u32) -> ToolRegistry {
+        // The CHILD of this spawn runs at `depth + 1`; it may spawn only if
+        // that stays within the ceiling.
+        let grandchild_depth = depth + 1;
+        let child_may_spawn = grandchild_depth <= self.max_depth;
         let child = ToolRegistry::new();
         for tool in self.registry.names() {
+            if tool == "task" && !child_may_spawn {
+                continue;
+            }
             let Some(registered) = self.registry.get(&tool) else {
                 continue;
             };
@@ -269,11 +316,61 @@ impl SubagentRuntime {
         name: &str,
         prompt: &str,
     ) -> Result<(Vec<Event>, String), SubagentError> {
+        self.run_at_depth(name, prompt, 1).await
+    }
+
+    /// [`Self::run`] at an explicit nesting depth (contract 187): the parent
+    /// loop spawns at depth 1, a child spawning a grandchild passes depth 2.
+    /// The depth rides every event's `origin` record so a session JSONL can
+    /// reconstruct the whole spawn tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubagentError::UnknownAgent`] when no spec is registered
+    /// under the name, or [`SubagentError::Failed`] when the child loop fails.
+    pub async fn run_at_depth(
+        &self,
+        name: &str,
+        prompt: &str,
+        depth: u32,
+    ) -> Result<(Vec<Event>, String), SubagentError> {
         let spec = self
             .spec(name)
             .ok_or_else(|| SubagentError::UnknownAgent(name.to_owned()))?;
         let subagent_id = uuid::Uuid::now_v7().to_string();
         let now = self.clock.now();
+        // The prefix fingerprint (contract 187): the child's composed prefix
+        // hash, recorded per agent name for the session. A drift from the
+        // previous same-name spawn emits the `subagent_cache_guard` warning —
+        // observability only, never blocking.
+        let fingerprint = self.child_prefix_fingerprint(spec);
+        let mut guard_kind = None;
+        // Snapshot-and-swap under the mutex: this method is `&self` (one
+        // `SubagentRuntime` shared behind the TaskRunner's Arc), so the
+        // recorded set updates through the same slot when the spawn ends.
+        // A poisoned slot degrades to no drift detection; the spawn itself
+        // never fails on observability (contract 187).
+        let fingerprints = match self.fingerprints.lock() {
+            Ok(mut slot) => {
+                let previous = slot.insert(spec.name.clone(), fingerprint);
+                if let Some(previous) = previous
+                    && previous != fingerprint
+                {
+                    guard_kind = Some(EventKind::SubagentCacheGuard {
+                        agent_name: spec.name.clone(),
+                        previous,
+                        current: fingerprint,
+                    });
+                }
+                slot.clone()
+            }
+            Err(_) => std::collections::BTreeMap::new(),
+        };
+        let origin = Some(EventOrigin {
+            subagent_id: subagent_id.clone(),
+            agent_name: spec.name.clone(),
+            depth,
+        });
         let mut events = vec![Event {
             seq: 1,
             ts: now,
@@ -282,8 +379,25 @@ impl SubagentRuntime {
                 agent_name: spec.name.clone(),
                 subagent_id: subagent_id.clone(),
             },
+            origin: origin.clone(),
         }];
-        let result = self.run_child(spec, prompt, &mut events).await;
+        if let Some(guard) = guard_kind {
+            events.push(Event {
+                seq: events.len() as u64 + 1,
+                ts: self.clock.now(),
+                turn_id: subagent_id.clone(),
+                kind: guard,
+                origin: origin.clone(),
+            });
+        }
+        let started = now;
+        let result = self
+            .run_child(spec, prompt, depth, origin.as_ref(), &mut events)
+            .await;
+        // The usage rollup (contract 187): the child's TurnUsage frames,
+        // already carried on the events vec, summed once — the
+        // summary-persistence face riding right before the stop record.
+        let usage = aggregate_usage(&events);
         let (ok, final_text) = match result {
             Ok(text) => (true, text),
             Err(error) => {
@@ -295,17 +409,71 @@ impl SubagentRuntime {
                         kind: "subagent".to_owned(),
                         message: error.to_string(),
                     },
+                    origin: origin.clone(),
                 });
                 (false, String::new())
             }
         };
+        let duration_ms = self
+            .clock
+            .now()
+            .signed_duration_since(started)
+            .num_milliseconds()
+            .max(0) as u64;
+        events.push(Event {
+            seq: events.len() as u64 + 1,
+            ts: self.clock.now(),
+            turn_id: subagent_id.clone(),
+            kind: EventKind::SubagentUsage {
+                subagent_id: subagent_id.clone(),
+                agent_name: spec.name.clone(),
+                prompt_cache_hit_tokens: usage.0,
+                prompt_cache_miss_tokens: usage.1,
+                completion_tokens: usage.2,
+                rounds: usage.3,
+                duration_ms,
+            },
+            origin: origin.clone(),
+        });
         events.push(Event {
             seq: events.len() as u64 + 1,
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
             kind: EventKind::SubagentStop { subagent_id, ok },
+            origin,
         });
+        let _ = fingerprints;
         Ok((events, final_text))
+    }
+
+    /// The child's prompt-prefix fingerprint (contract 187): FNV-1a over the
+    /// spec identity and the DECLARATION-ORDER tool table the child registry
+    /// composes — the same insertion-order face
+    /// [`crate::prompt::registry_tool_pairs`] renders from, so prompt listing
+    /// and fingerprint cannot disagree about what the prefix contains.
+    fn child_prefix_fingerprint(&self, spec: &SubagentSpec) -> u64 {
+        let mut material = String::new();
+        material.push_str("subagent-prefix\x1f");
+        material.push_str(&spec.name);
+        material.push('\x1f');
+        // The depth face of the fingerprint mirrors the registry rule: a
+        // ceiling below 2 filters `task` out of every child registry, so it
+        // contributes nothing to the composed prefix.
+        let child_may_spawn = depth_allows_spawn(self.max_depth);
+        for tool in self.registry.names() {
+            if tool == "task" && !child_may_spawn {
+                continue;
+            }
+            let Some(registered) = self.registry.get(&tool) else {
+                continue;
+            };
+            let definition = registered.definition();
+            material.push_str(&definition.name);
+            material.push('\x1e');
+            material.push_str(&definition.description);
+            material.push('\x1f');
+        }
+        shadow_protocol::fnv1a(material.as_bytes())
     }
 
     /// The SINGLE child-loop construction path (shadow-148): every child
@@ -348,9 +516,11 @@ impl SubagentRuntime {
         &self,
         spec: &SubagentSpec,
         prompt: &str,
+        depth: u32,
+        origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
     ) -> Result<String, SubagentError> {
-        let child_registry = Arc::new(self.child_registry(spec));
+        let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
         let child_context = Arc::new(self.child_context_for(spec));
         let mut child = self.build_child_loop(child_registry, child_context);
         child
@@ -383,6 +553,21 @@ impl SubagentRuntime {
                         saw_text_delta = true;
                     }
                     budget.cap_events(&mut turn_events);
+                    // Field-level attribution (contract 187): every child
+                    // event carries the spawn's origin record AND the
+                    // subagent id as its turn id — the child's internal
+                    // turn counter (`turn-1`, `turn-2`, …) would collide
+                    // with the parent session's own turn ids, so the
+                    // runtime normalizes the id here (the drain-era
+                    // overwrite this replaces stamped the PARENT's id over
+                    // the child's lifecycle records; this stamps the
+                    // child's OWN identity over the child's payload).
+                    for event in &mut turn_events {
+                        if let Some(origin) = origin {
+                            event.turn_id.clone_from(&origin.subagent_id);
+                            event.origin.clone_from(&Some(origin.clone()));
+                        }
+                    }
                     // The final text is the accumulated (already-capped)
                     // streamed assistant text — the bytes were charged
                     // exactly once when the events were capped above, so
@@ -418,6 +603,12 @@ impl SubagentRuntime {
                         .cloned()
                         .collect();
                     budget.cap_events(&mut tail);
+                    for event in &mut tail {
+                        if let Some(origin) = origin {
+                            event.turn_id.clone_from(&origin.subagent_id);
+                            event.origin.clone_from(&Some(origin.clone()));
+                        }
+                    }
                     // Zero-product discrimination (shadow-148): an EMPTY
                     // first phase is a provider failure or silent refusal,
                     // not quiet completion — the old iteration cap used to
@@ -566,15 +757,29 @@ impl ResultBudget {
 pub struct TaskRunner {
     runtime: Arc<SubagentRuntime>,
     events: Arc<std::sync::Mutex<Vec<Event>>>,
+    /// The nesting depth THIS runner's spawns run at (contract 187): the
+    /// root runner spawns at depth 1; a depth-2 child's `task` tool gets a
+    /// runner spawned via [`TaskRunner::at_depth`] so a grandchild's origin
+    /// record carries depth 2.
+    depth: u32,
 }
 
 impl TaskRunner {
-    /// Wraps a runtime.
+    /// Wraps a runtime at the root depth (1).
     #[must_use]
     pub fn new(runtime: Arc<SubagentRuntime>) -> Self {
+        Self::at_depth(runtime, 1)
+    }
+
+    /// Wraps a runtime at an explicit depth (contract 187): a depth-2 child
+    /// loop's subagent slot receives this runner so its own spawns record
+    /// `depth = 2` in their origin records.
+    #[must_use]
+    pub fn at_depth(runtime: Arc<SubagentRuntime>, depth: u32) -> Self {
         Self {
             runtime,
             events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            depth,
         }
     }
 
@@ -618,6 +823,7 @@ impl SubagentRunner for TaskRunner {
     {
         let runtime = Arc::clone(&self.runtime);
         let events = Arc::clone(&self.events);
+        let depth = self.depth;
         let prompt = prompt.to_owned();
         Box::pin(async move {
             // The prompt is either a bare payload or a JSON OBJECT naming the
@@ -650,7 +856,7 @@ impl SubagentRunner for TaskRunner {
             };
             let (produced, result) =
                 runtime
-                    .run(&name, &payload)
+                    .run_at_depth(&name, &payload, depth)
                     .await
                     .map_err(|e| ToolError::Execution {
                         tool: "task".to_owned(),
@@ -667,6 +873,39 @@ impl SubagentRunner for TaskRunner {
             Ok(result)
         })
     }
+}
+
+/// True when a spawn AT `depth` may itself spawn (contract 187): the child
+/// spawned at `depth` composes its registry with `depth + 1 > max_depth`
+/// filtering `task` out — structural, never an error path.
+#[must_use]
+pub fn depth_allows_spawn(max_depth: u32) -> bool {
+    max_depth > 1
+}
+
+/// Sums the child's `turn_usage` frames from its event stream (contract
+/// 187): `(hit, miss, completion, rounds)` — the usage rollup's single
+/// aggregation source.
+#[must_use]
+fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
+    let mut hit = 0;
+    let mut miss = 0;
+    let mut completion = 0;
+    let mut rounds = 0;
+    for event in events {
+        if let EventKind::TurnUsage {
+            prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens,
+            completion_tokens,
+        } = &event.kind
+        {
+            hit += prompt_cache_hit_tokens;
+            miss += prompt_cache_miss_tokens;
+            completion += completion_tokens;
+            rounds += 1;
+        }
+    }
+    (hit, miss, completion, rounds)
 }
 
 /// Rebuilds a chat message carrying the capped result into the parent
@@ -777,9 +1016,13 @@ pub fn cli_runtime_with_boundary_and_specs(
 ) -> TaskRunner {
     let mut specs = vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)];
     specs.extend(custom_specs);
+    // Contract 187: the production assembly installs the depth ceiling —
+    // `DEFAULT_MAX_DEPTH` today; contract 188 threads a config key through
+    // this same construction path.
     let runtime = SubagentRuntime::new(provider, registry, base_context)
         .with_specs(specs)
-        .with_child_boundary(boundary);
+        .with_child_boundary(boundary)
+        .with_max_depth(DEFAULT_MAX_DEPTH);
     TaskRunner::new(Arc::new(runtime))
 }
 

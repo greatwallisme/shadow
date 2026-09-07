@@ -19,7 +19,7 @@ pub mod redact;
 pub mod session;
 
 pub use event::{
-    Event, EventKind, ImageRefKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport,
+    Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport,
     UserImagePart, consolidate_deltas, consolidate_deltas_for_version,
 };
 pub use gitprobe::git_repository_root;
@@ -55,7 +55,18 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// v9 (contract 184 F4): the `hook_failed` event kind joins the vocabulary —
 /// only hook runtime failures require a v9 writer; every other line
 /// serializes exactly as before and every v1..=8 file reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 10;
+///
+/// v10 (contract 184 F6 revision): the `hook_context_injected` event kind
+/// joins the vocabulary — additive on EVENT lines only, header identity,
+/// every v1..=9 file reads unchanged.
+///
+/// v11 (contract 187): subagent observability vocabulary — the `Event`
+/// struct gains the additive `origin` attribution field (absent keys on
+/// every pre-187 line), and the `subagent_usage` / `subagent_cache_guard`
+/// kinds join. Only those two kinds and origin-bearing lines require an
+/// v11 writer; every other line serializes exactly as before and every
+/// v1..=10 file reads unchanged.
+pub const CURRENT_SESSION_VERSION: u32 = 11;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

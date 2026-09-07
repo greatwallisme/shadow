@@ -12,6 +12,20 @@ use shadow_protocol::CURRENT_SESSION_VERSION;
 
 use crate::versioning::{BreakingChange, MigrationStep, Surface};
 
+/// Builds one migration step (the session step table's single constructor:
+/// every step transforms one header version into the next with the same
+/// identity-on-header shape, so the table stays scannable per line).
+fn step(version: u32, description: &str, automatic: &str) -> MigrationStep {
+    MigrationStep {
+        change: BreakingChange {
+            version,
+            surface: Surface::Session,
+            description: description.to_owned(),
+        },
+        automatic: automatic.to_owned(),
+    }
+}
+
 /// Migration steps for the session surface, oldest first.
 ///
 /// Version 1 is the initial release; the list grows with every breaking
@@ -19,132 +33,99 @@ use crate::versioning::{BreakingChange, MigrationStep, Surface};
 #[must_use]
 pub fn session_migrations() -> Vec<MigrationStep> {
     vec![
-        MigrationStep {
-            change: BreakingChange {
-                version: 1,
-                surface: Surface::Session,
-                description: "initial session JSONL schema".to_owned(),
-            },
-            // v0 (pre-release dev format) headers lack `model`; migration
-            // defaults it so the v1 header shape is always present.
-            automatic: "header gains model field; missing values default to \"\"".to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 2,
-                surface: Surface::Session,
-                description: "event vocabulary gains reasoning_delta (contract 137)".to_owned(),
-            },
-            // v1 -> v2 is purely additive: a new EventKind variant appears in
-            // EVENT lines, the HEADER shape is unchanged, so the step is an
-            // identity on the header (the version rewrite below does the rest).
-            automatic: "header unchanged; event lines gain an additive reasoning_delta kind"
-                .to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 3,
-                surface: Surface::Session,
-                description: "event vocabulary gains bash_exec (contract 141)".to_owned(),
-            },
-            // v2 -> v3 is purely additive like v1 -> v2: the new `bash_exec`
-            // kind appears only in EVENT lines and the HEADER is untouched,
-            // so the step is an identity on the header.
-            automatic: "header unchanged; event lines gain an additive bash_exec kind".to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 4,
-                surface: Surface::Session,
-                description: "event vocabulary gains turn_usage (contract 150)".to_owned(),
-            },
-            // v3 -> v4 is purely additive like its predecessors: the new
-            // `turn_usage` kind appears only in EVENT lines, the HEADER is
-            // untouched, and older readers reject v4 with VersionTooNew.
-            automatic: "header unchanged; event lines gain an additive turn_usage kind".to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 5,
-                surface: Surface::Session,
-                description: "permission_request event gains text field (contract 169)".to_owned(),
-            },
-            // v4 -> v5 is additive on EVENT lines only: `permission_request`
-            // gains a `text` payload deserialized with an empty default on
-            // older lines, and the HEADER is untouched.
-            automatic: "header unchanged; permission_request events gain an additive text field"
-                .to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 6,
-                surface: Surface::Session,
-                description:
-                    "event vocabulary gains reasoning_text + assistant_text (contract 155)"
-                        .to_owned(),
-            },
-            // v5 -> v6 is additive on EVENT lines only: the two whole-block
-            // kinds appear in files written through the persistence
-            // projection (`consolidate_deltas` at the append boundary); the
-            // HEADER is untouched and v5-and-older files read as-is.
-            automatic:
-                "header unchanged; event lines gain additive reasoning_text/assistant_text kinds"
-                    .to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 7,
-                surface: Surface::Session,
-                description:
-                    "compaction event gains an optional summary field (contract 027 revision)"
-                        .to_owned(),
-            },
-            // v6 -> v7 is additive on EVENT lines only: `compaction` events
-            // carrying a summary body deserialize with a `None` default on
-            // older lines, and the HEADER is untouched — every v6-and-older
-            // file reads as-is.
-            automatic: "header unchanged; compaction events gain an additive summary field"
-                .to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 8,
-                surface: Surface::Session,
-                description: "tool_result reference gains the image form (contract 181)".to_owned(),
-            },
-            // v7 -> v8 is additive on EVENT lines only: a `tool_result`
-            // reference may now be the `{"type":"image", ...}` untagged form,
-            // which older readers cannot express — the HEADER is untouched
-            // and every v7-and-older file reads as-is (text-only lines
-            // serialize byte-identically).
-            automatic: "header unchanged; tool_result references gain the additive image form"
-                .to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 9,
-                surface: Surface::Session,
-                description: "event vocabulary gains hook_failed (contract 184)".to_owned(),
-            },
-            // v8 -> v9 is additive on EVENT lines only: the new
-            // `hook_failed` kind appears only in EVENT lines and the HEADER
-            // is untouched, so the step is an identity on the header.
-            automatic: "header unchanged; event lines gain an additive hook_failed kind".to_owned(),
-        },
-        MigrationStep {
-            change: BreakingChange {
-                version: 10,
-                surface: Surface::Session,
-                description: "event vocabulary gains hook_context_injected (contract 184 revision)"
-                    .to_owned(),
-            },
-            // v9 -> v10 is additive on EVENT lines only: the new
-            // `hook_context_injected` kind appears only in EVENT lines and
-            // the HEADER is untouched, so the step is an identity on the
-            // header.
-            automatic: "header unchanged; event lines gain an additive hook_context_injected kind"
-                .to_owned(),
-        },
+        // v0 (pre-release dev format) headers lack `model`; migration
+        // defaults it so the v1 header shape is always present.
+        step(
+            1,
+            "initial session JSONL schema",
+            "header gains model field; missing values default to \"\"",
+        ),
+        // v1 -> v2 is purely additive: a new EventKind variant appears in
+        // EVENT lines, the HEADER shape is unchanged, so the step is an
+        // identity on the header (the version rewrite below does the rest).
+        step(
+            2,
+            "event vocabulary gains reasoning_delta (contract 137)",
+            "header unchanged; event lines gain an additive reasoning_delta kind",
+        ),
+        // v2 -> v3 is purely additive like v1 -> v2: the new `bash_exec`
+        // kind appears only in EVENT lines and the HEADER is untouched,
+        // so the step is an identity on the header.
+        step(
+            3,
+            "event vocabulary gains bash_exec (contract 141)",
+            "header unchanged; event lines gain an additive bash_exec kind",
+        ),
+        // v3 -> v4 is purely additive like its predecessors: the new
+        // `turn_usage` kind appears only in EVENT lines, the HEADER is
+        // untouched, and older readers reject v4 with VersionTooNew.
+        step(
+            4,
+            "event vocabulary gains turn_usage (contract 150)",
+            "header unchanged; event lines gain an additive turn_usage kind",
+        ),
+        // v4 -> v5 is additive on EVENT lines only: `permission_request`
+        // gains a `text` payload deserialized with an empty default on
+        // older lines, and the HEADER is untouched.
+        step(
+            5,
+            "permission_request event gains text field (contract 169)",
+            "header unchanged; permission_request events gain an additive text field",
+        ),
+        // v5 -> v6 is additive on EVENT lines only: the two whole-block
+        // kinds appear in files written through the persistence
+        // projection (`consolidate_deltas` at the append boundary); the
+        // HEADER is untouched and v5-and-older files read as-is.
+        step(
+            6,
+            "event vocabulary gains reasoning_text + assistant_text (contract 155)",
+            "header unchanged; event lines gain additive reasoning_text/assistant_text kinds",
+        ),
+        // v6 -> v7 is additive on EVENT lines only: `compaction` events
+        // carrying a summary body deserialize with a `None` default on
+        // older lines, and the HEADER is untouched — every v6-and-older
+        // file reads as-is.
+        step(
+            7,
+            "compaction event gains an optional summary field (contract 027 revision)",
+            "header unchanged; compaction events gain an additive summary field",
+        ),
+        // v7 -> v8 is additive on EVENT lines only: a `tool_result`
+        // reference may now be the `{"type":"image", ...}` untagged form,
+        // which older readers cannot express — the HEADER is untouched
+        // and every v7-and-older file reads as-is (text-only lines
+        // serialize byte-identically).
+        step(
+            8,
+            "tool_result reference gains the image form (contract 181)",
+            "header unchanged; tool_result references gain the additive image form",
+        ),
+        // v8 -> v9 is additive on EVENT lines only: the new
+        // `hook_failed` kind appears only in EVENT lines and the HEADER
+        // is untouched, so the step is an identity on the header.
+        step(
+            9,
+            "event vocabulary gains hook_failed (contract 184)",
+            "header unchanged; event lines gain an additive hook_failed kind",
+        ),
+        // v9 -> v10 is additive on EVENT lines only: the new
+        // `hook_context_injected` kind appears only in EVENT lines and
+        // the HEADER is untouched, so the step is an identity on the
+        // header.
+        step(
+            10,
+            "event vocabulary gains hook_context_injected (contract 184 revision)",
+            "header unchanged; event lines gain an additive hook_context_injected kind",
+        ),
+        // v10 -> v11 is additive on EVENT lines only: the new kinds and
+        // the `origin` event field appear only in EVENT lines (absent
+        // keys deserialize to defaults on every older line) and the
+        // HEADER is untouched, so the step is an identity on the header.
+        step(
+            11,
+            "subagent observability: event origin field + usage/cache-guard kinds (contract 187)",
+            "header unchanged; event lines gain the additive origin field and two additive subagent kinds",
+        ),
     ]
 }
 
