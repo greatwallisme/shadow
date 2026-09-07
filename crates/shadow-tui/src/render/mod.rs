@@ -625,8 +625,10 @@ pub enum TimelineBlock {
     /// A tool invocation card merged into the chronological flow
     /// (contract 151): the card renders exactly where the ToolCall event
     /// landed, preserving the real thinking/execution order instead of a
-    /// separate pane.
-    Tool(ToolCard),
+    /// separate pane. The row-family cache keys on width like every other
+    /// variant (185 revision: the card's expanded/result/notice state is
+    /// mutation-invalidated at the same sites that drop the global memo).
+    Tool { card: ToolCard, height: BlockHeight },
     /// A streamed assistant block: the raw markdown source plus the cached
     /// rendered lines (recomputed only when the source changed — contract
     /// 071 line caching).
@@ -1376,8 +1378,8 @@ impl Model {
                 | TimelineBlock::Assistant { height, .. }
                 | TimelineBlock::Reasoning { height, .. }
                 | TimelineBlock::Notice { height, .. }
-                | TimelineBlock::BashExec { height, .. } => height.get(width).is_some(),
-                TimelineBlock::Tool(_) => false,
+                | TimelineBlock::BashExec { height, .. }
+                | TimelineBlock::Tool { height, .. } => height.get(width).is_some(),
             })
             .count()
     }
@@ -1833,11 +1835,12 @@ impl Model {
             target.starts_with(dir)
         };
         for block in self.blocks.iter_mut().rev() {
-            if let TimelineBlock::Tool(card) = block
+            if let TimelineBlock::Tool { card, height } = block
                 && card.tool_name == "read"
                 && matches_trigger(card)
             {
                 card.attached_notices.push(format!("Loaded {path}"));
+                height.invalidate();
                 self.invalidate_wrapped_height();
                 return true;
             }
@@ -1850,7 +1853,10 @@ impl Model {
     fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
         let card = ToolCard::new(call_id, tool_name, arguments);
         self.tool_index.insert(card.call_id.clone());
-        self.blocks.push_back(TimelineBlock::Tool(card));
+        self.blocks.push_back(TimelineBlock::Tool {
+            card,
+            height: BlockHeight::default(),
+        });
         // The timeline block budget (MAX_TIMELINE_BLOCKS) governs eviction
         // now that cards ride the flow; the call-id set keeps the O(1)
         // result lookup regardless of eviction (contract 151).
@@ -1867,10 +1873,11 @@ impl Model {
         let view = ToolResultView::from_reference(ok, reference);
         let mut resolved = false;
         for block in &mut self.blocks {
-            if let TimelineBlock::Tool(card) = block
+            if let TimelineBlock::Tool { card, height } = block
                 && card.call_id == call_id
             {
                 card.result = Some(view);
+                height.invalidate();
                 resolved = true;
                 break;
             }
@@ -1954,19 +1961,18 @@ impl Model {
             | TimelineBlock::Assistant { height, .. }
             | TimelineBlock::Reasoning { height, .. }
             | TimelineBlock::Notice { height, .. }
-            | TimelineBlock::BashExec { height, .. } => Some(height),
-            TimelineBlock::Tool(_) => None,
+            | TimelineBlock::BashExec { height, .. }
+            | TimelineBlock::Tool { height, .. } => Some(height),
         };
         if let Some(height) = block_height
             && let Some(rows) = height.get(width_u16)
         {
             return rows;
         }
-        // Tool cards cache on the card itself is deliberately skipped: the
-        // card's row family depends on expanded state which already carries
-        // its own cached pretty rows (071); wrap cost is per text row and
-        // bounded by EXPANDED_*_ROWS_CAP, so the tool arm recomputes its
-        // wraps on miss but stays capped (contract 185 boundary).
+        // Tool cards ride the same per-block memo as the other variants
+        // (185 revision): the card's expanded/result/notice mutations
+        // invalidate the height at the same sites that drop the global
+        // memo, so a miss here means the state genuinely changed.
         let rows = match block {
             TimelineBlock::User { text, .. } => text
                 .split('\n')
@@ -1977,13 +1983,39 @@ impl Model {
                     } else {
                         USER_PREFIX_CONTINUATION
                     };
-                    wrap_rows_ratatui([prefix, line], width)
+                    // Mirror the draw input exactly: push_block_lines pads
+                    // each user row to the full width before the Paragraph
+                    // wraps it, so the measure must wrap the PADDED string
+                    // too — an unpadded measure undercounts rows whenever
+                    // prefix + content overflows the width (CJK cells at
+                    // the boundary; 185 revision).
+                    let content = format!("{prefix}{line}");
+                    let cells = ratatui::text::Line::from(content.as_str()).width();
+                    let measured = if cells < width {
+                        format!("{content}{}", " ".repeat(width - cells))
+                    } else {
+                        content
+                    };
+                    wrap_rows_ratatui([measured.as_str()], width)
                 })
                 .sum::<usize>(),
             TimelineBlock::Assistant {
                 source, rendered, ..
             } => {
-                let lines = rendered.get_or_init(|| render_markdown(source).lines);
+                // Read-through only: seeding the shared `rendered` lock
+                // here would freeze a PALETTE-LESS render (render_markdown
+                // defaults the accent) before the draw path can seed the
+                // palette-aware one — the measure would poison colors for
+                // any non-default palette (185 revision). Measure from the
+                // drawn lines when present, else from a throwaway render;
+                // the draw path seeds the lock in the same frame.
+                let throwaway;
+                let lines = if let Some(drawn) = rendered.get() {
+                    drawn
+                } else {
+                    throwaway = render_markdown(source).lines;
+                    &throwaway
+                };
                 lines
                     .iter()
                     .enumerate()
@@ -2008,7 +2040,7 @@ impl Model {
                 .iter()
                 .map(|text| wrap_rows_ratatui([text.as_str()], width))
                 .sum::<usize>(),
-            TimelineBlock::Tool(card) => tool_card_row_texts(card, width)
+            TimelineBlock::Tool { card, .. } => tool_card_row_texts(card, width)
                 .iter()
                 .map(|text| wrap_rows_ratatui([text.as_str()], width))
                 .sum::<usize>(),
@@ -2040,7 +2072,7 @@ impl Model {
     /// as they were.
     pub fn toggle_latest_tool(&mut self) {
         let Some(call_id) = self.blocks.iter().rev().find_map(|block| match block {
-            TimelineBlock::Tool(card) => Some(card.call_id.clone()),
+            TimelineBlock::Tool { card, .. } => Some(card.call_id.clone()),
             _ => None,
         }) else {
             return;
@@ -2050,10 +2082,11 @@ impl Model {
 
     pub fn toggle_tool(&mut self, call_id: &str) {
         for block in &mut self.blocks {
-            if let TimelineBlock::Tool(card) = block
+            if let TimelineBlock::Tool { card, height } = block
                 && card.call_id == call_id
             {
                 card.expanded = !card.expanded;
+                height.invalidate();
                 self.invalidate_wrapped_height();
                 return;
             }
@@ -2064,7 +2097,7 @@ impl Model {
     pub fn toggle_all_tools(&mut self) {
         let mut target = true;
         for block in &self.blocks {
-            if let TimelineBlock::Tool(card) = block
+            if let TimelineBlock::Tool { card, .. } = block
                 && card.expanded
             {
                 target = false;
@@ -2072,8 +2105,9 @@ impl Model {
             }
         }
         for block in &mut self.blocks {
-            if let TimelineBlock::Tool(card) = block {
+            if let TimelineBlock::Tool { card, height } = block {
                 card.expanded = target;
+                height.invalidate();
             }
         }
         self.invalidate_wrapped_height();
@@ -2757,13 +2791,13 @@ impl Renderer {
         Line::from(spans)
     }
 
-    /// The scroll bound measured from the RENDERED lines themselves: the
-    /// exact `Vec<Line>` the frame draws, counted by ratatui's own
-    /// `Paragraph::line_count` at the pane width. Terminal single-source:
-    /// the bound cannot diverge from the render because it IS the render's
-    /// line list (the per-arm row-text estimates this replaced could drift
-    /// wherever an arm styled its Lines differently from its row texts —
-    /// the blank-tail defect class).
+    /// The scroll bound as the per-block cached row sum: each block's
+    /// rows come from [`Model::block_rows`], the same wrap pass
+    /// (`wrap_rows_ratatui`, ratatui's own WordWrapper) that the on-screen
+    /// `Paragraph` runs — so the bound mirrors the render row-for-row
+    /// without building the line list (contract 185). Callers seed
+    /// `model.content_width` with `width` first (the draw path does); an
+    /// unseeded width falls back to a direct walk at that width.
     fn measured_content_height(model: &Model, width: u16) -> usize {
         // Contract 185: the measured height is the per-block cache sum —
         // the same numbers wrapped_height memoizes — never a full line
@@ -2771,10 +2805,6 @@ impl Renderer {
         // serve mixed-width rows.
         let prior = model.content_width.max(1);
         if prior != width.max(1) {
-            // The caller seeds model.content_width before measuring; a
-            // mismatch here means an unseeded path, fall back to the
-            // memoized walk at the requested width via a temporary seed.
-            // (draw always seeds; this branch keeps the helper total.)
             let height = model
                 .blocks
                 .iter()
@@ -2813,19 +2843,7 @@ impl Renderer {
     ) -> ViewportFrameStats {
         let mut stats = ViewportFrameStats::default();
         let width_num = width.max(1) as usize;
-        let max_scroll = model.max_scroll();
-        let scroll = if model.follow {
-            max_scroll
-        } else {
-            model.scroll.min(max_scroll)
-        } as usize;
-        let viewport_rows = viewport_rows.max(1) as usize;
-        let total: usize = model
-            .blocks
-            .iter()
-            .map(|block| Model::block_rows(block, width_num))
-            .sum();
-        let top = scroll.min(total.saturating_sub(viewport_rows));
+        let (top, bottom) = Self::resolve_viewport(model, width, viewport_rows);
         let mut offset = 0usize;
         for block in &model.blocks {
             let rows = Model::block_rows(block, width_num);
@@ -2841,7 +2859,9 @@ impl Renderer {
             if block_top + rows <= top {
                 stats.blocks_above_viewport_built += 1;
             }
-            break;
+            if block_top + rows >= bottom {
+                break;
+            }
         }
         stats
     }
@@ -2885,20 +2905,7 @@ impl Renderer {
         viewport_rows: u16,
     ) -> (Vec<Line<'a>>, u16) {
         let width_num = width.max(1) as usize;
-        let max_scroll = model.max_scroll();
-        let scroll = if model.follow {
-            max_scroll
-        } else {
-            model.scroll.min(max_scroll)
-        } as usize;
-        let viewport_rows = viewport_rows.max(1) as usize;
-        let total: usize = model
-            .blocks
-            .iter()
-            .map(|block| Model::block_rows(block, width_num))
-            .sum();
-        let top = scroll.min(total.saturating_sub(viewport_rows));
-        let bottom = top + viewport_rows;
+        let (top, bottom) = Self::resolve_viewport(model, width, viewport_rows);
         let mut lines: Vec<Line<'a>> = Vec::new();
         let mut scroll_within: usize = 0;
         let mut offset = 0usize;
@@ -2921,6 +2928,44 @@ impl Renderer {
         (lines, u16::try_from(scroll_within).unwrap_or(u16::MAX))
     }
 
+    /// The viewport's top and bottom row bounds at the current width —
+    /// the single scroll resolution shared by the production slice, the
+    /// frame probe, and any caller that needs where the window sits
+    /// (contract 185 revision: three hand copies of this arithmetic had
+    /// already drifted in comments if not in bytes). The total comes from
+    /// [`Model::wrapped_height`], which the draw path memoized for the
+    /// exact same width earlier in the frame — no second full walk.
+    fn resolve_viewport(model: &Model, width: u16, viewport_rows: u16) -> (usize, usize) {
+        let width_u16 = width.max(1);
+        // The caller seeds model.content_width before the frame; a
+        // mismatched width here falls back to a direct walk at the
+        // requested width without poisoning the model's memo.
+        if model.content_width.max(1) != width_u16 {
+            let total: usize = model
+                .blocks
+                .iter()
+                .map(|block| Model::block_rows(block, width_u16 as usize))
+                .sum();
+            let scroll = if model.follow {
+                model.max_scroll()
+            } else {
+                model.scroll.min(model.max_scroll())
+            } as usize;
+            let viewport = viewport_rows.max(1) as usize;
+            let top = scroll.min(total.saturating_sub(viewport));
+            return (top, top + viewport);
+        }
+        let total = model.wrapped_height();
+        let scroll = if model.follow {
+            model.max_scroll()
+        } else {
+            model.scroll.min(model.max_scroll())
+        } as usize;
+        let viewport = viewport_rows.max(1) as usize;
+        let top = scroll.min(total.saturating_sub(viewport));
+        (top, top + viewport)
+    }
+
     /// The full-timeline line build (contract 185 legacy path): the golden
     /// comparison baseline for the viewport slice (test-only consumer).
     #[cfg(test)]
@@ -2937,79 +2982,76 @@ impl Renderer {
     /// full build and the viewport slice share — one row-assembly source,
     /// contract 140/185).
     fn push_block_lines(&self, block: &TimelineBlock, width: usize, lines: &mut Vec<Line<'_>>) {
-        {
-            match block {
-                TimelineBlock::User { text, .. } => {
-                    // Full-width dark block (pi/claude-code user message),
-                    // `› ` prefix on the first line.
-                    let style = Style::new().bg(self.palette.user_bg);
-                    for (index, source_line) in text.split('\n').enumerate() {
-                        let prefix = if index == 0 { "› " } else { "  " };
-                        let content = format!("{prefix}{source_line}");
-                        let mut line = Line::from(self.span(content, None));
-                        for span in &mut line.spans {
-                            span.style = span.style.patch(style);
-                        }
-                        pad_line(&mut line, width, style);
-                        lines.push(line);
+        match block {
+            TimelineBlock::User { text, .. } => {
+                // Full-width dark block (pi/claude-code user message),
+                // `› ` prefix on the first line.
+                let style = Style::new().bg(self.palette.user_bg);
+                for (index, source_line) in text.split('\n').enumerate() {
+                    let prefix = if index == 0 { "› " } else { "  " };
+                    let content = format!("{prefix}{source_line}");
+                    let mut line = Line::from(self.span(content, None));
+                    for span in &mut line.spans {
+                        span.style = span.style.patch(style);
                     }
+                    pad_line(&mut line, width, style);
+                    lines.push(line);
                 }
-                TimelineBlock::Assistant {
-                    source, rendered, ..
-                } => {
-                    let rendered_lines = rendered.get_or_init(|| self.markdown_lines(source));
-                    for (index, md_line) in rendered_lines.iter().enumerate() {
-                        let mut line = Line::default();
-                        if index == 0 {
-                            line.spans.push(self.span("• ", Some(self.palette.dim)));
-                        }
-                        for span in &md_line.spans {
-                            line.spans.push(span.clone());
-                        }
-                        lines.push(line);
+            }
+            TimelineBlock::Assistant {
+                source, rendered, ..
+            } => {
+                let rendered_lines = rendered.get_or_init(|| self.markdown_lines(source));
+                for (index, md_line) in rendered_lines.iter().enumerate() {
+                    let mut line = Line::default();
+                    if index == 0 {
+                        line.spans.push(self.span("• ", Some(self.palette.dim)));
                     }
+                    for span in &md_line.spans {
+                        line.spans.push(span.clone());
+                    }
+                    lines.push(line);
                 }
-                TimelineBlock::Reasoning {
-                    source, rendered, ..
-                } => {
-                    let rendered_lines = rendered.get_or_init(|| reasoning_row_texts(source));
-                    lines.extend(
-                        rendered_lines
-                            .iter()
-                            .map(|text| self.reasoning_row_line(text)),
-                    );
-                }
-                TimelineBlock::Tool(card) => {
-                    lines.extend(self.tool_card_lines(card, width));
-                }
-                TimelineBlock::Notice { level, message, .. } => {
-                    let color = match level {
-                        NoticeLevel::Info => Some(self.palette.accent),
-                        NoticeLevel::Warn => Some(self.palette.warn),
-                        NoticeLevel::Error => Some(self.palette.error),
-                    };
-                    lines.push(Line::from(
-                        self.span(format!("{}{message}", notice_prefix(*level)), color),
-                    ));
-                }
-                TimelineBlock::BashExec {
-                    command,
-                    output,
-                    exit_code,
-                    excluded,
-                    timed_out,
-                    rows,
-                    ..
-                } => {
-                    let row_texts = rows.get_or_init(|| {
-                        bash_exec_row_texts(command, output, *exit_code, *timed_out)
-                    });
-                    lines.extend(
-                        row_texts
-                            .iter()
-                            .map(|text| self.bash_exec_row_line(text, *excluded)),
-                    );
-                }
+            }
+            TimelineBlock::Reasoning {
+                source, rendered, ..
+            } => {
+                let rendered_lines = rendered.get_or_init(|| reasoning_row_texts(source));
+                lines.extend(
+                    rendered_lines
+                        .iter()
+                        .map(|text| self.reasoning_row_line(text)),
+                );
+            }
+            TimelineBlock::Tool { card, .. } => {
+                lines.extend(self.tool_card_lines(card, width));
+            }
+            TimelineBlock::Notice { level, message, .. } => {
+                let color = match level {
+                    NoticeLevel::Info => Some(self.palette.accent),
+                    NoticeLevel::Warn => Some(self.palette.warn),
+                    NoticeLevel::Error => Some(self.palette.error),
+                };
+                lines.push(Line::from(
+                    self.span(format!("{}{message}", notice_prefix(*level)), color),
+                ));
+            }
+            TimelineBlock::BashExec {
+                command,
+                output,
+                exit_code,
+                excluded,
+                timed_out,
+                rows,
+                ..
+            } => {
+                let row_texts = rows
+                    .get_or_init(|| bash_exec_row_texts(command, output, *exit_code, *timed_out));
+                lines.extend(
+                    row_texts
+                        .iter()
+                        .map(|text| self.bash_exec_row_line(text, *excluded)),
+                );
             }
         }
     }
@@ -3543,11 +3585,11 @@ mod tests {
         use ratatui::widgets::{Paragraph, Wrap};
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
         let lines = renderer.content_lines(model, width);
-        let scroll = if model.follow {
-            model.max_scroll()
-        } else {
-            model.scroll.min(model.max_scroll())
-        };
+        // The legacy path scrolls by the full-line-list offset; the same
+        // clamp the slice path applies (resolve_viewport keeps the golden
+        // comparison honest against a shared resolution, contract 185).
+        let (top, _) = Renderer::resolve_viewport(model, width, height);
+        let scroll = u16::try_from(top).unwrap_or(u16::MAX);
         let paragraph = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0));
@@ -4481,7 +4523,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                super::TimelineBlock::Tool(card) => Some(card),
+                super::TimelineBlock::Tool { card, .. } => Some(card),
                 _ => None,
             })
             .collect()
@@ -6656,7 +6698,7 @@ mod tests {
     fn model_all_variants() -> Model {
         let mut model = Model::new();
         model.apply(turn_started());
-        model.apply(user_prompt_event("问题一行\n第二行"));
+        model.apply(user_prompt("问题一行\n第二行"));
         model.apply(text_delta(
             0,
             &"回答文本，含中文与 English 混排。".repeat(20),
@@ -6681,26 +6723,11 @@ mod tests {
         model
     }
 
-    /// Cacheable blocks (contract 185): every variant except Tool cards,
-    /// whose row family depends on expanded state and recomputes its wraps
-    /// on miss (bounded by the EXPANDED_* row caps).
+    /// Cacheable blocks (contract 185 revision): every variant, Tool
+    /// cards included — the card's expanded/result/notice mutations
+    /// invalidate its height at the same sites that drop the global memo.
     fn cacheable_blocks(model: &Model) -> usize {
-        model
-            .blocks
-            .iter()
-            .filter(|b| !matches!(b, super::TimelineBlock::Tool(_)))
-            .count()
-    }
-
-    /// A `user_prompt` event helper (the main module already carries
-    /// `turn_started`/`text_delta`; prompts appear in dozens of tests so the
-    /// raw JSON stays in one place — contract 185 fixture hygiene).
-    fn user_prompt_event(text: &str) -> Event {
-        let escaped = serde_json::to_string(text).expect("text escapes to json");
-        event(
-            1,
-            &format!(r#"{{"type":"user_prompt","text":{escaped},"images":[]}}"#),
-        )
+        model.blocks.len()
     }
 
     #[test]
@@ -6735,7 +6762,7 @@ mod tests {
         // assistant block's cache; every historical block stays cached.
         let mut model = model_all_variants();
         for i in 0..40 {
-            model.apply(user_prompt_event(&format!("历史问题 {i}")));
+            model.apply(user_prompt(&format!("历史问题 {i}")));
             model.apply(text_delta(0, &format!("历史回答 {i}，一段足够长的文本。")));
             model.flush_text();
         }
@@ -6761,8 +6788,12 @@ mod tests {
 
     #[test]
     fn test_resize_invalidates_block_cache() {
-        // Contract 185 (failure path): a width change invalidates every
-        // block's row cache and recomputes at the new width.
+        // Contract 185 (failure path, revised): a width change invalidates
+        // every block's row cache and recomputes at the new width — and
+        // the recomputed per-block rows equal a never-cached model's
+        // full-walk rows one by one (the spec's equality clause, not just
+        // a monotone-narrower check that a wrong-but-monotone height
+        // would pass).
         let mut model = model_all_variants();
         model.content_width = 100;
         let wide = model.wrapped_height();
@@ -6778,6 +6809,25 @@ mod tests {
             cacheable_blocks(&model),
             "every cacheable block re-cached at the new width"
         );
+        // The equality clause: a fresh model of the same blocks that never
+        // cached anything must measure the same per-block rows at 40.
+        let mut fresh = model_all_variants();
+        fresh.content_width = 40;
+        let fresh_rows: Vec<usize> = fresh
+            .blocks
+            .iter()
+            .map(|b| Model::block_rows(b, 40))
+            .collect();
+        let resized_rows: Vec<usize> = model
+            .blocks
+            .iter()
+            .map(|b| Model::block_rows(b, 40))
+            .collect();
+        assert_eq!(
+            resized_rows, fresh_rows,
+            "resized per-block rows equal a cold full-walk evaluation"
+        );
+        assert_eq!(narrow, fresh.wrapped_height());
     }
 
     #[test]
@@ -6789,7 +6839,7 @@ mod tests {
         let mut model = Model::new();
         model.apply(turn_started());
         for i in 0..199 {
-            model.apply(user_prompt_event(&format!("历史问题 {i}，长会话填充块")));
+            model.apply(user_prompt(&format!("历史问题 {i}，长会话填充块")));
             model.apply(text_delta(0, &format!("回答 {i} ")));
             model.flush_text();
         }
@@ -6817,6 +6867,36 @@ mod tests {
     }
 
     #[test]
+    fn test_full_width_cjk_user_row_parity() {
+        // Contract 185 revision: a user row whose prefix + content exactly
+        // fills (or overflows) the width must measure the same wrapped-row
+        // count the Paragraph actually draws — the draw input is PADDED to
+        // the full width, so the measure must wrap the padded string. The
+        // unpadded measure undercounted by a row at the CJK cell boundary
+        // and shifted the viewport anchor.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(user_prompt(&"汉".repeat(20)));
+        model.content_width = 40;
+        model.content_height = 10;
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        // The measured per-block rows must equal the drawn line count of
+        // the same block at the same width.
+        let measured = Model::block_rows(model.blocks.back().expect("user block"), 40);
+        let drawn = {
+            use ratatui::widgets::{Paragraph, Wrap};
+            let mut lines = Vec::new();
+            renderer.push_block_lines(model.blocks.back().expect("user block"), 40, &mut lines);
+            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            paragraph.line_count(40)
+        };
+        assert_eq!(
+            measured, drawn,
+            "full-width CJK user rows measure == drawn (measured {measured}, drawn {drawn})"
+        );
+    }
+
+    #[test]
     fn test_viewport_slice_matches_full_build_bytes() {
         // Contract 185 (golden): for the same Model at the same width, the
         // viewport-slice frame is byte-identical to the legacy full build +
@@ -6835,13 +6915,13 @@ mod tests {
                 let (sliced_lines, slice_scroll) = renderer.viewport_lines(&model, 40, 6);
                 let sliced = {
                     use ratatui::widgets::{Paragraph, Wrap};
-                    let paragraph = Paragraph::new(sliced_lines.clone())
+                    let paragraph = Paragraph::new(sliced_lines)
                         .wrap(Wrap { trim: false })
                         .scroll((slice_scroll, 0));
                     let mut terminal =
                         Terminal::new(TestBackend::new(40, 6)).expect("test terminal");
                     terminal
-                        .draw(|frame| frame.render_widget(paragraph.clone(), frame.area()))
+                        .draw(|frame| frame.render_widget(paragraph, frame.area()))
                         .expect("draw frame");
                     buffer_lines(terminal.backend().buffer())
                 };
@@ -6896,7 +6976,11 @@ mod tests {
     fn test_block_cache_invalidated_on_all_mutation_sites() {
         // Contract 185 (structural guard, 071 lineage): every block-content
         // mutation path invalidates the mutated block's row cache (the
-        // per-block analog of the 071 global invalidation list).
+        // per-block analog of the 071 global invalidation list). The
+        // assertion pins the REAL per-block call (`height.invalidate()`) —
+        // an alternative matching a method that does not exist would guard
+        // nothing (185 revision: `invalidate_block_height` was phantom and
+        // every site passed via the global-drop branch alone).
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/mod.rs"))
                 .expect("render source readable");
@@ -6908,9 +6992,9 @@ mod tests {
             "fn flush_text",
             "fn apply_reasoning_delta",
             "fn apply_tool_result",
+            "fn attach_lazy_notice_to_read_card",
             "fn toggle_tool",
             "fn toggle_all_tools",
-            "fn push_notice",
         ] {
             let body_start = non_test
                 .find(&format!("    pub {site}"))
@@ -6920,9 +7004,12 @@ mod tests {
             let end = body.find("\n    }").unwrap_or(body.len());
             let body = &body[..end];
             assert!(
-                body.contains("invalidate_block_height")
-                    || body.contains("invalidate_wrapped_height"),
-                "{site} invalidates the affected block's row cache"
+                body.contains("height.invalidate()"),
+                "{site} invalidates the affected block's per-block row cache"
+            );
+            assert!(
+                body.contains("invalidate_wrapped_height()"),
+                "{site} also drops the global wrapped-height memo"
             );
         }
     }
@@ -6995,7 +7082,7 @@ mod command_text_render_177 {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                TimelineBlock::Tool(card) => Some(card),
+                TimelineBlock::Tool { card, .. } => Some(card),
                 _ => None,
             })
             .collect()

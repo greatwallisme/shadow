@@ -17,16 +17,21 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
 
 ## 已定决策
 
-- 逐块行数缓存：`TimelineBlock` 的每个变体持有自己的行数缓存
+- 逐块行数缓存：`TimelineBlock` 的每个变体（含 Tool 卡）持有自己的行数缓存
   （`Cell<Option<(u16 width, usize rows)>>`）；块内容不变且宽度不变时，
   高度求和路径零重新 wrap。缓存键为宽度（resize 全体失效属正确语义）。
+  Tool 卡行族依赖 expanded/result/notices 状态，这些 mutation 站点同样失效
+  对应卡（185 修订：评审发现 Tool 臂无缓存使 tool 重会话残留 O(历史) wrap）。
   验证场景：缓存命中时求和零重算 / 宽度变化使全部块缓存失效。
 - 块级缓存的失效遵循 071 同源清单：`flush_text` 尾块、`apply_reasoning_delta`
   尾块、tool card 结果/展开/通知附加、bash exec 追加等 mutation 站点各自失效
-  对应块（结构守卫 `test_block_cache_invalidated_on_all_mutation_sites` 表驱动钉住）。
+  对应块（结构守卫 `test_block_cache_invalidated_on_all_mutation_sites` 表驱动钉住，
+  断言各站点真实调用 `height.invalidate()`（单块失效），非仅全局失效）。
 - 视口切片构建：`content_lines` 逐块累积高度，从底部（follow 钉底）或 scroll
   锚定，只对与视口相交的块调用既有行构建；视口上方块零构建零 wrap
-  （`test_viewport_slice_builds_only_visible_blocks` 探针计数断言）。
+  （`test_viewport_slice_builds_only_visible_blocks` 探针计数断言，探针构建范围
+  与生产 `viewport_lines` 一致：从跨界块走到视口底，非仅首个相交块）。
+  总行数求和走 `wrapped_height` 记忆值，不逐块重走（同帧同值不二算）。
 - measure 与 render 共享一次构建：`measured_content_height` 只读块级缓存求和，
   `content_paragraph` 是每帧唯一的行构建点
   （`test_measure_uses_block_cache_not_full_build` 结构守卫）。
@@ -93,7 +98,8 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
   假设 某 Model 的全部块在宽度 100 下缓存了行数
   当 宽度变为 80（resize）
   那么 每个块的行数缓存失效并按新宽度重算
-  并且 重算后的高度与直接在宽度 80 下全量求值的结果相等
+  并且 重算后的高度与一个全新的、从未缓存过的 Model 在宽度 80 下
+    全量求值的结果相等（逐块行数逐一相等，非仅总和不小于）
 
 ### Rule: viewport-slice — 视口切片构建
 场景: 视口切片只构建相交块
@@ -126,6 +132,14 @@ wrap/克隆（perf 实证：grapheme 迭代 28.7% + WordWrapper ~16% + malloc/fr
     层级: 集成
     替身: mock SSE 网关（burst_gateway 同型）
   假设 200 块历史的会话在 mock 网关以 ~300 deltas/s 流式
-  当 采样一段流式窗口的 /proc CPU 时间
+  当 采样一段流式窗口的 /proc/<pid>/stat utime+stime 时钟节拍
+    （字段序按 proc(5)：消费 state/ppid 后第 9/10 个字段为 utime/stime；
+    度量必须是 CPU 节拍，不得混入缺页计数）
   那么 单核占用低于基线数字的一半（基线与修复后数字写入测试注释：
   修复前 ~9.5%（12s 窗口），修复后目标 <5%）
+  并且 阈值按构建 profile 分档（release 基线标定；dev 构建放宽档位或
+    标注 release-only，避免 dev 假失败）
+  并且 网关帧序为发送序（head → deltas → tail → usage → finish，
+    finish 最后到达作为被断言的不变量，防 Vec::pop 倒放回归）
+  并且 测试使用的临时项目目录随测试结束清理（RAII guard，
+    不以裸 PID 键残留会话数据）
