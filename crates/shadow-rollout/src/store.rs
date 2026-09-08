@@ -337,6 +337,26 @@ impl SessionStore {
         // untouched; the single-event `append` path passes through
         // unchanged (prompt / terminal events are never deltas).
         //
+        // The summary-persistence predicate (contract 187, 187-F1/F2/F3
+        // review fix): the subagent payload stream (origin-bearing deltas,
+        // tool calls/results, per-child usage frames) stays live-only, so
+        // the exclusion is enforced AT the write boundary instead of at
+        // each caller's push site — the four entry modes cannot drift into
+        // different disk faces, and the live flusher can push every
+        // received event (a filtered push used to strand its cursor on a
+        // never-pushed seq, breaking the contiguous prefix for the rest of
+        // the turn). `Error` events persist even when child-attributed: a
+        // delegation failure is part of the operator-visible transcript.
+        let summary: Vec<Event> = events
+            .iter()
+            .filter(|event| event.kind.persists_mid_turn(event.origin.as_ref()))
+            .cloned()
+            .collect();
+        if summary.is_empty() {
+            return Ok(());
+        }
+        let events: &[Event] = &summary;
+        //
         // The projection is version-aware (contract 155 review fix): the
         // whole-block kinds are v6 vocabulary, so a batch destined for an
         // older-header file (resume-and-append on a pre-v6 session) is
@@ -1103,7 +1123,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use chrono::Utc;
-    use shadow_protocol::{Event, EventKind, SessionHeader};
+    use shadow_protocol::{Event, EventKind, EventOrigin, SessionHeader, ToolResultRef};
 
     use super::{ExportFormat, SessionStore, count_events, redact_value};
 
@@ -2400,6 +2420,236 @@ mod tests {
         assert!(
             body.contains("consolidate_deltas"),
             "append_batch must run the persistence projection"
+        );
+        // Structural guard (contract 187 summary persistence, 187-F1/F2/F3
+        // review fix): the same body runs the protocol predicate on every
+        // event — the exclusion lives at the write boundary, not at each
+        // caller's push site, so the entry modes cannot drift.
+        assert!(
+            body.contains("persists_mid_turn"),
+            "append_batch must enforce the summary-persistence predicate"
+        );
+    }
+
+    #[test]
+    fn test_append_batch_drops_subagent_payload_keeps_records() {
+        // Contract 187 summary persistence at the write boundary (187-F2):
+        // a subagent's payload stream (origin-bearing deltas, tool calls
+        // and results, its turn usage) never reaches the session file,
+        // while its lifecycle / usage / failure records land verbatim —
+        // whichever entry mode drove the turn.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        let child = |kind: EventKind| Event {
+            seq: 0,
+            ts: Utc::now(),
+            turn_id: "sub-1".to_owned(),
+            kind,
+            origin: Some(origin.clone()),
+        };
+        let parent = |kind: EventKind| Event {
+            seq: 0,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind,
+            origin: None,
+        };
+        let batch = vec![
+            parent(EventKind::UserPrompt {
+                text: "delegate".to_owned(),
+                images: Vec::new(),
+            }),
+            child(EventKind::SubagentStart {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+            }),
+            child(EventKind::TextDelta {
+                index: 0,
+                text: "child answer".to_owned(),
+            }),
+            child(EventKind::ReasoningDelta {
+                text: "child thought".to_owned(),
+            }),
+            child(EventKind::ToolCall {
+                call_id: "c1".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }),
+            child(EventKind::ToolResult {
+                call_id: "c1".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                reference: ToolResultRef::Inline("contents".to_owned()),
+                budget_kind: None,
+            }),
+            child(EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+            }),
+            child(EventKind::SubagentUsage {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+                rounds: 1,
+                duration_ms: 10,
+            }),
+            child(EventKind::SubagentStop {
+                subagent_id: "sub-1".to_owned(),
+                ok: true,
+            }),
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        let kinds: Vec<&str> = loaded
+            .events
+            .iter()
+            .map(|event| event.kind.type_name())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user_prompt",
+                "subagent_start",
+                "subagent_usage",
+                "subagent_stop"
+            ],
+            "payload lines never land; records do: {kinds:?}"
+        );
+        let raw = std::fs::read_to_string(store.sessions_dir().join(format!("{id}.jsonl")))
+            .expect("file reads");
+        assert!(
+            !raw.contains("child answer") && !raw.contains("child thought"),
+            "no child payload text on disk: {raw}"
+        );
+        assert!(
+            !raw.contains("a.rs") && !raw.contains("contents"),
+            "no child tool traffic on disk: {raw}"
+        );
+    }
+
+    #[test]
+    fn test_append_batch_payload_only_batch_is_noop() {
+        // A batch of ONLY live-only child payload events lands nothing —
+        // and a following parent batch still renumbers from the file's
+        // true count (the early return must not corrupt the count cache).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        let payload: Vec<Event> = (0..4)
+            .map(|index| Event {
+                seq: index + 1,
+                ts: Utc::now(),
+                turn_id: "sub-1".to_owned(),
+                kind: EventKind::TextDelta {
+                    index: u32::try_from(index).unwrap_or(0),
+                    text: "x".repeat(index as usize + 1),
+                },
+                origin: Some(origin.clone()),
+            })
+            .collect();
+        store
+            .append_batch(&id, &payload)
+            .expect("payload-only batch is accepted and lands nothing");
+        let raw = std::fs::read_to_string(store.sessions_dir().join(format!("{id}.jsonl")))
+            .expect("file reads");
+        assert_eq!(
+            raw.lines().count(),
+            1,
+            "only the header line is present: {raw}"
+        );
+        // The next batch renumbers from the count the early return left.
+        store
+            .append_batch(
+                &id,
+                &[Event {
+                    seq: 0,
+                    ts: Utc::now(),
+                    turn_id: "turn-1".to_owned(),
+                    kind: EventKind::UserPrompt {
+                        text: "next".to_owned(),
+                        images: Vec::new(),
+                    },
+                    origin: None,
+                }],
+            )
+            .expect("parent batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(
+            loaded
+                .events
+                .iter()
+                .map(|event| (event.seq, event.kind.type_name()))
+                .collect::<Vec<_>>(),
+            vec![(1, "user_prompt")],
+            "the parent line renumbers to 1 after the no-op"
+        );
+    }
+
+    #[test]
+    fn test_append_batch_child_error_persists() {
+        // A child-attributed Error record persists (the delegation failure
+        // is part of the operator-visible transcript) even though the rest
+        // of the child's payload stream does not (contract 188's aborted-
+        // child record set relies on this face).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = vec![
+            Event {
+                seq: 1,
+                ts: Utc::now(),
+                turn_id: "sub-1".to_owned(),
+                kind: EventKind::SubagentStart {
+                    subagent_id: "sub-1".to_owned(),
+                    agent_name: "worker".to_owned(),
+                },
+                origin: Some(EventOrigin {
+                    subagent_id: "sub-1".to_owned(),
+                    agent_name: "worker".to_owned(),
+                    depth: 1,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts: Utc::now(),
+                turn_id: "sub-1".to_owned(),
+                kind: EventKind::Error {
+                    kind: "cancelled".to_owned(),
+                    message: "interrupted".to_owned(),
+                },
+                origin: Some(EventOrigin {
+                    subagent_id: "sub-1".to_owned(),
+                    agent_name: "worker".to_owned(),
+                    depth: 1,
+                }),
+            },
+        ];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let kinds: Vec<String> = store
+            .resume(&id)
+            .expect("resumes")
+            .events
+            .iter()
+            .map(|event| event.kind.type_name().to_owned())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["subagent_start", "error"],
+            "the child error record lands beside the start: {kinds:?}"
         );
     }
 

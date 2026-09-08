@@ -623,6 +623,30 @@ impl EventKind {
                 | Self::SubagentCacheGuard { .. }
         )
     }
+
+    /// Whether an event bearing `origin` belongs in the session JSONL
+    /// (contract 187 summary persistence): a subagent's payload stream
+    /// (its text/reasoning deltas, tool calls and results) stays live-only
+    /// — TUI progress without disk noise — while every subagent lifecycle
+    /// and usage record persists, and every parent event (`None` origin)
+    /// persists unconditionally. The session-vocabulary single source next
+    /// to [`Self::min_session_version`] / [`Self::is_audit_event`] /
+    /// [`Self::type_name`]: every entry mode's persistence path (interactive
+    /// live flusher, run, rpc, serve) funnels through
+    /// `SessionStore::append_batch`, which is the one enforcement point, so
+    /// the four transports cannot drift into different disk faces.
+    #[must_use]
+    pub fn persists_mid_turn(&self, origin: Option<&EventOrigin>) -> bool {
+        origin.is_none()
+            || matches!(
+                self,
+                Self::SubagentStart { .. }
+                    | Self::SubagentStop { .. }
+                    | Self::SubagentUsage { .. }
+                    | Self::SubagentCacheGuard { .. }
+                    | Self::Error { .. }
+            )
+    }
 }
 
 /// One uploaded image payload of an [`EventKind::UserPrompt`] (contract 181).
@@ -1861,6 +1885,148 @@ mod tests {
         assert_eq!(guard.min_session_version(), 11);
         assert!(guard.is_audit_event());
         assert_eq!(guard.type_name(), "subagent_cache_guard");
+    }
+
+    #[test]
+    fn test_persists_mid_turn_parent_events_unconditional() {
+        // The contract-187 summary-persistence predicate (single source next
+        // to is_audit_event / min_session_version): every parent event
+        // (`None` origin) persists unconditionally.
+        let parent_kinds = [
+            EventKind::TurnStarted {
+                model: "m".to_owned(),
+                provider: "p".to_owned(),
+            },
+            EventKind::TextDelta {
+                index: 0,
+                text: "x".to_owned(),
+            },
+            EventKind::ReasoningDelta {
+                text: "y".to_owned(),
+            },
+            EventKind::ToolCall {
+                call_id: "c".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+            EventKind::ToolResult {
+                call_id: "c".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                reference: ToolResultRef::Inline("ok".to_owned()),
+                budget_kind: None,
+            },
+            EventKind::UserPrompt {
+                text: "q".to_owned(),
+                images: Vec::new(),
+            },
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+            EventKind::TurnCompleted {
+                usage: None,
+                failure: None,
+            },
+        ];
+        for kind in &parent_kinds {
+            assert!(
+                kind.persists_mid_turn(None),
+                "a parent {:?} always persists",
+                kind.type_name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_persists_mid_turn_child_records_persist() {
+        // Origin-bearing subagent lifecycle / usage / failure records
+        // persist — the summary face the operator reads.
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        let persisted_child_kinds = [
+            EventKind::SubagentStart {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+            },
+            EventKind::SubagentStop {
+                subagent_id: "sub-1".to_owned(),
+                ok: true,
+            },
+            EventKind::SubagentUsage {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+                rounds: 1,
+                duration_ms: 0,
+            },
+            EventKind::SubagentCacheGuard {
+                agent_name: "worker".to_owned(),
+                previous: 0,
+                current: 1,
+            },
+            EventKind::Error {
+                kind: "provider".to_owned(),
+                message: "boom".to_owned(),
+            },
+        ];
+        for kind in &persisted_child_kinds {
+            assert!(
+                kind.persists_mid_turn(Some(&origin)),
+                "a child {:?} record persists",
+                kind.type_name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_persists_mid_turn_child_payload_live_only() {
+        // The origin-bearing payload stream (deltas, tool calls/results,
+        // the child's own usage frames) stays live-only.
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        let live_only_child_kinds = [
+            EventKind::TextDelta {
+                index: 0,
+                text: "x".to_owned(),
+            },
+            EventKind::ReasoningDelta {
+                text: "y".to_owned(),
+            },
+            EventKind::ToolCall {
+                call_id: "c".to_owned(),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+            EventKind::ToolResult {
+                call_id: "c".to_owned(),
+                ok: true,
+                tool_name: Some("read".to_owned()),
+                reference: ToolResultRef::Inline("ok".to_owned()),
+                budget_kind: None,
+            },
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 0,
+                prompt_cache_miss_tokens: 0,
+                completion_tokens: 0,
+            },
+        ];
+        for kind in &live_only_child_kinds {
+            assert!(
+                !kind.persists_mid_turn(Some(&origin)),
+                "a child {:?} payload stays live-only",
+                kind.type_name()
+            );
+        }
     }
 
     #[test]

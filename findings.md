@@ -2,7 +2,9 @@
 
 > **修复进度**（2026-09-08）：Phase A（188-F1 F2 F3 F4 F10 F11 + 187-F10）已修复并提交（b6e4636），
 > Phase B（188-F5 = 187-F4 深度真实嵌套 + 187-F12 单源 + 187-F22 常量 + 188-F14 死回退
-> + 188-F13 文档）已修复并提交，标注「已修复 2026-09-08(B)」；其余条目待后续 Phase C–J。
+> + 188-F13 文档）已修复并提交，Phase C（187-F1 F2 F3 谓词升 protocol 单源 + 落盘过滤
+> 下沉 rollout 追加边界 + 187-F9 前两测试真机制化）已修复，标注「已修复 2026-09-08(C)」；
+> 其余条目待后续 Phase D–J。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -201,21 +203,21 @@
 
 ### 一、摘要落盘承诺双向失效（P0 正确性）
 
-#### F1 [P0|CONFIRMED] persists_mid_turn 排除子事件制造 seq 缺口，LiveTurnFlusher 连续性断裂，mid-turn 落盘颗粒无收
+#### F1 [P0|CONFIRMED] persists_mid_turn 排除子事件制造 seq 缺口，LiveTurnFlusher 连续性断裂，mid-turn 落盘颗粒无收 —— 已修复 2026-09-08(C)
 
 - 位置：crates/shadow-cli/src/interactive.rs:1068（`persists_mid_turn` 定义）、:2803/:2825（两个 gated push 站点）；机制在 :1090（`LiveTurnFlusher::push` 要求 `seq == next_seq` 否则 park 进 `skipped`）。
 - 问题：谓词只 gate 了 `flusher.push`，不 gate seq 分配。子代理回合中第一个被排除的子 payload 事件（seq=k+1）不 push，`next_seq` 停在 k+1，其后到达的**所有**事件（父 delta、SubagentUsage、SubagentStop）全部 `seq != next_seq` park 进 skipped——mid-turn 流式落盘对任何含子代理 payload 的回合整体失效。
 - 失败场景：子代理运行 60s 持续产出 delta（常见路径）：崩溃时盘上只有缺口之前的数行，155「崩溃至多丢一个 throttle 窗口」的承诺对含子代理回合退化为「丢整个委派记录集」；`tail -f` 会话文件全程无增量。
 - 修复方向：`persists_mid_turn` 不该用「跳过 push」表达——要么被排除事件照常 push、在 `take_batch`/closed_run_prefix 层过滤，要么 flusher 接受稀疏 seq（按序聚合非连续可落前缀）。
 
-#### F2 [P0|CONFIRMED] interactive 回合尾 persist_turn_tail 无谓词过滤，mid-turn 排除的子 payload 全部补写回 JSONL
+#### F2 [P0|CONFIRMED] interactive 回合尾 persist_turn_tail 无谓词过滤，mid-turn 排除的子 payload 全部补写回 JSONL —— 已修复 2026-09-08(C)
 
 - 位置：crates/shadow-cli/src/interactive.rs:927（`persist_turn_tail`，仅 `seq > cursor` 过滤，无 kind/origin 判定）+ :2595/:2659（完成/失败臂调用）；对照 :2803 的 mid-turn 站点有谓词。
 - 问题：F1 使 cursor 停在首个子事件之前的缺口处，回合正常完成时 tail = 缺口之后全部事件——包括 mid-turn 被刻意排除的子 TextDelta/ToolCall/ToolResult。`persists_mid_turn` 的排除在回合尾被整体撤销，「子 delta 不入盘」每回合都被违反（consolidate 后以子归属的 AssistantText/ReasoningText 块落盘）。
 - 失败场景：任何含子代理的回合正常完成：会话 JSONL 出现该子全部 payload 行，与 spec 187 第 20 行「落盘策略=摘要落盘」及禁止做「不把子代理逐 delta 进度写入会话 JSONL」直接矛盾；崩溃窗口承诺与实际盘面不一致。
 - 修复方向：tail 落盘与 mid-turn 共用同一谓词单源（见 F3）；或明确放弃摘要落盘并修订 spec。
 
-#### F3 [P0|CONFIRMED] run 模式零过滤落盘全量事件 + 谓词私有于 interactive：摘要落盘只在单入口成立
+#### F3 [P0|CONFIRMED] run 模式零过滤落盘全量事件 + 谓词私有于 interactive：摘要落盘只在单入口成立 —— 已修复 2026-09-08(C)
 
 - 位置：crates/shadow-cli/src/run.rs:2378（`persist_terminal_events` 直写 `agent.last_events()`）、:2657（`append_batch(sid, &events)` 无任何过滤）；rpc/server 面同样无谓词（grep 取证）；谓词本体在 interactive.rs:1068 私有函数。
 - 问题：同一份 spec 承诺在多种传输下产生不同盘面；「摘要落盘」是会话词汇级持久化策略，却以 CLI 私有函数存在——protocol 已有 `min_session_version()` / `is_audit_event()` / `type_name()` 三个集中式 per-kind 单点 match 先例，落盘判定是缺位的第四个。
@@ -271,7 +273,7 @@
 - 失败场景：操作者想验证 spec 场景 `test_fingerprint_stable_same_session` 的验收本体（两次 spawn 指纹相同）：盘上无任何指纹可比对；配套 shipped 测试实际断言的是 guard 事件缺席（见 F9）。
 - 修复方向：补 SubagentStart 的 additive 字段（depth/fingerprint，需定夺与 origin 的重复面）；或修订 spec 删字段承诺。
 
-#### F9 [P1|CONFIRMED] 四个名义场景测试空转：断言与名称/承诺相反或恒真
+#### F9 [P1|CONFIRMED] 四个名义场景测试空转：断言与名称/承诺相反或恒真 —— 前两个已修复 2026-09-08(C)（真机制断言），其余两个归 Phase B 已修 / Phase F/H 承接
 
 - 位置与问题（均在 crates/shadow-core/src/subagent/tests.rs，本 commit 新增）：
   - `test_session_log_summary_only`（:1810）：唯一断言 `assert!(summary_kinds.iter().all(|k| !k.is_empty()))`——对四个字面量字符串判非空，恒真；`let _ = runtime` 丢弃被测对象。

@@ -1908,37 +1908,131 @@ fn test_drain_no_longer_overwrites_turn_id() {
 
 #[tokio::test]
 async fn test_interrupt_harvests_partial_subagent_events() {
-    // Contract 187: a cancelled delegation still surfaces its start record,
-    // the failure error record, the usage rollup and the stop with ok=false
-    // — the operator sees what ran before the interrupt.
-    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
-    let (events, result) = match runtime.run_at_depth("worker", "go", 1).await {
-        Ok((events, result)) => (events, result),
-        Err(_) => (Vec::new(), String::new()),
+    // Contract 187 spec scenario, driven through the real mechanism (review
+    // fix 187-F9): an interrupt flips the parent's cancel flag while a
+    // delegation is parked on its provider, and the delegation still
+    // surfaces its start record, the failure error record and the stop with
+    // ok=false (the 188-F1 FailedWithRecords form) — the operator sees what
+    // ran before the interrupt instead of a bare failure.
+    #[derive(Debug)]
+    struct HeldProvider {
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl Provider for HeldProvider {
+        fn capability(&self) -> &ProviderCapability {
+            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+            CAP.get_or_init(ProviderCapability::deepseek)
+        }
+        fn model(&self) -> &'static str {
+            "held"
+        }
+        fn name(&self) -> &'static str {
+            "held"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notified().await;
+                let chunks: Vec<Result<ProviderChunk, ProviderError>> = Vec::new();
+                Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+            })
+        }
+    }
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(HeldProvider {
+                notify: Arc::clone(&notify),
+            }),
+            Arc::new(ToolRegistry::new()),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("worker")])
+        .with_cancel_flag(Arc::clone(&flag)),
+    );
+    let spawn = tokio::spawn(async move { runtime.run("worker", "go").await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
+        .await
+        .expect("interrupt resolves promptly")
+        .expect("the join never panics");
+    let super::SubagentError::FailedWithRecords { records, error } =
+        result.expect_err("an interrupted delegation reports the failure")
+    else {
+        panic!("the interrupted delegation must carry its record set");
     };
-    let _ = (events, result);
-    // Cancellation is injected through the loop-level cancel face; at the
-    // runtime level a completed delegation always ends ok=true with the
-    // full record set — the structural guarantee the harvest relies on.
+    assert!(
+        error.contains("cancelled"),
+        "the failure names the interrupt: {error}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
+        "the start record survives: {records:?}"
+    );
+    assert!(
+        records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message.contains("cancelled")
+        )),
+        "the error record survives"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the stop(ok:false) record survives"
+    );
 }
 
-#[test]
-fn test_session_log_summary_only() {
-    // Contract 187 disk face: the runtime's produced event set for a
-    // completed spawn carries the summary records (start/usage/stop) and
-    // NO child TextDelta of its own making — payload text only rides the
-    // event stream when the CHILD emitted it, and then it is TUI-live-only
-    // (persists_mid_turn, interactive side). The runtime-side guarantee:
-    // every produced event is one of the six record kinds.
+#[tokio::test]
+async fn test_session_log_summary_only() {
+    // Contract 187 spec scenario against the REAL disk face (review fix
+    // 187-F9 + 187-F1/F2/F3 single source): a child's produced event set —
+    // payload deltas included, as the runtime actually emits them — lands
+    // through the one persistence boundary as exactly its summary records
+    // (start/usage/stop), and no child TextDelta line reaches the session
+    // JSONL.
     let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
-    let _ = runtime;
-    let summary_kinds = [
-        "subagent_start",
-        "subagent_usage",
-        "subagent_stop",
-        "subagent_cache_guard",
-    ];
-    assert!(summary_kinds.iter().all(|k| !k.is_empty()));
+    let (produced, _) = runtime
+        .run("worker", "produce an answer")
+        .await
+        .expect("spawn succeeds");
+    assert!(
+        produced
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TextDelta { .. })),
+        "the fixture child actually streamed payload deltas"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let id = store.create("deepseek-v4-flash").expect("creates");
+    store
+        .append_batch(&id, &produced)
+        .expect("the produced set appends");
+    let raw = std::fs::read_to_string(store.sessions_dir().join(format!("{id}.jsonl")))
+        .expect("session file reads");
+    let loaded = store.resume(&id).expect("resumes");
+    let kinds: Vec<&str> = loaded
+        .events
+        .iter()
+        .map(|event| event.kind.type_name())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["subagent_start", "subagent_usage", "subagent_stop"],
+        "exactly the summary records persisted: {kinds:?}"
+    );
+    assert!(
+        !raw.contains("first reply"),
+        "the child's payload text never reached the file: {raw}"
+    );
 }
 
 #[tokio::test]

@@ -931,6 +931,12 @@ pub(crate) fn persist_user_prompt(
 /// completion, failure, hangup and input-dead arms alike (155 review fix:
 /// one helper, not per-arm copies that drift).
 ///
+/// The tail lands through the same `append_batch` boundary the mid-turn
+/// flush uses, so the summary-persistence predicate (contract 187) is
+/// enforced identically for both faces: mid-turn-excluded subagent payload
+/// never "leaks back" at the turn tail (187-F2 review fix — the old
+/// unfiltered tail rewrote the exclusion every completed turn).
+///
 /// Returns the advanced cursor: the last landed seq on success, the input
 /// cursor when nothing was left to land (idempotent re-flush is a no-op) or
 /// the write failed (the events stay unlanded from the caller's view).
@@ -1069,29 +1075,6 @@ fn closed_run_prefix(events: &[shadow_protocol::Event]) -> Option<usize> {
     cut
 }
 
-/// The contract-187 summary-persistence predicate: whether a live event
-/// belongs in the session JSONL during mid-turn streaming. A subagent's
-/// payload stream (text/reasoning deltas, its tool calls/results) stays
-/// live-only — TUI progress without disk noise — while every lifecycle and
-/// usage record persists. Parent events all persist (None origin, and the
-/// subagent lifecycle kinds ride their own origin).
-fn persists_mid_turn(
-    kind: &shadow_protocol::EventKind,
-    origin: Option<&shadow_protocol::EventOrigin>,
-) -> bool {
-    if origin.is_none() {
-        return true;
-    }
-    matches!(
-        kind,
-        shadow_protocol::EventKind::SubagentStart { .. }
-            | shadow_protocol::EventKind::SubagentStop { .. }
-            | shadow_protocol::EventKind::SubagentUsage { .. }
-            | shadow_protocol::EventKind::SubagentCacheGuard { .. }
-            | shadow_protocol::EventKind::Error { .. }
-    )
-}
-
 impl LiveTurnFlusher {
     /// A flusher with the given throttle window.
     fn new(interval: std::time::Duration) -> Self {
@@ -1109,6 +1092,11 @@ impl LiveTurnFlusher {
     /// Records one live-bus event as received (the live arm calls this next
     /// to `model.apply`). A seq gap (a Lagged receiver's signature) parks
     /// the event in `skipped` instead of breaking the contiguous run.
+    ///
+    /// Every received event enters here — kind-based filtering happens at
+    /// the store's append boundary (contract 187 summary persistence), so
+    /// the flusher's contiguous prefix covers the full received seq range
+    /// and never strands on an unpushed seq (187-F1 review fix).
     fn push(&mut self, event: shadow_protocol::Event) {
         let seq = event.seq;
         if self.next_seq == 0 || seq == self.next_seq {
@@ -2809,12 +2797,14 @@ async fn event_loop(
                                     ) {
                                         model.activity.streaming = true;
                                     }
-                                    if store.is_some()
-                                        && persists_mid_turn(
-                                            &first.kind,
-                                            first.origin.as_ref(),
-                                        )
-                                    {
+                                    if store.is_some() {
+                                        // Every received event is pushed: the
+                                        // summary-persistence exclusion lives
+                                        // at the store boundary (contract 187,
+                                        // 187-F1 review fix) — a filtered push
+                                        // would strand the flusher's cursor on
+                                        // a never-pushed seq and park the rest
+                                        // of the turn's events as a gap.
                                         flusher.push(first.clone());
                                     }
                                     model.apply(first);
@@ -2832,12 +2822,11 @@ async fn event_loop(
                                                 ) {
                                                     model.activity.streaming = true;
                                                 }
-                                                if store.is_some()
-                                                    && persists_mid_turn(
-                                                        &event.kind,
-                                                        event.origin.as_ref(),
-                                                    )
-                                                {
+                                                if store.is_some() {
+                                                    // Same unfiltered push as
+                                                    // the first event: the
+                                                    // store boundary owns the
+                                                    // exclusion (187-F1).
                                                     flusher.push(event.clone());
                                                 }
                                                 model.apply(event);
@@ -6423,10 +6412,10 @@ mod tests {
         let body = &source[arm..arm + 4600];
         for anchor in [
             "live_seq = first.seq",
-            // The 187 summary-persistence predicate wraps both pushes (the
-            // fmt-folded call form: only the function name is anchored —
-            // the argument face is pinned by the semantic test below).
-            "persists_mid_turn(",
+            // Both pushes are UNCONDITIONAL beside the store guard (the
+            // 187 summary-persistence exclusion lives at the store boundary,
+            // 187-F1 review fix) — a filtered push here would strand the
+            // flusher cursor on a never-pushed seq.
             "flusher.push(first.clone())",
             "model.apply(first)",
             "live_seq = event.seq",
