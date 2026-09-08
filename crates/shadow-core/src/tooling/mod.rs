@@ -2132,9 +2132,15 @@ impl Tool for TaskTool {
         DEF.get_or_init(|| {
             def(
                 "task",
-                "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent.",
+                "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent. Multiple task calls in one batch run concurrently (bounded by the subagent concurrency gate).",
                 serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." } }, "required": ["prompt"] }),
-                false,
+                // Contract 188: the task tool joins the orchestrator's
+                // parallel segments. Sibling isolation and the result
+                // backfill order are the orchestrator's own guarantees
+                // (original_order slots), so a concurrent child cannot
+                // disturb the parent conversation; the child-loop layer is
+                // bounded separately by the subagent concurrency gate.
+                true,
                 false,
             )
         })
@@ -2161,8 +2167,28 @@ impl Tool for TaskTool {
                 .subagent
                 .as_ref()
                 .ok_or(ToolError::SubagentUnavailable)?;
-            let result = runner.run(payload.as_deref().unwrap_or(prompt)).await?;
-            Ok(ToolOutput::ok(result))
+            let spawn = runner.run(payload.as_deref().unwrap_or(prompt));
+            // Interrupt face (contract 188): when the parent's cancel flag
+            // is present, a spawn raced against it — the winner is
+            // whichever lands first. Without the flag (headless), the
+            // historical shape: the spawn runs to completion.
+            let result = if let Some(flag) = ctx.cancel.get() {
+                let cancelled = async {
+                    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::select! {
+                    result = spawn => result,
+                    () = cancelled => Err(ToolError::Execution {
+                        tool: "task".to_owned(),
+                        message: "cancelled".to_owned(),
+                    }),
+                }
+            } else {
+                spawn.await
+            };
+            result.map(ToolOutput::ok)
         })
     }
 }

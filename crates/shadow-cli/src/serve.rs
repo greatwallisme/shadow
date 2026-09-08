@@ -163,19 +163,23 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         provider.capability().context_window,
         config.as_ref(),
     )?;
+    // Contract 188: the subagent gate/depth resolve with the same
+    // fail-startup discipline as every other limit — a mistyped key never
+    // silently falls back.
+    let agents = shadow_config::resolve_agent_settings(config.as_ref())?;
     let boundary = crate::run::child_boundary_from(&limits);
     // The bare wired loop (the SAME core assembly point `run` /
     // interactive drive): layers are applied to it directly below, then the
     // SDK harness adopts it (`from_assembled` runs no prompt assembly of its
     // own, so the embedder's layers survive verbatim — F1 review fix).
-    let (mut agent, wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            &Arc::new(context),
-            boundary,
-            custom_specs,
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        &Arc::new(context),
+        boundary,
+        custom_specs,
+        agents,
+    );
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).

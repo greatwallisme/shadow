@@ -2512,14 +2512,21 @@ pub async fn run(
         Ok(limits) => limits,
         Err(e) => return fail(json, &e, 2),
     };
-    let (mut agent, wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
-            Arc::clone(&provider),
-            registry,
-            &Arc::new(context),
-            child_boundary_from(&limits),
-            custom_specs,
-        );
+    // Contract 188: the subagent gate/depth resolve with the same
+    // fail-startup discipline as every other limit — a mistyped key never
+    // silently falls back.
+    let agents = match shadow_config::resolve_agent_settings(config.as_ref()) {
+        Ok(agents) => agents,
+        Err(e) => return fail(json, &e, 2),
+    };
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
+        Arc::clone(&provider),
+        registry,
+        &Arc::new(context),
+        child_boundary_from(&limits),
+        custom_specs,
+        agents,
+    );
     agent = apply_session_limits(agent, &limits);
     // Contract 163: resolve the hook section and enable the channel on the
     // shared assembly (a misconfigured hook fails the startup here, the
@@ -4092,6 +4099,67 @@ mod tests {
             )
             .expect("limits resolve");
             assert_eq!(limits.turn_timeout, expected, "wiring for: {raw}");
+        }
+    }
+
+    #[test]
+    fn test_agent_settings_resolve_wiring() {
+        // Contract 188: `[agents] subagent_concurrency` / `[agents]
+        // max_depth` resolve through the single `resolve_agent_settings`
+        // pass — absent keys keep the defaults (4 / 2), a positive value
+        // overrides, and a non-positive or non-integer value fails startup
+        // (a mistyped gate never silently falls back).
+        let none = shadow_config::resolve_agent_settings(None).expect("defaults resolve");
+        assert_eq!(
+            none.subagent_concurrency,
+            shadow_config::DEFAULT_SUBAGENT_CONCURRENCY
+        );
+        assert_eq!(none.max_depth, shadow_config::DEFAULT_MAX_DEPTH);
+        for (raw, concurrency, depth) in [
+            (
+                "",
+                shadow_config::DEFAULT_SUBAGENT_CONCURRENCY,
+                shadow_config::DEFAULT_MAX_DEPTH,
+            ),
+            (
+                "[agents]\nsubagent_concurrency = 2\n",
+                2,
+                shadow_config::DEFAULT_MAX_DEPTH,
+            ),
+            (
+                "[agents]\nmax_depth = 3\n",
+                shadow_config::DEFAULT_SUBAGENT_CONCURRENCY,
+                3,
+            ),
+        ] {
+            let global = toml::from_str::<toml::Table>(raw).expect("parses global");
+            let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_global(global)
+                .load()
+                .expect("config loads");
+            let settings =
+                shadow_config::resolve_agent_settings(Some(&config)).expect("settings resolve");
+            assert_eq!(
+                settings.subagent_concurrency, concurrency,
+                "gate for: {raw}"
+            );
+            assert_eq!(settings.max_depth, depth, "depth for: {raw}");
+        }
+        for raw in [
+            "[agents]\nsubagent_concurrency = 0\n",
+            "[agents]\nsubagent_concurrency = \"4\"\n",
+            "[agents]\nmax_depth = 0\n",
+            "[agents]\nmax_depth = -1\n",
+        ] {
+            let global = toml::from_str::<toml::Table>(raw).expect("parses global");
+            let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+                .with_global(global)
+                .load()
+                .expect("config loads");
+            assert!(
+                shadow_config::resolve_agent_settings(Some(&config)).is_err(),
+                "mistyped key must fail startup: {raw}"
+            );
         }
     }
 

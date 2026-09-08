@@ -110,7 +110,7 @@ impl AgentHarness {
         context: &Arc<ToolContext>,
         limits: shadow_config::SessionLimits,
     ) -> Self {
-        let (agent, context) = shadow_core::subagent::wire_runtime_capabilities_with_boundary(
+        let (agent, context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
             provider,
             registry,
             context,
@@ -119,6 +119,11 @@ impl AgentHarness {
                 max_output_tokens: limits.max_output_tokens,
                 turn_timeout: limits.turn_timeout,
             },
+            Vec::new(),
+            // The SDK harness builds with no config layers: the resolution
+            // is the infallible default path (defaults documented above).
+            shadow_config::resolve_agent_settings(None)
+                .expect("the None-config path is infallible by construction"),
         );
         // Parent-side parity with the CLI assembly (shadow-147): the same
         // application glue runs AFTER wiring so the resolved window reaches

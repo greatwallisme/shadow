@@ -84,6 +84,13 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "child_registry_at_depth",
         "shadow-187 depth-aware registry composition; the depth-1 `child_registry` wrapper is the current production caller",
     ),
+    // --- contract-188: the shim keeps the historic five-arg signature for
+    // embedders; production (CLI/SDK) wires through `wire_runtime_capabilities_tuned`
+    // / `cli_runtime_tuned`, which read `shadow.toml` agent settings.
+    (
+        "cli_runtime_with_boundary_and_specs",
+        "contract-188 embedder shim over cli_runtime_tuned; production entries call the tuned form with resolved AgentSettings",
+    ),
     // --- contract-186 revision: the declaration-write face is exported so
     // the integration tests drive the REAL toml-serializer (never a
     // parallel hand-built copy); production reaches it through `mcp add`.
@@ -793,7 +800,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        40,
+        41,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }
@@ -886,10 +893,12 @@ fn guard_runtime_capabilities_single_shared_point() {
     );
     // shadow-148: the real body lives in the _with_boundary variant (the
     // bare-name form is a delegating wrapper); contract 164 moved the body
-    // one link further, into the _with_boundary_and_specs variant — slice
-    // THAT for the wiring assertions.
+    // into the _with_boundary_and_specs variant; contract 188 moved it one
+    // link further, into the _tuned variant (agent settings + cancel flag
+    // ride the same construction path) — slice THAT for the wiring
+    // assertions.
     let helper = core
-        .split("pub fn wire_runtime_capabilities_with_boundary_and_specs")
+        .split("pub fn wire_runtime_capabilities_tuned")
         .nth(1)
         .unwrap_or("")
         .split("\n}\n")

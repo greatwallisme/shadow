@@ -1,51 +1,49 @@
-# Task Plan: Round 3 — shadow 启动速度优化（MCP 4.2s 阻塞首帧）
+# Task Plan: shadow subagent 可观测性调研 + 机制方案设计
 
 ## Goal
-用户反馈启动变慢难以接受。实测：完整配置（双 npx MCP）启动到可交互 4.7~4.8s，无 MCP 基线 0.49s
-——MCP 接线独占 88%。目标：对齐 codex 启动形态（TUI 先行、MCP 后台并化），启动到可交互
-显著下降（预期 <1s @ 双 npx 配置），且 MCP 工具迟到可用、行为零回归。
-
-## Current Phase
-Round 3 COMPLETE（186 实现全绿 + 实测复测达标，待提交）
+原三问（TUI 显示 / 日志可追溯 / 三家对比）已闭环。
+用户新指令升级：设计 subagent 机制方案，目标在**性能、稳定性、KV-cache 利用率、可观测**四维优于 CC/codex/pi；先方案与合约，后代码。
 
 ## Phases
 
-### Phase 1: 复现与根因取证（systematic-debugging Phase 1）— COMPLETE
-- [x] 实测矩阵：full 4.7~4.8s / clean 0.49s / resume 4.9s（MCP 不分冷热）
-- [x] 分解：MCP 串行接线 4.2s（88%）；非 MCP 路径 0.49s 健康（二进制 6ms+探测 100ms 有界）
-- [x] 根因三因子：串行 for-await / 接线在首帧前 / npx@latest 固有 2~3s（可波动 6.8s）
-- [x] codex 参考取证：join_all 并发+required/optional 分级+1s grace+目录缓存+TUI 先行
-- [x] findings.md 落盘
+### Phase 1: shadow 现状取证 — COMPLETE
+- [x] 合约 026 / subagent runtime / protocol 事件 / TUI 渲染 / rollout 落盘
 - **Status:** complete
 
-### Phase 2: 方案定夺（用户 AskUserQuestion）— COMPLETE
-- [x] 限流 4 固定（不加配置键）；CPU 疑虑经 8 核实测证实（97% vs 66% vs 41%）
-- [x] 仅 interactive 后台化；run/rpc/serve 保持 await 语义
-- [x] dormant/目录缓存不建（写入排除范围）
-- [x] npx @latest 文档建议采纳
+### Phase 2: 三家参考取证 — COMPLETE
+- [x] claude code（sidechain 文件/progress ephemeral 定性/后台优先）
+- [x] codex（双代 multi-agent/rollout-trace reducer/深度守卫）
+- [x] pi（无原生/子进程扩展/details 寄生通道）
 - **Status:** complete
 
-### Phase 3: 修复合约起草（新合约 186）— COMPLETE
-- [x] specs/shadow-186-m5-mcp-concurrent-startup.spec.md（15 场景 6 Rule）
-- [x] agent-spec lint Quality 100% 零 finding（exit 0）
+### Phase 3: 调研报告落盘 — COMPLETE
+- [x] /root/project/shadow/doc/subagent-observability-research.md（证据行号齐）
 - **Status:** complete
 
-### Phase 4: 实现 + 验证 — COMPLETE
-- [x] ToolRegistry RwLock 内建可变性（82 处调用面迁移，077/164 语义零变化）
-- [x] wiring 并发化：Semaphore(4) + handshake_all（声明序返回）+ register_wired 分段
-- [x] interactive 后台接线 + 事件循环 McpWiring 臂（注册/rebuild/notice 全在循环内）
-- [x] JoinHandle 双 poll panic 根治（select! 臂构造纪律）
-- [x] workspace 2063/0 + clippy 0 + fmt OK + lifecycle 186=15:15 零 skip + 五姊妹零 skip
-- [x] 实测：interactive 4.7~4.8s → 0.49~0.59s；resume 4.99s → 0.55s；MCP 迟到就绪实证
+### Phase 4: 方案设计（四维超越） — COMPLETE
+- [x] 三定夺收讫：①扇出纳入（187+188 双合约）②摘要落盘 ③并发4×深度2
+- [x] 用户纠正落地：CC 公开版=结构性深度 1（工具清单无 Task），设计文档已修正
+- [x] 设计文档 /root/project/shadow/doc/subagent-mechanism-design.md（D1-D10 机制清单）
+- [x] 合约 187 起草：lint 100% 零警告，22 场景 6 Rule
+- [x] 合约 188 起草：lint 100% 零警告（lint-ack 1 条有据豁免），16 场景 5 Rule
+- [x] 依赖边验证：148/113→187→188+143 全部生效（graph DOT 实证）
 - **Status:** complete
 
-## Key Facts
+### Phase 5: 呈报 — COMPLETE
+- [x] 对话一句话结论 + 文档绝对路径
+- **Status:** complete
+
+## Key Facts（本轮新增）
 | 事实 | 出处 |
 |------|------|
-| 串行接线点 wiring.rs:256 | wire_mcp_servers_with_reports for-await |
-| 接线在首帧前 | build_agent:338 → run_tui TerminalGuard |
-| npx@latest 单次 2.0~3.1s（波动 6.8s） | /tmp 实测 |
-| 用户 connect_timeout_secs=120 | shadow.toml:126/131 |
-| 迟到注册通道已有 | schema_memo+toolset_changed_rebuild（062） |
-| registry 无内建可变性 | Arc<ToolRegistry> + &mut register |
-| codex: join_all+grace+缓存 | tool_catalog.rs capture_binding_with_metadata |
+| 子事件 turn_id 被 drain 覆写为父回合 id → 归因靠位置 | agent/mod.rs:3024-3034 |
+| TUI apply() 不读 turn_id | render/mod.rs grep |
+| 默认 spec 不过滤 task → 无深度守卫 | subagent/mod.rs:250-256 |
+| 合约 187-189 编号空闲 | specs/ ls |
+| CC progress 禁入 JSONL 因链分叉事故 | sessionStoragePredicates.ts:16-28 |
+| codex begin/end transient、ItemCompleted 落盘 | rollout/policy.rs:126-182 |
+
+## Errors Encountered
+| Error | Attempt | Resolution |
+|-------|---------|------------|
+| subagent 事件「字段级归因」初判有误 | 1 | 细读 drain 代码纠正为「位置归因」，findings.md D 节 |

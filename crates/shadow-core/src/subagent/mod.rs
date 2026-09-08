@@ -70,6 +70,22 @@ pub struct SubagentSpec {
 /// this constant, never a literal.
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
 
+/// The default subagent-layer concurrency gate (contract 188): at most 4
+/// child loops run at once; the 5th concurrent spawn waits on the semaphore
+/// instead of failing. Aligned with pi's `MAX_CONCURRENCY = 4` and the
+/// contract-186 MCP handshake limiter's tier. Independent from the
+/// orchestrator's tool-layer `PARALLEL_LIMIT = 8`: 8 bounds concurrent tool
+/// executions per batch, 4 bounds concurrent child LOOPS (a task call holds
+/// one tool-layer slot while its semaphore slot bounds the loop itself).
+pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
+
+/// The minimum run budget left after a queue wait consumed the whole
+/// whole-turn boundary (contract 188): an exhausted budget still gets a
+/// bounded attempt so the timeout surfaces through the child loop's
+/// regular failure path (keeping the full lifecycle record set) instead of
+/// looping forever.
+const MIN_RUN_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
+
 impl SubagentSpec {
     /// A permissive default spec under `name`.
     #[must_use]
@@ -154,6 +170,23 @@ pub struct SubagentRuntime {
     /// The nesting-depth ceiling (contract 187): `DEFAULT_MAX_DEPTH` unless
     /// overridden.
     max_depth: u32,
+    /// The subagent-layer concurrency permit count (contract 188):
+    /// `DEFAULT_SUBAGENT_CONCURRENCY` unless overridden. Read once when the
+    /// semaphore materializes on the first spawn.
+    subagent_concurrency: usize,
+    /// The subagent-layer concurrency gate (contract 188): lazily built from
+    /// `subagent_concurrency` on first spawn so the builder stays
+    /// non-async. A `OnceLock` keeps the runtime `Send + Sync` and makes the
+    /// resolved permit count single-sourced: every spawn after the first
+    /// reuses the same semaphore, so a mid-session builder override could
+    /// only ever affect a runtime before its first delegation.
+    gate: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// The parent turn's cancel flag (contract 188 cancel propagation),
+    /// shared with the owning `AgentLoop` through the same slot the tool
+    /// layer reads (contract 153). `None` in headless tests — those runs
+    /// are then simply never interruptible, exactly like an un-gated
+    /// approval park.
+    cancel_flag: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     /// The session's per-agent-name prefix fingerprints (contract 187):
     /// `agent_name -> fingerprint`. A second spawn of the same name whose
     /// composed prefix hash differs from the recorded one emits the
@@ -179,6 +212,9 @@ impl SubagentRuntime {
             specs: Vec::new(),
             boundary: ChildBoundary::default(),
             max_depth: DEFAULT_MAX_DEPTH,
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
+            gate: std::sync::OnceLock::new(),
+            cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
@@ -203,6 +239,40 @@ impl SubagentRuntime {
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
         self.max_depth = max_depth;
         self
+    }
+
+    /// Overrides the subagent-layer concurrency gate (contract 188). Unset
+    /// keeps [`DEFAULT_SUBAGENT_CONCURRENCY`]. The semaphore materializes on
+    /// the FIRST spawn, so this override only takes effect before the first
+    /// delegation — the documented builder-order rule.
+    #[must_use]
+    pub fn with_subagent_concurrency(mut self, concurrency: usize) -> Self {
+        self.subagent_concurrency = concurrency;
+        self
+    }
+
+    /// Installs the parent turn's cancel flag (contract 188 cancel
+    /// propagation). The CLI assembly passes the loop's own flag (the same
+    /// `Arc` `AgentLoop` puts into the tool context); an unset flag leaves
+    /// spawns non-interruptible, matching the historical headless shape.
+    #[must_use]
+    pub fn with_cancel_flag(self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let _unused = self.cancel_flag.set(flag);
+        self
+    }
+
+    /// The parent turn's cancel flag, when one was installed.
+    fn cancel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel_flag.get().cloned()
+    }
+
+    /// The concurrency semaphore, materialized on first use (contract 188):
+    /// `subagent_concurrency` permits, one held per in-flight child loop.
+    fn gate(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(
+            self.gate
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(self.subagent_concurrency))),
+        )
     }
 
     /// Registers spawnable agent specs by name.
@@ -337,6 +407,87 @@ impl SubagentRuntime {
         let spec = self
             .spec(name)
             .ok_or_else(|| SubagentError::UnknownAgent(name.to_owned()))?;
+        // The subagent-layer gate (contract 188): acquire BEFORE the child
+        // identity is minted so a queued spawn holds no lifecycle records.
+        // Queue time counts toward the boundary's whole-turn timeout when
+        // one is set (the contract-186 concurrency-limiter decision in
+        // kind); whatever remains after admission bounds the run itself.
+        let wait_started = std::time::Instant::now();
+        let gate = self.gate();
+        let acquired = match self.boundary.turn_timeout {
+            Some(limit) => match tokio::time::timeout(limit, gate.acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    // The semaphore is never closed; this arm is a
+                    // programming-error backstop, surfaced as a failed
+                    // delegation instead of a panic.
+                    return Err(SubagentError::Failed(
+                        "subagent concurrency gate closed".to_owned(),
+                    ));
+                }
+                Err(_elapsed) => {
+                    return Err(SubagentError::Failed(
+                        "subagent queued past the turn timeout".to_owned(),
+                    ));
+                }
+            },
+            None => match gate.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return Err(SubagentError::Failed(
+                        "subagent concurrency gate closed".to_owned(),
+                    ));
+                }
+            },
+        };
+        // One budget: the run deadline is the boundary timeout MINUS the
+        // queue time already spent (saturating — a queue that consumed the
+        // whole budget leaves a minimal grace so the run still gets a
+        // bounded attempt rather than an instant timeout). The remainder
+        // arms the CHILD loop's own whole-turn timeout, so an expiry
+        // surfaces through the child's regular failure path and keeps the
+        // full lifecycle record set (start / error / usage / stop) — the
+        // shape the interrupt-harvest guarantee (contract 187) needs.
+        let effective = ChildBoundary {
+            turn_timeout: self.boundary.turn_timeout.map(|limit| {
+                limit
+                    .saturating_sub(wait_started.elapsed())
+                    .max(MIN_RUN_GRACE)
+            }),
+            ..self.boundary
+        };
+        // Cancel propagation (contract 188): the parent loop flips the
+        // shared flag on interrupt (contract 153's slot); the select turns
+        // the flip into a `Failed("cancelled")` that abandons the admitted
+        // phase in place. No flag (the headless default) means the spawn is
+        // simply never interruptible.
+        let cancelled = async {
+            if let Some(flag) = self.cancel_flag() {
+                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            outcome = self.run_gated(spec, prompt, depth, acquired, &effective) => outcome,
+            () = cancelled => Err(SubagentError::Failed("cancelled".to_owned())),
+        }
+    }
+
+    /// [`Self::run_at_depth`]'s admitted phase: the gate permit is already
+    /// held, cancellation and deadline races live in the caller. Drives the
+    /// child and emits the full lifecycle record set (start / guard / child
+    /// events / usage / stop).
+    async fn run_gated(
+        &self,
+        spec: &SubagentSpec,
+        prompt: &str,
+        depth: u32,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        boundary: &ChildBoundary,
+    ) -> Result<(Vec<Event>, String), SubagentError> {
         let subagent_id = uuid::Uuid::now_v7().to_string();
         let now = self.clock.now();
         // The prefix fingerprint (contract 187): the child's composed prefix
@@ -392,7 +543,7 @@ impl SubagentRuntime {
         }
         let started = now;
         let result = self
-            .run_child(spec, prompt, depth, origin.as_ref(), &mut events)
+            .run_child(spec, prompt, depth, origin.as_ref(), &mut events, boundary)
             .await;
         // The usage rollup (contract 187): the child's TurnUsage frames,
         // already carried on the events vec, summed once — the
@@ -483,13 +634,13 @@ impl SubagentRuntime {
     /// opt-in whole-turn timeout. A bare `AgentLoop::new` here would leave
     /// the child without compaction or any wall-clock bound: an unbounded
     /// loop with the iteration cap deleted (shadow-143).
-    fn build_child_loop(
+    fn build_child_loop_with(
         &self,
         child_registry: Arc<ToolRegistry>,
         child_context: Arc<ToolContext>,
+        boundary: &ChildBoundary,
     ) -> AgentLoop {
-        let window = self
-            .boundary
+        let window = boundary
             .context_window
             .unwrap_or_else(|| self.provider.capability().context_window);
         let mut child = AgentLoop::new(Arc::clone(&self.provider), child_registry, child_context)
@@ -499,19 +650,22 @@ impl SubagentRuntime {
                 crate::compaction::FileState::default(),
                 None,
             );
-        if self.boundary.context_window.is_some() {
+        if boundary.context_window.is_some() {
             child = child.with_context_window(window);
         }
-        if let Some(max_output_tokens) = self.boundary.max_output_tokens {
+        if let Some(max_output_tokens) = boundary.max_output_tokens {
             child = child.with_max_output_tokens(Some(max_output_tokens));
         }
-        if let Some(turn_timeout) = self.boundary.turn_timeout {
+        if let Some(turn_timeout) = boundary.turn_timeout {
             child = child.with_turn_timeout(turn_timeout);
         }
         child
     }
 
-    /// Drives the child loop under the spec's restrictions.
+    /// Drives the child loop under the spec's restrictions. `boundary` is
+    /// the (queue-adjusted) boundary set this admission runs under
+    /// (contract 188): the run deadline it carries is whatever remained of
+    /// the parent's whole-turn budget after the queue wait.
     async fn run_child(
         &self,
         spec: &SubagentSpec,
@@ -519,10 +673,11 @@ impl SubagentRuntime {
         depth: u32,
         origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
+        boundary: &ChildBoundary,
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
         let child_context = Arc::new(self.child_context_for(spec));
-        let mut child = self.build_child_loop(child_registry, child_context);
+        let mut child = self.build_child_loop_with(child_registry, child_context, boundary);
         child
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
@@ -800,6 +955,14 @@ impl TaskRunner {
     pub(crate) fn runtime_for_test(&self) -> &SubagentRuntime {
         &self.runtime
     }
+
+    /// Installs the parent's cancel flag into the wrapped runtime (contract
+    /// 188 wiring): the assembly calls this once after the loop minted its
+    /// flag. Later calls are no-ops (the first flag wins) — wiring runs
+    /// before any spawn, so the slot is always free when it matters.
+    pub fn install_cancel_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        let _unused = self.runtime.cancel_flag.set(flag);
+    }
 }
 
 impl SubagentRunner for TaskRunner {
@@ -1014,15 +1177,47 @@ pub fn cli_runtime_with_boundary_and_specs(
     boundary: ChildBoundary,
     custom_specs: Vec<SubagentSpec>,
 ) -> TaskRunner {
+    cli_runtime_tuned(
+        provider,
+        registry,
+        base_context,
+        boundary,
+        custom_specs,
+        shadow_config::AgentSettings {
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
+            max_depth: DEFAULT_MAX_DEPTH,
+        },
+        None,
+    )
+}
+
+/// The FULL production assembly point (contract 188): every tunable the
+/// runtime carries — depth ceiling, concurrency gate, cancel flag — rides
+/// ONE construction path. The CLI / SDK faces all consume this (directly or
+/// through the [`cli_runtime_with_boundary_and_specs`] / [`wire_runtime_*`]
+/// shims), so a fourth tunable joins here, never as a new builder chain on
+/// an entry crate.
+#[must_use]
+pub fn cli_runtime_tuned(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    base_context: Arc<ToolContext>,
+    boundary: ChildBoundary,
+    custom_specs: Vec<SubagentSpec>,
+    agents: shadow_config::AgentSettings,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> TaskRunner {
     let mut specs = vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)];
     specs.extend(custom_specs);
-    // Contract 187: the production assembly installs the depth ceiling —
-    // `DEFAULT_MAX_DEPTH` today; contract 188 threads a config key through
-    // this same construction path.
     let runtime = SubagentRuntime::new(provider, registry, base_context)
         .with_specs(specs)
         .with_child_boundary(boundary)
-        .with_max_depth(DEFAULT_MAX_DEPTH);
+        .with_max_depth(agents.max_depth)
+        .with_subagent_concurrency(agents.subagent_concurrency);
+    let runtime = match cancel_flag {
+        Some(flag) => runtime.with_cancel_flag(flag),
+        None => runtime,
+    };
     TaskRunner::new(Arc::new(runtime))
 }
 
@@ -1084,20 +1279,50 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
     boundary: ChildBoundary,
     custom_specs: Vec<SubagentSpec>,
 ) -> (AgentLoop, Arc<ToolContext>) {
+    wire_runtime_capabilities_tuned(
+        provider,
+        registry,
+        context,
+        boundary,
+        custom_specs,
+        shadow_config::AgentSettings {
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
+            max_depth: DEFAULT_MAX_DEPTH,
+        },
+    )
+}
+
+/// [`wire_runtime_capabilities_with_boundary_and_specs`] with the resolved
+/// agent settings (contract 188): the concurrency gate and depth ceiling
+/// come from `shadow.toml` through the ONE assembly point. The parent
+/// loop's cancel flag is minted by `AgentLoop::new` inside this function,
+/// so it is installed into the runtime right AFTER the loop exists (the
+/// `OnceLock` is still empty — wiring runs once, before any spawn).
+#[must_use]
+pub fn wire_runtime_capabilities_tuned(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    context: &Arc<ToolContext>,
+    boundary: ChildBoundary,
+    custom_specs: Vec<SubagentSpec>,
+    agents: shadow_config::AgentSettings,
+) -> (AgentLoop, Arc<ToolContext>) {
     let mut base = ToolContext::new(context.cwd.clone(), context.spill_dir.clone());
     base.permission.clone_from(&context.permission);
     base.sandbox.clone_from(&context.sandbox);
     base.accepts_images = context.accepts_images;
     base.timeout = context.timeout;
-    let runner = cli_runtime_with_boundary_and_specs(
+    let runner = Arc::new(cli_runtime_tuned(
         Arc::clone(&provider),
         Arc::clone(&registry),
         Arc::new(base),
         boundary,
         custom_specs,
-    );
+        agents,
+        None,
+    ));
     let mut shared = (**context).clone();
-    shared.subagent = Some(Arc::new(runner));
+    shared.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);
     let wired = Arc::new(shared);
     // The birth window is the provider's compiled-in capability default
     // (shadow-147): NO literal here — an assembly override applied later
@@ -1111,6 +1336,14 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
         crate::compaction::FileState::default(),
         None,
     );
+    // Cancel propagation (contract 188): the loop's flag now exists in the
+    // wired context; hand the SAME flag to the runtime so an interrupt
+    // flips it for both the tool layer (contract 153) and the in-flight /
+    // queued child spawns. Unset means the loop never ran its constructor
+    // path — nothing to propagate.
+    if let Some(flag) = wired.cancel.get() {
+        runner.install_cancel_flag(Arc::clone(flag));
+    }
     (agent, wired)
 }
 

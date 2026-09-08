@@ -1396,10 +1396,74 @@ pub fn resolve_tool_limits(config: Option<&Config>) -> Result<ToolLimits, String
     })
 }
 
-/// The configured web-search provider (contract 156): which backend the
-/// `web_search` tool talks to, its resolved credential and optional endpoint
-/// override. Constructed only by [`web_search_from_config`] — the single
-/// resolution point every assembly face (run / interactive / rpc) consumes.
+/// The subagent runtime settings resolved at ONE assembly point (contract
+/// 188): the child-loop concurrency gate and the nesting-depth ceiling.
+/// Lives next to [`SessionLimits`] so every assembly face consumes a single
+/// resolver — a per-entry re-derivation would let the faces drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentSettings {
+    /// `[agents] subagent_concurrency`: at most this many child loops run
+    /// at once; excess spawns queue on the semaphore (contract 188).
+    pub subagent_concurrency: usize,
+    /// `[agents] max_depth`: the nesting-depth ceiling (contract 187).
+    pub max_depth: u32,
+}
+
+/// The default subagent concurrency (contract 188): pi's
+/// `MAX_CONCURRENCY = 4` tier; the shadow-core runtime constant derives
+/// from this single definition (a second literal would let the resolver's
+/// documented default and the runtime's actual gate drift).
+pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
+
+/// The default nesting depth (contract 187), single-sourced the same way.
+pub const DEFAULT_MAX_DEPTH: u32 = 2;
+
+/// Resolves the subagent runtime settings in ONE pass.
+///
+/// # Errors
+///
+/// Returns a classified error naming the key when `[agents]
+/// subagent_concurrency` or `[agents] max_depth` is not a strictly
+/// positive integer — a mistyped gate must fail startup, never silently
+/// fall back.
+pub fn resolve_agent_settings(config: Option<&Config>) -> Result<AgentSettings, String> {
+    let Some(config) = config else {
+        return Ok(AgentSettings {
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
+            max_depth: DEFAULT_MAX_DEPTH,
+        });
+    };
+    let concurrency_key = "agents.subagent_concurrency";
+    let subagent_concurrency = match config.get(concurrency_key) {
+        None => DEFAULT_SUBAGENT_CONCURRENCY,
+        Some(toml::Value::Integer(value)) if *value > 0 => {
+            usize::try_from(*value).map_err(|_exceeded| {
+                format!("{concurrency_key} exceeds the platform usize, got {value}")
+            })?
+        }
+        Some(other) => {
+            return Err(format!(
+                "{concurrency_key} must be a positive integer, got {other}"
+            ));
+        }
+    };
+    let depth_key = "agents.max_depth";
+    let max_depth = match config.get(depth_key) {
+        None => DEFAULT_MAX_DEPTH,
+        Some(toml::Value::Integer(value)) if *value > 0 && *value <= i64::from(u32::MAX) => {
+            u32::try_from(*value).unwrap_or(DEFAULT_MAX_DEPTH)
+        }
+        Some(other) => {
+            return Err(format!(
+                "{depth_key} must be a positive integer within u32, got {other}"
+            ));
+        }
+    };
+    Ok(AgentSettings {
+        subagent_concurrency,
+        max_depth,
+    })
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSearchProvider {
     /// `tavily` or `bocha`.

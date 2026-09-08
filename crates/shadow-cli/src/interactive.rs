@@ -342,16 +342,26 @@ async fn build_agent(
         provider.capability().context_window,
         config.as_ref(),
     )?;
+    // Contract 188: the subagent gate/depth resolve with the same
+    // fail-startup discipline as every other limit — a mistyped key never
+    // silently falls back.
+    let agents = match shadow_config::resolve_agent_settings(config.as_ref()) {
+        Ok(agents) => agents,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return Err(e);
+        }
+    };
     let boundary = crate::run::child_boundary_from(&limits);
     let context = Arc::new(context);
-    let (mut agent, wired_context) =
-        shadow_core::subagent::wire_runtime_capabilities_with_boundary_and_specs(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            &context,
-            boundary,
-            custom_specs,
-        );
+    let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
+        Arc::clone(&provider),
+        Arc::clone(&registry),
+        &context,
+        boundary,
+        custom_specs,
+        agents,
+    );
     agent = crate::run::apply_session_limits(agent, &limits);
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
