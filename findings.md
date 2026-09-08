@@ -3,8 +3,8 @@
 > **修复进度**（2026-09-08）：Phase A（188-F1 F2 F3 F4 F10 F11 + 187-F10）已修复并提交（b6e4636），
 > Phase B（188-F5 = 187-F4 深度真实嵌套 + 187-F12 单源 + 187-F22 常量 + 188-F14 死回退
 > + 188-F13 文档）已修复并提交，Phase C（187-F1 F2 F3 谓词升 protocol 单源 + 落盘过滤
-> 下沉 rollout 追加边界 + 187-F9 前两测试真机制化）已修复，标注「已修复 2026-09-08(C)」；
-> 其余条目待后续 Phase D–J。
+> 下沉 rollout 边界 + 187-F9 前两测试真机制化）已修复，Phase D（187-F5/F6/F15/F26 TUI
+> task 卡行机制重做）已修复；其余条目待后续 Phase E–J。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -241,14 +241,18 @@
 
 ### 三、TUI live 行三重缺陷（P1）
 
-#### F5 [P1|CONFIRMED] 测量/绘制分叉：block_rows 喂真行、tool_card_lines 恒喂空表，高度虚高且违反 140 单源纪律
+#### F5 [P1|CONFIRMED] 测量/绘制分叉：block_rows 喂真行、tool_card_lines 恒喂空表，高度虚高且违反 140 单源纪律 —— 已修复 2026-09-08(D)
+
+- 修复：行挂卡后分叉在类型上不可表达——`tool_card_row_texts(card, width)` 的行面直接读卡自身 `subagent_rows()`，draw（`tool_card_lines`）与测量（`block_rows` Tool 臂）共用同一行集合，`&[]` 常量与旁表参数整体删除；新增 `test_measure_equals_drawn_with_live_subagent_rows` 按 185 CJK parity 同型断言（block_rows == Paragraph.line_count，宽度 24/40/80 三档），mutation 自检（draw 路径 truncate 行集合）→ 该测试红 → 恢复绿。
 
 - 位置：crates/shadow-tui/src/render/mod.rs:3250（唯一 draw 路径 `tool_card_lines` 恒传 `&[]`）对照 :2198（`block_rows` Tool 臂喂全部 `subagent_rows`）。
 - 问题：task 卡测得行数 > 绘制行数：视口按虚高切片——滚动定位跳行、视口底部真实内容被裁剪、出现空白带；`tool_card_row_texts` 文档自述「the same row texts feed the styled renderer and the wrap estimator, so the two cannot drift」被本次改动静默打破（golden 测试全传 `&[]` 故全绿，缺口不可见）。
 - 失败场景：任一子代理存活期间（含回合尾残留行）：follow 模式 max_scroll 偏移错位，底部一行内容永远滚不上来；TestBackend 断言「绘制行数 vs block_rows 返回值」可直接证伪。
 - 修复方向：draw 路径与测量路径共用同一行集合（行挂进卡片自身即自然收敛，见 F6）。
 
-#### F6 [P1|CONFIRMED] subagent_rows 全局旁表只增不减且注入每一张 task 卡：历史卡累积他者行、错卡归属、O(历史卡×行数) 失效面
+#### F6 [P1|CONFIRMED] subagent_rows 全局旁表只增不减且注入每一张 task 卡：历史卡累积他者行、错卡归属、O(历史卡×行数) 失效面 —— 已修复 2026-09-08(D)
+
+- 修复：`SubagentRow` 挂进 `ToolCard.subagent_rows: Option<Box<Vec<SubagentRow>>>`（行与卡同生命周期，卡逐出行消亡——只增不减机制性消除；box 保持 Tool 变体尺寸在 185 large-variant 纪律内，带理由 `#[expect(clippy::box_collection)]`）。绑定规则：start 时 FIFO 落到最老 pending（无 result）task 卡——并行批次按派发序绑定；stop/usage 经 `fold_subagent_row` 按 subagent_id 跨卡寻址且只 invalidate 持有行那张卡（185 定点失效）；全局 `Model.subagent_rows` 旁表与全块扫描 `invalidate_task_card_heights` 删除。测试：FIFO 绑定/历史卡零累积/定点失效/unknown 归档四面覆盖；185 结构守卫列扩展三站点。
 
 - 位置：crates/shadow-tui/src/render/mod.rs:1875（insert，全文件无 remove/clear/retain——grep 取证）、:2198（每个 Tool 块测量时 clone 全部行 label）、:1283/:1326（每张卡渲染全部行）。
 - 问题：行与卡无绑定关系：第 N 次 task 调用时，前 N−1 张已完成历史卡每张都渲染 N 行（⏳/✓ 混排、全部指向别的委派）；每次 start/stop/usage 全块扫描 invalidate 所有 task 卡高度；测量路径每帧 M 卡×N 行 String 堆分配。
@@ -328,7 +332,9 @@
 - 失败场景：回合以 drain 的子事件收尾后发生后台 hook 失败：reap 行 turn_id=某 subagent_id，按 turn_id 关联 hook 失败与回合的消费方全部错位。
 - 修复方向：reap 批次显式携带当前父回合 id（上下文里有），不再从 store 末事件位置推断。
 
-#### F15 [P2|CONFIRMED] resume 重放复活永久 ⏳ 行 + usage 先到默认 ok:true 无事实来源
+#### F15 [P2|CONFIRMED] resume 重放复活永久 ⏳ 行 + usage 先到默认 ok:true 无事实来源 —— 已修复 2026-09-08(D)
+
+- 修复：`SubagentDone{ok,...}` 拆为 `usage: Option<SubagentUsageFold>`（usage 只写计量）+ `state: SubagentState{Running,Finished,Failed,Unknown}`（ok 面只由 stop 写入方设置：Finished/Failed）；usage 先到时行保持 Running 诚 face。`Model::archive_unstopped_subagent_rows()` 在 interactive 重放循环后调用：无 stop 的 Running 行折叠为 Unknown（face 显示 `· <label> · unknown outcome (stop record lost)`），永久 ⏳ 复活消除；有 stop 的行保持终态。测试钉 usage-非-ok / 归档-无-⏳ / 终态-保持三面。
 
 - 位置：crates/shadow-tui/src/render/mod.rs:1856（apply_subagent_start 无对应 stop 时行永驻）+ :1913（`get_or_insert(SubagentDone{ok:true,..})` 臆断默认）。
 - 问题：委派进行中崩溃 → resume：盘上有 Start（摘要落盘保证）无 Stop，重放后 task 卡内出现永远转圈的行，每次未来 resume 重复复活；usage 先于 stop 到达时 ok 被默认为 true（运行时真实顺序正是 usage 先 push），若 stop 缺失行永久显示 ok=true。
@@ -408,7 +414,9 @@
 - 位置：crates/shadow-core/src/subagent/mod.rs:568/:609（`event.origin.clone_from(&Some(origin.clone()))` 每事件两次堆分配）+ :462（registry 与 max_depth 会话内不变，材料恒定却每 spawn 重建拼接+哈希；186 MCP 接入后工具表可观，188 扇出 4 路并发各算一遍）。
 - 修复方向：`event.origin = Some(origin.clone())`（等价少一次临时）；指纹构造时 OnceLock 缓存。
 
-#### F26 [P3|CONFIRMED] subagent-row 渲染循环折叠/展开两分支逐字复制
+#### F26 [P3|CONFIRMED] subagent-row 渲染循环折叠/展开两分支逐字复制 —— 已修复 2026-09-08(D)
+
+- 修复：抽 `push_subagent_row_texts(rows, card)` 单源两处调用；行 face/glyph 各自单源（`subagent_row_face`：Running=label、Finished/Failed=Done 计量面、Unknown=未知终态面；`subagent_row_glyph`：⏳/✓/✗/·）。
 
 - 位置：crates/shadow-tui/src/render/mod.rs:1283 与 :1326（同一段 `format!("  ⎿ {face} {label}")` 循环两份拷贝）。
 - 修复方向：抽 `fn push_subagent_rows(rows, subagent_rows)` 单源两处调用。

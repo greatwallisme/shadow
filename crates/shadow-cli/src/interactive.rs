@@ -472,6 +472,11 @@ async fn run_tui(
         model.apply(event);
     }
     model.flush_text();
+    // Review 187-F15: a resumed session's replay can end mid-delegation
+    // (the run crashed before the stop record landed). Every row still
+    // `Running` has no stop coming — archive them to the unknown-terminal
+    // fold instead of re-arming a permanent hourglass on every resume.
+    model.archive_unstopped_subagent_rows();
     // Stripped security keys land on the timeline, not stderr: inside the
     // alternate screen the pre-session print never reaches the operator,
     // which turned every project-layer `permissions.mode` into a silent
