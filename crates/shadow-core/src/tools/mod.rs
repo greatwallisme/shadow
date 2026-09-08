@@ -995,6 +995,44 @@ pub(crate) fn file_url(path: &std::path::Path) -> String {
     format!("file://{encoded}")
 }
 
+/// Polls a cancel flag until it flips; resolves immediately when `flag` is
+/// `None`. The SINGLE cancel-polling future (review fix 188-F10): every
+/// "interrupt unwinds an await" site — the subagent runtime's admitted-phase
+/// select and the approval gate's park — composes this one future instead of
+/// hand-rolling a sleep loop, so the poll cadence and the flag-read semantics
+/// cannot drift between sites.
+///
+/// The cadence is the approval gate's documented coarse tick (50 ms,
+/// `MissedTickBehavior::Delay`): one tick of cancellation latency is
+/// invisible at interaction timescales, and `interval` does not accumulate
+/// backlog under load the way a sleep loop would.
+#[must_use]
+pub fn cancel_poller(
+    flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    match flag {
+        None => Box::pin(std::future::pending()),
+        Some(flag) => {
+            let flag = std::sync::Arc::clone(flag);
+            Box::pin(async move {
+                let mut tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await; // interval fires immediately; skip the first tick
+                loop {
+                    tick.tick().await;
+                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// The cancel poller's coarse cadence (see [`cancel_poller`]): matched to
+/// the approval gate's documented tick, not a fresh tunable.
+const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The inverse of [`file_url`]: resolves a `Spilled` reference path (a
 /// `file://` URL carrying the encoder's percent-escaping) back to a local
 /// filesystem path. Plain paths pass through unchanged so callers that

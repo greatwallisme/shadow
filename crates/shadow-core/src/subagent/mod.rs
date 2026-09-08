@@ -33,6 +33,21 @@ pub enum SubagentError {
     /// The child loop failed; the message carries the loop error.
     #[error("subagent failed: {0}")]
     Failed(String),
+    /// The parent turn was interrupted while this spawn was queued or
+    /// running. Records produced before the flip keep flowing to the sink
+    /// (contract 187/188 harvest guarantee) — this variant carries NO
+    /// payload so the record set plus the failure stay separable at the
+    /// call site.
+    #[error("cancelled")]
+    Cancelled,
+    /// A regular failure whose produced record set must still reach the
+    /// session sink: the `records` travel WITH the error so the `task`-tool
+    /// adapter can flush them before mapping the failure to the parent's
+    /// tool result. The record-harvest contract (187/188) requires the
+    /// lifecycle records of a failed delegation to land even when the
+    /// delegation itself failed.
+    #[error("{error}")]
+    FailedWithRecords { records: Vec<Event>, error: String },
 }
 
 /// The definition a subagent spawns from: everything the runtime needs to run
@@ -85,6 +100,16 @@ pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
 /// regular failure path (keeping the full lifecycle record set) instead of
 /// looping forever.
 const MIN_RUN_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The admission budget is derived from the parent tool context's per-call
+/// timeout by shaving this grace off (review fix 188-F2): the queue gets a
+/// hard upper bound derived from the SAME knob the orchestrator would
+/// otherwise hard-cut the whole delegation with (no second tunable, no
+/// drift), and a delegation that clears the queue still carries a nonzero
+/// run budget under that single deadline. One second: large enough that
+/// short delegations are unaffected, small enough not to matter against a
+/// 120 s default.
+const QUEUE_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl SubagentSpec {
     /// A permissive default spec under `name`.
@@ -414,23 +439,54 @@ impl SubagentRuntime {
         // kind); whatever remains after admission bounds the run itself.
         let wait_started = std::time::Instant::now();
         let gate = self.gate();
-        let acquired = match self.boundary.turn_timeout {
-            Some(limit) => match tokio::time::timeout(limit, gate.acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => {
-                    // The semaphore is never closed; this arm is a
-                    // programming-error backstop, surfaced as a failed
-                    // delegation instead of a panic.
-                    return Err(SubagentError::Failed(
-                        "subagent concurrency gate closed".to_owned(),
-                    ));
+        // ONE admission budget (review fix 188-F2/F3): the boundary timeout
+        // when set; otherwise the parent tool context's per-call timeout
+        // minus a grace so the admitted phase still gets a bounded run.
+        // Either way the queue is NEVER unbounded by omission, and a queue
+        // expiry is a regular, recorded failure (F3), not a bare Err.
+        let admission = self
+            .boundary
+            .turn_timeout
+            .or_else(|| self.admission_from_context());
+        let acquired = match admission {
+            Some(limit) => {
+                let queued = tokio::time::timeout(limit, gate.acquire_owned()).await;
+                match queued {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        // The semaphore is never closed; this arm is a
+                        // programming-error backstop, surfaced as a failed
+                        // delegation instead of a panic. No records exist
+                        // yet — the gate is acquired before the identity is
+                        // minted.
+                        return Err(SubagentError::Failed(
+                            "subagent concurrency gate closed".to_owned(),
+                        ));
+                    }
+                    Err(_elapsed) => {
+                        // Queue expiry (F3): the queue ate the whole
+                        // budget. The child identity was never minted (the
+                        // gate is acquired before the start record), so the
+                        // recorded set is the one lifecycle fact we CAN
+                        // write: a terminal stop(ok:false) under the
+                        // queue-expiry marker. Synthesized here — queued
+                        // spawns hold no events vec — and handed to the
+                        // sink together with the failure (the 187/188
+                        // record-harvest contract).
+                        let subagent_id = uuid::Uuid::now_v7().to_string();
+                        let ts = self.clock.now();
+                        let records =
+                            Self::queue_timeout_records(&spec.name, subagent_id, depth, ts);
+                        return Err(SubagentError::FailedWithRecords {
+                            records,
+                            error: SubagentError::Failed(
+                                "subagent queued past the admission budget".to_owned(),
+                            )
+                            .to_string(),
+                        });
+                    }
                 }
-                Err(_elapsed) => {
-                    return Err(SubagentError::Failed(
-                        "subagent queued past the turn timeout".to_owned(),
-                    ));
-                }
-            },
+            }
             None => match gate.acquire_owned().await {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -440,7 +496,7 @@ impl SubagentRuntime {
                 }
             },
         };
-        // One budget: the run deadline is the boundary timeout MINUS the
+        // One budget: the run deadline is the admission budget MINUS the
         // queue time already spent (saturating — a queue that consumed the
         // whole budget leaves a minimal grace so the run still gets a
         // bounded attempt rather than an instant timeout). The remainder
@@ -449,37 +505,36 @@ impl SubagentRuntime {
         // full lifecycle record set (start / error / usage / stop) — the
         // shape the interrupt-harvest guarantee (contract 187) needs.
         let effective = ChildBoundary {
-            turn_timeout: self.boundary.turn_timeout.map(|limit| {
+            turn_timeout: admission.map(|limit| {
                 limit
                     .saturating_sub(wait_started.elapsed())
                     .max(MIN_RUN_GRACE)
             }),
             ..self.boundary
         };
-        // Cancel propagation (contract 188): the parent loop flips the
-        // shared flag on interrupt (contract 153's slot); the select turns
-        // the flip into a `Failed("cancelled")` that abandons the admitted
-        // phase in place. No flag (the headless default) means the spawn is
-        // simply never interruptible.
-        let cancelled = async {
-            if let Some(flag) = self.cancel_flag() {
-                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            outcome = self.run_gated(spec, prompt, depth, acquired, &effective) => outcome,
-            () = cancelled => Err(SubagentError::Failed("cancelled".to_owned())),
-        }
+        self.run_gated(spec, prompt, depth, acquired, &effective)
+            .await
+    }
+
+    /// The admission budget when the boundary carries no whole-turn
+    /// timeout: the parent tool context's per-call timeout, shortened by a
+    /// grace so a delegation that clears the queue is not admitted with a
+    /// zero-length run budget. `None` only when the context itself carries
+    /// no timeout (an embedder stripped the default) — that shape keeps the
+    /// historical unbounded queue, now EXPLICITLY (the operator removed
+    /// every bound), instead of by omission.
+    fn admission_from_context(&self) -> Option<std::time::Duration> {
+        self.context
+            .timeout
+            .checked_sub(QUEUE_ADMISSION_GRACE)
+            .filter(|budget| *budget > std::time::Duration::ZERO)
     }
 
     /// [`Self::run_at_depth`]'s admitted phase: the gate permit is already
-    /// held, cancellation and deadline races live in the caller. Drives the
-    /// child and emits the full lifecycle record set (start / guard / child
-    /// events / usage / stop).
+    /// held. Drives the child and emits the full lifecycle record set
+    /// (start / guard / child events / usage / stop); the completion tail
+    /// (usage rollup, stop face, failure packaging) lives in
+    /// [`Self::finish_gated`].
     async fn run_gated(
         &self,
         spec: &SubagentSpec,
@@ -541,28 +596,61 @@ impl SubagentRuntime {
                 origin: origin.clone(),
             });
         }
-        let started = now;
-        let result = self
-            .run_child(spec, prompt, depth, origin.as_ref(), &mut events, boundary)
-            .await;
+        // Cancel propagation lives HERE (review fix 188-F1), inside the
+        // admitted phase that owns the records vec: when the interrupt wins
+        // the race, every record already pushed (start / guard / prior
+        // turns' events) survives in `events` and the failure below
+        // completes the set with an error + stop(ok:false) — the exact
+        // shape spec 188 requires for aborted children. The former
+        // caller-side select dropped this whole future along with the
+        // records; the tool layer's duplicate select is deleted with it.
+        let result = {
+            let cancel_flag = self.cancel_flag();
+            let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
+            tokio::select! {
+                outcome = self.run_child(spec, prompt, depth, origin.as_ref(), &mut events, boundary) => outcome,
+                () = cancelled => Err(SubagentError::Cancelled),
+            }
+        };
+        let _ = fingerprints;
+        self.finish_gated(spec, subagent_id, origin, now, events, result)
+    }
+
+    /// The completion tail of [`Self::run_gated`]: usage rollup, the stop
+    /// face, and the success/failure packaging. A failed delegation still
+    /// lands its full record set (review fix 188-F1/F3, 187-F10): the
+    /// records travel WITH the error through `FailedWithRecords` so the
+    /// `task`-tool adapter flushes them into the shared sink before mapping
+    /// the failure to the parent's tool result — the drop-with-the-future
+    /// loss shape is gone.
+    fn finish_gated(
+        &self,
+        spec: &SubagentSpec,
+        subagent_id: String,
+        origin: Option<EventOrigin>,
+        started: chrono::DateTime<chrono::Utc>,
+        mut events: Vec<Event>,
+        result: Result<String, SubagentError>,
+    ) -> Result<(Vec<Event>, String), SubagentError> {
         // The usage rollup (contract 187): the child's TurnUsage frames,
         // already carried on the events vec, summed once — the
         // summary-persistence face riding right before the stop record.
         let usage = aggregate_usage(&events);
-        let (ok, final_text) = match result {
-            Ok(text) => (true, text),
+        let (ok, final_text, error_kind) = match result {
+            Ok(text) => (true, text, None),
             Err(error) => {
+                let message = error.to_string();
                 events.push(Event {
                     seq: events.len() as u64 + 1,
                     ts: self.clock.now(),
                     turn_id: subagent_id.clone(),
                     kind: EventKind::Error {
                         kind: "subagent".to_owned(),
-                        message: error.to_string(),
+                        message: message.clone(),
                     },
                     origin: origin.clone(),
                 });
-                (false, String::new())
+                (false, String::new(), Some((error, message)))
             }
         };
         let duration_ms = self
@@ -593,8 +681,46 @@ impl SubagentRuntime {
             kind: EventKind::SubagentStop { subagent_id, ok },
             origin,
         });
-        let _ = fingerprints;
-        Ok((events, final_text))
+        if ok {
+            return Ok((events, final_text));
+        }
+        let Some((error, _message)) = error_kind else {
+            unreachable!("the failure arm only runs when result is Err");
+        };
+        Err(SubagentError::FailedWithRecords {
+            records: events,
+            error: error.to_string(),
+        })
+    }
+
+    /// The queue-expiry record set (review fix 188-F3): the delegation never
+    /// ran, so there is no start / usage face — the one lifecycle fact the
+    /// session log CAN record is a terminal stop(ok:false) under the
+    /// queue-expiry marker, attributed to the never-admitted spawn's own
+    /// id. Returned through [`SubagentError::FailedWithRecords`] so the
+    /// `task`-tool adapter flushes it into the shared sink together with
+    /// the failure.
+    fn queue_timeout_records(
+        agent_name: &str,
+        subagent_id: String,
+        depth: u32,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Event> {
+        let origin = Some(EventOrigin {
+            subagent_id: subagent_id.clone(),
+            agent_name: agent_name.to_owned(),
+            depth,
+        });
+        vec![Event {
+            seq: 1,
+            ts,
+            turn_id: subagent_id.clone(),
+            kind: EventKind::SubagentStop {
+                subagent_id,
+                ok: false,
+            },
+            origin,
+        }]
     }
 
     /// The child's prompt-prefix fingerprint (contract 187): FNV-1a over the
@@ -698,8 +824,40 @@ impl SubagentRuntime {
         // (contract 105). Only a genuinely text-free (tool-only) child falls
         // back.
         let mut saw_text_delta = false;
-        for _ in 0..max_turns {
-            match child.run_turn().await {
+        // The delegation deadline (review fix 188-F4): the queue-adjusted
+        // budget bounds the WHOLE delegation, not each turn. The first turn
+        // rides the child loop's own whole-turn timeout (armed with the full
+        // remaining budget in `build_child_loop_with`); every LATER turn is
+        // additionally bounded by the absolute deadline's remainder — the
+        // previous shape re-armed the full budget inside the child loop on
+        // every run_turn, letting an N-turn child escape the parent
+        // boundary as queue + N × budget.
+        let deadline = boundary
+            .turn_timeout
+            .map(|limit| std::time::Instant::now() + limit);
+        for turn_index in 0..max_turns {
+            // The remainder of the delegation budget bounds this turn when
+            // one is already spent (turn 2..N); the child loop's internal
+            // cap is the full budget, so the remainder is strictly the
+            // binding constraint. A turn the deadline cuts mid-flight ends
+            // the delegation — completed turns keep their events in
+            // `events`, the failure below completes the record set.
+            let attempt = match (turn_index > 0).then_some(deadline).flatten() {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    tokio::time::timeout(remaining, child.run_turn()).await
+                }
+                None => Ok(child.run_turn().await),
+            };
+            let turn_outcome = match attempt {
+                Ok(outcome) => outcome,
+                Err(_elapsed) => {
+                    return Err(SubagentError::Failed(
+                        "subagent delegation exceeded its whole-turn budget".to_owned(),
+                    ));
+                }
+            };
+            match turn_outcome {
                 Ok(mut turn_events) => {
                     if turn_events
                         .iter()
@@ -710,19 +868,10 @@ impl SubagentRuntime {
                     budget.cap_events(&mut turn_events);
                     // Field-level attribution (contract 187): every child
                     // event carries the spawn's origin record AND the
-                    // subagent id as its turn id — the child's internal
-                    // turn counter (`turn-1`, `turn-2`, …) would collide
-                    // with the parent session's own turn ids, so the
-                    // runtime normalizes the id here (the drain-era
-                    // overwrite this replaces stamped the PARENT's id over
-                    // the child's lifecycle records; this stamps the
-                    // child's OWN identity over the child's payload).
-                    for event in &mut turn_events {
-                        if let Some(origin) = origin {
-                            event.turn_id.clone_from(&origin.subagent_id);
-                            event.origin.clone_from(&Some(origin.clone()));
-                        }
-                    }
+                    // subagent id as its turn id — the runtime normalizes
+                    // the child's internal turn id (`turn-1`, `turn-2`, …)
+                    // to the spawn's own identity over the child's payload.
+                    Self::attribute_tail(&mut turn_events, origin);
                     // The final text is the accumulated (already-capped)
                     // streamed assistant text — the bytes were charged
                     // exactly once when the events were capped above, so
@@ -737,7 +886,17 @@ impl SubagentRuntime {
                     events.extend(turn_events);
                 }
                 Err(LoopError::Cancelled) => {
-                    return Err(SubagentError::Failed("subagent cancelled".to_owned()));
+                    // The child loop observed the interrupt between its own
+                    // turns (contract 187-F10): harvest what the already-
+                    // completed turns produced instead of discarding them —
+                    // the same recovery face the EmptyResponse arm uses.
+                    // The runtime's select result completes the record set
+                    // with the error + stop(ok:false) records downstream.
+                    let mut tail: Vec<Event> = child.last_events().to_vec();
+                    budget.cap_events(&mut tail);
+                    Self::attribute_tail(&mut tail, origin);
+                    events.extend(tail);
+                    return Err(SubagentError::Cancelled);
                 }
                 Err(error @ LoopError::EmptyResponse) if !saw_text_delta => {
                     // A text-free (tool-only) child that stops requesting
@@ -758,12 +917,7 @@ impl SubagentRuntime {
                         .cloned()
                         .collect();
                     budget.cap_events(&mut tail);
-                    for event in &mut tail {
-                        if let Some(origin) = origin {
-                            event.turn_id.clone_from(&origin.subagent_id);
-                            event.origin.clone_from(&Some(origin.clone()));
-                        }
-                    }
+                    Self::attribute_tail(&mut tail, origin);
                     // Zero-product discrimination (shadow-148): an EMPTY
                     // first phase is a provider failure or silent refusal,
                     // not quiet completion — the old iteration cap used to
@@ -817,6 +971,23 @@ impl SubagentRuntime {
             return Ok(independent.cap_string(parts.join("\n")));
         }
         Ok(capped_final_text)
+    }
+
+    /// Field-level attribution (contract 187): every child event carries the
+    /// spawn's origin record AND the subagent id as its turn id — the
+    /// child's internal turn counter (`turn-1`, `turn-2`, …) would collide
+    /// with the parent session's own turn ids, so the runtime normalizes
+    /// the id here (the drain-era overwrite this replaces stamped the
+    /// PARENT's id over the child's lifecycle records; this stamps the
+    /// child's OWN identity over the child's payload). The single
+    /// attribution face for every tail the runtime harvests.
+    fn attribute_tail(tail: &mut [Event], origin: Option<&EventOrigin>) {
+        for event in tail {
+            if let Some(origin) = origin {
+                event.turn_id.clone_from(&origin.subagent_id);
+                event.origin.clone_from(&Some(origin.clone()));
+            }
+        }
     }
 }
 
@@ -1017,14 +1188,32 @@ impl SubagentRunner for TaskRunner {
                 // Bare payload (not a JSON object): pass through unchanged.
                 _ => (default_spec, prompt.clone()),
             };
-            let (produced, result) =
-                runtime
-                    .run_at_depth(&name, &payload, depth)
-                    .await
-                    .map_err(|e| ToolError::Execution {
+            let (produced, result) = match runtime.run_at_depth(&name, &payload, depth).await {
+                Ok((produced, result)) => (produced, result),
+                // The record-harvest face (review fix 188-F1/F3, 187-F10):
+                // a failed or cancelled delegation lands its lifecycle
+                // records (start / child events / usage / stop{ok:false})
+                // in the shared sink BEFORE the failure is mapped to the
+                // parent's tool result — the session log keeps the full
+                // "what did this delegation do before it failed" trail.
+                Err(SubagentError::FailedWithRecords { records, error }) => {
+                    let mut sink = events
+                        .lock()
+                        .map_err(std::sync::PoisonError::into_inner)
+                        .expect("lock");
+                    sink.extend(records);
+                    return Err(ToolError::Execution {
                         tool: "task".to_owned(),
-                        message: e.to_string(),
-                    })?;
+                        message: error,
+                    });
+                }
+                Err(error) => {
+                    return Err(ToolError::Execution {
+                        tool: "task".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+            };
             // Poisoned-lock recovery matches take_events: the events Vec is
             // plain data, safe to keep appending after a panicked holder.
             let mut sink = events
@@ -1187,7 +1376,6 @@ pub fn cli_runtime_with_boundary_and_specs(
             subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
             max_depth: DEFAULT_MAX_DEPTH,
         },
-        None,
     )
 }
 
@@ -1205,7 +1393,6 @@ pub fn cli_runtime_tuned(
     boundary: ChildBoundary,
     custom_specs: Vec<SubagentSpec>,
     agents: shadow_config::AgentSettings,
-    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> TaskRunner {
     let mut specs = vec![SubagentSpec::new(DEFAULT_SUBAGENT_NAME)];
     specs.extend(custom_specs);
@@ -1214,10 +1401,6 @@ pub fn cli_runtime_tuned(
         .with_child_boundary(boundary)
         .with_max_depth(agents.max_depth)
         .with_subagent_concurrency(agents.subagent_concurrency);
-    let runtime = match cancel_flag {
-        Some(flag) => runtime.with_cancel_flag(flag),
-        None => runtime,
-    };
     TaskRunner::new(Arc::new(runtime))
 }
 
@@ -1319,7 +1502,6 @@ pub fn wire_runtime_capabilities_tuned(
         boundary,
         custom_specs,
         agents,
-        None,
     ));
     let mut shared = (**context).clone();
     shared.subagent = Some(Arc::clone(&runner) as Arc<dyn crate::tools::SubagentRunner>);

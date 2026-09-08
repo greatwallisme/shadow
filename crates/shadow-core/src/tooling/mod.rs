@@ -2168,26 +2168,13 @@ impl Tool for TaskTool {
                 .as_ref()
                 .ok_or(ToolError::SubagentUnavailable)?;
             let spawn = runner.run(payload.as_deref().unwrap_or(prompt));
-            // Interrupt face (contract 188): when the parent's cancel flag
-            // is present, a spawn raced against it — the winner is
-            // whichever lands first. Without the flag (headless), the
-            // historical shape: the spawn runs to completion.
-            let result = if let Some(flag) = ctx.cancel.get() {
-                let cancelled = async {
-                    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                };
-                tokio::select! {
-                    result = spawn => result,
-                    () = cancelled => Err(ToolError::Execution {
-                        tool: "task".to_owned(),
-                        message: "cancelled".to_owned(),
-                    }),
-                }
-            } else {
-                spawn.await
-            };
+            // Interrupt face (review fix 188-F1): cancellation is the
+            // RUNTIME's decision — the runtime's admitted-phase select races
+            // the same flag and lands the full lifecycle record set even
+            // when the interrupt wins. A tool-layer select here would drop
+            // that future (and its records) before the runtime could flush,
+            // the exact loss shape the review closed.
+            let result = spawn.await;
             result.map(ToolOutput::ok)
         })
     }
@@ -3132,8 +3119,10 @@ pub fn permission_denied_event(permission_kind: &str, tool: &str, reason: &str) 
 
 /// Parks on the approval gate until a decision OR the turn's cancel flag
 /// flips (contract 153): an interrupted turn settles its parked asks as
-/// `Deny` instead of hanging forever. The flag is polled on a coarse tick —
-/// cancellation latency of one tick is invisible at TUI timescales.
+/// `Deny` instead of hanging forever. The flag polling is the shared
+/// [`crate::tools::cancel_poller`] future (review fix 188-F10) — one
+/// cadence, one flag-read semantics for every interrupt-unwinds-an-await
+/// site.
 async fn approve_or_cancelled(
     ctx: &ToolContext,
     kind: &str,
@@ -3148,18 +3137,10 @@ async fn approve_or_cancelled(
     match cancel {
         None => fut.await,
         Some(flag) => {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let cancelled = crate::tools::cancel_poller(Some(flag));
             tokio::select! {
                 decision = fut => decision,
-                () = async {
-                    loop {
-                        tick.tick().await;
-                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                            return;
-                        }
-                    }
-                } => crate::tools::Approval::Deny,
+                () = cancelled => crate::tools::Approval::Deny,
             }
         }
     }

@@ -88,6 +88,22 @@ fn runtime_with(specs: Vec<SubagentSpec>) -> Arc<SubagentRuntime> {
     Arc::new(SubagentRuntime::new(provider, registry, context).with_specs(specs))
 }
 
+/// Unwraps a delegation outcome into `(records, result)` regardless of
+/// success or failure (review fix 188-F1 shape): a failed delegation now
+/// resolves as `Err(FailedWithRecords)` carrying its full lifecycle record
+/// set, so a failure-path test reads the records THROUGH the error. The
+/// panic text names the variant when a non-record failure appears — a
+/// silent-unwrapping would defeat the harvest contract these tests guard.
+fn delegation_outcome(
+    outcome: Result<(Vec<shadow_protocol::Event>, String), super::SubagentError>,
+) -> (Vec<shadow_protocol::Event>, String) {
+    match outcome {
+        Ok((events, result)) => (events, result),
+        Err(super::SubagentError::FailedWithRecords { records, error }) => (records, error),
+        Err(other) => panic!("delegation failed without a record set: {other}"),
+    }
+}
+
 #[test]
 fn test_subagent_context_carries_ssh() {
     // The parent's ssh target and session slot carry into the child with
@@ -835,13 +851,13 @@ async fn test_child_failure_no_fallback_injection() {
     // injection of a phantom final text (contract 105 exception path).
     let provider: Arc<dyn Provider> = Arc::new(FailingProvider);
     let runtime = tool_runtime(provider);
-    let (events, final_text) = runtime
-        .run("general-purpose", "do it")
-        .await
-        .expect("run returns the event stream");
-    assert_eq!(
-        final_text, "",
-        "a failed child produces no fallback final text"
+    let (events, failure_message) =
+        delegation_outcome(runtime.run("general-purpose", "do it").await);
+    // The failure message IS the child's error — no phantom fallback text
+    // is injected beside it (contract 105 exception path).
+    assert!(
+        failure_message.contains("boom"),
+        "the failure message carries the child's own error: {failure_message}"
     );
     assert!(
         events
@@ -1330,6 +1346,95 @@ impl Provider for BareEmptyProvider {
     }
 }
 
+/// A provider that serves one quick text reply per provider call: a
+/// multi-turn child driven by this shape spends its budget at a known
+/// per-turn rate, which the delegation-deadline test ratios against the
+/// whole-turn boundary.
+#[derive(Debug, Default)]
+struct PerTurnSlowProvider {
+    calls: AtomicUsize,
+}
+
+impl Provider for PerTurnSlowProvider {
+    fn capability(&self) -> &ProviderCapability {
+        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+        CAP.get_or_init(ProviderCapability::deepseek)
+    }
+
+    fn model(&self) -> &'static str {
+        "per-turn-slow"
+    }
+
+    fn name(&self) -> &'static str {
+        "per-turn-slow"
+    }
+
+    fn stream_chat(
+        &self,
+        _request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let chunks = vec![
+                Ok(ProviderChunk::Text {
+                    text: "turn text".to_owned(),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 1,
+                    completion_tokens: 1,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as Streaming)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_multi_turn_delegation_respects_whole_budget() {
+    // Review fix 188-F4: the queue-adjusted budget bounds the WHOLE
+    // delegation, not each turn. A 3-turn child whose provider answers in
+    // ~100ms per turn gets a 250ms boundary: the old per-turn re-arm shape
+    // would drive all three turns (~300ms) and escape the boundary; the
+    // delegation deadline now cuts the third turn and the failure keeps
+    // its full record set.
+    let runtime = bounded_tool_runtime(
+        Arc::new(PerTurnSlowProvider::default()),
+        3,
+        super::ChildBoundary {
+            turn_timeout: Some(std::time::Duration::from_millis(250)),
+            ..super::ChildBoundary::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let (events, _) = delegation_outcome(runtime.run("general-purpose", "work").await);
+    let elapsed = started.elapsed();
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. }
+                if message.contains("exceeded its whole-turn budget")
+                    || message.contains("turn timed out")
+        )),
+        "the delegation is cut by the whole-turn budget: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+        "the budget-exhausted delegation reports not-ok"
+    );
+    // The child must NOT run the full three turns: three ~100ms turns plus
+    // loop overhead would blow far past the 250ms boundary (the escape the
+    // fix closes). Generous 2x margin over the budget keeps this a
+    // structural assertion on CI, not a wall-clock race.
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "the delegation ends within the boundary's order of magnitude, took {elapsed:?}"
+    );
+}
+
 /// A runtime with a `general-purpose` spec of the given turn bound whose
 /// child registry carries the answering `static` tool.
 fn bounded_tool_runtime(
@@ -1410,10 +1515,7 @@ async fn test_child_loop_inherits_turn_timeout() {
             ..super::ChildBoundary::default()
         },
     );
-    let (events, _text) = runtime
-        .run("general-purpose", "slow work")
-        .await
-        .expect("run reports the timeout through its event stream");
+    let (events, _text) = delegation_outcome(runtime.run("general-purpose", "slow work").await);
     assert!(
         events.iter().any(|e| matches!(
             &e.kind,
@@ -1464,10 +1566,7 @@ async fn test_zero_product_empty_response_fails_delegation() {
         2,
         super::ChildBoundary::default(),
     );
-    let (events, text) = runtime
-        .run("general-purpose", "do the work")
-        .await
-        .expect("run reports the zero-product failure through its event stream");
+    let (events, text) = delegation_outcome(runtime.run("general-purpose", "do the work").await);
     assert!(
         events.iter().any(|e| matches!(
             &e.kind,
@@ -1481,7 +1580,10 @@ async fn test_zero_product_empty_response_fails_delegation() {
             .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
         "the delegation reports not-ok instead of an empty success"
     );
-    assert!(text.is_empty(), "no product text is fabricated");
+    assert!(
+        text.contains("empty response"),
+        "the failure message IS the outcome, no product text is fabricated: {text}"
+    );
 }
 
 #[tokio::test]
@@ -2210,9 +2312,9 @@ async fn test_queue_time_counts_toward_timeout() {
     );
     // The queued third spawn is admitted with an exhausted run budget: its
     // child loop times out immediately and the delegation surfaces the
-    // failure through the FULL lifecycle record set (error + stop ok=false),
-    // never a bare Err that would drop the records.
-    let (third_events, _) = third.expect("the delegation resolves with its record set");
+    // failure through the FULL lifecycle record set (error + stop ok=false)
+    // inside `Err(FailedWithRecords)` — never a record-free Err.
+    let (third_events, _) = delegation_outcome(third);
     assert!(
         third_events.iter().any(|e| matches!(
             &e.kind,
@@ -2627,33 +2729,35 @@ async fn test_sibling_failure_isolated() {
         runtime.run("three", "3")
     );
     let (one, two, three) = results;
-    // A failed child returns its FULL record set with an empty result (the
-    // contract-187 shape), so each sibling inspects its own stop record.
-    let ok_of = |outcome: &Result<(Vec<shadow_protocol::Event>, String), super::SubagentError>| {
-        outcome
-            .as_ref()
-            .expect("every sibling resolves with its record set")
-            .0
+    // A failed child resolves as Err(FailedWithRecords) carrying its FULL
+    // record set (the review-fix 188-F1 shape), so each sibling inspects
+    // its own outcome without unwrapping away the failure.
+    let records_of =
+        |outcome: Result<(Vec<shadow_protocol::Event>, String), super::SubagentError>| {
+            let (records, _) = delegation_outcome(outcome);
+            records
+        };
+    let one_records = records_of(one);
+    let two_records = records_of(two);
+    let three_records = records_of(three);
+    let stop_ok = |records: &[shadow_protocol::Event]| {
+        records
             .iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: true, .. }))
     };
     assert!(
-        ok_of(&one) && ok_of(&three),
+        stop_ok(&one_records) && stop_ok(&three_records),
         "siblings 1/3 complete normally"
     );
     assert!(
-        !ok_of(&two),
+        !stop_ok(&two_records),
         "the middle sibling reports failure on its own stop"
     );
     assert!(
-        two.as_ref()
-            .expect("records present")
-            .0
-            .iter()
-            .any(|e| matches!(
-                &e.kind,
-                EventKind::Error { message, .. } if message.contains("sibling-two-failure")
-            )),
+        two_records.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Error { message, .. } if message.contains("sibling-two-failure")
+        )),
         "the failure text stays scoped to the failed sibling's record set"
     );
 }
@@ -2755,7 +2859,9 @@ async fn test_failed_child_error_text_scoped() {
         runtime.run("clean-two", "2"),
     );
     let (broken, clean_one, clean_two) = results;
-    let (broken_events, broken_result) = broken.expect("the failed child still resolves");
+    // The failed child resolves as Err(FailedWithRecords); its record set
+    // rides the error (review fix 188-F1).
+    let (broken_events, broken_failure) = delegation_outcome(broken);
     // The failure marker rides ONLY the broken child's own error record.
     assert!(
         broken_events.iter().any(|e| matches!(
@@ -2765,11 +2871,12 @@ async fn test_failed_child_error_text_scoped() {
         "the marked child's record set carries the failure"
     );
     assert!(
-        broken_result.is_empty(),
-        "a failed child contributes no result text to the parent"
+        broken_failure.contains("UNIQUE-FAILURE-MARKER-4281"),
+        "the failure message (the parent-visible outcome) carries the marker"
     );
     for (name, sibling) in [("clean-one", clean_one), ("clean-two", clean_two)] {
-        let (events, result) = sibling.expect("the clean sibling resolves");
+        let (events, result) =
+            delegation_outcome(sibling.map_err(|e| panic!("{name} failed: {e}")));
         assert!(
             events
                 .iter()
@@ -2860,11 +2967,38 @@ async fn test_parent_interrupt_aborts_all_children() {
         .await
         .expect("interrupt resolves promptly")
         .expect("the join never panics");
-    for result in &results {
+    for (index, result) in results.iter().enumerate() {
+        // The interrupt resolves each spawn as Failed("cancelled") AND its
+        // lifecycle record set survives (review fix 188-F1): start, error
+        // and stop(ok:false) land with the failure instead of dropping with
+        // the cancelled future (spec 188's aborted-child shape).
         let error = result.as_ref().expect_err("every spawn reports cancelled");
         assert!(
             error.to_string().contains("cancelled"),
             "each child resolves as cancelled: {error}"
+        );
+        let super::SubagentError::FailedWithRecords { records, .. } = result.as_ref().unwrap_err()
+        else {
+            panic!("the cancelled spawn keeps its record set, got: {error}");
+        };
+        assert!(
+            records
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::SubagentStart { .. })),
+            "child {index} keeps its start record"
+        );
+        assert!(
+            records.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::Error { message, .. } if message.contains("cancelled")
+            )),
+            "child {index} keeps its error record"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::SubagentStop { ok: false, .. })),
+            "child {index} keeps its stop(ok:false) record"
         );
     }
 }
