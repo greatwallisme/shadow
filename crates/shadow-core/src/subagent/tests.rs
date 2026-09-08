@@ -123,7 +123,7 @@ fn test_subagent_context_carries_ssh() {
     .with_ssh(endpoint);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"));
+    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"), 1);
     assert_eq!(
         child.ssh,
         Some(crate::tools::SshTarget::Configured(
@@ -155,7 +155,7 @@ fn test_subagent_context_carries_bash_command_prefix() {
     .with_bash_command_prefix("export TEAM_ENV=1".to_owned());
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"));
+    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"), 1);
     assert_eq!(
         child.bash_command_prefix.as_deref(),
         Some("export TEAM_ENV=1"),
@@ -926,8 +926,11 @@ fn test_restricted_permission_mode_allow_defers() {
 
 #[tokio::test]
 async fn test_no_parallel_fanout() {
-    // v1 exposes a single sequential `run`; the spec list drives by-name
-    // spawns only. The runtime type carries no fan-out scheduling surface.
+    // The runtime keeps `run` as the only spawn API surface (review fix
+    // 188-F13: the v1 "sequential only" wording is superseded — concurrent
+    // CALLERS through the same runtime are the contract-188 fan-out face,
+    // with the concurrency gate and depth ceiling bounding them). The spec
+    // list still drives by-name spawns only.
     let runtime = runtime_with(vec![SubagentSpec::new("a"), SubagentSpec::new("b")]);
     // Sequential spawns both succeed.
     let first = runtime.run("a", "one").await.expect("first spawn");
@@ -1977,23 +1980,59 @@ async fn test_origin_attribution_parallel_interleave() {
     }
 }
 
-#[test]
-fn test_depth_two_allows_grandchild() {
-    // Depth 1 spawn position: the child runs at depth 1 and its own spawn
-    // (depth 2) stays within the default ceiling — `task` visible.
+#[tokio::test]
+async fn test_depth_two_allows_grandchild() {
+    // Real nesting end to end (review fix 188-F5 / 187-F4; spec 187
+    // depth-guard): a child spawned at depth 1 sees a live `task` tool in
+    // its own context, and DRIVING that tool through the production
+    // SubagentRunner face produces a real grandchild whose origin record
+    // carries depth 2. The depth-1 child's registry keeps `task` under the
+    // default ceiling and the spawn succeeds.
     let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
-    let _ = runtime;
-    assert!(super::depth_allows_spawn(super::DEFAULT_MAX_DEPTH));
+    let runner = TaskRunner::new(Arc::clone(&runtime));
+    // The child's own execution context (what its `task` tool would see).
+    let spec = SubagentSpec::new("worker");
+    let child_context = runtime.child_context_for(&spec, 1);
+    let grandchild_runner = child_context
+        .subagent
+        .as_ref()
+        .expect("a depth-1 child gets a live runner under the default ceiling");
+    // Driving the grandchild runner resolves a real spawn whose records
+    // attribute to depth 2 under the same agent table.
+    let result = grandchild_runner
+        .run("grandchild work")
+        .await
+        .expect("the grandchild spawns for real");
+    assert_eq!(result, "first reply");
+    let records = grandchild_runner.drain_events();
+    let start = records
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::SubagentStart { agent_name, .. } if agent_name == "worker"))
+        .expect("the grandchild's start record is drained");
+    let origin = start.origin.as_ref().expect("origin attribution present");
+    assert_eq!(origin.depth, 2, "the grandchild runs at depth 2");
+    assert_eq!(origin.agent_name, "worker");
+    // The parent-side runner stays a depth-1 face: its own spawns still
+    // record depth 1 (the runner the child received is a NEW wrapper, not
+    // a shared sink).
+    assert!(runner.take_events().is_empty());
 }
 
 #[test]
 fn test_depth_three_filtered() {
     // Depth 2 spawn position: the would-be depth-3 spawn exceeds the
-    // ceiling — the structural filter applies (no error path).
+    // ceiling — the structural filter applies to BOTH faces (no error
+    // path): the registry drops `task` and the composed context carries no
+    // runner at all (the registry/context disagreement the review closed).
     let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
     let spec = SubagentSpec::new("worker");
     let registry = runtime.child_registry_at_depth(&spec, 2);
-    assert!(registry.get("task").is_none());
+    assert!(registry.get(super::TASK_TOOL_NAME).is_none());
+    let context = runtime.child_context_for(&spec, 2);
+    assert!(
+        context.subagent.is_none(),
+        "past the ceiling the child context carries no runner either"
+    );
 }
 
 #[tokio::test]
@@ -2041,6 +2080,104 @@ async fn test_fingerprint_differs_across_agents() {
             .any(|e| matches!(&e.kind, EventKind::SubagentCacheGuard { .. })),
         "a different name never drifts against another name's record"
     );
+}
+
+#[test]
+fn test_depth_ceiling_two_registry_lacks_task_at_two() {
+    // The production-shaped registry (with the REAL task tool) filtered at
+    // depth 2 under the default ceiling: the depth-2 child's registry has
+    // no `task`, and its composed context carries no runner — the two
+    // faces agree on the same admission rule.
+    let registry = ToolRegistry::new();
+    registry.register(
+        crate::tooling::builtin_registry()
+            .get(super::TASK_TOOL_NAME)
+            .expect("task is built in"),
+    );
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), temp_context())
+        .with_specs(vec![SubagentSpec::new("worker")]);
+    let spec = SubagentSpec::new("worker");
+    let depth_two = runtime.child_registry_at_depth(&spec, 2);
+    assert!(depth_two.get(super::TASK_TOOL_NAME).is_none());
+    let context = runtime.child_context_for(&spec, 2);
+    assert!(context.subagent.is_none());
+}
+
+#[tokio::test]
+async fn test_max_depth_three_composes_runner_at_depth_two() {
+    // The config face (review fix 188-F5): `max_depth = 3` is a REAL
+    // surface — a depth-2 child composes a context with a live runner
+    // whose own spawns record depth 3. Driving it end to end proves the
+    // third generation spawns.
+    let runtime = {
+        Arc::new(
+            SubagentRuntime::new(
+                Arc::new(EchoProvider::default()),
+                Arc::new(ToolRegistry::new()),
+                temp_context(),
+            )
+            .with_specs(vec![SubagentSpec::new("worker")])
+            .with_max_depth(3),
+        )
+    };
+    // The self-handle installs through the TaskRunner wrapper (the
+    // production funnel — a bare runtime has no sink for nested records).
+    let _root_wrapper = TaskRunner::new(Arc::clone(&runtime));
+    let spec = SubagentSpec::new("worker");
+    let context = runtime.child_context_for(&spec, 2);
+    let runner = context
+        .subagent
+        .as_ref()
+        .expect("depth 3 <= ceiling 3 keeps a live runner");
+    let result = runner
+        .run("third-generation work")
+        .await
+        .expect("the depth-3 spawn runs");
+    assert_eq!(result, "first reply");
+    let records = runner.drain_events();
+    let origin = records
+        .iter()
+        .find_map(|e| e.origin.as_ref())
+        .expect("origin attribution present");
+    assert_eq!(origin.depth, 3, "the third generation records depth 3");
+}
+
+#[tokio::test]
+async fn test_grandchild_records_survive_parent_drain_without_rewind() {
+    // Real nesting + attribution: a grandchild spawn's records carry the
+    // GRANDCHILD's own origin — the child's attribution pass must not
+    // stamp its identity over events that already carry one (the collapse
+    // back to positional inference the review closed). Driven through the
+    // runner face: a depth-2 grandchild drains records whose origin.depth
+    // is 2, while the DEPTH-1 sink stays empty (the child runner is a
+    // distinct wrapper).
+    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    let parent_runner = TaskRunner::new(Arc::clone(&runtime));
+    let spec = SubagentSpec::new("worker");
+    let child_context = runtime.child_context_for(&spec, 1);
+    let child_runner = std::sync::Arc::clone(
+        child_context
+            .subagent
+            .as_ref()
+            .expect("depth-1 child keeps a live runner"),
+    );
+    let result = child_runner
+        .run("delegate to the third generation")
+        .await
+        .expect("the grandchild spawns");
+    assert_eq!(result, "first reply");
+    let records = child_runner.drain_events();
+    for event in &records {
+        let origin = event
+            .origin
+            .as_ref()
+            .expect("every nested record is attributed");
+        assert_eq!(origin.depth, 2, "the grandchild's own depth survives");
+    }
+    // The parent-side runner's sink stays untouched: the grandchild's
+    // records travel through the child's OWN runner, not the parent's.
+    assert!(parent_runner.take_events().is_empty());
 }
 
 #[tokio::test]

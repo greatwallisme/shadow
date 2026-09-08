@@ -72,18 +72,6 @@ fn production_sources(dir: &Path) -> Vec<(PathBuf, String)> {
 /// by [`guard_allowlist_changes_require_explicit_reason`]; entries exist for
 /// library-surface or forward-wiring purposes, never to silence a failure.
 const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
-    // --- contract-187: the explicit-depth entries are the forward-wiring
-    // face for parallel fan-out (contract 188) and external embedders;
-    // production reaches them through the depth-1 wrappers (`run` delegates
-    // to `run_at_depth(·, 1)`, `child_registry` to `child_registry_at_depth(·, 1)`).
-    (
-        "run_at_depth",
-        "shadow-187 explicit-depth spawn entry; the depth-1 `run` wrapper is the current production caller",
-    ),
-    (
-        "child_registry_at_depth",
-        "shadow-187 depth-aware registry composition; the depth-1 `child_registry` wrapper is the current production caller",
-    ),
     // --- contract-188: the shim keeps the historic five-arg signature for
     // embedders; production (CLI/SDK) wires through `wire_runtime_capabilities_tuned`
     // / `cli_runtime_tuned`, which read `shadow.toml` agent settings.
@@ -800,7 +788,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        41,
+        39,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

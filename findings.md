@@ -1,7 +1,8 @@
 # Findings
 
 > **修复进度**（2026-09-08）：Phase A（188-F1 F2 F3 F4 F10 F11 + 187-F10）已修复并提交（b6e4636），
-> 标注「已修复 2026-09-08(A)」；其余条目待后续 Phase B–J。
+> Phase B（188-F5 = 187-F4 深度真实嵌套 + 187-F12 单源 + 187-F22 常量 + 188-F14 死回退
+> + 188-F13 文档）已修复并提交，标注「已修复 2026-09-08(B)」；其余条目待后续 Phase C–J。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -55,7 +56,9 @@
 
 ### 二、结构性缺陷与合约承诺未兑现（P0/P1）
 
-#### F5 [P0|CONFIRMED] 子 context 恒无 subagent runner：task 工具对子代理可见却必然失败，max_depth>2 是死旋钮
+#### F5 [P0|CONFIRMED] 子 context 恒无 subagent runner：task 工具对子代理可见却必然失败，max_depth>2 是死旋钮 —— 已修复 2026-09-08(B)
+
+- 修复：真实嵌套落地（用户定夺语义）。`SubagentRuntime` 增 `self_handle: OnceLock<Weak<SubagentRuntime>>`（由 `TaskRunner::at_depth` 唯一包装漏斗安装，Weak 防 Arc 自引用环）；`child_context_for(spec, depth)` 组装子 context 时经 `child_runner_for(depth+1)` 写入 `.subagent` 槽——同 runtime 下一代的真 runner；`child_may_spawn(depth, max_depth) = depth <= max_depth` 成为注册表/指纹/上下文三面共用的唯一准入规则（187-F12 同步闭环）；`attribute_tail` 不再覆写已带 origin 的嵌套记录（spawn 树不坍缩回位置推断）；`test_depth_two_allows_grandchild` 改端到端真 spawn 断言 origin.depth=2，新增 max_depth=3 三代链与嵌套归因存真测试；`depth_allows_spawn` 零调用者删除；CLI 守卫 allowlist 两条 depth 豁免移除（41→39，函数已有真实生产调用者）。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:313-338（`child_context_for` 从不拷贝 `.subagent` 槽，`ToolContext::new` 默认 None，tools/mod.rs:469）；全仓库唯一写入点是父 context 的 wire_runtime_capabilities_tuned（mod.rs:1325）；子注册表保留 task 的规则在 mod.rs:359（`grandchild_depth <= max_depth`）。
 - 问题：depth-1 子的注册表按 child_registry_at_depth 保留 task 工具，但其 context 无 runner，调用必然 `ToolError::SubagentUnavailable`——模型可见工具必然失败；187 的 `test_depth_two_allows_grandchild`（tests.rs:1879）只断言 `depth_allows_spawn` 布尔值，未端到端驱动曾孙代。188 新增的 `[agents] max_depth>2` 校验放行的是结构上永远无效的配置面（fail-startup 纪律放行了一个死旋钮）。
@@ -86,7 +89,9 @@
 - 失败场景：用户 shadow.toml 写 `[agents] subagent_concurrency = 0` 后启动 interactive：stderr 出现两条相同的 `shadow: agents.subagent_concurrency must be a positive integer, got 0`；run/rpc/serve 三入口均单次打印。
 - 修复方向：interactive.rs:348-353 改 `?` 与上一行同型。
 
-#### F14 [P2|CONFIRMED] max_depth 解析臂的死回退承诺静默降级，与自身 fail-startup 契约矛盾
+#### F14 [P2|CONFIRMED] max_depth 解析臂的死回退承诺静默降级，与自身 fail-startup 契约矛盾 —— 已修复 2026-09-08(B)
+
+- 修复：`unwrap_or(DEFAULT_MAX_DEPTH)` 改 `.expect("guarded above: positive i64 within u32")`——前置 guard 不变式显式化，未来 guard 放宽时开发期 panic 而非运行期静默降级。
 
 - 位置：crates/shadow-config/src/lib.rs:1454（`u32::try_from(*value).unwrap_or(DEFAULT_MAX_DEPTH)`）在前置 guard :1451（`*value > 0 && *value <= i64::from(u32::MAX)`）下不可达；函数 doc :1424-1427 明文「must fail startup, never silently fall back」；对照同函数 concurrency 分支用显式 map_err 报错，两分支纪律不一致。
 - 失败场景：当前不可达故无行为错误；一旦未来有人放宽 guard 使 try_from 可失败，越界值将静默取 2 而非 fail-startup——恰是本合约明文要消灭的失败模式。
@@ -146,7 +151,9 @@
 - 失败场景：该函数自称 One source of truth：读者顺此引用走到旧形态会得出「agent settings 不影响清单」的错误结论；本次 diff 更新了 invariant_guards 的切片 needle 却漏了这处引用同一函数名的正文。
 - 修复方向：doc 更新为指向 wire_runtime_capabilities_tuned。
 
-#### F13 [P2|CONFIRMED] 模块级文档仍宣称串行 v1，与已实现的并行扇出矛盾
+#### F13 [P2|CONFIRMED] 模块级文档仍宣称串行 v1，与已实现的并行扇出矛盾 —— 已修复 2026-09-08(B)
+
+- 修复：模块头改为并发扇出 + 深度嵌套 + 「run 是唯一 spawn 入口」的如实表述；`test_no_parallel_fanout` 注释同步（保留 run 单入口断言，前提表述更新为 188 语义）。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:6（「v1 spawns one child at a time; there is no parallel fan-out path」）；tests.rs:912-924 `test_no_parallel_fanout` 的同名前提同样陈旧（其 `methods == ["run"]` 断言是字面量自比恒真）。
 - 失败场景：读 crate 自述或据此生成审计的开发者会得出运行时为串行的错误结论；提交声称「026 v1 串行边界由用户推翻」但两处串行表述未同步更新。
@@ -219,7 +226,9 @@
 
 ### 二、深度守卫死接线（P0 结构性）
 
-#### F4 [P0|CONFIRMED] max_depth 是死旋钮：子 context 恒无 subagent runner，at_depth 生产零调用，task 工具可见即失败
+#### F4 [P0|CONFIRMED] max_depth 是死旋钮：子 context 恒无 subagent runner，at_depth 生产零调用，task 工具可见即失败 —— 已修复 2026-09-08(B)
+
+- 修复：与 188 清单 F5 同一缺陷合并处置，真实嵌套一次闭环（见 188-F5 修复记录）。`TaskRunner::at_depth` 现经 `child_runner_for` 在生产路径真实可达（子 context 组装），两条 ZERO_CALLER_ALLOWLIST 豁免移除。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:243（`child_context_for` 不拷贝 `.subagent` 槽）、:778（`TaskRunner::at_depth` 全仓库零生产调用者）；crates/shadow-cli/tests/invariant_guards.rs:708（两条 ZERO_CALLER_ALLOWLIST 豁免自认零调用）；:285（`child_registry_at_depth` 按 `depth+1 <= max_depth` 保留 task）。
 - 问题：depth-1 子的注册表按规则保留 `task` 工具，但其 `ToolContext.subagent` 为 None，调用即 `ToolError::SubagentUnavailable`（tooling/mod.rs:2169）——模型可见工具必然失败；`at_depth`/`child_registry_at_depth` 的 depth>1 分支在生产不可达，深度守卫作用在死路上。
@@ -290,7 +299,9 @@
 - 失败场景：会话中途热改 reviewer agent 定义：子首回合必 miss 而指纹不变，零告警——缓存纪律第一法则的观测哨在最重要的漂移源上失明。
 - 修复方向：材料改为「子实际组合前缀」的规范序列化（与 prompt 组装单源同源），或明确缩窄 spec 承诺为「工具表漂移检测」。
 
-#### F12 [P2|CONFIRMED] depth_allows_spawn 是深度无关常量，与注册表的深度相对规则编码分叉
+#### F12 [P2|CONFIRMED] depth_allows_spawn 是深度无关常量，与注册表的深度相对规则编码分叉 —— 已修复 2026-09-08(B)
+
+- 修复：单源 `pub fn child_may_spawn(depth, max_depth) = depth <= max_depth`（参数=拟 spawn 那一代自己的深度）；注册表（`depth+1` 提问）、指纹（`depth+1` 提问且材料携带 spawn 自身深度）与 `child_runner_for` 三面同调；`depth_allows_spawn` 零调用者删除。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:882（`depth_allows_spawn(max_depth) = max_depth > 1`，depth 参数缺席）对照 :288（`grandchild_depth <= self.max_depth`）；指纹路径用前者（:462）、注册表路径用后者。
 - 问题：max_depth=2 时 depth-2 spawn：注册表滤掉 task 而指纹仍计入 → 指纹覆盖子前缀不存在的工具；max_depth=1 时反向。同一「允许 spawn」规则两处编码，违背函数文档「prompt listing and fingerprint cannot disagree」。
@@ -370,7 +381,9 @@
 - 失败场景：registry_tool_pairs 未来加过滤/顺序语义变化时指纹材料不跟，「cannot disagree」承诺被自己的引用关系打破。
 - 修复方向：指纹材料由 registry_tool_pairs 生成（含 F11/F12 修复后的过滤规则）。
 
-#### F22 [P3|CONFIRMED] "task" 工具名字面量三处硬编码无共享常量
+#### F22 [P3|CONFIRMED] "task" 工具名字面量三处硬编码无共享常量 —— 已修复 2026-09-08(B)
+
+- 修复：`pub const TASK_TOOL_NAME: &str = "task"`（subagent/mod.rs 单源）；深度过滤、指纹过滤与 TaskTool 定义三处引用；task 工具错误面两处 `tool: "task"` 一并收敛。
 
 - 位置：crates/shadow-core/src/tooling/mod.rs:2134（定义）、subagent/mod.rs:292（深度过滤）、:464（指纹过滤）。
 - 失败场景：工具改名需人肉找全三处，漏改则深度过滤与指纹材料静默失配。

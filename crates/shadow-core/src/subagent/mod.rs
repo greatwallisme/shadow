@@ -3,8 +3,11 @@
 //! The `task` tool spawns a child loop with its own context from a registered
 //! agent definition. The child runs with a restricted permission view, its
 //! final text is capped before re-entering the parent conversation, and the
-//! lifecycle surfaces `subagent_start` / `subagent_stop` events. v1 spawns one
-//! child at a time; there is no parallel fan-out path.
+//! lifecycle surfaces `subagent_start` / `subagent_stop` events. `task` calls
+//! in one batch run concurrently (contract 188), each spawn is one of at most
+//! `subagent_concurrency` child loops at a time, and a child inside the depth
+//! ceiling delegates further through the same runtime (real nesting, review
+//! fix 188-F5 / 187-F4); `run` remains the single spawn entry.
 
 use std::sync::Arc;
 
@@ -75,6 +78,13 @@ pub struct SubagentSpec {
     /// Optional turn cap for the child.
     pub max_turns: Option<u32>,
 }
+
+/// The `task` tool's registry name (review fix 187-F22): the single source
+/// for every face that must agree on the delegation entry point — the
+/// depth-filtered registry, the fingerprint material and the task tool's
+/// own error face. A tool rename is a one-constant change, never a silent
+/// cross-layer drift.
+pub const TASK_TOOL_NAME: &str = "task";
 
 /// The nesting-depth ceiling (contract 187 depth guard): the parent loop
 /// spawns at depth 1, its children at depth 2 — the default allows exactly
@@ -218,6 +228,15 @@ pub struct SubagentRuntime {
     /// `subagent_cache_guard` warning — the child's first round will miss
     /// where earlier same-name spawns hit.
     fingerprints: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// The runtime's own handle as seen by its wrapper (review fix 188-F5 /
+    /// 187-F4, real nesting): installed by [`TaskRunner::at_depth`] — the
+    /// single wrapper funnel — so [`Self::child_runner_for`] can hand every
+    /// child a live same-runtime runner at the next depth. `Weak` by
+    /// design: a strong self-handle would form an `Arc` cycle and leak the
+    /// runtime. `None` only for a runtime driven without any `TaskRunner`
+    /// wrapper (bare embedder spawns; such a runtime has no sink to drain
+    /// nested records into anyway).
+    self_handle: std::sync::OnceLock<std::sync::Weak<SubagentRuntime>>,
 }
 
 impl SubagentRuntime {
@@ -241,6 +260,7 @@ impl SubagentRuntime {
             gate: std::sync::OnceLock::new(),
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            self_handle: std::sync::OnceLock::new(),
         }
     }
 
@@ -334,8 +354,27 @@ impl SubagentRuntime {
     /// shared pipeline); the parent's ssh target and session slot carry
     /// with the same discipline (contract 124 R7) so a subagent's ssh tool
     /// reaches the configured host and reuses the parent's cached session.
+    ///
+    /// Real nesting (review fix 188-F5 / 187-F4): the composed context
+    /// carries a live `subagent` runner — the SAME runtime at `depth + 1` —
+    /// whenever this runtime is wrapped by a `TaskRunner` and the next
+    /// generation stays within the ceiling. The child can therefore
+    /// actually spawn a grandchild instead of seeing a `task` tool that
+    /// always fails with `SubagentUnavailable`; past the ceiling
+    /// [`child_may_spawn`] keeps the runner out so the registry (which
+    /// filters `task` by the same rule) and the context can never
+    /// disagree.
+    ///
+    /// `depth` is the depth the CHILD COMPOSED BY THIS CALL runs at (the
+    /// root loop spawns its children at depth 1, so it composes with
+    /// `depth = 1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` — the child agent definition
+    /// * `depth` — the depth the composed child runs at
     #[must_use]
-    pub fn child_context_for(&self, spec: &SubagentSpec) -> ToolContext {
+    pub fn child_context_for(&self, spec: &SubagentSpec, depth: u32) -> ToolContext {
         let gate = Arc::new(RestrictedGate::new(
             self.context.permission.clone(),
             &spec.permission_mode,
@@ -360,7 +399,26 @@ impl SubagentRuntime {
         // images under the same gate as the parent loop.
         child_context.accepts_images = self.context.accepts_images;
         child_context.timeout = self.context.timeout;
+        // Real nesting (review fix 188-F5 / 187-F4): the child's `task` tool
+        // reaches a live runner — the SAME runtime one generation deeper
+        // (depth + 1) — under the same admission rule the registry filters
+        // `task` with.
+        child_context.subagent = self.child_runner_for(depth + 1);
         child_context
+    }
+
+    /// A runner for spawns at `child_depth` over THIS runtime, or `None`
+    /// when that generation is past the ceiling (the same
+    /// [`child_may_spawn`] rule the registry applies — the parameter is
+    /// the would-be spawn's own depth) or when no `TaskRunner` wrapper
+    /// installed the self-handle (a bare runtime has no sink to drain a
+    /// grandchild's records into).
+    fn child_runner_for(&self, child_depth: u32) -> Option<Arc<dyn SubagentRunner>> {
+        if !child_may_spawn(child_depth, self.max_depth) {
+            return None;
+        }
+        let handle = self.self_handle.get()?.upgrade()?;
+        Some(Arc::new(TaskRunner::at_depth(handle, child_depth)) as Arc<dyn SubagentRunner>)
     }
 
     /// Builds the child tool registry: the intersection of the parent's
@@ -378,13 +436,13 @@ impl SubagentRuntime {
     /// is untouched: it always spawns at depth 1 against the full ceiling.
     #[must_use]
     pub fn child_registry_at_depth(&self, spec: &SubagentSpec, depth: u32) -> ToolRegistry {
-        // The CHILD of this spawn runs at `depth + 1`; it may spawn only if
-        // that stays within the ceiling.
-        let grandchild_depth = depth + 1;
-        let child_may_spawn = grandchild_depth <= self.max_depth;
+        // The child running at `depth` may spawn its own (depth + 1)
+        // generation only if that generation stays within the ceiling (the
+        // single admission rule, review fix 187-F12).
+        let child_may_spawn = child_may_spawn(depth + 1, self.max_depth);
         let child = ToolRegistry::new();
         for tool in self.registry.names() {
-            if tool == "task" && !child_may_spawn {
+            if tool == TASK_TOOL_NAME && !child_may_spawn {
                 continue;
             }
             let Some(registered) = self.registry.get(&tool) else {
@@ -549,7 +607,7 @@ impl SubagentRuntime {
         // hash, recorded per agent name for the session. A drift from the
         // previous same-name spawn emits the `subagent_cache_guard` warning —
         // observability only, never blocking.
-        let fingerprint = self.child_prefix_fingerprint(spec);
+        let fingerprint = self.child_prefix_fingerprint(spec, depth);
         let mut guard_kind = None;
         // Snapshot-and-swap under the mutex: this method is `&self` (one
         // `SubagentRuntime` shared behind the TaskRunner's Arc), so the
@@ -728,17 +786,20 @@ impl SubagentRuntime {
     /// composes — the same insertion-order face
     /// [`crate::prompt::registry_tool_pairs`] renders from, so prompt listing
     /// and fingerprint cannot disagree about what the prefix contains.
-    fn child_prefix_fingerprint(&self, spec: &SubagentSpec) -> u64 {
+    fn child_prefix_fingerprint(&self, spec: &SubagentSpec, depth: u32) -> u64 {
         let mut material = String::new();
         material.push_str("subagent-prefix\x1f");
         material.push_str(&spec.name);
         material.push('\x1f');
-        // The depth face of the fingerprint mirrors the registry rule: a
-        // ceiling below 2 filters `task` out of every child registry, so it
-        // contributes nothing to the composed prefix.
-        let child_may_spawn = depth_allows_spawn(self.max_depth);
+        // The depth face of the fingerprint mirrors the registry rule (the
+        // single admission rule, review fix 187-F12): a spawn whose next
+        // generation sits past the ceiling contributes no `task` tool to
+        // its composed prefix. The material takes the SPAWN'S OWN depth so
+        // same-name spawns at different depths hash differently — their
+        // composed prefixes genuinely differ.
+        let child_may_spawn = child_may_spawn(depth + 1, self.max_depth);
         for tool in self.registry.names() {
-            if tool == "task" && !child_may_spawn {
+            if tool == TASK_TOOL_NAME && !child_may_spawn {
                 continue;
             }
             let Some(registered) = self.registry.get(&tool) else {
@@ -802,7 +863,7 @@ impl SubagentRuntime {
         boundary: &ChildBoundary,
     ) -> Result<String, SubagentError> {
         let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
-        let child_context = Arc::new(self.child_context_for(spec));
+        let child_context = Arc::new(self.child_context_for(spec, depth));
         let mut child = self.build_child_loop_with(child_registry, child_context, boundary);
         child
             .inject(prompt)
@@ -981,8 +1042,17 @@ impl SubagentRuntime {
     /// PARENT's id over the child's lifecycle records; this stamps the
     /// child's OWN identity over the child's payload). The single
     /// attribution face for every tail the runtime harvests.
+    ///
+    /// Real nesting (review fix 188-F5 / 187-F4): events that ALREADY carry
+    /// an origin — the records of a grandchild spawn the child delegated
+    /// to — keep their own identity. Stamping the child's origin over them
+    /// would collapse the spawn tree back into the positional inference the
+    /// contract-187 drain rewrite just removed.
     fn attribute_tail(tail: &mut [Event], origin: Option<&EventOrigin>) {
         for event in tail {
+            if event.origin.is_some() {
+                continue;
+            }
             if let Some(origin) = origin {
                 event.turn_id.clone_from(&origin.subagent_id);
                 event.origin.clone_from(&Some(origin.clone()));
@@ -1099,9 +1169,14 @@ impl TaskRunner {
 
     /// Wraps a runtime at an explicit depth (contract 187): a depth-2 child
     /// loop's subagent slot receives this runner so its own spawns record
-    /// `depth = 2` in their origin records.
+    /// `depth = 2` in their origin records. Every wrapper installs the
+    /// runtime's self-handle (review fix 188-F5 / 187-F4) so composed child
+    /// contexts can hand out live same-runtime runners — real nesting. The
+    /// FIRST wrapper wins: every depth handout shares the one runtime, so
+    /// the handle is the same object no matter which wrapper installed it.
     #[must_use]
     pub fn at_depth(runtime: Arc<SubagentRuntime>, depth: u32) -> Self {
+        let _unused = runtime.self_handle.set(Arc::downgrade(&runtime));
         Self {
             runtime,
             events: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1203,13 +1278,13 @@ impl SubagentRunner for TaskRunner {
                         .expect("lock");
                     sink.extend(records);
                     return Err(ToolError::Execution {
-                        tool: "task".to_owned(),
+                        tool: TASK_TOOL_NAME.to_owned(),
                         message: error,
                     });
                 }
                 Err(error) => {
                     return Err(ToolError::Execution {
-                        tool: "task".to_owned(),
+                        tool: TASK_TOOL_NAME.to_owned(),
                         message: error.to_string(),
                     });
                 }
@@ -1227,12 +1302,15 @@ impl SubagentRunner for TaskRunner {
     }
 }
 
-/// True when a spawn AT `depth` may itself spawn (contract 187): the child
-/// spawned at `depth` composes its registry with `depth + 1 > max_depth`
-/// filtering `task` out — structural, never an error path.
+/// The single spawn-admission rule (review fix 187-F12): a WOULD-BE spawn
+/// at `depth` is admitted exactly when its depth stays within the ceiling.
+/// ONE function for every face that must agree — the depth-filtered
+/// registry, the prefix fingerprint and the child's own runner wiring —
+/// so prompt listing, fingerprint material and actual spawnability can
+/// never disagree about what a child at a given depth can do.
 #[must_use]
-pub fn depth_allows_spawn(max_depth: u32) -> bool {
-    max_depth > 1
+pub fn child_may_spawn(depth: u32, max_depth: u32) -> bool {
+    depth <= max_depth
 }
 
 /// Sums the child's `turn_usage` frames from its event stream (contract

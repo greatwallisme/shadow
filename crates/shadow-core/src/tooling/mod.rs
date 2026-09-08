@@ -2131,7 +2131,7 @@ impl Tool for TaskTool {
         static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
         DEF.get_or_init(|| {
             def(
-                "task",
+                crate::subagent::TASK_TOOL_NAME,
                 "Run a nested subagent turn with a prompt. The prompt may be a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to pick a specific agent (see the available_agents listing); a plain string uses the default agent. Multiple task calls in one batch run concurrently (bounded by the subagent concurrency gate).",
                 serde_json::json!({ "type": "object", "properties": { "prompt": { "type": "string", "description": "The task text, or a JSON object {\"agent\": \"<name>\", \"prompt\": \"...\"} to dispatch a named agent from the available_agents listing." } }, "required": ["prompt"] }),
                 // Contract 188: the task tool joins the orchestrator's

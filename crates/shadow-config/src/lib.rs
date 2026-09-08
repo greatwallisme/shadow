@@ -1451,7 +1451,10 @@ pub fn resolve_agent_settings(config: Option<&Config>) -> Result<AgentSettings, 
     let max_depth = match config.get(depth_key) {
         None => DEFAULT_MAX_DEPTH,
         Some(toml::Value::Integer(value)) if *value > 0 && *value <= i64::from(u32::MAX) => {
-            u32::try_from(*value).unwrap_or(DEFAULT_MAX_DEPTH)
+            // Guarded above: the value is a positive i64 within u32, so the
+            // conversion cannot fail (review fix 188-F14 — the silent
+            // default fallback here contradicted the fail-startup contract).
+            u32::try_from(*value).expect("guarded above: positive i64 within u32")
         }
         Some(other) => {
             return Err(format!(

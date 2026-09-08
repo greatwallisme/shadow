@@ -4335,7 +4335,7 @@ mod tests {
             context,
         );
         let spec = crate::subagent::SubagentSpec::new("general-purpose");
-        let child = runtime.child_context_for(&spec);
+        let child = runtime.child_context_for(&spec, 1);
         assert!(
             child.accepts_images,
             "the child context inherits the image gate"
