@@ -2,7 +2,7 @@ spec: task
 name: "shadow-187-subagent-attribution-observability"
 inherits: project
 tags:
-  [m5, subagent, observability, wire-v11, attribution, tui, stability]
+  [m5, subagent, observability, wire-v11, wire-v12, attribution, tui, stability]
 depends: [shadow-148-m4-subagent-boundary-inheritance, shadow-113-m3-subagent-tool-only-result-reachability]
 estimate: 2d
 satisfies: [REQ-SHADOW-015]
@@ -13,12 +13,13 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 
 ## 已定决策
 
-- `Event` 增附加字段 `origin: Option<Origin>`；`Origin::Subagent { subagent_id, agent_name, depth }`；序列化缺省 `None` 不落键，v1..=v11 文件互读不变（wire 升 v11，additive，同 v10 hook_context_injected 形态）
+- `Event` 增附加字段 `origin: Option<Origin>`；`Origin::Subagent { subagent_id, agent_name, depth }`；序列化缺省 `None` 不落键，v1..=v11 文件互读不变（wire 升 v11，additive，同 v10 hook_context_injected 形态；origin 是 Event 字段不归 min_session_version omit 通道管，additive 于所有版本行、无 writer 版本约束，187-F18 如实定案）
 - `CURRENT_SESSION_VERSION` 10 → 11；`shadow-contract` 版本登记 v11（additive on EVENT lines only，header identity）
+- 187-F23 根修（2026-09-09 用户定夺）：`SubagentUsage` kind 删除 kind 内 `subagent_id` / `agent_name`——归因统一走 envelope `origin` 单源（TUI/audit 同一面），kind 只留计量字段；`min_session_version(SubagentUsage)` 11 → 12（v11 头降级 omit usage 行=既有降级纪律的有界可观测损失；v11 存量行新 reader 可读——Event 无 deny_unknown_fields，删除键反序列化为忽略的未知字段，归因回退 origin）；`CURRENT_SESSION_VERSION` 11 → 12；`shadow-contract` 版本登记 v12（identity 步骤，header 不变）
 - **废除 drain 时的 `event.turn_id = turn_id` 覆写**（crates/shadow-core/src/agent/mod.rs:3024-3034）：子事件保留 subagent_id 作 turn_id，归因字段化后位置推断退化为冗余校验
 - live 转发：`SubagentRuntime` 每 spawn 持 `mpsc::Sender<Event>`，子循环事件产出即 send；父循环转发 `emit_event` 统一分配 seq；`drain_events` 保留为中断兜底收割
 - 落盘策略=摘要落盘：入盘 `SubagentStart`（含 fingerprint/depth）/ `SubagentStop` / `SubagentUsage`；子 TextDelta/ToolCall/ToolResult 流 **TUI live-only 不入盘**
-- `SubagentUsage { subagent_id, agent_name, input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens, turns, duration_ms }` 新事件 kind，min_session_version = 11
+- `SubagentUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens, rounds, duration_ms }` 新事件 kind，min_session_version = 12（187-F23 修订：归因字段删除，统一走 origin；原 v11 形态含 kind 内 subagent_id/agent_name 与 origin 重复编码，两份可不一致且无守卫）
 - 深度守卫：`SubagentSpec.max_depth` 默认 2（用户定夺，允许一层孙代）；`depth+1 > max_depth` 时子注册表过滤 `task` 工具（结构性过滤，非报错；CC 公开版为结构性深度 1，codex 为显式报错）
 - 前缀指纹：同名 agent 的子**实际组合前缀**（baseline + agent 定义正文经 `compose_system_prompt` 单源组装 + 声明序 allow/deny 交集工具表）FNV-1a 哈希（shadow-protocol hashing 单源），写入 `SubagentStart.fingerprint`；指纹材料与子首回合前缀字节同源（cannot-disagree 由组装单源结构成立）；会话内同名 agent 指纹漂移发新 wire kind `SubagentCacheGuard`（min_session_version=11，警告性记录不阻断；基线锚定=首个同名 spawn，后续同名与基线比较，非最后写者赢）
 - TUI live 行：`task` 工具块运行期为每 agent 一行 `agent_name (desc) · elapsed · 最近动作 · tokens`；完成折叠 `Done · duration · N tools · tokens · ok`；live 事件使该块 BlockHeight invalidate（复用 185 缓存失效机制）
@@ -79,6 +80,18 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
   假设 目标会话头版本为 v10
   当 写入携带 origin / SubagentUsage 的事件
   那么 `consolidate_deltas_for_version` 按 `min_session_version` 单源 omit，旧读取器不 Corrupt
+
+场景: v12 写入 v11 头 omit usage 行
+  测试: test_v12_usage_omitted_into_v11_header
+  假设 目标会话头版本为 v11
+  当 写入 v12 形态的 SubagentUsage 与 SubagentCacheGuard
+  那么 usage 行被 omit（v11 读取器会对新形态 Corrupt）而 cache_guard 行保留
+
+场景: v11 存量 usage 行 v12 读取器零损失可读
+  测试: test_v11_usage_line_with_legacy_keys_reads_on_v12_reader
+  假设 存在携带 kind 内 subagent_id/agent_name 的 v11 usage 行
+  当 以 v12 读取器反序列化
+  那么 未知键被忽略、计量字段完整、归因回退 origin 单源
 
 场景: 归因覆写废除守卫
   测试: test_drain_no_longer_overwrites_turn_id

@@ -10097,8 +10097,9 @@ mod tests {
         // the tool_result image form at v8 / contract 181, the
         // hook_failed record at v9 / contract 184, the
         // hook_context_injected record at v10 / contract 184 revision, the
-        // subagent observability records at v11 / contract 187).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 11);
+        // subagent observability records at v11 / contract 187, and the
+        // usage-kind attribution dedup at v12 / review fix 187-F23).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 12);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -10268,7 +10269,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 11);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 12);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

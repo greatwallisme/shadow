@@ -2496,8 +2496,6 @@ mod tests {
                 completion_tokens: 3,
             }),
             child(EventKind::SubagentUsage {
-                subagent_id: "sub-1".to_owned(),
-                agent_name: "worker".to_owned(),
                 prompt_cache_hit_tokens: 1,
                 prompt_cache_miss_tokens: 2,
                 completion_tokens: 3,

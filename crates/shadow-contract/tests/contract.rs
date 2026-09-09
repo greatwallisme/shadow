@@ -263,14 +263,15 @@ fn test_session_version_three_registered_and_v2_loads() {
     // assistant_text whole-block kinds, then the compaction `summary`
     // field, then the tool_result image reference form, then the
     // hook_failed record, then the hook_context_injected record, then the
-    // subagent observability origin field and kinds); a v2 header still
+    // subagent observability origin field and kinds, then the usage-kind
+    // attribution deduplication of review fix 187-F23); a v2 header still
     // loads and migrates through the identity steps, and the changelog
     // registers the shipped extensions. Versions are pinned to literals:
-    // these ARE the v2->..->v11 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 11);
+    // these ARE the v2->..->v12 steps.
+    assert_eq!(CURRENT_SESSION_VERSION, 12);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        11
+        12
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -284,10 +285,10 @@ fn test_session_version_three_registered_and_v2_loads() {
     let migrated = migrate_header(&v2).expect("v2 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![3, 4, 5, 6, 7, 8, 9, 10, 11],
-        "the v2->..->v11 identity steps apply"
+        vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        "the v2->..->v12 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 11);
+    assert_eq!(migrated.header["version"], 12);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
@@ -296,13 +297,14 @@ fn test_session_version6_registration_and_roundtrip() {
     // Contracts 155 + 027-rev + 181 + 184(+revision): v6 registers the two
     // whole-block kinds, v7 the compaction `summary` field, v8 the
     // tool_result image reference form, v9 the hook_failed record and v10
-    // the hook_context_injected record and the v11 subagent-observability
-    // step (origin field + usage/cache-guard kinds) in BOTH the migration
+    // the hook_context_injected record, the v11 subagent-observability
+    // step (origin field + usage/cache-guard kinds) and the v12 usage-kind
+    // attribution-dedup step (review fix 187-F23) in BOTH the migration
     // registry and the versioning changelog (pinned to literals — these ARE
-    // the v5->v6 ... v9->v10 and v10->v11 steps); the kinds roundtrip through
-    // serde snake_case tagging; a synthetic v12 header is refused with
+    // the v5->v6 ... v10->v11 and v11->v12 steps); the kinds roundtrip through
+    // serde snake_case tagging; a synthetic v13 header is refused with
     // VersionTooNew (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 11);
+    assert_eq!(CURRENT_SESSION_VERSION, 12);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
@@ -328,10 +330,14 @@ fn test_session_version6_registration_and_roundtrip() {
         migrations.iter().any(|step| step.change.version == 11),
         "migration registry carries the v11 subagent-observability step"
     );
+    assert!(
+        migrations.iter().any(|step| step.change.version == 12),
+        "migration registry carries the v12 usage-attribution-dedup step"
+    );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        11,
-        "changelog latest session version is the literal 11"
+        12,
+        "changelog latest session version is the literal 12"
     );
     for kind in [
         shadow_protocol::EventKind::ReasoningText {
@@ -356,23 +362,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v12 = json!({
+    let v13 = json!({
         "format": "shadow-session",
-        "version": 12,
+        "version": 13,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v12)
-        .expect_err("v12 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&v13)
+        .expect_err("v13 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 12,
-                current: 11
+                found: 13,
+                current: 12
             }
         ),
         "wrong refusal shape: {refused:?}"
@@ -386,7 +392,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     // the registered identity steps — every event preserved verbatim, the
     // additive forms deserializing cleanly when absent (the additive
     // default).
-    assert_eq!(CURRENT_SESSION_VERSION, 11);
+    assert_eq!(CURRENT_SESSION_VERSION, 12);
     let v7_header = json!({
         "format": "shadow-session",
         "version": 7,
@@ -403,7 +409,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
     assert_eq!(
-        header["version"], 11,
+        header["version"], 12,
         "header bumped to the current version"
     );
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
@@ -439,7 +445,7 @@ fn test_v10_session_reads_unchanged() {
     assert_eq!(migrated.len(), 2, "header + event, nothing dropped");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 11, "header rides to the current version");
+    assert_eq!(header["version"], 12, "header rides to the current version");
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
     // The zero-migration read face: the line parses with origin absent.
     let event: shadow_protocol::Event = serde_json::from_str(event_line).expect("event reads");

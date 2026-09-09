@@ -317,6 +317,23 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event field and kinds only — header identity, no data migration",
     )
     .expect("shipped session v11 migration registers");
+    // Review fix 187-F23: the `subagent_usage` kind loses its in-kind
+    // `subagent_id` / `agent_name` — the envelope `origin` record is the
+    // single attribution face and the duplicate kind fields could disagree
+    // with it with no guard. `min_session_version` for the kind rises to
+    // 12: a v11-header file omits usage lines on downgrade (a bounded
+    // observability loss) and v11 usage lines still read on a v12 reader
+    // (removed keys deserialize as ignored unknown fields).
+    log.register(
+        BreakingChange {
+            version: 12,
+            surface: Surface::Session,
+            description: "subagent_usage drops in-kind attribution fields (origin is the single attribution face; review fix 187-F23)"
+                .to_owned(),
+        },
+        "session: usage kind attribution deduplicated — v11 usage lines read with origin fallback",
+    )
+    .expect("shipped session v12 migration registers");
     log
 }
 

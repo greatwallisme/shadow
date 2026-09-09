@@ -126,6 +126,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "subagent observability: event origin field + usage/cache-guard kinds (contract 187)",
             "header unchanged; event lines gain the additive origin field and two additive subagent kinds",
         ),
+        // v11 -> v12 (review fix 187-F23): the `subagent_usage` kind loses
+        // its in-kind `subagent_id` / `agent_name` (the envelope `origin`
+        // record is the single attribution face). Reading is compatible in
+        // BOTH directions — removed keys deserialize as ignored unknown
+        // fields, so v11 usage lines still load — and the HEADER is
+        // untouched, so the step is an identity on the header.
+        step(
+            12,
+            "subagent_usage drops in-kind attribution fields (review fix 187-F23)",
+            "header unchanged; subagent_usage events attribute through the origin record only",
+        ),
     ]
 }
 

@@ -63,10 +63,25 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// v11 (contract 187): subagent observability vocabulary — the `Event`
 /// struct gains the additive `origin` attribution field (absent keys on
 /// every pre-187 line), and the `subagent_usage` / `subagent_cache_guard`
-/// kinds join. Only those two kinds and origin-bearing lines require an
-/// v11 writer; every other line serializes exactly as before and every
-/// v1..=10 file reads unchanged.
-pub const CURRENT_SESSION_VERSION: u32 = 11;
+/// kinds join. The `origin` field is additive on EVERY version line: it is
+/// an `Event` field, not a kind, so it rides no `min_session_version`
+/// gate — a v10-header downgrade writes origin-bearing lines verbatim and
+/// older readers deserialize them with origin absent (serde default; no
+/// `deny_unknown_fields`). Review fix 187-F18: the former "requires a v11
+/// writer" claim had no mechanism behind it — the doc now describes the
+/// actual behavior.
+///
+/// v12 (review fix 187-F23): the `subagent_usage` kind loses its in-kind
+/// `subagent_id` / `agent_name` — the envelope `origin` record carries the
+/// same values and the duplicate kind fields could disagree with it with
+/// no guard. `min_session_version` for the kind rises to 12, so writing
+/// into a v11-header file OMITS the usage line (a bounded observability
+/// loss, the established downgrade discipline) instead of emitting a
+/// usage shape a v11 reader would reject as Corrupt. A v12 reader still
+/// reads a v11 file's usage lines verbatim: the removed keys deserialize
+/// as ignored unknown fields, and attribution falls back to the `origin`
+/// every usage line has carried since v11.
+pub const CURRENT_SESSION_VERSION: u32 = 12;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

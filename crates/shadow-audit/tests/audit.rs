@@ -762,12 +762,11 @@ fn test_export_bytes_newline_terminated() {
 #[test]
 fn test_subagent_usage_in_audit_projection() {
     // Contract 187: the usage rollup projects with its attribution intact —
-    // the audit face records the delegation cost and the owning subagent.
+    // the audit face records the delegation cost and the owning subagent
+    // (review fix 187-F23: attribution reads the envelope origin).
     let event = event_with_origin(
         1,
         shadow_protocol::EventKind::SubagentUsage {
-            subagent_id: "sub-1".to_owned(),
-            agent_name: "reviewer".to_owned(),
             prompt_cache_hit_tokens: 1_000,
             prompt_cache_miss_tokens: 200,
             completion_tokens: 350,

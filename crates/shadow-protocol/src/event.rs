@@ -356,10 +356,6 @@ pub enum EventKind {
     /// summary-only disk policy (per-delta child progress is live-bus-only,
     /// never a JSONL line).
     SubagentUsage {
-        /// The spawned subagent's id (attribution face).
-        subagent_id: String,
-        /// The agent definition name the child spawned from.
-        agent_name: String,
         /// Prompt tokens the child's rounds served from the provider cache.
         prompt_cache_hit_tokens: u64,
         /// Prompt tokens the child's rounds did not serve from cache.
@@ -509,10 +505,13 @@ impl EventKind {
             // 184 F6 revision): the event only appears when a prompt-form
             // hook produced non-empty stdout.
             Self::HookContextInjected { .. } => 10,
-            // Subagent observability records are v11 vocabulary (contract
-            // 187): the usage rollup appears once per completed delegation
-            // and the cache guard only when a prefix fingerprint drifted.
-            Self::SubagentUsage { .. } | Self::SubagentCacheGuard { .. } => 11,
+            // Subagent observability records are v11+ vocabulary (contract
+            // 187): the cache guard only appears when a prefix fingerprint
+            // drifted (v11). The usage rollup appears once per completed
+            // delegation; review fix 187-F23 removed its in-kind attribution
+            // fields (origin carries them), so its shape is v12.
+            Self::SubagentUsage { .. } => 12,
+            Self::SubagentCacheGuard { .. } => 11,
             _ => 1,
         }
     }
@@ -1711,11 +1710,12 @@ mod tests {
         // v6 pinned the constant at the time; contract 181 moves it to 8
         // (image tool results), contract 184 to 9 (the hook_failed record)
         // and to 10 (the hook additional-context record), contract 187 to
-        // 11 (subagent observability). Whole-block kinds roundtrip through
-        // serde snake_case tagging. The migration registry lives in
-        // shadow-contract (checked there — protocol has no internal
-        // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 11);
+        // 11 (subagent observability) and review fix 187-F23 to 12 (the
+        // usage kind loses its duplicate attribution fields). Whole-block
+        // kinds roundtrip through serde snake_case tagging. The migration
+        // registry lives in shadow-contract (checked there — protocol has
+        // no internal dependencies).
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 12);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1895,16 +1895,17 @@ mod tests {
 
     #[test]
     fn test_subagent_observability_kinds_v11() {
+        // Review fix 187-F23: the usage kind is measurement-only — its
+        // attribution lives on the envelope origin, so its shape is v12
+        // while the cache guard stays v11 vocabulary.
         let usage = EventKind::SubagentUsage {
-            subagent_id: "sub-1".to_owned(),
-            agent_name: "general-purpose".to_owned(),
             prompt_cache_hit_tokens: 1_000,
             prompt_cache_miss_tokens: 200,
             completion_tokens: 350,
             rounds: 2,
             duration_ms: 4_500,
         };
-        assert_eq!(usage.min_session_version(), 11);
+        assert_eq!(usage.min_session_version(), 12);
         assert!(usage.is_audit_event());
         assert_eq!(usage.type_name(), "subagent_usage");
 
@@ -1991,8 +1992,6 @@ mod tests {
                 ok: true,
             },
             EventKind::SubagentUsage {
-                subagent_id: "sub-1".to_owned(),
-                agent_name: "worker".to_owned(),
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
@@ -2172,8 +2171,6 @@ mod tests {
         let usage = v11_event(
             1,
             EventKind::SubagentUsage {
-                subagent_id: "sub-1".to_owned(),
-                agent_name: "general-purpose".to_owned(),
                 prompt_cache_hit_tokens: 1,
                 prompt_cache_miss_tokens: 2,
                 completion_tokens: 3,
@@ -2207,5 +2204,84 @@ mod tests {
             downgraded[0].origin.is_some(),
             "origin is an Event field: it survives the downgrade pass untouched"
         );
+    }
+
+    #[test]
+    fn test_v12_usage_omitted_into_v11_header() {
+        // Review fix 187-F23: the usage kind's shape is v12 (the in-kind
+        // attribution fields are gone). Writing into a v11-header file
+        // OMITS the usage line — a v11 reader would reject the new shape
+        // as Corrupt — while the v11 cache guard and every v1-kind line
+        // still pass through (min_session_version is the single downgrade
+        // source, contract 184 F9 discipline).
+        let usage = v11_event(
+            1,
+            EventKind::SubagentUsage {
+                prompt_cache_hit_tokens: 1,
+                prompt_cache_miss_tokens: 2,
+                completion_tokens: 3,
+                rounds: 1,
+                duration_ms: 4,
+            },
+            None,
+        );
+        let guarded = v11_event(
+            2,
+            EventKind::SubagentCacheGuard {
+                agent_name: "reviewer".to_owned(),
+                previous: 1,
+                current: 2,
+            },
+            None,
+        );
+        let downgraded = consolidate_deltas_for_version(&[usage, guarded], 11);
+        assert_eq!(downgraded.len(), 1, "the v12-only kind is omitted");
+        assert_eq!(downgraded[0].kind.type_name(), "subagent_cache_guard");
+    }
+
+    #[test]
+    fn test_v11_usage_line_with_legacy_keys_reads_on_v12_reader() {
+        // Review fix 187-F23: a v11 file's usage lines carry the removed
+        // in-kind attribution keys. Event has no `deny_unknown_fields`, so
+        // the v12 reader deserializes them as ignored unknown fields and
+        // attribution falls back to the envelope origin the line has
+        // carried since v11 — zero visibility loss on existing files.
+        let legacy_line = serde_json::json!({
+            "seq": 1,
+            "ts": "2026-09-09T00:00:00Z",
+            "turn_id": "sub-1",
+            "kind": {
+                "type": "subagent_usage",
+                "subagent_id": "sub-1",
+                "agent_name": "worker",
+                "prompt_cache_hit_tokens": 10,
+                "prompt_cache_miss_tokens": 20,
+                "completion_tokens": 30,
+                "rounds": 2,
+                "duration_ms": 40
+            },
+            "origin": {
+                "subagent_id": "sub-1",
+                "agent_name": "worker",
+                "depth": 1
+            }
+        });
+        let event: Event = serde_json::from_value(legacy_line).expect("legacy v11 line parses");
+        match event.kind {
+            EventKind::SubagentUsage {
+                prompt_cache_hit_tokens,
+                completion_tokens,
+                rounds,
+                ..
+            } => {
+                assert_eq!(prompt_cache_hit_tokens, 10);
+                assert_eq!(completion_tokens, 30);
+                assert_eq!(rounds, 2);
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+        let origin = event.origin.expect("the origin face carries attribution");
+        assert_eq!(origin.subagent_id, "sub-1");
+        assert_eq!(origin.agent_name, "worker");
     }
 }

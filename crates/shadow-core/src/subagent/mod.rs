@@ -748,7 +748,7 @@ impl SubagentRuntime {
                 () = cancelled => Err(SubagentError::Cancelled),
             }
         };
-        self.finish_gated(spec, subagent_id, origin, now, events, result)
+        self.finish_gated(subagent_id, origin, now, events, result)
     }
 
     /// The completion tail of [`Self::run_gated`]: usage rollup, the stop
@@ -760,7 +760,6 @@ impl SubagentRuntime {
     /// loss shape is gone.
     fn finish_gated(
         &self,
-        spec: &SubagentSpec,
         subagent_id: String,
         origin: Option<EventOrigin>,
         started: chrono::DateTime<chrono::Utc>,
@@ -801,14 +800,15 @@ impl SubagentRuntime {
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
             kind: EventKind::SubagentUsage {
-                subagent_id: subagent_id.clone(),
-                agent_name: spec.name.clone(),
                 prompt_cache_hit_tokens: usage.0,
                 prompt_cache_miss_tokens: usage.1,
                 completion_tokens: usage.2,
                 rounds: usage.3,
                 duration_ms,
             },
+            // Review fix 187-F23: the usage kind carries NO in-kind
+            // attribution — the origin record IS the single attribution
+            // face, so the two can no longer disagree.
             origin: origin.clone(),
         };
         self.live_send(usage_event.clone());

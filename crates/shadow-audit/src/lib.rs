@@ -144,19 +144,26 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
         }
         // Contract 187: the usage rollup and the cache-guard warning are
         // operator-facing execution facts — the cost and the prefix-stability
-        // law both audit. The attribution (subagent id / agent name) rides
-        // the summary.
+        // law both audit. Review fix 187-F23: attribution reads the envelope
+        // `origin` record — the same face the TUI uses — because the kind
+        // no longer carries its own copy. A usage line without origin
+        // cannot exist (the runtime always stamps one), but the fallback
+        // keeps the projection total over hand-built or legacy lines.
         EventKind::SubagentUsage {
-            subagent_id,
-            agent_name,
             prompt_cache_hit_tokens,
             prompt_cache_miss_tokens,
             completion_tokens,
             rounds,
             duration_ms,
-        } => format!(
-            "subagent_usage {agent_name} ({subagent_id}) rounds={rounds} in={prompt_cache_hit_tokens}+{prompt_cache_miss_tokens} out={completion_tokens} ms={duration_ms}"
-        ),
+        } => {
+            let (agent_name, subagent_id) = match event.origin.as_ref() {
+                Some(origin) => (origin.agent_name.as_str(), origin.subagent_id.as_str()),
+                None => ("?", "?"),
+            };
+            format!(
+                "subagent_usage {agent_name} ({subagent_id}) rounds={rounds} in={prompt_cache_hit_tokens}+{prompt_cache_miss_tokens} out={completion_tokens} ms={duration_ms}"
+            )
+        }
         EventKind::SubagentCacheGuard {
             agent_name,
             previous,

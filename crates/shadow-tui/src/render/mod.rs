@@ -1890,13 +1890,21 @@ impl Model {
             } => self.apply_subagent_stop(subagent_id, ok),
             // Contract 187: the usage rollup folds into the running row's
             // Done face and the cache-guard drift raises a warning — both
-            // operator-facing facts on the timeline.
+            // operator-facing facts on the timeline. Review fix 187-F23:
+            // attribution rides the envelope origin (the kind no longer
+            // duplicates it); the fallback keeps unmatched-origin usage
+            // degrading to the plain notice below instead of panicking.
             EventKind::SubagentUsage {
-                ref subagent_id,
-                completion_tokens,
-                duration_ms,
+                ref completion_tokens,
+                ref duration_ms,
                 ..
-            } => self.apply_subagent_usage(subagent_id, completion_tokens, duration_ms),
+            } => {
+                let subagent_id = event
+                    .origin
+                    .as_ref()
+                    .map_or("?", |origin| origin.subagent_id.as_str());
+                self.apply_subagent_usage(subagent_id, *completion_tokens, *duration_ms);
+            }
             EventKind::SubagentCacheGuard {
                 ref agent_name,
                 previous,
@@ -7928,18 +7936,7 @@ mod dream_tests {
                 fingerprint: 7,
             },
         ));
-        model.apply(typed_event(
-            3,
-            EventKind::SubagentUsage {
-                subagent_id: "sub-9".to_owned(),
-                agent_name: "reviewer".to_owned(),
-                prompt_cache_hit_tokens: 1_000,
-                prompt_cache_miss_tokens: 200,
-                completion_tokens: 350,
-                rounds: 2,
-                duration_ms: 4_500,
-            },
-        ));
+        model.apply(usage_event(3, "sub-9", 350, 4_500));
         // Review 187-F15: usage alone must NOT arm the ok face — a row with
         // usage but no stop record stays honest about being unresolved.
         let mid_row = tool_card_of(&model).subagent_rows()[0].clone();
@@ -8175,18 +8172,25 @@ mod dream_tests {
     }
 
     fn usage_event(seq: u64, id: &str, tokens: u64, ms: u64) -> shadow_protocol::Event {
-        typed_event(
+        let mut event = typed_event(
             seq,
             EventKind::SubagentUsage {
-                subagent_id: id.to_owned(),
-                agent_name: "reviewer".to_owned(),
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: tokens,
                 rounds: 1,
                 duration_ms: ms,
             },
-        )
+        );
+        // Review fix 187-F23: usage attribution rides the envelope origin
+        // (the kind no longer carries a copy) — production usage records
+        // are always origin-bearing, so the test face stamps one too.
+        event.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: id.to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+        });
+        event
     }
 
     #[test]
