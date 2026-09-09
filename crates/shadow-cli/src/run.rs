@@ -2621,19 +2621,16 @@ pub async fn run(
             if let Err(e) = agent.inject_memory_recall(&injection.body) {
                 err_out(format!("shadow: warning: memory recall inject failed: {e}"));
             } else {
-                events.push(shadow_protocol::Event {
-                    seq: events.last().map_or(1, |e| e.seq + 1),
-                    ts: shadow_core::agent::session_clock().now(),
-                    turn_id: events
-                        .last()
-                        .map(|event| event.turn_id.clone())
-                        .unwrap_or_default(),
-                    kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                // 187-F14: parent-attributed turn id from the loop counter,
+                // never positional (the tail of `events` can be a
+                // child-attributed record whose turn id is a subagent_id).
+                events.push(agent.parent_envelope(
+                    events.last().map_or(1, |e| e.seq + 1),
+                    shadow_protocol::EventKind::MemoryRecallInjected {
                         topics: injection.stems,
                         content: injection.body,
                     },
-                    origin: None,
-                });
+                ));
             }
         }
     }
@@ -2643,19 +2640,16 @@ pub async fn run(
     // with the process (CC finalizePendingAsyncHooks parity). Exit-path
     // only: the turn flow and 013's fire-and-forget faces are untouched.
     agent.reap_background_hook_failures();
+    // 187-F14: the reap batch's turn id is parent-attributed from the loop's
+    // own counter, not inferred from `events` — a delegation-failing turn's
+    // tail can be a child-attributed record whose turn id is a subagent_id,
+    // which would misattribute the hook failure to that subagent.
     let mut exit_reap: Vec<shadow_protocol::Event> = agent
         .take_pending_hook_failures()
         .into_iter()
         .enumerate()
-        .map(|(index, kind)| shadow_protocol::Event {
-            seq: events.last().map_or(1, |e| e.seq + 1) + index as u64,
-            ts: shadow_core::agent::session_clock().now(),
-            turn_id: events
-                .last()
-                .map(|event| event.turn_id.clone())
-                .unwrap_or_default(),
-            kind,
-            origin: None,
+        .map(|(index, kind)| {
+            agent.parent_envelope(events.last().map_or(1, |e| e.seq + 1) + index as u64, kind)
         })
         .collect();
     events.append(&mut exit_reap);
@@ -3384,19 +3378,13 @@ mod tests {
             .inject_memory_recall(&injection.body)
             .expect("the recall payload injects");
         let recall_body = injection.body.clone();
-        events.push(shadow_protocol::Event {
-            seq: events.last().map_or(1, |e| e.seq + 1),
-            ts: shadow_core::agent::session_clock().now(),
-            turn_id: events
-                .last()
-                .map(|event| event.turn_id.clone())
-                .unwrap_or_default(),
-            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+        events.push(agent.parent_envelope(
+            events.last().map_or(1, |e| e.seq + 1),
+            shadow_protocol::EventKind::MemoryRecallInjected {
                 topics: injection.stems,
                 content: injection.body,
             },
-            origin: None,
-        });
+        ));
         store
             .append_batch(&sid, &events)
             .expect("the turn batch persists");

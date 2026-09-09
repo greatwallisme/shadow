@@ -1949,27 +1949,17 @@ async fn event_loop(
                             && let Some(sid) = session_id.as_deref()
                             && let Some(store) = store.as_ref()
                         {
-                            let (seq, last_turn_id) =
-                                store.load(sid).map_or((0, String::new()), |loaded| {
-                                    (
-                                        loaded.events.last().map_or(0, |e| e.seq),
-                                        loaded
-                                            .events
-                                            .last()
-                                            .map(|e| e.turn_id.clone())
-                                            .unwrap_or_default(),
-                                    )
-                                });
+                            // 187-F14: the reap batch's turn id comes from the
+                            // loop's own counter — the session file's last
+                            // line can be a child-attributed record (turn id
+                            // = subagent_id), so positional inference from the
+                            // file tail misattributes the failure. seqs are
+                            // positional carry-along only: `append_batch`
+                            // renumbers at the write boundary.
                             let batch: Vec<shadow_protocol::Event> = failures
                                 .into_iter()
                                 .enumerate()
-                                .map(|(index, kind)| shadow_protocol::Event {
-                                    seq: seq + index as u64 + 1,
-                                    ts: shadow_core::agent::session_clock().now(),
-                                    turn_id: last_turn_id.clone(),
-                                    kind,
-                                    origin: None,
-                                })
+                                .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
                                 .collect();
                             if let Err(e) = store.append_batch(sid, &batch) {
                                 model.warn_notice(format!("persist failed: {e}"));
@@ -2549,20 +2539,16 @@ async fn event_loop(
                                         if let Err(e) = agent.inject_memory_recall(&injection.body) {
                                             model.warn_notice(format!("inject failed: {e}"));
                                         }
-                                        let turn_id = events
-                                            .last()
-                                            .map(|event| event.turn_id.clone())
-                                            .unwrap_or_default();
-                                        let recall_event = shadow_protocol::Event {
-                                            seq: events.last().map_or(1, |e| e.seq + 1),
-                                            ts: shadow_core::agent::session_clock().now(),
-                                            turn_id,
-                                            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+                                        // 187-F14: parent-attributed turn id from the
+                                        // loop counter, never positional (the tail of
+                                        // `events` can be a child-attributed record).
+                                        let recall_event = agent.parent_envelope(
+                                            events.last().map_or(1, |e| e.seq + 1),
+                                            shadow_protocol::EventKind::MemoryRecallInjected {
                                                 topics: injection.stems,
                                                 content: injection.body,
                                             },
-                                        origin: None,
-                                        };
+                                        );
                                         if let Some(store) = &store {
                                             persist_turn_tail(
                                                 store,

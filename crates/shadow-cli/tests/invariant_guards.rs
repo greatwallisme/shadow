@@ -1816,3 +1816,60 @@ fn test_mcp_refresh_unknown_name_and_per_server_isolation() {
         }
     }
 }
+
+/// Review fix 187-F14: a caller-side parent-attributed envelope (the reap
+/// batch, the recall-injection event) must take its turn id from the agent
+/// loop's own counter through `AgentLoop::parent_envelope` — never from the
+/// tail of an event vec or a session file. Those tails can hold
+/// child-attributed records whose turn id is a subagent id, so positional
+/// inference (`turn_id: events...last()`) misattributes the parent record.
+/// The guard scans the three mode entry points' production source: the
+/// positional-inference pattern is extinct there, every envelope flows
+/// through the single constructor, and the constructor is referenced exactly
+/// where envelopes are actually built (a reference with zero sites is a dead
+/// write path, not a pass).
+#[test]
+fn guard_parent_attributed_envelopes_use_loop_turn_id() {
+    let production: &[(&str, String)] = &[
+        ("rpc.rs", cli_source("rpc.rs")),
+        ("run.rs", cli_source("run.rs")),
+        ("interactive.rs", cli_source("interactive.rs")),
+    ];
+    for (file, source) in production {
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        // The positional-inference pattern (the vec-tail turn id) is extinct
+        // in production — any reappearance is a regression to 187-F14.
+        assert!(
+            !non_test.contains("turn_id: events"),
+            "{file} must not infer a parent envelope's turn id positionally \
+             from the events tail (187-F14); use AgentLoop::parent_envelope"
+        );
+        // The store-file tail is the second positional face (the interactive
+        // reap used to read the session file's last line).
+        assert!(
+            !non_test.contains("last_turn_id"),
+            "{file} must not carry a session-file tail turn_id reader \
+             (187-F14); use AgentLoop::parent_envelope"
+        );
+    }
+    // Per-file constructor site counts: each mode's known envelope write
+    // paths stay wired through the single constructor (a count dropping to
+    // zero means the write path vanished; an uncounted site appearing means
+    // a new face joined — extend the expected set, never widen the pattern).
+    // rpc: the reap batch + the parked-recall consumption. run: the recall
+    // injection + the exit reap batch (the 3381-region site lives in the
+    // test module). interactive: the exit reap batch + the parked-recall
+    // consumption.
+    let expected: &[(&str, usize)] = &[("rpc.rs", 2), ("run.rs", 2), ("interactive.rs", 2)];
+    for (file, expected_count) in expected {
+        let source = cli_source(file);
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        let actual = non_test.matches("agent.parent_envelope(").count();
+        assert_eq!(
+            actual, *expected_count,
+            "{file} builds {expected_count} parent envelopes through the \
+             single constructor, found {actual} — either a site lost the \
+             187-F14 attribution or an uncounted site appeared"
+        );
+    }
+}

@@ -485,15 +485,15 @@ async fn handle(
                             .take_pending_hook_failures()
                             .into_iter()
                             .enumerate()
-                            .map(|(index, kind)| shadow_protocol::Event {
-                                seq: events.last().map_or(1, |e| e.seq + 1) + index as u64,
-                                ts: shadow_core::agent::session_clock().now(),
-                                turn_id: events
-                                    .last()
-                                    .map(|event| event.turn_id.clone())
-                                    .unwrap_or_default(),
-                                kind,
-                                origin: None,
+                            .map(|(index, kind)| {
+                                // 187-F14: the envelope's turn id comes from
+                                // the loop's own counter, not from `events` —
+                                // the tail can be a child-attributed record
+                                // whose turn id is a subagent_id.
+                                agent.parent_envelope(
+                                    events.last().map_or(1, |e| e.seq + 1) + index as u64,
+                                    kind,
+                                )
                             })
                             .collect();
                         events.append(&mut reaped);
@@ -597,19 +597,13 @@ async fn consume_parked_recall_into(
         if agent.inject_memory_recall(&injection.body).is_err() {
             return;
         }
-        events.push(shadow_protocol::Event {
-            seq: events.last().map_or(1, |e| e.seq + 1),
-            ts: shadow_core::agent::session_clock().now(),
-            turn_id: events
-                .last()
-                .map(|event| event.turn_id.clone())
-                .unwrap_or_default(),
-            kind: shadow_protocol::EventKind::MemoryRecallInjected {
+        events.push(agent.parent_envelope(
+            events.last().map_or(1, |e| e.seq + 1),
+            shadow_protocol::EventKind::MemoryRecallInjected {
                 topics: injection.stems,
                 content: injection.body,
             },
-            origin: None,
-        });
+        ));
     }
 }
 

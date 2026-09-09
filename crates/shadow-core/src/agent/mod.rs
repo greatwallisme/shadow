@@ -2073,6 +2073,47 @@ impl AgentLoop {
         format!("turn-{}", self.turn_counter + 1)
     }
 
+    /// The turn id of the turn that just completed (or is in flight): the
+    /// counter's own form, the sibling of [`Self::next_turn_id`]. The single
+    /// source for every caller-side parent-attributed envelope (review fix
+    /// 187-F14): a completed turn's events, a drained subagent tail's tail
+    /// record, or the session file's last line can all carry a CHILD turn id
+    /// (the attribution stamp is `subagent_id`), so positional inference from
+    /// those tails misattributes a parent-produced record to a subagent.
+    /// Deriving the id from the loop's own counter instead is correct across
+    /// the three call phases: after a completed `run_turn` (id = the turn that
+    /// produced `events`), after a mid-turn drain (id = the in-flight turn's
+    /// id, minted at the boundary), and on exit paths when the loop never ran
+    /// (id falls back to `turn-0`'s empty face, which the positional
+    /// inference also produced via `unwrap_or_default`).
+    #[must_use]
+    pub fn last_turn_id(&self) -> String {
+        format!("turn-{}", self.turn_counter)
+    }
+
+    /// Builds a caller-side parent-attributed [`Event`] envelope for a kind
+    /// the agent loop itself produced — the single constructor for the
+    /// post-turn / boundary / exit faces that assemble events outside
+    /// `run_turn` (review fix 187-F14). The `turn_id` comes from the loop's
+    /// own counter via [`Self::last_turn_id`], never from the tail of an
+    /// event vec or a session file: those tails can hold child-attributed
+    /// records whose `turn_id` is a `subagent_id`, so envelope attribution
+    /// must not ride them. `origin` is `None` by construction — this is a
+    /// parent-produced record, the same face as the 2253 boundary drain.
+    ///
+    /// `seq` is positional carry-along only (the envelope's in-memory face);
+    /// the session store renumbers at the write boundary.
+    #[must_use]
+    pub fn parent_envelope(&self, seq: u64, kind: EventKind) -> Event {
+        Event {
+            seq,
+            ts: session_clock().now(),
+            turn_id: self.last_turn_id(),
+            kind,
+            origin: None,
+        }
+    }
+
     /// Allocates the next dedicated compaction turn id (`compact-<n>`): the
     /// Compaction event belongs to its own id family, so it never shares a
     /// turn id with the next real turn and the audit projection can tell a
@@ -5265,6 +5306,98 @@ mod tests {
             started.turn_id, "turn-3",
             "the turn counter is not consumed by the compaction"
         );
+    }
+
+    #[tokio::test]
+    async fn test_parent_envelope_turn_id_is_loop_owned() {
+        // Review fix 187-F14: the caller-side parent-attributed envelope takes
+        // its turn id from the loop's OWN counter — never from the tail of an
+        // event vec or the session file. Child-attributed records (turn id =
+        // subagent_id) are real and reachable on both faces: mid-vec through
+        // the drain, and at the store tail after an interrupted delegation's
+        // mid-turn flush. The discriminating comparison: positional
+        // inference on a child-attributed tail yields the SUBAGENT id, while
+        // the envelope still carries the parent's turn id.
+        let (cwd, _guard) = temp_cwd();
+        let task_call = ProviderChunk::ToolCall {
+            call_id: "call-env".to_owned(),
+            tool_name: "task".to_owned(),
+            arguments: serde_json::json!({ "prompt": "delegate" }),
+        };
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![task_call], vec![text_chunk("done")]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let mut context = ToolContext::new(cwd, std::env::temp_dir());
+        context.subagent = Some(Arc::new(EventfulRunner::default()));
+        let context = Arc::new(context);
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("delegate the thing").expect("injects");
+        let events = loop_.run_turn().await.expect("turn succeeds");
+        // The turn's vec really carries child-attributed records (the
+        // drain keeps their subagent turn id — contract 187; the
+        // EventfulRunner stamps `turn_id = "child"`).
+        assert!(
+            events.iter().any(|event| event.turn_id == "child"
+                && matches!(event.kind, EventKind::SubagentStart { .. })),
+            "precondition: the vec carries child-attributed records"
+        );
+        // The hazard shape (the store tail after an interrupted delegation's
+        // mid-turn flush; a vec tail if emission ordering ever shifts): the
+        // child record IS the last line. Positional inference would
+        // attribute the parent-produced envelope to the subagent.
+        let child_tail = events
+            .iter()
+            .find(|event| event.turn_id == "child")
+            .expect("the drained child record");
+        let positional = child_tail.turn_id.clone();
+        let envelope = loop_.parent_envelope(
+            1,
+            EventKind::HookFailed {
+                hook: "hooks.stop".to_owned(),
+                event: "stop".to_owned(),
+                reason: "exit 7".to_owned(),
+            },
+        );
+        assert_ne!(
+            envelope.turn_id, positional,
+            "the two turn-id sources differ exactly on the child-attributed tail"
+        );
+        assert_eq!(
+            envelope.turn_id, "turn-1",
+            "the envelope is attributed to the PARENT turn"
+        );
+        assert!(envelope.origin.is_none(), "parent-produced: no origin");
+        assert_eq!(
+            loop_.last_turn_id(),
+            "turn-1",
+            "last_turn_id is the counter's own form (the completed turn)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parent_envelope_before_any_turn_falls_back() {
+        // On an exit path where the loop never ran (e.g. a bare quit), the
+        // counter is 0 and the envelope falls back to the same empty face the
+        // positional inference produced via `unwrap_or_default` — the
+        // envelope's seq is positional carry-along, the store renumbers at
+        // the write boundary.
+        let (cwd, _guard) = temp_cwd();
+        let (loop_, _capture) = loop_with_capture(cwd, 25_000, Arc::new(SystemClock));
+        let envelope = loop_.parent_envelope(
+            3,
+            EventKind::TurnStarted {
+                model: "m".to_owned(),
+                provider: "p".to_owned(),
+            },
+        );
+        assert_eq!(envelope.seq, 3);
+        assert_eq!(
+            envelope.turn_id, "turn-0",
+            "the no-turn fallback keeps the counter's form"
+        );
+        assert!(envelope.origin.is_none());
     }
 
     #[tokio::test]

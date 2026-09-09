@@ -799,49 +799,72 @@ fn test_subagent_cache_guard_in_audit_projection() {
 
 #[test]
 fn test_spawn_records_depth_in_audit() {
-    // Contract 187 depth-chain face: the origin record's depth field rides
-    // the audit-adjacent Event stream so a spawn tree (0 -> 1 -> 2) is
-    // reconstructable from the records.
-    let root = Event {
-        turn_id: "sub-a".to_owned(),
-        origin: Some(shadow_protocol::EventOrigin {
+    // Contract 187 depth-chain face, driven through the REAL projection
+    // (review fix 187-F16): raw spawn events for a three-layer chain
+    // (0 -> 1 -> 2) go in, `project` runs, and the audit summaries carry
+    // each layer's depth so the spawn tree is reconstructable from the
+    // records alone. The old shape filtered the events' own origin fields
+    // back out — a projection that dropped depth would have stayed green.
+    let root = event(
+        3,
+        EventKind::SubagentStart {
+            agent_name: "root".to_owned(),
             subagent_id: "sub-a".to_owned(),
-            agent_name: "worker".to_owned(),
             depth: 1,
-        }),
-        ..event(
-            3,
-            EventKind::SubagentStart {
-                agent_name: "worker".to_owned(),
-                subagent_id: "sub-a".to_owned(),
-                depth: 1,
-                fingerprint: 7,
-            },
-        )
-    };
-    let grandchild = Event {
-        turn_id: "sub-b".to_owned(),
-        origin: Some(shadow_protocol::EventOrigin {
-            subagent_id: "sub-b".to_owned(),
+            fingerprint: 7,
+        },
+    );
+    let child = event(
+        4,
+        EventKind::SubagentStart {
             agent_name: "worker".to_owned(),
+            subagent_id: "sub-b".to_owned(),
             depth: 2,
-        }),
-        ..event(
-            4,
-            EventKind::SubagentStart {
-                agent_name: "worker".to_owned(),
-                subagent_id: "sub-b".to_owned(),
-                depth: 2,
-                fingerprint: 7,
-            },
-        )
-    };
-    assert!(shadow_audit::is_audit_event(&root.kind));
-    assert!(shadow_audit::is_audit_event(&grandchild.kind));
-    let depths: Vec<u32> = [&root, &grandchild]
-        .iter()
-        .filter_map(|e| e.origin.as_ref())
-        .map(|o| o.depth)
+            fingerprint: 7,
+        },
+    );
+    let grandchild = event(
+        5,
+        EventKind::SubagentStart {
+            agent_name: "worker".to_owned(),
+            subagent_id: "sub-c".to_owned(),
+            depth: 3,
+            fingerprint: 7,
+        },
+    );
+    for (layer, event) in [
+        ("root", &root),
+        ("child", &child),
+        ("grandchild", &grandchild),
+    ] {
+        assert!(
+            shadow_audit::is_audit_event(&event.kind),
+            "{layer} start is an audit event"
+        );
+    }
+    let records: Vec<_> = [&root, &child, &grandchild]
+        .into_iter()
+        .filter_map(project)
         .collect();
-    assert_eq!(depths, vec![1, 2], "depth chain is reconstructable");
+    assert_eq!(
+        records.len(),
+        3,
+        "every layer's start projects into the audit trail"
+    );
+    let depths: Vec<u32> = records
+        .iter()
+        .filter_map(|record| {
+            record
+                .summary
+                .split("depth=")
+                .nth(1)
+                .and_then(|tail| tail.split(' ').next())
+                .and_then(|depth| depth.parse().ok())
+        })
+        .collect();
+    assert_eq!(
+        depths,
+        vec![1, 2, 3],
+        "the projected summaries carry the incrementing depth chain"
+    );
 }
