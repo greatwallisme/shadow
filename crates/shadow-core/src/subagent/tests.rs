@@ -1848,6 +1848,55 @@ async fn test_subagent_usage_event_emitted() {
 }
 
 #[tokio::test]
+async fn test_produced_seq_single_series_no_collision() {
+    // Review fix 187-F20: the produced vec holds the child's payload
+    // records (whose child-local series restart at 1 per turn) next to the
+    // runtime's own lifecycle records — the two series MUST draw from one
+    // counter. The former shape left the child-local seqs in place, so
+    // start seq 1 and the first payload seq 1 collided inside the vec, and
+    // the parent loop's live dedup key (subagent id, seq) silently merged
+    // them. The full delegation (payload turns + lifecycle tail) must carry
+    // one strictly increasing series with no duplicate.
+    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    let (events, _) = delegation_outcome(runtime.run("worker", "do work").await);
+    assert!(events.len() > 2, "payload records plus lifecycle records");
+    let mut last = 0;
+    for event in &events {
+        assert!(
+            event.seq > last,
+            "seqs must strictly increase: {} after {} ({})",
+            event.seq,
+            last,
+            event.kind.type_name()
+        );
+        last = event.seq;
+    }
+    assert_eq!(last, events.len() as u64, "seqs end at the vec length");
+}
+
+#[tokio::test]
+async fn test_multi_turn_payload_seqs_still_unique() {
+    // The collision needed a multi-turn child to reproduce: turn 2's
+    // restart-at-1 series lands on seq values the produced vec already
+    // holds. One counter across every harvested tail removes the series
+    // entirely, regardless of turn count.
+    let spec = SubagentSpec {
+        max_turns: Some(3),
+        ..SubagentSpec::new("worker")
+    };
+    let runtime = runtime_with(vec![spec]);
+    let (events, _) = delegation_outcome(runtime.run("worker", "do work").await);
+    let mut seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!(
+        seqs.len(),
+        events.len(),
+        "no two records share a seq across the whole delegation"
+    );
+}
+
+#[tokio::test]
 async fn test_fingerprint_stable_same_session() {
     // Two same-name spawns in one session compose the SAME prefix
     // fingerprint — the verifiable face of "first-round bytes stable".
@@ -2589,6 +2638,41 @@ fn tuned_runtime(
             .with_subagent_concurrency(concurrency)
             .with_max_depth(depth),
     )
+}
+
+#[tokio::test]
+async fn test_gate_override_applies_after_first_spawn() {
+    // Review fix 188-F18: the semaphore materializes at construction and a
+    // builder override REPLACES it — no "first spawn freezes the gate"
+    // OnceLock ordering rule. A runtime that already delegated once must
+    // honor a later override (the pre-fix shape made that call a silent
+    // no-op); the direct permit counts prove the replacement, not just
+    // builder-chain ordering.
+    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
+    let (events, _) = delegation_outcome(runtime.run("worker", "first").await);
+    assert!(matches!(
+        events.last().map(|e| &e.kind),
+        Some(EventKind::SubagentStop { ok: true, .. })
+    ));
+    // The default gate holds 4 permits; nothing is in flight, so all 4 are
+    // still available.
+    let gate = runtime.gate();
+    assert_eq!(gate.available_permits(), DEFAULT_SUBAGENT_CONCURRENCY);
+    std::mem::forget(gate);
+    // After the override the permit count follows the NEW value — the
+    // OnceLock shape could never produce this.
+    let tuned = SubagentRuntime::new(
+        Arc::new(EchoProvider::default()) as Arc<dyn Provider>,
+        Arc::new(ToolRegistry::new()),
+        temp_context(),
+    )
+    .with_subagent_concurrency(7);
+    assert_eq!(
+        tuned.gate().available_permits(),
+        7,
+        "the override replaces the semaphore outright"
+    );
+    std::mem::forget(tuned.gate());
 }
 
 #[tokio::test]

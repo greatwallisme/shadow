@@ -23,6 +23,7 @@ use shadow_protocol::{Event, EventKind, ToolResultRef};
 use shadow_provider::{ChatMessage, Provider};
 use thiserror::Error;
 
+use crate::agent::next_seq;
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
 use crate::compaction::fit_tokens;
 use crate::tools::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
@@ -104,9 +105,12 @@ pub const TASK_TOOL_NAME: &str = "task";
 /// one grandchild generation. A child whose next spawn would exceed the
 /// ceiling gets `task` filtered OUT of its registry (structural, never an
 /// error path: the model simply cannot recurse further, the same shape CC's
-/// tool-list filtering takes). Single source: the production runtime reads
-/// this constant, never a literal.
-pub const DEFAULT_MAX_DEPTH: u32 = 2;
+/// tool-list filtering takes). Single source: derived from the config
+/// crate's documented default (review fix 188-F7 — the former twin
+/// literal here could drift from `resolve_agent_settings`'s documented
+/// default with no guard, the exec-timeout drift class the 2026-09-01
+/// review fixed once already).
+pub const DEFAULT_MAX_DEPTH: u32 = shadow_config::DEFAULT_MAX_DEPTH;
 
 /// The default subagent-layer concurrency gate (contract 188): at most 4
 /// child loops run at once; the 5th concurrent spawn waits on the semaphore
@@ -115,7 +119,9 @@ pub const DEFAULT_MAX_DEPTH: u32 = 2;
 /// orchestrator's tool-layer `PARALLEL_LIMIT = 8`: 8 bounds concurrent tool
 /// executions per batch, 4 bounds concurrent child LOOPS (a task call holds
 /// one tool-layer slot while its semaphore slot bounds the loop itself).
-pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
+/// Single source: derived from the config crate's documented default, the
+/// same shape [`crate::tools::DEFAULT_EXEC_TIMEOUT`] rides.
+pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = shadow_config::DEFAULT_SUBAGENT_CONCURRENCY;
 
 /// The minimum run budget left after a queue wait consumed the whole
 /// whole-turn boundary (contract 188): an exhausted budget still gets a
@@ -226,17 +232,16 @@ pub struct SubagentRuntime {
     /// The nesting-depth ceiling (contract 187): `DEFAULT_MAX_DEPTH` unless
     /// overridden.
     max_depth: u32,
-    /// The subagent-layer concurrency permit count (contract 188):
-    /// `DEFAULT_SUBAGENT_CONCURRENCY` unless overridden. Read once when the
-    /// semaphore materializes on the first spawn.
-    subagent_concurrency: usize,
-    /// The subagent-layer concurrency gate (contract 188): lazily built from
-    /// `subagent_concurrency` on first spawn so the builder stays
-    /// non-async. A `OnceLock` keeps the runtime `Send + Sync` and makes the
-    /// resolved permit count single-sourced: every spawn after the first
-    /// reuses the same semaphore, so a mid-session builder override could
-    /// only ever affect a runtime before its first delegation.
-    gate: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// The subagent-layer concurrency gate (contract 188): `Arc<Semaphore>`
+    /// materialized at construction from the default permit count
+    /// (review fix 188-F18 — the former `OnceLock` + permit-count pair
+    /// deferred materialization to the first spawn, making a late
+    /// `with_subagent_concurrency` call a silent no-op with no error or
+    /// warning). `Semaphore::new` is a synchronous function, so the builder
+    /// needs no async: `with_subagent_concurrency` simply REPLACES the
+    /// semaphore, so the last builder call before the runtime enters
+    /// service wins — ordinary builder semantics, no hidden ordering rule.
+    gate: Arc<tokio::sync::Semaphore>,
     /// The parent turn's cancel flag (contract 188 cancel propagation),
     /// shared with the owning `AgentLoop` through the same slot the tool
     /// layer reads (contract 153). `None` in headless tests — those runs
@@ -286,8 +291,7 @@ impl SubagentRuntime {
             specs: Vec::new(),
             boundary: ChildBoundary::default(),
             max_depth: DEFAULT_MAX_DEPTH,
-            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
-            gate: std::sync::OnceLock::new(),
+            gate: Arc::new(tokio::sync::Semaphore::new(DEFAULT_SUBAGENT_CONCURRENCY)),
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             self_handle: std::sync::OnceLock::new(),
@@ -344,12 +348,17 @@ impl SubagentRuntime {
     }
 
     /// Overrides the subagent-layer concurrency gate (contract 188). Unset
-    /// keeps [`DEFAULT_SUBAGENT_CONCURRENCY`]. The semaphore materializes on
-    /// the FIRST spawn, so this override only takes effect before the first
-    /// delegation — the documented builder-order rule.
+    /// keeps [`DEFAULT_SUBAGENT_CONCURRENCY`]. The semaphore is REPLACED,
+    /// so the override takes effect whenever it runs relative to the first
+    /// delegation — no "first spawn freezes the gate" ordering rule exists
+    /// anymore (review fix 188-F18: the OnceLock shape made a post-spawn
+    /// override a silent no-op; here the last builder call before service
+    /// wins, which is the only builder semantics a caller can reason
+    /// about). A runtime already mid-session should not be retuned; per
+    /// the contract the gate is a startup-face knob.
     #[must_use]
     pub fn with_subagent_concurrency(mut self, concurrency: usize) -> Self {
-        self.subagent_concurrency = concurrency;
+        self.gate = Arc::new(tokio::sync::Semaphore::new(concurrency));
         self
     }
 
@@ -368,13 +377,11 @@ impl SubagentRuntime {
         self.cancel_flag.get().cloned()
     }
 
-    /// The concurrency semaphore, materialized on first use (contract 188):
-    /// `subagent_concurrency` permits, one held per in-flight child loop.
+    /// The concurrency semaphore (contract 188): `subagent_concurrency`
+    /// permits, one held per in-flight child loop. Materialized at
+    /// construction (review fix 188-F18).
     fn gate(&self) -> Arc<tokio::sync::Semaphore> {
-        Arc::clone(
-            self.gate
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(self.subagent_concurrency))),
-        )
+        Arc::clone(&self.gate)
     }
 
     /// Registers spawnable agent specs by name.
@@ -716,7 +723,7 @@ impl SubagentRuntime {
         self.live_send(events[0].clone());
         if let Some(guard) = guard_kind {
             let guard_event = Event {
-                seq: events.len() as u64 + 1,
+                seq: next_seq(&events),
                 ts: self.clock.now(),
                 turn_id: subagent_id.clone(),
                 kind: guard,
@@ -769,7 +776,7 @@ impl SubagentRuntime {
             Err(error) => {
                 let message = error.to_string();
                 let error_event = Event {
-                    seq: events.len() as u64 + 1,
+                    seq: next_seq(&events),
                     ts: self.clock.now(),
                     turn_id: subagent_id.clone(),
                     kind: EventKind::Error {
@@ -790,7 +797,7 @@ impl SubagentRuntime {
             .num_milliseconds()
             .max(0) as u64;
         let usage_event = Event {
-            seq: events.len() as u64 + 1,
+            seq: next_seq(&events),
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
             kind: EventKind::SubagentUsage {
@@ -807,7 +814,7 @@ impl SubagentRuntime {
         self.live_send(usage_event.clone());
         events.push(usage_event);
         let stop_event = Event {
-            seq: events.len() as u64 + 1,
+            seq: next_seq(&events),
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
             kind: EventKind::SubagentStop { subagent_id, ok },
@@ -1053,7 +1060,12 @@ impl SubagentRuntime {
                     // 188-F6): the harvested, attributed, capped tail hits
                     // the live channel as a contiguous unit so the parent
                     // loop forwards it while the delegation is still
-                    // running.
+                    // running. Seqs are normalized FIRST (review fix
+                    // 187-F20): the child's per-turn restart-at-1 series
+                    // collided with the produced vec's own len+1 series,
+                    // and the parent's live dedup key rides the (subagent
+                    // id, seq) pair.
+                    Self::renumber_tail(&mut turn_events, events);
                     for event in &turn_events {
                         self.live_send(event.clone());
                     }
@@ -1069,6 +1081,7 @@ impl SubagentRuntime {
                     let mut tail: Vec<Event> = child.last_events().to_vec();
                     budget.cap_events(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
+                    Self::renumber_tail(&mut tail, events);
                     for event in &tail {
                         self.live_send(event.clone());
                     }
@@ -1109,6 +1122,7 @@ impl SubagentRuntime {
                     if !productive {
                         return Err(SubagentError::Failed(error.to_string()));
                     }
+                    Self::renumber_tail(&mut tail, events);
                     for event in &tail {
                         self.live_send(event.clone());
                     }
@@ -1178,6 +1192,22 @@ impl SubagentRuntime {
                 // double allocation per attributed event.
                 event.origin = Some(origin.clone());
             }
+        }
+    }
+
+    /// Normalizes a harvested child tail's seqs against the produced vec
+    /// (review fix 187-F20): each child turn restarts its seqs at 1, which
+    /// collided with the produced vec's own len+1 series (start seq 1,
+    /// first payload seq 1, …). The parent loop's live dedup key rides the
+    /// (subagent id, seq) pair, so a collision silently swallowed records.
+    /// Runs AFTER [`Self::attribute_tail`] and BEFORE the first
+    /// `live_send` of the tail, so every face (live forward and drain)
+    /// sees the same seq for the same record. The runtime's own lifecycle
+    /// records allocate through the same [`crate::agent::next_seq`] — one
+    /// counter per produced vec, no second series.
+    fn renumber_tail(tail: &mut [Event], produced: &[Event]) {
+        for (count, event) in (produced.len()..).zip(tail.iter_mut()) {
+            event.seq = crate::agent::next_seq_at(count);
         }
     }
 }
@@ -1587,10 +1617,7 @@ pub fn cli_runtime_with_boundary_and_specs(
         base_context,
         boundary,
         custom_specs,
-        shadow_config::AgentSettings {
-            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
-            max_depth: DEFAULT_MAX_DEPTH,
-        },
+        shadow_config::AgentSettings::default(),
     )
 }
 
@@ -1683,10 +1710,7 @@ pub fn wire_runtime_capabilities_with_boundary_and_specs(
         context,
         boundary,
         custom_specs,
-        shadow_config::AgentSettings {
-            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
-            max_depth: DEFAULT_MAX_DEPTH,
-        },
+        shadow_config::AgentSettings::default(),
     )
 }
 

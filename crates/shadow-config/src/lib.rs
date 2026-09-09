@@ -1399,7 +1399,12 @@ pub fn resolve_tool_limits(config: Option<&Config>) -> Result<ToolLimits, String
 /// The subagent runtime settings resolved at ONE assembly point (contract
 /// 188): the child-loop concurrency gate and the nesting-depth ceiling.
 /// Lives next to [`SessionLimits`] so every assembly face consumes a single
-/// resolver — a per-entry re-derivation would let the faces drift.
+/// resolver — a per-entry re-derivation would let the faces drift. The
+/// `Default` face IS the documented default: it reads the same two
+/// constants the resolver's None-config path reads, so there is exactly
+/// one default shape (review fix 188-F7 — the former hand-written
+/// `AgentSettings { … }` literals at each assembly site duplicated these
+/// values unlinked from the resolver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentSettings {
     /// `[agents] subagent_concurrency`: at most this many child loops run
@@ -1417,6 +1422,19 @@ pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 4;
 
 /// The default nesting depth (contract 187), single-sourced the same way.
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
+
+impl Default for AgentSettings {
+    /// The documented default face: the SAME two constants the resolver's
+    /// None-config path returns. A hand-written `impl` on purpose — the
+    /// derived `Default` would fill `0 / 0` and a runtime built from it
+    /// would gate every spawn behind a zero-permit semaphore.
+    fn default() -> Self {
+        Self {
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
+}
 
 /// Resolves the subagent runtime settings in ONE pass.
 ///

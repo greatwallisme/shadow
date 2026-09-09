@@ -507,10 +507,24 @@ struct RequestCache {
 }
 
 /// The next append seq for `events`: contiguous, single-source allocation
-/// shared by every event the loop constructs (contract 038).
+/// shared by every event the loop constructs (contract 038). Also the
+/// subagent runtime's allocation face (review fix 187-F20): the produced
+/// vec holds child payloads next to the runtime's own lifecycle records,
+/// so both faces MUST draw from the same counter — the child-local seqs
+/// each child turn restarts from 1 collided with the len+1 series here
+/// (start seq 1, first payload seq 1, …), and the parent loop's live
+/// dedup key rides exactly that pair.
 #[must_use]
-fn next_seq(events: &[Event]) -> u64 {
-    events.len() as u64 + 1
+pub(crate) fn next_seq(events: &[Event]) -> u64 {
+    next_seq_at(events.len())
+}
+
+/// The same single-source seq rule over a raw count: the subagent runtime
+/// normalizes a harvested tail against the produced vec's length without
+/// materializing the vec slice (review fix 187-F20).
+#[must_use]
+pub(crate) fn next_seq_at(count: usize) -> u64 {
+    count as u64 + 1
 }
 
 /// The live channel's next record, or a future that never resolves when

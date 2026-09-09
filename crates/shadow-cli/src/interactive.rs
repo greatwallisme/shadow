@@ -344,14 +344,10 @@ async fn build_agent(
     )?;
     // Contract 188: the subagent gate/depth resolve with the same
     // fail-startup discipline as every other limit — a mistyped key never
-    // silently falls back.
-    let agents = match shadow_config::resolve_agent_settings(config.as_ref()) {
-        Ok(agents) => agents,
-        Err(e) => {
-            crate::err_out(format!("shadow: {e}"));
-            return Err(e);
-        }
-    };
+    // silently falls back. `?` like the sibling resolution above (review
+    // fix 188-F9: the hand-rolled arm printed the message a second time
+    // through the caller's own error face).
+    let agents = shadow_config::resolve_agent_settings(config.as_ref())?;
     let boundary = crate::run::child_boundary_from(&limits);
     let context = Arc::new(context);
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(

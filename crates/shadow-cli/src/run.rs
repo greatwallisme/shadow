@@ -2313,9 +2313,11 @@ pub(crate) fn apply_project_instructions_with_globals(
 /// spawnable subagent catalogue read off the loop's OWN runtime — the
 /// built-in default first (the runtime's spec table head), then every
 /// bridged custom agent with its carried description. One source of truth:
-/// whatever `wire_runtime_capabilities_with_boundary_and_specs` installed
-/// is exactly what the model is shown, so a listing entry can never
-/// reference a spec the task tool would reject.
+/// whatever `wire_runtime_capabilities_tuned` installed is exactly what
+/// the model is shown, so a listing entry can never reference a spec the
+/// task tool would reject (review fix 188-F12: the former pointer named
+/// the embedder shim, which ignores shadow.toml and is not the production
+/// assembly point).
 fn agents_listing_layer(agent: &AgentLoop) -> String {
     let pairs = agent
         .tool_context()

@@ -120,10 +120,11 @@ impl AgentHarness {
                 turn_timeout: limits.turn_timeout,
             },
             Vec::new(),
-            // The SDK harness builds with no config layers: the resolution
-            // is the infallible default path (defaults documented above).
-            shadow_config::resolve_agent_settings(None)
-                .expect("the None-config path is infallible by construction"),
+            // The SDK harness builds with no config layers: the default
+            // settings face IS the documented default — the same constants
+            // the resolver's None-config path returns, single-sourced as
+            // the struct's `Default` (review fix 188-F7).
+            shadow_config::AgentSettings::default(),
         );
         // Parent-side parity with the CLI assembly (shadow-147): the same
         // application glue runs AFTER wiring so the resolved window reaches
