@@ -2284,4 +2284,65 @@ mod tests {
         assert_eq!(origin.subagent_id, "sub-1");
         assert_eq!(origin.agent_name, "worker");
     }
+
+    #[test]
+    fn test_frozen_wire_sample_archives_are_pinned() {
+        // Review fix 187-F17: the contract-155 record sample used to be
+        // rewritten in place on every version bump (v10 -> v11 -> v12),
+        // destroying the historical snapshots. The v10 and v11 bytes are
+        // restored from git history as frozen archives: their header
+        // versions are pinned here so a future bump must create a new file
+        // instead of rewriting evidence. The archives preserve the asset's
+        // historical bytes verbatim — the asset family is a hand-authored
+        // target-shape sample (its tool_call line carries `name`, not the
+        // era wire's `tool_name`), so legacy-line compat guarantees stay
+        // owned by the serde legacy-shape tests, not by these archives.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for (rel, expected_version) in [
+            (
+                "specs/assets/shadow-155-session-record-sample.v10.jsonl",
+                10,
+            ),
+            (
+                "specs/assets/shadow-155-session-record-sample.v11.jsonl",
+                11,
+            ),
+        ] {
+            let asset = std::fs::read_to_string(root.join(rel)).expect("archive reads");
+            let mut lines = asset.lines();
+            let header: serde_json::Value = serde_json::from_str(lines.next().unwrap_or_default())
+                .expect("archive header parses");
+            assert_eq!(
+                header.get("version").and_then(serde_json::Value::as_u64),
+                Some(expected_version),
+                "{rel} is a frozen snapshot: its header version never bumps"
+            );
+            let kinds: Vec<String> = lines
+                .filter_map(|line| {
+                    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                    value
+                        .pointer("/kind/type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    "user_prompt",
+                    "turn_started",
+                    "reasoning_text",
+                    "assistant_text",
+                    "tool_call",
+                    "tool_result",
+                    "turn_usage",
+                    "assistant_text",
+                ],
+                "{rel} keeps the contract-155 kind sequence"
+            );
+        }
+    }
 }

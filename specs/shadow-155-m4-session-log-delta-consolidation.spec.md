@@ -122,7 +122,11 @@ miss/completion 三真值），本合约以验收场景钉住其在合并后仍�
   合并后会话文件的逐字段样例（头 + user_prompt/turn_started/reasoning_text/
   assistant_text/tool_call/tool_result/turn_usage/assistant_text 各一行），
   实现后的脚本化会话落盘结果必须与该形态逐 kind 一致；token 明细行
-  （hit/miss/completion 三真值）位于每回合尾部，人眼可直接读
+  （hit/miss/completion 三真值）位于每回合尾部，人眼可直接读；
+  该资产为**活样本**，header version 由测试钉住恒等于
+  CURRENT_SESSION_VERSION（随 wire 演进随动）；该资产的历史版本快照以
+  冻结证物旁档留存（`*.v10.jsonl` / `*.v11.jsonl`，header version 恒定
+  不随动，187-F17 修复：升版须另立新文件、不得原地改写销毁历史字节）
 - 受影响既有断言随语义机械更新（099 先例；评审修复修订：合并断言的落点是
   store 落盘边界——live 返回流按 149/137 契约保持逐 delta 断言不变，合并
   形态由 store 侧 test_append_batch_persists_consolidated_events 家族断言）；

@@ -377,7 +377,16 @@
 
 ### 七、协议与资产（P2/P3）
 
-#### F17 [P2|CONFIRMED] v10 会话样本资产被原地改写 version 10→11，历史 wire 形态证物销毁
+#### F17 [P2|CONFIRMED] v10 会话样本资产被原地改写 version 10→11，历史 wire 形态证物销毁 —— 已修复 2026-09-09(I)
+
+- 修复：git 历史原字节恢复 v10（a0966bf）与 v11（08f43fd）快照另存
+  `shadow-155-session-record-sample.v10.jsonl` / `.v11.jsonl` 冻结证物（不随
+  wire 演进随动）；新 protocol 守卫 test_frozen_wire_sample_archives_are_pinned
+  钉双档案 header version 恒 10/11 + kind 序列，原地改写即红（mutation M2 验证）；
+  spec 155 已定决策补「活样本随动 + 历史快照冻结」双轨表述。取证补充：该资产族
+  为手写目标形态样例（tool_call 行 `name` 键与时代 wire `tool_name` 不一致，
+  自创建提交 6c865d1 即如此），故档案不做「当前 reader 可读」断言——legacy 行
+  兼容语义由 serde legacy-shape 测试族独占承担。
 
 - 位置：specs/assets/shadow-155-session-record-sample.jsonl:1。
 - 问题：shadow-155 的兼容性证物（v10 时代真实文件形态）被销毁；155 spec 文本仍引用该资产。未来 v11→v12 沿用此先例继续原地改写，历史格式证据链丢失。
@@ -393,7 +402,13 @@
 - 失败场景：下游按 doc 实现「v10 文件不含 v11 内容」的假设会踩雷；文档与测试注释各说各话。
 - 修复方向：doc 改为如实描述（origin 字段 additive 于所有版本行、无 writer 版本约束），或降级通道补 origin 剥离并落实 doc。
 
-#### F19 [P2|CONFIRMED] 源码切片守卫窗口手工放大（3600→4600、4200→5200），守卫退化为前缀抽查
+#### F19 [P2|CONFIRMED] 源码切片守卫窗口手工放大（3600→4600、4200→5200），守卫退化为前缀抽查 —— 已修复 2026-09-09(I)（取证升级：4600 窗口已实际截断臂尾）
+
+- 修复：两守卫窗口改结构切片「臂起点到下一 select 臂（`event = rx.recv() =>` 锚）」
+  （与 180 dream-route 守卫同型先例），魔数整体消失；Ok 臂守卫补尾锚两条（外层
+  `live view lagged` + Closed 臂注释锚）——取证发现 4600 窗口**已经**截断 rel=4689
+  处的 lag 锚，非未来风险而是现行缺陷；mutation M1（窗口退回 4600）→ 尾锚红 →
+  恢复绿。
 
 - 位置：crates/shadow-cli/src/interactive.rs:6413、:10173（本 commit 两处 `&source[arm..arm + N]` 魔数放大）。
 - 问题：窗口与臂实际长度脱钩：臂尾段（第 4600/5200 字节之后）未来误删 `model.apply(event)` / `flusher.push` 时守卫静默通过；每次改动需人工再放大。

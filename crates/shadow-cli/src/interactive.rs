@@ -6407,10 +6407,18 @@ mod tests {
         // push, apply). Structural anchors so a future edit cannot silently
         // drop one.
         let source = include_str!("interactive.rs");
-        let arm = source
+        let arm_start = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
-        let body = &source[arm..arm + 4600];
+        // The window is the WHOLE arm, bounded structurally by the next
+        // select arm — a fixed byte count decouples the guard from the arm
+        // length (187-F19 review fix: the 4600-byte window had already
+        // truncated `live view lagged`, which sits past it inside the arm).
+        let arm_end = source[arm_start..]
+            .find("event = rx.recv() =>")
+            .map(|pos| arm_start + pos)
+            .expect("the input arm bounds the live bus arm");
+        let body = &source[arm_start..arm_end];
         for anchor in [
             "live_seq = first.seq",
             // Both pushes are UNCONDITIONAL beside the store guard (the
@@ -6425,6 +6433,17 @@ mod tests {
         ] {
             assert!(body.contains(anchor), "Ok arm keeps: {anchor}");
         }
+        // Tail anchors (187-F19): the arm extends past any fixed byte
+        // window — the outer Lagged/Closed arms are inside the guard only
+        // when the window is the whole arm.
+        assert!(
+            body.contains("live view lagged"),
+            "the outer lag arm keeps the 175 warn notice"
+        );
+        assert!(
+            body.contains("The bus sender lives in the agent loop"),
+            "the outer Closed arm keeps its no-op reasoning"
+        );
         assert!(
             body.contains("RecvError::Lagged"),
             "the lag branch exists beside the Ok branch"
@@ -10167,10 +10186,17 @@ mod tests {
         // 175 introduced and breaks the batch — structural anchors pin the
         // shape so a future edit cannot silently drop the notice.
         let source = include_str!("interactive.rs");
-        let arm = source
+        let arm_start = source
             .find("received = turn_rx.recv() =>")
             .expect("the live bus arm exists");
-        let body = &source[arm..arm + 5200];
+        // Same structural window as the Ok-arm guard above (187-F19): the
+        // whole arm, bounded by the next select arm — never a hand-bumped
+        // byte count.
+        let arm_end = source[arm_start..]
+            .find("event = rx.recv() =>")
+            .map(|pos| arm_start + pos)
+            .expect("the input arm bounds the live bus arm");
+        let body = &source[arm_start..arm_end];
         assert!(
             body.contains("TryRecvError::Lagged(n)"),
             "the drain loop has a Lagged arm"
