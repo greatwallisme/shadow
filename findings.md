@@ -7,7 +7,8 @@
 > task 卡行机制重做）已修复，Phase E（188-F6 = 187-F7 live 通道 + 187-F8 SubagentStart
 > depth/fingerprint + 附录A#1 consolidate 跨 spawn + TUI live 行）已修复，
 > Phase F–G（9ec6fff / eb80c95+b173f26）已修复，Phase H（188-F8/F15/F16/F17 +
-> 187-F24 测试有效性）已修复（2026-09-09）；其余条目待 Phase I/J。
+> 187-F24 测试有效性）、Phase I（187-F17/F17 资产与守卫）已修复（2026-09-09），
+> Phase J（187-F14/F16 归因残余，41e7444）已修复——§1 §2 全部 44 条闭环。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -350,12 +351,21 @@
 
 ### 六、归因残余与渲染残留（P2）
 
-#### F14 [P2|PLAUSIBLE] reap 批次 turn_id 取 store 末事件——废除覆写后的残余位置推断，可能归因到 subagent_id
+#### F14 [P2|PLAUSIBLE] reap 批次 turn_id 取 store 末事件——废除覆写后的残余位置推断，可能归因到 subagent_id —— 已修复 2026-09-09(J)
 
 - 位置：crates/shadow-cli/src/interactive.rs:1955（`store.load()` 末事件 `turn_id` 作为 reap 批次 turn_id）；同型 crates/shadow-cli/src/rpc.rs:483。
 - 问题：drain 覆写废除后，落盘流末事件可能是子事件（turn_id=subagent_id）；后台 hook 失败 reap 若在子事件收尾后触发，失败记录被归因到该子。
 - 失败场景：回合以 drain 的子事件收尾后发生后台 hook 失败：reap 行 turn_id=某 subagent_id，按 turn_id 关联 hook 失败与回合的消费方全部错位。
 - 修复方向：reap 批次显式携带当前父回合 id（上下文里有），不再从 store 末事件位置推断。
+- 修复（2026-09-09 J，41e7444）：取证升级=缺陷类为「caller 侧父归因 envelope 的
+  turn_id 靠位置推断」，全仓 7 站点同型（rpc 483 区/603 区、run 2627 区/2653 区/3390
+  区、interactive 1966 区/2552 区）+ interactive Quit 臂 store.load 全文件读取块。
+  根修：core `AgentLoop` 增 `last_turn_id()`（counter 本形）+ `parent_envelope(seq,
+  kind)` 单源构造器（origin: None 构造保证），7 站点全部改走单源；store.load 读取块
+  删除（append_batch 写边界自分配 seq，187-F2 结构已证）。core 双语义测试（真委派回合
+  child 归因记录上两 turn-id 源分叉判别）+ cli 结构守卫（生产面位置推断模式灭绝 +
+  各文件 helper 站点计数钉 2/2/2）。mutation M1（helper 改 next_turn_id）/M2（站点
+  回退位置推断）均红→绿。
 
 #### F15 [P2|CONFIRMED] resume 重放复活永久 ⏳ 行 + usage 先到默认 ok:true 无事实来源 —— 已修复 2026-09-08(D)
 
@@ -366,12 +376,16 @@
 - 失败场景：崩溃后 resume 的会话里，历史 task 卡挂着一条「运行中」的子代理行，与实际状态矛盾且无清理机制。
 - 修复方向：重放收尾时对无 stop 的行归档为未知终态（或 resume 面不重建旁表，只渲染盘面折叠态）；ok 只由 stop 写入方设置。
 
-#### F16 [P2|CONFIRMED] audit depth 场景测试从未调用被测系统 project()，回读自己手造的字段
+#### F16 [P2|CONFIRMED] audit depth 场景测试从未调用被测系统 project()，回读自己手造的字段 —— 已修复 2026-09-09(J)
 
 - 位置：crates/shadow-audit/tests/audit.rs:800 区（`test_spawn_records_depth_in_audit`：手工构造带 origin 的事件后 filter_map 回读 origin.depth 断言 [1,2]；仅 `is_audit_event` 两个布尔为真实断言）。
 - 问题：同义反复断言（040 纪律禁止的 `x == x` 字段版）：audit 投影若丢 origin/depth 该测试照样绿；spec「depth 进审计链」场景零真实覆盖。
 - 失败场景：未来 audit 投影重构丢掉 origin 归因：测试全绿、审计链归因面静默失效。
 - 修复方向：测试改为构造原始事件 → 调 `shadow_audit::project` → 断言投影输出携带 depth。
+- 修复（2026-09-09 J，41e7444）：按 spec 187「depth 进审计链」场景（三层 spawn 链
+  0→1→2）重写 test_spawn_records_depth_in_audit——构造三层原始事件 → 真 `project()`
+  → 断言投影 summaries 携带 depth=1/2/3 递增链。mutation M3（project 臂删 depth）
+  红→绿，旧同义反复形态对该 mutation 必绿=判别力实证。
 
 ---
 
