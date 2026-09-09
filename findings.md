@@ -305,7 +305,9 @@
 
 ### 五、指纹机制正确性（P1/P2）
 
-#### F11 [P1|CONFIRMED] 指纹原料三盲区：spec allow/deny 交集、agent 定义正文、深度相对规则均不入哈希
+#### F11 [P1|CONFIRMED] 指纹原料三盲区：spec allow/deny 交集、agent 定义正文、深度相对规则均不入哈希 —— 已修复 2026-09-09(F)
+
+- 修复：用户定夺方向 B（兑现 spec 原承诺，非缩窄）。三面接线：`SubagentSpec` 增 `system_prompt: Option<String>` 桥接 `AgentDefinition.initial_prompt`（018 字段首次接线）；`compose_child_prefix` 单源 = `compose_system_prompt(Bundled, 定义正文为 user-instructions 层, registry_tool_pairs(child_registry_at_depth))` —— 材料与子首回合前缀为**同一字节**（cannot-disagree 由组装单源结构性成立），spec.allow/deny 交集、定义正文、baseline、深度过滤全部入哈希；`run_child` 经 `set_system_prompt(composed_prefix)` 安装。空子注册表组合 Err 降级为 raw 正文（ceiling 下无 task 的合法形态）。指纹=fnv1a(组合前缀)，测试 test_fingerprint_material_is_child_composed_prefix 钉材料内容（正文入料/allow 工具入料/deny 工具不入料/指纹==fnv1a(材料)）；mutation 自检：材料剥离→红。spec 187 Rule 先行修订（组合前缀场景新增）。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:454（`child_prefix_fingerprint`：材料 = `"subagent-prefix"` + spec.name + 工具表 name/description，仅此三项）。
 - 问题：子前缀真正变化的多数来源不进指纹——同名 agent 的 .md 定义热改、allow/deny 列表调整、baseline prompt 变化都改变子首回合真实前缀字节，指纹不变 → cache_guard 漏报（正是该机制要抓的场景）；反之两个同名不同限权的 spec 指纹相同。
@@ -321,7 +323,9 @@
 - 失败场景：任何非默认 ceiling 配置下，指纹≠子实际前缀，漂移判定在该维度产生假阴/假阳；未来 per-spec 深度扩展时两处必须同步改、无守卫。
 - 修复方向：单源为一个 `fn child_may_spawn(depth, max_depth) -> bool`，注册表与指纹同调。
 
-#### F13 [P2|CONFIRMED] fingerprints 死快照（`let _ = fingerprints`）+ insert 即覆盖的并发抹除
+#### F13 [P2|CONFIRMED] fingerprints 死快照（`let _ = fingerprints`）+ insert 即覆盖的并发抹除 —— 已修复 2026-09-09(F)
+
+- 修复：`entry().or_insert(fingerprint)` 基线锚定（首个同名 spawn 设基线，后续同名只比较不覆盖——第三、第四个同名 spawn 永远对会话原始基线比较，188 扇出后写者抹除基线机制性消除）；`slot.clone()` 全表快照与 `let _ = fingerprints` 死变量删除。测试改真漂移驱动（registry 中途注册新工具=contract 186 真实可达漂移源；第二/第三次 spawn 均对同一基线告警）；mutation 自检：insert-and-replace 缺陷形态复刻→红→恢复→绿。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:353-366（锁内 `slot.clone()` 快照）、:445（`let _ = fingerprints;` 原样丢弃）；:349 insert 即覆盖旧值。
 - 问题：每 spawn 白付一次全表克隆，死变量掩盖意图（只需要 previous 值）；188 扇出下并发同名 spawn 后写者抹掉先写者基线——A insert(无告警)、B insert(与 A 比较告警一次)，第三个同名 spawn 只与 B 比较，A 维度漂移永久不可见。
@@ -390,7 +394,9 @@
 - 问题：子事件 seq 语义双源并存；且子 payload 事件带子循环 turn 局部 seq（每回合从 1 起），与 Start/Usage/Stop 的 len+1 序列在 produced vec 内重复非单调——今日由两个 drain 站点再编号掩盖，188 live 转发或任何直接消费 drain_events 的面会暴露。
 - 修复方向：subagent 侧复用 next_seq；produced vec 内 payload 事件的 seq 在源头归一。
 
-#### F21 [P3|CONFIRMED] 指纹手写重走 registry 遍历，未调用其文档引用的单源 registry_tool_pairs
+#### F21 [P3|CONFIRMED] 指纹手写重走 registry 遍历，未调用其文档引用的单源 registry_tool_pairs —— 已修复 2026-09-09(F)
+
+- 修复：手写遍历删除；指纹材料由 `compose_child_prefix` 经 `registry_tool_pairs(child_registry_at_depth(spec, depth))` 产出（单源收敛，过滤/顺序语义与 prompt listing 永不分叉），再进 compose_system_prompt 组装。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:454（对照 crates/shadow-core/src/prompt/mod.rs:301 `registry_tool_pairs`——函数文档引用它却没调用它）。
 - 失败场景：registry_tool_pairs 未来加过滤/顺序语义变化时指纹材料不跟，「cannot disagree」承诺被自己的引用关系打破。
@@ -416,7 +422,10 @@
 - 失败场景：守卫实质强度只剩单条子串检查；半成品死代码误导读者。
 - 修复方向：删死表达式或接通断言。
 
-#### F25 [P3|CONFIRMED] 每子事件 origin 双重克隆 + 指纹每 spawn 全表重算
+#### F25 [P3|CONFIRMED] 每子事件 origin 双重克隆 + 指纹每 spawn 全表重算 —— 已修复 2026-09-09(F，OnceLock 半项证伪)
+
+- 修复：origin 单克隆 `event.origin = Some(origin.clone())`（每归因事件一次堆分配，原临时形态双分配）。
+- OnceLock 指纹缓存半项**证伪**（性能/稳定性定夺）：其前提「registry 会话内不变」与 contract 186 文档矛盾（interactive 中途注册 MCP 工具进同一 registry Arc）；缓存需 (name,depth) 双键且冻结后守卫对真实漂移源失明——正是指纹机制的存在理由。每 spawn 重算成本=一次子注册表构建+组装+FNV（微秒级，相对子代理秒级 provider 往返可忽略）。稳定性完胜，不缓存。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:568/:609（`event.origin.clone_from(&Some(origin.clone()))` 每事件两次堆分配）+ :462（registry 与 max_depth 会话内不变，材料恒定却每 spawn 重建拼接+哈希；186 MCP 接入后工具表可观，188 扇出 4 路并发各算一遍）。
 - 修复方向：`event.origin = Some(origin.clone())`（等价少一次临时）；指纹构造时 OnceLock 缓存。

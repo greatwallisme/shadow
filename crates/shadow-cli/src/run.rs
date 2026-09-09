@@ -6196,9 +6196,20 @@ mod tests {
                                     || call.contains(
                                         "set_system_prompt(SELECT_MEMORIES_SYSTEM_PROMPT",
                                     );
+                                // Contract 187's composed child prefix (review
+                                // fix 187-F11): the subagent runtime installs the
+                                // `compose_system_prompt` product the spawn's
+                                // fingerprint hashed — a composition-path call,
+                                // not a bare-string assembly.
+                                let is_child_composition =
+                                    call.contains("set_system_prompt(composed_prefix)");
                                 let is_definition = call.starts_with("pub fn set_system_prompt")
                                     || call.starts_with("fn set_system_prompt");
-                                if !is_composition_path && !is_fork_restore && !is_definition {
+                                if !is_composition_path
+                                    && !is_fork_restore
+                                    && !is_child_composition
+                                    && !is_definition
+                                {
                                     violations.push(format!("{}:{lineno}: {call}", path.display()));
                                 }
                             }

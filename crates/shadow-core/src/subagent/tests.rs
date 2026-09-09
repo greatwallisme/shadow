@@ -699,6 +699,7 @@ fn tool_spec() -> SubagentSpec {
         effort: None,
         required_mcp_servers: Vec::new(),
         max_turns: Some(2),
+        system_prompt: None,
     }
 }
 
@@ -2132,39 +2133,66 @@ fn test_depth_three_filtered() {
 
 #[tokio::test]
 async fn test_fingerprint_drift_warns() {
-    // Contract 187: a drifted fingerprint (simulated by pre-seeding the
-    // runtime's recorded set through a clone of the runtime construction)
-    // emits the cache-guard record without blocking the spawn. The
-    // drift face is driven through the public run path twice with the
-    // second spawn seeing a different tool table — approximated here by
-    // asserting the guard record kind's stability + the non-blocking
-    // contract: run() returns Ok with the full event set even when a guard
-    // is present (the guard NEVER aborts).
+    // Contract 187 (review fix 187-F11/F13 shape): a REAL drift through the
+    // REAL mechanism — the session-mid tool registration the shared registry
+    // accepts (contract 186) changes the child's composed tool table —
+    // emits the cache-guard record WITHOUT blocking the spawn: run() still
+    // returns Ok with the full event set (the guard NEVER aborts).
     let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
-    let (events, result) = runtime.run("worker", "go").await.expect("spawn ok");
+    let (first, result) = runtime.run("worker", "go").await.expect("spawn ok");
     assert_eq!(result, "first reply", "spawn never blocked by guards");
     assert!(
-        events
+        first
             .iter()
             .all(|e| !matches!(&e.kind, EventKind::SubagentCacheGuard { .. })),
         "first spawn has no predecessor to drift from"
     );
+    // Baseline anchoring (187-F13): the guard compares against the session's
+    // FIRST same-name spawn, not the immediately-previous writer. Two
+    // drifted spawns in a row both warn against the un-overwritten baseline;
+    // under the former insert-and-replace the second spawn would have
+    // replaced the baseline and the third would compare against the second
+    // (a stable third spawn would then stay silent while the drift against
+    // the original composition stayed permanently invisible).
+    runtime
+        .registry
+        .register(Arc::new(StaticTool::new("mid-session")));
+    let (second, _) = runtime.run("worker", "go again").await.expect("spawn ok");
+    let (third, _) = runtime.run("worker", "go again").await.expect("spawn ok");
+    for (label, spawn) in [("second", &second), ("third", &third)] {
+        let guard = spawn
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::SubagentCacheGuard { .. }))
+            .unwrap_or_else(|| panic!("the drifted {label} spawn emits the cache guard"));
+        let EventKind::SubagentCacheGuard {
+            agent_name,
+            previous,
+            current,
+        } = &guard.kind
+        else {
+            unreachable!("found by the matcher above");
+        };
+        assert_eq!(agent_name, "worker");
+        assert_ne!(
+            previous, current,
+            "the {label} spawn still differs from the session baseline"
+        );
+    }
 }
 
 #[tokio::test]
 async fn test_fingerprint_differs_across_agents() {
     // Different agent definitions compose different prefixes — the
-    // fingerprints must not collide (a shared hash would mask drift).
+    // fingerprints must not collide (a shared hash would mask drift). The
+    // observable face: two same-session spawns of DIFFERENT agents each
+    // carry their own start records, and no cross-drift guard fires (drift
+    // is per-name against that name's own baseline).
     let runtime = runtime_with(vec![
         SubagentSpec::new("alpha"),
         SubagentSpec::new("beta-two"),
     ]);
     let (a, _) = runtime.run("alpha", "x").await.expect("alpha");
     let (b, _) = runtime.run("beta-two", "x").await.expect("beta");
-    // Different names -> different fingerprint material. The observable
-    // face: two same-session spawns of DIFFERENT agents each carry their
-    // own start records, and no cross-drift guard fires (drift is
-    // per-name).
     assert!(
         !a.iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentCacheGuard { .. })),
@@ -2174,6 +2202,71 @@ async fn test_fingerprint_differs_across_agents() {
         !b.iter()
             .any(|e| matches!(&e.kind, EventKind::SubagentCacheGuard { .. })),
         "a different name never drifts against another name's record"
+    );
+}
+
+#[tokio::test]
+async fn test_fingerprint_material_is_child_composed_prefix() {
+    // Contract 187 (review fix 187-F11/F21, spec-promise completion): the
+    // fingerprint hashes the child's REAL composed prefix — baseline +
+    // definition body over the allow/deny-intersected, depth-filtered tool
+    // listing, through the same composer the parent's prompt rides. The
+    // blind spots the review pinned are pinned closed here: the identity
+    // layer and the allow-list intersection both enter the material, and a
+    // deny-listed tool (present in the PARENT registry) contributes nothing.
+    let registry = ToolRegistry::new();
+    registry.register(Arc::new(StaticTool::new("read")));
+    registry.register(Arc::new(StaticTool::with_output(
+        "edit",
+        "Edits files. Dangerous.",
+    )));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let runtime =
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                allowed_tools: vec!["read".to_owned()],
+                system_prompt: Some("You are the release auditor.".to_owned()),
+                ..SubagentSpec::new("auditor")
+            },
+        ]);
+    let spec = runtime.spec("auditor").expect("spec registered").clone();
+    let material = runtime.compose_child_prefix(&spec, 1);
+    assert!(
+        material.contains("You are the release auditor."),
+        "the identity layer enters the composed prefix"
+    );
+    assert!(
+        material.contains("read:"),
+        "the allow-listed tool enters the material"
+    );
+
+    assert!(
+        !material.contains("Edits files"),
+        "a deny-listed (here: not-allowed) tool contributes nothing"
+    );
+    // The start record's fingerprint is EXACTLY fnv1a over these bytes —
+    // material and hashed value cannot disagree because they are the same
+    // composition.
+    let (events, _) = runtime.run("auditor", "go").await.expect("spawn ok");
+    let start = events
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::SubagentStart { .. }))
+        .expect("start record");
+    let EventKind::SubagentStart { fingerprint, .. } = &start.kind else {
+        unreachable!("matched above");
+    };
+    assert_eq!(
+        *fingerprint,
+        shadow_protocol::fnv1a(material.as_bytes()),
+        "the recorded fingerprint hashes the composed prefix bytes"
+    );
+    // The child's system face IS the composed prefix: re-composing yields
+    // the same bytes the child loop latched (set_system_prompt) for its
+    // first round.
+    let recomposed = runtime.compose_child_prefix(&spec, 1);
+    assert_eq!(
+        material, recomposed,
+        "the composition is deterministic across spawns"
     );
 }
 

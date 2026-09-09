@@ -20,7 +20,7 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 - 落盘策略=摘要落盘：入盘 `SubagentStart`（含 fingerprint/depth）/ `SubagentStop` / `SubagentUsage`；子 TextDelta/ToolCall/ToolResult 流 **TUI live-only 不入盘**
 - `SubagentUsage { subagent_id, agent_name, input_tokens, output_tokens, cache_hit_tokens, cache_miss_tokens, turns, duration_ms }` 新事件 kind，min_session_version = 11
 - 深度守卫：`SubagentSpec.max_depth` 默认 2（用户定夺，允许一层孙代）；`depth+1 > max_depth` 时子注册表过滤 `task` 工具（结构性过滤，非报错；CC 公开版为结构性深度 1，codex 为显式报错）
-- 前缀指纹：同名 agent 的子前缀（baseline + agent 定义 + 声明序工具表）单源组装后 FNV-1a 哈希（shadow-protocol hashing 单源），写入 `SubagentStart.fingerprint`；会话内同名 agent 指纹漂移发新 wire kind `SubagentCacheGuard`（min_session_version=11，警告性记录不阻断）
+- 前缀指纹：同名 agent 的子**实际组合前缀**（baseline + agent 定义正文经 `compose_system_prompt` 单源组装 + 声明序 allow/deny 交集工具表）FNV-1a 哈希（shadow-protocol hashing 单源），写入 `SubagentStart.fingerprint`；指纹材料与子首回合前缀字节同源（cannot-disagree 由组装单源结构成立）；会话内同名 agent 指纹漂移发新 wire kind `SubagentCacheGuard`（min_session_version=11，警告性记录不阻断；基线锚定=首个同名 spawn，后续同名与基线比较，非最后写者赢）
 - TUI live 行：`task` 工具块运行期为每 agent 一行 `agent_name (desc) · elapsed · 最近动作 · tokens`；完成折叠 `Done · duration · N tools · tokens · ok`；live 事件使该块 BlockHeight invalidate（复用 185 缓存失效机制）
 - `SubagentStart` 字段扩展：增 `depth`、`fingerprint`（旧字段 agent_name/subagent_id 不变，additive）
 - 取消传播：父回合中断 abort 全部子任务；子 Cancelled → `SubagentStop{ok:false}`；中断时 `drain_events` 兜底收割已产出事件
@@ -185,15 +185,21 @@ subagent 归因与可观测根治：子代理事件从「位置推断」升级�
 
 场景: 同名 agent 同会话指纹稳定
   测试: test_fingerprint_stable_same_session
-  假设 同会话两次 spawn 同名 agent
+  假设 同会话两次 spawn 同名 agent（spec 与工具表不变）
   当 比较两次 SubagentStart.fingerprint
   那么 两值相等（首回合前缀字节稳定的可验证形态）
 
-场景: agent 定义热改触发漂移告警
+场景: 组合前缀变化触发漂移告警
   测试: test_fingerprint_drift_warns
-  假设 同名 agent 定义文件在两次 spawn 之间被修改
+  假设 同名 agent 的组合前缀在两次 spawn 之间变化（spec.system_prompt 变体 / 会话中途注册 MCP 工具进同一 registry）
   当 第二次 spawn
   那么 发射 `subagent_cache_guard` kind 警告事件且 spawn 不阻断
+
+场景: 指纹材料为子实际组合前缀
+  测试: test_fingerprint_material_is_child_composed_prefix
+  假设 spec 带 system_prompt 定义（baseline + 定义正文经 compose_system_prompt 单源组装）与 allow/deny 工具交集
+  当 spawn 并核对指纹材料
+  那么 指纹 = fnv1a(子实际组合前缀)——材料与子首回合前缀同源，覆盖 spec.allow 交集与定义正文，非父注册表全量
 
 场景: 不同 agent 指纹不同
   测试: test_fingerprint_differs_across_agents

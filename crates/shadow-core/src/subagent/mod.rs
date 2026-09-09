@@ -63,7 +63,7 @@ pub enum SubagentError {
 /// The definition a subagent spawns from: everything the runtime needs to run
 /// a child with restricted permissions, without depending on the layered
 /// loader (contract 018 owns discovery; this is the runtime view of it).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentSpec {
     /// The agent name the parent requested.
     pub name: String,
@@ -84,6 +84,12 @@ pub struct SubagentSpec {
     pub required_mcp_servers: Vec<String>,
     /// Optional turn cap for the child.
     pub max_turns: Option<u32>,
+    /// The agent definition's body (`initialPrompt`, contract 018): the
+    /// identity layer the child's composed prefix is built over. `None`
+    /// spawns a child whose system prompt face is empty beyond the baseline
+    /// composition. Review fix 187-F11: this rides the fingerprint material,
+    /// so a changed definition body composes a changed prefix.
+    pub system_prompt: Option<String>,
 }
 
 /// The `task` tool's registry name (review fix 187-F22): the single source
@@ -148,6 +154,7 @@ impl SubagentSpec {
             effort: None,
             required_mcp_servers: Vec::new(),
             max_turns: None,
+            system_prompt: None,
         }
     }
 }
@@ -653,33 +660,38 @@ impl SubagentRuntime {
     ) -> Result<(Vec<Event>, String), SubagentError> {
         let subagent_id = uuid::Uuid::now_v7().to_string();
         let now = self.clock.now();
-        // The prefix fingerprint (contract 187): the child's composed prefix
-        // hash, recorded per agent name for the session. A drift from the
-        // previous same-name spawn emits the `subagent_cache_guard` warning —
-        // observability only, never blocking.
-        let fingerprint = self.child_prefix_fingerprint(spec, depth);
+        // The composed prefix (review fix 187-F11, spec-promise completion):
+        // the child's REAL first-round system face — baseline + definition
+        // body over the allow/deny-intersected tool table — built ONCE here
+        // through the same composer the parent's prompt rides, then both
+        // fingerprinted and installed on the child loop. Material and prefix
+        // cannot disagree: they are the same bytes.
+        let composed_prefix = self.compose_child_prefix(spec, depth);
+        // The prefix fingerprint (contract 187): FNV-1a over the composed
+        // prefix, recorded per agent name for the session. A drift from the
+        // recorded same-name baseline emits the `subagent_cache_guard`
+        // warning — observability only, never blocking.
+        let fingerprint = shadow_protocol::fnv1a(composed_prefix.as_bytes());
         let mut guard_kind = None;
-        // Snapshot-and-swap under the mutex: this method is `&self` (one
-        // `SubagentRuntime` shared behind the TaskRunner's Arc), so the
-        // recorded set updates through the same slot when the spawn ends.
-        // A poisoned slot degrades to no drift detection; the spawn itself
-        // never fails on observability (contract 187).
-        let fingerprints = match self.fingerprints.lock() {
-            Ok(mut slot) => {
-                let previous = slot.insert(spec.name.clone(), fingerprint);
-                if let Some(previous) = previous
-                    && previous != fingerprint
-                {
-                    guard_kind = Some(EventKind::SubagentCacheGuard {
-                        agent_name: spec.name.clone(),
-                        previous,
-                        current: fingerprint,
-                    });
-                }
-                slot.clone()
+        // Baseline anchoring under the mutex (review fix 187-F13): the FIRST
+        // same-name spawn of the session inserts its fingerprint as the
+        // baseline; every later same-name spawn compares against that
+        // baseline WITHOUT overwriting it. The former insert-and-replace let
+        // a fanout's last writer erase an earlier baseline, so drift against
+        // the session's original composition became invisible — exactly the
+        // case a concurrent same-name fanout produces. A poisoned slot
+        // degrades to no drift detection; the spawn itself never fails on
+        // observability (contract 187).
+        if let Ok(mut slot) = self.fingerprints.lock() {
+            let previous = slot.entry(spec.name.clone()).or_insert(fingerprint);
+            if *previous != fingerprint {
+                guard_kind = Some(EventKind::SubagentCacheGuard {
+                    agent_name: spec.name.clone(),
+                    previous: *previous,
+                    current: fingerprint,
+                });
             }
-            Err(_) => std::collections::BTreeMap::new(),
-        };
+        }
         let origin = Some(EventOrigin {
             subagent_id: subagent_id.clone(),
             agent_name: spec.name.clone(),
@@ -725,11 +737,10 @@ impl SubagentRuntime {
             let cancel_flag = self.cancel_flag();
             let cancelled = crate::tools::cancel_poller(cancel_flag.as_ref());
             tokio::select! {
-                outcome = self.run_child(spec, prompt, depth, origin.as_ref(), &mut events, boundary) => outcome,
+                outcome = self.run_child(spec, prompt, depth, composed_prefix, origin.as_ref(), &mut events, boundary) => outcome,
                 () = cancelled => Err(SubagentError::Cancelled),
             }
         };
-        let _ = fingerprints;
         self.finish_gated(spec, subagent_id, origin, now, events, result)
     }
 
@@ -846,37 +857,49 @@ impl SubagentRuntime {
         }]
     }
 
-    /// The child's prompt-prefix fingerprint (contract 187): FNV-1a over the
-    /// spec identity and the DECLARATION-ORDER tool table the child registry
-    /// composes — the same insertion-order face
-    /// [`crate::prompt::registry_tool_pairs`] renders from, so prompt listing
-    /// and fingerprint cannot disagree about what the prefix contains.
-    fn child_prefix_fingerprint(&self, spec: &SubagentSpec, depth: u32) -> u64 {
-        let mut material = String::new();
-        material.push_str("subagent-prefix\x1f");
-        material.push_str(&spec.name);
-        material.push('\x1f');
-        // The depth face of the fingerprint mirrors the registry rule (the
-        // single admission rule, review fix 187-F12): a spawn whose next
-        // generation sits past the ceiling contributes no `task` tool to
-        // its composed prefix. The material takes the SPAWN'S OWN depth so
-        // same-name spawns at different depths hash differently — their
-        // composed prefixes genuinely differ.
-        let child_may_spawn = child_may_spawn(depth + 1, self.max_depth);
-        for tool in self.registry.names() {
-            if tool == TASK_TOOL_NAME && !child_may_spawn {
-                continue;
-            }
-            let Some(registered) = self.registry.get(&tool) else {
-                continue;
-            };
-            let definition = registered.definition();
-            material.push_str(&definition.name);
-            material.push('\x1e');
-            material.push_str(&definition.description);
-            material.push('\x1f');
-        }
-        shadow_protocol::fnv1a(material.as_bytes())
+    /// The child's REAL composed prefix (review fix 187-F11/F21, spec-promise
+    /// completion): the single source every face — the child loop's system
+    /// prompt AND the fingerprint material — reads. The baseline + the spec's
+    /// identity layer expand over the allow/deny-intersected, depth-filtered
+    /// tool listing via [`crate::prompt::compose_system_prompt`] (the same
+    /// composer the parent's prompt rides), so the fingerprint hashes the
+    /// exact bytes the child's first round composes: the material cannot
+    /// disagree with the prefix because they are the same value.
+    ///
+    /// The depth rides the tool face (`child_registry_at_depth` filters
+    /// `task` by the single admission rule, review fix 187-F12) — same-name
+    /// spawns at different depths over a non-default ceiling genuinely hash
+    /// differently. A composition error (the composer's marker/empty-listing
+    /// contract) degrades to the raw identity layer over a marker-free
+    /// fallback: observability stays available, the spawn never fails on it.
+    fn compose_child_prefix(&self, spec: &SubagentSpec, depth: u32) -> String {
+        let child_registry = self.child_registry_at_depth(spec, depth);
+        let identity = spec.system_prompt.clone().unwrap_or_default();
+        let tool_pairs = crate::prompt::registry_tool_pairs(&child_registry);
+        let refs: Vec<(&str, &str)> = tool_pairs
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        let cwd = self.context.cwd.to_string_lossy();
+        // The definition body rides the composer's own content-layer slot
+        // (the trusted-instructions layer, boundary-wrapped by the markers
+        // like any injected text) — no side composition rule is invented.
+        let layers = crate::prompt::PromptLayers {
+            user_instructions: identity.as_str(),
+            project_context: "",
+            memory: "",
+            skills: "",
+            agents: "",
+            cwd: cwd.as_ref(),
+            date: self.clock.now().date_naive(),
+            environment: None,
+        };
+        // An empty child registry is a misassembly for the composer (the
+        // tools section would promise nothing); a bare task-less child at
+        // the depth ceiling is a legitimate shape, so the composition
+        // degrades to the raw identity layer instead of failing the spawn.
+        crate::prompt::compose_system_prompt(crate::prompt::BaselineSource::Bundled, &layers, &refs)
+            .unwrap_or(identity)
     }
 
     /// The SINGLE child-loop construction path (shadow-148): every child
@@ -922,11 +945,16 @@ impl SubagentRuntime {
         clippy::too_many_lines,
         reason = "the turn loop arms (success / cancelled / tool-only soft completion / failure) and the tool-only aggregate tail read as one contract narrative; splitting them would hide the harvest-vs-fail boundaries the reviews pinned (188-F1, 187-F10, 188-F4)"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one facet of the single delegation this private method drives (spec identity, user prompt, depth, the composed prefix hashed at admission, attribution origin, the records vec, the queue-adjusted boundary); a parameter struct would only re-list them one level down"
+    )]
     async fn run_child(
         &self,
         spec: &SubagentSpec,
         prompt: &str,
         depth: u32,
+        composed_prefix: String,
         origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
         boundary: &ChildBoundary,
@@ -934,6 +962,14 @@ impl SubagentRuntime {
         let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
         let child_context = Arc::new(self.child_context_for(spec, depth));
         let mut child = self.build_child_loop_with(child_registry, child_context, boundary);
+        // The composed prefix IS the child's system prompt (review fix
+        // 187-F11): the identity layer rides the baseline composition the
+        // parent's prompt uses, so the child's first-round bytes are the
+        // exact bytes the fingerprint hashed. The child's prompt latches on
+        // first write like any session prompt — one spawn, one composition.
+        if !composed_prefix.is_empty() {
+            child.set_system_prompt(composed_prefix);
+        }
         child
             .inject(prompt)
             .map_err(|e| SubagentError::Failed(e.to_string()))?;
@@ -1138,7 +1174,9 @@ impl SubagentRuntime {
             }
             if let Some(origin) = origin {
                 event.turn_id.clone_from(&origin.subagent_id);
-                event.origin.clone_from(&Some(origin.clone()));
+                // Review fix 187-F25: one clone, not a temporary-shaped
+                // double allocation per attributed event.
+                event.origin = Some(origin.clone());
             }
         }
     }
@@ -1462,6 +1500,11 @@ pub fn spec_from_agent_definition(definition: &shadow_agents::AgentDefinition) -
         effort: definition.effort.clone(),
         required_mcp_servers: definition.mcp_servers.clone(),
         max_turns: definition.max_turns,
+        // Review fix 187-F11 (spec-promise completion): the definition's
+        // body becomes the child's identity layer — it rides the composed
+        // prefix AND the fingerprint material, so a hot-edited definition
+        // composes a drifted fingerprint exactly as the spec promises.
+        system_prompt: definition.initial_prompt.clone(),
     }
 }
 
