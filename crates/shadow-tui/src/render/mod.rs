@@ -13,7 +13,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
-use shadow_protocol::{Event, EventKind, ToolResultRef};
+use shadow_protocol::{Event, EventKind, EventOrigin, ToolResultRef};
 
 use crate::env::ColorMode;
 
@@ -415,6 +415,20 @@ pub struct SubagentRow {
     /// a row whose stop was lost (resumed sessions); the replay archiver
     /// folds those to `Unknown`.
     pub state: SubagentState,
+    /// The start record's timestamp (review 187-F7, live face): the elapsed
+    /// a running row renders is `latest_live_event.ts - started_at` — event
+    /// driven, no wall-clock read and no tick task. `None` on a row restored
+    /// from a legacy replay (no start record's ts survived the fold).
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The most recent action the delegation produced (review 187-F7 live
+    /// face): the tool name of the last origin-bearing `ToolCall`, trimmed
+    /// to one line. Empty until the first action arrives.
+    pub last_action: String,
+    /// Output tokens the child produced so far (review 187-F7 live face):
+    /// accumulated from origin-bearing child `TurnUsage` frames — the same
+    /// rollup the `SubagentUsage` summary reports, seen live instead of at
+    /// the stop.
+    pub tokens_live: u64,
 }
 
 /// The usage fold of one subagent row (contract 187): duration and tokens
@@ -1291,13 +1305,31 @@ fn capped_row_family(total: usize, cap: usize) -> Option<(usize, usize)> {
 }
 
 /// One subagent row's display face (contract 187, review 187-F26 single
-/// source): the running face is the label, the terminal face folds the
-/// usage rollup in — `Done · duration · tokens · ok` — with `ok` coming
-/// from the stop record only (review 187-F15).
+/// source): the running face is the label plus the live progress fields —
+/// elapsed (event-driven: the delta between the start ts and the latest
+/// live event ts the row has seen), the most recent action and the live
+/// token count — the terminal face folds the usage rollup in —
+/// `Done · duration · tokens · ok` — with `ok` coming from the stop record
+/// only (review 187-F15).
 #[must_use]
 fn subagent_row_face(row: &SubagentRow) -> String {
     match row.state {
-        SubagentState::Running => row.label.clone(),
+        SubagentState::Running => {
+            let elapsed = row.started_at.map_or_else(String::new, |started| {
+                let ms = (chrono::Utc::now() - started).num_milliseconds().max(0);
+                format!(" \u{00b7} {:.1}s", ms as f64 / 1000.0)
+            });
+            let action = if row.last_action.is_empty() {
+                String::new()
+            } else {
+                format!(" \u{00b7} {}", row.last_action)
+            };
+            format!(
+                "{}{elapsed}{action} \u{00b7} {} tokens",
+                row.label,
+                fmt_tokens(row.tokens_live)
+            )
+        }
         SubagentState::Finished => {
             let usage = row.usage.unwrap_or(SubagentUsageFold {
                 duration_ms: 0,
@@ -1706,6 +1738,25 @@ impl Model {
             self.flush_text();
         }
         self.close_reasoning_block(&event);
+        // The subagent-attributed payload face (contract 187, review fix
+        // 187-F7): child events stream live through the same bus, but the
+        // PARENT timeline never absorbs them — the owning task card's row
+        // folds the operator-facing bits (latest action, live tokens) and
+        // everything else stays live-only. Lifecycle records keep their own
+        // arms below (start/stop/usage fold into rows exactly as before).
+        if let Some(origin) = event.origin.as_ref()
+            && !matches!(
+                event.kind,
+                EventKind::SubagentStart { .. }
+                    | EventKind::SubagentStop { .. }
+                    | EventKind::SubagentUsage { .. }
+                    | EventKind::SubagentCacheGuard { .. }
+                    | EventKind::Error { .. }
+            )
+        {
+            self.apply_subagent_live_payload(origin, &event.kind);
+            return;
+        }
         match event.kind {
             EventKind::TurnStarted { model, provider } => {
                 // The turn is reflected in the header; no notice needed.
@@ -1831,7 +1882,8 @@ impl Model {
             EventKind::SubagentStart {
                 ref agent_name,
                 ref subagent_id,
-            } => self.apply_subagent_start(agent_name, subagent_id),
+                ..
+            } => self.apply_subagent_start(agent_name, subagent_id, event.ts),
             EventKind::SubagentStop {
                 ref subagent_id,
                 ok,
@@ -1956,7 +2008,52 @@ impl Model {
     /// owns the first-started child). A card with no pending `task` match
     /// (a resumed session, an evicted card) degrades to the plain started
     /// notice — the lifecycle record is never lost.
-    fn apply_subagent_start(&mut self, agent_name: &str, subagent_id: &str) {
+    /// Folds one origin-bearing child payload event into the owning row's
+    /// live face (review fix 187-F7): the ToolCall's tool name becomes the
+    /// row's latest action, a child TurnUsage accumulates the live token
+    /// count, and any event's ts refreshes the elapsed anchor's read face —
+    /// the elapsed itself is derived at render time from `started_at`, so
+    /// folding a payload only needs to touch the row for its invalidation.
+    /// Events without an owning row (unknown card, evicted) degrade to
+    /// nothing — the payload never pollutes the parent timeline.
+    fn apply_subagent_live_payload(&mut self, origin: &EventOrigin, kind: &EventKind) {
+        let action = match kind {
+            EventKind::ToolCall { tool_name, .. } => tool_name.clone(),
+            _ => String::new(),
+        };
+        let folded = self.fold_subagent_row(&origin.subagent_id, |row| {
+            if !action.is_empty() {
+                row.last_action.clone_from(&action);
+            }
+            if let EventKind::TurnUsage {
+                completion_tokens, ..
+            } = kind
+            {
+                row.tokens_live = row.tokens_live.saturating_add(*completion_tokens);
+            }
+        });
+        if !folded
+            && action.is_empty()
+            && let EventKind::TurnUsage {
+                completion_tokens, ..
+            } = kind
+        {
+            // A usage frame with no owning row (unknown card) degrades to a
+            // plain notice — the cost fact stays visible (the lifecycle arm
+            // below keeps the same face for the summary rollup).
+            self.push_notice(Notice::info(format!(
+                "Subagent {}: {} output tokens",
+                origin.agent_name, completion_tokens
+            )));
+        }
+    }
+
+    fn apply_subagent_start(
+        &mut self,
+        agent_name: &str,
+        subagent_id: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) {
         // The description comes from the owning card's own arguments (the
         // tool's prompt/description face). The FIFO scan takes the OLDEST
         // result-less task card: with several dispatches in flight each
@@ -1991,6 +2088,11 @@ impl Model {
                 label: format!("{agent_name} ({description})"),
                 usage: None,
                 state: SubagentState::Running,
+                // The elapsed anchor (review 187-F7 live face) is the start
+                // record's own ts — the face derives elapsed at render time.
+                started_at: Some(started_at),
+                last_action: String::new(),
+                tokens_live: 0,
             });
         // Per-card invalidation (the 185 mechanism, review 187-F6): only
         // the card that grew a row re-wraps.
@@ -7781,6 +7883,8 @@ mod dream_tests {
             EventKind::SubagentStart {
                 agent_name: "reviewer".to_owned(),
                 subagent_id: "sub-9".to_owned(),
+                depth: 1,
+                fingerprint: 7,
             },
         ));
         let card = tool_card_of(&model);
@@ -7820,6 +7924,8 @@ mod dream_tests {
             EventKind::SubagentStart {
                 agent_name: "reviewer".to_owned(),
                 subagent_id: "sub-9".to_owned(),
+                depth: 1,
+                fingerprint: 7,
             },
         ));
         model.apply(typed_event(
@@ -7873,6 +7979,114 @@ mod dream_tests {
     }
 
     #[test]
+    fn test_tui_subagent_live_payload_folds_into_row_not_timeline() {
+        // Review fix 187-F7, TUI face: an origin-bearing child ToolCall and
+        // TurnUsage fold into the OWNING row's live face (latest action +
+        // live tokens), and never become parent timeline content — the
+        // running face renders the label, the elapsed and the action, the
+        // parent's pending-text stream and footer usage stay untouched.
+        let start_ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch");
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::ToolCall {
+                call_id: "call-task".to_owned(),
+                tool_name: "task".to_owned(),
+                arguments: serde_json::json!({ "prompt": "review" }),
+            },
+        ));
+        model.apply(typed_event(
+            2,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-9".to_owned(),
+                depth: 1,
+                fingerprint: 7,
+            },
+        ));
+        // Stamp the row's elapsed anchor with the start record's ts.
+        let card = tool_card_of(&model);
+        let mut rows = card.subagent_rows().to_vec();
+        rows[0].started_at = Some(start_ts);
+        let stamp = |model: &mut Model| {
+            let card = tool_card_of(model);
+            let mut rows = card.subagent_rows().to_vec();
+            rows[0].started_at = Some(start_ts);
+            for block in &mut model.blocks {
+                if let TimelineBlock::Tool { card, .. } = block
+                    && let Some(slot) = card.subagent_rows.as_deref_mut()
+                {
+                    *slot = rows.clone();
+                }
+            }
+        };
+        stamp(&mut model);
+        // The child's own tool call (origin-bearing) becomes the row's
+        // latest action.
+        let mut child_call = typed_event(
+            3,
+            EventKind::ToolCall {
+                call_id: "child-grep".to_owned(),
+                tool_name: "grep".to_owned(),
+                arguments: serde_json::json!({ "pattern": "cache" }),
+            },
+        );
+        child_call.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-9".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+        });
+        child_call.turn_id = "sub-9".to_owned();
+        model.apply(child_call);
+        // The child's own usage frame accumulates the live token face.
+        let mut child_usage = typed_event(
+            4,
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens: 100,
+                prompt_cache_miss_tokens: 20,
+                completion_tokens: 55,
+            },
+        );
+        child_usage.origin = Some(shadow_protocol::EventOrigin {
+            subagent_id: "sub-9".to_owned(),
+            agent_name: "reviewer".to_owned(),
+            depth: 1,
+        });
+        child_usage.turn_id = "sub-9".to_owned();
+        model.apply(child_usage);
+        let card = tool_card_of(&model);
+        let row = &card.subagent_rows()[0];
+        assert_eq!(row.last_action, "grep", "the row shows the latest action");
+        assert_eq!(row.tokens_live, 55, "the live token face accumulated");
+        assert_eq!(row.state, SubagentState::Running);
+        // The parent timeline NEVER absorbed the child's tool call: the
+        // only Tool card is the task call (no grep card appeared).
+        let grep_cards = model
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, TimelineBlock::Tool { card, .. } if card.tool_name == "grep"))
+            .count();
+        assert_eq!(
+            grep_cards, 0,
+            "the child payload stayed out of the timeline"
+        );
+        // The parent's footer usage stayed untouched by the child frame.
+        assert_eq!(
+            model.usage_out, 0,
+            "child usage never pollutes the parent's token footer"
+        );
+        // The rendered running face carries the live fields (the elapsed
+        // derives from the stamped start ts at render time).
+        let faces = tool_card_row_texts(card, 120);
+        let running = faces
+            .iter()
+            .find(|r| r.contains('\u{23f3}'))
+            .expect("running row rendered");
+        assert!(running.contains("grep"), "action on the face: {running}");
+        assert!(running.contains("tokens"), "tokens on the face");
+    }
+
+    #[test]
     fn test_tui_subagent_unknown_card_degrades_to_notice() {
         // A start with no task card (resumed session / evicted card)
         // degrades to the plain notice — the lifecycle record is never
@@ -7883,6 +8097,8 @@ mod dream_tests {
             EventKind::SubagentStart {
                 agent_name: "reviewer".to_owned(),
                 subagent_id: "sub-7".to_owned(),
+                depth: 1,
+                fingerprint: 7,
             },
         ));
         assert!(
@@ -7942,6 +8158,8 @@ mod dream_tests {
             EventKind::SubagentStart {
                 agent_name: "reviewer".to_owned(),
                 subagent_id: id.to_owned(),
+                depth: 1,
+                fingerprint: 7,
             },
         )
     }

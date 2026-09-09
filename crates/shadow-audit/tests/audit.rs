@@ -290,6 +290,8 @@ fn test_audit_rollout_projection_same_set() {
         EventKind::SubagentStart {
             agent_name: "w".into(),
             subagent_id: "s".into(),
+            depth: 1,
+            fingerprint: 7,
         },
         EventKind::SubagentStop {
             subagent_id: "s".into(),
@@ -813,6 +815,8 @@ fn test_spawn_records_depth_in_audit() {
             EventKind::SubagentStart {
                 agent_name: "worker".to_owned(),
                 subagent_id: "sub-a".to_owned(),
+                depth: 1,
+                fingerprint: 7,
             },
         )
     };
@@ -828,6 +832,8 @@ fn test_spawn_records_depth_in_audit() {
             EventKind::SubagentStart {
                 agent_name: "worker".to_owned(),
                 subagent_id: "sub-b".to_owned(),
+                depth: 2,
+                fingerprint: 7,
             },
         )
     };

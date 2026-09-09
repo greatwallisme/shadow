@@ -1,10 +1,11 @@
 # Findings
 
-> **修复进度**（2026-09-08）：Phase A（188-F1 F2 F3 F4 F10 F11 + 187-F10）已修复并提交（b6e4636），
+> **修复进度**（2026-09-09）：Phase A（188-F1 F2 F3 F4 F10 F11 + 187-F10）已修复并提交（b6e4636），
 > Phase B（188-F5 = 187-F4 深度真实嵌套 + 187-F12 单源 + 187-F22 常量 + 188-F14 死回退
 > + 188-F13 文档）已修复并提交，Phase C（187-F1 F2 F3 谓词升 protocol 单源 + 落盘过滤
 > 下沉 rollout 边界 + 187-F9 前两测试真机制化）已修复，Phase D（187-F5/F6/F15/F26 TUI
-> task 卡行机制重做）已修复；其余条目待后续 Phase E–J。
+> task 卡行机制重做）已修复，Phase E（188-F6 = 187-F7 live 通道 + 187-F8 SubagentStart
+> depth/fingerprint + 附录A#1 consolidate 跨 spawn + TUI live 行）已修复；其余条目待后续 Phase F–J。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -67,12 +68,14 @@
 - 失败场景：用户配 `[agents] max_depth = 3`（校验通过、启动不报错）：depth-1 子看得见 task 工具，每次调用即 SubagentUnavailable 失败；默认 max_depth=2 下同样存在（child 见 task 但调不了）。
 - 修复方向：child_context_for 克隆父 context 的 subagent runner（Arc），使 depth≤ceiling 的子可真实 spawn 曾孙代；同时定夺 max_depth>2 的语义（支持真实嵌套，或启动时显式拒绝 >2）。
 
-#### F6 [P1|CONFIRMED] spec 188 已定决策的 live 通道（每子独立 mpsc + 父循环 select 转发）完全未实现
+#### F6 [P1|CONFIRMED] spec 188 已定决策的 live 通道（每子独立 mpsc + 父循环 select 转发）完全未实现 —— 已修复 2026-09-09(E)
 
 - 位置：crates/shadow-core/src/subagent/mod.rs 全文无 mpsc/Sender/watch/broadcast（grep 取证）；TaskRunner::run 只在整批结束时 `sink.extend(produced)`（mod.rs:1034）；SubagentRunner trait 面只有 run/drain_events/spec_pairs。
 - 问题：子事件只能在整批结束后批量 drain，运行中零可见。spec 188:24 明文「live 通道每子独立 mpsc；父循环 select 多路转发」；spec 187:19-20 的 live-forward Rule（per-spawn mpsc、drain 保留为中断兜底、TUI task 卡 live 进度行）同样落空——187 的 TUI「live 行」实际只在 drain 后渲染。
 - 失败场景：一批 4 个各跑 5 分钟的 task：运行期间 TUI task 卡收不到任何数据，整批完成前零进度；188 的 16 个场景测试无一覆盖 live 面，缺口不可见。
 - 修复方向：按 spec 187/188 已定决策补 per-spawn mpsc live 通道 + 父循环 select 转发；或正式修订两份 spec 把 live 面降级并同步删除 TUI live 行承诺——二选一，不允许「spec 承诺 + 零实现 + 零测试」并存。
+
+- 修复：回合制 mpsc live 通道（`SubagentRuntime.live_channel`，容量 1024）+ `SubagentRunner::take_live_receiver`（tools 层 trait 扩展，每工具段领走 receiver 即换新通道对，root runner 独占发放防嵌套段误换）；父循环 `execute_tool_calls` 领 receiver 后 pin tool_future 走 biased select：live 臂经 `forward_live_event`（emit_event 锚：bus + hooks + session vec，父侧重编 seq）转发，完成臂 try_recv 收干残余；去重 = `live_forwarded: HashSet<(subagent_id, spawn-local seq)>`（两个 drain 点经 `already_live_forwarded` 精确跳过，未转发键缺席 → 取消中断仍保 188-F1 记录集完整）；runtime 侧 run_gated start/guard、run_child 三处 harvest、finish_gated error/usage/stop 全部 live_send（try_send 失败静默，vec 兜底）；承接测试 test_subagent_events_forwarded_live 改运行中可观测（take receiver 后 spawn 慢子，150ms 窗口内收到 start 且 spawn 未完成），新增父循环级 test_live_forwarding_streams_child_records_mid_segment_without_duplicates（Held provider 因果门：start 在 release 前到达 bus + 回合未完成 + 单份无重复 + 归因保留；两项 mutation 自检均红→绿）。
 
 ---
 
@@ -259,23 +262,27 @@
 - 失败场景：长会话第 10 次委派：9 张历史 task 卡各多出 10 行错卡行，历史视口回滚大面积重排，185 的 O(视口) CPU 红线在测量面退化为 O(历史卡×行数)；操作者无法分辨哪行属于哪次调用。
 - 修复方向：行挂进对应 task 卡自身状态（arguments/result 同级），per-card 失效复用 185 BlockHeight 定点机制；行随 ToolResult 落地归档为卡内静态行。
 
-#### F7 [P1|CONFIRMED] live 通道未实现：事件仍为完成后批量 drain，TUI「live 行」实际不 live，承接测试名义化
+#### F7 [P1|CONFIRMED] live 通道未实现：事件仍为完成后批量 drain，TUI「live 行」实际不 live，承接测试名义化 —— 已修复 2026-09-09(E)
 
 - 位置：spec 已定决策 specs/shadow-187-*.spec.md:19（「每 spawn 持 mpsc::Sender，子循环事件产出即 send」）——crates/shadow-core/src/subagent/mod.rs 全文无 mpsc/Sender/watch（grep 取证），事件仍走批量 `sink.extend`；承接测试 subagent/tests.rs:1934（`test_subagent_events_forwarded_live`）在 `runner.run()` 完成返回后断言顺序，运行中不可观测这一点无法使其失败。
 - 问题：spec 核心意图（运行中可见）未兑现：一批多个各跑数分钟的 task，运行期间 TUI 零进度，整批完成后行一次性出现即折叠；spec 138 场景承诺的行内容「grep 与 elapsed 计时且随 live 事件刷新」的字段（elapsed、最近动作、tokens live 面）在 `SubagentRow` 结构中根本不存在（label 为 start 时定格的 name+desc）。
 - 失败场景：用户看着 ⏳ 行数分钟无任何变化后瞬间消失——「live」承诺与单路径现实的差分；188 并行扇出落地后该缺口被进一步放大（多路并发运行中零可见）。
 - 修复方向：按 spec 补 per-spawn mpsc live 通道 + 父循环转发；或正式修订 spec 把 live 面降级、删 TUI 行或改名「完成后折叠行」——不允许「spec 承诺 + 零实现 + 名义测试」并存（与 188 清单 F6 同型）。
 
+- 修复：live 通道与父循环转发随 188-F6 一次闭环（同型同修）；TUI live 面同步补齐——`SubagentRow` 增 `started_at`（start 记录 ts，elapsed 渲染期事件驱动推导，零墙钟读取零周期 tick）/`last_action`（origin-bearing 子 ToolCall 工具名）/`tokens_live`（origin-bearing 子 TurnUsage 累计）三字段；TUI `apply` 增 origin 分派：子 payload（TextDelta/ToolCall/ToolResult/TurnUsage 等）路由进 owning row 的 live face，不再污染父时间线 pending_text/页脚 usage（无 owning row 的 usage 降级为 notice）；running face 渲染 `label · elapsed · 最近动作 · tokens`（spec 187:24 承诺字段齐）；live 事件经 fold_subagent_row 逐卡 invalidate（185 缓存机制不变）。
+
 ---
 
 ### 四、spec 承诺 vs 实现（P1）
 
-#### F8 [P1|CONFIRMED] SubagentStart 未按 spec 增加 depth/fingerprint 字段，指纹对外零暴露、可验证性为零
+#### F8 [P1|CONFIRMED] SubagentStart 未按 spec 增加 depth/fingerprint 字段，指纹对外零暴露、可验证性为零 —— 已修复 2026-09-09(E)
 
 - 位置：specs/shadow-187-*.spec.md:25（「SubagentStart 字段扩展：增 depth、fingerprint（旧字段不变，additive）」）对照 crates/shadow-protocol/src/event.rs:191（`SubagentStart{agent_name, subagent_id}` 两字段原形未动）；指纹本体是 mod.rs:164 的进程内 `Mutex<BTreeMap<String,u64>>`。
 - 问题：depth 只进 origin、fingerprint 只进私有 map（重启即失）：「同名同指纹=首回合字节稳定」失去验证载体——JSONL/audit/TUI 都拿不到两次 spawn 的指纹值，SubagentCacheGuard 只在漂移瞬间出现、稳定态不可见；wire v11 schema 与 spec 承诺不符。
 - 失败场景：操作者想验证 spec 场景 `test_fingerprint_stable_same_session` 的验收本体（两次 spawn 指纹相同）：盘上无任何指纹可比对；配套 shipped 测试实际断言的是 guard 事件缺席（见 F9）。
 - 修复方向：补 SubagentStart 的 additive 字段（depth/fingerprint，需定夺与 origin 的重复面）；或修订 spec 删字段承诺。
+
+- 修复：`SubagentStart` 补 `depth: u32` / `fingerprint: u64`（`#[serde(default)]`，v11 内补不升 v12——Event 无 deny_unknown_fields，旧 reader 忽略未知键即附录 A#2 已证，kind 本身 min_session_version 走默认臂不升）；depth 与 origin.depth 同值、fingerprint 与 run_gated 哈希同值（对外暴露 JSONL 可比对）；depth=0/fingerprint=0 钉为 hook synthetic「未知」面（agent/mod.rs hook 表构造点）；serde 单测钉 roundtrip + legacy 缺字段读取默认值两向兼容；audit 投影 summary 增 depth= 与 fp= 面。
 
 #### F9 [P1|CONFIRMED] 四个名义场景测试空转：断言与名称/承诺相反或恒真 —— 前两个已修复 2026-09-08(C)（真机制断言），其余两个归 Phase B 已修 / Phase F/H 承接
 
@@ -425,7 +432,7 @@
 
 ### 附录 A：已证伪候选（评审留痕）
 
-1. consolidate_deltas 归并跨父子边界——drain 站点物理上恒被父事件隔开：task ToolCall（父）先于 drain、ToolResult（父）后于 drain，父子 delta 相邻不可达，归并谓词缺陷今天无法触发。留观察：188 live 转发落地后该前提失效，届时需复查（delta index 归一 + origin 参与切分）。
+1. consolidate_deltas 归并跨父子边界——drain 站点物理上恒被父事件隔开：task ToolCall（父）先于 drain、ToolResult（父）后于 drain，父子 delta 相邻不可达，归并谓词缺陷今天无法触发。留观察：188 live 转发落地后该前提失效，届时需复查（delta index 归一 + origin 参与切分）。—— 已复查并修复 2026-09-09(E)：live 转发落地使父子 delta 相邻可达，`consolidate_deltas` 切分谓词对 Text/Reasoning 双 run 加 `head.turn_id == event.turn_id` 一致性（跨 spawn 边界必切，同 spawn 原语义不变），protocol 单测钉「父 0/1 + 子 2/3 + 父 2」三段不归并。
 2. origin 字段对旧 serde reader 的兼容性——已核实 Event 无 `deny_unknown_fields`（event.rs:21-22），旧二进制 serde 忽略未知键，实际无害（doc 层面矛盾归本节 F18）。
 3. TUI ⏳ 字形违反「禁 emoji」——`\u{23f3}` 转义字形面向终端用户渲染，与既有 ●/⎿/✓ 先例同型，判定不属规则针对的代码/注释字面 emoji；其循环重复归本节 F26。
 
@@ -435,7 +442,7 @@
 - F4 独立 P0（深度死接线）：与 188 清单 F5 同一缺陷，两份评审合并处置。
 - F10 与 188 清单 F1–F4 同根（取消/失败路径丢记录）：合并设计一次闭环。
 - F5+F6+F15+F26 同族（TUI 行机制重做）：行挂卡片自身，顺带修测量/绘制分叉与 resume 残留。
-- F7+F8+F9+F11+F12+F13 同族（指纹/live 面按 spec 补齐或修订 spec）：需先定夺方向再动合约。
+- F7+F8+F9+F11+F12+F13 同族（指纹/live 面按 spec 补齐或修订 spec）：需先定夺方向再动合约。（F7/F8 已由 Phase E 按 spec 补实现，2026-09-09；F9 前两测试已由 C 类机制化；F11/F12/F13 归 Phase F。）
 
 ---
 

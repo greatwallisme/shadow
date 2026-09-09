@@ -281,6 +281,22 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
         prompt: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>;
 
+    /// Takes the live-forward receiver for one tool segment (contract 187
+    /// live forwarding, review fix 187-F7 / 188-F6): events produced by
+    /// spawns admitted during the CURRENT segment stream through the
+    /// returned receiver while the segment is still running, so the parent
+    /// loop can forward them to the session stream and the presentation
+    /// layers mid-flight. Taking the receiver RE-ARMS the channel: the
+    /// events a subsequent segment produces flow through a fresh one.
+    ///
+    /// A runner without a live channel (or one whose receiver was already
+    /// taken and dropped) returns `None` — the drain_events fallback then
+    /// remains the only delivery face, which is exactly the pre-187 shape
+    /// runners like the test doubles keep.
+    fn take_live_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<shadow_protocol::Event>> {
+        None
+    }
+
     /// Drains the lifecycle events (`subagent_start` / `subagent_stop` /
     /// child errors) produced by completed spawns. The `task` tool forwards
     /// them into the parent turn's event stream so the session log records

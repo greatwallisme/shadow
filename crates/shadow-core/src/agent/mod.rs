@@ -290,7 +290,7 @@ impl CtxSnapshot {
 pub struct AgentLoop {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
-    orchestrator: ToolOrchestrator,
+    orchestrator: Arc<ToolOrchestrator>,
     context: Arc<ToolContext>,
     clock: Arc<dyn Clock>,
     /// Conversation storage enforcing assistant-message immutability after
@@ -463,6 +463,16 @@ pub struct AgentLoop {
     /// snapshot is only its publication channel. Cheap: one u64 multiply/add
     /// per store mutation, no allocation.
     ctx_snapshot: CtxSnapshot,
+    /// Child records already live-forwarded during a tool segment (review
+    /// fix 187-F7 / 188-F6): `(subagent_id, spawn-local seq)` keys recorded
+    /// as the select loop emits each forwarded event. The two drain faces
+    /// (segment tail, turn head) skip exactly these — every child record
+    /// reaches the session stream once no matter which face delivers it,
+    /// and a record the interrupt cut out of the forwarding loop simply
+    /// keeps its key absent, so the drain still lands it (the 188-F1
+    /// harvest guarantee). Cleared never: spawn-local seqs are unique per
+    /// spawn and the set is empty for any session without delegations.
+    live_forwarded: std::collections::HashSet<(String, u64)>,
 }
 
 /// Result of one provider request phase.
@@ -501,6 +511,19 @@ struct RequestCache {
 #[must_use]
 fn next_seq(events: &[Event]) -> u64 {
     events.len() as u64 + 1
+}
+
+/// The live channel's next record, or a future that never resolves when
+/// there is no channel (the select arm's neutral element, review fix
+/// 187-F7): a `None` return means the channel closed and the caller stops
+/// polling it for the rest of the segment.
+fn live_next(
+    live: Option<&mut tokio::sync::mpsc::Receiver<Event>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Event>> + Send + '_>> {
+    match live {
+        Some(receiver) => Box::pin(async move { receiver.recv().await }),
+        None => Box::pin(std::future::pending()),
+    }
 }
 
 /// Resolves a tool argument path (absolute verbatim, relative joined onto
@@ -588,6 +611,39 @@ impl AgentLoop {
         }
         events.push(event);
         HookVerdict::None
+    }
+
+    /// Live-forwards one child record through the emit anchor (review fix
+    /// 187-F7 / 188-F6): the dedup key rides the spawn-local seq BEFORE the
+    /// parent rewrites it — a cancelled parent that misses some forwardings
+    /// still receives the full record set through the drains, because the
+    /// un-forwarded keys are simply absent from [`Self::live_forwarded`].
+    /// The forwarded event keeps its origin and child turn_id; only seq is
+    /// re-assigned so the parent stream stays globally ordered (the 187
+    /// attribution contract).
+    async fn forward_live_event(&mut self, events: &mut Vec<Event>, event: Event) {
+        if let Some(origin) = event.origin.as_ref() {
+            self.live_forwarded
+                .insert((origin.subagent_id.clone(), event.seq));
+        }
+        let mut event = event;
+        event.seq = next_seq(events);
+        self.emit_event(events, event).await;
+    }
+
+    /// The drain-face dedup check (review fix 187-F7 / 188-F6): whether the
+    /// record was already live-forwarded during a tool segment. Removing the
+    /// matched key keeps the set from growing unboundedly over a session
+    /// (each key is consumed exactly once — a forwarded record is never
+    /// delivered by a second face).
+    fn already_live_forwarded(
+        forwarded: &mut std::collections::HashSet<(String, u64)>,
+        event: &Event,
+    ) -> bool {
+        match event.origin.as_ref() {
+            Some(origin) => forwarded.remove(&(origin.subagent_id.clone(), event.seq)),
+            None => false,
+        }
     }
 }
 
@@ -1039,7 +1095,13 @@ impl AgentLoop {
         let mut loop_ = Self {
             provider,
             registry,
-            orchestrator,
+            // `Arc` (review fix 187-F7 live forwarding): the tool segment's
+            // select loop clones the handle out so the running tools hold a
+            // future that does NOT borrow `self`, while the loop still
+            // emits live-forwarded child events through `emit_event` mid-
+            // segment. Cheap — the orchestrator is an immutable registry +
+            // limits pair.
+            orchestrator: Arc::new(orchestrator),
             context,
             clock: Arc::new(SystemClock),
             messages: MessageStore::new(),
@@ -1075,6 +1137,7 @@ impl AgentLoop {
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
+            live_forwarded: std::collections::HashSet::new(),
         };
         // The window publishes at birth: a handle taken before the first
         // turn already reports the effective window (used stays 0).
@@ -2195,9 +2258,15 @@ impl AgentLoop {
         self.drain_pending_hook_events(&mut events, &turn_id).await;
         // Contract 187 attribution: seq is assigned, turn_id is NOT
         // overwritten — the child's lifecycle events group under their own
-        // subagent_id with origin records riding along.
+        // subagent_id with origin records riding along. Events already
+        // live-forwarded during a tool segment are skipped (review fix
+        // 187-F7): the forwarded set is the single dedup face, so a record
+        // reaches the stream exactly once whichever face delivered it.
         if let Some(runner) = self.context.subagent.as_ref() {
             for mut event in runner.drain_events() {
+                if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                    continue;
+                }
                 event.seq = next_seq(&events);
                 self.emit_event(&mut events, event).await;
             }
@@ -3026,10 +3095,60 @@ impl AgentLoop {
         // from the (id, tool) record set.
         let asked_ids: std::collections::HashSet<String> =
             asked_calls.iter().map(|(id, _)| id.clone()).collect();
-        let outcomes = self
-            .orchestrator
-            .execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids)
-            .await;
+        // Live forwarding (contract 187, review fix 187-F7 / 188-F6): the
+        // segment takes the subagent runner's live receiver BEFORE the tools
+        // run, then select-loops over the running tools and the receiver —
+        // each child record is forwarded through the `emit_event` anchor
+        // (bus + hooks + session vec) WHILE the tools are still running.
+        // The forwarded ids go into `live_forwarded`; the drains below skip
+        // exactly those events, so every child record is emitted once no
+        // matter which face delivered it. A runner without a channel (test
+        // doubles, the hook bridge) returns `None` and the drain stays the
+        // only face — the pre-187 shape.
+        let live_receiver = self
+            .context
+            .subagent
+            .as_ref()
+            .and_then(|runner| runner.take_live_receiver());
+        let orchestrator = Arc::clone(&self.orchestrator);
+        let tool_future =
+            orchestrator.execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids);
+        tokio::pin!(tool_future);
+        let mut live = live_receiver;
+        let outcomes;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_event = live_next(live.as_mut()) => {
+                    match maybe_event {
+                        Some(event) => {
+                            self.forward_live_event(events, event).await;
+                        }
+                        None => {
+                            // The channel closed: this segment's senders are
+                            // done (or the receiver was never replaced) —
+                            // stop polling it so the select parks on the
+                            // tools alone.
+                            live = None;
+                        }
+                    }
+                }
+                outcome = &mut tool_future => {
+                    // Drain any records that raced the completion before
+                    // surfacing the outcomes: they are already on the bus
+                    // through the arm above; only the session vec order
+                    // needs them before the ToolResult events.
+                    if let Some(mut receiver) = live.take() {
+                        while let Ok(event) = receiver.try_recv() {
+                            self.forward_live_event(events, event).await;
+                        }
+                    }
+                    outcomes = Some(outcome);
+                    break;
+                }
+            }
+        }
+        let outcomes = outcomes.expect("the loop only exits through the tools arm");
         // Lazy instruction channel triggers (contract 172): every successful
         // `read` of a file in a strict subdirectory of the cwd arms the next
         // turn's tail injection. Recorded here — after the outcome knows
@@ -3055,9 +3174,14 @@ impl AgentLoop {
         // turn_id AND carries the origin record — the drain-era overwrite
         // (which collapsed attribution to positional inference) is gone.
         // Only seq is assigned here: the parent stream stays globally
-        // ordered while per-event attribution survives intact.
+        // ordered while per-event attribution survives intact. Records the
+        // select loop already live-forwarded (review fix 187-F7) are
+        // skipped through the same set — one emission per child record.
         if let Some(runner) = self.context.subagent.as_ref() {
             for mut event in runner.drain_events() {
+                if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                    continue;
+                }
                 event.seq = next_seq(events);
                 self.emit_event(events, event).await;
             }
@@ -5332,6 +5456,8 @@ mod tests {
                 kind: EventKind::SubagentStart {
                     agent_name: "worker".to_owned(),
                     subagent_id: "sub-1".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
                 },
                 origin: None,
             };
@@ -5389,7 +5515,7 @@ mod tests {
         let start = events.iter().any(|event| {
             matches!(
                 &event.kind,
-                EventKind::SubagentStart { agent_name, subagent_id }
+                EventKind::SubagentStart { agent_name, subagent_id, .. }
                     if agent_name == "worker" && subagent_id == "sub-1"
             )
         });
@@ -11911,6 +12037,168 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the mid-segment observation window, the dedup assertions and the attribution check read as one live-forwarding narrative; splitting would hide the timing contract the test pins"
+    )]
+    async fn test_live_forwarding_streams_child_records_mid_segment_without_duplicates() {
+        // Review fix 187-F7 / 188-F6, parent-loop level: the tool segment
+        // forwards the child's records through the bus WHILE the task tool
+        // is still running (the start is observable before the delegation
+        // finishes), the post-tool drain skips exactly the forwarded records
+        // (no duplicate faces), and the turn's event stream carries the full
+        // lifecycle set exactly once.
+        // The child's provider PARKS until the test releases it: the
+        // delegation cannot finish while held, so a start record observed on
+        // the bus before the release can only have come from the live
+        // select face — the drain face requires the turn to have completed
+        // first. This makes the causality strict instead of timing-based
+        // (the mutation check proved a sleep window cannot distinguish the
+        // two faces).
+        #[derive(Debug)]
+        struct HeldDelegatingProvider {
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Provider for HeldDelegatingProvider {
+            fn capability(&self) -> &shadow_provider::ProviderCapability {
+                static CAP: std::sync::OnceLock<shadow_provider::ProviderCapability> =
+                    std::sync::OnceLock::new();
+                CAP.get_or_init(shadow_provider::ProviderCapability::deepseek)
+            }
+            fn model(&self) -> &'static str {
+                "held-delegating"
+            }
+            fn name(&self) -> &'static str {
+                "held-delegating"
+            }
+            fn stream_chat(
+                &self,
+                _request: ChatRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(ProviderChunk::Text {
+                            text: "child answer".to_owned(),
+                        }),
+                        Ok(ProviderChunk::Usage {
+                            prompt_cache_hit_tokens: 0,
+                            prompt_cache_miss_tokens: 10,
+                            completion_tokens: 4,
+                        }),
+                    ])) as Streaming)
+                })
+            }
+        }
+        let guard = crate::agent::testutil::TempDirGuard::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let child_provider: Arc<dyn Provider> = Arc::new(HeldDelegatingProvider {
+            release: Arc::clone(&release),
+        });
+        let task_call = ProviderChunk::ToolCall {
+            call_id: "call-live".to_owned(),
+            tool_name: "task".to_owned(),
+            arguments: serde_json::json!({ "agent": "worker", "prompt": "go" }),
+        };
+        let parent_provider = Arc::new(super::ScriptedProvider::new(
+            "parent",
+            vec![
+                vec![task_call],
+                vec![ProviderChunk::Text {
+                    text: "turn done".to_owned(),
+                }],
+            ],
+        ));
+        // The parent loop and the child share the slow provider: the child's
+        // requests stall long enough for the mid-segment assertion below.
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(
+            guard.path().to_path_buf(),
+            std::env::temp_dir(),
+        ));
+        let runner = Arc::new(crate::subagent::TaskRunner::new(Arc::new(
+            crate::subagent::SubagentRuntime::new(
+                Arc::clone(&child_provider),
+                Arc::clone(&registry),
+                Arc::clone(&context),
+            )
+            .with_specs(vec![crate::subagent::SubagentSpec::new("worker")]),
+        )));
+        let mut wired_context = (*context).clone();
+        wired_context.subagent = Some(runner);
+        let wired_context = Arc::new(wired_context);
+        let mut agent = AgentLoop::new(
+            Arc::clone(&(parent_provider as Arc<dyn Provider>)),
+            Arc::clone(&registry),
+            Arc::clone(&wired_context),
+        );
+        let mut rx = agent.subscribe();
+        agent.inject("delegate now").expect("injects");
+        // Drive the turn on a task: the tool segment parks on the HELD
+        // child provider; the live start record must reach the bus while
+        // the delegation is provably still parked (the turn cannot have
+        // completed).
+        let turn = tokio::spawn(async move { agent.run_turn().await });
+        let mut live_start = None;
+        for _ in 0..200 {
+            let event = tokio::time::timeout(Duration::from_millis(25), rx.recv()).await;
+            if let Ok(Ok(event)) = event
+                && matches!(event.kind, EventKind::SubagentStart { .. })
+            {
+                live_start = Some(event);
+                break;
+            }
+        }
+        assert!(
+            live_start.is_some(),
+            "the child's start record reached the bus WHILE the child was held"
+        );
+        assert!(
+            !turn.is_finished(),
+            "the turn cannot have completed before the release gate fired"
+        );
+        // Release the child; the turn completes with the full lifecycle set.
+        release.notify_waiters();
+        let events = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("turn completes")
+            .expect("join ok")
+            .expect("turn succeeds");
+        // The session stream holds the lifecycle records EXACTLY once each
+        // (the select face forwarded them; the drain skipped the copies).
+        let start_count = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::SubagentStart { .. }))
+            .count();
+        let stop_count = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::SubagentStop { .. }))
+            .count();
+        assert_eq!(start_count, 1, "one start, no drain duplicate: {events:?}");
+        assert_eq!(stop_count, 1, "one stop, no drain duplicate");
+        // The live-observed start and the session-stream start are the same
+        // record (one emission, two faces of one delivery — never two).
+        let live = live_start.expect("observed above");
+        let stream_start = events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::SubagentStart { .. }))
+            .expect("start present");
+        assert_eq!(
+            live.origin, stream_start.origin,
+            "the forwarded record kept its attribution across the faces"
+        );
+        // The forwarded records kept their attribution (contract 187).
+        assert!(
+            events.iter().all(|e| e
+                .origin
+                .as_ref()
+                .is_none_or(|origin| origin.agent_name == "worker")),
+            "the forwarded child records stay attributed to the worker spawn"
+        );
+    }
+
+    #[tokio::test]
     async fn test_agent_hook_subagent_events_drained() {
         // Contract 184 F7: the boundary drain flushes the subagent runner's
         // event sink at the turn head, so an `agent`-form hook's child
@@ -12033,6 +12321,8 @@ mod tests {
                     shadow_hooks::HookEvent::SubagentStart => EventKind::SubagentStart {
                         agent_name: "a".to_owned(),
                         subagent_id: "s".to_owned(),
+                        depth: 0,
+                        fingerprint: 0,
                     },
                     shadow_hooks::HookEvent::SubagentStop => EventKind::SubagentStop {
                         subagent_id: "s".to_owned(),

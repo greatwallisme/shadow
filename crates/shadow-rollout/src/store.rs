@@ -2468,6 +2468,8 @@ mod tests {
             child(EventKind::SubagentStart {
                 subagent_id: "sub-1".to_owned(),
                 agent_name: "worker".to_owned(),
+                depth: 1,
+                fingerprint: 7,
             }),
             child(EventKind::TextDelta {
                 index: 0,
@@ -2616,6 +2618,8 @@ mod tests {
                 kind: EventKind::SubagentStart {
                     subagent_id: "sub-1".to_owned(),
                     agent_name: "worker".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
                 },
                 origin: Some(EventOrigin {
                     subagent_id: "sub-1".to_owned(),

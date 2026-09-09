@@ -191,6 +191,24 @@ pub enum EventKind {
     SubagentStart {
         agent_name: String,
         subagent_id: String,
+        /// Nesting depth of the spawn (contract 187, review fix F8): the
+        /// parent loop spawns at depth 1, a child's spawn records 2 — the
+        /// same value the spawn's `origin.depth` carries, surfaced here so
+        /// JSONL/audit readers see the depth without positional inference.
+        /// `0` marks the hook-runtime's synthetic spawn shape (an `agent`
+        /// hook's subagent runs outside any attributed origin). Serialized
+        /// on every v11 line; deserialized with a default on older files
+        /// only in the additive-field sense (the kind itself is v11).
+        #[serde(default)]
+        depth: u32,
+        /// The spawn's composed-prefix fingerprint (contract 187, review
+        /// fix F8): the per-agent-name FNV-1a over the child's prefix
+        /// material, surfaced so an operator can compare two spawns'
+        /// cache faces from the JSONL alone. `0` marks "unknown" (the
+        /// hook-runtime synthetic form; a real runtime never hashes to 0
+        /// for a non-empty material).
+        #[serde(default)]
+        fingerprint: u64,
     },
     /// A nested subagent finished.
     SubagentStop { subagent_id: String, ok: bool },
@@ -856,8 +874,14 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 // Append to the open run when it continues; otherwise
                 // flush the (cut) run and open this delta as the new
                 // head. Taking and rebuilding keeps the head envelope
-                // borrow-free.
-                let open = if matches!(pending, Some((Pending::Reasoning, _, _))) {
+                // borrow-free. A run continues only within ONE event
+                // source: the spawn-boundary cut (below) applies to
+                // reasoning runs identically.
+                let open = if matches!(pending, Some((Pending::Reasoning, _, _)))
+                    && pending
+                        .as_ref()
+                        .is_some_and(|(_, head, _)| head.turn_id == event.turn_id)
+                {
                     pending.take()
                 } else {
                     None
@@ -874,13 +898,20 @@ pub fn consolidate_deltas(events: &[Event]) -> Vec<Event> {
                 // The run continues when the fragment index repeats the
                 // TAIL's (same-branch form) or is exactly the next fragment
                 // after the tail (the live driver's strictly increasing
-                // production numbering). Anything else — a regression or a
-                // jump — cuts the run. The comparison rides the TAIL, not
-                // the head: comparing against the frozen head index would
-                // split a 0→1→2→3 ascending stream into adjacent pairs
-                // (the 155 review regression this closes). The merged
-                // event still reports the run's FIRST index.
-                let open = if let Some((Pending::Text { tail, .. }, _, _)) = pending
+                // production numbering), AND the event's turn_id matches
+                // the run head's (the spawn-boundary cut, findings 187
+                // appendix A #1's live-rewrite follow-up: with live
+                // forwarding, a child's deltas can arrive adjacent to the
+                // parent's or a sibling spawn's; the child's own index
+                // numbering would otherwise be swallowed into the parent's
+                // run and the merged block would lose the spawn boundary).
+                // Anything else — a regression, a jump, or a different
+                // event source — cuts the run. The comparison rides the
+                // TAIL for indices, the HEAD for identity (turn_id is
+                // immutable within a source). The merged event still
+                // reports the run's FIRST index.
+                let open = if let Some((Pending::Text { tail, .. }, ref head, _)) = pending
+                    && head.turn_id == event.turn_id
                     && (tail == *index || tail.checked_add(1) == Some(*index))
                 {
                     pending.take()
@@ -1952,6 +1983,8 @@ mod tests {
             EventKind::SubagentStart {
                 subagent_id: "sub-1".to_owned(),
                 agent_name: "worker".to_owned(),
+                depth: 1,
+                fingerprint: 42,
             },
             EventKind::SubagentStop {
                 subagent_id: "sub-1".to_owned(),
@@ -2027,6 +2060,106 @@ mod tests {
                 kind.type_name()
             );
         }
+    }
+
+    #[test]
+    fn test_subagent_start_depth_fingerprint_roundtrip_and_default() {
+        // Review fix 187-F8: the additive depth/fingerprint fields serialize
+        // on every line (the summary-persistence predicate puts the start on
+        // disk, so the operator-facing values must be there) and read with
+        // defaults from a line that lacks them (an old reader's shape —
+        // Event has no `deny_unknown_fields`, so this is compatibility both
+        // ways; findings appendix A #2).
+        let kind = EventKind::SubagentStart {
+            agent_name: "reviewer".to_owned(),
+            subagent_id: "sub-9".to_owned(),
+            depth: 2,
+            fingerprint: 0xdead_beef,
+        };
+        let event = event(1, kind.clone());
+        let line = serde_json::to_string(&event).expect("serializes");
+        assert!(
+            line.contains(r#""depth":2"#) && line.contains(r#""fingerprint":"#),
+            "the additive fields ride the JSON: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back.kind, kind);
+        // An old line (or a v11 line written before the fields existed)
+        // deserializes to the defaults: depth 0 / fingerprint 0 — the
+        // documented "unknown" faces, never a parse error.
+        let old_line = r#"{"seq":1,"ts":"2026-08-14T00:00:00Z","turn_id":"sub-1","kind":{"type":"subagent_start","agent_name":"reviewer","subagent_id":"sub-9"}}"#;
+        let legacy: Event = serde_json::from_str(old_line).expect("legacy shape reads");
+        assert_eq!(
+            legacy.kind,
+            EventKind::SubagentStart {
+                agent_name: "reviewer".to_owned(),
+                subagent_id: "sub-9".to_owned(),
+                depth: 0,
+                fingerprint: 0,
+            },
+            "a line without the additive fields reads as the defaults"
+        );
+    }
+
+    #[test]
+    fn test_consolidate_deltas_cut_at_spawn_boundary() {
+        // Findings 187 appendix A #1's live-rewrite follow-up: with live
+        // forwarding a child's deltas can arrive ADJACENT to the parent's
+        // (or another spawn's) in the stream. The run-cut predicate now
+        // requires the run's turn_id to continue, so deltas from different
+        // spawn trees never merge — the merged block keeps the run's own
+        // identity.
+        let parent_delta = |index: u32| Event {
+            origin: None,
+            ..event(
+                index as u64,
+                EventKind::TextDelta {
+                    index,
+                    text: format!("p{index}"),
+                },
+            )
+        };
+        let child = |index: u32, text: &str| {
+            let origin = EventOrigin {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+                depth: 1,
+            };
+            Event {
+                turn_id: "sub-1".to_owned(),
+                origin: Some(origin),
+                ..event(
+                    index as u64,
+                    EventKind::TextDelta {
+                        index,
+                        text: text.to_owned(),
+                    },
+                )
+            }
+        };
+        // Parent 0/1, then an adjacent child run with indices 2/3 (a naive
+        // index predicate would swallow it into the parent run), then the
+        // parent again at 4.
+        let events = vec![
+            parent_delta(0),
+            parent_delta(1),
+            child(2, "c0"),
+            child(3, "c1"),
+            parent_delta(2),
+        ];
+        let merged = consolidate_deltas(&events);
+        let parent_runs: Vec<&Event> = merged.iter().filter(|e| e.origin.is_none()).collect();
+        assert_eq!(
+            parent_runs.len(),
+            2,
+            "the child run between them splits the parent stream: {merged:?}"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.origin.is_some() && e.turn_id == "sub-1"),
+            "the child run survives as its own block attributed to sub-1"
+        );
     }
 
     #[test]

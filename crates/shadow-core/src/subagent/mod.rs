@@ -8,6 +8,13 @@
 //! `subagent_concurrency` child loops at a time, and a child inside the depth
 //! ceiling delegates further through the same runtime (real nesting, review
 //! fix 188-F5 / 187-F4); `run` remains the single spawn entry.
+//!
+//! Live forwarding (contract 187, review fix 187-F7 / 188-F6): every spawn's
+//! records are ALSO pushed into the runtime's live channel as they are
+//! produced, so the parent loop can forward them mid-segment. The channel is
+//! re-armed per tool segment (`take_live_receiver`); with no live receiver
+//! taken, pushes fail silently and the batch drain stays the only face — the
+//! pre-187 shape.
 
 use std::sync::Arc;
 
@@ -120,6 +127,13 @@ const MIN_RUN_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
 /// short delegations are unaffected, small enough not to matter against a
 /// 120 s default.
 const QUEUE_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The live channel's capacity (review fix 187-F7 / 188-F6): sized to hold a
+/// worst-case burst of a whole segment's spawn records without blocking a
+/// producer. `try_send` failure is deliberately non-fatal — the batch drain
+/// (the vec sink) remains the single authoritative source — so even a full
+/// channel only degrades liveness, never correctness.
+const LIVE_CHANNEL_CAPACITY: usize = 1024;
 
 impl SubagentSpec {
     /// A permissive default spec under `name`.
@@ -237,6 +251,15 @@ pub struct SubagentRuntime {
     /// wrapper (bare embedder spawns; such a runtime has no sink to drain
     /// nested records into anyway).
     self_handle: std::sync::OnceLock<std::sync::Weak<SubagentRuntime>>,
+    /// The live-forward channel (contract 187, review fix 187-F7 / 188-F6):
+    /// every admitted spawn's records are pushed here as they are produced,
+    /// in addition to the authoritative events vec, so the parent loop can
+    /// forward them mid-segment. The mutex holds the CURRENT segment's
+    /// sender; [`Self::take_live_receiver`] swaps a fresh pair in and hands
+    /// the old channel's receiver out — one channel per tool segment, and a
+    /// dropped receiver simply turns later pushes into no-ops (the vec
+    /// sink keeps everything).
+    live_channel: std::sync::Mutex<tokio::sync::mpsc::Sender<Event>>,
 }
 
 impl SubagentRuntime {
@@ -261,7 +284,34 @@ impl SubagentRuntime {
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             self_handle: std::sync::OnceLock::new(),
+            live_channel: std::sync::Mutex::new(
+                tokio::sync::mpsc::channel(LIVE_CHANNEL_CAPACITY).0,
+            ),
         }
+    }
+
+    /// [`SubagentRunner::take_live_receiver`]: re-arms the live channel for
+    /// a new tool segment. A sender is never cloned out — the caller takes
+    /// ownership of the only receiver for the events the CURRENT segment
+    /// produces, which is what makes a segment's stream a clean prefix.
+    fn take_live_receiver_impl(&self) -> Option<tokio::sync::mpsc::Receiver<Event>> {
+        let Ok(mut slot) = self.live_channel.lock() else {
+            return None;
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel(LIVE_CHANNEL_CAPACITY);
+        *slot = sender;
+        Some(receiver)
+    }
+
+    /// Pushes one record into the current live channel (the tap face of the
+    /// emit anchor). Failure — receiver taken-and-dropped, channel full —
+    /// is deliberately ignored: the events vec is the authoritative source,
+    /// the live channel is a liveness accelerator over it.
+    fn live_send(&self, event: Event) {
+        let Ok(sender) = self.live_channel.lock() else {
+            return;
+        };
+        let _unused = sender.try_send(event);
     }
 
     /// Installs a clock (deterministic tests).
@@ -642,17 +692,26 @@ impl SubagentRuntime {
             kind: EventKind::SubagentStart {
                 agent_name: spec.name.clone(),
                 subagent_id: subagent_id.clone(),
+                // Review fix 187-F8: the additive observability fields —
+                // the same values the origin record carries, surfaced on
+                // the kind so JSONL/audit readers see them without
+                // positional inference.
+                depth,
+                fingerprint,
             },
             origin: origin.clone(),
         }];
+        self.live_send(events[0].clone());
         if let Some(guard) = guard_kind {
-            events.push(Event {
+            let guard_event = Event {
                 seq: events.len() as u64 + 1,
                 ts: self.clock.now(),
                 turn_id: subagent_id.clone(),
                 kind: guard,
                 origin: origin.clone(),
-            });
+            };
+            self.live_send(guard_event.clone());
+            events.push(guard_event);
         }
         // Cancel propagation lives HERE (review fix 188-F1), inside the
         // admitted phase that owns the records vec: when the interrupt wins
@@ -698,7 +757,7 @@ impl SubagentRuntime {
             Ok(text) => (true, text, None),
             Err(error) => {
                 let message = error.to_string();
-                events.push(Event {
+                let error_event = Event {
                     seq: events.len() as u64 + 1,
                     ts: self.clock.now(),
                     turn_id: subagent_id.clone(),
@@ -707,7 +766,9 @@ impl SubagentRuntime {
                         message: message.clone(),
                     },
                     origin: origin.clone(),
-                });
+                };
+                self.live_send(error_event.clone());
+                events.push(error_event);
                 (false, String::new(), Some((error, message)))
             }
         };
@@ -717,7 +778,7 @@ impl SubagentRuntime {
             .signed_duration_since(started)
             .num_milliseconds()
             .max(0) as u64;
-        events.push(Event {
+        let usage_event = Event {
             seq: events.len() as u64 + 1,
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
@@ -731,14 +792,18 @@ impl SubagentRuntime {
                 duration_ms,
             },
             origin: origin.clone(),
-        });
-        events.push(Event {
+        };
+        self.live_send(usage_event.clone());
+        events.push(usage_event);
+        let stop_event = Event {
             seq: events.len() as u64 + 1,
             ts: self.clock.now(),
             turn_id: subagent_id.clone(),
             kind: EventKind::SubagentStop { subagent_id, ok },
             origin,
-        });
+        };
+        self.live_send(stop_event.clone());
+        events.push(stop_event);
         if ok {
             return Ok((events, final_text));
         }
@@ -853,6 +918,10 @@ impl SubagentRuntime {
     /// the (queue-adjusted) boundary set this admission runs under
     /// (contract 188): the run deadline it carries is whatever remained of
     /// the parent's whole-turn budget after the queue wait.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the turn loop arms (success / cancelled / tool-only soft completion / failure) and the tool-only aggregate tail read as one contract narrative; splitting them would hide the harvest-vs-fail boundaries the reviews pinned (188-F1, 187-F10, 188-F4)"
+    )]
     async fn run_child(
         &self,
         spec: &SubagentSpec,
@@ -944,6 +1013,14 @@ impl SubagentRuntime {
                             capped_final_text.push_str(text);
                         }
                     }
+                    // Live forwarding (contract 187, review fix 187-F7 /
+                    // 188-F6): the harvested, attributed, capped tail hits
+                    // the live channel as a contiguous unit so the parent
+                    // loop forwards it while the delegation is still
+                    // running.
+                    for event in &turn_events {
+                        self.live_send(event.clone());
+                    }
                     events.extend(turn_events);
                 }
                 Err(LoopError::Cancelled) => {
@@ -956,6 +1033,9 @@ impl SubagentRuntime {
                     let mut tail: Vec<Event> = child.last_events().to_vec();
                     budget.cap_events(&mut tail);
                     Self::attribute_tail(&mut tail, origin);
+                    for event in &tail {
+                        self.live_send(event.clone());
+                    }
                     events.extend(tail);
                     return Err(SubagentError::Cancelled);
                 }
@@ -992,6 +1072,9 @@ impl SubagentRuntime {
                     });
                     if !productive {
                         return Err(SubagentError::Failed(error.to_string()));
+                    }
+                    for event in &tail {
+                        self.live_send(event.clone());
                     }
                     events.extend(tail);
                     // Soft completion TERMINATES the delegation (the break
@@ -1217,6 +1300,17 @@ impl SubagentRunner for TaskRunner {
     /// session event stream.
     fn drain_events(&self) -> Vec<Event> {
         self.take_events()
+    }
+
+    /// The live-forward receiver (contract 187, review fix 187-F7 /
+    /// 188-F6), served by the ROOT wrapper only: a depth-2 child's own tool
+    /// segment must not re-arm the shared channel — its events flow to the
+    /// parent's select through the same channel the root segment opened.
+    fn take_live_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<Event>> {
+        if self.depth != 1 {
+            return None;
+        }
+        self.runtime.take_live_receiver_impl()
     }
 
     /// The model-visible spec catalogue (contract 164 review fix F1) — the

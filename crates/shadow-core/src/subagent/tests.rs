@@ -2056,6 +2056,7 @@ async fn test_origin_attribution_parallel_interleave() {
                 EventKind::SubagentStart {
                     subagent_id,
                     agent_name,
+                    ..
                 } if agent_name == name => Some(subagent_id.clone()),
                 _ => None,
             })
@@ -2276,26 +2277,117 @@ async fn test_grandchild_records_survive_parent_drain_without_rewind() {
 
 #[tokio::test]
 async fn test_subagent_events_forwarded_live() {
-    // Contract 187 live face, runtime level: run_child's produced events
-    // stream out through the runner's sink as each turn finishes — the
-    // TaskRunner drain returns them WITHOUT waiting for a later boundary
-    // turn. (The full cross-loop live channel rides the emit_event anchor;
-    // this pins the runtime-side guarantee the channel consumes.)
-    let runtime = runtime_with(vec![SubagentSpec::new("worker")]);
-    let runner = TaskRunner::new(runtime);
-    runner.run("worker").await.expect("spawn ok");
-    let events = runner.take_events();
-    let stop_position = events
-        .iter()
-        .position(|e| matches!(&e.kind, EventKind::SubagentStop { .. }))
-        .expect("stop present");
-    let payload_before_stop = events[..stop_position]
-        .iter()
-        .any(|e| matches!(&e.kind, EventKind::TextDelta { .. }));
-    assert!(
-        payload_before_stop,
-        "child payload events precede the stop (forwarded, not batched after)"
+    // Contract 187 live face, runtime level (review fix 187-F7: the
+    // observable-during-run assertion the spec scenario requires): take the
+    // live receiver the way the parent loop's tool segment does, spawn a
+    // SLOW child, and read its start + payload records from the channel
+    // while the delegation is still running — before `run` resolves. The
+    // former post-hoc shape (sink order after completion) could not fail
+    // when the channel was absent.
+    #[derive(Debug)]
+    struct SlowTextProvider {
+        delay: std::time::Duration,
+    }
+    impl Provider for SlowTextProvider {
+        fn capability(&self) -> &ProviderCapability {
+            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+            CAP.get_or_init(ProviderCapability::deepseek)
+        }
+        fn model(&self) -> &'static str {
+            "slow-text"
+        }
+        fn name(&self) -> &'static str {
+            "slow-text"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text {
+                        text: "streamed reply".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 10,
+                        completion_tokens: 3,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(SlowTextProvider {
+                delay: std::time::Duration::from_millis(300),
+            }),
+            Arc::new(ToolRegistry::new()),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("worker")]),
     );
+    let runner = TaskRunner::new(Arc::clone(&runtime));
+    let mut live = runner
+        .take_live_receiver()
+        .expect("the root runner serves the live channel");
+    let spawn = tokio::spawn(async move { runner.run("worker").await });
+    // While the child is still sleeping in its provider, the start record
+    // is already on the live channel — the run cannot have completed.
+    let first = tokio::time::timeout(std::time::Duration::from_millis(150), live.recv())
+        .await
+        .expect("the start arrives while the child is mid-run")
+        .expect("channel open");
+    assert!(
+        matches!(first.kind, EventKind::SubagentStart { .. }),
+        "the first live record is the spawn start: {first:?}"
+    );
+    assert!(first.origin.is_some(), "the start carries its origin");
+    // The delegation has NOT finished: the spawned task is still running
+    // (the provider sleeps longer than the wait above).
+    assert!(
+        !spawn.is_finished(),
+        "the delegation is still running when the start record arrives live"
+    );
+    // The rest of the record set still arrives through the channel (payload
+    // between start and stop) and the run completes cleanly.
+    let mut live_kinds = vec![first.kind];
+    while let Ok(event) = live.try_recv() {
+        live_kinds.push(event.kind);
+    }
+    let _outcome = tokio::time::timeout(std::time::Duration::from_secs(2), spawn)
+        .await
+        .expect("completes")
+        .expect("join ok")
+        .expect("spawn ok");
+    let mut deadline = 0usize;
+    while live_kinds
+        .iter()
+        .all(|k| !matches!(k, EventKind::SubagentStop { .. }))
+        && deadline < 100
+    {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), live.recv()).await {
+            Ok(Some(event)) => live_kinds.push(event.kind),
+            _ => deadline += 1,
+        }
+    }
+    let stop_position = live_kinds
+        .iter()
+        .position(|k| matches!(k, EventKind::SubagentStop { .. }))
+        .expect("the stop arrives through the live channel too");
+    assert!(
+        live_kinds[..stop_position]
+            .iter()
+            .any(|k| matches!(k, EventKind::TextDelta { .. })),
+        "child payload precedes the stop on the live face: {live_kinds:?}"
+    );
+    let start_position = live_kinds
+        .iter()
+        .position(|k| matches!(k, EventKind::SubagentStart { .. }))
+        .expect("start recorded");
+    assert_eq!(start_position, 0, "start leads the live stream");
 }
 
 #[tokio::test]

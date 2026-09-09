@@ -134,7 +134,11 @@ pub fn project(event: &Event) -> Option<AuditRecord> {
         EventKind::SubagentStart {
             agent_name,
             subagent_id,
-        } => format!("subagent_start {agent_name} ({subagent_id})"),
+            depth,
+            fingerprint,
+        } => {
+            format!("subagent_start {agent_name} ({subagent_id}) depth={depth} fp={fingerprint:#x}")
+        }
         EventKind::SubagentStop { subagent_id, ok } => {
             format!("subagent_stop {subagent_id} ok={ok}")
         }
