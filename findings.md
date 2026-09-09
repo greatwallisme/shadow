@@ -81,14 +81,18 @@
 
 ### 三、单源纪律与配置面（P1）
 
-#### F7 [P1|CONFIRMED] 并发/深度默认值双份字面量，config 侧 doc 声称的派生关系不存在
+#### F7 [P1|CONFIRMED] 并发/深度默认值双份字面量，config 侧 doc 声称的派生关系不存在 —— 已修复 2026-09-09(G1)
+
+- 修复：core DEFAULT_MAX_DEPTH / DEFAULT_SUBAGENT_CONCURRENCY 改从 shadow_config 派生（exec-timeout 同型先例）；AgentSettings 手写 Default（注释钉死派生 Default 会得 0/0 零许可信号量的陷阱）收敛三处手写字面量 + SDK resolve(None).expect 形态。
 
 - 位置：crates/shadow-config/src/lib.rs:1416（DEFAULT_SUBAGENT_CONCURRENCY=4）、:1419（DEFAULT_MAX_DEPTH=2）与 crates/shadow-core/src/subagent/mod.rs:80、:71 各存一份互不链接的字面量；config 侧注释声称「the shadow-core runtime constant derives from this single definition」为假（core 是独立字面量）。
 - 问题：无跨 crate 相等守卫；仓库既有单源方向是反例模式——core 的 DEFAULT_EXEC_TIMEOUT = Duration::from_secs(shadow_config::DEFAULT_EXEC_TIMEOUT_SECS)（tools/mod.rs:440-443，注释明言防漂移）。core 已依赖 shadow-config（Cargo.toml:43），派生无环。另有三处手工拼装 AgentSettings 字面量（subagent/mod.rs:1183-1190、:1281-1288、shadow-sdk/src/harness.rs:123-126）。
 - 失败场景：未来把 config 默认并发调 8 而 core 忘改（或反之）：resolve_agent_settings 的文档化默认与 embedder shim（cli_runtime_with_boundary_and_specs:1187 用 core 常量构造 AgentSettings）走向分叉，改任一侧全部编译通过、无守卫拦截——正是 2026-09-01 exec-timeout 评审修掉的事故类别。
 - 修复方向：core 常量改为从 shadow_config 派生（exec-timeout 同型先例）；AgentSettings 实现 Default 收敛三处手写字面量（SDK 的 `resolve_agent_settings(None).expect(...)` 一并消失）。
 
-#### F9 [P1|CONFIRMED] interactive 入口 agents 配置错误双打印
+#### F9 [P1|CONFIRMED] interactive 入口 agents 配置错误双打印 —— 已修复 2026-09-09(G1)
+
+- 修复：resolve_agent_settings 臂改 `?`（与同函数 resolve_session_limits 同型），第二处 err_out 删除。
 
 - 位置：crates/shadow-cli/src/interactive.rs:351（build_agent 内 err_out 后 `return Err(e)`）+ 调用方 ：188-190 再 err_out 同一条消息；同函数上一行 ：341 `resolve_session_limits(...)?` 直接用 `?`（与 serve.rs:169 同型），这两个手工臂是异类。
 - 失败场景：用户 shadow.toml 写 `[agents] subagent_concurrency = 0` 后启动 interactive：stderr 出现两条相同的 `shadow: agents.subagent_concurrency must be a positive integer, got 0`；run/rpc/serve 三入口均单次打印。
@@ -150,7 +154,9 @@
 - 失败场景：「FULL production assembly point」签名被永不启用的参数加宽，两条取消接线通道并存、其中一条的参数永不生效，后续维护者需同时读两处才能推理中断行为。
 - 修复方向：删参让调用方经 with_cancel_flag（与测试同路径）；或让 wire 形态真正用它、消灭 install 后补装（与 F1/F10 的取消单层化一并处理）。
 
-#### F12 [P2|CONFIRMED] agents_listing_layer 文档仍指向已降级的 embedder shim
+#### F12 [P2|CONFIRMED] agents_listing_layer 文档仍指向已降级的 embedder shim —— 已修复 2026-09-09(G1)
+
+- 修复：doc 改指 wire_runtime_capabilities_tuned，并注明 embedder shim 忽略 shadow.toml 非生产装配点。
 
 - 位置：crates/shadow-cli/src/run.rs:2314-2316：doc 把 `wire_runtime_capabilities_with_boundary_and_specs` 指为装配单源，而本次 diff 已把它降级为忽略 shadow.toml 的 embedder shim，生产装配单源是 _tuned 形态。
 - 失败场景：该函数自称 One source of truth：读者顺此引用走到旧形态会得出「agent settings 不影响清单」的错误结论；本次 diff 更新了 invariant_guards 的切片 needle 却漏了这处引用同一函数名的正文。
@@ -164,7 +170,9 @@
 - 失败场景：读 crate 自述或据此生成审计的开发者会得出运行时为串行的错误结论；提交声称「026 v1 串行边界由用户推翻」但两处串行表述未同步更新。
 - 修复方向：同步更新模块 doc 与该测试的注释/断言（保留「run 是唯一 spawn 入口」的事实表述即可）。
 
-#### F18 [P3|PLAUSIBLE] gate 的 OnceLock 惰性物化引入「首 spawn 钉死并发数」运行期陷阱
+#### F18 [P3|PLAUSIBLE] gate 的 OnceLock 惰性物化引入「首 spawn 钉死并发数」运行期陷阱 —— 已修复 2026-09-09(G1)
+
+- 修复：结构性根除——gate 改 Arc<Semaphore> 构造即物化（Semaphore::new 同步，无需 async builder）；with_subagent_concurrency 整体替换信号量（后调者生效=普通 builder 语义），「首 spawn 钉死并发」时序规则连同其双闸防御注释一并消失；subagent_concurrency 字段删除（ permit 数单源）；新测试 test_gate_override_applies_after_first_spawn 钉首 spawn 后 override 仍生效。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:181（OnceLock 字段）+ :243-246 与 :171-175（两段注释专门解释 override 时序规则）+ :437-439（get_or_init）。
 - 问题：tokio Semaphore::new 是同步函数，OnceLock + subagent_concurrency 双字段可由装配终点一次性物化的单个 Arc<Semaphore> 字段替代；「override 只在首次 spawn 前生效」是需要文档明文警告的隐式时序规则，在首次 spawn 之后调用 with_subagent_concurrency 得不到任何错误或警告。
@@ -370,7 +378,9 @@
 - 失败场景：需要验证「v10 文件被新二进制读取/续写」回归时仓库无样本；155 相关断言若按旧字节比对假失败。
 - 修复方向：git 历史恢复 v10 版本另存（如 `*.v10.jsonl`），v11 样本独立成文件。
 
-#### F18 [P3|CONFIRMED] lib.rs 文档「origin-bearing lines require a v11 writer」与降级通道实际行为自相矛盾
+#### F18 [P3|CONFIRMED] lib.rs 文档「origin-bearing lines require a v11 writer」与降级通道实际行为自相矛盾 —— 已修复 2026-09-09(G2)
+
+- 修复：v11/v12 doc 段重写为如实描述——origin 是 Event 字段不归 min_session_version omit 通道管，additive 于所有版本行、无 writer 版本约束（附录A#2 证据承接）；v12 段注明 usage 行 v11 存量兼容语义。
 
 - 位置：crates/shadow-protocol/src/lib.rs:68（doc 声明）对照 crates/shadow-protocol/src/event.rs:2829 区（`test_v11_events_downgrade_to_v10_header` 自证 origin 绕过 omit 通道原样写进 v10 头文件）。
 - 问题：writer 要求无任何机制承载：origin 是 Event 字段不归 `min_session_version` omit 通道管，v1 词汇 + origin 的行照写 v10 文件。对 shadow 自家 serde reader 无害（已核实 Event 无 `deny_unknown_fields`），但文档承诺与机制脱节。
@@ -388,7 +398,9 @@
 
 ### 八、复用/简化/效率（P3）
 
-#### F20 [P3|CONFIRMED] 子事件 seq 分配 `events.len() as u64 + 1` 四处字面量，与 contract 038 单源 next_seq 重复
+#### F20 [P3|CONFIRMED] 子事件 seq 分配 `events.len() as u64 + 1` 四处字面量，与 contract 038 单源 next_seq 重复 —— 已修复 2026-09-09(G1，取证升级为活缺陷)
+
+- 修复：next_seq 升 pub(crate) + 新 next_seq_at(count) 单源；四处字面量替换；新 renumber_tail 在 attribute_tail 后 / live_send 前归一三处收割点的子局部 seq。取证升级：非纯整洁——Start seq=1 与子 turn-1 首事件 seq=1 在 produced vec 内真实碰撞，Phase E live_forwarded 去重键 (subagent_id, seq) 对 HashSet 静默吞记录；两新测试钉全委托 seq 严格递增唯一（含多回合情形）。mutation 自检 M1 置空 renumber_tail → 测试红 → 恢复绿。
 
 - 位置：crates/shadow-core/src/subagent/mod.rs:386（同形态 :405/:424/:439）；agent/mod.rs:502 有既有单源 `next_seq(events)`。
 - 问题：子事件 seq 语义双源并存；且子 payload 事件带子循环 turn 局部 seq（每回合从 1 起），与 Start/Usage/Stop 的 len+1 序列在 produced vec 内重复非单调——今日由两个 drain 站点再编号掩盖，188 live 转发或任何直接消费 drain_events 的面会暴露。
@@ -410,7 +422,9 @@
 - 失败场景：工具改名需人肉找全三处，漏改则深度过滤与指纹材料静默失配。
 - 修复方向：`pub const TASK_TOOL_NAME` 单源三处引用。
 
-#### F23 [P3|CONFIRMED] SubagentUsage 的 subagent_id/agent_name 与 envelope origin 完全重复编码
+#### F23 [P3|CONFIRMED] SubagentUsage 的 subagent_id/agent_name 与 envelope origin 完全重复编码 —— 已修复 2026-09-09(G2，用户定夺根修 A)
+
+- 修复：kind 删除归因字段（只留计量字段），归因统一走 envelope origin 单源（audit 改读 origin 与 TUI 对齐，构造点唯一化顺手删 finish_gated 死参）；wire 11→12（min_session_version(usage)=12：v11 头降级 omit usage 行=既有纪律的有界损失；v11 存量行新 reader 可读零可见性损失）；shadow-contract changelog+migration registry 登记 v12；spec 187 已定决策+场景同步修订；187-F18 doc 如实化随同闭环。mutation 自检 M3 回拨版本 → 降级测试红 → 恢复绿。
 
 - 位置：crates/shadow-protocol/src/event.rs:340（kind 内两字段）对照 :43-51（origin 恒带同值）。
 - 失败场景：同一信息两处承载，手工构造事件时两份可不一致且无守卫；消费方各取一份（TUI 用 origin 版、audit 用 kind 版）。
