@@ -13,7 +13,18 @@ use super::{
     ChildBoundary, DEFAULT_MAX_DEPTH, DEFAULT_SUBAGENT_CONCURRENCY, RestrictedGate,
     SubagentRuntime, SubagentSpec, TaskRunner, result_message,
 };
-use crate::tools::{PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry};
+use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+use crate::tools::{
+    PermissionGate, SubagentRunner, Tool, ToolCallRequest, ToolContext, ToolError, ToolRegistry,
+};
+
+/// The test-double capability, shared by every provider in this file (review
+/// fix 188-F16): one lazily-materialized DeepSeek capability instead of a
+/// per-provider `static CAP` copy.
+fn deepseek_cap() -> &'static ProviderCapability {
+    static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
+    CAP.get_or_init(ProviderCapability::deepseek)
+}
 
 /// A scripted provider echoing the last user message as assistant text.
 #[derive(Debug, Default)]
@@ -23,8 +34,7 @@ struct EchoProvider {
 
 impl Provider for EchoProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -361,8 +371,7 @@ struct LongTextProvider {
 
 impl Provider for LongTextProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -640,8 +649,7 @@ impl ToolThenTextProvider {
 
 impl Provider for ToolThenTextProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -821,8 +829,7 @@ struct FailingProvider;
 
 impl Provider for FailingProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1005,8 +1012,7 @@ struct PromptEchoProvider;
 
 impl Provider for PromptEchoProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1193,8 +1199,7 @@ impl ToolOnlyProvider {
 
 impl Provider for ToolOnlyProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1289,8 +1294,7 @@ struct TinySlowProvider {
 
 impl Provider for TinySlowProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1323,8 +1327,7 @@ struct BareEmptyProvider;
 
 impl Provider for BareEmptyProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1361,8 +1364,7 @@ struct PerTurnSlowProvider {
 
 impl Provider for PerTurnSlowProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -1935,25 +1937,34 @@ fn test_drain_no_longer_overwrites_turn_id() {
     // production face only.
     let source = include_str!("../agent/mod.rs");
     let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
-    let overwrite_sites = production
-        .matches("event.turn_id = turn_id.to_string()")
-        .count()
-        + production
-            .matches("event.turn_id.clone_from(&turn_id)")
-            .filter(|_| false)
-            .count();
-    // The remaining clone_from hits belong to parent-side drains (steer /
-    // hook events), NOT the subagent drain: check the subagent drain sites
-    // specifically by scanning their surrounding comment anchors.
-    let anchor = production
-        .find("runner.drain_events()")
-        .expect("the subagent drain site stays wired");
-    let site = &production[anchor.saturating_sub(200)..anchor + 200];
-    assert!(
-        !site.contains("event.turn_id = turn_id.to_string()"),
-        "the subagent drain must not overwrite turn_id (contract 187)"
+    // Zero rewrite sites anywhere in production: the drain no longer
+    // assigns the parent turn id to child events in ANY form (the direct
+    // assignment died with contract 187; the clone_from form is the
+    // parent-side steer/hook drain's own envelope treatment, so the guard
+    // counts and pins it — a second site would be a regression).
+    assert_eq!(
+        production.matches("event.turn_id = ").count(),
+        0,
+        "no drain may assign a turn id directly (contract 187)"
     );
-    let _ = overwrite_sites;
+    assert_eq!(
+        production
+            .matches("event.turn_id.clone_from(&turn_id)")
+            .count(),
+        1,
+        "exactly the parent-side envelope drain rewrites turn_id; a second          site would smuggle the overwrite back (contract 187)"
+    );
+    // BOTH subagent drain sites stay clean: the whole ±200-byte window
+    // around each `runner.drain_events()` call carries no turn-id write.
+    let mut anchors = production.match_indices("runner.drain_events()");
+    for _ in 0..2 {
+        let (pos, _) = anchors.next().expect("the subagent drain site stays wired");
+        let window = &production[pos.saturating_sub(200)..pos + 200];
+        assert!(
+            !window.contains("event.turn_id"),
+            "the subagent drain must not touch turn_id (contract 187)"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1970,8 +1981,7 @@ async fn test_interrupt_harvests_partial_subagent_events() {
     }
     impl Provider for HeldProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "held"
@@ -2432,8 +2442,7 @@ async fn test_subagent_events_forwarded_live() {
     }
     impl Provider for SlowTextProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "slow-text"
@@ -2558,12 +2567,11 @@ async fn test_subagent_panic_isolated() {
 /// A provider whose first `N` calls each reply once, replaying `texts` in
 /// call order (a per-RUNTIME call counter drives it; each concurrent child
 /// loop reads its own first call). Optional per-request delay makes slow /
-/// fast children explicit; an optional fail-message makes a failing child.
+/// fast children explicit.
 #[derive(Debug)]
 struct TimedReplyProvider {
     texts: Vec<String>,
     delay: std::time::Duration,
-    fail_message: Option<String>,
     calls: AtomicUsize,
 }
 
@@ -2572,7 +2580,6 @@ impl TimedReplyProvider {
         Self {
             texts,
             delay,
-            fail_message: None,
             calls: AtomicUsize::new(0),
         }
     }
@@ -2580,8 +2587,7 @@ impl TimedReplyProvider {
 
 impl Provider for TimedReplyProvider {
     fn capability(&self) -> &ProviderCapability {
-        static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-        CAP.get_or_init(ProviderCapability::deepseek)
+        deepseek_cap()
     }
 
     fn model(&self) -> &'static str {
@@ -2599,12 +2605,6 @@ impl Provider for TimedReplyProvider {
         Box::pin(async move {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
-            }
-            if let Some(message) = &self.fail_message {
-                return Err(ProviderError::Upstream {
-                    status: 500,
-                    message: message.clone(),
-                });
             }
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             let text = self
@@ -2727,8 +2727,11 @@ async fn test_fanout_four_concurrent() {
         4,
         "each child called once"
     );
+    // 650 ms keeps the CI margin >=3x the ~200 ms per-child delay while the
+    // serial face (>=800 ms of work) can never pass: the assertion measures
+    // the concurrency semantics, not the machine's speed.
     assert!(
-        elapsed < std::time::Duration::from_millis(550),
+        elapsed < std::time::Duration::from_millis(650),
         "four ~200ms children run concurrently, not serially (took {elapsed:?})"
     );
 }
@@ -2774,13 +2777,58 @@ async fn test_fanout_fifth_queues() {
 #[tokio::test]
 async fn test_queue_time_counts_toward_timeout() {
     // Queue time counts toward the boundary's whole-turn budget (the
-    // contract-186 decision in kind): with 2 permits and a 150ms child, the
-    // 3rd spawn waits ~150ms; a 200ms budget leaves it no run time and the
-    // delegation fails as timed out.
-    let provider = Arc::new(TimedReplyProvider::slow(
-        (0..3).map(|i| i.to_string()).collect(),
-        std::time::Duration::from_millis(150),
-    ));
+    // contract-186 decision in kind) — and the test makes the DEDUCTION
+    // the decisive variable. With 2 permits, the first wave (400ms) holds
+    // both; w3 (300ms runtime) is admitted at ~400ms with only ~200ms left
+    // of its 600ms budget and times out. The delays key off the PROMPT
+    // (the file's deterministic idiom). Slack analysis: the wave clears at
+    // 400ms against 600ms (1.5x); the deduction face fires at ~200ms
+    // remaining against a 300ms runtime (1.5x); the no-deduction counter-
+    // factual (600ms full budget vs 300ms runtime) sits at 2x — every side
+    // clears scheduling jitter, so the verdict tracks the SEMANTICS, not
+    // the machine.
+    #[derive(Debug)]
+    struct PromptTimedProvider;
+    impl Provider for PromptTimedProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "prompt-timed"
+        }
+        fn name(&self) -> &'static str {
+            "prompt-timed"
+        }
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            let key = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.clone())
+                .unwrap_or_default();
+            Box::pin(async move {
+                let delay = if key.contains('3') {
+                    std::time::Duration::from_millis(300)
+                } else {
+                    std::time::Duration::from_millis(400)
+                };
+                tokio::time::sleep(delay).await;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text { text: key }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 5,
+                        completion_tokens: 1,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+    let provider: Arc<dyn Provider> = Arc::new(PromptTimedProvider);
     let runtime = Arc::new(
         SubagentRuntime::new(
             Arc::clone(&provider) as Arc<dyn Provider>,
@@ -2797,7 +2845,7 @@ async fn test_queue_time_counts_toward_timeout() {
         .with_child_boundary(ChildBoundary {
             context_window: None,
             max_output_tokens: None,
-            turn_timeout: Some(std::time::Duration::from_millis(200)),
+            turn_timeout: Some(std::time::Duration::from_millis(600)),
         }),
     );
     let results = tokio::join!(
@@ -2843,8 +2891,7 @@ async fn test_concurrency_from_config() {
     struct CountingProvider;
     impl Provider for CountingProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "counting"
@@ -2911,8 +2958,7 @@ async fn test_backfill_follows_original_order() {
     }
     impl Provider for SlowFastProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "slow-fast"
@@ -3014,8 +3060,7 @@ async fn test_event_log_follows_declaration_order() {
     struct ReverseProvider;
     impl Provider for ReverseProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "reverse"
@@ -3144,22 +3189,353 @@ async fn test_parent_context_free_of_subagent_noise() {
     );
 }
 
+/// Records every provider request it serves (review fix 188-F8a): the
+/// cache-stability measurement reads the ACTUAL request bytes, not a
+/// helper's shape. The child face answers a fixed final text.
+#[derive(Debug)]
+struct CapturingProvider {
+    bodies: std::sync::Mutex<Vec<String>>,
+}
+impl CapturingProvider {
+    fn body(&self, idx: usize) -> serde_json::Value {
+        let bodies = self
+            .bodies
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock");
+        serde_json::from_str(&bodies[idx]).expect("captured body parses")
+    }
+    fn count(&self) -> usize {
+        let bodies = self
+            .bodies
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock");
+        bodies.len()
+    }
+}
+impl Provider for CapturingProvider {
+    fn capability(&self) -> &ProviderCapability {
+        deepseek_cap()
+    }
+    fn model(&self) -> &'static str {
+        "capturing"
+    }
+    fn name(&self) -> &'static str {
+        "capturing"
+    }
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        self.bodies
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock")
+            .push(serde_json::to_string(&request).expect("request serializes"));
+        Box::pin(async move {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ProviderChunk::Text {
+                    text: "CHILD-FINAL-RESULT".to_owned(),
+                }),
+                Ok(ProviderChunk::Usage {
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 10,
+                    completion_tokens: 1,
+                }),
+            ])) as Streaming)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CapturingParent {
+    inner: crate::agent::ScriptedProvider,
+    bodies: std::sync::Mutex<Vec<String>>,
+}
+impl Provider for CapturingParent {
+    fn capability(&self) -> &ProviderCapability {
+        self.inner.capability()
+    }
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
+    fn name(&self) -> &'static str {
+        "capturing-parent"
+    }
+    fn stream_chat(
+        &self,
+        request: ChatRequest,
+    ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        self.bodies
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock")
+            .push(serde_json::to_string(&request).expect("request serializes"));
+        self.inner.stream_chat(request)
+    }
+}
+
+/// Assembles a parent [`crate::agent::AgentLoop`] whose context carries a
+/// real `TaskRunner` over a runtime wired with `child_provider` (review fix
+/// 188-F8a): the fanout scenario drives the production spawn path, so the
+/// request bytes the capture face records are the loop's real faces.
+fn fanout_loop(
+    parent_provider: Arc<dyn Provider>,
+    child_provider: Arc<dyn Provider>,
+    registry: &Arc<ToolRegistry>,
+    base_context: &Arc<ToolContext>,
+) -> crate::agent::AgentLoop {
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            child_provider,
+            Arc::clone(registry),
+            Arc::clone(base_context),
+        )
+        .with_specs(vec![SubagentSpec::new("worker")]),
+    );
+    let mut context = (**base_context).clone();
+    context.subagent = Some(Arc::new(TaskRunner::new(runtime)));
+    crate::agent::AgentLoop::new(parent_provider, Arc::clone(registry), Arc::new(context))
+}
+
 #[tokio::test]
 async fn test_parent_cache_stable_under_fanout() {
-    // The parent's request prefix is built from the parent's OWN messages
-    // plus one capped result per child; a fanout round's prefix difference
-    // is exactly the appended results — the standing history is untouched,
-    // so the steady-state cache discipline (>=99% hit) holds. Structural
-    // face: the result message shape is the same single user-role message
-    // a serial delegation injects, in declaration order.
-    let message = super::result_message("child summary");
-    assert_eq!(message.role, "user");
+    // Review fix 188-F8a: the fanout face of the cache discipline is
+    // MEASURED on the real request bytes, not asserted on a helper's
+    // shape. One parent loop drives (1) a two-task fanout round and (2) a
+    // follow-up round; the capturing provider records EVERY request it is
+    // handed (the two children's own requests and the parent's two
+    // rounds). The byte-exact claims:
+    //   1. Request 2 (the follow-up) extends request 1 (the fanout round)
+    //      with a byte-identical message-array prefix — the standing
+    //      history is untouched by the fanout (prefix stability, the
+    //      >=99% hit-rate discipline's mechanism).
+    //   2. The delta between the two requests is EXACTLY the append set:
+    //      the assistant tool-call message plus one capped tool result per
+    //      child — no child stream text beyond the capped results.
+    //   3. The two concurrent children each received the shared parent
+    //      prefix byte-identically plus their own payload tail, with no
+    //      cross-child contamination.
+    let task_call = |id: &str, prompt: &str| ProviderChunk::ToolCall {
+        call_id: id.to_owned(),
+        tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
+        arguments: serde_json::json!({ "agent": "worker", "prompt": prompt }),
+    };
+    // The parent loop's provider: the scripted face wrapped in a capture
+    // layer so the REAL request bytes are measurable per phase.
+    let scripted = crate::agent::ScriptedProvider::new(
+        "parent",
+        vec![
+            vec![
+                task_call("call-a", "FIRST-JOB-PROMPT"),
+                task_call("call-b", "SECOND-JOB-PROMPT"),
+            ],
+            vec![ProviderChunk::Text {
+                text: "fanout resolved".to_owned(),
+            }],
+            vec![ProviderChunk::Text {
+                text: "follow-up answer".to_owned(),
+            }],
+        ],
+    );
+    let _guard = crate::agent::testutil::TempDirGuard::new();
+    let parent = Arc::new(CapturingParent {
+        inner: scripted,
+        bodies: std::sync::Mutex::new(Vec::new()),
+    });
+    let capture = Arc::new(CapturingProvider {
+        bodies: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let base_context = temp_context();
+    let mut loop_ = fanout_loop(
+        Arc::clone(&parent) as Arc<dyn Provider>,
+        Arc::clone(&capture) as Arc<dyn Provider>,
+        &registry,
+        &base_context,
+    );
+    loop_.inject("fan out").expect("injects");
+    let events = loop_.run_turn().await.expect("fanout turn succeeds");
+    for call_id in ["call-a", "call-b"] {
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::ToolResult { call_id: cid, ok: true, .. } if cid == call_id
+            )),
+            "the child result for {call_id} surfaces as a tool result: {events:?}"
+        );
+    }
+    loop_.inject("and then?").expect("injects");
+    let followup = loop_.run_turn().await.expect("follow-up turn succeeds");
     assert!(
-        message
-            .content
-            .as_deref()
-            .is_some_and(|c| c.contains("[subagent result]")),
-        "the result rides the same single wrapper message serial spawns use"
+        followup
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnCompleted { failure: None, .. })),
+        "the follow-up turn completes cleanly"
+    );
+    let bodies = capture.count();
+    assert_eq!(
+        bodies, 2,
+        "exactly the two children's requests hit the child capture face"
+    );
+    // Claims 1-2: the follow-up request extends the fanout turn's last
+    // phase byte-identically (prefix stability); the append sets are
+    // exactly the capped results and the closing prompt faces.
+    assert_parent_prefix_stability(&parent);
+    // Claim 3: the two child requests share the byte-identical parent
+    // prefix and differ only in their own payload tail.
+    assert_child_requests_isolated(&capture);
+}
+
+/// Review fix 188-F8a, parent-face claims: the parent makes exactly three
+/// phase requests; the follow-up request extends the fanout turn's last
+/// phase byte-identically (prefix stability); the append sets are exactly
+/// the capped child results (mid-turn) and the closing assistant text plus
+/// the new prompt (across turns).
+fn assert_parent_prefix_stability(parent: &Arc<CapturingParent>) {
+    let parent_phase_count = parent
+        .bodies
+        .lock()
+        .map_err(std::sync::PoisonError::into_inner)
+        .expect("lock")
+        .len();
+    assert_eq!(
+        parent_phase_count, 3,
+        "the parent made three phase requests across the two turns"
+    );
+    let contains = |msgs: &[serde_json::Value], needle: &str| {
+        msgs.iter().any(|m| {
+            m.get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|c| c.contains(needle))
+        })
+    };
+    let messages_of_parent = |idx: usize| -> Vec<serde_json::Value> {
+        let bodies = parent
+            .bodies
+            .lock()
+            .map_err(std::sync::PoisonError::into_inner)
+            .expect("lock");
+        let body: serde_json::Value =
+            serde_json::from_str(&bodies[idx]).expect("captured parent body parses");
+        body.get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("messages array")
+            .clone()
+    };
+    let (m1, m2) = (messages_of_parent(1), messages_of_parent(2));
+    assert!(
+        contains(&m2, "and then?") && !contains(&m1, "and then?"),
+        "the measured pair is the fanout turn's last phase and the follow-up turn"
+    );
+    // The append set across the turn boundary is EXACTLY the fanout
+    // turn's closing assistant text plus the new user prompt.
+    let appended: Vec<(String, String)> = m2[m1.len()..]
+        .iter()
+        .map(|m| {
+            (
+                m.get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned(),
+                m.get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        appended,
+        vec![
+            ("assistant".to_owned(), "fanout resolved".to_owned()),
+            ("user".to_owned(), "and then?".to_owned()),
+        ],
+        "the append set across the turn boundary is exactly the closing \
+         assistant text and the new user prompt: {appended:?}"
+    );
+    // Claim 1: request 2's message array extends request 1's EXACTLY —
+    // byte-identical prefix, no mutation, no reordering.
+    assert!(
+        m2.len() > m1.len(),
+        "the follow-up request strictly extends the fanout request"
+    );
+    for (i, msg) in m1.iter().enumerate() {
+        assert_eq!(
+            &m2[i], msg,
+            "message {i} is byte-identical across the two requests (prefix stability)"
+        );
+    }
+    // Claim 2: the fanout turn's tool results ride the appended face
+    // between phase 1 (tool calls) and phase 2 (the turn text).
+    let m0 = messages_of_parent(0);
+    let mid_ids: Vec<String> = m1[m0.len()..]
+        .iter()
+        .filter_map(|m| m.get("tool_call_id").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        mid_ids,
+        vec!["call-a".to_owned(), "call-b".to_owned()],
+        "the appended face between the fanout phases is exactly the two \
+         capped tool results in declaration order"
+    );
+    let mid_text: String = m1[m0.len()..]
+        .iter()
+        .filter_map(|m| m.get("content").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        mid_text.contains("CHILD-FINAL-RESULT"),
+        "the capped child results carry the child's final text: {mid_text:?}"
+    );
+}
+
+/// Claim 3 of review fix 188-F8a: among the captured requests, exactly two
+/// are child requests; they share a byte-identical prefix and each carries
+/// only its OWN payload (no cross-child contamination).
+fn assert_child_requests_isolated(capture: &Arc<CapturingProvider>) {
+    let messages_of = |idx: usize| -> Vec<serde_json::Value> {
+        capture
+            .body(idx)
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("messages array")
+            .clone()
+    };
+    let contains = |msgs: &[serde_json::Value], needle: &str| {
+        msgs.iter().any(|m| {
+            m.get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|c| c.contains(needle))
+        })
+    };
+    let child_reqs: Vec<usize> = (0..capture.count())
+        .filter(|&i| {
+            let msgs = messages_of(i);
+            contains(&msgs, "FIRST-JOB-PROMPT") || contains(&msgs, "SECOND-JOB-PROMPT")
+        })
+        .collect();
+    assert_eq!(
+        child_reqs.len(),
+        2,
+        "exactly two child requests captured: {child_reqs:?}"
+    );
+    let (ca, cb) = (messages_of(child_reqs[0]), messages_of(child_reqs[1]));
+    assert_eq!(
+        ca.first(),
+        cb.first(),
+        "the children's shared system prefix is byte-identical"
+    );
+    assert_ne!(ca.last(), cb.last(), "each child's payload tail is its own");
+    let (a_first, b_first) = (
+        contains(&ca, "FIRST-JOB-PROMPT"),
+        contains(&cb, "FIRST-JOB-PROMPT"),
+    );
+    assert_ne!(
+        a_first, b_first,
+        "each child's tail carries only its OWN payload (no cross contamination)"
     );
 }
 
@@ -3171,8 +3547,7 @@ async fn test_sibling_failure_isolated() {
     struct MiddleFailProvider;
     impl Provider for MiddleFailProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "middle-fail"
@@ -3302,8 +3677,7 @@ async fn test_failed_child_error_text_scoped() {
     struct MarkerFailProvider;
     impl Provider for MarkerFailProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "marker-fail"
@@ -3402,8 +3776,7 @@ async fn test_parent_interrupt_aborts_all_children() {
     }
     impl Provider for HeldProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "held"
@@ -3516,8 +3889,7 @@ async fn test_interrupt_harvest_attribution_complete() {
     }
     impl Provider for QuickProvider {
         fn capability(&self) -> &ProviderCapability {
-            static CAP: std::sync::OnceLock<ProviderCapability> = std::sync::OnceLock::new();
-            CAP.get_or_init(ProviderCapability::deepseek)
+            deepseek_cap()
         }
         fn model(&self) -> &'static str {
             "quick"
@@ -3587,23 +3959,120 @@ async fn test_interrupt_harvest_attribution_complete() {
 
 #[tokio::test]
 async fn test_orchestrator_parallel_limit_unchanged() {
-    // The tool-layer gate keeps its own semantics (PARALLEL_LIMIT = 8):
-    // eight concurrency-safe tools — INCLUDING two task calls — all admit
-    // within one orchestrator segment window. Structural face: the task
-    // definition now carries is_concurrency_safe = true.
-    let registry = ToolRegistry::new();
+    // Review fix 188-F8b: the tool-layer gate is observed through a REAL
+    // orchestrator segment — one batch of 8 concurrency-safe calls (6
+    // static + 2 task). The two task children share an in-flight counter:
+    // both are parked inside their provider at the SAME time, which is
+    // only reachable if `task` joins the parallel segment (the pre-188
+    // barrier shape would serialize them and the counter would peak at 1).
+    // The observation is structural (a max counter), never a wall clock.
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static MAX_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct RendezvousProvider;
+    impl Provider for RendezvousProvider {
+        fn capability(&self) -> &ProviderCapability {
+            deepseek_cap()
+        }
+        fn model(&self) -> &'static str {
+            "rendezvous"
+        }
+        fn name(&self) -> &'static str {
+            "rendezvous"
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+            Box::pin(async move {
+                let in_flight = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+                MAX_SEEN.fetch_max(in_flight, Ordering::SeqCst);
+                // The cross window: long enough for the sibling task's
+                // provider call to start while this one is parked.
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ProviderChunk::Text {
+                        text: "done".to_owned(),
+                    }),
+                    Ok(ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 0,
+                        prompt_cache_miss_tokens: 5,
+                        completion_tokens: 1,
+                    }),
+                ])) as Streaming)
+            })
+        }
+    }
+
+    let registry = Arc::new(ToolRegistry::new());
     registry.register(
         crate::tooling::builtin_registry()
-            .get("task")
+            .get(crate::subagent::TASK_TOOL_NAME)
             .expect("task is built in"),
     );
+    for i in 0..6 {
+        registry.register(Arc::new(StaticTool::new(&format!("probe-{i}"))));
+    }
     // The definition is read through the same registry face the
-    // orchestrator's segment scan reads.
-    let task_tool = registry.get("task").expect("registered");
-    let definition = task_tool.definition();
+    // orchestrator's segment scan reads — the join property under test.
+    let task_tool = registry
+        .get(crate::subagent::TASK_TOOL_NAME)
+        .expect("registered");
     assert!(
-        definition.is_concurrency_safe,
+        task_tool.definition().is_concurrency_safe,
         "task joins parallel segments (contract 188)"
+    );
+
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(RendezvousProvider),
+            Arc::clone(&registry),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new(
+            crate::subagent::DEFAULT_SUBAGENT_NAME,
+        )]),
+    );
+    let mut context = (*temp_context()).clone();
+    context.subagent = Some(Arc::new(TaskRunner::new(runtime)));
+    let context = Arc::new(context);
+
+    let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
+    let mut calls: Vec<ToolCallRequest> = (0..6)
+        .map(|i| ToolCallRequest {
+            call_id: format!("call-static-{i}"),
+            tool_name: format!("probe-{i}"),
+            arguments: serde_json::json!({}),
+            original_order: i,
+        })
+        .collect();
+    for i in 0..2 {
+        calls.push(ToolCallRequest {
+            call_id: format!("call-task-{i}"),
+            tool_name: crate::subagent::TASK_TOOL_NAME.to_owned(),
+            arguments: serde_json::json!({ "prompt": format!("probe work {i}") }),
+            original_order: 6 + i,
+        });
+    }
+    let outcomes = orchestrator.execute(context, calls).await;
+    assert_eq!(outcomes.len(), 8, "every call backfills a slot");
+    for outcome in &outcomes {
+        assert!(
+            outcome.ok,
+            "call {} completes: {:?}",
+            outcome.call_id, outcome.reference
+        );
+    }
+    let max_seen = MAX_SEEN.load(Ordering::SeqCst);
+    assert_eq!(
+        max_seen, 2,
+        "BOTH task children were parked in their providers at the same time —          task runs inside the parallel segment, not as a barrier"
+    );
+    assert!(
+        max_seen <= crate::tools::orchestrator::PARALLEL_LIMIT,
+        "the tool-layer ceiling holds"
     );
 }
 

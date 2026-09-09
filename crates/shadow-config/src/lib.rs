@@ -3004,6 +3004,80 @@ mod tests {
     }
 
     #[test]
+    fn test_agent_settings_defaults_and_overrides() {
+        // Contract 188 (review fix F15 — the test lives beside the resolver
+        // it covers, with the other resolver tests): `[agents]
+        // subagent_concurrency` / `[agents] max_depth` resolve through the
+        // single `resolve_agent_settings` pass — absent keys keep the
+        // defaults (4 / 2), a positive value overrides.
+        assert_eq!(
+            super::resolve_agent_settings(None)
+                .expect("defaults resolve")
+                .subagent_concurrency,
+            super::DEFAULT_SUBAGENT_CONCURRENCY
+        );
+        assert_eq!(
+            super::resolve_agent_settings(None)
+                .expect("defaults resolve")
+                .max_depth,
+            super::DEFAULT_MAX_DEPTH
+        );
+        for (raw, concurrency, depth) in [
+            (
+                "",
+                super::DEFAULT_SUBAGENT_CONCURRENCY,
+                super::DEFAULT_MAX_DEPTH,
+            ),
+            (
+                "[agents]\nsubagent_concurrency = 2\n",
+                2,
+                super::DEFAULT_MAX_DEPTH,
+            ),
+            (
+                "[agents]\nmax_depth = 3\n",
+                super::DEFAULT_SUBAGENT_CONCURRENCY,
+                3,
+            ),
+        ] {
+            let (root, _guard) = temp_root();
+            write_toml(&root, "shadow.toml", raw);
+            let config = loader_with(BTreeMap::new())
+                .with_project_dir(&root)
+                .load()
+                .expect("config loads");
+            let settings = super::resolve_agent_settings(Some(&config)).expect("settings resolve");
+            assert_eq!(
+                settings.subagent_concurrency, concurrency,
+                "gate for: {raw}"
+            );
+            assert_eq!(settings.max_depth, depth, "depth for: {raw}");
+        }
+    }
+
+    #[test]
+    fn test_agent_settings_mistyped_value_fails_startup() {
+        // A non-positive or non-integer value is a CLASSIFIED startup
+        // failure (139 discipline) — never a silent fallback.
+        for raw in [
+            "[agents]\nsubagent_concurrency = 0\n",
+            "[agents]\nsubagent_concurrency = \"4\"\n",
+            "[agents]\nmax_depth = 0\n",
+            "[agents]\nmax_depth = -1\n",
+        ] {
+            let (root, _guard) = temp_root();
+            write_toml(&root, "shadow.toml", raw);
+            let config = loader_with(BTreeMap::new())
+                .with_project_dir(&root)
+                .load()
+                .expect("config loads");
+            assert!(
+                super::resolve_agent_settings(Some(&config)).is_err(),
+                "mistyped key must fail startup: {raw}"
+            );
+        }
+    }
+
+    #[test]
     fn test_zero_telemetry_no_outbound() {
         let config = loader_with(BTreeMap::new()).load().expect("loads defaults");
         assert!(!config.telemetry_enabled());

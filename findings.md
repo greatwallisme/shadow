@@ -5,7 +5,9 @@
 > + 188-F13 文档）已修复并提交，Phase C（187-F1 F2 F3 谓词升 protocol 单源 + 落盘过滤
 > 下沉 rollout 边界 + 187-F9 前两测试真机制化）已修复，Phase D（187-F5/F6/F15/F26 TUI
 > task 卡行机制重做）已修复，Phase E（188-F6 = 187-F7 live 通道 + 187-F8 SubagentStart
-> depth/fingerprint + 附录A#1 consolidate 跨 spawn + TUI live 行）已修复；其余条目待后续 Phase F–J。
+> depth/fingerprint + 附录A#1 consolidate 跨 spawn + TUI live 行）已修复，
+> Phase F–G（9ec6fff / eb80c95+b173f26）已修复，Phase H（188-F8/F15/F16/F17 +
+> 187-F24 测试有效性）已修复（2026-09-09）；其余条目待 Phase I/J。
 
 ## 合约 188 评审修复清单（commit 86c4f3f，2026-09-08 评审）
 
@@ -110,7 +112,7 @@
 
 ### 四、测试有效性（P1/P2）
 
-#### F8 [P1|CONFIRMED] 四个名义场景测试空转通过，断言与其名称/注释承诺不符
+#### F8 [P1|CONFIRMED] 四个名义场景测试空转通过，断言与其名称/注释承诺不符 —— 已修复 2026-09-09(H)（F8a/F8b 真机制化；F8c=backfill 顺带真机制、F8d=panic 改名降级由 sibling_failure 覆盖）
 
 - 位置与问题（crates/shadow-core/src/subagent/tests.rs）：
   - `test_backfill_follows_original_order`（:2302）：尾断言 `slow_found || slow_id.is_some()`（:2397）——slow_id 只要存在任一 SubagentStart 即恒 Some，近乎恒真；通篇未断言回填顺序，且直接 tokio::join! 两个 runner.run、未经 ToolOrchestrator/original_order 槽位（spec 场景要求「工具结果 call_id 对应正确」）。
@@ -119,24 +121,28 @@
   - `test_orchestrator_parallel_limit_unchanged`（:2955）：只重读本次 diff 自己改的 `is_concurrency_safe` 布尔标志，未跑任何 orchestrator 分段。
 - 失败场景：未来破坏 original_order 回填 / 缓存纪律 / panic 隔离 / 并行分段任一保证时四个测试全部保持绿色——违反 CLAUDE.md 测试纪律「Essence of testing is to reveal hidden defects...never compromise your judgment just to get a green across the board」；且正是这些空转测试掩盖了 F1-F3 的取消记录丢失缺陷。
 - 修复方向：四个测试改为真机制断言（回填经 orchestrator 断言 call_id↔结果对应与声明序；panic 用会炸的 provider 真触发回填；缓存测真命中率/前缀指纹；parallel-limit 驱动真 orchestrator 分段）——或改名降级为冒烟并补真场景。
+- 修复：`test_parent_cache_stable_under_fanout` 重写为真请求字节度量——真父 AgentLoop 驱动 2-task 扇出 + 后续回合，CapturingParent/CapturingProvider 双捕获面记录全部请求体；三组字节断言（①后续请求对扇出回合尾相的消息数组逐条字节恒等=前缀稳定本体；②回合间 append set 恰=收尾 assistant 文本+新 prompt、fanout 相位间 append 恰=两条按声明序的 capped tool result；③两个并发子请求共享字节恒等前缀且各自只带自己的 payload 无串线）。mutation 自检 M2（回合头注入杂散消息破坏前缀）→红→恢复绿。`test_orchestrator_parallel_limit_unchanged` 重写为真 orchestrator 分段驱动——8 调用批（6 static+2 task）经 `ToolOrchestrator::execute`，两 task 子经会合计数器（in-flight 双双驻留 provider）证 task 并入并行段非 barrier（max_seen==2）；mutation 自检 M1（task is_concurrency_safe 破坏为 false）→红→恢复绿。另：`test_backfill_follows_original_order` 尾断言 `slow_found || slow_id.is_some()` 恒真形态顺带收敛为「按 origin 流文本拼出 SLOW-RESULT」单断言（H 类甄别时发现其 Phase 前状态已部分真机制化）。
 
-#### F15 [P2|CONFIRMED] resolve_agent_settings 的单元测试住错 crate
+#### F15 [P2|CONFIRMED] resolve_agent_settings 的单元测试住错 crate —— 已修复 2026-09-09(H)
 
 - 位置：crates/shadow-cli/src/run.rs:4106（`test_agent_settings_resolve_wiring`）；解析器本体在 crates/shadow-config/src/lib.rs:1433。该 crate 既有惯例是解析器测试随解析器住在 lib.rs 的 mod tests（resolve_tool_limits 等），新解析器成为唯一测试住在外部 crate 的解析器。
 - 失败场景：shadow-config 自身回归网对新解析器零覆盖，未来在该 crate 内重构时行为契约测试不可见；shadow-cli run.rs（已 7000+ 行）为外部 crate 的单元再膨胀。
 - 修复方向：测试本体移入 shadow-config lib.rs tests 模块，与 resolve_tool_limits 的测试并列。
+- 修复：测试本体从 shadow-cli/run.rs:4106 移入 shadow-config lib.rs tests（与 resolve_tool_limits 四测试并列），用 crate 内既有 `loader_with`/`temp_root`/`write_toml` helper，拆为 defaults+overrides 与 mistyped-fails-startup 两测试。
 
-#### F16 [P2|CONFIRMED] TimedReplyProvider.fail_message 死字段 + 8 份 Provider 模板复制
+#### F16 [P2|CONFIRMED] TimedReplyProvider.fail_message 死字段 + 8 份 Provider 模板复制 —— 已修复 2026-09-09(H)（实测 19 份 CAP）
 
 - 位置：crates/shadow-core/src/subagent/tests.rs:1999（字段）、:2008（唯一构造器 slow() 硬编码 None）、:2036-2041（永不触达的失败分支）；同批新增 MiddleFailProvider/MarkerFailProvider 各自内联重写按 prompt 失败逻辑；本批 8 个新 Provider 共复制 8 份相同的 `static CAP: OnceLock<ProviderCapability>` 模板。
 - 失败场景：读者误以为该 provider 已覆盖失败场景，实际测试被迫另写两个完整 Provider impl（各 30+ 行）。
 - 修复方向：删 fail_message 或接通；8 份 capability 模板收敛为一个 `fn deepseek_cap()` helper（约省 60 行）。
+- 修复：`fail_message` 死字段删除（连同永不触达的失败分支——子失败场景由按 prompt 键控的 MiddleFail/MarkerFail provider 覆盖，同文件测试注释已钉「call-order 计数器在并发下有竞态」的教训）；19 份（取证实数，台账写 8 份）`static CAP: OnceLock` 模板收敛为文件级 `fn deepseek_cap() -> &'static ProviderCapability` 单源。
 
-#### F17 [P2|PLAUSIBLE] 两个新增测试墙钟余量过紧，CI 假红风险
+#### F17 [P2|PLAUSIBLE] 两个新增测试墙钟余量过紧，CI 假红风险 —— 已修复 2026-09-09(H)
 
 - 位置：crates/shadow-core/src/subagent/tests.rs:2129（`test_fanout_four_concurrent` 以 4×200ms 子代理断言 elapsed < 550ms，2.75 倍余量）；:2196-2199（`test_queue_time_counts_toward_timeout` 首批子各跑 150ms 却只给 200ms 总预算，50ms 余量，稍慢即 `first.is_ok()` 翻转）。
 - 失败场景：共享 CI / 高负载机器上被调度抖动击穿——测的是机器速度而非排队语义。项目已有「墙钟断言须留足余量或改结构性观测」的教训（tmux 实机调试档案多例）。
 - 修复方向：放宽余量（如 150ms 子延迟配 ≥800ms 预算）或改结构性观测（MAX_SEEN/事件序）。
+- 修复：`test_fanout_four_concurrent` 预算 550→650ms（对 200ms/子 = 3.25x 余量；串行面 ≥800ms 恒不能通过，判别力保留；台账建议的 800ms 数字恰使串行面可通过=判别力归零，未采纳）。`test_queue_time_counts_toward_timeout` 重设计为「扣减语义为决定变量」：2 闸 + 首波 400ms（hold 住两路）+ w3 300ms + 预算 600ms——有扣减则 w3 获准时仅剩 ~200ms<300ms 超时，无扣减则 600ms>300ms 通过；provider 改按 prompt 键控延迟（并发确定性），三向余量均 ≥1.5x；mutation 自检 M4（删扣减 `admission.map(...)`→`admission`）→红（w3 以 ok:true 完成被断言抓住）→恢复绿。注：Phase E 前形态的 150/200 数字 50ms 余量确属过紧，台账成立。
 
 ---
 
@@ -292,7 +298,7 @@
 
 - 修复：`SubagentStart` 补 `depth: u32` / `fingerprint: u64`（`#[serde(default)]`，v11 内补不升 v12——Event 无 deny_unknown_fields，旧 reader 忽略未知键即附录 A#2 已证，kind 本身 min_session_version 走默认臂不升）；depth 与 origin.depth 同值、fingerprint 与 run_gated 哈希同值（对外暴露 JSONL 可比对）；depth=0/fingerprint=0 钉为 hook synthetic「未知」面（agent/mod.rs hook 表构造点）；serde 单测钉 roundtrip + legacy 缺字段读取默认值两向兼容；audit 投影 summary 增 depth= 与 fp= 面。
 
-#### F9 [P1|CONFIRMED] 四个名义场景测试空转：断言与名称/承诺相反或恒真 —— 前两个已修复 2026-09-08(C)（真机制断言），其余两个归 Phase B 已修 / Phase F/H 承接
+#### F9 [P1|CONFIRMED] 四个名义场景测试空转：断言与名称/承诺相反或恒真 —— 全部闭环（前两个 2026-09-08(C) 真机制断言；test_depth_two_allows_grandchild 归 Phase B 端到端真 spawn；test_fingerprint_drift_warns 归 Phase F 真漂移注入+基线锚定断言，Phase H 甄别确认无需再动）
 
 - 位置与问题（均在 crates/shadow-core/src/subagent/tests.rs，本 commit 新增）：
   - `test_session_log_summary_only`（:1810）：唯一断言 `assert!(summary_kinds.iter().all(|k| !k.is_empty()))`——对四个字面量字符串判非空，恒真；`let _ = runtime` 丢弃被测对象。
@@ -430,11 +436,12 @@
 - 失败场景：同一信息两处承载，手工构造事件时两份可不一致且无守卫；消费方各取一份（TUI 用 origin 版、audit 用 kind 版）。
 - 修复方向：kind 只留计量字段（token/rounds/duration），归因统一走 origin。
 
-#### F24 [P3|CONFIRMED] drain 守卫测试内死表达式：`.filter(|_| false)` 恒零计数 + 结果未断言
+#### F24 [P3|CONFIRMED] drain 守卫测试内死表达式：`.filter(|_| false)` 恒零计数 + 结果未断言 —— 已修复 2026-09-09(H)
 
 - 位置：crates/shadow-core/src/subagent/tests.rs:1777（`test_drain_no_longer_overwrites_turn_id`）。
 - 失败场景：守卫实质强度只剩单条子串检查；半成品死代码误导读者。
 - 修复方向：删死表达式或接通断言。
+- 修复：死表达式删除，守卫接通三重真断言：①生产面 `event.turn_id = ` 直接覆写零处；②`clone_from(&turn_id)` 恰 1 处（父侧 steer/hook envelope drain 的合法写点，第二处即回归）；③两个 `runner.drain_events()` 站点 ±200 字节窗口内零 turn_id 写。行为面（子事件 turn_id 存真）由 agent/mod.rs 既有 test_task_tool_lifecycle_events_reach_parent_stream 真测试覆盖。
 
 #### F25 [P3|CONFIRMED] 每子事件 origin 双重克隆 + 指纹每 spawn 全表重算 —— 已修复 2026-09-09(F，OnceLock 半项证伪)
 
