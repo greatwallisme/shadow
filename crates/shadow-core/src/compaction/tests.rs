@@ -715,6 +715,8 @@ fn test_resolved_window_single_source_guard() {
     // window-single-source scan covers every agent face file.
     for (name, source) in [
         ("agent", include_str!("../agent/mod.rs")),
+        ("agent/events", include_str!("../agent/events.rs")),
+        ("agent/turn", include_str!("../agent/turn.rs")),
         ("agent/compaction", include_str!("../agent/compaction.rs")),
         ("agent/hooks", include_str!("../agent/hooks.rs")),
         ("compaction", include_str!("mod.rs")),

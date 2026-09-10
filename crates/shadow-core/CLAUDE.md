@@ -4,7 +4,11 @@ UI-free 状态机（002/005/006）：TUI、headless CLI、remote control、SDK �
 
 ## 模块（HLD §1.3）
 
-- `agent/` — 主循环 + 控制平面（002）：`AgentLoop`、`ControlCommand`（start/inject/cancel/steer）、turn 状态机
+- `agent/` — 主循环 + 控制平面（002）：`AgentLoop` Facade 在 mod.rs（struct + 构造/查询/控制生命周期 +
+  ScriptedProvider 等 test fixture）；五个职责面文件按 C1/C2 拆解挂同一类型的跨文件 impl：
+  `events.rs`（事件投影/提交单一发射锚，149/155/176）、`hooks.rs`（hook 派发 + `HookEngine` 组件，163/184）、
+  `compaction.rs`（回合压缩驱动 + breaker，027/102）、`turn.rs`（回合状态机 + wire 请求构建，002/091/095）、
+  `CancelFlag` 组件（mod.rs，048/153 cancel/epoch 私有化）
 - `context/` — **前缀稳定纪律** + 预算（005）：latch（system prompt / tools / model / flag 集合）进入稳定前缀后禁止变异
 - `tools/` + `tooling/` — 工具注册表 + 四层编排（006）与工具实现（含 image 输入）
 - `subagent/` — 子代理（026）：继承父会话 sandbox 配置与 limits（148 边界）
