@@ -304,6 +304,61 @@ fn test_pty_e2e_session_scripted_keys() {
 }
 
 #[test]
+fn test_pty_handled_command_never_runs_turn() {
+    // The control-plane boundary (2026-09-10, bug.md item 1): a host-handled
+    // slash command is purely local — codex's `InputResult::Command` never
+    // becomes a `Submitted` turn, and CC's non-prompt command types never
+    // reach the model. `/effort max` and `/mcp` must render their host-arm
+    // notices while the footer's turn counter never moves and the keyless
+    // environment never sees a provider round (the extraction-era regression
+    // re-submitted the command text through `drive_turn`, which renders the
+    // `turn failed` face here and bumps the counter).
+    let (child, reader) = spawn_shadow();
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/effort max\r")
+        .expect("effort line written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let effort = wait_for(&reader, "Set effort level to max", Duration::from_secs(5));
+    assert!(
+        effort.contains("Set effort level to max"),
+        "the effort arm applied the level: {effort:?}"
+    );
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/mcp\r")
+        .expect("mcp line written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let mcp = wait_for(&reader, "no MCP servers connected", Duration::from_secs(5));
+    assert!(
+        mcp.contains("no MCP servers connected"),
+        "the MCP overview panel rendered: {mcp:?}"
+    );
+
+    // Neither command ran a turn: no provider round was attempted in this
+    // keyless environment, and the turn counter never left zero.
+    std::thread::sleep(Duration::from_millis(800));
+    let settled = reader.snapshot();
+    assert!(
+        !settled.contains("turn failed"),
+        "a handled command never reaches the provider: {settled:?}"
+    );
+    assert!(
+        settled.contains("turn 0"),
+        "the footer counter never moved: {settled:?}"
+    );
+}
+
+#[test]
 fn test_pty_e2e_bracketed_paste_chinese_input() {
     // Chinese IME commits and clipboard pastes arrive as one bracketed
     // paste (the terminal guard enables it): the bytes must insert the

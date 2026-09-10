@@ -1975,41 +1975,53 @@ async fn event_loop(
                 .await;
                 match outcome {
                     RouteOutcome::Exit => return Ok(()),
-                    // Turn falls through to `drive_turn` below; Handled is
-                    // the last statement before the loop tail, so a
-                    // `continue` would be redundant (clippy
-                    // needless_continue).
-                    RouteOutcome::Turn | RouteOutcome::Handled => {}
-                }
-                // Drive the submitted turn: submission, live broadcast
-                // consumption and terminal persistence live in `drive_turn`
-                // (extracted verbatim from this arm).
-                match drive_turn(
-                    &text,
-                    agent,
-                    model,
-                    &mut terminal,
-                    &renderer,
-                    store.as_ref(),
-                    session_id.as_deref(),
-                    mode,
-                    branch,
-                    approval_gate,
-                    &mut notify_rx,
-                    tool_context,
-                    recaller,
-                    &mut rx,
-                    shutdown_rx.clone(),
-                    &cancel,
-                    &mut router,
-                    &prompt,
-                )
-                .await
-                {
-                    // Last statement before the loop tail: a `continue`
-                    // here would be redundant (clippy needless_continue).
-                    TurnDrive::Handled => {}
-                    TurnDrive::Exit => return Ok(()),
+                    // A host-handled line NEVER reaches the provider — the
+                    // control-plane boundary every reference harness draws
+                    // (codex `InputResult::Command` never becomes a
+                    // `Submitted` turn; CC's non-prompt command types never
+                    // reach the model). `/effort`, `/clear`, `/mcp`,
+                    // `/compact`, the memory pair, dispatcher commands and
+                    // `!` runs end here: no user_prompt event, no session
+                    // append, no turn. The submit-arm extraction regression
+                    // (2026-09-10) grouped this arm with `Turn`, so every
+                    // command's own text was re-submitted through
+                    // `drive_turn` — the shape is pinned by
+                    // test_handled_route_never_reaches_drive_turn.
+                    RouteOutcome::Handled => {}
+                    // Only a genuine Prompt route drives a turn: submission,
+                    // live broadcast consumption and terminal persistence
+                    // live in `drive_turn` (extracted verbatim from this
+                    // arm).
+                    RouteOutcome::Turn => {
+                        match drive_turn(
+                            &text,
+                            agent,
+                            model,
+                            &mut terminal,
+                            &renderer,
+                            store.as_ref(),
+                            session_id.as_deref(),
+                            mode,
+                            branch,
+                            approval_gate,
+                            &mut notify_rx,
+                            tool_context,
+                            recaller,
+                            &mut rx,
+                            shutdown_rx.clone(),
+                            &cancel,
+                            &mut router,
+                            &prompt,
+                        )
+                        .await
+                        {
+                            // Last statement before the loop tail: a
+                            // `continue` here would be redundant (clippy
+                            // needless_continue).
+                            TurnDrive::Handled => {}
+                            TurnDrive::Exit => return Ok(()),
+                        }
+                    }
                 }
             }
             UiAction::Char(c) => {
@@ -7573,6 +7585,41 @@ mod tests {
         // live bus has no receivers — send failures are non-fatal, contract
         // 149).
         assert_eq!(events.len(), 3, "TurnStarted + TextDelta + TurnCompleted");
+    }
+
+    #[test]
+    fn test_handled_route_never_reaches_drive_turn() {
+        // The control-plane boundary (2026-09-10, bug.md item 1): a
+        // host-handled submit must never fall through to `drive_turn` — the
+        // submit-arm extraction once grouped `Turn | Handled`, re-submitting
+        // every slash command's own text as a user prompt (a user_prompt
+        // event plus a full provider turn for `/effort max`, `/mcp`,
+        // `/clear`, ...). Source-scan guard in the
+        // test_submit_arm_syncs_render_copy discipline: the loop's outcome
+        // match keeps the two routes in separate arms and the `drive_turn`
+        // call nested inside the Turn arm.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            !non_test.contains("RouteOutcome::Turn | RouteOutcome::Handled")
+                && !non_test.contains("RouteOutcome::Handled | RouteOutcome::Turn"),
+            "Handled must not share a match arm with Turn: a handled command would be re-submitted as a prompt"
+        );
+        let handled_arm = non_test
+            .find("RouteOutcome::Handled => {}")
+            .expect("the Handled arm ends the submit");
+        let turn_arm = non_test
+            .find("RouteOutcome::Turn => {")
+            .expect("the Turn arm is its own block");
+        let drive = non_test
+            .find("match drive_turn(")
+            .expect("the drive_turn call site");
+        assert!(
+            handled_arm < turn_arm && turn_arm < drive,
+            "drive_turn nests inside the Turn arm only"
+        );
     }
 
     #[test]

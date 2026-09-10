@@ -46,6 +46,14 @@ estimate: 2d
   `CommandDispatcher::dispatch_line`；`classify_submit` 对 `/quit` `/exit` 的
   截断优先级保持，`/compact` 保持宿主压缩路径（066 语义不变）；未知命令把
   UnknownCommand 错误渲染到界面而非静默吞掉或当 prompt 发送
+- **控制面/回合分界**（2026-09-10 原地修订）：宿主处理完毕的提交行（一切
+  Handled 路由——compact/clear/dream/remember/effort/mcp/dispatcher 命令/`!`
+  直执行）在事件循环的 outcome 消费处终结，绝不落穿到回合驱动：零 user_prompt
+  事件、零 session 追加、零 provider 回合。对齐 codex `InputResult::Command`
+  与 `Submitted` 的互斥分发、CC 非 prompt 型命令纯客户端。submit 臂拆解
+  （submit_route/drive_turn 提取）曾把 Handled 与 Turn 合并成臂，每条命令的
+  原文被重交一轮（`/effort max`、`/mcp`、`/clear` 会话实证落成 user_prompt
+  并跑满 provider 回合）；类级 pty 场景 + 源码守卫双钉防复发
 - **菜单渲染**（2026-08-22 修订锚定方位）：弹窗覆盖层锚定于输入行正上方、覆盖
   时间线内容区下缘（标准补全交互位；原「输入框下方」为起草笔误——下方是
   help/footer 行，无承载空间），maxVisible=5，底部 `(n/total)` 计数，
@@ -204,6 +212,23 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   当 真机 pty 中键入 "/qu" 后不再有任何按键（2026-08-25 复审修订：
     152 防抖曾无唤醒源致停手后菜单永不出现，单元级过滤测试全数漏检）
   那么 屏幕流中出现含 "/quit" 的模糊过滤菜单行
+
+### Rule: control-plane-boundary — 控制面命令不驱动回合
+场景: 宿主命令零回合零上下文（critical）
+  （2026-09-10 修订：实机取证揭出 submit 臂拆解后 Handled 落穿 drive_turn，
+    /effort max、/mcp、/clear 的原文各自落成 user_prompt 并跑满整个
+    provider 回合；修复=outcome 消费分臂，仅 Prompt 路由驱动回合）
+  标签: critical
+  测试: test_pty_handled_command_never_runs_turn
+  当 真机 pty 中依次提交 "/effort max" 与 "/mcp"
+  那么 两条 host 臂 notice 均渲染、footer 计数停在 turn 0
+  并且 无任何 provider 回合被发起（键缺失环境无 turn failed 面）
+
+场景: Handled 臂不与 Turn 合臂（源码守卫）
+  测试: test_handled_route_never_reaches_drive_turn
+  当 扫描事件循环 outcome 消费的非测试源码
+  那么 `RouteOutcome::Handled` 与 `RouteOutcome::Turn` 分居两臂
+  并且 `drive_turn` 调用嵌于 Turn 臂之内
 
 ## 排除范围
 
