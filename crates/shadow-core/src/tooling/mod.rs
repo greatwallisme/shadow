@@ -3592,8 +3592,16 @@ mod tests {
         // in shadow-core; neither the production tooling module nor the
         // production agent loop carries a stray literal (contract 174).
         let tooling = include_str!("mod.rs");
-        let agent = include_str!("../agent/mod.rs");
-        for (name, source) in [("tooling", tooling), ("agent", agent)] {
+        // The agent face spans multiple files since the C1 decomposition:
+        // the threshold literal scan covers every agent face file.
+        let agent_sources = [
+            ("agent", include_str!("../agent/mod.rs")),
+            ("agent/turn", include_str!("../agent/turn.rs")),
+            ("agent/events", include_str!("../agent/events.rs")),
+            ("agent/compaction", include_str!("../agent/compaction.rs")),
+            ("agent/hooks", include_str!("../agent/hooks.rs")),
+        ];
+        for (name, source) in [("tooling", tooling)].iter().chain(agent_sources.iter()) {
             let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
             assert!(
                 production.matches("= 3;").count()
@@ -3601,11 +3609,16 @@ mod tests {
                 "{name} module: no production literal substitutes for the threshold"
             );
         }
-        // The constant is DEFINED in the tooling module and both consumers
-        // read the named constant (both assertions must actually bite — a
-        // vacuous disjunct here would leave the agent module unguarded).
+        // The constant is DEFINED in the tooling module and the turn-face
+        // consumer reads the named constant (both assertions must actually
+        // bite — a vacuous disjunct here would leave the agent unguarded).
         assert!(tooling.contains("pub const TODO_REMINDER_AFTER_TURNS: u32 = 3"));
-        assert!(agent.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS"));
+        assert!(
+            agent_sources
+                .iter()
+                .any(|(_, source)| source.contains("crate::tooling::TODO_REMINDER_AFTER_TURNS")),
+            "the turn face reads the named threshold constant"
+        );
     }
 
     /// Kills stale probe-token processes left by a previously crashed run

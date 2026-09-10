@@ -1935,8 +1935,20 @@ fn test_drain_no_longer_overwrites_turn_id() {
     // seq only — the `turn_id = parent` overwrite is gone from the source.
     // The spec text after `#[cfg(test)]` is excluded: this asserts the
     // production face only.
-    let source = include_str!("../agent/mod.rs");
-    let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+    // The C1 decomposition spread the agent faces across files: the scan
+    // covers every face file's production text (needle follows the code).
+    let source = [
+        include_str!("../agent/mod.rs"),
+        include_str!("../agent/turn.rs"),
+        include_str!("../agent/events.rs"),
+        include_str!("../agent/compaction.rs"),
+        include_str!("../agent/hooks.rs"),
+    ]
+    .iter()
+    .map(|s| &s[..s.find("#[cfg(test)]").unwrap_or(s.len())])
+    .collect::<Vec<_>>()
+    .join("");
+    let production = &source;
     // Zero rewrite sites anywhere in production: the drain no longer
     // assigns the parent turn id to child events in ANY form (the direct
     // assignment died with contract 187; the clone_from form is the
