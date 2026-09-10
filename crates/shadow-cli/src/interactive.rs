@@ -2154,6 +2154,9 @@ async fn submit_route(
             model.activity = Activity {
                 running: true,
                 compacting: true,
+                // No text flows during a compaction round (contract 131
+                // revision: never inherit a stale streaming glyph).
+                streaming: false,
                 ..model.activity
             };
             // The round runs under the local spinner select: the
@@ -2466,6 +2469,9 @@ async fn submit_route(
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             model.activity.running = true;
+            // A direct exec never streams model text (contract 131
+            // revision: never inherit a stale streaming glyph).
+            model.activity.streaming = false;
             loop {
                 model.prompt.clear();
                 model.prompt.push_str(prompt.text());
@@ -2603,6 +2609,22 @@ enum TurnDrive {
     Exit,
 }
 
+/// The activity glyph's streaming flag for one event (contract 131
+/// revision): text flowing marks streaming, a tool call interrupts it —
+/// the glyph must reflect "silently working" (the visible blink) instead
+/// of a stale streaming state. The flag previously reset ONLY on a
+/// permission dialog, so a follow-up turn's silent tool run kept showing
+/// the solid streaming glyph — the operator could not tell a working
+/// session from a wedged one (the bug.md item). `None` leaves the flag
+/// untouched.
+fn streaming_flag_for(kind: &shadow_protocol::EventKind) -> Option<bool> {
+    match kind {
+        shadow_protocol::EventKind::TextDelta { .. } => Some(true),
+        shadow_protocol::EventKind::ToolCall { .. } => Some(false),
+        _ => None,
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one turn: submission, live broadcast consumption, mid-turn persistence and the six wake arms of the select share one state machine; splitting the arms would strand the contract commentary from its state"
@@ -2703,6 +2725,10 @@ async fn drive_turn(
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
+        // Fresh turn: no text is flowing yet (contract 131 revision — the
+        // glyph starts in the visible blink state, not a stale streaming
+        // solid inherited from the previous turn).
+        streaming: false,
         ..model.activity
     };
     // Render discipline (contract 176): the loop head no longer
@@ -2728,6 +2754,7 @@ async fn drive_turn(
                 drop(run);
                 model.activity = Activity {
                     running: false,
+                    streaming: false,
                     ..model.activity
                 };
                 // A finished turn cannot still be asking (contract
@@ -2839,11 +2866,8 @@ async fn drive_turn(
                     if event.seq <= live_seq {
                         continue;
                     }
-                    if matches!(
-                        event.kind,
-                        shadow_protocol::EventKind::TextDelta { .. }
-                    ) {
-                        model.activity.streaming = true;
+                    if let Some(streaming) = streaming_flag_for(&event.kind) {
+                        model.activity.streaming = streaming;
                     }
                     model.apply(event);
                 }
@@ -2937,20 +2961,22 @@ async fn drive_turn(
                 // Contract 176: the tick quantifies presentation.
                 // It pulls the ctx snapshot first (the footer's
                 // ctx% refreshes mid-turn instead of waiting for
-                // the completion arm), then paints ONLY when the
-                // frame went dirty since the last paint — a parked
-                // dialog (no events, no keys) costs zero redraws.
+                // the completion arm), then paints ONLY when
+                // something visible changed: an event-dirtied
+                // frame, a stats change, or the blink phase flip
+                // (every ACTIVITY_BLINK_TICKS = 500ms, contract 131
+                // revision). A silent tool run therefore paints 2
+                // frames per second instead of every 100ms tick,
+                // while the elapsed clock still advances at the
+                // same 0.5s granularity — never frozen (the
+                // 2026-09-01 field fix froze the `run Ns` clock for
+                // a whole tool run and the operator read it as a
+                // hang; 2fps keeps it visibly moving).
                 //
-                // The elapsed-seconds advance is UNCONDITIONAL
-                // (2026-09-01 field fix: a long bash call emits no
-                // events, so gating the advance behind `frame_dirty`
-                // froze the header `run Ns` clock for the whole
-                // tool run — the operator read the frozen timer as
-                // a hang). The spec's own wording exempts only the
-                // parked DIALOG ("动画冻结（弹窗为模态，冻结可见可
-                // 接受）"), never the running turn; the paint below
-                // still honors DrawIfDirty, so a dialog parked over
-                // an idle loop still costs zero redraws.
+                // The elapsed-seconds advance stays UNCONDITIONAL
+                // (same field fix): a parked dialog (no events, no
+                // keys) freezes both advance and paint — modal,
+                // accepted.
                 let stats_before = model.stats.clone();
                 let (used, window) = ctx_snapshot.get();
                 model.stats.ctx_used = used;
@@ -2966,10 +2992,16 @@ async fn drive_turn(
                         .activity
                         .advance(turn_started.elapsed().as_secs());
                 }
+                // The blink phase flip is the animation's own repaint
+                // clock: tick just advanced, so the flip lands exactly on
+                // multiples of ACTIVITY_BLINK_TICKS.
+                let blink_flip = model
+                    .activity
+                    .tick
+                    .is_multiple_of(shadow_tui::render::ACTIVITY_BLINK_TICKS);
                 if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
-                    && (frame_dirty
-                        || model.stats != stats_before
-                        || !dialog_parked)
+                    && !dialog_parked
+                    && (frame_dirty || model.stats != stats_before || blink_flip)
                 {
                     frame_dirty = false;
                     if terminal
@@ -3038,11 +3070,8 @@ async fn drive_turn(
                 match received {
                     Ok(first) => {
                         live_seq = first.seq;
-                        if matches!(
-                            first.kind,
-                            shadow_protocol::EventKind::TextDelta { .. }
-                        ) {
-                            model.activity.streaming = true;
+                        if let Some(streaming) = streaming_flag_for(&first.kind) {
+                            model.activity.streaming = streaming;
                         }
                         if store.is_some() {
                             // Every received event is pushed: the
@@ -3063,11 +3092,10 @@ async fn drive_turn(
                             match turn_rx.try_recv() {
                                 Ok(event) => {
                                     live_seq = event.seq;
-                                    if matches!(
-                                        event.kind,
-                                        shadow_protocol::EventKind::TextDelta { .. }
-                                    ) {
-                                        model.activity.streaming = true;
+                                    if let Some(streaming) =
+                                        streaming_flag_for(&event.kind)
+                                    {
+                                        model.activity.streaming = streaming;
                                     }
                                     if store.is_some() {
                                         // Same unfiltered push as

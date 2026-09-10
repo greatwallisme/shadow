@@ -1112,27 +1112,46 @@ pub struct Model {
     wrapped_height_cache: std::cell::Cell<Option<(u16, usize)>>,
 }
 
-/// The animated activity glyph for the given color capability (contract
-/// 131): truecolor gets a brightness sweep, ANSI levels alternate the solid
-/// glyph's brightness on the tick parity, no-color stays static. `streaming`
-/// picks the solid glyph (output is flowing) vs the hollow one (thinking /
-/// waiting).
+/// The blink half-cycle in ticks (contract 131 revision): every ticker that
+/// drives the glyph advances at 100ms, so 5 ticks per phase yields a 500ms
+/// half-cycle — the 1Hz visible blink the reference harnesses show (and the
+/// repaint granularity the turn loop's tick arm paints at).
+pub const ACTIVITY_BLINK_TICKS: u32 = 5;
+
+/// The animated activity glyph for the given color capability (contract 131
+/// revision): silent work (thinking / a tool run) BLINKS between the solid
+/// and hollow glyph on the blink phase — visible in every color mode
+/// including no-color, where the shape is the only channel. `streaming`
+/// keeps the solid glyph (arriving text is its own feedback) and pulses
+/// color on the same blink phase: truecolor sweeps brightness over 8
+/// phases, ANSI levels alternate bright/dim, no-color keeps the static dot.
 #[must_use]
 pub fn activity_glyph(color_mode: ColorMode, tick: u32, streaming: bool) -> (char, Color) {
-    let solid = if streaming { '●' } else { '◌' };
+    let blink_on = (tick / ACTIVITY_BLINK_TICKS).is_multiple_of(2);
+    let solid = streaming || blink_on;
     match color_mode {
-        ColorMode::None => ('•', Color::DarkGray),
-        ColorMode::Sixteen | ColorMode::TwoFiftySix => {
-            if tick.is_multiple_of(2) {
-                (solid, Color::Cyan)
+        ColorMode::None => {
+            if streaming {
+                ('•', Color::DarkGray)
             } else {
-                (solid, Color::DarkGray)
+                (if solid { '●' } else { '◌' }, Color::DarkGray)
             }
         }
+        ColorMode::Sixteen | ColorMode::TwoFiftySix => (
+            if solid { '●' } else { '◌' },
+            if blink_on {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            },
+        ),
         ColorMode::TrueColor => {
             let phase = (tick % 8) as u8;
             let value = 110_u8.saturating_add(phase.saturating_mul(18));
-            (solid, Color::Rgb(value, value, value))
+            (
+                if solid { '●' } else { '◌' },
+                Color::Rgb(value, value, value),
+            )
         }
     }
 }
@@ -5776,30 +5795,75 @@ mod tests {
 
     #[test]
     fn test_activity_glyph_truecolor_ansi_static() {
-        // Contract 131: truecolor sweeps brightness, ANSI levels alternate
-        // the glyph brightness on the tick parity, no-color stays static.
+        // Contract 131 revision: streaming keeps the solid glyph (with the
+        // brightness animation), silent work blinks solid/hollow on the
+        // blink phase (phase 0 is the ON half — 0 is a multiple of 2),
+        // no-color streaming stays a static dot.
         let (true_glyph, _) = super::activity_glyph(ColorMode::TrueColor, 0, true);
         assert_eq!(true_glyph, '●', "streaming shows the solid glyph");
-        let (thinking, _) = super::activity_glyph(ColorMode::TwoFiftySix, 0, false);
-        assert_eq!(thinking, '◌', "thinking shows the hollow glyph");
-        let (static_glyph, _) = super::activity_glyph(ColorMode::None, 9, false);
-        assert_eq!(static_glyph, '•', "no-color stays static");
+        let (thinking, _) = super::activity_glyph(ColorMode::TwoFiftySix, 5, false);
+        assert_eq!(thinking, '◌', "the blink-off phase shows the hollow glyph");
+        let (blink, _) = super::activity_glyph(ColorMode::TwoFiftySix, 0, false);
+        assert_eq!(blink, '●', "the blink-on phase shows the solid glyph");
+        let (static_glyph, _) = super::activity_glyph(ColorMode::None, 9, true);
+        assert_eq!(static_glyph, '•', "no-color streaming stays static");
     }
 
     #[test]
     fn test_activity_glyph_frame_sequence_differs() {
-        // Contract 131: consecutive ticks produce different frames — the
-        // animation really advances (driven by injected tick, not by
-        // sleeping).
+        // Contract 131 revision: the animation advances on the BLINK phase
+        // (tick 0 vs tick 5 differ), stays calm within a phase (the
+        // pre-revision tick-parity alternation flickered at 5Hz).
         let first = super::activity_glyph(ColorMode::TrueColor, 0, true);
         let second = super::activity_glyph(ColorMode::TrueColor, 1, true);
+        assert_eq!(first.0, second.0, "streaming keeps the solid glyph");
         assert_ne!(first.1, second.1, "truecolor brightness sweeps");
         let ansi_a = super::activity_glyph(ColorMode::Sixteen, 0, true);
         let ansi_b = super::activity_glyph(ColorMode::Sixteen, 1, true);
-        assert_ne!(ansi_a.1, ansi_b.1, "ansi alternates the brightness");
+        assert_eq!(ansi_a.1, ansi_b.1, "within one blink phase the pulse holds");
+        let ansi_flip = super::activity_glyph(ColorMode::Sixteen, 5, true);
+        assert_ne!(
+            ansi_a.1, ansi_flip.1,
+            "the blink phase flips the brightness"
+        );
         let none_a = super::activity_glyph(ColorMode::None, 0, true);
         let none_b = super::activity_glyph(ColorMode::None, 1, true);
-        assert_eq!(none_a, none_b, "no-color stays identical");
+        assert_eq!(none_a, none_b, "no-color streaming stays identical");
+    }
+
+    #[test]
+    fn test_activity_glyph_blinks_in_every_color_mode() {
+        // Contract 131 revision (the bug.md item): a silently running tool
+        // is distinguishable from a wedged session in EVERY color mode —
+        // the hollow/solid shape alternation carries the signal even with
+        // no color channel.
+        for mode in [
+            ColorMode::None,
+            ColorMode::Sixteen,
+            ColorMode::TwoFiftySix,
+            ColorMode::TrueColor,
+        ] {
+            let on = super::activity_glyph(mode, 0, false);
+            let off = super::activity_glyph(mode, super::ACTIVITY_BLINK_TICKS, false);
+            assert_ne!(off.0, on.0, "{mode:?}: the shape must blink while working");
+            assert_eq!(off.0, '◌', "{mode:?}: blink-off is the hollow glyph");
+            assert_eq!(on.0, '●', "{mode:?}: blink-on is the solid glyph");
+        }
+    }
+
+    #[test]
+    fn test_activity_blink_cadence_holds_within_phase() {
+        // The 1Hz cadence: the glyph is stable across the 5 ticks of one
+        // phase (no strobing), flipping exactly at each phase boundary
+        // (phase 0 is the ON half — 0 is a multiple of 2).
+        for tick in 0..super::ACTIVITY_BLINK_TICKS {
+            let glyph = super::activity_glyph(ColorMode::Sixteen, tick, false);
+            assert_eq!(glyph.0, '●', "tick {tick} stays in the on phase");
+        }
+        for tick in super::ACTIVITY_BLINK_TICKS..(2 * super::ACTIVITY_BLINK_TICKS) {
+            let glyph = super::activity_glyph(ColorMode::Sixteen, tick, false);
+            assert_eq!(glyph.0, '◌', "tick {tick} stays in the off phase");
+        }
     }
 
     #[test]

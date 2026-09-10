@@ -42,7 +42,8 @@ TUI（pi、claude-code、codex）观感差距大。
   （按工具名提取：bash→command 参数、read/grep/glob→path、edit/write→path、ssh→action，fallback 单行
   JSON）+ 输出 `⎿` 缩进（dim）+ diff 双色保留。
 - **通知分级**：`·`(信息) / `⚠`(警告·黄) / `✖`(错误·红) / `ⓘ`(安全提示·青)。
-- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`◌ working / ● streaming` + 时长）。
+- **header 1 行**：`shadow · {model} ({provider})` + 右侧活动指示（`●⇄◌` working 闪烁 /
+  `●` streaming + 时长；2026-09-10 修订）。
   时长分级格式（2026-08-30 原地修订，用户 findings）：`<60s → Ns`；`<1h → Nm Ns`
   （如 `2m 5s`，整分显 `2m 0s`）；`>=1h → Nh Nm Ns`（如 `1h 2m 3s`）——纯
   `activity_label(elapsed_secs)` 函数职责，空格分隔、达到的档位各段恒显
@@ -58,8 +59,17 @@ TUI（pi、claude-code、codex）观感差距大。
 - **Palette 扩展（精确字段）**：保留既有 5 字段（accent/warn/error/add/remove）不变，新增
   `user_bg: Color`（用户消息底块）、`ok: Color`（工具成功 ✓）、`dim`（次要/快捷键提示，用 `Color::DarkGray`
   或等价）、`ctx_warn: Color` / `ctx_error: Color`（ctx% >70/>90 阈值色）；`Default` 保持真色/256 兼容色值。
-- **活动动画**：idle 100ms 重绘循环（仅 turn 进行中启用）；`activity_glyph(color_mode, tick, streaming)`
-  **纯函数**——TrueColor=亮度扫波、256/16=`●`↔`◦`600ms、None=静态 `•`；`activity_label(elapsed_secs)`
+- **活动动画**（2026-09-10 修订，bug.md 指示器条）：idle 100ms 重绘循环（仅 turn 进行中启用）；
+  `activity_glyph(color_mode, tick, streaming)` **纯函数**——静默工作（thinking/工具运行）在
+  **全部色彩模式**下 `●`/`◌` 形状闪烁（`ACTIVITY_BLINK_TICKS=5` @100ms=500ms 半周期 1Hz；
+  None 模式形状是唯一通道故同样闪烁）；streaming 保持 `●`（文本到达自带反馈）+ 颜色脉冲改
+  blink 相位键控（原 tick 奇偶=5Hz 闪烁过快）；TrueColor streaming 保留 8 相位亮度扫波。
+  `streaming` 生命周期闭环：回合开始/完成、`ToolCall` 事件、compact/bang 开始均置 false，
+  仅 `TextDelta` 置 true（`streaming_flag_for` 单源三站点）——原实现只在审批弹窗置 false，
+  第二轮合起的静默工具期恒显陈旧 ● streaming（用户「不知道运行还是停了」的直接根因）。
+  tick 臂绘制门控同步收紧：`!dialog_parked && (frame_dirty || stats 变化 || blink 翻转)`——
+  静默工具期 10fps 恒绘制收敛为 2fps（elapsed 时钟 0.5s 粒度仍前进，不重蹈 2026-09-01
+  冻结时钟覆辙）；`activity_label(elapsed_secs)`
   纯函数、按 header 决策的分级时长格式输出（`45s` / `2m 5s` / `1h 2m 3s`）、
   elapsed > 默认工具期限(30s) 变黄（网络中断/卡死可感知，配既有 run/tool 期限兜底）。
 - **权限等待高亮**：`PermissionRequest` → activity=waiting（footer/输入区高亮「正在等待批准」，非阻塞）。
@@ -175,14 +185,31 @@ TUI（pi、claude-code、codex）观感差距大。
 
 ### Rule: activity-indicator — 思考/输出可见与动画可测
 场景: 三色级字形
+  （2026-09-10 修订：静默工作=全色彩模式含 None 的 ●/◌ 形状闪烁；streaming=●+
+    相位键控颜色脉冲；None streaming=静态 `•`）
   测试: test_activity_glyph_truecolor_ansi_static
   当 以 TrueColor/Ansi256/None 三种 color_mode 调 `activity_glyph`
-  那么 TrueColor 返回亮度扫波 span、256/16 交替 `●`/`◦`、None 返回静态 `•`（纯函数断言）
+  那么 静默工作 blink-on 相返回 `●`、blink-off 相返回 `◌`；streaming 相返回 `●`
+    且 None streaming 返回静态 `•`（纯函数断言）
 
 场景: 动画帧序列（不等真实时间）
   测试: test_activity_glyph_frame_sequence_differs
   当 连续 tick 0..N
-  那么 相邻帧字形/样式至少一次不同（动画真实推进；以注入 tick 驱动，非 sleep）
+  那么 blink 相位翻转处字形/样式不同、同相位内保持稳定（1Hz 推进非 5Hz 频闪；
+    以注入 tick 驱动，非 sleep）
+
+场景: 静默工作全模式可见闪烁（critical）
+  （2026-09-10 修订，bug.md 指示器条：工具运行期与卡死可区分——形状交替是
+    无色通道下唯一信号）
+  标签: critical
+  测试: test_activity_glyph_blinks_in_every_color_mode
+  当 以 None/16/256/TrueColor 四模式分别取 blink-on 与 blink-off 相位字形
+  那么 每一模式的形状都在 `●`/`◌` 间交替（运行中恒可见，不依赖颜色能力）
+
+场景: 闪烁节拍 1Hz 无频闪
+  测试: test_activity_blink_cadence_holds_within_phase
+  当 取一个相位内的全部 5 个 tick 与下一相位的全部 5 个 tick
+  那么 相位内字形恒定（无频闪）、相位边界精确翻转（500ms 半周期）
 
 场景: 超时可感知
   测试:
