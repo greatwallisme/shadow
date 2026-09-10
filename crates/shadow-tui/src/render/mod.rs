@@ -986,6 +986,153 @@ impl PermissionMode {
     }
 }
 
+/// One server row of the MCP panel (contract 183 revision): a snapshot
+/// taken when the panel opens — the panel is transient view state, never a
+/// live handle into the wiring. The CLI layer converts its wiring reports
+/// into this shape (`shadow-tui` does not depend on the mcp crate).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpPanelServer {
+    /// Server name as configured.
+    pub name: String,
+    /// Transport label (`stdio` / `http` / `sse`).
+    pub transport: String,
+    /// Whether the project-level trust gate accepted this server.
+    pub trusted: bool,
+    /// The wired tool names.
+    pub tools: Vec<String>,
+}
+
+/// The `/mcp` panel view state (contract 183 revision): every wired server
+/// as a navigable row, the expanded server's tools indented beneath it,
+/// failed servers and pending handshakes surfaced alongside. Pure data +
+/// pure navigation — the panel renders from [`McpPanel::rows`], the single
+/// row model both navigation and rendering walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpPanel {
+    /// Connected servers, wiring order.
+    pub servers: Vec<McpPanelServer>,
+    /// Servers that failed their handshake.
+    pub failed: Vec<String>,
+    /// Servers still handshaking in the background.
+    pub connecting: usize,
+    /// The cursor's flattened-row index (server rows plus the expanded
+    /// server's tool rows).
+    pub cursor: usize,
+    /// The server index whose tool rows are expanded.
+    pub expanded: Option<usize>,
+}
+
+/// One navigable row of the MCP panel (contract 183 revision): either a
+/// server headline or one of the expanded server's tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpPanelRow {
+    /// The server at this index.
+    Server(usize),
+    /// The tool at this index of that server's list (only emitted for the
+    /// expanded server).
+    Tool(usize, usize),
+}
+
+impl McpPanel {
+    /// The flattened navigable rows: every server, with the expanded
+    /// server's tools indented right after it. Failed servers are rendered
+    /// (context) but not navigable — they carry nothing to expand.
+    #[must_use]
+    pub fn rows(&self) -> Vec<McpPanelRow> {
+        let mut rows = Vec::new();
+        for (index, server) in self.servers.iter().enumerate() {
+            rows.push(McpPanelRow::Server(index));
+            if self.expanded == Some(index) {
+                for tool in 0..server.tools.len() {
+                    rows.push(McpPanelRow::Tool(index, tool));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Moves the cursor up one row, wrapping to the end (contract 183
+    /// revision; the completion menu's wrap discipline).
+    pub fn move_up(&mut self) {
+        let len = self.rows().len();
+        if len > 0 {
+            self.cursor = (self.cursor + len - 1) % len;
+        }
+    }
+
+    /// Moves the cursor down one row, wrapping to the start.
+    pub fn move_down(&mut self) {
+        let len = self.rows().len();
+        if len > 0 {
+            self.cursor = (self.cursor + 1) % len;
+        }
+    }
+
+    /// Toggles the expanded server on the cursor's row (Enter/Tab): a
+    /// server row expands/collapses its tools; a tool row leaves the panel
+    /// untouched (nothing to toggle). After the row set changes, the cursor
+    /// re-anchors ON the toggled server row — expanding another server
+    /// shrinks the row set (one expansion at a time), and a cursor left
+    /// past the end would strand the next Enter as a no-op.
+    pub fn toggle(&mut self) {
+        if let Some(McpPanelRow::Server(index)) = self.rows().get(self.cursor) {
+            if self.servers[*index].tools.is_empty() {
+                // Expanding a tool-less server adds no rows: collapse
+                // immediately so Enter never looks like a dead key.
+                self.expanded = None;
+                return;
+            }
+            self.expanded = (self.expanded != Some(*index)).then_some(*index);
+            if let Some(row_index) = self
+                .rows()
+                .iter()
+                .position(|row| *row == McpPanelRow::Server(*index))
+            {
+                self.cursor = row_index;
+            }
+        }
+    }
+}
+
+/// The MCP panel's key classification (contract 183 revision): presses
+/// only, and only the existing completion-menu vocabulary (the 130 key
+/// freeze — no new keys): Up/Down move, Enter/Tab toggle, Esc (or Ctrl-C,
+/// so the panel can never trap the operator) closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpPanelKey {
+    /// Move the cursor up (wrapping).
+    Up,
+    /// Move the cursor down (wrapping).
+    Down,
+    /// Expand/collapse the row (Enter or Tab).
+    Toggle,
+    /// Close the panel (Esc or Ctrl-C).
+    Close,
+}
+
+/// Classifies one terminal event against the MCP panel keys (contract 183
+/// revision): presses only — releases never navigate.
+#[must_use]
+pub fn mcp_panel_key(event: &crossterm::event::Event) -> Option<McpPanelKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(McpPanelKey::Up),
+        KeyCode::Down => Some(McpPanelKey::Down),
+        KeyCode::Enter | KeyCode::Tab => Some(McpPanelKey::Toggle),
+        KeyCode::Esc => Some(McpPanelKey::Close),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(McpPanelKey::Close)
+        }
+        _ => None,
+    }
+}
+
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
 /// at the CLI injection boundary. `Default` is a display-only tier: it means
@@ -1058,6 +1205,10 @@ pub struct Model {
     /// injected by the interactive loop — the model carries display state
     /// only, matching stays pure in [`crate::complete`].
     pub completion: Option<crate::complete::CompletionState>,
+    /// The open `/mcp` panel (contract 183 revision): a server/tool
+    /// inventory snapshot opened by the Mcp submit arm, closed by Esc —
+    /// modal view state, the loop owns the keyboard while it is open.
+    pub mcp_panel: Option<McpPanel>,
     /// Live subagent rows are stored on their owning `task` card (contract
     /// 187, review 187-F6 revision): the former model-level side table is
     /// gone — rows and cards share one lifetime, so a completed historical
@@ -1540,6 +1691,7 @@ impl Model {
             approval: None,
             approval_selected: 0,
             completion: None,
+            mcp_panel: None,
             turn_count: 0,
             dreaming: false,
             permission_mode: PermissionMode::Ask,
@@ -3019,8 +3171,9 @@ impl Renderer {
         // accept (or swallow) typing. The prompt text itself is untouched and
         // re-renders byte-identical once the view closes. The rules stay: the
         // band outline persists while the editor is replaced by the approval
-        // view.
-        let editor_suspended = model.approval.is_some();
+        // view. The `/mcp` panel (contract 183 revision) suspends the editor
+        // the same way — a modal owns one focus.
+        let editor_suspended = model.approval.is_some() || model.mcp_panel.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
             // the caret stays on the last visible row.
@@ -3049,6 +3202,111 @@ impl Renderer {
         if let Some(dialog) = &model.approval {
             self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
         }
+        if let Some(panel) = &model.mcp_panel {
+            self.draw_mcp_panel_overlay(frame, panel, area);
+        }
+    }
+
+    /// The `/mcp` panel view (contract 183 revision): the same bottom-pane
+    /// mode replacement the approval view uses (ADR-00006 shape) — every
+    /// wired server as a `name · transport · trust · N tools` row, the
+    /// expanded server's tools indented beneath, failed and connecting
+    /// servers surfaced, the cursor row highlighted. Navigation state comes
+    /// from [`McpPanel::rows`] — the single row model navigation walks.
+    fn draw_mcp_panel_overlay(&self, frame: &mut Frame, panel: &McpPanel, area: Rect) {
+        let mut rows: Vec<Line> = Vec::new();
+        if panel.servers.is_empty() && panel.failed.is_empty() {
+            let label = if panel.connecting > 0 {
+                format!("connecting to {} MCP server(s)...", panel.connecting)
+            } else {
+                "no MCP servers connected".to_owned()
+            };
+            rows.push(Line::from(self.span(label, Some(self.palette.dim))));
+        }
+        let navigable = panel.rows();
+        for (row_index, row) in navigable.iter().enumerate() {
+            match *row {
+                McpPanelRow::Server(index) => {
+                    let server = &panel.servers[index];
+                    let is_selected = row_index == panel.cursor;
+                    let marker = if is_selected { "→ " } else { "  " };
+                    let expanded = panel.expanded == Some(index);
+                    let caret_marker = if expanded { "▾ " } else { "▸ " };
+                    let trust = if server.trusted {
+                        "trusted"
+                    } else {
+                        "untrusted"
+                    };
+                    let mut spans = vec![
+                        self.span(
+                            format!("{marker}{caret_marker}{}", server.name),
+                            is_selected.then_some(self.palette.accent),
+                        ),
+                        self.span(
+                            format!(
+                                "  {} · {} · {} tool(s)",
+                                server.transport,
+                                trust,
+                                server.tools.len()
+                            ),
+                            Some(self.palette.dim),
+                        ),
+                    ];
+                    if is_selected {
+                        let style = Style::new().bg(self.palette.user_bg);
+                        for span in &mut spans {
+                            span.style = span.style.patch(style);
+                        }
+                    }
+                    rows.push(Line::from(spans));
+                }
+                McpPanelRow::Tool(server_index, tool_index) => {
+                    let name = panel
+                        .servers
+                        .get(server_index)
+                        .and_then(|server| server.tools.get(tool_index))
+                        .map_or("", |tool| tool.as_str());
+                    rows.push(Line::from(
+                        self.span(format!("      {name}"), Some(self.palette.dim)),
+                    ));
+                }
+            }
+        }
+        for name in &panel.failed {
+            rows.push(Line::from(self.span(
+                format!("✖ {name} (failed to connect)"),
+                Some(self.palette.error),
+            )));
+        }
+        if panel.connecting > 0 && (!panel.servers.is_empty() || !panel.failed.is_empty()) {
+            rows.push(Line::from(self.span(
+                format!(
+                    "(connecting: {} server(s) still handshaking)",
+                    panel.connecting
+                ),
+                Some(self.palette.dim),
+            )));
+        }
+        rows.push(Line::from(self.span(
+            "enter expand · up/down select · esc close",
+            Some(self.palette.dim),
+        )));
+
+        let title = format!(" MCP servers ({}) ", panel.servers.len());
+        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
+        let y = area.y + area.height.saturating_sub(height);
+        let pane = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height,
+        };
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Rounded)
+            .title(self.span(title, Some(self.palette.accent)));
+        frame.render_widget(Clear, pane);
+        frame.render_widget(Paragraph::new(rows).block(block), pane);
     }
 
     /// The approval view (contract 153, 169 revision): a bottom-pane MODE
@@ -5864,6 +6122,197 @@ mod tests {
             let glyph = super::activity_glyph(ColorMode::Sixteen, tick, false);
             assert_eq!(glyph.0, '◌', "tick {tick} stays in the off phase");
         }
+    }
+
+    fn mcp_panel_fixture() -> super::McpPanel {
+        super::McpPanel {
+            servers: vec![
+                super::McpPanelServer {
+                    name: "docs-rs".to_owned(),
+                    transport: "stdio".to_owned(),
+                    trusted: true,
+                    tools: vec!["search".to_owned(), "readme".to_owned()],
+                },
+                super::McpPanelServer {
+                    name: "context7".to_owned(),
+                    transport: "http".to_owned(),
+                    trusted: false,
+                    tools: vec!["query-docs".to_owned()],
+                },
+            ],
+            failed: vec!["ghost".to_owned()],
+            connecting: 1,
+            cursor: 0,
+            expanded: None,
+        }
+    }
+
+    #[test]
+    fn test_mcp_panel_navigation_and_expansion() {
+        // Contract 183 revision: the flattened row model — expand inserts
+        // the server's tools after it, the cursor walks them, wrap at both
+        // ends, a tool row never toggles.
+        let mut panel = mcp_panel_fixture();
+        assert_eq!(
+            panel.rows(),
+            vec![super::McpPanelRow::Server(0), super::McpPanelRow::Server(1),],
+            "collapsed: one row per server"
+        );
+        panel.toggle();
+        assert_eq!(panel.expanded, Some(0));
+        assert_eq!(
+            panel.rows(),
+            vec![
+                super::McpPanelRow::Server(0),
+                super::McpPanelRow::Tool(0, 0),
+                super::McpPanelRow::Tool(0, 1),
+                super::McpPanelRow::Server(1),
+            ],
+            "expanded: the server's tools follow it"
+        );
+        panel.move_down();
+        panel.move_down();
+        assert_eq!(panel.cursor, 2, "the cursor walks onto the tool rows");
+        panel.toggle();
+        assert_eq!(
+            panel.expanded,
+            Some(0),
+            "a tool row never toggles the expansion"
+        );
+        panel.move_down();
+        panel.move_down();
+        assert_eq!(panel.cursor, 0, "the cursor wraps at the end");
+        panel.move_up();
+        assert_eq!(panel.cursor, 3, "the cursor wraps at the start");
+        panel.toggle();
+        assert_eq!(panel.expanded, Some(1), "server 1 expands");
+        panel.toggle();
+        assert_eq!(panel.expanded, None, "a second toggle collapses");
+    }
+
+    #[test]
+    fn test_mcp_panel_toolless_server_toggle_is_noop() {
+        // Expanding a tool-less server adds no rows — the toggle collapses
+        // immediately so Enter never reads as a dead key.
+        let mut panel = super::McpPanel {
+            servers: vec![super::McpPanelServer {
+                name: "bare".to_owned(),
+                transport: "stdio".to_owned(),
+                trusted: true,
+                tools: Vec::new(),
+            }],
+            failed: Vec::new(),
+            connecting: 0,
+            cursor: 0,
+            expanded: None,
+        };
+        panel.toggle();
+        assert_eq!(panel.expanded, None);
+        assert_eq!(panel.rows().len(), 1);
+    }
+
+    #[test]
+    fn test_mcp_panel_key_vocabulary() {
+        // Contract 183 revision: only the existing menu vocabulary (the
+        // 130 key freeze) — Up/Down/Enter/Tab/Esc plus Ctrl-C as a close so
+        // the modal can never trap the operator; releases and other keys
+        // are not panel keys.
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let press = |code: KeyCode, modifiers: KeyModifiers| {
+            crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                code,
+                modifiers,
+                crossterm::event::KeyEventKind::Press,
+            ))
+        };
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Up, KeyModifiers::NONE)),
+            Some(super::McpPanelKey::Up)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Down, KeyModifiers::NONE)),
+            Some(super::McpPanelKey::Down)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(super::McpPanelKey::Toggle)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(super::McpPanelKey::Toggle)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(super::McpPanelKey::Close)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(super::McpPanelKey::Close)
+        );
+        assert_eq!(
+            super::mcp_panel_key(&press(KeyCode::Char('x'), KeyModifiers::NONE)),
+            None,
+            "ordinary characters are not panel keys"
+        );
+        let release = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Up,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert_eq!(super::mcp_panel_key(&release), None);
+    }
+
+    #[test]
+    fn test_mcp_panel_renders_servers_tools_and_failures() {
+        // Contract 183 revision: the bottom pane lists every server row
+        // (transport/trust/tool count), the expanded server's tools, the
+        // failed server, the connecting note and the key hint — with the
+        // cursor row marked `→`.
+        let mut model = Model::new();
+        let mut panel = mcp_panel_fixture();
+        panel.toggle();
+        panel.failed = Vec::new();
+        panel.connecting = 0;
+        model.mcp_panel = Some(panel);
+        let content = text_content(&render_lines(&mut model, 100, 30));
+        assert!(content.contains("docs-rs"), "server row renders: {content}");
+        assert!(
+            content.contains("stdio · trusted · 2 tool(s)"),
+            "transport/trust/count render: {content}"
+        );
+        assert!(content.contains("→"), "the cursor row is marked");
+        assert!(content.contains("search"), "the expanded tool row renders");
+        assert!(
+            content.contains("esc close"),
+            "the key hint renders: {content}"
+        );
+        assert!(content.contains("MCP servers"), "the pane title renders");
+        // Esc is the loop's job; the closed panel renders nothing extra.
+        model.mcp_panel = None;
+        let closed = text_content(&render_lines(&mut model, 100, 30));
+        assert!(!closed.contains("esc close"), "closed panel hides the pane");
+    }
+
+    #[test]
+    fn test_mcp_panel_empty_state() {
+        // The zero-server panel still opens (the operator asked): the
+        // empty/connecting label and the hint render.
+        let mut model = Model::new();
+        model.mcp_panel = Some(super::McpPanel::default());
+        let content = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            content.contains("no MCP servers connected"),
+            "empty label renders: {content}"
+        );
+        model.mcp_panel = Some(super::McpPanel {
+            connecting: 2,
+            ..super::McpPanel::default()
+        });
+        let connecting = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            connecting.contains("connecting to 2 MCP server(s)"),
+            "connecting label renders: {connecting}"
+        );
     }
 
     #[test]

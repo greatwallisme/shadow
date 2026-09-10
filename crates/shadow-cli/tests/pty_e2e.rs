@@ -536,6 +536,78 @@ fn test_pty_completion_menu_renders_live() {
 }
 
 #[test]
+fn test_pty_mcp_panel_opens_navigates_and_closes() {
+    // Contract 183 revision (the /mcp redesign): `/mcp` opens the modal
+    // bottom pane (key hint row is the panel's own marker) with the empty
+    // state inside it, ordinary typing is SWALLOWED while it is open (the
+    // modal owns the keyboard — a stray `x` must never reach the prompt),
+    // and Esc hands the keyboard back — proven behaviorally: a following
+    // `/exit` actually exits, which only works with the prompt editable
+    // again. (The reader is a cumulative stream, so "panel closed" cannot
+    // be asserted as byte absence — the earlier frame stays in the log.)
+    let (child, reader) = spawn_shadow();
+    let pgid = child.id() as libc::pid_t;
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/mcp\r")
+        .expect("mcp line written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let panel = wait_for(&reader, "esc close", Duration::from_secs(5));
+    assert!(
+        panel.contains("no MCP servers connected"),
+        "the empty state renders inside the pane: {panel:?}"
+    );
+
+    // Ordinary keys are swallowed while the modal is open.
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"x")
+        .expect("stray key written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(400));
+    let swallowed = reader.snapshot();
+    assert!(
+        !swallowed.contains("❯ x"),
+        "the modal swallows ordinary typing: {swallowed:?}"
+    );
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\x1b")
+        .expect("esc written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(400));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/exit\r")
+        .expect("exit written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !tree_has_shadow_binary(pgid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Esc returned the keyboard: /exit exits after the panel closes"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn test_pty_skill_submission_expands_at_submit() {
     // Contract 142 revision (bug.md item 2): the SKILL.md body never
     // enters the input line — hand-typing `/name` + Enter submits the

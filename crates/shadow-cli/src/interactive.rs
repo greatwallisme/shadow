@@ -1817,6 +1817,36 @@ async fn event_loop(
                 }
             },
         };
+        // The `/mcp` panel owns the keyboard exclusively (contract 183
+        // revision): while open, the existing menu vocabulary navigates it
+        // (Up/Down move, Enter/Tab expand, Esc closes — plus Ctrl-C closing
+        // so the modal can never trap the operator) and every other key is
+        // swallowed, the same modal discipline the approval view uses. The
+        // check sits BEFORE the completion menu: a modal outranks a menu.
+        if model.mcp_panel.is_some() {
+            match shadow_tui::render::mcp_panel_key(&event) {
+                Some(shadow_tui::render::McpPanelKey::Up) => {
+                    if let Some(panel) = model.mcp_panel.as_mut() {
+                        panel.move_up();
+                    }
+                }
+                Some(shadow_tui::render::McpPanelKey::Down) => {
+                    if let Some(panel) = model.mcp_panel.as_mut() {
+                        panel.move_down();
+                    }
+                }
+                Some(shadow_tui::render::McpPanelKey::Toggle) => {
+                    if let Some(panel) = model.mcp_panel.as_mut() {
+                        panel.toggle();
+                    }
+                }
+                Some(shadow_tui::render::McpPanelKey::Close) => {
+                    model.mcp_panel = None;
+                }
+                None => {}
+            }
+            continue;
+        }
         // Contract 142: with an open menu the navigation keys belong to
         // completion first — Up/Down move the selection, Tab applies without
         // submitting, Enter applies and a command selection falls through to
@@ -2377,28 +2407,24 @@ async fn submit_route(
             }
             return RouteOutcome::Handled;
         }
-        // Contract 183: the local MCP panel. Everything the
-        // operator sees comes from the wiring reports captured
-        // at startup; the timeline never persists this (notice
-        // events are transient) and no provider round runs.
+        // Contract 183 revision: the local MCP panel — a navigable
+        // bottom pane (server rows + expandable tools) replacing the
+        // notice-line rendering. Everything the operator sees comes from
+        // the wiring reports captured at startup; the timeline never
+        // persists this and no provider round runs. `/mcp:<name>` opens
+        // the panel focused and expanded on that server; an unknown name
+        // keeps the visible error with the panel closed.
         SubmitRoute::Mcp(arg) => {
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
-            match mcp_panel_text(arg.as_deref(), mcp_reports, mcp_failed, connecting) {
-                Ok(text) => {
-                    // One notice per line (contract 183
-                    // revision): a notice renders as a single
-                    // ratatui Span, which drops embedded
-                    // newline graphemes (the contract-152
-                    // fact) — the panel text would collapse
-                    // into one blob.
-                    for line in text.lines() {
-                        model.info_notice(line);
-                    }
-                }
-                Err(name) => {
+            match mcp_panel_from(mcp_reports, mcp_failed, connecting, arg.as_deref()) {
+                Some(panel) => model.mcp_panel = Some(panel),
+                None => {
                     model.apply(transient_error_event(
                         "mcp",
-                        &format!("no MCP server named `{name}` (try /mcp for the list)"),
+                        &format!(
+                            "no MCP server named `{}` (try /mcp for the list)",
+                            arg.unwrap_or_default()
+                        ),
                     ));
                 }
             }
@@ -3911,53 +3937,46 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
     }
 }
 
-/// The `/mcp` panel text (contract 183): `None` = overview (one line per
-/// wired server, or the empty state; declared-but-failed servers surface
-/// here so an unreachable server never silently disappears), `Some(name)` =
-/// that server's panel. `Err` carries the unknown name.
+/// The `/mcp` panel snapshot (contract 183 revision): converts the wiring
+/// reports into the render layer's panel state — pure, so the focus
+/// semantics (`/mcp:<name>` opens on that server, expanded when it has
+/// tools; an unknown name yields `None` for the visible error) are
+/// directly testable. The conversion lives HERE because `shadow-tui`
+/// does not depend on the mcp crate.
 ///
 /// `connecting` (contract 186 revision) is the count of declared servers
-/// whose handshakes are still in flight: while it is positive and no
-/// report has landed yet, the overview shows the connecting state instead
-/// of the misleading "no MCP servers connected" empty state (the
-/// first-frame decoupling means the panel CAN be queried before any
-/// handshake lands).
-fn mcp_panel_text(
-    arg: Option<&str>,
+/// whose handshakes are still in flight; failed servers ride the panel as
+/// non-navigable rows so an unreachable server never silently disappears.
+fn mcp_panel_from(
     reports: &[shadow_mcp::McpServerReport],
     failed: &[String],
     connecting: usize,
-) -> Result<String, String> {
-    match arg {
-        None => {
-            let mut lines = Vec::new();
-            if reports.is_empty() && failed.is_empty() {
-                if connecting > 0 {
-                    lines.push(format!("connecting to {connecting} MCP server(s)..."));
-                } else {
-                    lines.push("no MCP servers connected".to_owned());
-                }
-            } else {
-                if !reports.is_empty() {
-                    lines.push(shadow_mcp::McpServerReport::overview(reports));
-                }
-                for name in failed {
-                    lines.push(format!("(failed to connect: {name})"));
-                }
-                if connecting > 0 {
-                    lines.push(format!(
-                        "(connecting: {connecting} server(s) still handshaking)"
-                    ));
-                }
-            }
-            Ok(lines.join("\n"))
-        }
-        Some(name) => reports
+    focus: Option<&str>,
+) -> Option<shadow_tui::render::McpPanel> {
+    let mut panel = shadow_tui::render::McpPanel {
+        servers: reports
             .iter()
-            .find(|report| report.name == name)
-            .map(shadow_mcp::McpServerReport::panel)
-            .ok_or_else(|| name.to_owned()),
+            .map(|report| shadow_tui::render::McpPanelServer {
+                name: report.name.clone(),
+                transport: report.transport.to_owned(),
+                trusted: report.trusted,
+                tools: report.tools.clone(),
+            })
+            .collect(),
+        failed: failed.to_vec(),
+        connecting,
+        cursor: 0,
+        expanded: None,
+    };
+    if let Some(name) = focus {
+        let index = panel
+            .servers
+            .iter()
+            .position(|server| server.name == name)?;
+        panel.cursor = index;
+        panel.expanded = (!panel.servers[index].tools.is_empty()).then_some(index);
     }
+    Some(panel)
 }
 
 /// The pending-handshake count for the `/mcp` panel (contract 186
@@ -4282,7 +4301,7 @@ mod tests {
         SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
         approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
         cli_effort_to_display, cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c,
-        key_router, mcp_panel_text, render_policy, route_submit, run_bang_command,
+        key_router, mcp_panel_from, render_policy, route_submit, run_bang_command,
         skill_line_override, start_bang_guard,
     };
 
@@ -11533,31 +11552,37 @@ mod tests {
 
     #[test]
     fn test_mcp_overview_when_no_servers() {
-        // The empty state names the fact; nothing pretends a server exists.
-        let text = mcp_panel_text(None, &[], &[], 0).expect("overview renders");
-        assert!(text.contains("no MCP servers"), "{text}");
+        // The empty panel opens (the operator asked): zero servers, the
+        // empty state renders inside the pane. Nothing pretends a server
+        // exists.
+        let panel = mcp_panel_from(&[], &[], 0, None).expect("panel builds");
+        assert!(panel.servers.is_empty());
+        assert_eq!(panel.cursor, 0);
+        assert_eq!(panel.expanded, None);
     }
 
     #[test]
     fn test_mcp_unknown_server_error() {
-        // An unknown name is a visible error, not a silent empty panel.
+        // An unknown name is a visible error (None from the builder), not
+        // a silent empty panel.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        let err = mcp_panel_text(Some("nope"), &reports, &[], 0).expect_err("unknown name errors");
-        assert_eq!(err, "nope");
+        assert_eq!(mcp_panel_from(&reports, &[], 0, Some("nope")), None);
     }
 
     #[test]
     fn test_mcp_panel_lists_transport_trust_tools() {
-        // The panel is the single-source renderer output: transport, trust
+        // The snapshot carries the full row data: name, transport, trust
         // and the registered tools in registration order.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &["a", "b"])];
-        let text = mcp_panel_text(Some("docs-rs"), &reports, &[], 0).expect("panel renders");
-        for needle in ["docs-rs", "stdio", "untrusted", "a", "b"] {
-            assert!(text.contains(needle), "{needle} missing from: {text}");
-        }
-        let a = text.find('a').expect("a present");
-        let b = text.find('b').expect("b present");
-        assert!(a < b, "tools render in registration order: {text}");
+        let panel = mcp_panel_from(&reports, &[], 0, Some("docs-rs")).expect("focus builds");
+        let server = panel.servers.first().expect("one server");
+        assert_eq!(server.name, "docs-rs");
+        assert_eq!(server.transport, "stdio");
+        assert!(!server.trusted);
+        assert_eq!(server.tools, vec!["a".to_owned(), "b".to_owned()]);
+        // Focus lands on the named server, expanded when it has tools.
+        assert_eq!(panel.cursor, 0);
+        assert_eq!(panel.expanded, Some(0));
     }
 
     #[test]
@@ -11565,34 +11590,34 @@ mod tests {
         // The report's tool list is the post-guard survivor list: a 077
         // collision skip never reaches any presentation surface.
         let reports = vec![mcp_report("x", "stdio", true, &["y"])];
-        let text = mcp_panel_text(Some("x"), &reports, &[], 0).expect("panel renders");
-        assert!(text.contains('y'), "{text}");
-        assert!(!text.contains("read"), "skipped tool leaked: {text}");
+        let panel = mcp_panel_from(&reports, &[], 0, None).expect("panel builds");
+        assert_eq!(
+            panel.servers[0].tools,
+            vec!["y".to_owned()],
+            "skipped tool leaked into the panel"
+        );
     }
 
     #[test]
     fn test_mcp_panel_reports_failed_server() {
-        // A declared-but-failed server appears in the overview with a
-        // failure marker — it must not silently disappear.
-        let text = mcp_panel_text(None, &[], &["boom".to_owned()], 0).expect("overview renders");
-        assert!(text.contains("boom"), "{text}");
-        assert!(text.contains("failed"), "{text}");
+        // A declared-but-failed server rides the panel as a failed row —
+        // it must not silently disappear.
+        let panel = mcp_panel_from(&[], &["boom".to_owned()], 0, None).expect("builds");
+        assert_eq!(panel.failed, vec!["boom".to_owned()]);
     }
 
     #[test]
     fn test_mcp_panel_shows_connecting_before_landing() {
         // Contract 186 revision: with the first-frame decoupling, the panel
-        // CAN be queried before any handshake lands — the connecting state
-        // replaces the misleading "no MCP servers connected" empty state.
-        let text = mcp_panel_text(None, &[], &[], 2).expect("overview renders");
-        assert!(text.contains("connecting"), "{text}");
-        assert!(text.contains('2'), "{text}");
-        assert!(!text.contains("no MCP servers"), "{text}");
-        // A landed report alongside a still-connecting server shows both.
+        // CAN be opened before any handshake lands — the connecting count
+        // rides the snapshot alongside landed servers.
+        let panel = mcp_panel_from(&[], &[], 2, None).expect("builds");
+        assert_eq!(panel.connecting, 2);
+        // A landed report alongside a still-connecting server: both ride.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        let text = mcp_panel_text(None, &reports, &[], 1).expect("overview renders");
-        assert!(text.contains("docs-rs"), "{text}");
-        assert!(text.contains("connecting"), "{text}");
+        let panel = mcp_panel_from(&reports, &[], 1, None).expect("builds");
+        assert_eq!(panel.servers.len(), 1);
+        assert_eq!(panel.connecting, 1);
     }
 
     #[test]
