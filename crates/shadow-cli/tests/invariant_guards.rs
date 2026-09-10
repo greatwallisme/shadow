@@ -532,10 +532,11 @@ fn test_prompt_submission_single_production_entry() {
             "{file} does not hand-construct the prompt event (contract 076)"
         );
     }
-    // submit_prompt itself is defined in shadow-core's production agent.
+    // submit_prompt itself is defined in shadow-core's production agent
+    // (the events face since the C1 decomposition — the guard reads that file).
     let core =
-        std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/agent/mod.rs"))
-            .expect("agent source readable");
+        std::fs::read_to_string(workspace_root().join("crates/shadow-core/src/agent/events.rs"))
+            .expect("agent events source readable");
     let non_test = core.split("\n#[cfg(test)]").next().unwrap_or(&core);
     assert!(
         non_test.contains("pub fn submit_prompt("),

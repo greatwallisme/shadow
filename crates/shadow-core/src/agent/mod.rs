@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use shadow_execpolicy::Decision;
-use shadow_protocol::{Event, EventKind, TurnUsageReport, UserImagePart};
+use shadow_protocol::{Event, EventKind, TurnUsageReport};
 use shadow_provider::{
     ChatMessage, ChatRequest, Provider, ProviderCapability, ProviderChunk, ProviderError,
     Streaming, ToolCall, ToolCallFunction,
@@ -26,6 +26,7 @@ use crate::tooling::TodoItem;
 use crate::tooling::TodoTool;
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
 mod compaction;
+mod events;
 mod hooks;
 
 use self::hooks::{HookEngine, HookVerdict};
@@ -477,98 +478,6 @@ fn resolve_tool_path(cwd: &std::path::Path, raw: &str) -> std::path::PathBuf {
 }
 
 impl AgentLoop {
-    /// Appends `event` to the turn's Vec and broadcasts it on the live bus in
-    /// the same motion (contract 149): the single emission site every
-    /// production event append goes through. The Vec stays the single source
-    /// of truth for persistence and post-turn consumers; the broadcast is
-    /// best-effort — a missing subscriber or a lagged receiver is not an
-    /// error, and the send failure is intentionally discarded.
-    ///
-    /// Contract-163 dispatch anchor: after the unchanged push, the event is
-    /// dispatched to the hook channel through [`Self::dispatch_hooks`]. The
-    /// returned value is the awaited `pre_tool_use` verdict — deny or
-    /// rewrite (163 review fix F3); every other caller discards it. The
-    /// observability dispatch is spawned AFTER the push so a hook can never
-    /// reorder the stream.
-    ///
-    /// Zero-overhead bypass (contract 163 禁止做, mechanized by the 163
-    /// review fix F9): with no hook runner installed the anchor adds no
-    /// `EventKind` clone, no face lookup and no dispatch await over the
-    /// pre-hook 149 shape. The kind feeds the hook dispatch, so it is
-    /// cloned ONLY when a runner is present.
-    /// Projects one event's image tool-result reference down to its summary
-    /// line for the live-bus face (contract 181 revision). The persistence
-    /// Vec keeps the verbatim payload; every live subscriber (TUI, SDK,
-    /// serve WS) sees only `display_text`.
-    fn project_image_reference_for_bus(mut event: Event) -> Event {
-        if let EventKind::ToolResult {
-            reference: reference @ shadow_protocol::ToolResultRef::Image { .. },
-            ..
-        } = &mut event.kind
-        {
-            let summary = reference.display_text();
-            *reference = shadow_protocol::ToolResultRef::Inline(summary);
-        }
-        event
-    }
-
-    async fn emit_event(&mut self, events: &mut Vec<Event>, event: Event) -> HookVerdict {
-        // The live-bus face renders the image SUMMARY (contract 181
-        // revision: base64 never reaches the subscribers — TUI timeline, SDK
-        // stream, serve WS — the session JSONL is the single on-disk image
-        // face and keeps the verbatim payload through the Vec push below).
-        let bus_event = Self::project_image_reference_for_bus(event.clone());
-        let _unused = self.event_bus.send(bus_event);
-        if self.hooks.is_some() {
-            // The kind feeds the hook dispatch; borrow it before the move.
-            // No re-entrancy exists: the record kinds dispatch itself may
-            // append (`hook_failed`, `hook_context_injected`) map to NO
-            // hook face, so the nested `dispatch_hooks` returns before any
-            // runner call — the direct call below needs no boxing.
-            let kind = event.kind.clone();
-            let turn_id = event.turn_id.clone();
-            events.push(event);
-            return self.dispatch_hooks(events, &kind, &turn_id).await;
-        }
-        events.push(event);
-        HookVerdict::None
-    }
-
-    /// Live-forwards one child record through the emit anchor (review fix
-    /// 187-F7 / 188-F6): the dedup key rides the spawn-local seq BEFORE the
-    /// parent rewrites it — a cancelled parent that misses some forwardings
-    /// still receives the full record set through the drains, because the
-    /// un-forwarded keys are simply absent from [`Self::live_forwarded`].
-    /// The forwarded event keeps its origin and child turn_id; only seq is
-    /// re-assigned so the parent stream stays globally ordered (the 187
-    /// attribution contract).
-    async fn forward_live_event(&mut self, events: &mut Vec<Event>, event: Event) {
-        if let Some(origin) = event.origin.as_ref() {
-            self.live_forwarded
-                .insert((origin.subagent_id.clone(), event.seq));
-        }
-        let mut event = event;
-        event.seq = next_seq(events);
-        self.emit_event(events, event).await;
-    }
-
-    /// The drain-face dedup check (review fix 187-F7 / 188-F6): whether the
-    /// record was already live-forwarded during a tool segment. Removing the
-    /// matched key keeps the set from growing unboundedly over a session
-    /// (each key is consumed exactly once — a forwarded record is never
-    /// delivered by a second face).
-    fn already_live_forwarded(
-        forwarded: &mut std::collections::HashSet<(String, u64)>,
-        event: &Event,
-    ) -> bool {
-        match event.origin.as_ref() {
-            Some(origin) => forwarded.remove(&(origin.subagent_id.clone(), event.seq)),
-            None => false,
-        }
-    }
-}
-
-impl AgentLoop {
     /// Creates a loop over a provider and tool registry.
     #[must_use]
     pub fn new(
@@ -804,106 +713,6 @@ impl AgentLoop {
         self.context_manager.latched(key)
     }
 
-    /// Re-emits a caller-owned event batch through the emit anchor (contract
-    /// 184 F3): the manual compaction faces (`agent.compact` RPC, the TUI
-    /// `/compact`) receive the round's `Compaction` events from
-    /// [`Self::compact_session`] and pass them here so the `post_compact`
-    /// hook face fires exactly as it does on the automatic rounds. Returns
-    /// the events back — with hook-produced additions appended — so the
-    /// caller's response keeps its wire shape. Live events only: persisting
-    /// the caller's batch stays the caller's decision (contract 065).
-    pub async fn emit_events_through_anchor(&mut self, events: &mut Vec<Event>, batch: Vec<Event>) {
-        for event in batch {
-            self.emit_event(events, event).await;
-        }
-    }
-
-    /// Rebuilds the frozen system prompt after a toolset change (contract 062):
-    /// the next request's wire prefix reflects the new tool table and the
-    /// fingerprint's `system_prompt` section changes accordingly. This is the
-    /// only path that may replace the session prompt — `set_system_prompt`'s
-    /// freeze semantics are untouched. The schema memo is dropped so the next
-    /// request re-reads the (changed) tool table from the registry.
-    pub fn toolset_changed_rebuild(&self, prompt: String) {
-        self.context_manager.rebuild_system_prompt(prompt);
-        *self.schema_memo.write().expect("schema memo lock") = None;
-    }
-
-    /// The conversation store; read for resume and immutability checks.
-    #[must_use]
-    pub fn message_store(&self) -> &MessageStore {
-        &self.messages
-    }
-
-    /// Attempts to mutate a stored assistant message, enforcing the
-    /// sent-message immutability boundary (contract 005 / 039).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ImmutabilityError::SentMessageImmutable`] when the message was
-    /// already sent to the provider.
-    pub fn try_mutate_message(
-        &mut self,
-        index: usize,
-        content: String,
-    ) -> Result<(), crate::context::ImmutabilityError> {
-        let outcome = self.messages.try_mutate(index, content);
-        if outcome.is_ok() {
-            self.publish_ctx_snapshot();
-        }
-        outcome
-    }
-
-    /// The events of the most recent turn. After a terminal error
-    /// (provider / timeout / exhaustion) the error event a failed turn
-    /// produced is retained here so callers can record or audit it.
-    #[must_use]
-    pub fn last_events(&self) -> &[Event] {
-        &self.last_events
-    }
-
-    /// Injects a user message into the conversation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
-    pub fn inject(&mut self, message: &str) -> Result<(), LoopError> {
-        if message.trim().is_empty() {
-            return Err(LoopError::InvalidInject("message is empty".to_owned()));
-        }
-        self.messages.push(ChatMessage::text("user", message));
-        self.publish_ctx_snapshot();
-        Ok(())
-    }
-
-    /// Injects a `!` direct-exec replay (contract 141) into the live message
-    /// store — the live-path mirror of `reconstruct_messages`' `BashExec`
-    /// arm, so a resumed session replays byte-identically. NOT prompt
-    /// submission: the text backfills context for an event that is already
-    /// persisted, so the single-prompt-entry invariant (contract 076) is
-    /// untouched — no `UserPrompt` event is produced and no store append
-    /// happens here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
-    pub fn inject_replay(&mut self, replay: &str) -> Result<(), LoopError> {
-        self.inject(replay)
-    }
-
-    /// Injects a recalled-memory reminder body (contract 160 revision) as a
-    /// tail user message — the same replay category as
-    /// [`Self::inject_replay`]: harness-generated content whose persisted
-    /// `MemoryRecallInjected` event is the persistence source, never a
-    /// prompt submission.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only payloads.
-    pub fn inject_memory_recall(&mut self, body: &str) -> Result<(), LoopError> {
-        self.inject(body)
-    }
-
     /// Requests cancellation; the current turn aborts at the next checkpoint.
     /// Each cancel advances the epoch so a later `reset` can never undo a
     /// cancel the in-flight turn has not observed yet.
@@ -984,6 +793,23 @@ impl AgentLoop {
         self.publish_ctx_snapshot();
     }
 
+    /// Rebuilds the frozen system prompt after a toolset change (contract 062):
+    /// the next request's wire prefix reflects the new tool table and the
+    /// fingerprint's `system_prompt` section changes accordingly. This is the
+    /// only path that may replace the session prompt — `set_system_prompt`'s
+    /// freeze semantics are untouched. The schema memo is dropped so the next
+    /// request re-reads the (changed) tool table from the registry.
+    pub fn toolset_changed_rebuild(&self, prompt: String) {
+        self.context_manager.rebuild_system_prompt(prompt);
+        *self.schema_memo.write().expect("schema memo lock") = None;
+    }
+
+    /// The conversation store; read for resume and immutability checks.
+    #[must_use]
+    pub fn message_store(&self) -> &MessageStore {
+        &self.messages
+    }
+
     /// Replaces the text body of the LAST user message (contract 184 F6):
     /// a prompt-form `user_prompt_submit` hook expanded the turn prompt and
     /// its output becomes the conversation-facing body. The submitted text
@@ -999,49 +825,6 @@ impl AgentLoop {
     #[must_use]
     pub fn ctx_snapshot(&self) -> CtxSnapshot {
         self.ctx_snapshot.clone()
-    }
-
-    /// Recomputes and publishes the ctx snapshot from the current store.
-    /// Called after every message-store structural change (appends, freezes,
-    /// prunes, compaction replacements) so the pair never goes stale.
-    ///
-    /// Contract 181 revision (usage-anchored metering, the CC `tokens.ts`
-    /// / codex `history.rs` / pi `compaction.ts` shared architecture): the
-    /// SENT prefix meters at the provider's OWN usage report — the API
-    /// prices images as vision tokens and the report is the ground truth —
-    /// and only the UNSENT tail (this turn's live prompt, tool rounds not
-    /// yet built into a request) falls back to the local estimate. The
-    /// anchor updates with every usage chunk; a session without one (first
-    /// turn before any request) estimates the whole store. Anchoring is
-    /// what killed the 12x drift: a 436K-char image base64 estimated
-    /// ~109K tokens against ~2179 actually charged (the reported bug).
-    fn publish_ctx_snapshot(&mut self) {
-        let window = self.context_manager.budget().effective_window;
-        let used = self.anchored_used_tokens();
-        self.ctx_snapshot.publish(used, window);
-    }
-
-    /// The usage-anchored ctx total: the provider's own report for the
-    /// covered prefix plus the local estimate of everything AFTER it, or the
-    /// full local estimate when no anchor exists. THE single source for both
-    /// ctx% display and the auto-compaction threshold (contract 181
-    /// revision): two meterings for one number is the old dual-track drift
-    /// returning through the trigger side.
-    fn anchored_used_tokens(&self) -> u64 {
-        match self.usage_anchor {
-            Some((hit, miss, completion, covered_len)) => {
-                // The provider priced everything UP TO its report (the
-                // covered prefix, images included); everything AFTER it —
-                // sent or not: post-report tool rounds, compaction restore
-                // messages, the live prompt — estimates locally on top.
-                let store = self.messages.get();
-                let start = covered_len.min(store.len());
-                hit + miss
-                    + completion
-                    + crate::compaction::estimate_tokens_messages(&store[start..])
-            }
-            None => crate::compaction::estimate_tokens_messages(self.messages.get()),
-        }
     }
 
     /// The per-session cache usage recorder, fed from every provider usage
@@ -1098,29 +881,6 @@ impl AgentLoop {
         format!("turn-{}", self.turn_counter)
     }
 
-    /// Builds a caller-side parent-attributed [`Event`] envelope for a kind
-    /// the agent loop itself produced — the single constructor for the
-    /// post-turn / boundary / exit faces that assemble events outside
-    /// `run_turn` (review fix 187-F14). The `turn_id` comes from the loop's
-    /// own counter via [`Self::last_turn_id`], never from the tail of an
-    /// event vec or a session file: those tails can hold child-attributed
-    /// records whose `turn_id` is a `subagent_id`, so envelope attribution
-    /// must not ride them. `origin` is `None` by construction — this is a
-    /// parent-produced record, the same face as the 2253 boundary drain.
-    ///
-    /// `seq` is positional carry-along only (the envelope's in-memory face);
-    /// the session store renumbers at the write boundary.
-    #[must_use]
-    pub fn parent_envelope(&self, seq: u64, kind: EventKind) -> Event {
-        Event {
-            seq,
-            ts: session_clock().now(),
-            turn_id: self.last_turn_id(),
-            kind,
-            origin: None,
-        }
-    }
-
     /// Seeds the per-turn counter (used when resuming a session so the new
     /// turn keeps a turn id that does not collide with the stored ones).
     pub fn set_turn_counter(&mut self, counter: usize) {
@@ -1134,121 +894,6 @@ impl AgentLoop {
     /// (the `compact-*` id family lifecycle = create + resume seeding).
     pub fn set_compact_counter(&mut self, counter: usize) {
         self.compact_counter = counter;
-    }
-
-    /// Restores stored conversation messages during session resume.
-    ///
-    /// Unlike [`Self::inject`], messages are inserted verbatim (role, content
-    /// and optional tool parts), so a resumed session's wire prefix matches
-    /// the original byte-for-byte and the continuation turn can hit the
-    /// prompt cache (contract 036). The restored history is already-sent wire
-    /// prefix, so it is frozen immediately: the 005 immutability boundary must
-    /// hold after resume, or a resumed message could be mutated and break the
-    /// stable prefix (contract 044).
-    pub fn restore_messages(&mut self, messages: Vec<ChatMessage>) {
-        for message in messages {
-            self.messages.push(message);
-        }
-        self.messages.mark_sent();
-        self.publish_ctx_snapshot();
-    }
-
-    /// Builds the audit event recording that `text` entered the conversation,
-    /// tagged with the upcoming turn id so it groups with the turn's events.
-    /// `images` carries an upload's payloads verbatim (contract 181) — the
-    /// ONLY persistence face for an uploaded image, replayed on resume.
-    #[must_use]
-    pub fn user_prompt_event(&self, text: &str, images: Vec<UserImagePart>) -> Event {
-        Event {
-            seq: 0,
-            ts: self.clock.now(),
-            turn_id: self.next_turn_id(),
-            kind: EventKind::UserPrompt {
-                text: text.to_owned(),
-                images,
-            },
-            origin: None,
-        }
-    }
-
-    /// The single prompt-submission entry (contract 076): injects `text` and
-    /// returns the `UserPrompt` event that records it, tagged with the same
-    /// turn id the next `run_turn` produces. A persisting caller (run /
-    /// interactive) appends the returned event to its session store — the
-    /// loop never touches persistence (core does not depend on rollout).
-    /// `inject` keeps its raw semantics for non-persisting entries (rpc,
-    /// subagent); this method is the type-level single entry for prompt
-    /// submission, replacing the scattered inject+persist call-site
-    /// convention.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoopError::InvalidInject`] for empty or whitespace-only
-    /// payloads (same semantics as [`Self::inject`]).
-    pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
-        self.inject(text)?;
-        // Contract 163 review fix F6: only a REAL submission arms the
-        // `user_prompt_submit` hook face. `inject` / `inject_replay` /
-        // `steer` push user-role messages without touching this field, so
-        // a bang-shell replay or a steering instruction is never mistaken
-        // for the operator's prompt. Taken (consumed) at the next turn's
-        // prompt face.
-        self.pending_prompt_hook_text = Some(text.to_owned());
-        Ok(self.user_prompt_event(text, Vec::new()))
-    }
-
-    /// Submits a prompt carrying image parts (contract 181) — the image
-    /// upload entry (server/WebUI). The text and the images form ONE user
-    /// message with a parts face; an empty image list degenerates to
-    /// [`Self::submit_prompt`] exactly. A session whose provider does not
-    /// accept images is rejected up front — no image ever enters history.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoopError::InvalidInject`] for an empty text with no
-    /// images, or when the provider is text-only.
-    pub fn submit_prompt_with_images(
-        &mut self,
-        text: &str,
-        images: Vec<(String, String)>,
-    ) -> Result<Event, LoopError> {
-        if images.is_empty() {
-            return self.submit_prompt(text);
-        }
-        if !self.tool_context().accepts_images {
-            return Err(LoopError::InvalidInject(
-                "this model does not accept image inputs".to_owned(),
-            ));
-        }
-        if text.trim().is_empty() {
-            return Err(LoopError::InvalidInject("message is empty".to_owned()));
-        }
-        let mut parts = vec![shadow_provider::ContentPart::Text {
-            text: text.to_owned(),
-        }];
-        parts.extend(images.iter().map(|(media_type, data)| {
-            // Dimensions decode from the header when possible (contract 181
-            // revision): the ctx estimator prices uploaded images at the
-            // vision formula instead of the constant fallback.
-            let (width, height) = crate::tooling::image::probe_dimensions(data);
-            shadow_provider::ContentPart::Image {
-                media_type: media_type.clone(),
-                data: data.clone(),
-                width,
-                height,
-            }
-        }));
-        self.messages.push(ChatMessage::user_parts(parts));
-        self.publish_ctx_snapshot();
-        self.pending_prompt_hook_text = Some(text.to_owned());
-        let event_images = images
-            .into_iter()
-            .map(|(media_type, data_base64)| UserImagePart {
-                media_type,
-                data_base64,
-            })
-            .collect();
-        Ok(self.user_prompt_event(text, event_images))
     }
 
     /// Runs one full turn, returning the produced event stream.
@@ -9483,7 +9128,25 @@ mod tests {
         // emission site. The scan covers the production prefix (the tests
         // module and testutil sit behind `#[cfg(test)]` / `pub(crate)`).
         let source = include_str!("mod.rs");
-        let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let events_source = include_str!("events.rs");
+        let compaction_source = include_str!("compaction.rs");
+        let hooks_source = include_str!("hooks.rs");
+        // The C1 decomposition spread the faces across files; the single-site
+        // scan covers every face's production text.
+        let production = format!(
+            "{}{}{}{}",
+            &source[..source.find("#[cfg(test)]").unwrap_or(source.len())],
+            &events_source[..events_source
+                .find("#[cfg(test)]")
+                .unwrap_or(events_source.len())],
+            &compaction_source[..compaction_source
+                .find("#[cfg(test)]")
+                .unwrap_or(compaction_source.len())],
+            &hooks_source[..hooks_source
+                .find("#[cfg(test)]")
+                .unwrap_or(hooks_source.len())],
+        );
+        let production = production.as_str();
         let mut offenders: Vec<&str> = production
             .lines()
             .filter(|line| {
@@ -10784,7 +10447,7 @@ mod tests {
         // Contract 163 critical guard (P-03 mechanized): the emit_event
         // anchor itself dispatches hooks, and the Vec+broadcast structure
         // inside it is unchanged (the 149 single-emission contract).
-        let source = include_str!("mod.rs");
+        let source = include_str!("events.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let body = fn_body_at(production, "async fn emit_event(");
         assert!(
@@ -11776,7 +11439,7 @@ mod tests {
         // anchor clones the event kind ONLY when a hook runner is
         // installed — the unconfigured path is byte-identical to the
         // pre-hook 149 anchor.
-        let source = include_str!("mod.rs");
+        let source = include_str!("events.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let body = fn_body_at(production, "async fn emit_event(");
         let guard = "if self.hooks.is_some() {";
