@@ -468,17 +468,60 @@ struct ReconState {
 }
 
 impl ReconState {
-    /// Flushes the pending assistant segment (if any) as the next message.
+    /// Emits the pending assistant segment: either an `assistant_tool_calls`
+    /// message (announcement text plus the RESOLVED invocations) or a plain
+    /// assistant text message, matching how the loop pushed them. Calls the
+    /// session never resolved are dropped here — a dangling segment with text
+    /// keeps its text with the calls cleared, a content-less dangling segment
+    /// is dropped entirely (contract 064).
     fn flush_pending_assistant(&mut self) {
-        flush_assistant(
-            &mut self.messages,
-            &mut self.assistant_text,
-            &mut self.tool_calls,
-            &mut self.has_assistant,
-            &mut self.has_tools,
-            &mut self.reasoning,
-            &self.resolved,
-        );
+        if !self.has_assistant && !self.has_tools {
+            return;
+        }
+        let text = self
+            .has_assistant
+            .then(|| std::mem::take(&mut self.assistant_text));
+        let calls: Vec<shadow_provider::ToolCall> = std::mem::take(&mut self.tool_calls)
+            .into_iter()
+            .filter(|call| self.resolved.contains(&call.id))
+            .collect();
+        let reasoning = std::mem::take(&mut self.reasoning);
+        if !calls.is_empty() {
+            let mut message = shadow_provider::ChatMessage::assistant_tool_calls(text, calls);
+            // Mirror the live-loop attachment rule (contract 136/137): only a
+            // tool-call segment carries the replay field.
+            if !reasoning.is_empty() {
+                message.reasoning_content = Some(reasoning);
+            }
+            self.messages.push(message);
+        } else if let Some(text) = text {
+            self.messages
+                .push(shadow_provider::ChatMessage::text("assistant", text));
+        }
+        self.has_assistant = false;
+        self.has_tools = false;
+    }
+
+    /// Folds one `BashExec` event into the reconstruction buffers (contract
+    /// 141): the pending assistant segment flushes first (a user-role
+    /// insertion point), then the replay message — unless the run was `!!`,
+    /// whose output never enters the model context on any reconstruction
+    /// path.
+    fn bash_exec(
+        &mut self,
+        command: &str,
+        output: &str,
+        exit_code: Option<i32>,
+        excluded: bool,
+        timed_out: bool,
+    ) {
+        self.flush_pending_assistant();
+        if !excluded {
+            self.messages.push(shadow_provider::ChatMessage::text(
+                "user",
+                bash_exec_replay_text(command, output, exit_code, timed_out),
+            ));
+        }
     }
 }
 
@@ -593,20 +636,7 @@ pub(crate) fn reconstruct_messages(events: &[Event]) -> Vec<shadow_provider::Cha
                 exit_code,
                 excluded,
                 timed_out,
-            } => reconstruct_bash_exec(
-                &mut state.messages,
-                &mut state.assistant_text,
-                &mut state.tool_calls,
-                &mut state.has_assistant,
-                &mut state.has_tools,
-                &mut state.reasoning,
-                &state.resolved,
-                command,
-                output,
-                *exit_code,
-                *excluded,
-                *timed_out,
-            ),
+            } => state.bash_exec(command, output, *exit_code, *excluded, *timed_out),
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -746,45 +776,6 @@ fn push_tool_call(
     });
 }
 
-/// Folds one `BashExec` event into the reconstruction buffers (contract
-/// 141): the pending assistant segment flushes first (a user-role insertion
-/// point), then the replay message — unless the run was `!!`, whose output
-/// never enters the model context on any reconstruction path.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reconstruction buffers travel as one bundle; grouping them would hide the flush contract shared with the sibling helpers"
-)]
-fn reconstruct_bash_exec(
-    messages: &mut Vec<shadow_provider::ChatMessage>,
-    assistant_text: &mut String,
-    tool_calls: &mut Vec<shadow_provider::ToolCall>,
-    has_assistant: &mut bool,
-    has_tools: &mut bool,
-    reasoning: &mut String,
-    resolved: &std::collections::HashSet<String>,
-    command: &str,
-    output: &str,
-    exit_code: Option<i32>,
-    excluded: bool,
-    timed_out: bool,
-) {
-    flush_assistant(
-        messages,
-        assistant_text,
-        tool_calls,
-        has_assistant,
-        has_tools,
-        reasoning,
-        resolved,
-    );
-    if !excluded {
-        messages.push(shadow_provider::ChatMessage::text(
-            "user",
-            bash_exec_replay_text(command, output, exit_code, timed_out),
-        ));
-    }
-}
-
 /// The workspace guard suite's re-entry into the production reconstruction
 /// (contract 072): the invariant is checked against the real path, not a
 /// copy.
@@ -814,45 +805,6 @@ pub fn well_formed_tool_pairs(messages: &[shadow_provider::ChatMessage]) -> bool
         }
     }
     true
-}
-
-/// Emits one pending assistant segment: either an `assistant_tool_calls`
-/// message (announcement text plus the RESOLVED invocations) or a plain
-/// assistant text message, matching how the loop pushed them. Calls the
-/// session never resolved are dropped here — a dangling segment with text
-/// keeps its text with the calls cleared, a content-less dangling segment is
-/// dropped entirely (contract 064).
-fn flush_assistant(
-    messages: &mut Vec<shadow_provider::ChatMessage>,
-    assistant_text: &mut String,
-    tool_calls: &mut Vec<shadow_provider::ToolCall>,
-    has_assistant: &mut bool,
-    has_tools: &mut bool,
-    reasoning: &mut String,
-    resolved: &std::collections::HashSet<String>,
-) {
-    if !*has_assistant && !*has_tools {
-        return;
-    }
-    let text = (*has_assistant).then(|| std::mem::take(assistant_text));
-    let calls: Vec<shadow_provider::ToolCall> = std::mem::take(tool_calls)
-        .into_iter()
-        .filter(|call| resolved.contains(&call.id))
-        .collect();
-    let reasoning = std::mem::take(reasoning);
-    if !calls.is_empty() {
-        let mut message = shadow_provider::ChatMessage::assistant_tool_calls(text, calls);
-        // Mirror the live-loop attachment rule (contract 136/137): only a
-        // tool-call segment carries the replay field.
-        if !reasoning.is_empty() {
-            message.reasoning_content = Some(reasoning);
-        }
-        messages.push(message);
-    } else if let Some(text) = text {
-        messages.push(shadow_provider::ChatMessage::text("assistant", text));
-    }
-    *has_assistant = false;
-    *has_tools = false;
 }
 
 /// Parses the numeric suffix of a `turn-<n>` id.

@@ -176,44 +176,27 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
-    let (agent, restored, mode, recaller, tool_context, stripped_warnings, effort, mcp_background) =
-        match build_agent(
-            resume.as_deref(),
-            no_approve,
-            &mut session_id,
-            Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
-        )
-        .await
-        {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                err_out(format!("shadow: {e}"));
-                return ExitCode::from(2);
-            }
-        };
+    let assembled = match build_agent(
+        resume.as_deref(),
+        no_approve,
+        &mut session_id,
+        Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+    )
+    .await
+    {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
     match context.mode() {
-        Mode::Tui => {
-            run_tui(
-                context,
-                agent,
-                approval_gate,
-                notify_rx,
-                tool_context,
-                restored,
-                session_id,
-                &mode,
-                recaller,
-                stripped_warnings,
-                effort,
-                no_approve,
-                mcp_background,
-            )
-            .await
-        }
+        Mode::Tui => run_tui(context, approval_gate, notify_rx, session_id, assembled).await,
         Mode::Plain | Mode::Headless => {
             if !restored.is_empty() {
-                for event in &restored {
+                for event in restored {
                     out(serde_json::to_string(event).expect("event serializes"));
                 }
                 let resumed_id = session_id.as_deref().unwrap_or("");
@@ -228,6 +211,24 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The interactive session assembly result: everything `build_agent`
+/// resolved once for the TUI face, grouped so contracts add a field instead
+/// of another tuple slot.
+struct TuiAssembly {
+    agent: AgentLoop,
+    restored: Vec<shadow_protocol::Event>,
+    mode: String,
+    recaller: Option<shadow_core::memory::MemoryRecaller>,
+    tool_context: std::sync::Arc<shadow_core::ToolContext>,
+    stripped_warnings: Vec<String>,
+    effort: Option<shadow_provider::EffortLevel>,
+    mcp_background: crate::run::McpBackgroundWiring,
+    /// Carried through for the contract-182 display fold: the mode string
+    /// already encodes the flag (ask + flag => never), but `display_mode`
+    /// consumes the boolean face.
+    no_approve: bool,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -248,19 +249,7 @@ async fn build_agent(
     no_approve: bool,
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
-) -> Result<
-    (
-        AgentLoop,
-        Vec<shadow_protocol::Event>,
-        String,
-        Option<shadow_core::memory::MemoryRecaller>,
-        std::sync::Arc<shadow_core::ToolContext>,
-        Vec<String>,
-        Option<shadow_provider::EffortLevel>,
-        crate::run::McpBackgroundWiring,
-    ),
-    String,
-> {
+) -> Result<TuiAssembly, String> {
     // Contract 184 F5 (revision): the single shared precheck runs FIRST —
     // the precheck physically precedes `build_provider` in every entry mode,
     // so a misconfigured hook or a broken config file surfaces as the config
@@ -393,16 +382,17 @@ async fn build_agent(
             shadow_core::compaction::file_state_from_events(&loaded.events),
             summary_path.exists().then_some(summary_path),
         );
-        Ok((
+        Ok(TuiAssembly {
             agent,
-            loaded.events,
-            mode.to_owned(),
+            restored: loaded.events,
+            mode: mode.to_owned(),
             recaller,
-            context,
+            tool_context: context,
             stripped_warnings,
-            crate::run::resolve_effort(config.as_ref())?,
+            effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
-        ))
+            no_approve,
+        })
     } else {
         let store = crate::run::session_store();
         match store.create(&model) {
@@ -413,43 +403,43 @@ async fn build_agent(
                 ));
             }
         }
-        Ok((
+        Ok(TuiAssembly {
             agent,
-            Vec::new(),
-            mode.to_owned(),
+            restored: Vec::new(),
+            mode: mode.to_owned(),
             recaller,
-            context,
+            tool_context: context,
             stripped_warnings,
-            crate::run::resolve_effort(config.as_ref())?,
+            effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
-        ))
+            no_approve,
+        })
     }
 }
 
 /// The full-screen interactive loop.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "run_tui owns the session assembly result; splitting a facade struct would move state without reducing coupling"
-)]
 #[allow(
     clippy::too_many_lines,
     reason = "one session assembly: terminal setup, signal wiring, the loop call and the exit dream each belong here; the pieces share no contract with the rest of the file"
 )]
 async fn run_tui(
     context: TermContext,
-    mut agent: AgentLoop,
     approval_gate: Arc<DialogApprovalGate>,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    tool_context: std::sync::Arc<shadow_core::ToolContext>,
-    restored: Vec<shadow_protocol::Event>,
     session_id: Option<String>,
-    mode: &str,
-    recaller: Option<shadow_core::memory::MemoryRecaller>,
-    stripped_warnings: Vec<String>,
-    effort: Option<shadow_provider::EffortLevel>,
-    no_approve: bool,
-    mcp_background: crate::run::McpBackgroundWiring,
+    assembled: TuiAssembly,
 ) -> ExitCode {
+    let TuiAssembly {
+        mut agent,
+        restored,
+        mode,
+        recaller,
+        tool_context,
+        stripped_warnings,
+        effort,
+        mcp_background,
+        no_approve,
+    } = assembled;
     let branch = current_branch();
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
@@ -461,7 +451,7 @@ async fn run_tui(
     // config load that built the provider (review C5): a second
     // `load_config()` here was both duplicate I/O and a TOCTOU window, and
     // its `.ok()` would have masked contract-139's startup failure.
-    let mut runtime_mode = display_mode(mode, no_approve);
+    let mut runtime_mode = display_mode(&mode, no_approve);
     let mut runtime_effort = effort.map_or(
         shadow_tui::render::EffortLevel::Default,
         cli_effort_to_display,
@@ -554,7 +544,7 @@ async fn run_tui(
             hangup_tx,
             store,
             session_id,
-            mode,
+            mode: &mode,
             runtime_mode: &mut runtime_mode,
             runtime_effort: &mut runtime_effort,
             branch: &branch,
