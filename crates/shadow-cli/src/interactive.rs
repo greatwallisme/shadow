@@ -8898,10 +8898,26 @@ mod tests {
             "/../shadow-core/src/agent/mod.rs"
         ))
         .expect("agent source readable");
-        let agent_non_test = agent_src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(&agent_src);
+        // The C1 decomposition split the agent face across files: the guard
+        // scans the production text of every agent face file (needle follows
+        // the code — the compact_session drive site now lives in
+        // agent/compaction.rs).
+        let compaction_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../shadow-core/src/agent/compaction.rs"
+        ))
+        .expect("compaction face source readable");
+        let agent_non_test = format!(
+            "{}{}",
+            agent_src
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(&agent_src),
+            compaction_src
+                .split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&compaction_src)
+        );
         assert!(
             agent_non_test.contains("end_session_compact(false)"),
             "compact_session drives end_session_compact in production"

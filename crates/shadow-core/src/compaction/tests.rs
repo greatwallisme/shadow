@@ -711,8 +711,12 @@ fn test_resolved_window_single_source_guard() {
     // resolves from the provider capability table (config-overridable), and
     // `AgentLoop::new` plus the assembly-point `Compactor::truncating_with_window`
     // share that one resolved value.
+    // The agent face spans multiple files since the C1 decomposition: the
+    // window-single-source scan covers every agent face file.
     for (name, source) in [
         ("agent", include_str!("../agent/mod.rs")),
+        ("agent/compaction", include_str!("../agent/compaction.rs")),
+        ("agent/hooks", include_str!("../agent/hooks.rs")),
         ("compaction", include_str!("mod.rs")),
         ("context", include_str!("../context/mod.rs")),
     ] {
