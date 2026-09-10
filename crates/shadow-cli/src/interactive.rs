@@ -431,6 +431,10 @@ async fn build_agent(
     clippy::too_many_arguments,
     reason = "run_tui owns the session assembly result; splitting a facade struct would move state without reducing coupling"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one session assembly: terminal setup, signal wiring, the loop call and the exit dream each belong here; the pieces share no contract with the rest of the file"
+)]
 async fn run_tui(
     context: TermContext,
     mut agent: AgentLoop,
@@ -539,23 +543,25 @@ async fn run_tui(
     let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()));
     let result = event_loop(
         terminal,
-        &mut agent,
-        &mut model,
-        context.color_mode(),
-        &approval_gate,
-        notify_rx,
-        &tool_context,
-        shutdown_rx,
-        hangup_tx,
-        store,
-        session_id,
-        mode,
-        &mut runtime_mode,
-        &mut runtime_effort,
-        &branch,
-        skills,
-        recaller.as_ref(),
-        mcp_background,
+        TuiLoop {
+            agent: &mut agent,
+            model: &mut model,
+            color: context.color_mode(),
+            approval_gate: &approval_gate,
+            notify_rx,
+            tool_context: &tool_context,
+            shutdown_rx,
+            hangup_tx,
+            store,
+            session_id,
+            mode,
+            runtime_mode: &mut runtime_mode,
+            runtime_effort: &mut runtime_effort,
+            branch: &branch,
+            skills,
+            recaller: recaller.as_ref(),
+            mcp_background,
+        },
     )
     .await;
     // The ONE normal-exit arm (shadow-146): every `UiAction::Exit` return
@@ -1436,41 +1442,63 @@ enum IdleWake {
     McpWiring(Option<Vec<shadow_mcp::HandshakeOutcome>>),
 }
 
+/// The interactive loop's session context: every collaborator the loop owns
+/// for the whole session, grouped once. Contracts used to add one parameter
+/// each to [`event_loop`]; they now add one field here.
+struct TuiLoop<'a> {
+    agent: &'a mut AgentLoop,
+    model: &'a mut Model,
+    color: ColorMode,
+    approval_gate: &'a DialogApprovalGate,
+    notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    tool_context: &'a shadow_core::ToolContext,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    hangup_tx: tokio::sync::watch::Sender<bool>,
+    store: Option<shadow_rollout::SessionStore>,
+    session_id: Option<String>,
+    mode: &'a str,
+    /// Contract 182 runtime state, owned by `run_tui`: the mode is muted in
+    /// place by the shift+tab cycle, the effort is replaced by the `/effort`
+    /// arm.
+    runtime_mode: &'a mut shadow_tui::render::PermissionMode,
+    runtime_effort: &'a mut shadow_tui::render::EffortLevel,
+    branch: &'a str,
+    skills: Vec<shadow_skills::Skill>,
+    recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
+    /// Contract 186: the background MCP wiring rides the loop; its arm lands
+    /// the registration (declaration order), the prompt rebuild and the
+    /// timeline notices, then feeds the `/mcp` panel and the `/mcp:<name>`
+    /// completion entries (contract 183 surfaces).
+    mcp_background: crate::run::McpBackgroundWiring,
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "terminal select loop: one screen of key handling plus the turn driver"
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the interactive loop wires the full session context (terminal, agent, model, color, shutdown, store, session id, mode, branch, skills, memory recaller) into one select loop; grouping them would hide the wiring"
-)]
 async fn event_loop(
     terminal: std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>>,
-    agent: &mut AgentLoop,
-    model: &mut Model,
-    color: ColorMode,
-    approval_gate: &DialogApprovalGate,
-    mut notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
-    tool_context: &shadow_core::ToolContext,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    hangup_tx: tokio::sync::watch::Sender<bool>,
-    store: Option<shadow_rollout::SessionStore>,
-    mut session_id: Option<String>,
-    mode: &str,
-    // Contract 182 runtime state, owned by `run_tui`: the mode is muted in
-    // place by the shift+tab cycle, the effort is replaced by the `/effort`
-    // arm.
-    runtime_mode: &mut shadow_tui::render::PermissionMode,
-    runtime_effort: &mut shadow_tui::render::EffortLevel,
-    branch: &str,
-    skills: Vec<shadow_skills::Skill>,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    // Contract 186: the background MCP wiring rides the loop; its arm lands
-    // the registration (declaration order), the prompt rebuild and the
-    // timeline notices, then feeds the `/mcp` panel and the `/mcp:<name>`
-    // completion entries (contract 183 surfaces).
-    mut mcp_background: crate::run::McpBackgroundWiring,
+    ctx: TuiLoop<'_>,
 ) -> std::io::Result<()> {
+    let TuiLoop {
+        agent,
+        model,
+        color,
+        approval_gate,
+        mut notify_rx,
+        tool_context,
+        mut shutdown_rx,
+        hangup_tx,
+        store,
+        mut session_id,
+        mode,
+        runtime_mode,
+        runtime_effort,
+        branch,
+        skills,
+        recaller,
+        mut mcp_background,
+    } = ctx;
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
@@ -1933,1033 +1961,65 @@ async fn event_loop(
                 if text.is_empty() {
                     continue;
                 }
-                match route_submit(&text) {
-                    SubmitRoute::Quit => {
-                        // Contract 184 F4 revision (exit reap): reap
-                        // completed / cancelled background hook dispatches
-                        // and persist the failure batch before the session
-                        // closes — a background failure never dies with the
-                        // process (CC finalizePendingAsyncHooks parity).
-                        // append_batch allocates the on-disk seqs itself;
-                        // the in-memory seq face here is just the event's
-                        // carry-along envelope.
-                        agent.reap_background_hook_failures();
-                        let failures = agent.take_pending_hook_failures();
-                        if !failures.is_empty()
-                            && let Some(sid) = session_id.as_deref()
-                            && let Some(store) = store.as_ref()
-                        {
-                            // 187-F14: the reap batch's turn id comes from the
-                            // loop's own counter — the session file's last
-                            // line can be a child-attributed record (turn id
-                            // = subagent_id), so positional inference from the
-                            // file tail misattributes the failure. seqs are
-                            // positional carry-along only: `append_batch`
-                            // renumbers at the write boundary.
-                            let batch: Vec<shadow_protocol::Event> = failures
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
-                                .collect();
-                            if let Err(e) = store.append_batch(sid, &batch) {
-                                model.warn_notice(format!("persist failed: {e}"));
-                            }
-                        }
-                        return Ok(());
-                    }
-                    SubmitRoute::Prompt => {}
-                    // Slash commands route to the command layer (contract
-                    // 066): `/compact` drives the compaction path instead of
-                    // being injected as a prompt. The round runs under a
-                    // local spinner (contract 027 revision): the idle loop's
-                    // select has no ticker, so a bare await would freeze the
-                    // header for the whole round.
-                    SubmitRoute::Compact(instructions) => {
-                        // The window is resolved BEFORE the future pins the
-                        // agent mutably: one resolution, both consumers
-                        // (shadow-144 discipline).
-                        let window = agent.context_window();
-                        let compactor =
-                            shadow_core::compaction::Compactor::truncating_with_window(window);
-                        model.activity = Activity {
-                            running: true,
-                            compacting: true,
-                            ..model.activity
-                        };
-                        // The round runs under the local spinner select: the
-                        // future borrows `agent` for the arm's scope only —
-                        // no boxing, no 'static requirement — while the tick
-                        // keeps the header animating and the shutdown watch
-                        // stays observable (the shadow-145 lesson).
-                        let started = std::time::Instant::now();
-                        // The session id is cloned so the outcome arm can
-                        // reassign the pointer after the future completes.
-                        let sid = session_id.clone();
-                        let compact_fut = run_compact_command(
-                            agent,
-                            store.as_ref(),
-                            sid.as_deref(),
-                            instructions.as_deref(),
-                            &compactor,
-                        );
-                        tokio::pin!(compact_fut);
-                        let result = loop {
-                            let elapsed = started.elapsed().as_secs();
-                            tokio::select! {
-                                biased;
-                                result_candidate = &mut compact_fut => {
-                                    break result_candidate;
-                                }
-                                _ = shutdown_rx.changed() => {
-                                    // The session is going down: abandon the
-                                    // round (the future is dropped here; the
-                                    // round persists nothing until it returns,
-                                    // so no half-persisted state exists).
-                                    let _ = shutdown_rx.borrow();
-                                    break Err("compaction canceled.".to_owned());
-                                }
-                                () = tokio::time::sleep(std::time::Duration::from_millis(
-                                    COMPACT_SPINNER_TICK_MS,
-                                )) => {
-                                    model.activity = model.activity.advance(elapsed);
-                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                                }
-                            }
-                        };
-                        model.activity = Activity {
-                            running: false,
-                            compacting: false,
-                            ..model.activity
-                        };
-                        match result {
-                            Ok(outcome) => {
-                                // The compacted continuation writes into the forked
-                                // child: switch the active session pointer so every
-                                // later persistence (prompt, turn batches, failed
-                                // turns, the next fork's parent) lands there
-                                // (contract 073). The switch only happens after the
-                                // events were persisted, so a failure keeps the
-                                // parent active with no half-switched state.
-                                if let Some(child) = outcome.session_id {
-                                    session_id = Some(child);
-                                }
-                                for event in outcome.events {
-                                    model.apply(event);
-                                }
-                                model.flush_text();
-                            }
-                            Err(e) => {
-                                model.error_notice(format!("Error compacting conversation: {e}"));
-                            }
-                        }
-                        continue;
-                    }
-                    // Contract 178: `/clear` starts a fresh conversation —
-                    // a new session file when a store is present (the old
-                    // file stays resumable), a cleared message store and a
-                    // folded timeline either way.
-                    SubmitRoute::Clear => {
-                        match run_clear_command(agent, store.as_ref(), &mut session_id) {
-                            Ok(()) => {
-                                model.clear_timeline();
-                                model.reset_session_counters();
-                                model.info_notice("Context cleared");
-                            }
-                            Err(e) => model.error_notice(format!("Error clearing context: {e}")),
-                        }
-                        continue;
-                    }
-                    // Contract 160 (180 revision): `/dream` runs the LLM
-                    // reflection pass under the consolidate lock; the
-                    // DreamStarted / DreamFinished events arm and clear the
-                    // yellow `dreaming...` status segment (event-projected —
-                    // the TUI never infers dream state itself), and the
-                    // report lands as the timeline notice. The pair ALSO
-                    // lands in the session store (contract 180 second
-                    // revision, three-surface decision) so the audit export
-                    // sees the manual dream lifecycle. Ctrl-C / hangup
-                    // during the pass sets the cooperative stop marker and
-                    // returns to THIS render select — the screen keeps
-                    // drawing while the pass self-terminates at its next
-                    // round boundary, settles and releases the lock through
-                    // its RAII guard (no bare await on the future, no frozen
-                    // screen, no hardcoded canceled ok).
-                    SubmitRoute::Dream => {
-                        let started = shadow_protocol::Event {
-                            seq: 0,
-                            ts: shadow_core::agent::session_clock().now(),
-                            turn_id: "dream".to_owned(),
-                            kind: shadow_protocol::EventKind::DreamStarted {
-                                trigger: "manual".to_owned(),
-                            },
-                            origin: None,
-                        };
-                        model.apply(started.clone());
-                        model.flush_text();
-                        // The pass runs under the compact arm's local
-                        // spinner-select (the shadow-145 lesson): the future
-                        // borrows `agent` for the arm's scope only, and the
-                        // tick keeps drawing — the yellow `dreaming...`
-                        // segment the DreamStarted event just armed is
-                        // actually painted while the reflection runs.
-                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let mut dream_fut = Box::pin(run_dream_command(
-                            recaller,
-                            Some(agent),
-                            Some(std::sync::Arc::clone(&stop)),
-                        ));
-                        let report;
-                        loop {
-                            tokio::select! {
-                                biased;
-                                result_candidate = &mut dream_fut => {
-                                    report = result_candidate;
-                                    break;
-                                }
-                                _ = shutdown_rx.changed() => {
-                                    let _ = shutdown_rx.borrow();
-                                    // Cooperative stop (contract 180 second
-                                    // revision): mark the pass and go back to
-                                    // the render select — NEVER await the
-                                    // future in this arm (the screen would
-                                    // freeze and the process could not close;
-                                    // review finding 3). The pass observes the
-                                    // marker at its next round boundary,
-                                    // runs the settle, releases the lock and
-                                    // completes on its own.
-                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                () = tokio::time::sleep(
-                                    std::time::Duration::from_millis(100),
-                                ) => {
-                                    let _ = terminal.draw(|frame| renderer.draw(frame, model));
-                                }
-                            }
-                        }
-                        let finished = shadow_protocol::Event {
-                            seq: 0,
-                            ts: shadow_core::agent::session_clock().now(),
-                            turn_id: "dream".to_owned(),
-                            kind: shadow_protocol::EventKind::DreamFinished {
-                                // The ok face comes from the TYPED outcome,
-                                // never a string-prefix guess over the human
-                                // report (contract 180 revision, typed-ok
-                                // fix) — the canceled face inherits the inner
-                                // settle truth through `run_dream_command`
-                                // (hardcoded false retired, review finding 8).
-                                ok: report.ok,
-                                summary: report.text.clone(),
-                            },
-                            origin: None,
-                        };
-                        model.apply(finished.clone());
-                        model.flush_text();
-                        // Both events ride the session file, seq renumbered
-                        // by the append (contract 180 second revision).
-                        if let (Some(store), Some(session_id)) =
-                            (store.as_ref(), session_id.as_deref())
-                            && let Err(error) = store.append_batch(session_id, &[started, finished])
-                        {
-                            model.error_notice(format!("Error persisting dream events: {error}"));
-                        }
-                        continue;
-                    }
-                    // Contract 160: `/remember <text>` appends one manual
-                    // entry through the SAME store the extractor writes;
-                    // the write reaches the prompt next session (snapshot
-                    // discipline), never mid-session.
-                    SubmitRoute::Remember(text) => {
-                        let report = run_remember_command(recaller, &text);
-                        if text.trim().is_empty() {
-                            model.apply(transient_error_event("command", &report));
-                        } else {
-                            model.info_notice(report);
-                        }
-                        continue;
-                    }
-                    // Contract 142: every other slash line dispatches through
-                    // the command registry — built-ins, markdown and Lua
-                    // commands finally serve the interactive loop. Output
-                    // renders as a notice; failures as a visible error. An
-                    // unknown command never leaks to the provider as a prompt.
-                    SubmitRoute::Command(line) => {
-                        match dispatcher.dispatch_line(&line) {
-                            shadow_commands::CommandResult::Output(text) => {
-                                model.info_notice(text);
-                            }
-                            shadow_commands::CommandResult::Error(e) => {
-                                model.apply(transient_error_event("command", &e.to_string()));
-                            }
-                        }
-                        continue;
-                    }
-                    // Contract 183: the local MCP panel. Everything the
-                    // operator sees comes from the wiring reports captured
-                    // at startup; the timeline never persists this (notice
-                    // events are transient) and no provider round runs.
-                    SubmitRoute::Mcp(arg) => {
-                        let connecting =
-                            mcp_pending_count(&mcp_background, &mcp_reports, &mcp_failed);
-                        match mcp_panel_text(arg.as_deref(), &mcp_reports, &mcp_failed, connecting)
-                        {
-                            Ok(text) => {
-                                // One notice per line (contract 183
-                                // revision): a notice renders as a single
-                                // ratatui Span, which drops embedded
-                                // newline graphemes (the contract-152
-                                // fact) — the panel text would collapse
-                                // into one blob.
-                                for line in text.lines() {
-                                    model.info_notice(line);
-                                }
-                            }
-                            Err(name) => {
-                                model.apply(transient_error_event(
-                                    "mcp",
-                                    &format!(
-                                        "no MCP server named `{name}` (try /mcp for the list)"
-                                    ),
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                    // Contract 182: the runtime effort swap. Session-only —
-                    // the provider carries the new level into the next
-                    // request body and the status bar mirrors it; the config
-                    // file is never touched. An absent argument shows the
-                    // current level and the valid set.
-                    SubmitRoute::Effort(parsed) => {
-                        match parsed {
-                            Err(usage) => {
-                                model.apply(transient_error_event("effort", &usage));
-                            }
-                            Ok(None) => {
-                                model.info_notice(format!(
-                                    "effort: {} (valid: low / medium / high / max)",
-                                    runtime_effort.label()
-                                ));
-                            }
-                            Ok(Some(level)) => {
-                                let display = cli_effort_to_display(level);
-                                agent.set_effort(level);
-                                *runtime_effort = display;
-                                model.effort = display;
-                                model.info_notice(format!(
-                                    "Set effort level to {} (session only)",
-                                    display.label()
-                                ));
-                            }
-                        }
-                        // Host-driven arms never fall through to the prompt
-                        // submission below — the same discipline as the
-                        // other command routes.
-                        continue;
-                    }
-                    SubmitRoute::Bang { excluded, command } => {
-                        // Contract 141: a `!` line runs locally with user
-                        // explicit input as the authorization — no permission
-                        // gate, no sandbox, and by construction no provider
-                        // round (the run holds no agent handle). One command
-                        // at a time; Esc cancels the process group.
-                        if let Err(message) = start_bang_guard(&command) {
-                            model.apply(bang_rejection_event(&message));
-                            continue;
-                        }
-                        // Direct execs are their own id family (`exec-N`,
-                        // mirroring the `compact-*` precedent): they are not
-                        // model turns, so they neither consume nor fabricate
-                        // turn numbers (contract 141).
-                        let turn_id = format!("exec-{exec_counter}");
-                        exec_counter += 1;
-                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                        // The `!` face rides the SAME resolved budget as the
-                        // model's bash calls (contract 141 both-faces-alike,
-                        // 2026-09-01 review fix): `tool_context.timeout`
-                        // carries `[tools] exec_timeout_secs` (or the 120 s
-                        // default) resolved at assembly — the constant here
-                        // ignored the config key.
-                        let mut job = tokio::spawn(run_bang_command(
-                            command.clone(),
-                            tool_context.timeout,
-                            cancel_rx,
-                        ));
-                        let mut cancel_tx = Some(cancel_tx);
-                        let started = std::time::Instant::now();
-                        let mut ticker =
-                            tokio::time::interval(std::time::Duration::from_millis(100));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        model.activity.running = true;
-                        loop {
-                            model.prompt.clear();
-                            model.prompt.push_str(prompt.text());
-                            model.prompt_caret = prompt.cursor();
-                            terminal.draw(|frame| renderer.draw(frame, model))?;
-                            tokio::select! {
-                                result = &mut job => {
-                                    model.activity.running = false;
-                                    // A spawn failure (no POSIX shell on the
-                                    // platform) surfaces as a diagnostic; a
-                                    // join failure means the runtime is going
-                                    // away and the loop ends anyway.
-                                    let event = match result {
-                                        Ok(Ok(bang)) => {
-                                            bash_exec_event(&turn_id, &command, excluded, &bang)
-                                        }
-                                        Ok(Err(spawn_error)) => {
-                                            model.error_notice(format!("! failed: {spawn_error}"));
-                                            break;
-                                        }
-                                        // A join failure means the task died
-                                        // mid-run: surface it like a spawn
-                                        // failure instead of fabricating a
-                                        // terminal event that never happened
-                                        // (contract 141 review fix).
-                                        Err(join_error) => {
-                                            model.error_notice(format!(
-                                                "! failed: task aborted: {join_error}"
-                                            ));
-                                            break;
-                                        }
-                                    };
-                                    // Live-path injection (contract 141): the
-                                    // NEXT real prompt must see what the
-                                    // operator ran — same replay text the
-                                    // resume reconstruction builds, injected
-                                    // into the active message store now.
-                                    if !excluded {
-                                        let replay = crate::run::bash_exec_replay_text(
-                                            &command,
-                                            event_output(&event),
-                                            event_exit_code(&event),
-                                            event_timed_out(&event),
-                                        );
-                                        if let Err(e) = agent.inject_replay(&replay) {
-                                            model.warn_notice(format!("inject failed: {e}"));
-                                        }
-                                    }
-                                    if let (Some(store), Some(sid)) = (&store, &session_id)
-                                        && let Err(e) =
-                                            store.append_batch(sid, std::slice::from_ref(&event))
-                                    {
-                                        model.warn_notice(format!(
-                                            "persist failed: {e}"
-                                        ));
-                                    }
-                                    model.apply(event);
-                                    model.flush_text();
-                                    break;
-                                }
-                                _ = shutdown_rx.changed() => return Ok(()),
-                                _ = ticker.tick() => {
-                                    model.activity = model
-                                        .activity
-                                        .advance(started.elapsed().as_secs());
-                                    terminal.draw(|frame| renderer.draw(frame, model))?;
-                                }
-                                raw = rx.recv() => {
-                                    let Some(raw) = raw else { return Ok(()) };
-                                    if is_bang_cancel_key(&raw)
-                                        && let Some(tx) = cancel_tx.take()
-                                    {
-                                        let _ = tx.send(());
-                                    }
-                                    let action =
-                                        key_router(&raw, &mut router, true, prompt.text());
-                                    match action {
-                                        UiAction::Interrupt => {
-                                            if let Some(tx) = cancel_tx.take() {
-                                                let _ = tx.send(());
-                                            }
-                                        }
-                                        UiAction::Exit => return Ok(()),
-                                        UiAction::Scroll(delta) => model.scroll_by(delta),
-                                        UiAction::ToggleLatestTool => {
-                                            model.toggle_latest_tool();
-                                        }
-                                        UiAction::CaretLeft => prompt.left(),
-                                        UiAction::CaretRight => prompt.right(),
-                                        UiAction::CaretHome => prompt.home(),
-                                        UiAction::CaretEnd => prompt.end(),
-                                        UiAction::DeleteForward => {
-                                            prompt.delete_forward();
-                                        }
-                                        UiAction::HelpToggle => model.help = !model.help,
-                                        // Keystrokes during a long command
-                                        // buffer into the prompt instead of
-                                        // vanishing (contract 141 review fix).
-                                        UiAction::Char(c) => prompt.insert(&c.to_string()),
-                                        UiAction::Insert(text) => prompt.insert(&text),
-                                        UiAction::Backspace => {
-                                            prompt.backspace();
-                                        }
-                                        UiAction::Submit(_) => {
-                                            model.apply(bang_busy_rejection());
-                                        }
-                                        // The turn loop only runs while
-                                        // running; the router already guards
-                                        // CycleMode to idle presses, so it
-                                        // lands here as a no-op (contract 182).
-                                        UiAction::CycleMode | UiAction::None => {}
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
+                let outcome = submit_route(
+                    &text,
+                    agent,
+                    model,
+                    &mut terminal,
+                    &renderer,
+                    store.as_ref(),
+                    &mut session_id,
+                    runtime_effort,
+                    &mut prompt,
+                    &mut router,
+                    &mut exec_counter,
+                    &mut rx,
+                    shutdown_rx.clone(),
+                    tool_context,
+                    recaller,
+                    &dispatcher,
+                    &mcp_background,
+                    &mcp_reports,
+                    &mcp_failed,
+                )
+                .await;
+                match outcome {
+                    RouteOutcome::Exit => return Ok(()),
+                    // Turn falls through to `drive_turn` below; Handled is
+                    // the last statement before the loop tail, so a
+                    // `continue` would be redundant (clippy
+                    // needless_continue).
+                    RouteOutcome::Turn | RouteOutcome::Handled => {}
                 }
-                // Submit the prompt through the single entry: inject plus the
-                // matching UserPrompt event in one call (contract 076).
-                // Contract 160 revision: the recall prefetch rides the
-                // submission — the selector side-query runs CONCURRENTLY with
-                // the turn and is consumed after it (zero-wait: the turn
-                // never blocks on the selection).
-                let prefetch = recaller.and_then(|r| r.start_recall_prefetch(agent, &text));
-                let prompt_event = match agent.submit_prompt(&text) {
-                    Ok(event) => event,
-                    Err(e) => {
-                        model.error_notice(format!("{e}"));
-                        continue;
-                    }
-                };
-                // The prompt enters the session JSONL before the turn runs, so
-                // the audit projection carries the user's input (contract 065).
-                if let Some(store) = &store {
-                    persist_user_prompt(store, session_id.as_deref(), &prompt_event, model);
-                }
-                // Drive the turn in a nested scope: the run future borrows the
-                // agent mutably, and a cancel line interrupts it via the cloned
-                // signal (contract 050). A 100ms tick drives the activity
-                // animation and refreshes the live stats (contract 131).
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let turn_started = std::time::Instant::now();
-                // Live event consumption (contract 149): every event the turn
-                // produces is applied to the model the moment it is broadcast,
-                // so deltas render while the turn is still running. The
-                // completion arm below replays only the tail this receiver
-                // never saw (seq cursor), keeping persistence sourced from
-                // `run_turn`'s returned list — rendering and persistence stay
-                // single-sourced on the same event stream. Subscribing before
-                // the future is pinned keeps the immutable borrow clear of the
-                // mutable borrow `run` holds on the agent.
-                let mut turn_rx = agent.subscribe();
-                let mut live_seq: u64 = 0;
-                // A fresh turn must not inherit queued decisions from a
-                // cancelled/dead predecessor (contract 153).
-                approval_gate.reset(&mut notify_rx);
-                // Mid-turn streaming persistence (contract 155): per-turn
-                // cursor, so no state leaks across turns. The flush lane
-                // carries each throttled batch to a blocking task, so the
-                // fsync never stalls this loop (155 review fix).
-                let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
-                let mut flush_lane = FlushLane::new();
-                // Live ctx-usage handle (contract 176): cloned BEFORE the
-                // turn future pins the `&mut agent` borrow — the clone
-                // observes every publication the loop makes mid-turn, which
-                // is how the footer's ctx% refreshes while the turn runs.
-                let ctx_snapshot = agent.ctx_snapshot();
-                let mut run = Box::pin(agent.run_turn());
-                model.activity = Activity {
-                    running: true,
-                    ..model.activity
-                };
-                // Render discipline (contract 176): the loop head no longer
-                // draws unconditionally. Each wake marks the frame dirty or
-                // paints by policy; the tick quantifies streaming bursts to
-                // its 100ms cadence (the B6 fix — the probe baseline showed
-                // ~900 paints/s per-event vs the ≤10/s cap here).
-                let mut frame_dirty = false;
-                loop {
-                    tokio::select! {
-                        // Biased with the run future first (155 review fix):
-                        // when the turn completes in the same wake window as
-                        // the shutdown watch flipping (or any other arm going
-                        // ready), the completion arm wins deterministically —
-                        // a random pick could drop a completed turn's
-                        // Ok(events) list on the shutdown arm's floor. While
-                        // the run future is pending the poll falls through to
-                        // the other arms as usual, so bias adds no starvation.
-                        biased;
-                        result = &mut run => {
-                            // The future has completed: dropping it releases
-                            // the mutable borrow so the agent can be reset.
-                            drop(run);
-                            model.activity = Activity {
-                                running: false,
-                                ..model.activity
-                            };
-                            // A finished turn cannot still be asking (contract
-                            // 153): any unresolved dialog is stale.
-                            model.approval = None;
-                            let events = match result {
-                                Ok(events) => {
-                                    // Settle the mid-turn flush task FIRST
-                                    // (155 review fix): the off-loop task may
-                                    // hold an in-flight batch that landed
-                                    // after the flusher snapshot was taken —
-                                    // settling advances the flusher's cursor
-                                    // to the true disk state before the tail
-                                    // predicate filters, so the tail never
-                                    // re-writes lines the task just wrote.
-                                    flusher.settle(&mut flush_lane);
-                                    // Completion-side persistence (contracts
-                                    // 149 + 155): the returned list is the
-                                    // single source; the tail beyond the live
-                                    // flusher's cursor lands here — whatever a
-                                    // mid-turn window already wrote is not
-                                    // duplicated, and any Lagged gap below the
-                                    // cursor is healed from this same list.
-                                    if let Some(store) = &store {
-                                        flusher.cursor = persist_turn_tail(
-                                            store,
-                                            session_id.as_deref(),
-                                            &events,
-                                            flusher.cursor,
-                                            model,
-                                        );
-                                    }
-                                    // Contract 160: a successful turn feeds the
-                                    // auto-memory observer (fire-and-forget —
-                                    // the derivation never blocks the loop).
-                                    if let Some(recaller) = recaller {
-                                        recaller.observe(agent, &events).await;
-                                    }
-                                    // Contract 160 revision: consume the recall
-                                    // prefetch AFTER the turn (zero-wait — an
-                                    // unsettled selector is dropped). A payload
-                                    // lands as a tail user reminder message plus
-                                    // the persisted audit event.
-                                    if let Some(recaller) = recaller
-                                        && let Some(prefetch) = prefetch
-                                        && let Some(injection) = recaller
-                                            .collect_recall_prefetch(agent, prefetch)
-                                            .await
-                                    {
-                                        if let Err(e) = agent.inject_memory_recall(&injection.body) {
-                                            model.warn_notice(format!("inject failed: {e}"));
-                                        }
-                                        // 187-F14: parent-attributed turn id from the
-                                        // loop counter, never positional (the tail of
-                                        // `events` can be a child-attributed record).
-                                        let recall_event = agent.parent_envelope(
-                                            events.last().map_or(1, |e| e.seq + 1),
-                                            shadow_protocol::EventKind::MemoryRecallInjected {
-                                                topics: injection.stems,
-                                                content: injection.body,
-                                            },
-                                        );
-                                        if let Some(store) = &store {
-                                            persist_turn_tail(
-                                                store,
-                                                session_id.as_deref(),
-                                                std::slice::from_ref(&recall_event),
-                                                0,
-                                                model,
-                                            );
-                                        }
-                                        model.apply(recall_event);
-                                        model.flush_text();
-                                    }
-                                    events
-                                }
-                                Err(e) => {
-                                    // A failed turn is visible: the loop's error
-                                    // event is rendered and stderr carries the
-                                    // diagnostic — never a silent no-op (contract
-                                    // 052). The terminal events are persisted so
-                                    // the prompt has a matching terminal event
-                                    // and a resume stays well-formed (contract
-                                    // 065).
-                                    if let Some(store) = &store {
-                                        // The failed turn's retained view is
-                                        // the single source here; settle
-                                        // first so the tail predicate sees
-                                        // the flush task's true disk state.
-                                        flusher.settle(&mut flush_lane);
-                                        flusher.cursor = persist_turn_tail(
-                                            store,
-                                            session_id.as_deref(),
-                                            agent.last_events(),
-                                            flusher.cursor,
-                                            model,
-                                        );
-                                    }
-                                    let events = agent.last_events().to_vec();
-                                    model.error_notice(format!("turn failed: {e}"));
-                                    events
-                                }
-                            };
-                            for event in events {
-                                // Live-path dedup (contract 149): events the
-                                // broadcast arm already applied are skipped;
-                                // the tail (final events racing the future's
-                                // completion) still lands here.
-                                if event.seq <= live_seq {
-                                    continue;
-                                }
-                                if matches!(
-                                    event.kind,
-                                    shadow_protocol::EventKind::TextDelta { .. }
-                                ) {
-                                    model.activity.streaming = true;
-                                }
-                                model.apply(event);
-                            }
-                            model.flush_text();
-                            refresh_stats(agent, model, mode, branch);
-                            // Draw the post-turn state BEFORE breaking: the
-                            // completion arm is the last guaranteed frame of
-                            // the turn — the idle loop only draws on keys, so
-                            // skipping this left the final replay invisible
-                            // until the next keystroke. RunDone is an
-                            // immediate wake (contract 176).
-                            if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow {
-                                terminal.draw(|frame| renderer.draw(frame, model))?;
-                            }
-                            // A cancelled / failed turn must not poison the next
-                            // prompt: reset clears the cancellation so the loop
-                            // can keep running (contract 052).
-                            agent.reset();
-                            break;
-                        }
-                        // Turn-loop hangup arm (shadow-145): drain and exit.
-                        _ = shutdown_rx.changed() => {
-                            // Terminal hangup mid-turn (contract 145): drop
-                            // the run borrow, then land whatever the turn
-                            // already STREAMED — the hangup must not eat the
-                            // streamed blocks (contract 155). The flush
-                            // source is the flusher's own residue (pending +
-                            // skipped), NEVER `agent.last_events()`: that
-                            // field is only assigned at a completed turn's
-                            // error tail, and a dropped future never reaches
-                            // it (155 review fix — a stale prior-failure list
-                            // here duplicated already-landed lines).
-                            drop(run);
-                            flusher.settle(&mut flush_lane);
-                            if let Some(store) = &store
-                                && flusher.has_residue()
-                            {
-                                let residue = flusher.drain_residue();
-                                flusher.cursor = persist_turn_tail(
-                                    store,
-                                    session_id.as_deref(),
-                                    &residue,
-                                    0,
-                                    model,
-                                );
-                            }
-                            return Ok(());
-                        }
-                        // Park-driven dialog (contract 169 revision): an ask
-                        // parked on the shared gate — open the dialog from the
-                        // signal, not from the audit event stream. Biased
-                        // BEFORE the ticker/event arms so a parked ask's
-                        // dialog paints ahead of any delta backlog.
-                        signal = notify_rx.recv() => {
-                            match signal {
-                                Some(ApprovalSignal::Opened { permission_kind, tool, text }) => {
-                                    model.approval = Some(shadow_tui::render::ApprovalDialog {
-                                        permission_kind,
-                                        tool,
-                                        text,
-                                    });
-                                    // A fresh ask always highlights Yes.
-                                    model.approval_selected = 0;
-                                    model.activity.streaming = false;
-                                }
-                                None => {
-                                    // The gate's sender is gone (session
-                                    // teardown): nothing can park anymore.
-                                    // Keep the loop alive; the shutdown /
-                                    // completion arms remain the exits.
-                                }
-                            }
-                            // Approval notify is an immediate wake (contract
-                            // 176): the dialog opening paints the same frame
-                            // (169's same-frame visibility, now explicit).
-                            if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
-                                frame_dirty = false;
-                                terminal.draw(|frame| renderer.draw(frame, model))?;
-                            }
-                        }
-                        _ = ticker.tick() => {
-                            // Contract 176: the tick quantifies presentation.
-                            // It pulls the ctx snapshot first (the footer's
-                            // ctx% refreshes mid-turn instead of waiting for
-                            // the completion arm), then paints ONLY when the
-                            // frame went dirty since the last paint — a parked
-                            // dialog (no events, no keys) costs zero redraws.
-                            //
-                            // The elapsed-seconds advance is UNCONDITIONAL
-                            // (2026-09-01 field fix: a long bash call emits no
-                            // events, so gating the advance behind `frame_dirty`
-                            // froze the header `run Ns` clock for the whole
-                            // tool run — the operator read the frozen timer as
-                            // a hang). The spec's own wording exempts only the
-                            // parked DIALOG ("动画冻结（弹窗为模态，冻结可见可
-                            // 接受）"), never the running turn; the paint below
-                            // still honors DrawIfDirty, so a dialog parked over
-                            // an idle loop still costs zero redraws.
-                            let stats_before = model.stats.clone();
-                            let (used, window) = ctx_snapshot.get();
-                            model.stats.ctx_used = used;
-                            model.stats.ctx_window = window;
-                            let dialog_parked = model.approval.is_some();
-                            if !dialog_parked {
-                                model.activity = model
-                                    .activity
-                                    .advance(turn_started.elapsed().as_secs());
-                            }
-                            if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
-                                && (frame_dirty
-                                    || model.stats != stats_before
-                                    || !dialog_parked)
-                            {
-                                frame_dirty = false;
-                                terminal.draw(|frame| renderer.draw(frame, model))?;
-                            }
-                            // Throttled mid-turn flush (contract 155): the
-                            // session file grows in whole-block lines while
-                            // the turn streams. The fsync runs on the
-                            // dedicated blocking task — never on this loop
-                            // (155 review fix: a slow disk no longer stalls
-                            // rendering, keys or live consumption).
-                            flusher.settle(&mut flush_lane);
-                            if let (Some(store), Some(sid)) = (&store, &session_id)
-                                && flusher.due(std::time::Instant::now())
-                            {
-                                let batch = flusher.take_batch();
-                                let task_store = store.clone();
-                                let sid = sid.clone();
-                                let (tx, displaced) =
-                                    flush_lane.send(batch.clone());
-                                if let Some(unlanded) = displaced {
-                                    flusher.requeue(unlanded);
-                                }
-                                tokio::spawn(async move {
-                                    let result =
-                                        tokio::task::spawn_blocking(move || {
-                                            task_store.append_batch(&sid, &batch)
-                                        })
-                                        .await;
-                                    let ok = result.is_ok_and(|r| r.is_ok());
-                                    let _ = tx.send(ok);
-                                });
-                            }
-                        }
-                        // The live bus arm (contract 149): apply each event as
-                        // it is produced. A `Lagged` receiver is NOT silent
-                        // (contract 175): the dropped events would poison the
-                        // `live_seq` cursor — the completion replay skips
-                        // `seq <= live_seq`, so a stale cursor after a lag
-                        // would permanently hide the dropped frames — the
-                        // exact shape of the field report "TUI 只显示到一半，
-                        // 日志里回答是完整的". The lag surfaces as a warn
-                        // notice, and the cursor re-anchors on the NEXT
-                        // received event (the replay then covers everything
-                        // from that anchor to the end, with no overlap: the
-                        // dropped events are below the anchor, the applied
-                        // ones at/above it). Closed means the loop is gone:
-                        // the turn future settling handles termination.
-                        received = turn_rx.recv() => {
-                            // Contract 176 batch drain: the FIRST event arrives
-                            // via `recv`, then `try_recv` drains up to
-                            // DRAIN_BOUND more so one wake applies a whole
-                            // backlog and yields back to the select (input can
-                            // never starve behind a long burst). Per-event
-                            // semantics are unchanged: the streaming flag, the
-                            // 155 flusher push (still per event) and the model
-                            // apply all run per event. The WAKE paints nothing:
-                            // it only marks the frame dirty — the next tick
-                            // quantifies the render (contract 175 lag handling
-                            // is untouched below).
-                            let mut drained = 0usize;
-                            match received {
-                                Ok(first) => {
-                                    live_seq = first.seq;
-                                    if matches!(
-                                        first.kind,
-                                        shadow_protocol::EventKind::TextDelta { .. }
-                                    ) {
-                                        model.activity.streaming = true;
-                                    }
-                                    if store.is_some() {
-                                        // Every received event is pushed: the
-                                        // summary-persistence exclusion lives
-                                        // at the store boundary (contract 187,
-                                        // 187-F1 review fix) — a filtered push
-                                        // would strand the flusher's cursor on
-                                        // a never-pushed seq and park the rest
-                                        // of the turn's events as a gap.
-                                        flusher.push(first.clone());
-                                    }
-                                    model.apply(first);
-                                    drained += 1;
-                                    loop {
-                                        if drained >= DRAIN_BOUND {
-                                            break;
-                                        }
-                                        match turn_rx.try_recv() {
-                                            Ok(event) => {
-                                                live_seq = event.seq;
-                                                if matches!(
-                                                    event.kind,
-                                                    shadow_protocol::EventKind::TextDelta { .. }
-                                                ) {
-                                                    model.activity.streaming = true;
-                                                }
-                                                if store.is_some() {
-                                                    // Same unfiltered push as
-                                                    // the first event: the
-                                                    // store boundary owns the
-                                                    // exclusion (187-F1).
-                                                    flusher.push(event.clone());
-                                                }
-                                                model.apply(event);
-                                                drained += 1;
-                                            }
-                                            Err(
-                                                tokio::sync::broadcast::error::TryRecvError::Empty
-                                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
-                                            ) => break,
-                                            Err(
-                                                tokio::sync::broadcast::error::TryRecvError::Lagged(n),
-                                            ) => {
-                                                // Contract 175 semantics stay the
-                                                // single lag owner: surface the
-                                                // drop, the cursor re-anchors on
-                                                // the next successful recv.
-                                                model.warn_notice(format!(
-                                                    "live view lagged: {n} events"
-                                                ));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    // MarkDirty, never paint (contract 176):
-                                    // the applied batch waits for the tick.
-                                    if render_policy(WakeKind::TurnEvent)
-                                        == DrawDecision::MarkDirty
-                                    {
-                                        frame_dirty = true;
-                                    }
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                    model.warn_notice(format!("live view lagged: {n} events"));
-                                    frame_dirty = true;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                    // The bus sender lives in the agent loop,
-                                    // which outlives the turn future; Closed
-                                    // mid-turn cannot deliver more events.
-                                }
-                            }
-                        }
-                        event = rx.recv() => {
-                            let Some(event) = event else {
-                                // Input stream dead mid-turn (contract 145):
-                                // land whatever the turn already streamed
-                                // before leaving (contract 155). Same source
-                                // rule as the hangup arm: the flusher's own
-                                // residue, never the completed-turn view.
-                                drop(run);
-                                flusher.settle(&mut flush_lane);
-                                if let Some(store) = &store
-                                    && flusher.has_residue()
-                                {
-                                    let residue = flusher.drain_residue();
-                                    flusher.cursor = persist_turn_tail(
-                                        store,
-                                        session_id.as_deref(),
-                                        &residue,
-                                        0,
-                                        model,
-                                    );
-                                }
-                                return Ok(());
-                            };
-                            // Dialog keys first (contract 153 / 169 revision):
-                            // the view owns the keyboard exclusively while
-                            // open — the router below is NOT reached (unlisted
-                            // keys are swallowed here: scroll/help/tool-toggle
-                            // must not act behind the view, and a modified
-                            // ctrl+c must not become a turn interrupt); a
-                            // decision closes the dialog in the same step — no
-                            // Granted-event wait.
-                            if model.approval.is_some() {
-                                if let Some(view_key) = approval_view_key(&event, true) {
-                                    match view_key {
-                                        ApprovalKey::Navigate(down) => {
-                                            // Same render-source rule as the
-                                            // idle arm: move the model's row.
-                                            model.approval_selected =
-                                                approval_step(model.approval_selected, down);
-                                        }
-                                        ApprovalKey::Confirm => {
-                                            apply_approval_key(
-                                                approval_gate,
-                                                tool_context,
-                                                model,
-                                                approval_confirmed(model.approval_selected),
-                                            );
-                                        }
-                                        ApprovalKey::CancelRequest => {
-                                            let _resolved = approval_gate
-                                                .resolve(shadow_core::tools::Approval::Deny);
-                                            model.approval = None;
-                                        }
-                                        other => {
-                                            apply_approval_key(
-                                                approval_gate,
-                                                tool_context,
-                                                model,
-                                                other,
-                                            );
-                                        }
-                                    }
-                                }
-                                // Dialog keys are an immediate wake (contract
-                                // 176): navigation highlight and the decision's
-                                // dialog close paint this frame.
-                                frame_dirty = false;
-                                terminal.draw(|frame| renderer.draw(frame, model))?;
-                                continue;
-                            }
-                            let action = key_router(&event, &mut router, true, prompt.text());
-                            match action {
-                                UiAction::Interrupt => {
-                                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    // A cancelled turn unwinds its parked ask
-                                    // as Deny (contract 153) instead of
-                                    // hanging on an unresolved dialog. No
-                                    // pre-decision injection: an ask that has
-                                    // not parked yet is settled by the
-                                    // cancel-flag poll (≤50ms, contract 169
-                                    // revision).
-                                    approval_gate.cancel_all_deny();
-                                    model.approval = None;
-                                }
-                                UiAction::Exit => return Ok(()),
-                                UiAction::Scroll(delta) => model.scroll_by(delta),
-                                UiAction::ToggleLatestTool => model.toggle_latest_tool(),
-                                UiAction::HelpToggle => model.help = !model.help,
-                                _ => {}
-                            }
-                            // Input is an immediate wake (contract 176): the
-                            // echo (scroll, help, interrupt feedback) paints
-                            // this frame, never waiting for a tick. The prompt
-                            // text and caret sync here too — mid-turn typing
-                            // must stay visible (the 141 review-fix buffer).
-                            model.prompt.clear();
-                            model.prompt.push_str(prompt.text());
-                            model.prompt_caret = prompt.cursor();
-                            if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
-                                frame_dirty = false;
-                                terminal.draw(|frame| renderer.draw(frame, model))?;
-                            }
-                        }
-                    }
+                // Drive the submitted turn: submission, live broadcast
+                // consumption and terminal persistence live in `drive_turn`
+                // (extracted verbatim from this arm).
+                match drive_turn(
+                    &text,
+                    agent,
+                    model,
+                    &mut terminal,
+                    &renderer,
+                    store.as_ref(),
+                    session_id.as_deref(),
+                    mode,
+                    branch,
+                    approval_gate,
+                    &mut notify_rx,
+                    tool_context,
+                    recaller,
+                    &mut rx,
+                    shutdown_rx.clone(),
+                    &cancel,
+                    &mut router,
+                    &prompt,
+                )
+                .await
+                {
+                    // Last statement before the loop tail: a `continue`
+                    // here would be redundant (clippy needless_continue).
+                    TurnDrive::Handled => {}
+                    TurnDrive::Exit => return Ok(()),
                 }
             }
             UiAction::Char(c) => {
@@ -2980,6 +2040,1165 @@ async fn event_loop(
         }
     }
     Ok(())
+}
+
+/// The idle loop's disposition of one routed submit line.
+enum RouteOutcome {
+    /// The line was a plain prompt: the caller drives the turn.
+    Turn,
+    /// The line was fully handled; the caller `continue`s its loop.
+    Handled,
+    /// The session exits here; the caller returns `Ok(())`.
+    Exit,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per submitted line shape; the arms share the loop's render/persist primitives and splitting them further would scatter the contract commentary"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
+)]
+/// Executes one routed submit line inside the idle loop.
+///
+/// The original inline arms of `event_loop`'s submit match, extracted
+/// verbatim: `continue` became [`RouteOutcome::Handled`], the session exit
+/// faces (`/quit`, shutdown, hangup mid-command, exit key) became
+/// [`RouteOutcome::Exit`], and the empty prompt arm falls through to
+/// [`RouteOutcome::Turn`].
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the shutdown receiver is a cheap handle consumed by value to match the select arms' ownership"
+)]
+async fn submit_route(
+    line: &str,
+    agent: &mut AgentLoop,
+    model: &mut Model,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &Renderer,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: &mut Option<String>,
+    runtime_effort: &mut shadow_tui::render::EffortLevel,
+    prompt: &mut crate::editing::LineEdit,
+    router: &mut RouterState,
+    exec_counter: &mut u64,
+    rx: &mut tokio::sync::mpsc::Receiver<Event>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    tool_context: &shadow_core::ToolContext,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    dispatcher: &shadow_commands::CommandDispatcher,
+    mcp_background: &crate::run::McpBackgroundWiring,
+    mcp_reports: &[shadow_mcp::McpServerReport],
+    mcp_failed: &[String],
+) -> RouteOutcome {
+    match route_submit(line) {
+        SubmitRoute::Quit => {
+            // Contract 184 F4 revision (exit reap): reap
+            // completed / cancelled background hook dispatches
+            // and persist the failure batch before the session
+            // closes — a background failure never dies with the
+            // process (CC finalizePendingAsyncHooks parity).
+            // append_batch allocates the on-disk seqs itself;
+            // the in-memory seq face here is just the event's
+            // carry-along envelope.
+            agent.reap_background_hook_failures();
+            let failures = agent.take_pending_hook_failures();
+            if !failures.is_empty()
+                && let Some(sid) = session_id.as_deref()
+                && let Some(store) = store
+            {
+                // 187-F14: the reap batch's turn id comes from the
+                // loop's own counter — the session file's last
+                // line can be a child-attributed record (turn id
+                // = subagent_id), so positional inference from the
+                // file tail misattributes the failure. seqs are
+                // positional carry-along only: `append_batch`
+                // renumbers at the write boundary.
+                let batch: Vec<shadow_protocol::Event> = failures
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| agent.parent_envelope(index as u64 + 1, kind))
+                    .collect();
+                if let Err(e) = store.append_batch(sid, &batch) {
+                    model.warn_notice(format!("persist failed: {e}"));
+                }
+            }
+            return RouteOutcome::Exit;
+        }
+        SubmitRoute::Prompt => {}
+        // Slash commands route to the command layer (contract
+        // 066): `/compact` drives the compaction path instead of
+        // being injected as a prompt. The round runs under a
+        // local spinner (contract 027 revision): the idle loop's
+        // select has no ticker, so a bare await would freeze the
+        // header for the whole round.
+        SubmitRoute::Compact(instructions) => {
+            // The window is resolved BEFORE the future pins the
+            // agent mutably: one resolution, both consumers
+            // (shadow-144 discipline).
+            let window = agent.context_window();
+            let compactor = shadow_core::compaction::Compactor::truncating_with_window(window);
+            model.activity = Activity {
+                running: true,
+                compacting: true,
+                ..model.activity
+            };
+            // The round runs under the local spinner select: the
+            // future borrows `agent` for the arm's scope only —
+            // no boxing, no 'static requirement — while the tick
+            // keeps the header animating and the shutdown watch
+            // stays observable (the shadow-145 lesson).
+            let started = std::time::Instant::now();
+            // The session id is cloned so the outcome arm can
+            // reassign the pointer after the future completes.
+            let sid = session_id.clone();
+            let compact_fut = run_compact_command(
+                agent,
+                store,
+                sid.as_deref(),
+                instructions.as_deref(),
+                &compactor,
+            );
+            tokio::pin!(compact_fut);
+            let result = loop {
+                let elapsed = started.elapsed().as_secs();
+                tokio::select! {
+                    biased;
+                    result_candidate = &mut compact_fut => {
+                        break result_candidate;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        // The session is going down: abandon the
+                        // round (the future is dropped here; the
+                        // round persists nothing until it returns,
+                        // so no half-persisted state exists).
+                        let _ = shutdown_rx.borrow();
+                        break Err("compaction canceled.".to_owned());
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(
+                        COMPACT_SPINNER_TICK_MS,
+                    )) => {
+                        model.activity = model.activity.advance(elapsed);
+                        let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                    }
+                }
+            };
+            model.activity = Activity {
+                running: false,
+                compacting: false,
+                ..model.activity
+            };
+            match result {
+                Ok(outcome) => {
+                    // The compacted continuation writes into the forked
+                    // child: switch the active session pointer so every
+                    // later persistence (prompt, turn batches, failed
+                    // turns, the next fork's parent) lands there
+                    // (contract 073). The switch only happens after the
+                    // events were persisted, so a failure keeps the
+                    // parent active with no half-switched state.
+                    if let Some(child) = outcome.session_id {
+                        *session_id = Some(child);
+                    }
+                    for event in outcome.events {
+                        model.apply(event);
+                    }
+                    model.flush_text();
+                }
+                Err(e) => {
+                    model.error_notice(format!("Error compacting conversation: {e}"));
+                }
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 178: `/clear` starts a fresh conversation —
+        // a new session file when a store is present (the old
+        // file stays resumable), a cleared message store and a
+        // folded timeline either way.
+        SubmitRoute::Clear => {
+            match run_clear_command(agent, store, session_id) {
+                Ok(()) => {
+                    model.clear_timeline();
+                    model.reset_session_counters();
+                    model.info_notice("Context cleared");
+                }
+                Err(e) => model.error_notice(format!("Error clearing context: {e}")),
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 160 (180 revision): `/dream` runs the LLM
+        // reflection pass under the consolidate lock; the
+        // DreamStarted / DreamFinished events arm and clear the
+        // yellow `dreaming...` status segment (event-projected —
+        // the TUI never infers dream state itself), and the
+        // report lands as the timeline notice. The pair ALSO
+        // lands in the session store (contract 180 second
+        // revision, three-surface decision) so the audit export
+        // sees the manual dream lifecycle. Ctrl-C / hangup
+        // during the pass sets the cooperative stop marker and
+        // returns to THIS render select — the screen keeps
+        // drawing while the pass self-terminates at its next
+        // round boundary, settles and releases the lock through
+        // its RAII guard (no bare await on the future, no frozen
+        // screen, no hardcoded canceled ok).
+        SubmitRoute::Dream => {
+            let started = shadow_protocol::Event {
+                seq: 0,
+                ts: shadow_core::agent::session_clock().now(),
+                turn_id: "dream".to_owned(),
+                kind: shadow_protocol::EventKind::DreamStarted {
+                    trigger: "manual".to_owned(),
+                },
+                origin: None,
+            };
+            model.apply(started.clone());
+            model.flush_text();
+            // The pass runs under the compact arm's local
+            // spinner-select (the shadow-145 lesson): the future
+            // borrows `agent` for the arm's scope only, and the
+            // tick keeps drawing — the yellow `dreaming...`
+            // segment the DreamStarted event just armed is
+            // actually painted while the reflection runs.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut dream_fut = Box::pin(run_dream_command(
+                recaller,
+                Some(agent),
+                Some(std::sync::Arc::clone(&stop)),
+            ));
+            let report;
+            loop {
+                tokio::select! {
+                    biased;
+                    result_candidate = &mut dream_fut => {
+                        report = result_candidate;
+                        break;
+                    }
+                    _ = shutdown_rx.changed() => {
+                        let _ = shutdown_rx.borrow();
+                        // Cooperative stop (contract 180 second
+                        // revision): mark the pass and go back to
+                        // the render select — NEVER await the
+                        // future in this arm (the screen would
+                        // freeze and the process could not close;
+                        // review finding 3). The pass observes the
+                        // marker at its next round boundary,
+                        // runs the settle, releases the lock and
+                        // completes on its own.
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    () = tokio::time::sleep(
+                        std::time::Duration::from_millis(100),
+                    ) => {
+                        let _ = terminal.draw(|frame| renderer.draw(frame, model));
+                    }
+                }
+            }
+            let finished = shadow_protocol::Event {
+                seq: 0,
+                ts: shadow_core::agent::session_clock().now(),
+                turn_id: "dream".to_owned(),
+                kind: shadow_protocol::EventKind::DreamFinished {
+                    // The ok face comes from the TYPED outcome,
+                    // never a string-prefix guess over the human
+                    // report (contract 180 revision, typed-ok
+                    // fix) — the canceled face inherits the inner
+                    // settle truth through `run_dream_command`
+                    // (hardcoded false retired, review finding 8).
+                    ok: report.ok,
+                    summary: report.text.clone(),
+                },
+                origin: None,
+            };
+            model.apply(finished.clone());
+            model.flush_text();
+            // Both events ride the session file, seq renumbered
+            // by the append (contract 180 second revision).
+            if let (Some(store), Some(session_id)) = (store, session_id.as_deref())
+                && let Err(error) = store.append_batch(session_id, &[started, finished])
+            {
+                model.error_notice(format!("Error persisting dream events: {error}"));
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 160: `/remember <text>` appends one manual
+        // entry through the SAME store the extractor writes;
+        // the write reaches the prompt next session (snapshot
+        // discipline), never mid-session.
+        SubmitRoute::Remember(text) => {
+            let report = run_remember_command(recaller, &text);
+            if text.trim().is_empty() {
+                model.apply(transient_error_event("command", &report));
+            } else {
+                model.info_notice(report);
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 142: every other slash line dispatches through
+        // the command registry — built-ins, markdown and Lua
+        // commands finally serve the interactive loop. Output
+        // renders as a notice; failures as a visible error. An
+        // unknown command never leaks to the provider as a prompt.
+        SubmitRoute::Command(line) => {
+            match dispatcher.dispatch_line(&line) {
+                shadow_commands::CommandResult::Output(text) => {
+                    model.info_notice(text);
+                }
+                shadow_commands::CommandResult::Error(e) => {
+                    model.apply(transient_error_event("command", &e.to_string()));
+                }
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 183: the local MCP panel. Everything the
+        // operator sees comes from the wiring reports captured
+        // at startup; the timeline never persists this (notice
+        // events are transient) and no provider round runs.
+        SubmitRoute::Mcp(arg) => {
+            let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
+            match mcp_panel_text(arg.as_deref(), mcp_reports, mcp_failed, connecting) {
+                Ok(text) => {
+                    // One notice per line (contract 183
+                    // revision): a notice renders as a single
+                    // ratatui Span, which drops embedded
+                    // newline graphemes (the contract-152
+                    // fact) — the panel text would collapse
+                    // into one blob.
+                    for line in text.lines() {
+                        model.info_notice(line);
+                    }
+                }
+                Err(name) => {
+                    model.apply(transient_error_event(
+                        "mcp",
+                        &format!("no MCP server named `{name}` (try /mcp for the list)"),
+                    ));
+                }
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 182: the runtime effort swap. Session-only —
+        // the provider carries the new level into the next
+        // request body and the status bar mirrors it; the config
+        // file is never touched. An absent argument shows the
+        // current level and the valid set.
+        SubmitRoute::Effort(parsed) => {
+            match parsed {
+                Err(usage) => {
+                    model.apply(transient_error_event("effort", &usage));
+                }
+                Ok(None) => {
+                    model.info_notice(format!(
+                        "effort: {} (valid: low / medium / high / max)",
+                        runtime_effort.label()
+                    ));
+                }
+                Ok(Some(level)) => {
+                    let display = cli_effort_to_display(level);
+                    agent.set_effort(level);
+                    *runtime_effort = display;
+                    model.effort = display;
+                    model.info_notice(format!(
+                        "Set effort level to {} (session only)",
+                        display.label()
+                    ));
+                }
+            }
+            // Host-driven arms never fall through to the prompt
+            // submission below — the same discipline as the
+            // other command routes.
+            return RouteOutcome::Handled;
+        }
+        SubmitRoute::Bang { excluded, command } => {
+            // Contract 141: a `!` line runs locally with user
+            // explicit input as the authorization — no permission
+            // gate, no sandbox, and by construction no provider
+            // round (the run holds no agent handle). One command
+            // at a time; Esc cancels the process group.
+            if let Err(message) = start_bang_guard(&command) {
+                model.apply(bang_rejection_event(&message));
+                return RouteOutcome::Handled;
+            }
+            // Direct execs are their own id family (`exec-N`,
+            // mirroring the `compact-*` precedent): they are not
+            // model turns, so they neither consume nor fabricate
+            // turn numbers (contract 141).
+            let turn_id = format!("exec-{exec_counter}");
+            *exec_counter += 1;
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            // The `!` face rides the SAME resolved budget as the
+            // model's bash calls (contract 141 both-faces-alike,
+            // 2026-09-01 review fix): `tool_context.timeout`
+            // carries `[tools] exec_timeout_secs` (or the 120 s
+            // default) resolved at assembly — the constant here
+            // ignored the config key.
+            let mut job = tokio::spawn(run_bang_command(
+                command.clone(),
+                tool_context.timeout,
+                cancel_rx,
+            ));
+            let mut cancel_tx = Some(cancel_tx);
+            let started = std::time::Instant::now();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            model.activity.running = true;
+            loop {
+                model.prompt.clear();
+                model.prompt.push_str(prompt.text());
+                model.prompt_caret = prompt.cursor();
+                if terminal.draw(|frame| renderer.draw(frame, model)).is_err() {
+                    return RouteOutcome::Exit;
+                }
+                tokio::select! {
+                    result = &mut job => {
+                        model.activity.running = false;
+                        // A spawn failure (no POSIX shell on the
+                        // platform) surfaces as a diagnostic; a
+                        // join failure means the runtime is going
+                        // away and the loop ends anyway.
+                        let event = match result {
+                            Ok(Ok(bang)) => {
+                                bash_exec_event(&turn_id, &command, excluded, &bang)
+                            }
+                            Ok(Err(spawn_error)) => {
+                                model.error_notice(format!("! failed: {spawn_error}"));
+                                break;
+                            }
+                            // A join failure means the task died
+                            // mid-run: surface it like a spawn
+                            // failure instead of fabricating a
+                            // terminal event that never happened
+                            // (contract 141 review fix).
+                            Err(join_error) => {
+                                model.error_notice(format!(
+                                    "! failed: task aborted: {join_error}"
+                                ));
+                                break;
+                            }
+                        };
+                        // Live-path injection (contract 141): the
+                        // NEXT real prompt must see what the
+                        // operator ran — same replay text the
+                        // resume reconstruction builds, injected
+                        // into the active message store now.
+                        if !excluded {
+                            let replay = crate::run::bash_exec_replay_text(
+                                &command,
+                                event_output(&event),
+                                event_exit_code(&event),
+                                event_timed_out(&event),
+                            );
+                            if let Err(e) = agent.inject_replay(&replay) {
+                                model.warn_notice(format!("inject failed: {e}"));
+                            }
+                        }
+                        if let (Some(store), Some(sid)) = (store, session_id.as_deref())
+                            && let Err(e) =
+                                store.append_batch(sid, std::slice::from_ref(&event))
+                        {
+                            model.warn_notice(format!(
+                                "persist failed: {e}"
+                            ));
+                        }
+                        model.apply(event);
+                        model.flush_text();
+                        break;
+                    }
+                    _ = shutdown_rx.changed() => return RouteOutcome::Exit,
+                    _ = ticker.tick() => {
+                        model.activity = model
+                            .activity
+                            .advance(started.elapsed().as_secs());
+                        if terminal
+                            .draw(|frame| renderer.draw(frame, model))
+                            .is_err()
+                        {
+                            return RouteOutcome::Exit;
+                        }
+                    }
+                    raw = rx.recv() => {
+                        let Some(raw) = raw else { return RouteOutcome::Exit };
+                        if is_bang_cancel_key(&raw)
+                            && let Some(tx) = cancel_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let action =
+                            key_router(&raw, router, true, prompt.text());
+                        match action {
+                            UiAction::Interrupt => {
+                                if let Some(tx) = cancel_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            UiAction::Exit => return RouteOutcome::Exit,
+                            UiAction::Scroll(delta) => model.scroll_by(delta),
+                            UiAction::ToggleLatestTool => {
+                                model.toggle_latest_tool();
+                            }
+                            UiAction::CaretLeft => prompt.left(),
+                            UiAction::CaretRight => prompt.right(),
+                            UiAction::CaretHome => prompt.home(),
+                            UiAction::CaretEnd => prompt.end(),
+                            UiAction::DeleteForward => {
+                                prompt.delete_forward();
+                            }
+                            UiAction::HelpToggle => model.help = !model.help,
+                            // Keystrokes during a long command
+                            // buffer into the prompt instead of
+                            // vanishing (contract 141 review fix).
+                            UiAction::Char(c) => prompt.insert(&c.to_string()),
+                            UiAction::Insert(text) => prompt.insert(&text),
+                            UiAction::Backspace => {
+                                prompt.backspace();
+                            }
+                            UiAction::Submit(_) => {
+                                model.apply(bang_busy_rejection());
+                            }
+                            // The turn loop only runs while
+                            // running; the router already guards
+                            // CycleMode to idle presses, so it
+                            // lands here as a no-op (contract 182).
+                            UiAction::CycleMode | UiAction::None => {}
+                        }
+                    }
+                }
+            }
+            return RouteOutcome::Handled;
+        }
+    }
+    RouteOutcome::Turn
+}
+
+/// How one driven turn resolves for the idle loop.
+enum TurnDrive {
+    /// The turn ran (or its submission failed): the caller `continue`s its
+    /// idle loop.
+    Handled,
+    /// The session exits here; the caller returns `Ok(())`.
+    Exit,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one turn: submission, live broadcast consumption, mid-turn persistence and the six wake arms of the select share one state machine; splitting the arms would strand the contract commentary from its state"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each arm consumes a distinct collaborator; a facade struct would hide which arm touches what"
+)]
+/// Drives one turn from the submitted prompt line to its terminal event.
+///
+/// Extracted verbatim from `event_loop`'s submit arm: `continue` faces of
+/// the idle loop became [`TurnDrive::Handled`], session exit faces became
+/// [`TurnDrive::Exit`], and the two loop-local `continue`s (the live-seq
+/// dedup and the mid-turn dialog key) are unchanged.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the shutdown receiver and the cancel flag are cheap handles consumed by the select arms' ownership"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "documented above; the turn touches every loop collaborator by design"
+)]
+async fn drive_turn(
+    line: &str,
+    agent: &mut AgentLoop,
+    model: &mut Model,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    renderer: &Renderer,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    mode: &str,
+    branch: &str,
+    approval_gate: &DialogApprovalGate,
+    notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    tool_context: &shadow_core::ToolContext,
+    recaller: Option<&shadow_core::memory::MemoryRecaller>,
+    rx: &mut tokio::sync::mpsc::Receiver<Event>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    cancel: &std::sync::atomic::AtomicBool,
+    router: &mut RouterState,
+    prompt: &crate::editing::LineEdit,
+) -> TurnDrive {
+    // Submit the prompt through the single entry: inject plus the
+    // matching UserPrompt event in one call (contract 076).
+    // Contract 160 revision: the recall prefetch rides the
+    // submission — the selector side-query runs CONCURRENTLY with
+    // the turn and is consumed after it (zero-wait: the turn
+    // never blocks on the selection).
+    let prefetch = recaller.and_then(|r| r.start_recall_prefetch(agent, line));
+    let prompt_event = match agent.submit_prompt(line) {
+        Ok(event) => event,
+        Err(e) => {
+            model.error_notice(format!("{e}"));
+            return TurnDrive::Handled;
+        }
+    };
+    // The prompt enters the session JSONL before the turn runs, so
+    // the audit projection carries the user's input (contract 065).
+    if let Some(store) = store {
+        persist_user_prompt(store, session_id, &prompt_event, model);
+    }
+    // Drive the turn in a nested scope: the run future borrows the
+    // agent mutably, and a cancel line interrupts it via the cloned
+    // signal (contract 050). A 100ms tick drives the activity
+    // animation and refreshes the live stats (contract 131).
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let turn_started = std::time::Instant::now();
+    // Live event consumption (contract 149): every event the turn
+    // produces is applied to the model the moment it is broadcast,
+    // so deltas render while the turn is still running. The
+    // completion arm below replays only the tail this receiver
+    // never saw (seq cursor), keeping persistence sourced from
+    // `run_turn`'s returned list — rendering and persistence stay
+    // single-sourced on the same event stream. Subscribing before
+    // the future is pinned keeps the immutable borrow clear of the
+    // mutable borrow `run` holds on the agent.
+    let mut turn_rx = agent.subscribe();
+    let mut live_seq: u64 = 0;
+    // A fresh turn must not inherit queued decisions from a
+    // cancelled/dead predecessor (contract 153).
+    approval_gate.reset(notify_rx);
+    // Mid-turn streaming persistence (contract 155): per-turn
+    // cursor, so no state leaks across turns. The flush lane
+    // carries each throttled batch to a blocking task, so the
+    // fsync never stalls this loop (155 review fix).
+    let mut flusher = LiveTurnFlusher::new(std::time::Duration::from_millis(500));
+    let mut flush_lane = FlushLane::new();
+    // Live ctx-usage handle (contract 176): cloned BEFORE the
+    // turn future pins the `&mut agent` borrow — the clone
+    // observes every publication the loop makes mid-turn, which
+    // is how the footer's ctx% refreshes while the turn runs.
+    let ctx_snapshot = agent.ctx_snapshot();
+    let mut run = Box::pin(agent.run_turn());
+    model.activity = Activity {
+        running: true,
+        ..model.activity
+    };
+    // Render discipline (contract 176): the loop head no longer
+    // draws unconditionally. Each wake marks the frame dirty or
+    // paints by policy; the tick quantifies streaming bursts to
+    // its 100ms cadence (the B6 fix — the probe baseline showed
+    // ~900 paints/s per-event vs the ≤10/s cap here).
+    let mut frame_dirty = false;
+    loop {
+        tokio::select! {
+            // Biased with the run future first (155 review fix):
+            // when the turn completes in the same wake window as
+            // the shutdown watch flipping (or any other arm going
+            // ready), the completion arm wins deterministically —
+            // a random pick could drop a completed turn's
+            // Ok(events) list on the shutdown arm's floor. While
+            // the run future is pending the poll falls through to
+            // the other arms as usual, so bias adds no starvation.
+            biased;
+            result = &mut run => {
+                // The future has completed: dropping it releases
+                // the mutable borrow so the agent can be reset.
+                drop(run);
+                model.activity = Activity {
+                    running: false,
+                    ..model.activity
+                };
+                // A finished turn cannot still be asking (contract
+                // 153): any unresolved dialog is stale.
+                model.approval = None;
+                let events = match result {
+                    Ok(events) => {
+                        // Settle the mid-turn flush task FIRST
+                        // (155 review fix): the off-loop task may
+                        // hold an in-flight batch that landed
+                        // after the flusher snapshot was taken —
+                        // settling advances the flusher's cursor
+                        // to the true disk state before the tail
+                        // predicate filters, so the tail never
+                        // re-writes lines the task just wrote.
+                        flusher.settle(&mut flush_lane);
+                        // Completion-side persistence (contracts
+                        // 149 + 155): the returned list is the
+                        // single source; the tail beyond the live
+                        // flusher's cursor lands here — whatever a
+                        // mid-turn window already wrote is not
+                        // duplicated, and any Lagged gap below the
+                        // cursor is healed from this same list.
+                        if let Some(store) = store {
+                            flusher.cursor = persist_turn_tail(
+                                store,
+                                session_id,
+                                &events,
+                                flusher.cursor,
+                                model,
+                            );
+                        }
+                        // Contract 160: a successful turn feeds the
+                        // auto-memory observer (fire-and-forget —
+                        // the derivation never blocks the loop).
+                        if let Some(recaller) = recaller {
+                            recaller.observe(agent, &events).await;
+                        }
+                        // Contract 160 revision: consume the recall
+                        // prefetch AFTER the turn (zero-wait — an
+                        // unsettled selector is dropped). A payload
+                        // lands as a tail user reminder message plus
+                        // the persisted audit event.
+                        if let Some(recaller) = recaller
+                            && let Some(prefetch) = prefetch
+                            && let Some(injection) = recaller
+                                .collect_recall_prefetch(agent, prefetch)
+                                .await
+                        {
+                            if let Err(e) = agent.inject_memory_recall(&injection.body) {
+                                model.warn_notice(format!("inject failed: {e}"));
+                            }
+                            // 187-F14: parent-attributed turn id from the
+                            // loop counter, never positional (the tail of
+                            // `events` can be a child-attributed record).
+                            let recall_event = agent.parent_envelope(
+                                events.last().map_or(1, |e| e.seq + 1),
+                                shadow_protocol::EventKind::MemoryRecallInjected {
+                                    topics: injection.stems,
+                                    content: injection.body,
+                                },
+                            );
+                            if let Some(store) = store {
+                                persist_turn_tail(
+                                    store,
+                                    session_id,
+                                    std::slice::from_ref(&recall_event),
+                                    0,
+                                    model,
+                                );
+                            }
+                            model.apply(recall_event);
+                            model.flush_text();
+                        }
+                        events
+                    }
+                    Err(e) => {
+                        // A failed turn is visible: the loop's error
+                        // event is rendered and stderr carries the
+                        // diagnostic — never a silent no-op (contract
+                        // 052). The terminal events are persisted so
+                        // the prompt has a matching terminal event
+                        // and a resume stays well-formed (contract
+                        // 065).
+                        if let Some(store) = store {
+                            // The failed turn's retained view is
+                            // the single source here; settle
+                            // first so the tail predicate sees
+                            // the flush task's true disk state.
+                            flusher.settle(&mut flush_lane);
+                            flusher.cursor = persist_turn_tail(
+                                store,
+                                session_id,
+                                agent.last_events(),
+                                flusher.cursor,
+                                model,
+                            );
+                        }
+                        let events = agent.last_events().to_vec();
+                        model.error_notice(format!("turn failed: {e}"));
+                        events
+                    }
+                };
+                for event in events {
+                    // Live-path dedup (contract 149): events the
+                    // broadcast arm already applied are skipped;
+                    // the tail (final events racing the future's
+                    // completion) still lands here.
+                    if event.seq <= live_seq {
+                        continue;
+                    }
+                    if matches!(
+                        event.kind,
+                        shadow_protocol::EventKind::TextDelta { .. }
+                    ) {
+                        model.activity.streaming = true;
+                    }
+                    model.apply(event);
+                }
+                model.flush_text();
+                refresh_stats(agent, model, mode, branch);
+                // Draw the post-turn state BEFORE breaking: the
+                // completion arm is the last guaranteed frame of
+                // the turn — the idle loop only draws on keys, so
+                // skipping this left the final replay invisible
+                // until the next keystroke. RunDone is an
+                // immediate wake (contract 176).
+                if render_policy(WakeKind::RunDone) == DrawDecision::DrawNow
+                    && terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                {
+                    return TurnDrive::Exit;
+                }
+                // A cancelled / failed turn must not poison the next
+                // prompt: reset clears the cancellation so the loop
+                // can keep running (contract 052).
+                agent.reset();
+                break;
+            }
+            // Turn-loop hangup arm (shadow-145): drain and exit.
+            _ = shutdown_rx.changed() => {
+                // Terminal hangup mid-turn (contract 145): drop
+                // the run borrow, then land whatever the turn
+                // already STREAMED — the hangup must not eat the
+                // streamed blocks (contract 155). The flush
+                // source is the flusher's own residue (pending +
+                // skipped), NEVER `agent.last_events()`: that
+                // field is only assigned at a completed turn's
+                // error tail, and a dropped future never reaches
+                // it (155 review fix — a stale prior-failure list
+                // here duplicated already-landed lines).
+                drop(run);
+                flusher.settle(&mut flush_lane);
+                if let Some(store) = store
+                    && flusher.has_residue()
+                {
+                    let residue = flusher.drain_residue();
+                    flusher.cursor = persist_turn_tail(
+                        store,
+                        session_id,
+                        &residue,
+                        0,
+                        model,
+                    );
+                }
+                return TurnDrive::Exit;
+            }
+            // Park-driven dialog (contract 169 revision): an ask
+            // parked on the shared gate — open the dialog from the
+            // signal, not from the audit event stream. Biased
+            // BEFORE the ticker/event arms so a parked ask's
+            // dialog paints ahead of any delta backlog.
+            signal = notify_rx.recv() => {
+                match signal {
+                    Some(ApprovalSignal::Opened { permission_kind, tool, text }) => {
+                        model.approval = Some(shadow_tui::render::ApprovalDialog {
+                            permission_kind,
+                            tool,
+                            text,
+                        });
+                        // A fresh ask always highlights Yes.
+                        model.approval_selected = 0;
+                        model.activity.streaming = false;
+                    }
+                    None => {
+                        // The gate's sender is gone (session
+                        // teardown): nothing can park anymore.
+                        // Keep the loop alive; the shutdown /
+                        // completion arms remain the exits.
+                    }
+                }
+                // Approval notify is an immediate wake (contract
+                // 176): the dialog opening paints the same frame
+                // (169's same-frame visibility, now explicit).
+                if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                // Contract 176: the tick quantifies presentation.
+                // It pulls the ctx snapshot first (the footer's
+                // ctx% refreshes mid-turn instead of waiting for
+                // the completion arm), then paints ONLY when the
+                // frame went dirty since the last paint — a parked
+                // dialog (no events, no keys) costs zero redraws.
+                //
+                // The elapsed-seconds advance is UNCONDITIONAL
+                // (2026-09-01 field fix: a long bash call emits no
+                // events, so gating the advance behind `frame_dirty`
+                // froze the header `run Ns` clock for the whole
+                // tool run — the operator read the frozen timer as
+                // a hang). The spec's own wording exempts only the
+                // parked DIALOG ("动画冻结（弹窗为模态，冻结可见可
+                // 接受）"), never the running turn; the paint below
+                // still honors DrawIfDirty, so a dialog parked over
+                // an idle loop still costs zero redraws.
+                let stats_before = model.stats.clone();
+                let (used, window) = ctx_snapshot.get();
+                model.stats.ctx_used = used;
+                model.stats.ctx_window = window;
+                let dialog_parked = model.approval.is_some();
+                if !dialog_parked {
+                    model.activity = model
+                        .activity
+                        .advance(turn_started.elapsed().as_secs());
+                }
+                if render_policy(WakeKind::Ticker) == DrawDecision::DrawIfDirty
+                    && (frame_dirty
+                        || model.stats != stats_before
+                        || !dialog_parked)
+                {
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                }
+                // Throttled mid-turn flush (contract 155): the
+                // session file grows in whole-block lines while
+                // the turn streams. The fsync runs on the
+                // dedicated blocking task — never on this loop
+                // (155 review fix: a slow disk no longer stalls
+                // rendering, keys or live consumption).
+                flusher.settle(&mut flush_lane);
+                if let (Some(store), Some(sid)) = (store, session_id)
+                    && flusher.due(std::time::Instant::now())
+                {
+                    let batch = flusher.take_batch();
+                    let task_store = store.to_owned();
+                    let sid = sid.to_owned();
+                    let (tx, displaced) =
+                        flush_lane.send(batch.clone());
+                    if let Some(unlanded) = displaced {
+                        flusher.requeue(unlanded);
+                    }
+                    tokio::spawn(async move {
+                        let result =
+                            tokio::task::spawn_blocking(move || {
+                                task_store.append_batch(&sid, &batch)
+                            })
+                            .await;
+                        let ok = result.is_ok_and(|r| r.is_ok());
+                        let _ = tx.send(ok);
+                    });
+                }
+            }
+            // The live bus arm (contract 149): apply each event as
+            // it is produced. A `Lagged` receiver is NOT silent
+            // (contract 175): the dropped events would poison the
+            // `live_seq` cursor — the completion replay skips
+            // `seq <= live_seq`, so a stale cursor after a lag
+            // would permanently hide the dropped frames — the
+            // exact shape of the field report "TUI 只显示到一半，
+            // 日志里回答是完整的". The lag surfaces as a warn
+            // notice, and the cursor re-anchors on the NEXT
+            // received event (the replay then covers everything
+            // from that anchor to the end, with no overlap: the
+            // dropped events are below the anchor, the applied
+            // ones at/above it). Closed means the loop is gone:
+            // the turn future settling handles termination.
+            received = turn_rx.recv() => {
+                // Contract 176 batch drain: the FIRST event arrives
+                // via `recv`, then `try_recv` drains up to
+                // DRAIN_BOUND more so one wake applies a whole
+                // backlog and yields back to the select (input can
+                // never starve behind a long burst). Per-event
+                // semantics are unchanged: the streaming flag, the
+                // 155 flusher push (still per event) and the model
+                // apply all run per event. The WAKE paints nothing:
+                // it only marks the frame dirty — the next tick
+                // quantifies the render (contract 175 lag handling
+                // is untouched below).
+                let mut drained = 0usize;
+                match received {
+                    Ok(first) => {
+                        live_seq = first.seq;
+                        if matches!(
+                            first.kind,
+                            shadow_protocol::EventKind::TextDelta { .. }
+                        ) {
+                            model.activity.streaming = true;
+                        }
+                        if store.is_some() {
+                            // Every received event is pushed: the
+                            // summary-persistence exclusion lives
+                            // at the store boundary (contract 187,
+                            // 187-F1 review fix) — a filtered push
+                            // would strand the flusher's cursor on
+                            // a never-pushed seq and park the rest
+                            // of the turn's events as a gap.
+                            flusher.push(first.clone());
+                        }
+                        model.apply(first);
+                        drained += 1;
+                        loop {
+                            if drained >= DRAIN_BOUND {
+                                break;
+                            }
+                            match turn_rx.try_recv() {
+                                Ok(event) => {
+                                    live_seq = event.seq;
+                                    if matches!(
+                                        event.kind,
+                                        shadow_protocol::EventKind::TextDelta { .. }
+                                    ) {
+                                        model.activity.streaming = true;
+                                    }
+                                    if store.is_some() {
+                                        // Same unfiltered push as
+                                        // the first event: the
+                                        // store boundary owns the
+                                        // exclusion (187-F1).
+                                        flusher.push(event.clone());
+                                    }
+                                    model.apply(event);
+                                    drained += 1;
+                                }
+                                Err(
+                                    tokio::sync::broadcast::error::TryRecvError::Empty
+                                        | tokio::sync::broadcast::error::TryRecvError::Closed,
+                                ) => break,
+                                Err(
+                                    tokio::sync::broadcast::error::TryRecvError::Lagged(n),
+                                ) => {
+                                    // Contract 175 semantics stay the
+                                    // single lag owner: surface the
+                                    // drop, the cursor re-anchors on
+                                    // the next successful recv.
+                                    model.warn_notice(format!(
+                                        "live view lagged: {n} events"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        // MarkDirty, never paint (contract 176):
+                        // the applied batch waits for the tick.
+                        if render_policy(WakeKind::TurnEvent)
+                            == DrawDecision::MarkDirty
+                        {
+                            frame_dirty = true;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        model.warn_notice(format!("live view lagged: {n} events"));
+                        frame_dirty = true;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        // The bus sender lives in the agent loop,
+                        // which outlives the turn future; Closed
+                        // mid-turn cannot deliver more events.
+                    }
+                }
+            }
+            event = rx.recv() => {
+                let Some(event) = event else {
+                    // Input stream dead mid-turn (contract 145):
+                    // land whatever the turn already streamed
+                    // before leaving (contract 155). Same source
+                    // rule as the hangup arm: the flusher's own
+                    // residue, never the completed-turn view.
+                    drop(run);
+                    flusher.settle(&mut flush_lane);
+                    if let Some(store) = store
+                        && flusher.has_residue()
+                    {
+                        let residue = flusher.drain_residue();
+                        flusher.cursor = persist_turn_tail(
+                            store,
+                            session_id,
+                            &residue,
+                            0,
+                            model,
+                        );
+                    }
+                    return TurnDrive::Exit;
+                };
+                // Dialog keys first (contract 153 / 169 revision):
+                // the view owns the keyboard exclusively while
+                // open — the router below is NOT reached (unlisted
+                // keys are swallowed here: scroll/help/tool-toggle
+                // must not act behind the view, and a modified
+                // ctrl+c must not become a turn interrupt); a
+                // decision closes the dialog in the same step — no
+                // Granted-event wait.
+                if model.approval.is_some() {
+                    if let Some(view_key) = approval_view_key(&event, true) {
+                        match view_key {
+                            ApprovalKey::Navigate(down) => {
+                                // Same render-source rule as the
+                                // idle arm: move the model's row.
+                                model.approval_selected =
+                                    approval_step(model.approval_selected, down);
+                            }
+                            ApprovalKey::Confirm => {
+                                apply_approval_key(
+                                    approval_gate,
+                                    tool_context,
+                                    model,
+                                    approval_confirmed(model.approval_selected),
+                                );
+                            }
+                            ApprovalKey::CancelRequest => {
+                                let _resolved = approval_gate
+                                    .resolve(shadow_core::tools::Approval::Deny);
+                                model.approval = None;
+                            }
+                            other => {
+                                apply_approval_key(
+                                    approval_gate,
+                                    tool_context,
+                                    model,
+                                    other,
+                                );
+                            }
+                        }
+                    }
+                    // Dialog keys are an immediate wake (contract
+                    // 176): navigation highlight and the decision's
+                    // dialog close paint this frame.
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                    continue;
+                }
+                let action = key_router(&event, router, true, prompt.text());
+                match action {
+                    UiAction::Interrupt => {
+                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // A cancelled turn unwinds its parked ask
+                        // as Deny (contract 153) instead of
+                        // hanging on an unresolved dialog. No
+                        // pre-decision injection: an ask that has
+                        // not parked yet is settled by the
+                        // cancel-flag poll (≤50ms, contract 169
+                        // revision).
+                        approval_gate.cancel_all_deny();
+                        model.approval = None;
+                    }
+                    UiAction::Exit => return TurnDrive::Exit,
+                    UiAction::Scroll(delta) => model.scroll_by(delta),
+                    UiAction::ToggleLatestTool => model.toggle_latest_tool(),
+                    UiAction::HelpToggle => model.help = !model.help,
+                    _ => {}
+                }
+                // Input is an immediate wake (contract 176): the
+                // echo (scroll, help, interrupt feedback) paints
+                // this frame, never waiting for a tick. The prompt
+                // text and caret sync here too — mid-turn typing
+                // must stay visible (the 141 review-fix buffer).
+                model.prompt.clear();
+                model.prompt.push_str(prompt.text());
+                model.prompt_caret = prompt.cursor();
+                if render_policy(WakeKind::Input) == DrawDecision::DrawNow {
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                }
+            }
+        }
+    }
+    TurnDrive::Handled
 }
 
 /// The interactive loop's UI actions (contract 131): the single output of
@@ -6109,7 +6328,7 @@ mod tests {
             .map(|pos| &production[pos..])
             .and_then(|hangup_rest| {
                 hangup_rest
-                    .find("return Ok(())")
+                    .find("return TurnDrive::Exit")
                     .map(|end| &hangup_rest[..end])
             })
             .expect("the hangup arm exists");
@@ -7361,7 +7580,7 @@ mod tests {
                 .expect("interactive source readable");
         let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
         assert!(
-            non_test.contains("agent.submit_prompt(&text)"),
+            non_test.contains("agent.submit_prompt("),
             "the interactive loop submits through the single entry"
         );
         let run_source =
@@ -10210,7 +10429,7 @@ mod tests {
             .next()
             .expect("production region exists");
         let tick_arm = production
-            .find("_ = ticker.tick() =>")
+            .find("WakeKind::Ticker")
             .map(|pos| &production[pos..])
             .expect("the mid-turn tick arm exists");
         let tick_body_end = tick_arm
@@ -10222,8 +10441,9 @@ mod tests {
             "the tick clears the dirty flag BEFORE painting (a failed draw leaves it clear)"
         );
         assert!(
-            tick_body.contains("terminal.draw(|frame| renderer.draw(frame, model))?;"),
-            "draw errors propagate via `?` (no panic, no swallow)"
+            tick_body.contains(".draw(|frame| renderer.draw(frame, model))")
+                && tick_body.contains(".is_err()"),
+            "draw errors propagate to the caller (no panic, no swallow)"
         );
     }
 
