@@ -84,6 +84,15 @@ impl Default for MdColors {
     }
 }
 
+/// The item marker of one open list nesting level. `Ordered` carries the
+/// next number to issue: pulldown-cmark hands the list's start number in
+/// `Tag::List(Some(n))` and incrementing per item is the renderer's job.
+#[derive(Debug, Clone, Copy)]
+enum ListMarker {
+    Bullet,
+    Ordered { next: u64 },
+}
+
 /// A pending styled line: spans accumulated for the current source line.
 #[derive(Debug, Default, Clone)]
 struct OpenLine {
@@ -115,8 +124,11 @@ struct LineBuilder {
     em: u8,
     /// Prefix depth of nested blockquotes.
     quote_depth: u8,
-    /// List-item bullet for the current list nesting.
-    list_prefix: Vec<String>,
+    /// List-item marker for the current list nesting. An ordered list
+    /// carries its next item number so `Tag::Item` issues and increments
+    /// it — the constant `"1. "` prefix rendered every item as 1 (the
+    /// bug.md field report).
+    list_markers: Vec<ListMarker>,
     /// Open table nesting (holdback detection).
     table_depth: u8,
     /// The current table row is the header row (render a separator after it).
@@ -311,8 +323,8 @@ impl LineBuilder {
                 self.quote_depth = self.quote_depth.saturating_add(1);
             }
             Tag::List(start) => {
-                let prefix = if start.is_some() { "1. " } else { "• " };
-                self.list_prefix.push(prefix.to_owned());
+                let marker = start.map_or(ListMarker::Bullet, |next| ListMarker::Ordered { next });
+                self.list_markers.push(marker);
             }
             Tag::Item => {
                 self.close_line();
@@ -320,7 +332,13 @@ impl LineBuilder {
                 for _ in 0..self.quote_depth {
                     prefix.push_str("  ");
                 }
-                prefix.push_str(self.list_prefix.last().map_or("", String::as_str));
+                match self.list_markers.last_mut() {
+                    Some(ListMarker::Ordered { next }) => {
+                        prefix = format!("{prefix}{next}. ");
+                        *next += 1;
+                    }
+                    Some(ListMarker::Bullet) | None => prefix.push_str("• "),
+                }
                 let line = self.ensure_open();
                 line.spans.push(Span::raw(prefix));
             }
@@ -364,7 +382,15 @@ impl LineBuilder {
                 self.heading_level = None;
                 self.close_line();
             }
-            TagEnd::Paragraph | TagEnd::List(_) | TagEnd::Item => self.close_line(),
+            TagEnd::Paragraph | TagEnd::Item => self.close_line(),
+            TagEnd::List(_) => {
+                // Pop the closed list's nesting level: a nested list that
+                // ends must hand control back to the enclosing list's
+                // marker, or the outer items after it render with the
+                // inner list's bullet.
+                self.list_markers.pop();
+                self.close_line();
+            }
             TagEnd::CodeBlock => {
                 self.in_code_block = false;
                 self.close_line();
@@ -793,6 +819,55 @@ mod tests {
         assert!(
             !joined.iter().any(|l| l.contains('*')),
             "no markup asterisks leak: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn test_markdown_ordered_list_increments_item_numbers() {
+        // The bug.md field report: `1. ... \n 2. ...` rendered every item
+        // with the constant `1. ` prefix. An ordered list numbers each
+        // item from the list's start number, incrementing per item.
+        let out = render_markdown("1. 头部\n2. 尾部\n3. 其他\n");
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        assert_eq!(joined.len(), 3, "one line per item: {joined:?}");
+        assert_eq!(
+            joined[0], "1. 头部",
+            "first item keeps start number: {joined:?}"
+        );
+        assert_eq!(joined[1], "2. 尾部", "second item increments: {joined:?}");
+        assert_eq!(joined[2], "3. 其他", "third item increments: {joined:?}");
+    }
+
+    #[test]
+    fn test_markdown_ordered_list_start_number_and_nesting() {
+        // pulldown-cmark carries the list's start number in
+        // `Tag::List(Some(n))`; a list starting at 3 must render 3, 4.
+        // An unordered list stays bullets, and a nested list pushes its
+        // own numbering level.
+        let out = render_markdown("3. 三\n4. 四\n");
+        let joined: Vec<String> = out.lines.iter().map(text).collect();
+        assert_eq!(joined[0], "3. 三", "start number is honored: {joined:?}");
+        assert_eq!(
+            joined[1], "4. 四",
+            "counting continues from start: {joined:?}"
+        );
+
+        let nested = render_markdown("1. 外\n   - 内一\n   - 内二\n2. 外二\n");
+        let joined: Vec<String> = nested.lines.iter().map(text).collect();
+        assert!(
+            joined.iter().any(|l| l.starts_with("1. 外")),
+            "outer item keeps its number: {joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .filter(|l| l.contains("内"))
+                .all(|l| l.contains('•')),
+            "inner unordered items are bullets: {joined:?}"
+        );
+        assert!(
+            joined.iter().any(|l| l.starts_with("2. 外二")),
+            "outer numbering resumes after the nested list: {joined:?}"
         );
     }
 }

@@ -157,6 +157,16 @@ TUI（pi、claude-code、codex）观感差距大。
   当 解析含行内码/链接/斜体的 md
   那么 行内码 cyan、链接 cyan+下划线、斜体 italic（克制 4 语义色 + 修饰）
 
+场景: 有序列表编号递增
+  测试: test_markdown_ordered_list_increments_item_numbers
+  当 解析 `1. / 2. / 3.` 顺序列表（话语料 bug.md 症状：全部序号渲染为 1）
+  那么 逐项编号从列表起始号发出并递增（`1. / 2. / 3.`），无序列表保持 `•`
+
+场景: 有序列表起始号与嵌套
+  测试: test_markdown_ordered_list_start_number_and_nesting
+  当 解析起始号非 1 的有序列表与嵌套子弹列表
+  那么 起始号被保留（`3. / 4.`）、无序子层为 `•`、子层结束后外层编号恢复递增
+
 场景: 流式表格 holdback
   测试: test_markdown_table_holdback_unclosed_off_screen
   假设 表格 block 尚未结束（流式中途截断）
