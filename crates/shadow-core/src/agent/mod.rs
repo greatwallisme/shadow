@@ -27,7 +27,7 @@ use crate::tooling::TodoTool;
 use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator, ToolRegistry};
 mod hooks;
 
-use self::hooks::HookVerdict;
+use self::hooks::{HookEngine, HookVerdict};
 
 // The reminder's lead sentence (contract 174) lives in the prompt texts
 // single source; imported above.
@@ -160,6 +160,60 @@ impl CtxSnapshot {
     }
 }
 
+/// The loop's cancellation plane (contracts 048 / 153): the cancel flag and
+/// its monotonic generation, owned by the component (C2 decomposition) so
+/// `AgentLoop` reaches the pair only through these methods. The consistency
+/// protocol lives here and only here: every `cancel` advances the epoch, so
+/// a later `reset` can never undo a cancel the in-flight turn has not
+/// observed, and the flag is the same `Arc` the tool layer parks against
+/// (contract 153) and the drivers clone to interrupt an in-flight turn
+/// (contract 048).
+#[derive(Debug, Default)]
+struct CancelFlag {
+    /// Set when a cancellation was requested; cleared only by the
+    /// generation-guarded `reset`.
+    cancelled: Arc<AtomicBool>,
+    /// Monotonic cancel generation; guards `reset` from undoing a newer
+    /// `cancel` the in-flight turn has not yet observed.
+    epoch: Arc<AtomicUsize>,
+}
+
+impl CancelFlag {
+    /// Requests cancellation; the current turn aborts at the next checkpoint.
+    /// Each cancel advances the epoch so a later `reset` can never undo a
+    /// cancel the in-flight turn has not observed yet.
+    fn cancel(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears a previous cancel so the loop can be driven again. The clear is
+    /// generation-guarded: if another `cancel` arrived after the `reset`
+    /// caller decided to clear, that newer cancel stands.
+    fn reset(&self) {
+        let observed = self.epoch.load(Ordering::SeqCst);
+        let _ = self
+            .cancelled
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
+        // A cancel racing in between the load and the store still wins.
+        if self.epoch.load(Ordering::SeqCst) != observed {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether cancellation has been requested.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// A clone of the flag, so a driver can interrupt an in-flight turn
+    /// without borrowing the loop (contract 048) and the tool layer unwinds
+    /// a parked approval on interrupt (contract 153).
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
 /// The agent main loop.
 #[derive(Debug)]
 pub struct AgentLoop {
@@ -194,10 +248,10 @@ pub struct AgentLoop {
     /// drained into the next turn's stream, so they are persisted and resumed
     /// (contract 044).
     pending_events: Vec<Event>,
-    cancelled: Arc<AtomicBool>,
-    /// Monotonic cancel generation; guards `reset` from undoing a newer
-    /// `cancel` the in-flight turn has not yet observed.
-    cancel_epoch: Arc<AtomicUsize>,
+    /// Cancellation plane (contracts 048/153): flag + generation, owned by
+    /// the [`CancelFlag`] component — the consistency protocol (epoch-guarded
+    /// reset) lives there, and the loop reaches it only through its methods.
+    cancel: CancelFlag,
     /// Opt-in whole-turn wall clock (`None` by default — the reference
     /// harnesses bound a turn by provider idle timeouts and the context
     /// window, never a whole-turn deadline; shadow-143). When set, the turn
@@ -304,22 +358,14 @@ pub struct AgentLoop {
     /// emit_event anchor dispatches every mapped event fire-and-forget and
     /// `pre_tool_use` deny decisions gate the tool approval path.
     ///
-    /// C2 interface contract (C1 decomposition note): this field and the two
-    /// locks below (`hook_diagnostics`, `pending_hook_events`) are touched
-    /// ONLY from `agent/hooks.rs` — the C2 `HookEngine` extraction moves
-    /// them into that component without any caller-visible change.
+    /// C2 interface contract (decomposition note): this field is touched
+    /// ONLY from `agent/hooks.rs`, alongside the [`HookEngine`] component
+    /// that owns the hook-side shared locks.
     hooks: Option<Arc<shadow_hooks::HookRunner>>,
-    /// Diagnostic trail of hook runs (contract 163 执行留痕): one rendered
-    /// line per execution since session start, capped. Failures are never
-    /// silent — a timeout or a failed command lands here. Shared with the
-    /// spawned observability dispatches through the `Arc`.
-    hook_diagnostics: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Queue of `hook_failed` kinds produced by BACKGROUND hook dispatches
-    /// (contract 184 F4): the turn boundaries drain it into the session
-    /// event list so a failure from a fire-and-forget hook is persisted, not
-    /// lost when the process exits. Kinds only — the envelope is filled at
-    /// drain time by the boundary that owns the seq/turn_id allocation.
-    pending_hook_events: Arc<std::sync::Mutex<Vec<EventKind>>>,
+    /// The hook-side shared state (contract 163/184): the diagnostic trail
+    /// and the background-failure queue, owned by the [`HookEngine`]
+    /// component — the loop reaches neither lock directly.
+    hook_engine: HookEngine,
     /// The text submitted through [`Self::submit_prompt`] (contract 076's
     /// single entry) and not yet consumed by the prompt hook face (163
     /// review fix F6). `Some` ONLY for real submissions — `inject` /
@@ -530,10 +576,10 @@ impl AgentLoop {
         context: Arc<ToolContext>,
     ) -> Self {
         let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancelFlag::default();
         // The turn's cancel flag reaches the tool layer (contract 153): a
         // parked approval must unwind when the turn is interrupted.
-        let _unused = context.cancel.set(Arc::clone(&cancelled));
+        let _unused = context.cancel.set(cancel.flag());
         // The window comes from the provider's capability table (the
         // compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no window constant of its own.
@@ -556,8 +602,7 @@ impl AgentLoop {
             environment_memo: Arc::new(RwLock::new(None)),
             last_events: Vec::new(),
             pending_events: Vec::new(),
-            cancelled,
-            cancel_epoch: Arc::new(AtomicUsize::new(0)),
+            cancel,
             turn_timeout: None,
             max_output_tokens: None,
             turn_counter: 0,
@@ -578,8 +623,7 @@ impl AgentLoop {
             auto_compact_failures: 0,
             auto_compact_breaker_notice_sent: false,
             hooks: None,
-            hook_diagnostics: Arc::new(std::sync::Mutex::new(Vec::new())),
-            pending_hook_events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            hook_engine: HookEngine::default(),
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
@@ -1289,8 +1333,7 @@ impl AgentLoop {
     /// Each cancel advances the epoch so a later `reset` can never undo a
     /// cancel the in-flight turn has not observed yet.
     pub fn cancel(&self) {
-        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
     }
 
     /// A clone of the cancellation flag, so a driver can interrupt an in-flight
@@ -1299,21 +1342,14 @@ impl AgentLoop {
     /// this signal, and the turn aborts at its next checkpoint.
     #[must_use]
     pub fn cancel_signal(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+        self.cancel.flag()
     }
 
     /// Clears a previous cancel so the loop can be driven again. The clear is
     /// generation-guarded: if another `cancel` arrived after the `reset`
     /// caller decided to clear, that newer cancel stands.
     pub fn reset(&self) {
-        let observed = self.cancel_epoch.load(Ordering::SeqCst);
-        let _ = self
-            .cancelled
-            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
-        // A cancel racing in between the load and the store still wins.
-        if self.cancel_epoch.load(Ordering::SeqCst) != observed {
-            self.cancelled.store(true, Ordering::SeqCst);
-        }
+        self.cancel.reset();
     }
 
     /// Applies a steering instruction to the conversation.
@@ -1423,7 +1459,7 @@ impl AgentLoop {
     /// Whether the loop has been cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancel.is_cancelled()
     }
 
     /// The provider's model identifier, from the loop's own provider — the
@@ -11027,6 +11063,142 @@ mod tests {
             !none_kinds.is_empty(),
             "delta/bookkeeping kinds have no hook face by design"
         );
+    }
+
+    #[test]
+    fn test_hook_and_cancel_locks_component_privatized_structural() {
+        // C2 decomposition guard: the four hook/cancel shared locks no
+        // longer live on the struct — the CancelFlag component owns the
+        // cancel pair (flag + epoch), the HookEngine component owns the
+        // hook pair (diagnostics trail + pending failure queue). The struct
+        // text carries no such field, and production code reaches both
+        // components ONLY through their methods: zero direct `self.` touches
+        // outside the components' own definitions. A regression that
+        // re-materializes a naked `Arc<Mutex<..>>` / cancel field on the
+        // struct — or that touches the lock from outside its component —
+        // makes this red.
+        let mod_source = include_str!("mod.rs");
+        let hooks_source = include_str!("hooks.rs");
+        let production = &mod_source[..mod_source.find("#[cfg(test)]").unwrap_or(mod_source.len())];
+        let hooks_production = &hooks_source[..hooks_source
+            .find("#[cfg(test)]")
+            .unwrap_or(hooks_source.len())];
+        // The CancelFlag component lives in THIS file: slice its definition
+        // out of the scanned text so the component's own private fields and
+        // impl body do not count as violations. Anchors are the component's
+        // doc head and the main-loop doc that immediately follows it.
+        let cancel_start = production
+            .find("/// The loop's cancellation plane")
+            .expect("the CancelFlag component doc exists");
+        let cancel_end = production
+            .find("/// The agent main loop.")
+            .expect("the main-loop doc follows the CancelFlag component");
+        let mut without_component = String::with_capacity(production.len());
+        without_component.push_str(&production[..cancel_start]);
+        without_component.push_str(&production[cancel_end..]);
+        // The struct no longer carries the four fields (the struct doc /
+        // field doc text may still mention the contracts, so the patterns
+        // pin the FIELD forms, not the words).
+        assert!(
+            !without_component.contains("cancelled: Arc<"),
+            "the cancel flag field left the struct (C2 CancelFlag)"
+        );
+        assert!(
+            !without_component.contains("cancel_epoch: Arc<"),
+            "the cancel epoch field left the struct (C2 CancelFlag)"
+        );
+        assert!(
+            !without_component.contains("hook_diagnostics: Arc<"),
+            "the hook trail lock field left the struct (C2 HookEngine)"
+        );
+        assert!(
+            !without_component.contains("pending_hook_events: Arc<"),
+            "the hook queue lock field left the struct (C2 HookEngine)"
+        );
+        // The components exist and own the state privately.
+        assert!(
+            production.contains("struct CancelFlag {"),
+            "the CancelFlag component is declared beside the loop"
+        );
+        assert!(
+            hooks_production.contains("struct HookEngine {"),
+            "the HookEngine component is declared in the hook face"
+        );
+        assert!(
+            hooks_production.contains("diagnostics: TrailHandle"),
+            "HookEngine owns the trail lock as a private field"
+        );
+        assert!(
+            hooks_production.contains("pending_events: QueueHandle"),
+            "HookEngine owns the failure-queue lock as a private field"
+        );
+        // The handles stay `Arc`-shared: the spawned observability
+        // dispatches outlive the call, so the engine hands out clones
+        // (the type aliases are the single shape source).
+        assert!(
+            hooks_production.contains("type TrailHandle = Arc<std::sync::Mutex<Vec<String>>>;"),
+            "the trail handle keeps the Arc-shared shape"
+        );
+        assert!(
+            hooks_production.contains("type QueueHandle = Arc<std::sync::Mutex<Vec<EventKind>>>;"),
+            "the queue handle keeps the Arc-shared shape"
+        );
+        assert!(
+            production.contains("cancelled: Arc<AtomicBool>")
+                && production.contains("epoch: Arc<AtomicUsize>"),
+            "CancelFlag owns the flag and epoch as private fields"
+        );
+        // Zero direct touches of the privatized state outside the components'
+        // own impl bodies: the loop and the hook face reach the flag/trail/
+        // queue only through component methods (AgentLoop::cancel_signal /
+        // hook_diagnostics are the frozen pub API delegations). The HookEngine
+        // impl is sliced out like the CancelFlag one (it necessarily locks its
+        // own fields); the patterns cover BOTH the old naked-field forms and
+        // the bypass form (`self.<component>.<inner-field>` — a regression
+        // that reaches around the component's method boundary).
+        let engine_start = hooks_production
+            .find("impl HookEngine {")
+            .expect("the HookEngine impl exists");
+        let mut hooks_face = String::with_capacity(hooks_production.len());
+        hooks_face.push_str(&hooks_production[..engine_start]);
+        hooks_face.push_str(
+            &hooks_production[hooks_production[engine_start..]
+                .find("\n}\n")
+                .map(|rel| engine_start + rel + 3)
+                .expect("the HookEngine impl closes")..],
+        );
+        let hooks_face = hooks_face.as_str();
+        // Banned touch shapes. `must_call` names are component methods that
+        // ARE the legal delegation — every occurrence must be the call form
+        // (`prefix(`); any other suffix is a field reach-around. The rest
+        // have no legal form in production text at all.
+        for (direct, must_call) in [
+            ("self.cancelled", false),
+            ("self.cancel_epoch", false),
+            ("self.hook_diagnostics", false),
+            ("self.pending_hook_events", false),
+            ("self.cancel.cancelled", false),
+            ("self.cancel.epoch", false),
+            ("self.cancel.cancel", true),
+            ("self.hook_engine.diagnostics", true),
+            ("self.hook_engine.pending_events", false),
+        ] {
+            for (face, text) in [("loop", without_component.as_str()), ("hooks", hooks_face)] {
+                let total = text.matches(direct).count();
+                if must_call {
+                    let called = text.matches(&format!("{direct}(")).count();
+                    assert_eq!(
+                        total, called,
+                        "{face} face: {direct:?} is only legal as the delegation call"
+                    );
+                } else {
+                    assert_eq!(
+                        total, 0,
+                        "no direct {direct:?} touch survives the C2 privatization ({face} face)"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

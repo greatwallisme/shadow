@@ -2,9 +2,8 @@
 //!
 //! Split from the loop file by the C1 decomposition: the hook face owns the
 //! event-to-face vocabulary, the dispatch table and the diagnostics-trail
-//! helpers. The two shared locks (`hook_diagnostics` and `pending_hook_events`
-//! on the struct) stay on [`AgentLoop`] until C2 extracts the `HookEngine`
-//! component — this file is their only touch face until then.
+//! helpers. The two hook-shared locks live on the [`HookEngine`] component
+//! (C2 decomposition) — this file is their only touch face.
 
 use std::sync::Arc;
 
@@ -16,6 +15,83 @@ use super::AgentLoop;
 // past it the oldest lines are dropped — a hook cannot exhaust memory
 // through a chatty session.
 const HOOK_DIAGNOSTIC_CAP: usize = 128;
+
+/// The shared trail handle: the `Arc` moves into spawned observability
+/// dispatches (which outlive the dispatch call) and backs the engine's
+/// private field.
+type TrailHandle = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// The shared background-failure queue handle: the `Arc` pairs with
+/// [`TrailHandle`] in the spawned dispatch and backs the engine's private
+/// field.
+type QueueHandle = Arc<std::sync::Mutex<Vec<EventKind>>>;
+
+/// The hook-side shared state (C2 decomposition): the diagnostic trail and
+/// the background-failure queue, owned by the component so `AgentLoop`
+/// reaches neither lock directly. The `Arc`s stay shared because the spawned
+/// observability dispatches (and their exit reaper) outlive the dispatch
+/// call — the engine hands out clones through [`Self::handles`] and the
+/// spawned task bodies are unchanged from the pre-extraction shape.
+#[derive(Debug, Default)]
+pub(super) struct HookEngine {
+    /// The diagnostic trail (contract 163 执行留痕): rendered lines for
+    /// every awaited hook run this session produced, oldest first, capped
+    /// at [`HOOK_DIAGNOSTIC_CAP`]. Session-lifetime state, never persisted.
+    diagnostics: TrailHandle,
+    /// The queue of `hook_failed` kinds produced by BACKGROUND hook
+    /// dispatches (contract 184 F4): the turn boundaries drain it into the
+    /// session event list so a failure from a fire-and-forget hook is
+    /// persisted, not lost when the process exits. Kinds only — the envelope
+    /// is filled at drain time by the boundary that owns the seq/turn_id
+    /// allocation.
+    pending_events: QueueHandle,
+}
+
+impl HookEngine {
+    /// Appends one diagnostic line, enforcing [`HOOK_DIAGNOSTIC_CAP`].
+    fn push_trail(&self, line: String) {
+        if let Ok(mut trail) = self.diagnostics.lock() {
+            if trail.len() >= HOOK_DIAGNOSTIC_CAP {
+                let overflow = trail.len() + 1 - HOOK_DIAGNOSTIC_CAP;
+                trail.drain(..overflow);
+            }
+            trail.push(line);
+        }
+    }
+
+    /// A snapshot of the diagnostic trail, oldest first.
+    fn diagnostics(&self) -> Vec<String> {
+        self.diagnostics
+            .lock()
+            .map(|trail| trail.clone())
+            .unwrap_or_default()
+    }
+
+    /// Takes every queued background-failure kind, leaving the queue empty.
+    fn take_pending_events(&self) -> Vec<EventKind> {
+        self.pending_events
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    /// Queues one background-failure kind (contract 184 F4).
+    fn queue_event(&self, kind: EventKind) {
+        if let Ok(mut queue) = self.pending_events.lock() {
+            queue.push(kind);
+        }
+    }
+
+    /// Clones of the two shared handles for a spawned observability
+    /// dispatch: `(trail, queue)`. The task outlives the call, so the
+    /// handles — not the engine — move into it.
+    fn handles(&self) -> (TrailHandle, QueueHandle) {
+        (
+            Arc::clone(&self.diagnostics),
+            Arc::clone(&self.pending_events),
+        )
+    }
+}
 
 /// The single hook dispatch anchor's event mapping (contract 163). An
 /// emission point maps its protocol event to the lifecycle-hook event it
@@ -91,7 +167,7 @@ impl HookFace {
 /// (contract 163 dispatch table — the ONLY place the two vocabularies
 /// meet). Streaming deltas (`text_delta` / `reasoning_delta`) and
 /// frame-shaped bookkeeping (`turn_usage` / `turn_completed` / `steer` /
-/// `bash_exec` / memory / lazy / todo reminders) have no hook face: the
+/// `bash_exec` / memory / lazy / contract-174 reminders) have no hook face: the
 /// reference harnesses attach hooks to lifecycle boundaries, not per-frame.
 pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
     match kind {
@@ -166,8 +242,9 @@ pub(super) enum HookVerdict {
 }
 
 /// Appends one diagnostic line to the shared hook trail, enforcing
-/// [`HOOK_DIAGNOSTIC_CAP`]. Shared by the inline and the spawned dispatch
-/// arms so both faces write the same shape.
+/// [`HOOK_DIAGNOSTIC_CAP`]. The spawned observability dispatches own raw
+/// trail handles (they outlive the dispatch call), so this free function
+/// serves the task body while the awaited arms go through the engine.
 fn push_hook_trail(trail: &std::sync::Mutex<Vec<String>>, line: String) {
     if let Ok(mut trail) = trail.lock() {
         if trail.len() >= HOOK_DIAGNOSTIC_CAP {
@@ -365,7 +442,7 @@ impl AgentLoop {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                        self.hook_engine.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                     match summary.decision {
@@ -379,10 +456,8 @@ impl AgentLoop {
                     }
                 }
                 Err(error) => {
-                    push_hook_trail(
-                        &self.hook_diagnostics,
-                        format!("{} dispatch failed: {error}", hook_event.as_str()),
-                    );
+                    self.hook_engine
+                        .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
                 }
             }
             return HookVerdict::None;
@@ -397,15 +472,13 @@ impl AgentLoop {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                        self.hook_engine.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                 }
                 Err(error) => {
-                    push_hook_trail(
-                        &self.hook_diagnostics,
-                        format!("{} dispatch failed: {error}", hook_event.as_str()),
-                    );
+                    self.hook_engine
+                        .push_trail(format!("{} dispatch failed: {error}", hook_event.as_str()));
                 }
             }
             return HookVerdict::None;
@@ -423,7 +496,7 @@ impl AgentLoop {
             let injection = match &run {
                 Ok(summary) => {
                     for execution in &summary.executions {
-                        push_hook_trail(&self.hook_diagnostics, render_hook_line(execution));
+                        self.hook_engine.push_trail(render_hook_line(execution));
                     }
                     summary
                         .executions
@@ -488,8 +561,7 @@ impl AgentLoop {
         // hook failure reaches the session log and the audit projection
         // instead of dying with the process.
         let runner = Arc::clone(runner);
-        let trail = Arc::clone(&self.hook_diagnostics);
-        let pending = Arc::clone(&self.pending_hook_events);
+        let (trail, pending) = self.hook_engine.handles();
         tokio::spawn(async move {
             match runner.run(hook_event, &context, matcher.as_deref()).await {
                 Ok(summary) => {
@@ -531,15 +603,12 @@ impl AgentLoop {
         turn_id: &str,
     ) {
         for kind in hook_failure_events(hook_event, summary) {
-            push_hook_trail(
-                &self.hook_diagnostics,
-                format!(
-                    "hook_failed event={} hook={} reason={}",
-                    kind_hook_label(&kind),
-                    kind_hook(&kind),
-                    kind_hook_reason(&kind)
-                ),
-            );
+            self.hook_engine.push_trail(format!(
+                "hook_failed event={} hook={} reason={}",
+                kind_hook_label(&kind),
+                kind_hook(&kind),
+                kind_hook_reason(&kind)
+            ));
             // Contract 184 F4 (review revision): awaited-face failures
             // carry the TRIGGERING anchor event's turn_id, so the record
             // groups with its turn on every consumer. The record pushes
@@ -568,11 +637,7 @@ impl AgentLoop {
         events: &mut Vec<Event>,
         turn_id: &str,
     ) {
-        let kinds: Vec<EventKind> = self
-            .pending_hook_events
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
+        let kinds: Vec<EventKind> = self.hook_engine.take_pending_events();
 
         for kind in kinds {
             self.emit_event(
@@ -612,14 +677,12 @@ impl AgentLoop {
             return;
         };
         let reaped = runner.reap_in_flight_public();
-        if let Ok(mut queue) = self.pending_hook_events.lock() {
-            for (label, event, reason) in reaped {
-                queue.push(EventKind::HookFailed {
-                    hook: label,
-                    event: event.as_str().to_owned(),
-                    reason,
-                });
-            }
+        for (label, event, reason) in reaped {
+            self.hook_engine.queue_event(EventKind::HookFailed {
+                hook: label,
+                event: event.as_str().to_owned(),
+                reason,
+            });
         }
     }
 
@@ -628,10 +691,7 @@ impl AgentLoop {
     /// session's own seq face).
     #[must_use]
     pub fn take_pending_hook_failures(&self) -> Vec<EventKind> {
-        self.pending_hook_events
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+        self.hook_engine.take_pending_events()
     }
 
     /// The hook diagnostic trail (contract 163 执行留痕): rendered lines for
@@ -640,9 +700,6 @@ impl AgentLoop {
     /// session-lifetime state, never persisted.
     #[must_use]
     pub fn hook_diagnostics(&self) -> Vec<String> {
-        self.hook_diagnostics
-            .lock()
-            .map(|trail| trail.clone())
-            .unwrap_or_default()
+        self.hook_engine.diagnostics()
     }
 }
