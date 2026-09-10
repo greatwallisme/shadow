@@ -27,6 +27,14 @@ estimate: 1d
 读 ctx 占用并走 tick 类脏路径呈现；估算算法仍是 `estimate_tokens_messages` 单源，
 回合完成臂的全量 `refresh_stats`（cache_hit 等诊断面）语义不变。
 
+2026-09-10 用户变更（原地修订）：cache_hit 诊断面同样中途刷新。用户报告 hit
+读数整回合冻结、刷新观感迟滞。修复 = core 侧新增 `HitRateSnapshot` 原子句柄
+（镜像 CtxSnapshot 形态：`Arc<(AtomicU64, AtomicBool)>`，tenths-of-a-percent
++ 存在位），在每次 `cache_diagnostics.record` 后发布稳态命中率（诊断器仍是
+唯一计算单源，快照只是发布通道）；CLI 在 pin `run` 前克隆句柄，ticker 臂与
+ctx 快照同读。ctx 的 phase 边界跳变维持不变——流式文本与工具执行期间消息
+存储不增长，快照无新值可发布，属 181 单源纪律的刻意设计。
+
 ## 已定决策
 
 - **实现先决条件（用户 2026-08-30 定夺）：归因探针基线先行落盘，未跑探针不得开始
@@ -47,7 +55,13 @@ estimate: 1d
   （快照只是它的发布通道，不引入第二套估算）。CLI 在 pin `run` 前克隆快照句柄，
   mid-turn 从句柄读值，回合完成/空闲路径的 `refresh_stats` 同改从快照读
   used/window（单一消费源），cache_hit 等诊断面仍在回合完成时全量刷新
+  （2026-09-10 修订：cache_hit 改为经 HitRateSnapshot 快照中途刷新，见上）
 <!-- lint-ack: decision-coverage — 由消息增长发布快照场景覆盖 -->
+- 稳态命中率中途刷新（2026-09-10 修订）：`HitRateSnapshot` 持有
+  `Arc<(AtomicU64, AtomicBool)>`（tenths-of-a-percent 0..=1000 + 存在位，
+  None 表示尚无稳态数据），发布点=每次 `cache_diagnostics.record` 之后与
+  `clear_session`（归零复位）；显示层一位小数渲染由 UiStats 侧消费时完成
+<!-- lint-ack: decision-coverage — 由 hit-rate 快照发布与 ticker 消费场景覆盖 -->
 - ctx% 的 mid-turn 呈现节律 = tick 类：快照值变化置脏，由 ticker 量化呈现
   （≤10 次/秒），不逐 delta 画 footer；键入/审批/完成等即时类不因本决策改变
 <!-- lint-ack: decision-coverage — 由中途 tick 刷新 stats 场景覆盖 -->
@@ -216,6 +230,24 @@ estimate: 1d
   假设 任一时刻
   当 对比快照 used 与 estimate_tokens_messages(agent.messages())（回合外读）
   那么 两者相等（快照不引入第二套估算）
+
+场景: usage 记录发布命中率快照（2026-09-10 修订）
+  测试:
+    过滤: test_usage_record_publishes_hit_rate
+    层级: 单元
+  假设 一个 AgentLoop 命中率快照句柄已被外部克隆且尚无稳态数据
+  当 回合产出 provider usage 帧并经 cache_diagnostics.record 记账后
+  那么 句柄免借用读到 tenths-of-a-percent 稳态率（与
+       steady_state_hit_rate 同源舍入），无稳态数据时读 None
+
+场景: ticker 中途刷新命中率（2026-09-10 修订）
+  测试:
+    过滤: test_ticker_midturn_refreshes_hit_rate
+    层级: 单元
+  假设 mid-turn 循环持有命中率快照句柄且回合已发布新的稳态率
+  当 ticker 唤醒
+  那么 model.stats.cache_hit 从句柄更新（tenths 单位，与
+       refresh_stats 同源）且 stats 变化使本帧置脏
 
 
 ### Rule: burst-rate — 突发期间重绘频率受控

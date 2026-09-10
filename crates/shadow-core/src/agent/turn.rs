@@ -685,6 +685,11 @@ impl AgentLoop {
                         at: self.clock.now(),
                         prefix: self.prefix_fingerprint(&schema_bytes),
                     });
+                    // The new steady-state rate reaches the ticker within
+                    // one tick of the usage chunk (2026-09-10 revision of
+                    // contract 176): the footer no longer freezes the hit
+                    // readout until the turn completes.
+                    self.publish_hit_rate_snapshot();
                     // The same numbers ride the event stream (contract 150):
                     // one emission point, shared by the live bus, the JSONL
                     // and the diagnostics record — the footer's token flow

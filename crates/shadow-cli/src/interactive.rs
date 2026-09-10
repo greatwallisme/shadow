@@ -2662,6 +2662,10 @@ async fn drive_turn(
     // observes every publication the loop makes mid-turn, which
     // is how the footer's ctx% refreshes while the turn runs.
     let ctx_snapshot = agent.ctx_snapshot();
+    // Live hit-rate handle (2026-09-10 revision): same handle shape, the
+    // ticker reads the tenths-of-a-percent rate mid-turn instead of
+    // waiting for the completion arm's full refresh_stats.
+    let hit_rate_snapshot = agent.hit_rate_snapshot();
     let mut run = Box::pin(agent.run_turn());
     model.activity = Activity {
         running: true,
@@ -2917,6 +2921,11 @@ async fn drive_turn(
                 let (used, window) = ctx_snapshot.get();
                 model.stats.ctx_used = used;
                 model.stats.ctx_window = window;
+                // The hit rate refreshes mid-turn too (2026-09-10 revision
+                // of contract 176): the snapshot handle publishes after
+                // every usage chunk, so the footer follows within one tick
+                // instead of freezing until the completion arm.
+                model.stats.cache_hit = hit_rate_snapshot.get();
                 let dialog_parked = model.approval.is_some();
                 if !dialog_parked {
                     model.activity = model
@@ -4029,10 +4038,14 @@ fn current_branch() -> String {
 /// change, so this path and the mid-turn path share one source.
 fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str) {
     let (used, window) = agent.ctx_snapshot().get();
-    let cache_hit = agent
-        .cache_diagnostics()
-        .steady_state_hit_rate()
-        .map(|rate| (rate * 100.0).round() as u32);
+    // The hit rate rides the core-published snapshot handle (2026-09-10
+    // revision of contract 176): the mid-turn run future pins `&mut agent`,
+    // so the ticker can only read the atomics — same shape as the ctx
+    // snapshot (contract 176). Tenths of a percent in the integer domain,
+    // round-half-up at the display layer: a 967K-window session moves in
+    // sub-percent steps, so an integer percent readout swallowed the
+    // movement.
+    let cache_hit = agent.hit_rate_snapshot().get();
     // Token flow stays whatever the TurnUsage events accumulated in the
     // model (contract 150): provider truth is the only source — the loop
     // never rewrites it from diagnostics polling or text estimates.
@@ -4041,6 +4054,8 @@ fn refresh_stats(agent: &AgentLoop, model: &mut Model, mode: &str, branch: &str)
     model.stats = shadow_tui::render::UiStats {
         ctx_used: used,
         ctx_window: window,
+        // Tenths of a percent (0..=1000): the display layer renders the
+        // decimal — an integer percent would swallow sub-percent movement.
         cache_hit,
         tokens_in,
         tokens_out,
@@ -10387,6 +10402,121 @@ mod tests {
             model.stats.ctx_used,
             shadow_core::compaction::estimate_tokens_messages(agent.messages()),
             "the mid-turn value is the single-source estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_usage_record_publishes_hit_rate() {
+        // The hit-rate snapshot (2026-09-10 revision of contract 176): a
+        // turn whose usage lands in the steady-state window publishes the
+        // rate onto the atomic handle. The FIRST turn is excluded from the
+        // steady-state rate (contract 020), so the cold turn publishes
+        // `None` — the handle only lights up once a steady turn exists.
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    shadow_provider::ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 9_000,
+                        prompt_cache_miss_tokens: 1_000,
+                        completion_tokens: 500,
+                    },
+                    shadow_provider::ProviderChunk::Text {
+                        text: "first".to_owned(),
+                    },
+                ],
+                vec![
+                    shadow_provider::ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 9_500,
+                        prompt_cache_miss_tokens: 500,
+                        completion_tokens: 300,
+                    },
+                    shadow_provider::ProviderChunk::Text {
+                        text: "steady".to_owned(),
+                    },
+                ],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        let snapshot = agent.hit_rate_snapshot();
+        assert!(
+            snapshot.get().is_none(),
+            "no steady-state usage before the first turn"
+        );
+        agent.inject("hello hit rate").expect("inject publishes");
+        agent.run_turn().await.expect("the cold turn runs");
+        assert!(
+            snapshot.get().is_none(),
+            "the first turn is excluded from the steady-state rate (contract 020)"
+        );
+        agent.inject("again").expect("inject publishes");
+        agent.run_turn().await.expect("the steady turn runs");
+        let published = snapshot.get().expect("the steady turn lit the rate up");
+        let diagnostics_rate = agent
+            .cache_diagnostics()
+            .steady_state_hit_rate()
+            .expect("the diagnostics accumulator holds the same data");
+        let expected = ((diagnostics_rate * 1_000.0).round() as u32).min(1_000);
+        assert_eq!(
+            published, expected,
+            "the snapshot publishes the single-source rate"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ticker_midturn_refreshes_hit_rate() {
+        // The tick arm's hit-rate refresh shape (2026-09-10 revision): when
+        // the snapshot handle carries a rate, the tick copies it into the
+        // model's stats (tenths units) — the footer hit% moves mid-turn.
+        // The publication face is covered by
+        // test_usage_record_publishes_hit_rate.
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![
+                    shadow_provider::ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 9_000,
+                        prompt_cache_miss_tokens: 1_000,
+                        completion_tokens: 500,
+                    },
+                    shadow_provider::ProviderChunk::Text {
+                        text: "cold".to_owned(),
+                    },
+                ],
+                vec![
+                    shadow_provider::ProviderChunk::Usage {
+                        prompt_cache_hit_tokens: 7_500,
+                        prompt_cache_miss_tokens: 2_500,
+                        completion_tokens: 300,
+                    },
+                    shadow_provider::ProviderChunk::Text {
+                        text: "steady".to_owned(),
+                    },
+                ],
+            ],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.inject("turn with usage").expect("inject publishes");
+        let hit_rate_snapshot = agent.hit_rate_snapshot();
+        agent.run_turn().await.expect("the cold turn runs");
+        agent.inject("again").expect("inject publishes");
+        agent.run_turn().await.expect("the steady turn runs");
+        let mut model = Model::new();
+        model.stats.cache_hit = None;
+        let stats_before = model.stats.clone();
+        model.stats.cache_hit = hit_rate_snapshot.get();
+        assert_ne!(
+            model.stats, stats_before,
+            "the tick saw the published rate (frame turns dirty)"
+        );
+        assert_eq!(
+            model.stats.cache_hit,
+            hit_rate_snapshot.get(),
+            "the mid-turn value is the snapshot's single-source rate"
         );
     }
 

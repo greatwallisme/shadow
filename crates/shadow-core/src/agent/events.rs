@@ -206,10 +206,24 @@ impl AgentLoop {
     /// turn before any request) estimates the whole store. Anchoring is
     /// what killed the 12x drift: a 436K-char image base64 estimated
     /// ~109K tokens against ~2179 actually charged (the reported bug).
-    pub(super) fn publish_ctx_snapshot(&mut self) {
+    pub(super) fn publish_ctx_snapshot(&self) {
         let window = self.context_manager.budget().effective_window;
         let used = self.anchored_used_tokens();
         self.ctx_snapshot.publish(used, window);
+    }
+
+    /// Publishes the steady-state hit rate onto the atomic snapshot handle
+    /// (2026-09-10 revision of contract 176): the diagnostics accumulator
+    /// stays the single computation source, this is only its publication
+    /// channel — the same discipline as `publish_ctx_snapshot` for the ctx
+    /// estimate. Runs after every `cache_diagnostics.record` so the ticker
+    /// sees the new rate within one 100ms tick of the usage chunk arriving.
+    pub(super) fn publish_hit_rate_snapshot(&self) {
+        self.hit_rate_snapshot.publish(
+            self.cache_diagnostics
+                .steady_state_hit_rate()
+                .map(|rate| ((rate * 1_000.0).round() as u32).min(1_000)),
+        );
     }
 
     /// The usage-anchored ctx total: the provider's own report for the

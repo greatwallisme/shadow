@@ -125,6 +125,57 @@ impl CtxSnapshot {
     }
 }
 
+/// Live steady-state cache hit rate (2026-09-10 revision of contract 176):
+/// the rate in TENTHS of a percent (0..=1000, round-half-up at the
+/// publication point) or `None` while no steady-state usage exists,
+/// published atomically after every diagnostics record so the mid-turn
+/// reader (which cannot borrow the agent while `run_turn`'s pinned future
+/// holds it mutably) still sees fresh values — the same shape as
+/// [`CtxSnapshot`]. Cloning shares the same atomics — a handle taken before
+/// the turn keeps publishing.
+#[derive(Clone)]
+pub struct HitRateSnapshot {
+    inner: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicBool)>,
+}
+
+impl std::fmt::Debug for HitRateSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HitRateSnapshot")
+            .field("hit_tenths", &self.get())
+            .finish()
+    }
+}
+
+impl HitRateSnapshot {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        }
+    }
+
+    fn publish(&self, hit_tenths: Option<u32>) {
+        let Some(tenths) = hit_tenths else {
+            self.inner.1.store(false, Ordering::Relaxed);
+            return;
+        };
+        self.inner.0.store(u64::from(tenths), Ordering::Relaxed);
+        self.inner.1.store(true, Ordering::Relaxed);
+    }
+
+    /// The rate as of the last publication: tenths of a percent
+    /// (0..=1000), `None` while no steady-state usage has been recorded.
+    #[must_use]
+    pub fn get(&self) -> Option<u32> {
+        self.inner
+            .1
+            .load(Ordering::Relaxed)
+            .then(|| u32::try_from(self.inner.0.load(Ordering::Relaxed)).unwrap_or(0))
+    }
+}
+
 /// The loop's cancellation plane (contracts 048 / 153): the cancel flag and
 /// its monotonic generation, owned by the component (C2 decomposition) so
 /// `AgentLoop` reaches the pair only through these methods. The consistency
@@ -354,6 +405,12 @@ pub struct AgentLoop {
     /// snapshot is only its publication channel. Cheap: one u64 multiply/add
     /// per store mutation, no allocation.
     ctx_snapshot: CtxSnapshot,
+    /// Live hit-rate snapshot (2026-09-10 revision of contract 176):
+    /// tenths-of-a-percent steady-state rate published after every
+    /// diagnostics record so the ticker refreshes the footer mid-turn
+    /// without borrowing the agent. `CacheDiagnostics` stays the single
+    /// computation source — the snapshot is only its publication channel.
+    hit_rate_snapshot: HitRateSnapshot,
     /// Child records already live-forwarded during a tool segment (review
     /// fix 187-F7 / 188-F6): `(subagent_id, spawn-local seq)` keys recorded
     /// as the select loop emits each forwarded event. The two drain faces
@@ -435,7 +492,7 @@ impl AgentLoop {
         // compiled-in published spec, config-overridable upstream —
         // shadow-144); core holds no window constant of its own.
         let capability_window = provider.capability().context_window;
-        let mut loop_ = Self {
+        let loop_ = Self {
             provider,
             registry,
             // `Arc` (review fix 187-F7 live forwarding): the tool segment's
@@ -478,6 +535,7 @@ impl AgentLoop {
             pending_prompt_hook_text: None,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             ctx_snapshot: CtxSnapshot::new(),
+            hit_rate_snapshot: HitRateSnapshot::new(),
             live_forwarded: std::collections::HashSet::new(),
         };
         // The window publishes at birth: a handle taken before the first
@@ -731,6 +789,8 @@ impl AgentLoop {
         self.end_session_compact(true);
         self.turn_counter = 0;
         self.compact_counter = 0;
+        self.cache_diagnostics = CacheDiagnostics::new();
+        self.publish_hit_rate_snapshot();
         self.publish_ctx_snapshot();
     }
 
@@ -766,6 +826,16 @@ impl AgentLoop {
     #[must_use]
     pub fn ctx_snapshot(&self) -> CtxSnapshot {
         self.ctx_snapshot.clone()
+    }
+
+    /// A shared handle to the live steady-state hit-rate snapshot (2026-09-10
+    /// revision of contract 176): tenths-of-a-percent rate published after
+    /// every provider usage record. The ticker reads this mid-turn — the
+    /// pinned `run_turn` future makes a direct `cache_diagnostics()` borrow
+    /// impossible while the turn runs, so the atomics are the only channel.
+    #[must_use]
+    pub fn hit_rate_snapshot(&self) -> HitRateSnapshot {
+        self.hit_rate_snapshot.clone()
     }
 
     /// The per-session cache usage recorder, fed from every provider usage

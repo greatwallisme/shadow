@@ -911,8 +911,9 @@ pub struct UiStats {
     pub ctx_used: u64,
     /// Effective context window.
     pub ctx_window: u64,
-    /// Steady-state cache hit rate in percent (0..=100), when the window has
-    /// data.
+    /// Steady-state cache hit rate in tenths of a percent (0..=1000,
+    /// round-half-up at the display layer), when the session has recorded
+    /// provider usage.
     pub cache_hit: Option<u32>,
     /// Input tokens (prompt = cache hit + miss, accumulated from TurnUsage
     /// provider truth — contract 150).
@@ -2823,7 +2824,7 @@ fn preview_scene_stats() -> Model {
     model.stats = UiStats {
         ctx_used: 55_000,
         ctx_window: 100_000,
-        cache_hit: Some(99),
+        cache_hit: Some(990),
         tokens_in: 12_000,
         tokens_out: 3_400,
         mode: "ask".to_owned(),
@@ -3668,11 +3669,11 @@ impl Renderer {
         Some(u64::try_from(per_mille.min(1000)).unwrap_or(1000))
     }
 
-    /// Single-source footer context text (contract 154): one decimal below 10%
-    /// with round-half-up, whole percents from 10% up; positive usage is floored
+    /// Single-source footer context text (contract 154, 2026-09-10 revision):
+    /// one decimal at every band with round-half-up; positive usage is floored
     /// at "0.1%" so integer truncation can never render work as zero;
-    /// over-window caps at "100%"; zero usage renders "0%". `None` without a
-    /// window.
+    /// over-window caps at "100.0%"; zero usage renders "0%" (true zero stays
+    /// visually distinct from a positive usage). `None` without a window.
     #[must_use]
     pub fn format_ctx_percent(used: u64, window: u64) -> Option<String> {
         if window == 0 {
@@ -3681,18 +3682,17 @@ impl Renderer {
         if used == 0 {
             return Some("0%".to_owned());
         }
-        // Thousandths of a percent, capped at exactly 100%.
+        // Thousandths of a percent, capped at exactly 100%; the tenths
+        // digit is round-half-up on the thousandths, so the >=10% integer
+        // branch of the banded rule is subsumed (51.708% -> "51.7%",
+        // 9.999% -> "10.0%", 100% -> "100.0%"). The .max(1) floor keeps a
+        // tiny positive usage (e.g. 50 tokens in a 2M window) at "0.1%"
+        // instead of a lying "0.0%".
         let t = (u128::from(used).saturating_mul(100_000) / u128::from(window)).min(100_000);
-        if t >= 10_000 {
-            let pct = (t + 500) / 1000;
-            Some(format!("{pct}%"))
-        } else {
-            // Tenths of a percent, round-half-up; positive usage floors at 0.1%.
-            let tenth = ((t + 50) / 100).max(1);
-            let whole = tenth / 10;
-            let frac = tenth % 10;
-            Some(format!("{whole}.{frac}%"))
-        }
+        let tenth = ((t + 50) / 100).max(1);
+        let whole = tenth / 10;
+        let frac = tenth % 10;
+        Some(format!("{whole}.{frac}%"))
     }
 
     /// Narrow-footer compaction (contract 154): integer band or a sub-1%
@@ -3859,10 +3859,15 @@ impl Renderer {
         if width >= STANDARD_BREAKPOINT {
             push_segment(format!("turn {}", model.turn_count), None);
             if let Some(hit) = model.stats.cache_hit {
-                // `hit` is the steady-state prompt-cache hit RATE in percent
-                // (0..=100): the label names the unit explicitly so it reads
-                // alongside `ctx N%` and the token arrows without ambiguity.
-                push_segment(format!("hit {hit}%"), Some(self.palette.ok));
+                // `hit` is the steady-state prompt-cache hit RATE in tenths
+                // of a percent (0..=1000): one decimal keeps sub-percent
+                // movement visible in a 1M-window session. The label names
+                // the unit explicitly so it reads alongside `ctx N.N%` and
+                // the token arrows without ambiguity.
+                push_segment(
+                    format!("hit {}.{}%", hit / 10, hit % 10),
+                    Some(self.palette.ok),
+                );
             }
             push_segment(
                 format!(
@@ -6032,7 +6037,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
-            cache_hit: Some(99),
+            cache_hit: Some(990),
             tokens_in: 12_000,
             tokens_out: 3_400,
             mode: "ask".to_owned(),
@@ -6041,8 +6046,8 @@ mod tests {
         let lines = render_lines(&mut model, 120, 8);
         let footer = lines.last().expect("footer row");
         assert!(footer.contains("deepseek"), "model always visible");
-        assert!(footer.contains("ctx 50%"), "ctx% always visible");
-        assert!(footer.contains("hit 99%"), "cache hit rate visible");
+        assert!(footer.contains("ctx 50.0%"), "ctx% always visible");
+        assert!(footer.contains("hit 99.0%"), "cache hit rate visible");
         assert!(footer.contains("↑12.0k ↓3.4k"), "token flow visible");
         assert!(footer.contains("ask"), "mode visible");
         assert!(footer.contains("main"), "branch visible");
@@ -6123,9 +6128,12 @@ mod tests {
 
     #[test]
     fn test_ctx_percent_integer_band() {
+        // The 2026-09-10 revision: the former >=10% integer branch is
+        // subsumed by the continuous tenths rule — 51.708% renders one
+        // decimal, not a swallowed "52%".
         assert_eq!(
             Renderer::format_ctx_percent(500_000, 967_000).as_deref(),
-            Some("52%")
+            Some("51.7%")
         );
     }
 
@@ -6157,7 +6165,7 @@ mod tests {
     fn test_ctx_percent_over_window_caps_at_100() {
         assert_eq!(
             Renderer::format_ctx_percent(1_100_000, 967_000).as_deref(),
-            Some("100%")
+            Some("100.0%")
         );
     }
 
@@ -6477,7 +6485,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
-            cache_hit: Some(99),
+            cache_hit: Some(990),
             tokens_in: 12_000,
             tokens_out: 3_400,
             mode: "ask".to_owned(),
@@ -6485,16 +6493,16 @@ mod tests {
         };
         let wide = render_lines(&mut model, 120, 8);
         let wide_footer = wide.last().expect("footer");
-        assert!(wide_footer.contains("hit 99%"), "wide keeps hit rate");
+        assert!(wide_footer.contains("hit 99.0%"), "wide keeps hit rate");
 
         let standard = render_lines(&mut model, 60, 8);
         let standard_footer = standard.last().expect("footer");
         assert!(
-            !standard_footer.contains("hit 99%"),
+            !standard_footer.contains("hit 99.0%"),
             "60 cols drops hit rate"
         );
         assert!(standard_footer.contains("deepseek"), "model survives");
-        assert!(standard_footer.contains("ctx 50%"), "ctx% survives");
+        assert!(standard_footer.contains("ctx 50.0%"), "ctx% survives");
     }
 
     #[test]
@@ -6536,7 +6544,13 @@ mod tests {
             let lines = render_lines(&mut model, width, 10);
             let joined = lines.join("\n");
             assert!(joined.contains("deepseek"), "model visible at {width} cols");
-            assert!(joined.contains("ctx 50%"), "ctx% visible at {width} cols");
+            // Standard widths render the decimal; below the narrow
+            // breakpoint the compact integer form shows (contract 154
+            // narrow degradation). Both keep ctx visible.
+            assert!(
+                joined.contains("ctx 50.0%") || joined.contains("ctx 50%"),
+                "ctx% visible at {width} cols"
+            );
         }
     }
 
@@ -6796,7 +6810,7 @@ mod tests {
         model.stats = super::UiStats {
             ctx_used: 50_000,
             ctx_window: 100_000,
-            cache_hit: Some(97),
+            cache_hit: Some(970),
             tokens_in: 9_000,
             tokens_out: 1_200,
             mode: "ask".to_owned(),
@@ -6814,7 +6828,7 @@ mod tests {
             "✓Bash",
             "Compaction",
             "❯继续",
-            "ctx50%",
+            "ctx50.0%",
             "deepseek",
         ] {
             assert!(
