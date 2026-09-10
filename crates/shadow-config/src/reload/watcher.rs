@@ -17,6 +17,53 @@ pub struct DebouncedWatcher {
     _watcher: notify::RecommendedWatcher,
 }
 
+/// The debouncer's pure decision core (contract 019 revision): events and
+/// quiet ticks arrive with an INJECTED clock, so the coalescing semantics —
+/// one report per write-silence window, never mid-burst, never duplicated —
+/// are unit-testable without wall-clock scheduling. The extraction is the
+/// 2026-09-11 flake fix: the exact-count property ("a burst reports once")
+/// was provable only through the real watcher, where two adjacent test
+/// writes can be split into two silence windows by a >200ms scheduler stall
+/// under load — a LEGITIMATE debouncer behavior failing the test through no
+/// product defect (reproduced under a compile-storm hammer: 81 passed,
+/// 1 failed, exactly the first-full-workspace-run signature).
+#[derive(Debug, Default)]
+struct DebounceCore {
+    /// Paths collected since the last flush, deduped.
+    pending: Vec<PathBuf>,
+    /// When the last event arrived (elapsed since watch start); `None`
+    /// after a flush until the next event re-arms the window.
+    last_event: Option<Duration>,
+}
+
+impl DebounceCore {
+    /// One filesystem event at `now`: its paths join the pending batch
+    /// (deduped) and the silence window restarts.
+    fn on_event(&mut self, now: Duration, paths: impl IntoIterator<Item = PathBuf>) {
+        self.last_event = Some(now);
+        for path in paths {
+            if !self.pending.contains(&path) {
+                self.pending.push(path);
+            }
+        }
+    }
+
+    /// One quiet tick at `now` (no event for one poll step): flushes the
+    /// batch iff the write stream has been silent for the full debounce
+    /// window — a long writer that keeps event gaps under the window is
+    /// never flushed mid-write, so the reader never parses a torn file
+    /// (the write-silence window, contract 052).
+    fn on_quiet_tick(&mut self, now: Duration, debounce: Duration) -> Vec<PathBuf> {
+        match self.last_event {
+            Some(last) if now.saturating_sub(last) >= debounce => {
+                self.last_event = None;
+                std::mem::take(&mut self.pending)
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl DebouncedWatcher {
     /// Starts watching `dir` recursively with a quiet `debounce` window.
     ///
@@ -31,13 +78,10 @@ impl DebouncedWatcher {
             .map_err(|e| e.to_string())?;
         let (out_tx, out_rx) = mpsc::channel::<PathBuf>();
         std::thread::spawn(move || {
-            let mut pending: Vec<PathBuf> = Vec::new();
-            // When the last filesystem event arrived. A batch is flushed only
-            // once the write stream goes quiet for the full debounce window
-            // (a write-silence window, contract 052): a long writer that
-            // outlives the window is NOT reloaded mid-write, so the reader
-            // never parses a torn file.
-            let mut last_event: Option<Instant> = None;
+            // The coalescing decisions live in the pure core; this shell only
+            // injects the clock and pumps the channels.
+            let mut core = DebounceCore::default();
+            let started = Instant::now();
             // Poll in small steps so a full batch flushes within `debounce` of
             // the last event even while the filesystem keeps emitting. The
             // floor keeps a `ZERO` debounce from busy-spinning: recv_timeout(0)
@@ -47,23 +91,16 @@ impl DebouncedWatcher {
                 .max(Duration::from_millis(1));
             loop {
                 match event_rx.recv_timeout(tick) {
-                    Ok(Ok(event)) => {
-                        // Any event resets the silence window.
-                        last_event = Some(Instant::now());
-                        for path in event.paths {
-                            if !pending.contains(&path) {
-                                pending.push(path);
-                            }
-                        }
-                    }
+                    Ok(Ok(event)) => core.on_event(started.elapsed(), event.paths),
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // The stream has been quiet for `tick`; flush only when
-                        // the silence has lasted the full debounce window.
-                        if last_event.is_some_and(|t| t.elapsed() >= debounce)
-                            && !flush_batch(&mut pending, &mut last_event, &out_tx)
-                        {
-                            return;
+                        // The stream has been quiet for `tick`; the core decides
+                        // whether the silence has lasted the full window. A send
+                        // failure means the receiver went away: stop watching.
+                        for path in core.on_quiet_tick(started.elapsed(), debounce) {
+                            if out_tx.send(path).is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -83,22 +120,6 @@ impl DebouncedWatcher {
     pub fn next_change(&self, timeout: Duration) -> Option<PathBuf> {
         self.rx.recv_timeout(timeout).ok()
     }
-}
-
-/// Emits a coalesced batch and closes the silence window. Returns `false` when
-/// the receiver went away (the caller should stop watching).
-fn flush_batch(
-    pending: &mut Vec<PathBuf>,
-    last_event: &mut Option<Instant>,
-    out_tx: &mpsc::Sender<PathBuf>,
-) -> bool {
-    for path in std::mem::take(pending) {
-        if out_tx.send(path).is_err() {
-            return false;
-        }
-    }
-    *last_event = None;
-    true
 }
 
 #[cfg(test)]
@@ -150,9 +171,11 @@ mod tests {
             drop(f);
             std::thread::sleep(Duration::from_millis(25));
         }
-        // The flush fires only after the last write goes quiet.
+        // The flush fires only after the last write goes quiet (the margin is
+        // generous on purpose: this is the integration face; the exact
+        // window semantics are proven deterministically on the pure core).
         let change = watcher
-            .next_change(Duration::from_secs(2))
+            .next_change(Duration::from_secs(3))
             .expect("a change is emitted after the write goes quiet");
         assert!(
             change.ends_with("config.toml"),
@@ -164,6 +187,123 @@ mod tests {
         assert!(
             content.contains("line 4"),
             "complete file, not torn: {content}"
+        );
+    }
+
+    /// The debounce window the pure-core battery reasons against.
+    const CORE_WINDOW: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn test_debounce_core_coalesces_burst_into_one_report() {
+        // The contracted property (019 critical: 无重复触发), proven WITHOUT
+        // wall-clock luck: two writes 5ms apart inside the window flush
+        // exactly once — never mid-burst — and silence afterwards stays
+        // silent.
+        let mut core = super::DebounceCore::default();
+        let file = PathBuf::from("/w/SKILL.md");
+        core.on_event(Duration::from_millis(0), [file.clone()]);
+        core.on_event(Duration::from_millis(5), [file.clone()]);
+        for tick in [50, 100, 150, 200] {
+            assert!(
+                core.on_quiet_tick(Duration::from_millis(tick), CORE_WINDOW)
+                    .is_empty(),
+                "no mid-burst flush at {tick}ms"
+            );
+        }
+        // last_event = 5ms: the first qualifying tick is 205ms+.
+        let flushed = core.on_quiet_tick(Duration::from_millis(250), CORE_WINDOW);
+        assert_eq!(
+            flushed,
+            vec![file],
+            "one flush carrying the file once (deduped)"
+        );
+        for tick in [300, 400, 1000] {
+            assert!(
+                core.on_quiet_tick(Duration::from_millis(tick), CORE_WINDOW)
+                    .is_empty(),
+                "no duplicate report at {tick}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn test_debounce_core_long_writer_never_flushes_mid_write() {
+        // A writer that keeps event gaps under the window outlives it: zero
+        // flushes while it writes (the torn-read discipline), then exactly
+        // one after it stops.
+        let mut core = super::DebounceCore::default();
+        let file = PathBuf::from("/w/config.toml");
+        // Events every 80ms for 400ms; interleaved quiet ticks all fail to
+        // flush because the silence never reaches the 200ms window.
+        for (event_at, tick_at) in [(0, 50), (80, 130), (160, 210), (240, 290), (320, 370)] {
+            core.on_event(Duration::from_millis(event_at), [file.clone()]);
+            assert!(
+                core.on_quiet_tick(Duration::from_millis(tick_at), CORE_WINDOW)
+                    .is_empty(),
+                "mid-write flush at tick {tick_at}ms"
+            );
+        }
+        // The writer stops at 320ms: the first qualifying tick is 520ms+.
+        assert!(
+            core.on_quiet_tick(Duration::from_millis(500), CORE_WINDOW)
+                .is_empty(),
+            "180ms of silence is still under the window"
+        );
+        let flushed = core.on_quiet_tick(Duration::from_millis(530), CORE_WINDOW);
+        assert_eq!(flushed, vec![file], "one flush after the writer stops");
+    }
+
+    #[test]
+    fn test_debounce_core_split_bursts_report_per_window() {
+        // The legitimate split (the 2026-09-11 flake's shape): bursts
+        // separated by a real >=-window gap are two silence windows, so
+        // exactly two reports — never merged into one, never a third.
+        let mut core = super::DebounceCore::default();
+        let file = PathBuf::from("/w/SKILL.md");
+        core.on_event(Duration::from_millis(0), [file.clone()]);
+        core.on_event(Duration::from_millis(5), [file.clone()]);
+        assert_eq!(
+            core.on_quiet_tick(Duration::from_millis(250), CORE_WINDOW),
+            vec![file.clone()],
+            "first window reports"
+        );
+        core.on_event(Duration::from_millis(600), [file.clone()]);
+        assert!(
+            core.on_quiet_tick(Duration::from_millis(700), CORE_WINDOW)
+                .is_empty(),
+            "100ms into the second burst: no flush yet"
+        );
+        assert_eq!(
+            core.on_quiet_tick(Duration::from_millis(810), CORE_WINDOW),
+            vec![file],
+            "second window reports exactly once"
+        );
+        assert!(
+            core.on_quiet_tick(Duration::from_secs(2), CORE_WINDOW)
+                .is_empty(),
+            "no third report"
+        );
+    }
+
+    #[test]
+    fn test_debounce_core_tracks_distinct_paths_in_one_window() {
+        // One window collects every distinct path once, in first-seen order;
+        // the same path seen again after a flush re-arms a new window.
+        let mut core = super::DebounceCore::default();
+        let a = PathBuf::from("/w/a.toml");
+        let b = PathBuf::from("/w/b.toml");
+        core.on_event(Duration::from_millis(0), [a.clone(), b.clone()]);
+        core.on_event(Duration::from_millis(10), [a.clone(), b.clone()]);
+        assert_eq!(
+            core.on_quiet_tick(Duration::from_millis(220), CORE_WINDOW),
+            vec![a.clone(), b],
+            "both paths flush once, first-seen order"
+        );
+        core.on_event(Duration::from_millis(300), [a.clone()]);
+        assert_eq!(
+            core.on_quiet_tick(Duration::from_millis(520), CORE_WINDOW),
+            vec![a],
+            "the same path re-arms a fresh window"
         );
     }
 }

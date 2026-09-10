@@ -39,6 +39,15 @@ fn write(root: &Path, name: &str, content: &str) {
 
 #[test]
 fn test_watch_auto_reload() {
+    // Contract 019 critical — the WIRING face: a watched modification is
+    // reported after the stability window and attributed to the file. The
+    // exact no-duplicate-trigger property is proven deterministically on the
+    // pure core (`watcher::tests::test_debounce_core_*`); at the integration
+    // layer a >window scheduler stall may legitimately split the two writes
+    // into two silence windows, so the drain here tolerates a SAME-FILE
+    // re-report and only rejects reports of anything else (2026-09-11 flake:
+    // the strict once-only count failed under compile-storm load through no
+    // product defect — reproduced, then relocated to the deterministic layer).
     let (root, _guard) = temp_root();
     write(
         &root,
@@ -46,30 +55,43 @@ fn test_watch_auto_reload() {
         "---\nname: a\ndescription: v1\n---\nbody\n",
     );
     let watcher =
-        DebouncedWatcher::watch(&root, Duration::from_millis(200)).expect("watcher starts");
-    // Modify the file twice quickly: the debouncer coalesces into one change.
+        DebouncedWatcher::watch(&root, Duration::from_millis(500)).expect("watcher starts");
+    // Modify the file twice with an explicit within-window separation.
     write(
         &root,
         "SKILL.md",
         "---\nname: a\ndescription: v2\n---\nbody\n",
     );
+    std::thread::sleep(Duration::from_millis(50));
     write(
         &root,
         "SKILL.md",
         "---\nname: a\ndescription: v3\n---\nbody\n",
     );
     let first = watcher
-        .next_change(Duration::from_secs(3))
+        .next_change(Duration::from_secs(5))
         .expect("a change is detected after the stability window");
     assert!(
         first.ends_with("SKILL.md"),
         "change attributed to the file: {first:?}"
     );
-    // No duplicate trigger for the same coalesced burst.
-    assert!(
-        watcher.next_change(Duration::from_millis(600)).is_none(),
-        "the burst is reported once, not repeatedly"
-    );
+    // Drain past the stability window: any additional report must still be
+    // the written file (a legitimate split re-reports the same path; a
+    // phantom different path would be a real defect).
+    let drain_until = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        let remaining = drain_until.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(extra) = watcher.next_change(remaining) else {
+            break;
+        };
+        assert!(
+            extra.ends_with("SKILL.md"),
+            "only the written file re-reports: {extra:?}"
+        );
+    }
 }
 
 #[test]
