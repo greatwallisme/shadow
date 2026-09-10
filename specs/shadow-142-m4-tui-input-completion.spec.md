@@ -34,11 +34,21 @@ estimate: 2d
   注册表（内置 status/help/compact 等 + markdown + Lua 自定义）、skills 目录中
   `user_invocable != false` 的 SKILL.md、无第四源（pi 同样不含 MCP prompts）；
   重名时内置优先
+- **命令描述与可见性单源表**（2026-09-10 修订）：菜单行 name/description 双列，
+  描述单源——内建命令的描述随 `Builtin::description()` 穷尽 match（新内建不配
+  描述=编译错）；宿主命令（dispatcher 不承载的 exit/clear/mcp）走
+  `HOST_SLASH_TABLE` 表驱动（name/visible/description 三字段同表防漂移）。
+  别名纪律：一个行为一个可见条目——/exit 可见、/quit 隐藏别名；/clear 可见、
+  /reset 与 /new 隐藏别名（隐藏=不进菜单，绝不=不可执行，路由不动）
 - **命令模糊匹配**（对齐 pi fuzzyMatch）：大小写不敏感的子序列匹配，词边界命中
   加权、连续命中加权、间隔惩罚；仅匹配 name 字段，description 只展示不参与匹配
-- **skill 展开**：skill 候选提交后读 SKILL.md 剥 frontmatter，正文包成
-  `<skill name="...">` 块替换输入原文、用户附加 args 附于其后（对齐 pi
-  expandSkillCommand）
+- **skill 展开**（2026-09-10 修订，bug.md 第 2 条）：apply 只插 `/name ` label
+  （Tab 留编辑、Enter 落穿提交，与命令条目同机制）；SKILL.md 正文绝不进输入框，
+  展开移到提交期——提交路径按同一份补全源解析 `/name args`，展开为剥 frontmatter
+  的 `<skill name="...">` 块、args 附于闭合标签之后，展开体作为用户消息驱动回合
+  （prompt 型语义：对齐 CC 自定义命令——持久化的是展开体，命令行原文绝不落盘）。
+  优先级链=route_submit 内建 > dispatcher 注册名 > skills（同名既有命令含义零回归）；
+  `user_invocable = false` 的 skill 不入菜单即不可达（单源注册表双面一致）
 - **键位**（对齐 pi，130 键面冻结纪律）：Up/Down 循环移动（到顶回绕）、Tab 应用
   选中项、Enter 应用且 slash 命令 fall-through 直接触发提交（文件补全只插入不
   提交）、Esc 仅关菜单不改文本
@@ -54,11 +64,12 @@ estimate: 2d
   （submit_route/drive_turn 提取）曾把 Handled 与 Turn 合并成臂，每条命令的
   原文被重交一轮（`/effort max`、`/mcp`、`/clear` 会话实证落成 user_prompt
   并跑满 provider 回合）；类级 pty 场景 + 源码守卫双钉防复发
-- **菜单渲染**（2026-08-22 修订锚定方位）：弹窗覆盖层锚定于输入行正上方、覆盖
-  时间线内容区下缘（标准补全交互位；原「输入框下方」为起草笔误——下方是
-  help/footer 行，无承载空间），maxVisible=5，底部 `(n/total)` 计数，
-  name 与 description 双列展示，选中行高亮；宽度自适应帧宽（窄终端取帧宽，
-  不设最小宽度下限以免越界）
+- **菜单渲染**（2026-08-22 修订锚定方位；2026-09-10 修订尺寸）：弹窗覆盖层锚定于
+  输入行正上方、覆盖时间线内容区下缘（标准补全交互位；原「输入框下方」为起草
+  笔误——下方是 help/footer 行，无承载空间），底部 `(n/total)` 计数，
+  name 与 description 双列展示，选中行高亮；maxVisible=8（描述列成为一等菜单
+  内容后行数补偿），宽度响应式=48 列下限与帧宽 3/5 取大再以帧宽封顶（窄终端
+  全宽不越界；对照 CC 菜单约占终端宽一半以上）
 <!-- lint-ack: decision-coverage — 渲染布局参数由菜单结构场景侧面验证 -->
 
 ## 边界
@@ -165,18 +176,22 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   那么 dispatch_line 收到 "/status" 且其 Output 文本渲染到界面
 
 场景: skill 提交展开为 XML 块
+  （2026-09-10 修订：apply 不再展开——只插 `/name ` label，正文绝不进输入框；
+    展开移到提交期，按同一份补全源解析，展开体作为用户消息驱动回合）
   测试: test_skill_submission_expands_xml_block
+  测试: test_skill_apply_inserts_label_only
   假设 某 skill 的 SKILL.md 正文为固定文本
-  当 应用该 skill 候选并附加参数 "extra" 提交
-  那么 进入 prompt 的文本为 skill 块包裹正文且尾部附 "extra"，不含 frontmatter
+  当 应用该 skill 候选（label 入框）后附加参数 "extra" 提交 `/name extra`
+  那么 输入框只见过 label、进入 prompt 的文本为 skill 块包裹正文且尾部附
+    "extra"，不含 frontmatter，命令行原文绝不作为 prompt 落盘
 
 场景: 展开后光标锚定行尾（2026-09-05 修订：实机测试揭出补全应用经可变字符串
   旁路改写缓冲、光标留在旧缓冲尾，附加参数插进 skill 块中间且输入栏只渲染尾部
   完全不可见；修复=补全应用一律走编辑器整体替换原语，光标同操作内锚定）
-  测试: test_skill_submission_expands_xml_block
+  测试: test_skill_apply_inserts_label_only
   测试: test_replace_text_anchors_caret_at_new_tail
-  当 应用 skill 候选展开为更长的块文本后继续键入参数
-  那么 插入点在行尾（光标等于缓冲长度），参数落在块闭合标签之后而非块内
+  当 应用 skill 候选插入 label 后继续键入参数
+  那么 插入点在行尾（光标等于缓冲长度），参数落在 label 之后而非框内其他位置
 
 场景: Esc 关菜单不改文本
   测试: test_escape_closes_menu_without_text_change
@@ -200,18 +215,34 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   测试:
     过滤: test_completion_sources_include_host_slash_commands
     层级: 单元
-  当 以仅含 status 的 dispatcher 注册表装配补全源（2026-08-25 复审修订：
+  当 以仅含 status/compact 的 dispatcher 注册表装配补全源（2026-08-25 复审修订：
     /quit、/exit 由宿主路由直处理、从不经过 dispatcher，注册表单源装配使
-    其对一切模糊前缀不可见）
-  那么 源内含 /quit、/exit、/compact 标签且与注册表项去重并存
+    其对一切模糊前缀不可见；2026-09-10 修订：宿主命令改表驱动 + 别名纪律）
+  那么 源内含 /exit、/clear、/mcp 可见条目且各带非空描述、与注册表项去重并存
+  并且 /quit、/reset、/new 隐藏别名不入源
+
+场景: 隐藏别名可路由但不进菜单
+  测试: test_hidden_slash_aliases_route_but_stay_invisible
+  当 分别提交 "/quit"、"/reset"、"/new"
+  那么 三者照常路由（Quit/Clear/Clear），仅是菜单不广告
+  并且 HOST_SLASH_TABLE 满足可见⟺有描述的表卫生断言
+
+场景: 命令描述单源随注册表
+  测试: test_command_description_rides_the_menu_entry
+  测试: test_builtin_entries_carry_descriptions
+  当 以带描述的 dispatcher 条目装配补全源
+  那么 描述进入菜单条目描述列；每个内建都配有非空描述（穷尽 match 编译纪律）
 
 场景: 停手后菜单真实渲染于真机终端
   测试:
     过滤: test_pty_completion_menu_renders_live
     层级: 集成
-  当 真机 pty 中键入 "/qu" 后不再有任何按键（2026-08-25 复审修订：
-    152 防抖曾无唤醒源致停手后菜单永不出现，单元级过滤测试全数漏检）
-  那么 屏幕流中出现含 "/quit" 的模糊过滤菜单行
+  当 真机 pty 中键入 "/cl" 后不再有任何按键（2026-08-25 复审修订：
+    152 防抖曾无唤醒源致停手后菜单永不出现，单元级过滤测试全数漏检；
+    2026-09-10 修订：探针改 /cl→/clear，兼证宿主表条目与描述列渲染，
+    /quit 已为隐藏别名不再可探）
+  那么 屏幕流中出现含 "/clear" 的菜单行与 "fresh conversation" 描述片段
+  并且 不出现 "/quit"
 
 ### Rule: control-plane-boundary — 控制面命令不驱动回合
 场景: 宿主命令零回合零上下文（critical）
@@ -229,6 +260,42 @@ skill 展开；commands 与 skills 仅在需要注册表查询或 user_invocable
   当 扫描事件循环 outcome 消费的非测试源码
   那么 `RouteOutcome::Handled` 与 `RouteOutcome::Turn` 分居两臂
   并且 `drive_turn` 调用嵌于 Turn 臂之内
+
+### Rule: skill-prompt-expansion — skill 提交期展开（prompt 型语义）
+场景: 展开解析单源注册表（critical）
+  标签: critical
+  测试: test_skill_expansion_resolve_rules
+  当 对 "/name args" 行按补全源做提交期解析
+  那么 仅 user_invocable 的 skill 命中（opt-out 与未知名与非斜杠行均不命中），
+    命令条目永不走 skill 解析路径
+
+场景: 同名优先级 内建高于 dispatcher 高于 skill
+  测试: test_skill_line_override_priority_order
+  当 某 skill 与 dispatcher 注册名同名（如 status）且提交 "/status"
+  那么 dispatcher 胜出不展开；未占用的 skill 名才展开（含参数传递）
+
+场景: 提交期展开端到端于真机（critical）
+  标签: critical
+  测试:
+    过滤: test_pty_skill_submission_expands_at_submit
+    层级: 集成
+  当 真机 pty 的受信 fixture 项目中手输 "/pty-probe" 回车（键缺失环境）
+  那么 编辑期屏幕绝无 skill 正文、一个真实回合被发起（turn failed 面）
+  并且 会话 JSONL 的 user_prompt 为 `<skill name="pty-probe">` 展开体，
+    命令行原文绝不作为 prompt 落盘
+
+### Rule: menu-responsive-width — 菜单宽度响应式
+场景: 宽度随帧宽增长且不越界（critical）
+  标签: critical
+  测试: test_completion_popup_width_responsive
+  当 以 20/40/48/60/100/133/200 列帧宽求弹窗宽度
+  那么 48 列下限与帧宽 3/5 取大、再以帧宽封顶（60→48、100→60、133→79、
+    200→120、窄于 48→帧宽全宽）
+
+场景: 宽终端描述列完整渲染
+  测试: test_completion_overlay_wide_terminal_shows_description
+  当 120 列终端渲染含长描述的菜单条目
+  那么 "aliases /reset /new" 完整可见（旧 48 列硬编码会截断）
 
 ## 排除范围
 

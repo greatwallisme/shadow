@@ -822,12 +822,24 @@ pub(crate) struct ViewportFrameStats {
 }
 
 /// Candidate rows shown at once in the completion menu (contract 142
-/// decision: maxVisible = 5).
-pub const COMPLETION_MAX_VISIBLE: usize = 5;
+/// revision: maxVisible = 8 — descriptions became first-class menu content,
+/// the rows earn the extra height).
+pub const COMPLETION_MAX_VISIBLE: usize = 8;
 
-/// The completion menu's overlay width cap in columns (contract 142): wide
-/// enough for `name  description` pairs, narrow enough to stay readable.
-pub const COMPLETION_POPUP_WIDTH: u16 = 48;
+/// The completion menu's minimum overlay width in columns (contract 142
+/// revision): the legacy fixed width, now the FLOOR of the responsive
+/// [`completion_popup_width`] instead of the cap.
+pub const COMPLETION_POPUP_MIN_WIDTH: u16 = 48;
+
+/// The completion popup width for one terminal width (contract 142
+/// revision): the legacy 48 floor, growing to three fifths of the terminal
+/// so the description column survives on modern widths (the reference
+/// menus span half the terminal and more), capped at the full width — a
+/// narrow terminal shows a full-width menu, never an overflowing one.
+fn completion_popup_width(area_width: u16) -> u16 {
+    let grown = (u32::from(COMPLETION_POPUP_MIN_WIDTH).max(u32::from(area_width) * 3 / 5)) as u16;
+    area_width.min(grown)
+}
 
 /// The first visible candidate index that keeps `selected` on screen: the
 /// window only scrolls once the selection passes the last visible slot.
@@ -3133,7 +3145,7 @@ impl Renderer {
         let total = state.items.len();
         let visible = total.min(COMPLETION_MAX_VISIBLE);
         let height = u16::try_from(visible + 1).unwrap_or(u16::MAX);
-        let width = area.width.min(COMPLETION_POPUP_WIDTH);
+        let width = completion_popup_width(area.width);
         let x = input
             .x
             .saturating_add(2)
@@ -3946,7 +3958,7 @@ mod tests {
 
     use super::{
         Activity, ApprovalDialog, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts,
-        caret_position, preview_ts, reasoning_row_texts, wrap_cells_prefix,
+        caret_position, completion_popup_width, preview_ts, reasoning_row_texts, wrap_cells_prefix,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -5457,6 +5469,48 @@ mod tests {
         closed.completion = None;
         let baseline = text_content(&render_lines(&mut closed, 60, 20));
         assert!(!baseline.contains("(1/2)"), "closed menu hides the overlay");
+    }
+
+    #[test]
+    fn test_completion_popup_width_responsive() {
+        // Contract 142 revision: the popup keeps the legacy 48-column floor
+        // on narrow terminals, grows to three fifths of the width on modern
+        // ones (the description column survives), and never exceeds the
+        // terminal width.
+        assert_eq!(completion_popup_width(60), 48, "the floor holds at 60");
+        assert_eq!(completion_popup_width(48), 48);
+        assert_eq!(completion_popup_width(100), 60);
+        assert_eq!(completion_popup_width(133), 79);
+        assert_eq!(
+            completion_popup_width(40),
+            40,
+            "narrow terminal: full width"
+        );
+        assert_eq!(completion_popup_width(20), 20);
+        assert_eq!(
+            completion_popup_width(200),
+            120,
+            "wide terminal: three fifths, not the legacy cap"
+        );
+    }
+
+    #[test]
+    fn test_completion_overlay_wide_terminal_shows_description() {
+        // The responsive width's purpose: at 120 columns a long description
+        // stays on the selected row instead of being clipped to the legacy
+        // 48-column box (contract 142 revision).
+        let mut model = Model::new();
+        model.completion = Some(crate::complete::CompletionState::new(vec![
+            crate::complete::CompletionItem {
+                label: "/clear".to_owned(),
+                description: "Start a fresh conversation (aliases /reset /new)".to_owned(),
+            },
+        ]));
+        let content = text_content(&render_lines(&mut model, 120, 30));
+        assert!(
+            content.contains("aliases /reset /new"),
+            "the full description renders at 120 columns: {content}"
+        );
     }
 
     #[test]

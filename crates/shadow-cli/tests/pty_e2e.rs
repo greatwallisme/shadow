@@ -65,10 +65,19 @@ impl OutputReader {
 /// and only a process-group kill reaps the whole subtree (shadow-145 — the
 /// old direct-child kill orphaned the TUI for as long as the machine lived).
 fn spawn_shadow() -> (Child, OutputReader) {
+    spawn_shadow_in(std::path::Path::new("."), false)
+}
+
+/// [`spawn_shadow`] with an explicit working directory and project-trust
+/// switch: fixture-based tests run in a temp project tree and need
+/// `SHADOW_TRUST_PROJECT=1` for `.shadow/skills` discovery (the same gate
+/// every project-content loader uses).
+fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, OutputReader) {
     // The pty needs an explicit window size: `script` creates the pty with
     // no winsize in headless environments, and a 0x0 terminal renders an
     // empty frame (contract 131 responsive floor).
-    let mut child = Command::new("script")
+    let mut command = Command::new("script");
+    command
         .args([
             "-qec",
             &format!("stty rows 24 cols 80; {}", env!("CARGO_BIN_EXE_shadow")),
@@ -83,8 +92,11 @@ fn spawn_shadow() -> (Child, OutputReader) {
             std::fs::File::create("/tmp/shadow-pty-stderr-plain.log")
                 .expect("stderr log file creates")
         })
-        .spawn()
-        .expect("script spawns shadow in a pty");
+        .current_dir(dir);
+    if trust_project {
+        command.env("SHADOW_TRUST_PROJECT", "1");
+    }
+    let mut child = command.spawn().expect("script spawns shadow in a pty");
     let reader = OutputReader::spawn(child.stdout.take().expect("stdout"));
     (child, reader)
 }
@@ -489,9 +501,12 @@ fn test_pty_completion_menu_renders_live() {
     // without a wake source, so after the last key the loop parked on
     // rx.recv() and the menu never appeared — invisible to every unit test
     // of the pure filtering stack, exactly the class of gap the 166 review
-    // flagged. Harness note: script(1) may inject one stray Ctrl-D byte
-    // after a burst, so the assertion keys on the FIRST menu render, which
-    // stays in the captured stream even if a later byte closes the menu.
+    // flagged. The 142 revision doubles the probe: `/cl` must reach the
+    // host table's /clear entry WITH its description (and /quit — now a
+    // hidden alias — must NOT render). Harness note: script(1) may inject
+    // one stray Ctrl-D byte after a burst, so the assertion keys on the
+    // FIRST menu render, which stays in the captured stream even if a
+    // later byte closes the menu.
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
@@ -501,15 +516,115 @@ fn test_pty_completion_menu_renders_live() {
         .stdin
         .as_mut()
         .expect("stdin")
-        .write_all(b"/qu")
+        .write_all(b"/cl")
         .expect("slash prefix written");
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
 
-    let menu = wait_for(&reader, "/quit", Duration::from_secs(5));
+    let menu = wait_for(&reader, "/clear", Duration::from_secs(5));
     assert!(
-        menu.contains("/quit"),
-        "live fuzzy menu lists /quit for prefix /qu: {menu:?}"
+        menu.contains("/clear"),
+        "live fuzzy menu lists /clear for prefix /cl: {menu:?}"
     );
+    assert!(
+        menu.contains("fresh conversation"),
+        "the host entry renders its description column: {menu:?}"
+    );
+    assert!(
+        !menu.contains("/quit"),
+        "/quit is a hidden alias and never renders in the menu: {menu:?}"
+    );
+}
+
+#[test]
+fn test_pty_skill_submission_expands_at_submit() {
+    // Contract 142 revision (bug.md item 2): the SKILL.md body never
+    // enters the input line — hand-typing `/name` + Enter submits the
+    // EXPANSION as the user prompt (the prompt-type semantics: like a CC
+    // custom command, the expansion is the user message; the command line
+    // itself never persists). Asserted on the real binary in a fixture
+    // project: the editing screen stays body-free, a genuine turn runs
+    // (fails keyless — the proof it LEFT the control plane), and the
+    // session JSONL's first user_prompt carries the `<skill>` block.
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-pty-skill-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let skill_dir = dir.join(".shadow").join("skills").join("pty-probe");
+    std::fs::create_dir_all(&skill_dir).expect("fixture skill dir creates");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: pty-probe\ndescription: pty expansion probe\n---\nPROBE BODY TEXT\n",
+    )
+    .expect("fixture SKILL.md writes");
+
+    let (child, reader) = spawn_shadow_in(&dir, true);
+    let mut guard = ChildGuard(Some(child));
+    let child = guard.0.as_mut().expect("child");
+    wait_for(&reader, "default", Duration::from_secs(10));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/pty-probe")
+        .expect("skill label typed");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    let typed = wait_for(&reader, "pty-probe", Duration::from_secs(5));
+    assert!(
+        !typed.contains("PROBE BODY"),
+        "the skill body must never reach the screen while editing: {typed:?}"
+    );
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"\r")
+        .expect("submit written");
+    child.stdin.as_mut().expect("stdin").flush().expect("flush");
+    // A genuine turn ran and failed keyless — the line LEFT the control
+    // plane (a handled command would never attempt a provider round).
+    let failed = wait_for(&reader, "turn failed", Duration::from_secs(10));
+    assert!(
+        failed.contains("turn failed"),
+        "a real turn ran: {failed:?}"
+    );
+
+    // The persisted user_prompt is the expansion, never the command line.
+    let sessions = dir.join(".shadow").join("sessions");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let jsonl = loop {
+        let mut merged = String::new();
+        if let Ok(entries) = std::fs::read_dir(&sessions) {
+            for entry in entries.flatten() {
+                if let Ok(bytes) = std::fs::read_to_string(entry.path()) {
+                    merged.push_str(&bytes);
+                }
+            }
+        }
+        if (merged.contains("PROBE BODY TEXT") && merged.contains("user_prompt"))
+            || Instant::now() >= deadline
+        {
+            break merged;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        jsonl.contains("<skill name=\\\"pty-probe\\\">"),
+        "the session persists the expansion: {jsonl:?}"
+    );
+    assert!(
+        jsonl.contains("PROBE BODY TEXT"),
+        "the skill body is the user message: {jsonl:?}"
+    );
+    assert!(
+        !jsonl.contains("\"/pty-probe\""),
+        "the command line itself never persists as the prompt: {jsonl:?}"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

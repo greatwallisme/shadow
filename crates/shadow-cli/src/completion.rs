@@ -17,15 +17,19 @@ use shadow_tui::complete::{
 };
 
 /// How an applied menu item reaches the prompt (contract 142): commands
-/// fall through to submission on Enter, skills expand in place so the
-/// operator can append arguments, files insert like files.
+/// fall through to submission on Enter, skills insert their label (the
+/// body expands at submission), files insert like files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemKind {
     /// A registered slash command (`/name`).
     Command,
-    /// A discovered SKILL.md: expanded to an XML block on apply. The body
-    /// rides in an `Arc` so a per-keystroke menu refresh clones pointers,
-    /// never KB-scale skill bodies.
+    /// A discovered SKILL.md: apply inserts only the `/name ` label — the
+    /// body expands at submission through [`expand_skill_line`] (contract
+    /// 142 revision; the reference semantics: the SKILL.md body never
+    /// enters the input box). The body rides in an `Arc` so a
+    /// per-keystroke menu refresh clones pointers, never KB-scale skill
+    /// bodies, and the submit path resolves the expansion from the SAME
+    /// entry.
     Skill {
         /// Frontmatter name.
         name: Arc<str>,
@@ -48,24 +52,26 @@ pub struct CompletionSources {
     pub slash: Vec<(CompletionItem, ItemKind)>,
 }
 
-/// Builds the slash sources (contract 142): every registered command plus
-/// every `user_invocable != false` skill; a skill that opts out of user
-/// invocation never appears in the menu. `mcp` carries the wired-server
-/// reports (contract 183): each becomes a `/mcp:<name>` entry with the
-/// single-source description string.
+/// Builds the slash sources (contract 142): every registered command (with
+/// its menu description, contract 142 revision) plus every
+/// `user_invocable != false` skill; a skill that opts out of user
+/// invocation never appears in the menu — and is equally unreachable at
+/// submission, since [`expand_skill_line`] resolves against these same
+/// sources. `mcp` carries the wired-server reports (contract 183): each
+/// becomes a `/mcp:<name>` entry with the single-source description string.
 #[must_use]
 pub fn build_sources(
-    command_names: &[String],
+    command_entries: &[(String, String)],
     skills: &[Skill],
     mcp: &[shadow_mcp::McpServerReport],
 ) -> CompletionSources {
-    let mut slash: Vec<(CompletionItem, ItemKind)> = command_names
+    let mut slash: Vec<(CompletionItem, ItemKind)> = command_entries
         .iter()
-        .map(|name| {
+        .map(|(name, description)| {
             (
                 CompletionItem {
                     label: format!("/{name}"),
-                    description: String::new(),
+                    description: description.clone(),
                 },
                 ItemKind::Command,
             )
@@ -214,13 +220,38 @@ fn file_insert_text(path: &str) -> String {
     }
 }
 
-/// The skill expansion (contract 142, mirroring the reference
-/// implementation): the SKILL.md body with frontmatter stripped, wrapped in
-/// a `<skill>` block, with a trailing space so the operator can append
-/// arguments.
+/// The expanded submission text for one skill (contract 142 revision,
+/// mirroring the reference implementation): the SKILL.md body with
+/// frontmatter stripped, wrapped in a `<skill>` block, the operator's
+/// arguments appended after the closing tag.
 #[must_use]
-fn expand_skill(name: &str, body: &str) -> String {
-    format!("<skill name=\"{name}\">\n{body}\n</skill> ")
+fn skill_submission_text(name: &str, body: &str, args: &str) -> String {
+    let args = args.trim();
+    if args.is_empty() {
+        format!("<skill name=\"{name}\">\n{body}\n</skill>")
+    } else {
+        format!("<skill name=\"{name}\">\n{body}\n</skill> {args}")
+    }
+}
+
+/// The submit-time skill expansion (contract 142 revision): a line whose
+/// slash token names a user-invocable skill expands to the `<skill>` block
+/// (arguments included) — the same block the pre-revision apply step used
+/// to build in the input box, assembled once at submission so the input
+/// line only ever carries the label. Resolves against the SAME completion
+/// sources the menu uses: one registry, and a `user_invocable = false`
+/// skill (never in the sources) is equally unreachable by typing its name.
+#[must_use]
+pub fn expand_skill_line(line: &str, sources: &CompletionSources) -> Option<String> {
+    let trimmed = line.trim();
+    let token = trimmed.strip_prefix('/')?;
+    let (name, args) = token.split_once(char::is_whitespace).unwrap_or((token, ""));
+    sources.slash.iter().find_map(|(_, kind)| match kind {
+        ItemKind::Skill { name: skill, body } if skill.as_ref() == name => {
+            Some(skill_submission_text(skill, body, args))
+        }
+        _ => None,
+    })
 }
 
 /// What applying the selected item did to the prompt (contract 142): `Text`
@@ -338,9 +369,10 @@ pub fn refresh(
 }
 
 /// Applies the selected candidate to the prompt (contract 142): files
-/// replace the trailing `@token` with the insert text, skills replace the
-/// whole buffer with the expanded block, commands replace it with the label
-/// and report [`ApplyOutcome::Submit`]. `None` when nothing is selected.
+/// replace the trailing `@token` with the insert text, skills and commands
+/// replace the buffer with their label and report
+/// [`ApplyOutcome::Submit`] (Enter falls through to submission; submission
+/// — not apply — expands a skill's body). `None` when nothing is selected.
 ///
 /// Takes the [`LineEdit`] itself, not a `&mut String`: every arm rewrites
 /// the buffer through one editor operation, so the caret is re-anchored
@@ -360,9 +392,16 @@ pub fn apply_selection(
             prompt.insert(&file_insert_text(&label));
             Some(ApplyOutcome::Text)
         }
-        ItemKind::Skill { name, body } => {
-            prompt.replace_text(&expand_skill(name, body));
-            Some(ApplyOutcome::Text)
+        ItemKind::Skill { name, .. } => {
+            // Contract 142 revision: apply inserts ONLY the label (with a
+            // trailing space for arguments) — the body never enters the
+            // input box; submission expands it through `expand_skill_line`.
+            // `Submit` makes Enter apply AND submit the line through the
+            // same fall-through the command kind uses; Tab ignores the
+            // outcome and leaves the label editable.
+            let label = format!("/{name} ");
+            prompt.replace_text(&label);
+            Some(ApplyOutcome::Submit(label))
         }
         ItemKind::Command => {
             prompt.replace_text(&label);
@@ -466,8 +505,11 @@ mod tests {
     }
 
     fn sources_with(names: &[&str]) -> CompletionSources {
-        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-        build_sources(&names, &[], &[])
+        let entries: Vec<(String, String)> = names
+            .iter()
+            .map(|n| ((*n).to_owned(), String::new()))
+            .collect();
+        build_sources(&entries, &[], &[])
     }
 
     #[test]
@@ -608,7 +650,14 @@ mod tests {
             skill("deploy", "ship it", true),
             skill("internal", "hidden", false),
         ];
-        let sources = build_sources(&["status".to_owned(), "help".to_owned()], &skills, &[]);
+        let sources = build_sources(
+            &[
+                ("status".to_owned(), String::new()),
+                ("help".to_owned(), String::new()),
+            ],
+            &skills,
+            &[],
+        );
         let (state, kinds) = refresh("/", &sources, Path::new(".")).expect("menu opens");
         let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
         assert!(
@@ -623,18 +672,45 @@ mod tests {
     fn test_fuzzy_subsequence_matches_command_names() {
         // Subsequence matching over the name field (contract 142): `cmp`
         // reaches `compact`, descriptions never match.
-        let sources = build_sources(&["compact".to_owned(), "status".to_owned()], &[], &[]);
+        let sources = build_sources(
+            &[
+                ("compact".to_owned(), String::new()),
+                ("status".to_owned(), String::new()),
+            ],
+            &[],
+            &[],
+        );
         let (state, kinds) = refresh("/cmp", &sources, Path::new(".")).expect("menu opens");
         assert_eq!(state.selected_label(), Some("/compact"));
         assert_eq!(kinds.first(), Some(&ItemKind::Command));
     }
 
     #[test]
-    fn test_skill_submission_expands_xml_block() {
-        // A skill application expands the body (frontmatter stripped) into
-        // the `<skill>` block with room for appended arguments
-        // (contract 142).
-        let mut prompt = LineEdit::from_text("/deploy");
+    fn test_command_description_rides_the_menu_entry() {
+        // Contract 142 revision: a dispatcher entry's description becomes
+        // the menu row's description column (the pre-revision assembly
+        // dropped it — every built-in rendered description-less).
+        let sources = build_sources(
+            &[("compact".to_owned(), "Fold the conversation".to_owned())],
+            &[],
+            &[],
+        );
+        let entry = sources
+            .slash
+            .iter()
+            .find(|(item, _)| item.label == "/compact")
+            .expect("compact entry");
+        assert_eq!(entry.0.description, "Fold the conversation");
+    }
+
+    #[test]
+    fn test_skill_apply_inserts_label_only() {
+        // Contract 142 revision: applying a skill inserts ONLY the label
+        // plus a space for arguments — the KB-scale body never enters the
+        // input box (the pre-revision apply dumped the whole `<skill>`
+        // block into the line). Enter submits through the Submit outcome;
+        // Tab ignores it and leaves the label editable.
+        let mut prompt = LineEdit::from_text("/dep");
         let state = CompletionState::new(vec![CompletionItem {
             label: "/deploy".to_owned(),
             description: String::new(),
@@ -644,17 +720,57 @@ mod tests {
             body: Arc::from("Ship the release."),
         }];
         let outcome = apply_selection(&mut prompt, &state, &kinds);
-        assert_eq!(outcome, Some(ApplyOutcome::Text));
-        assert_eq!(
-            prompt.text(),
-            "<skill name=\"deploy\">\nShip the release.\n</skill> "
-        );
-        // The caret must sit at the tail AFTER the expansion (the 142 review
-        // fix): appended arguments land after `</skill> `, never mid-block.
+        assert_eq!(outcome, Some(ApplyOutcome::Submit("/deploy ".to_owned())));
+        assert_eq!(prompt.text(), "/deploy ");
         assert_eq!(prompt.cursor(), prompt.text().len(), "caret at the tail");
-        // The operator appends arguments before submitting.
-        prompt.insert("extra");
-        assert!(prompt.text().ends_with("extra"));
+        // The operator appends arguments to the LABEL, never inside a block.
+        prompt.insert("prod");
+        assert_eq!(prompt.text(), "/deploy prod");
+    }
+
+    #[test]
+    fn test_skill_submission_expands_xml_block() {
+        // The expansion moved to submission (contract 142 revision): the
+        // submitted `/name args` line resolves against the same sources the
+        // menu uses and expands to the `<skill>` block with the arguments
+        // appended — the persisted user_prompt is the expansion, never the
+        // command line.
+        let skills = vec![skill("deploy", "ship it", true)];
+        let sources = build_sources(&[], &skills, &[]);
+        assert_eq!(
+            expand_skill_line("/deploy prod fast", &sources).as_deref(),
+            Some("<skill name=\"deploy\">\nbody of deploy\n</skill> prod fast")
+        );
+        assert_eq!(
+            expand_skill_line("/deploy", &sources).as_deref(),
+            Some("<skill name=\"deploy\">\nbody of deploy\n</skill>")
+        );
+        // Whitespace-tolerant: trailing space from the label insert, args
+        // collapsed to the trimmed form.
+        assert_eq!(
+            expand_skill_line("  /deploy   prod  ", &sources).as_deref(),
+            Some("<skill name=\"deploy\">\nbody of deploy\n</skill> prod")
+        );
+    }
+
+    #[test]
+    fn test_skill_expansion_resolve_rules() {
+        // Single-registry resolution (contract 142 revision): only
+        // user-invocable skills in the sources expand; unknown names,
+        // non-slash lines and opted-out skills never do.
+        let skills = vec![
+            skill("deploy", "ship it", true),
+            skill("internal", "hidden", false),
+        ];
+        let sources = build_sources(&[], &skills, &[]);
+        assert_eq!(expand_skill_line("/internal", &sources), None);
+        assert_eq!(expand_skill_line("/nope", &sources), None);
+        assert_eq!(expand_skill_line("plain prompt", &sources), None);
+        assert_eq!(expand_skill_line("deploy", &sources), None);
+        // A COMMAND entry never resolves through the skill path even when
+        // its label shares the name space.
+        let sources = build_sources(&[("status".to_owned(), String::new())], &[], &[]);
+        assert_eq!(expand_skill_line("/status", &sources), None);
     }
 
     #[test]
@@ -722,7 +838,7 @@ mod tests {
             mcp_report("docs-rs", "stdio", &["a"; 8]),
             mcp_report("ctx", "http", &["b"; 5]),
         ];
-        let sources = build_sources(&["status".to_owned()], &[], &reports);
+        let sources = build_sources(&[("status".to_owned(), String::new())], &[], &reports);
         let labels: Vec<&str> = sources
             .slash
             .iter()

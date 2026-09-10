@@ -1614,9 +1614,12 @@ async fn event_loop(
     // keystroke under the entry cap. Contract 183 adds the wired MCP
     // servers as `/mcp:<name>` entries.
     let dispatcher = shadow_commands::CommandDispatcher::new();
-    let dispatcher_names = dispatcher.names().map(str::to_owned).collect::<Vec<_>>();
-    let slash_names = completion_slash_names(&dispatcher_names);
-    let mut sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
+    let dispatcher_entries = dispatcher
+        .entries()
+        .map(|(name, description)| (name.to_owned(), description.to_owned()))
+        .collect::<Vec<_>>();
+    let slash_entries = completion_slash_entries(&dispatcher_entries);
+    let mut sources = crate::completion::build_sources(&slash_entries, &skills, &mcp_reports);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -1796,7 +1799,7 @@ async fn event_loop(
                     }
                 }
                 // The completion menu gains the new `/mcp:<name>` entries.
-                sources = crate::completion::build_sources(&slash_names, &skills, &mcp_reports);
+                sources = crate::completion::build_sources(&slash_entries, &skills, &mcp_reports);
                 completion_dirty = true;
                 continue;
             }
@@ -1968,6 +1971,7 @@ async fn event_loop(
                     tool_context,
                     recaller,
                     &dispatcher,
+                    &sources,
                     &mcp_background,
                     &mcp_reports,
                     &mcp_failed,
@@ -1991,10 +1995,12 @@ async fn event_loop(
                     // Only a genuine Prompt route drives a turn: submission,
                     // live broadcast consumption and terminal persistence
                     // live in `drive_turn` (extracted verbatim from this
-                    // arm).
-                    RouteOutcome::Turn => {
+                    // arm). The carried text is the EFFECTIVE prompt — a
+                    // skill line arrives here already expanded (contract
+                    // 142 revision).
+                    RouteOutcome::Turn(effective) => {
                         match drive_turn(
-                            &text,
+                            &effective,
                             agent,
                             model,
                             &mut terminal,
@@ -2046,8 +2052,11 @@ async fn event_loop(
 
 /// The idle loop's disposition of one routed submit line.
 enum RouteOutcome {
-    /// The line was a plain prompt: the caller drives the turn.
-    Turn,
+    /// The line drives a turn with this effective prompt text: a plain
+    /// prompt unchanged; a skill line already expanded (contract 142
+    /// revision — the expansion, never the command line, is the user
+    /// message).
+    Turn(String),
     /// The line was fully handled; the caller `continue`s its loop.
     Handled,
     /// The session exits here; the caller returns `Ok(())`.
@@ -2090,6 +2099,7 @@ async fn submit_route(
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     dispatcher: &shadow_commands::CommandDispatcher,
+    sources: &crate::completion::CompletionSources,
     mcp_background: &crate::run::McpBackgroundWiring,
     mcp_reports: &[shadow_mcp::McpServerReport],
     mcp_failed: &[String],
@@ -2342,6 +2352,18 @@ async fn submit_route(
         // renders as a notice; failures as a visible error. An
         // unknown command never leaks to the provider as a prompt.
         SubmitRoute::Command(line) => {
+            // Contract 142 revision: a line whose command token names a
+            // user-invocable skill — and neither a built-in route (this
+            // arm sits behind route_submit's built-ins) nor the dispatcher
+            // claims the name — expands to the skill body and drives a
+            // turn: the prompt-type semantics (the expansion, never the
+            // command line, is the user message). Priority built-ins >
+            // dispatcher > skills keeps every existing name's meaning.
+            if let Some(expanded) =
+                skill_line_override(&line, dispatcher.names().collect::<Vec<_>>(), sources)
+            {
+                return RouteOutcome::Turn(expanded);
+            }
             match dispatcher.dispatch_line(&line) {
                 shadow_commands::CommandResult::Output(text) => {
                     model.info_notice(text);
@@ -2569,7 +2591,7 @@ async fn submit_route(
             return RouteOutcome::Handled;
         }
     }
-    RouteOutcome::Turn
+    RouteOutcome::Turn(line.to_owned())
 }
 
 /// How one driven turn resolves for the idle loop.
@@ -3509,13 +3531,62 @@ fn approval_confirmed(row: usize) -> ApprovalKey {
     }
 }
 
-/// Host-handled slash names (contracts 141/142): routed verbatim by the
-/// submit routers below AND surfaced to the completion menu so every
-/// executable command is fuzzy-reachable — the dispatcher registry alone
-/// knows only its own builtins, leaving `/quit` invisible to `/q`-style
-/// prefixes.
+/// Host-handled quit slash names (contracts 141/142): routed verbatim by
+/// the submit routers below. `/quit` is the muscle-memory alias — the menu
+/// advertises only `/exit` (see [`HOST_SLASH_TABLE`]).
 pub(crate) const HOST_QUIT_SLASH: &[&str] = &["exit", "quit"];
-pub(crate) const HOST_COMPACT_SLASH: &[&str] = &["compact"];
+
+/// One host-handled slash entry surfaced to the completion menu (contract
+/// 142 revision): the name, whether the menu lists it, and its
+/// description. Hidden names (`quit`, `reset`, `new`) stay routable
+/// through `classify_submit` / `route_submit` but are not advertised —
+/// hidden means "not in the menu", never "not executable" (alias
+/// discipline: one visible entry per behavior; each reference harness
+/// exposes exactly one of /exit or /quit — shadow shows /exit and keeps
+/// /quit working).
+struct HostSlashEntry {
+    name: &'static str,
+    visible: bool,
+    description: &'static str,
+}
+
+/// The host-handled slash commands the dispatcher registry does NOT carry
+/// (contract 142 revision): table-driven so name, visibility and
+/// description cannot drift apart. `compact` / `dream` / `remember` /
+/// `effort` live in the dispatcher's builtin table instead — one
+/// description source per command.
+const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
+    HostSlashEntry {
+        name: "exit",
+        visible: true,
+        description: "End the session",
+    },
+    HostSlashEntry {
+        name: "quit",
+        visible: false,
+        description: "",
+    },
+    HostSlashEntry {
+        name: "clear",
+        visible: true,
+        description: "Start a fresh conversation (aliases /reset /new)",
+    },
+    HostSlashEntry {
+        name: "reset",
+        visible: false,
+        description: "",
+    },
+    HostSlashEntry {
+        name: "new",
+        visible: false,
+        description: "",
+    },
+    HostSlashEntry {
+        name: "mcp",
+        visible: true,
+        description: "List wired MCP servers (/mcp:<name> for one)",
+    },
+];
 
 /// The outcome of a submitted prompt line (contract 131): `/quit` and
 /// `/exit` exit, everything else is a prompt (the `/compact` command keeps
@@ -3538,19 +3609,40 @@ pub fn classify_submit(line: &str) -> SubmitOutcome {
 }
 
 /// The full slash-command universe offered to the completion menu
-/// (contract 142 revision): the dispatcher registry names PLUS the
-/// host-handled names, deduped — `/quit` and `/exit` never reach the
-/// dispatcher yet must stay fuzzy-reachable from the menu. One assembly
-/// point so the event loop and its unit test cannot drift apart.
+/// (contract 142 revision): the dispatcher entries (name + description)
+/// plus the VISIBLE host entries, deduped — the dispatcher keeps priority
+/// on a name collision (it registered the name first, so its meaning never
+/// changes). One assembly point so the menu, the fuzzy matcher and the
+/// event loop cannot drift apart.
 #[must_use]
-pub fn completion_slash_names(dispatcher_names: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = dispatcher_names.to_vec();
-    for name in HOST_QUIT_SLASH.iter().chain(HOST_COMPACT_SLASH.iter()) {
-        if !names.iter().any(|known| known == name) {
-            names.push((*name).to_owned());
+pub fn completion_slash_entries(dispatcher_entries: &[(String, String)]) -> Vec<(String, String)> {
+    let mut entries = dispatcher_entries.to_vec();
+    for host in HOST_SLASH_TABLE.iter().filter(|entry| entry.visible) {
+        if !entries.iter().any(|(name, _)| name == host.name) {
+            entries.push((host.name.to_owned(), host.description.to_owned()));
         }
     }
-    names
+    entries
+}
+
+/// The Command arm's skill decision (contract 142 revision): `Some` when
+/// the line's command token names a user-invocable skill the dispatcher
+/// does not claim — the returned text is the expanded skill submission;
+/// `None` keeps the dispatcher path. Pure, so the priority order
+/// (built-ins, already decided by `route_submit`, then dispatcher, then
+/// skills) is directly testable: an existing command's meaning never
+/// changes when a skill shares its name.
+#[must_use]
+pub fn skill_line_override<'a>(
+    line: &str,
+    dispatcher_names: impl IntoIterator<Item = &'a str>,
+    sources: &crate::completion::CompletionSources,
+) -> Option<String> {
+    let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    if dispatcher_names.into_iter().any(|known| known == name) {
+        return None;
+    }
+    crate::completion::expand_skill_line(line, sources)
 }
 
 // --- Contract 141: `!` direct shell execution ---
@@ -4150,7 +4242,7 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use super::{HOST_COMPACT_SLASH, HOST_QUIT_SLASH, completion_slash_names, mcp_pending_count};
+    use super::{completion_slash_entries, mcp_pending_count};
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -4163,7 +4255,7 @@ mod tests {
         approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
         cli_effort_to_display, cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c,
         key_router, mcp_panel_text, render_policy, route_submit, run_bang_command,
-        start_bang_guard,
+        skill_line_override, start_bang_guard,
     };
 
     #[test]
@@ -4388,23 +4480,36 @@ mod tests {
 
     #[test]
     fn test_completion_sources_include_host_slash_commands() {
-        // Contract 142 revision: the menu universe is dispatcher registry
-        // ∪ host-handled names. `/quit` and `/exit` never reach the
-        // dispatcher, so a registry-only assembly made them invisible to
-        // every `/q`-style fuzzy prefix. Asserts through the SAME
-        // completion_slash_names path the event loop uses.
-        let names = completion_slash_names(&["status".to_owned(), "compact".to_owned()]);
-        let sources = crate::completion::build_sources(&names, &[], &[]);
+        // Contract 142 revision: the menu universe is dispatcher entries ∪
+        // VISIBLE host entries, deduped (dispatcher priority), every
+        // visible row carrying a description. Asserts through the SAME
+        // completion_slash_entries path the event loop uses.
+        let dispatcher = vec![
+            ("status".to_owned(), "One-line readiness summary".to_owned()),
+            ("compact".to_owned(), "Fold the conversation".to_owned()),
+        ];
+        let entries = completion_slash_entries(&dispatcher);
+        let sources = crate::completion::build_sources(&entries, &[], &[]);
         let labels: Vec<String> = sources
             .slash
             .iter()
             .map(|(item, _)| item.label.clone())
             .collect();
-        for name in HOST_QUIT_SLASH.iter().chain(HOST_COMPACT_SLASH.iter()) {
+        // The visible host entries joined the menu.
+        for name in ["exit", "clear", "mcp"] {
             let label = format!("/{name}");
             assert!(
                 labels.contains(&label),
                 "{label} missing from completion sources: {labels:?}"
+            );
+        }
+        // The hidden aliases did NOT (they stay routable — see
+        // test_hidden_slash_aliases_route_but_stay_invisible).
+        for name in ["quit", "reset", "new"] {
+            let label = format!("/{name}");
+            assert!(
+                !labels.contains(&label),
+                "{label} must stay hidden from the menu: {labels:?}"
             );
         }
         assert_eq!(
@@ -4415,6 +4520,87 @@ mod tests {
             1,
             "host/dispatcher overlap must be deduped: {labels:?}"
         );
+        // Every menu row carries a non-empty description (the pre-revision
+        // assembly shipped built-ins blank).
+        for (item, kind) in &sources.slash {
+            if matches!(kind, super::super::completion::ItemKind::Command) {
+                assert!(
+                    !item.description.is_empty(),
+                    "{} renders description-less: {:?}",
+                    item.label,
+                    item.description
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hidden_slash_aliases_route_but_stay_invisible() {
+        // Hidden menu names remain fully executable (contract 142
+        // revision: hidden = not advertised, never disabled).
+        assert_eq!(classify_submit("/quit"), SubmitOutcome::Quit);
+        assert_eq!(route_submit("/quit"), SubmitRoute::Quit);
+        assert_eq!(route_submit("/exit"), SubmitRoute::Quit);
+        assert_eq!(route_submit("/reset"), SubmitRoute::Clear);
+        assert_eq!(route_submit("/new"), SubmitRoute::Clear);
+        assert_eq!(route_submit("/clear"), SubmitRoute::Clear);
+        // Table hygiene: visible entries describe themselves, hidden ones
+        // carry no dead description text.
+        for entry in super::HOST_SLASH_TABLE {
+            assert_eq!(
+                !entry.description.is_empty(),
+                entry.visible,
+                "{}: visible <=> described",
+                entry.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_skill_line_override_priority_order() {
+        // Contract 142 revision: built-ins were already claimed by
+        // route_submit before this seam; here the dispatcher beats a
+        // same-named skill, and an unclaimed skill expands.
+        use crate::completion::ItemKind;
+        let skills = vec![shadow_skills::Skill {
+            name: "deploy".to_owned(),
+            description: String::new(),
+            when_to_use: None,
+            version: None,
+            allowed_tools: Vec::new(),
+            paths: Vec::new(),
+            user_invocable: true,
+            disable_model_invocation: false,
+            source_path: std::path::PathBuf::from("/tmp/deploy/SKILL.md"),
+            body: "Ship the release.".to_owned(),
+        }];
+        let entries = vec![("status".to_owned(), String::new())];
+        let sources = crate::completion::build_sources(&entries, &skills, &[]);
+        // Unclaimed skill: expands with arguments.
+        assert_eq!(
+            skill_line_override("/deploy prod", ["status"], &sources).as_deref(),
+            Some("<skill name=\"deploy\">\nShip the release.\n</skill> prod")
+        );
+        // The dispatcher claims the name: no expansion, dispatch wins —
+        // even when a same-named skill exists in the sources.
+        let conflict_skills = vec![shadow_skills::Skill {
+            name: "status".to_owned(),
+            body: "shadowed".to_owned(),
+            ..skills[0].clone()
+        }];
+        let conflict = crate::completion::build_sources(&entries, &conflict_skills, &[]);
+        assert_eq!(skill_line_override("/status", ["status"], &conflict), None);
+        // Unknown name: neither skill nor override.
+        assert_eq!(skill_line_override("/nope", ["status"], &sources), None);
+        // A command entry never resolves through the skill path.
+        assert!(matches!(
+            sources
+                .slash
+                .iter()
+                .find(|(item, _)| item.label == "/status")
+                .map(|(_, k)| k),
+            Some(ItemKind::Command)
+        ));
     }
 
     #[test]
@@ -7611,7 +7797,7 @@ mod tests {
             .find("RouteOutcome::Handled => {}")
             .expect("the Handled arm ends the submit");
         let turn_arm = non_test
-            .find("RouteOutcome::Turn => {")
+            .find("RouteOutcome::Turn(effective) => {")
             .expect("the Turn arm is its own block");
         let drive = non_test
             .find("match drive_turn(")
@@ -9365,8 +9551,11 @@ mod tests {
         let dispatcher = shadow_commands::CommandDispatcher::new();
         assert!(dispatcher.names().any(|name| name == "effort"));
         // The completion menu builds from the same registry.
-        let names: Vec<String> = dispatcher.names().map(String::from).collect();
-        let sources = crate::completion::build_sources(&names, &[], &[]);
+        let entries: Vec<(String, String)> = dispatcher
+            .entries()
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+            .collect();
+        let sources = crate::completion::build_sources(&entries, &[], &[]);
         assert!(
             sources
                 .slash

@@ -86,6 +86,23 @@ pub enum Builtin {
     Effort,
 }
 
+impl Builtin {
+    /// The one-line menu description (contract 142 revision): surfaced
+    /// through the completion menu's description column. The exhaustive
+    /// match keeps a new builtin from shipping without a description.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Status => "One-line readiness summary",
+            Self::Help => "List the registered commands",
+            Self::Compact => "Fold the conversation into a summary",
+            Self::Dream => "Run the memory consolidation pass",
+            Self::Remember => "Append a manual memory entry",
+            Self::Effort => "Show or set the reasoning effort level",
+        }
+    }
+}
+
 /// A slash-command dispatcher with built-ins and layered registrations.
 #[derive(Debug, Default)]
 pub struct CommandDispatcher {
@@ -129,6 +146,19 @@ impl CommandDispatcher {
     /// The registered command names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.commands.keys().map(String::as_str)
+    }
+
+    /// The registered commands with their menu descriptions (contract 142
+    /// revision): built-ins carry their static line, custom commands an
+    /// empty description (the menu renders the label alone).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.commands.iter().map(|(name, command)| {
+            let description = match command {
+                Command::Builtin(kind) => kind.description(),
+                Command::Markdown(_) | Command::Lua { .. } => "",
+            };
+            (name.as_str(), description)
+        })
     }
 
     /// Parses and dispatches a full command line (`/name [args]`).
@@ -262,5 +292,25 @@ mod effort_tests {
             dispatcher.dispatch_line("/nope"),
             CommandResult::Error(CommandError::UnknownCommand { .. })
         ));
+    }
+
+    #[test]
+    fn test_builtin_entries_carry_descriptions() {
+        // Contract 142 revision: every built-in ships a non-empty menu
+        // description (the exhaustive `Builtin::description` match makes a
+        // new builtin a compile error until it carries one — this pins the
+        // runtime side: no registered builtin reaches the menu blank).
+        let dispatcher = CommandDispatcher::new();
+        let builtins = dispatcher
+            .entries()
+            .filter(|(name, _)| matches!(dispatcher.commands.get(*name), Some(Command::Builtin(_))))
+            .collect::<Vec<_>>();
+        assert!(!builtins.is_empty(), "the registry has builtins");
+        for (name, description) in builtins {
+            assert!(
+                !description.is_empty(),
+                "builtin `{name}` needs a menu description"
+            );
+        }
     }
 }
