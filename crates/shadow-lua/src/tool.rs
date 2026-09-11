@@ -36,6 +36,8 @@ impl LuaTool {
             external_output: true,
             // Script tools expose no per-call outer-timeout argument.
             outer_timeout_arg: None,
+            parks_on_operator: false,
+            main_agent_only: false,
         };
         Self {
             sandbox,

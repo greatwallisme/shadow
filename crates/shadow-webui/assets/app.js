@@ -79,24 +79,31 @@
     document.body.appendChild(dialog);
     questionDialog = { callId: callId, questions: questions, root: dialog };
 
+    // Raw per-question input (contract 189 revision): checked labels plus
+    // the Other box state — the SERVER assembles the outcome through the
+    // core single-source builder, so this face never re-implements the
+    // answer-contract text.
     function collectAnswers() {
       var answers = [];
       questions.forEach(function (q, qIndex) {
         var picked = []
           .slice.call(dialog.querySelectorAll('input[name="q' + qIndex + '"]:checked'))
           .map(function (input) { return input.value; });
+        var selected = picked.filter(function (value) {
+          return value !== "__other__";
+        });
+        var otherSelected = picked.indexOf("__other__") >= 0;
         var otherText = dialog.querySelector(
           '.qquestion:nth-of-type(' + (qIndex + 1) + ') .qother-text'
         );
-        var otherValue = otherText ? otherText.value.trim() : "";
-        var parts = picked
-          .filter(function (value) { return value !== "__other__"; })
-          .map(function (value) { return value; });
-        if (picked.indexOf("__other__") >= 0 && otherValue) {
-          parts.push(otherValue);
-        }
-        if (parts.length) {
-          answers.push({ question: q.question, answer: parts.join(", ") });
+        var otherValue = otherText ? otherText.value : "";
+        if (selected.length || otherSelected || otherValue.trim()) {
+          answers.push({
+            question: q.question,
+            selected: selected,
+            other_selected: otherSelected,
+            other_text: otherValue
+          });
         }
       });
       return answers;
@@ -107,7 +114,7 @@
       ws.send(JSON.stringify({
         type: "question_answer",
         call_id: questionDialog.callId,
-        outcome: { kind: "answered", answers: answers }
+        answers: answers
       }));
       appendEvent("user", "answered the questions");
       closeQuestionDialog();
@@ -116,7 +123,7 @@
       ws.send(JSON.stringify({
         type: "question_answer",
         call_id: questionDialog.callId,
-        outcome: { kind: "declined" }
+        decline: true
       }));
       appendEvent("user", "declined the questions");
       closeQuestionDialog();
@@ -199,6 +206,12 @@
         // zero dedicated downstream frames (contract 189).
         openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
         appendEvent("info", "the assistant is asking you a question");
+      } else if (event.type === "tool_result" && questionDialog &&
+                 kind.call_id === questionDialog.callId) {
+        // The question this dialog serves has its result (another tab may
+        // have answered): close so a stale dialog can never re-submit
+        // (contract 189 revision, 2026-09-11 review fix).
+        closeQuestionDialog();
       } else if (event.type === "text_delta") {
         appendDelta(kind.text || "");
       } else if (event.type === "user_prompt") {

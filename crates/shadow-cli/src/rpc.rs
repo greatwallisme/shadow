@@ -1,12 +1,17 @@
 //! Programmatic JSON-RPC 2.0 over stdio (contract 009): `shadow rpc`.
 //!
-//! Contract 189 concurrency model: the loop dispatches each stdin line to its
-//! OWN task (stdout writes serialize on a lock), `agent.run` holds the shared
-//! agent mutex for its whole turn, and the methods that must stay responsive
-//! WHILE a turn parks never touch the mutex — `agent.cancel` goes through the
+//! Contract 189 mixed dispatch (2026-09-11 review fix): state methods
+//! (`agent.run` / `inject` / `reset` / `compact`, plus everything else) run
+//! on ONE ordered queue — a line's arrival order on stdin is its effect
+//! order and its response order (pipelining `inject` then `run` behaves
+//! exactly like the serial era, which the spawn-per-line rewrite had lost).
+//! The two methods that must stay responsive WHILE a turn parks never queue
+//! and never touch the agent mutex: `agent.cancel` goes through the
 //! epoch-faithful [`CancelHandle`], `agent.answer` resolves the question
-//! gate's park slot directly. A parked `AskUserQuestion` turn therefore
-//! neither deadlocks the reader nor blocks its own answer.
+//! gate's park slot directly — both are handled inline on the reader task.
+//! A parked `AskUserQuestion` turn therefore neither deadlocks the reader
+//! nor blocks its own answer, and a cancel can no longer land out of order
+//! onto a LATER turn (the reordering defect the per-line spawn introduced).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +30,35 @@ use crate::out;
 /// the same serialized lane while tests can capture both.
 type LineWriter = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// The serialized outbound lane (2026-09-11 review fix): one lock + one
+/// writer behind one method, so responses and the `agent.question`
+/// notification share the exact same write discipline — previously the
+/// notification callback hand-rolled a second copy of this sequence.
+#[derive(Clone)]
+struct LineSink {
+    lock: Arc<std::sync::Mutex<()>>,
+    writer: LineWriter,
+}
+
+impl LineSink {
+    #[must_use]
+    fn new(writer: LineWriter) -> Self {
+        Self {
+            lock: Arc::new(std::sync::Mutex::new(())),
+            writer,
+        }
+    }
+
+    /// Writes one line under the lane lock.
+    fn write_line(&self, line: &str) {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.writer)(line);
+    }
+}
+
 /// The per-session shared state every dispatched line operates on
 /// (contract 189): the agent behind an async mutex (a run holds it for its
 /// whole turn), the cancel handle that skips the mutex, and the question
@@ -34,32 +68,24 @@ struct RpcShared {
     agent: Arc<tokio::sync::Mutex<AgentLoop>>,
     recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
     mcp_reports: Arc<Vec<shadow_mcp::McpServerReport>>,
-    /// Serializes every outbound line (responses and notifications).
-    stdout_lock: Arc<std::sync::Mutex<()>>,
-    writer: LineWriter,
+    /// The serialized outbound lane (responses and notifications).
+    out: LineSink,
     question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
     cancel: shadow_core::agent::CancelHandle,
 }
 
 impl RpcShared {
-    /// Writes one line under the stdout lock.
+    /// Writes one line on the outbound lane.
     fn write_line(&self, line: &str) {
-        let _guard = self
-            .stdout_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.writer)(line);
+        self.out.write_line(line);
     }
 }
 
 /// Builds the question gate whose park callback emits the `agent.question`
 /// notification (no `id` — a JSON-RPC notification, contract 189): params
-/// carry the park's correlation id (the ToolCall call_id, learned from the
-/// event bus) and the questions.
-fn question_gate_for(
-    writer: LineWriter,
-    stdout_lock: Arc<std::sync::Mutex<()>>,
-) -> Arc<shadow_core::tools::ParkQuestionGate> {
+/// carry the park's correlation id (the ToolCall call_id handed in by the
+/// orchestrator's dispatch point) and the questions.
+fn question_gate_for(out: LineSink) -> Arc<shadow_core::tools::ParkQuestionGate> {
     Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
         move |payload, call_id| {
             let notification = json!({
@@ -71,12 +97,67 @@ fn question_gate_for(
                 }
             })
             .to_string();
-            let _guard = stdout_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            writer(&notification);
+            out.write_line(&notification);
         },
     )))
+}
+
+/// Whether the line is an immediate-arm method (`agent.cancel` /
+/// `agent.answer`): handled inline on the reader task — no queue, no agent
+/// mutex — so a parked turn's controls stay responsive (contract 189 mixed
+/// dispatch). Everything else rides the ordered queue.
+fn is_immediate_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|method| method == "agent.cancel" || method == "agent.answer")
+}
+
+/// Spawns the single ordered-queue worker (contract 189 mixed dispatch):
+/// state-method lines arrive on the channel and are processed strictly one
+/// at a time, in arrival order — the FIFO the serial era guaranteed.
+fn spawn_dispatch_worker(
+    shared: &RpcShared,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (queue_tx, mut queue_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let worker_shared = shared.clone();
+    let worker = tokio::spawn(async move {
+        while let Some(line) = queue_rx.recv().await {
+            let response = if line.trim_start().starts_with('[') {
+                handle_batch(&worker_shared, &line).await
+            } else {
+                process_single(&worker_shared, &line).await
+            };
+            if let Some(response) = response {
+                worker_shared.write_line(&response);
+            }
+        }
+    });
+    (queue_tx, worker)
+}
+
+/// Routes one line (contract 189 mixed dispatch): the immediate arms run
+/// inline on the caller (reader task / test), everything else queues.
+async fn dispatch_line(
+    shared: &RpcShared,
+    queue: &tokio::sync::mpsc::UnboundedSender<String>,
+    line: &str,
+) {
+    if is_immediate_line(line) {
+        if let Some(response) = process_single(shared, line).await {
+            shared.write_line(&response);
+        }
+    } else {
+        let _unused = queue.send(line.to_owned());
+    }
 }
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
@@ -160,9 +241,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
         };
     // Contract 189: the rpc question gate rides the assembly before the
     // context is wired — its parks emit the `agent.question` notification.
-    let stdout_lock: Arc<std::sync::Mutex<()>> = Arc::new(std::sync::Mutex::new(()));
     let writer: LineWriter = Arc::new(|line: &str| out(line));
-    let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
+    let out_lane = LineSink::new(Arc::clone(&writer));
+    let question_gate = question_gate_for(out_lane.clone());
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,
@@ -239,7 +320,6 @@ pub async fn run(no_approve: bool) -> ExitCode {
     // event bus (attached now that the loop exists, before any turn), and
     // the cancel handle carries the epoch-faithful cancel protocol past the
     // run task's mutex.
-    question_gate.attach_bus(agent.subscribe());
     let cancel = agent.cancel_handle();
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
@@ -262,20 +342,22 @@ pub async fn run(no_approve: bool) -> ExitCode {
         agent: Arc::new(tokio::sync::Mutex::new(agent)),
         recaller,
         mcp_reports: Arc::new(mcp_reports),
-        stdout_lock,
-        writer,
+        out: out_lane,
         question_gate,
         cancel,
     };
 
-    // Contract 189 concurrent dispatch: every line runs in its own task —
-    // `agent.run` parks on the mutex for its whole turn while `agent.cancel`
-    // / `agent.answer` lines stay responsive. Responses may interleave
-    // across ids (JSON-RPC 2.0 matches by id); a batch stays element-serial
-    // inside its own task.
+    // Contract 189 mixed dispatch (2026-09-11 review fix): state methods
+    // ride ONE ordered queue drained by a single worker — stdin arrival
+    // order IS effect order IS response order (the serial-era FIFO the
+    // per-line spawn had lost), so a pipelined inject+run can no longer
+    // reorder and a late cancel can no longer land on a later turn. The
+    // immediate arms (`agent.cancel` / `agent.answer`) are handled inline on
+    // the reader task — they never queue and never touch the agent mutex,
+    // so a parked turn's controls stay responsive.
+    let (queue_tx, worker) = spawn_dispatch_worker(&shared);
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    let mut workers = tokio::task::JoinSet::new();
     loop {
         let Ok(Some(line)) = lines.next_line().await else {
             break;
@@ -283,25 +365,16 @@ pub async fn run(no_approve: bool) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let dispatch = shared.clone();
-        workers.spawn(async move {
-            let response = if line.trim_start().starts_with('[') {
-                handle_batch(&dispatch, &line).await
-            } else {
-                process_single(&dispatch, &line).await
-            };
-            if let Some(response) = response {
-                dispatch.write_line(&response);
-            }
-        });
+        dispatch_line(&shared, &queue_tx, &line).await;
     }
     // EOF: no answer can ever arrive again — cancel the in-flight turn so a
     // parked question unwinds (the cancel race declines it; the explicit
-    // resolve clears any dead park), then drain every worker before the
-    // exit memory passes run.
+    // resolve clears any dead park), then join the worker before the exit
+    // memory passes run.
+    drop(queue_tx);
     shared.cancel.cancel();
     let _resolved = shared.question_gate.resolve(QuestionOutcome::Declined);
-    while workers.join_next().await.is_some() {}
+    let _unused = worker.await;
     // Contract 160 exit arm (rpc): stdin EOF is the session end — drain
     // in-flight extractions under the configured deadline (surfacing the
     // gate-denial diagnostics), then run the opt-in dream consolidation on
@@ -508,14 +581,10 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
         // its correlation id WITHOUT touching the agent mutex, so the answer
         // lands while the asking turn still runs.
         "agent.answer" => {
-            let Some(call_id) = params.get("call_id").and_then(Value::as_str) else {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": "agent.answer requires a string `call_id`" }
-                })
-                .to_string();
-            };
+            // Every failure rides the unified Err -> envelope path at the
+            // function's single error exit (2026-09-11 review fix: no
+            // hand-rolled response copies in method arms).
+            let call_id = params.get("call_id").and_then(Value::as_str);
             let outcome = params
                 .get("outcome")
                 .cloned()
@@ -524,12 +593,13 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
                     serde_json::from_value::<QuestionOutcome>(value)
                         .map_err(|e| format!("invalid `outcome`: {e}"))
                 });
-            match outcome {
-                Ok(outcome) => shared
+            match (call_id, outcome) {
+                (Some(call_id), Ok(outcome)) => shared
                     .question_gate
                     .resolve_call(call_id, outcome)
                     .map(|()| json!({ "ok": true })),
-                Err(message) => Err(message),
+                (Some(_) | None, Err(message)) => Err(message),
+                (None, Ok(_)) => Err("agent.answer requires a string `call_id`".to_owned()),
             }
         }
         // The rpc mode owns no session store (request-stream driven, the
@@ -638,7 +708,9 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{RpcShared, handle, process_single, question_gate_for};
+    use super::{
+        RpcShared, dispatch_line, handle, process_single, question_gate_for, spawn_dispatch_worker,
+    };
 
     /// A shared fixture with a capturing writer: every outbound line
     /// (responses AND notifications) lands in the recorded vec.
@@ -660,17 +732,15 @@ mod tests {
         let writer: super::LineWriter = Arc::new(move |line: &str| {
             capture.lock().expect("written vec").push(line.to_owned());
         });
-        let stdout_lock = Arc::new(std::sync::Mutex::new(()));
-        let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
-        question_gate.attach_bus(agent.subscribe());
+        let out_lane = super::LineSink::new(Arc::clone(&writer));
+        let question_gate = question_gate_for(out_lane.clone());
         let cancel = agent.cancel_handle();
         Fixture {
             shared: RpcShared {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 recaller: None,
                 mcp_reports: Arc::new(Vec::new()),
-                stdout_lock,
-                writer,
+                out: out_lane,
                 question_gate,
                 cancel,
             },
@@ -729,8 +799,8 @@ mod tests {
         let writer: super::LineWriter = Arc::new(move |line: &str| {
             capture.lock().expect("written vec").push(line.to_owned());
         });
-        let stdout_lock = Arc::new(std::sync::Mutex::new(()));
-        let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
+        let out_lane = super::LineSink::new(Arc::clone(&writer));
+        let question_gate = question_gate_for(out_lane.clone());
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(
             ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
@@ -739,15 +809,13 @@ mod tests {
                 ),
         );
         let agent = AgentLoop::new(ask_provider(), registry, context);
-        question_gate.attach_bus(agent.subscribe());
         let cancel = agent.cancel_handle();
         Fixture {
             shared: RpcShared {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 recaller: None,
                 mcp_reports: Arc::new(Vec::new()),
-                stdout_lock,
-                writer,
+                out: out_lane,
                 question_gate,
                 cancel,
             },
@@ -993,12 +1061,8 @@ mod tests {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 recaller: Some(Arc::clone(&recaller)),
                 mcp_reports: Arc::new(Vec::new()),
-                stdout_lock: Arc::new(std::sync::Mutex::new(())),
-                writer: Arc::new(|_line: &str| {}),
-                question_gate: question_gate_for(
-                    Arc::new(|_line: &str| {}),
-                    Arc::new(std::sync::Mutex::new(())),
-                ),
+                out: super::LineSink::new(Arc::new(|_line: &str| {})),
+                question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1080,12 +1144,8 @@ mod tests {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 recaller: Some(Arc::clone(&recaller)),
                 mcp_reports: Arc::new(Vec::new()),
-                stdout_lock: Arc::new(std::sync::Mutex::new(())),
-                writer: Arc::new(|_line: &str| {}),
-                question_gate: question_gate_for(
-                    Arc::new(|_line: &str| {}),
-                    Arc::new(std::sync::Mutex::new(())),
-                ),
+                out: super::LineSink::new(Arc::new(|_line: &str| {})),
+                question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1413,6 +1473,141 @@ mod tests {
         assert!(
             missing_outcome.contains("outcome") && missing_outcome.contains("-32000"),
             "missing outcome rejected: {missing_outcome}"
+        );
+    }
+    fn one_turn_agent() -> AgentLoop {
+        // One scripted text turn: a queued `agent.run` completes ok with the
+        // turn's events (the pipeline-order fixtures).
+        shared_agent(Arc::new(ScriptedProvider::new(
+            "rpc-order",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "done".to_owned(),
+            }]],
+        )))
+    }
+
+    fn written_lines(fixture: &Fixture) -> Vec<serde_json::Value> {
+        fixture
+            .written
+            .lock()
+            .expect("written")
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("outbound line is JSON"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_rpc_pipeline_order_preserved() {
+        // Pipelined state methods keep stdin arrival order as EFFECT order
+        // and as RESPONSE order (2026-09-11 review fix: the ordered queue
+        // restores the serial-era FIFO the per-line spawn had lost — an
+        // inject+run pipeline can no longer run the turn first).
+        let fixture = fixture(one_turn_agent());
+        let (queue, worker) = spawn_dispatch_worker(&fixture.shared);
+        dispatch_line(
+            &fixture.shared,
+            &queue,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"hello"}}"#,
+        )
+        .await;
+        dispatch_line(
+            &fixture.shared,
+            &queue,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
+        )
+        .await;
+        drop(queue);
+        let _unused = worker.await;
+
+        let lines = written_lines(&fixture);
+        let position = |id: i64| {
+            lines
+                .iter()
+                .position(|value| value.get("id") == Some(&serde_json::json!(id)))
+                .unwrap_or_else(|| panic!("response for id {id} missing: {lines:?}"))
+        };
+        let (inject_at, run_at) = (position(1), position(2));
+        assert!(
+            inject_at < run_at,
+            "inject responds before the run it precedes: {lines:?}"
+        );
+        assert_eq!(lines[inject_at]["result"]["ok"], true, "inject accepted");
+        assert_eq!(lines[run_at]["result"]["ok"], true, "the run completed");
+        assert!(
+            lines[run_at]["result"].get("interrupted").is_none(),
+            "the run drove the provider (no misordered cancel poisoning): {:?}",
+            lines[run_at]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_cancel_then_reset_recovers() {
+        // A cancel with nothing in flight parks the documented
+        // cancelled-until-reset state; the ordered queue guarantees the
+        // FOLLOWING reset clears it BEFORE the queued run starts — the
+        // cancel/reset/run pipeline recovers, and a late cancel can never
+        // land on a later turn (the reordering defect the per-line spawn
+        // introduced, 2026-09-11 review fix).
+        let fixture = fixture(one_turn_agent());
+        let (queue, worker) = spawn_dispatch_worker(&fixture.shared);
+        dispatch_line(
+            &fixture.shared,
+            &queue,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
+        )
+        .await;
+        dispatch_line(
+            &fixture.shared,
+            &queue,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.reset"}"#,
+        )
+        .await;
+        dispatch_line(
+            &fixture.shared,
+            &queue,
+            r#"{"jsonrpc":"2.0","id":3,"method":"agent.run"}"#,
+        )
+        .await;
+        drop(queue);
+        let _unused = worker.await;
+
+        let lines = written_lines(&fixture);
+        let response = |id: i64| {
+            lines
+                .iter()
+                .find(|value| value.get("id") == Some(&serde_json::json!(id)))
+                .unwrap_or_else(|| panic!("response for id {id} missing: {lines:?}"))
+                .clone()
+        };
+        assert_eq!(response(1)["result"]["ok"], true, "cancel accepted");
+        assert_eq!(response(2)["result"]["ok"], true, "reset accepted");
+        let run = response(3);
+        assert_eq!(run["result"]["ok"], true, "the post-reset run completes");
+        assert!(
+            run["result"].get("interrupted").is_none(),
+            "no stale cancel poisons the new turn: {run:?}"
+        );
+    }
+    #[test]
+    fn test_protocol_doc_marks_question_methods_rpc_only() {
+        // Contract 189 revision: the shared protocol doc's method table must
+        // carry the transport-face annotation — agent.question/agent.answer
+        // are implemented by the shadow rpc transport; the shadow-sdk
+        // in-process harness's gate injection is a later contract. An
+        // embedder reading the table must not expect the SDK face to answer.
+        let doc = std::fs::read_to_string("../../docs/protocol/protocol.md")
+            .expect("protocol doc readable from the crate test cwd");
+        assert!(
+            doc.contains("agent.answer"),
+            "the method table documents agent.answer"
+        );
+        assert!(
+            doc.contains("仅 shadow rpc 传输面实现"),
+            "agent.answer carries the rpc-only transport annotation: find it in `{doc}`"
+        );
+        assert!(
+            doc.contains("混合分发"),
+            "the mixed-dispatch section describes the ordered-queue model"
         );
     }
 }

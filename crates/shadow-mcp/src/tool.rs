@@ -93,6 +93,8 @@ impl McpTool {
             external_output: true,
             // Remote MCP tools expose no per-call outer-timeout argument.
             outer_timeout_arg: None,
+            parks_on_operator: false,
+            main_agent_only: false,
         };
         Self {
             server_name: server_name.into(),

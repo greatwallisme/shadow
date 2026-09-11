@@ -46,17 +46,23 @@
 | `agent.cancel` | — | `{ "ok": true }` | 取消在飞回合（回合运行中即时生效，经共享取消句柄） |
 | `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
 | `agent.compact` | — | `{ "ok": true, "events": [ ... ] }` | 手动压缩回合 |
-| `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }` |
+| `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }`。**仅 shadow rpc 传输面实现**——`shadow rpc` 二进制与编程客户端；`shadow-sdk` 进程内 `AgentHarness` 的 gate 注入面为后续合约（当前 SDK 会话中该工具返回无交互面错误） |
 | `mcp.servers` | — | `{ "servers": [ ... ] }` | 已接线 MCP 服务器报告（contract 183） |
 
 未知方法必须返回 `-32000` 错误且进程保持存活（contract 022 非法消息拒绝）。
 
-### 并发分发（contract 189）
+### 混合分发（contract 189，2026-09-11 评审修订）
 
-每行请求在独立任务中处理；`agent.run` 在回合全程持有 agent 互斥。响应可能跨 `id`
-交错到达（JSON-RPC 2.0 按 `id` 对应）；批请求在其自身任务内保持元素串行。
-`agent.cancel` 与 `agent.answer` 不等待该互斥——回合 park 在问题上时二者仍即时生效。
-stdin EOF 时服务端先取消在飞回合（park 中的问题按 declined 收尾）再退出。
+状态方法（`agent.run` / `agent.inject` / `agent.reset` / `agent.compact` 及其余方法）
+经单一有序队列按行到达序串行处理——stdin 到达序即生效序即响应写出序；
+pipelining 写入 `agent.inject` 后紧跟 `agent.run`，inject 先生效、先响应（串行时代
+的 FIFO 语义）。排队请求的响应延迟至前序回合完成（含 park 在问题上的等待——
+人类作答时长级，客户端应按此设超时或避免在 park 期 pipelining 状态方法）。
+`agent.cancel` 与 `agent.answer` 为即时臂：读入即在读者任务处理，不排队、不取
+agent 互斥——回合 park 在问题上时二者即时生效。cancel 的「置位直至 reset、
+pre-cancelled run 返回中断标记」语义不变（与 SDK 传输面一致）；到达序保障使
+cancel 不会错落到后续回合。批请求整体排队，批内元素串行。stdin EOF 时服务端先
+取消在飞回合（park 中的问题按 declined 收尾）再退出。
 
 ### 问题通知（contract 189）
 

@@ -10,7 +10,7 @@
 use futures::future::BoxFuture;
 use shadow_protocol::{
     ASK_USER_QUESTION_TOOL_NAME, QuestionAnnotationEntry, QuestionAnswer, QuestionOutcome,
-    QuestionPayload,
+    QuestionPayload, RawQuestionAnswer,
 };
 
 use super::{InterruptBehavior, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
@@ -99,10 +99,10 @@ pub fn answered_text(
                 .iter()
                 .find(|candidate| candidate.question == entry.question)
             {
-                if let Some(preview) = &annotation.annotation.preview {
+                if let Some(preview) = &annotation.preview {
                     parts.push(format!("selected preview:\n{preview}"));
                 }
-                if let Some(notes) = &annotation.annotation.notes {
+                if let Some(notes) = &annotation.notes {
                     parts.push(format!("user notes: {notes}"));
                 }
             }
@@ -139,6 +139,76 @@ pub fn clarify_feedback(payload: &QuestionPayload, answers: &[QuestionAnswer]) -
     )
 }
 
+/// Assembles the terminal answered outcome from raw per-question inputs
+/// (contract 189, the CC `submitAnswers` semantics single-sourced in core
+/// per the 2026-09-11 review fix): every face — the TUI dialog's review
+/// screen, the serve/WebUI raw answer frame, a future SDK face — converts
+/// its UI state into [`RawQuestionAnswer`] entries and calls THIS function,
+/// so the backfilled text is identical across faces. Raw entries may arrive
+/// in any order (matched by question text); an unanswered question produces
+/// no entry (partial submission is legal, CC semantics).
+#[must_use]
+pub fn build_outcome(payload: &QuestionPayload, raw: &[RawQuestionAnswer]) -> QuestionOutcome {
+    let mut answers = Vec::new();
+    let mut annotations = Vec::new();
+    for spec in &payload.questions {
+        let Some(entry) = raw
+            .iter()
+            .find(|candidate| candidate.question == spec.question)
+        else {
+            continue;
+        };
+        let other = entry.other_text.as_deref().map_or("", str::trim);
+        let used_other = entry.other_selected && !other.is_empty();
+        let answer = if spec.multi_select {
+            // Multi: the checked labels in payload option order (navigation
+            // order), plus the Other text as one more element when toggled
+            // on — the CC comma-space join.
+            let mut parts: Vec<String> = spec
+                .options
+                .iter()
+                .filter(|option| entry.selected.contains(&option.label))
+                .map(|option| option.label.clone())
+                .collect();
+            if used_other {
+                parts.push(other.to_owned());
+            }
+            (!parts.is_empty()).then(|| parts.join(", "))
+        } else if used_other {
+            Some(other.to_owned())
+        } else {
+            spec.options
+                .iter()
+                .find(|option| entry.selected.contains(&option.label))
+                .map(|option| option.label.clone())
+        };
+        let Some(answer) = answer else {
+            continue;
+        };
+        let preview = spec
+            .options
+            .iter()
+            .find(|option| option.label == answer)
+            .and_then(|option| option.preview.clone());
+        let notes = (!used_other && !other.is_empty()).then(|| other.to_owned());
+        if preview.is_some() || notes.is_some() {
+            annotations.push(QuestionAnnotationEntry {
+                question: spec.question.clone(),
+                preview,
+                notes,
+            });
+        }
+        answers.push(QuestionAnswer {
+            question: spec.question.clone(),
+            answer,
+        });
+    }
+    QuestionOutcome::Answered {
+        answers,
+        annotations,
+    }
+}
+
 /// Interactive question surface (contract 189): the tool's future parks on
 /// [`QuestionGate::ask`] until the operator decides. Core defines only the
 /// contract — each face installs its own gate (the TUI dialog gate, the rpc
@@ -148,50 +218,44 @@ pub fn clarify_feedback(payload: &QuestionPayload, answers: &[QuestionAnswer]) -
 /// carry structured answers (CC backfills through permission `updatedInput`
 /// for the same effect).
 pub trait QuestionGate: Send + Sync + std::fmt::Debug {
-    /// Presents the questions and resolves with the operator's outcome.
-    fn ask<'a>(&'a self, payload: &'a QuestionPayload) -> BoxFuture<'a, QuestionOutcome>;
+    /// Presents the questions and resolves with the operator's outcome. The
+    /// `call_id` is the `ToolCall` correlation id handed in by the
+    /// orchestrator's dispatch point (2026-09-11 review fix: a direct pass,
+    /// never re-derived by sniffing the event bus) — the rpc/serve faces
+    /// echo it in their notifications and match resolves by it.
+    fn ask<'a>(
+        &'a self,
+        call_id: &'a str,
+        payload: &'a QuestionPayload,
+    ) -> BoxFuture<'a, QuestionOutcome>;
 }
 
 /// The park callback invoked when a question parks: receives the payload and
-/// the park's correlation id (the `ToolCall` call_id when the event bus was
-/// attached, a fallback token otherwise).
+/// the park's correlation id (the `ToolCall` call_id handed in by the
+/// orchestrator's dispatch point).
 pub type QuestionNotify = Box<dyn Fn(&QuestionPayload, &str) + Send + Sync>;
 
-/// One parked question: the resolution channel plus its correlation id and
-/// payload.
-struct ParkedQuestion {
-    call_id: String,
-    payload: QuestionPayload,
-    sender: tokio::sync::oneshot::Sender<QuestionOutcome>,
-}
-
-/// The shared park-slot gate every face composes (contract 189): one slot —
-/// the orchestrator serializes question calls behind the
-/// `is_concurrency_safe = false` barrier, so at most one park exists at any
-/// instant (the same single-slot invariant the approval gate relies on). The
-/// correlation id is learned from the agent event bus: the `ToolCall` event
-/// for this question is broadcast before the orchestrator runs the tool, so
-/// draining the private receiver at park time yields the real call_id — which
-/// is exactly the id the serve WebUI (rendering from the `ToolCall` frame)
-/// answers with.
+/// The shared park-slot gate every face composes (contract 189): the
+/// [`ParkSlot`] single-slot discipline (stale replace declines, dropped
+/// resolver declines) plus the park callback. The orchestrator serializes
+/// question calls behind the `is_concurrency_safe = false` barrier, so at
+/// most one park exists at any instant; the correlation id is the call_id
+/// passed to [`QuestionGate::ask`] — exactly the id the serve WebUI
+/// (rendering from the `ToolCall` frame) answers with. The bus-sniffing id
+/// learning this type shipped with (and its fallback tokens) was removed in
+/// the 2026-09-11 review fix: the dispatch point hands the id over directly,
+/// so bus lag or batched ToolCall events can never mis-attribute it.
 pub struct ParkQuestionGate {
-    slot: std::sync::Mutex<Option<ParkedQuestion>>,
+    slot: super::park::ParkSlot<QuestionPayload, QuestionOutcome>,
     notify: QuestionNotify,
-    /// The gate's private bus subscription for call_id learning; attached
-    /// after `AgentLoop` construction (`attach_bus`), before any turn runs.
-    bus: std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<shadow_protocol::Event>>>,
-    /// Fallback park-token counter for the (unreachable-by-construction) case
-    /// of a park with no bus attached.
-    fallback: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ParkQuestionGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The park callback and slot are closure/channel state with no
-        // meaningful debug face; the parked-ness is the observable truth.
-        let parked = self.slot.lock().expect("question slot lock").is_some();
+        // The park callback is closure state with no meaningful debug face;
+        // the slot reports the observable parked-ness.
         f.debug_struct("ParkQuestionGate")
-            .field("parked", &parked)
+            .field("slot", &self.slot)
             .finish_non_exhaustive()
     }
 }
@@ -201,54 +265,16 @@ impl ParkQuestionGate {
     #[must_use]
     pub fn new(notify: QuestionNotify) -> Self {
         Self {
-            slot: std::sync::Mutex::new(None),
+            slot: super::park::ParkSlot::new(),
             notify,
-            bus: std::sync::Mutex::new(None),
-            fallback: std::sync::atomic::AtomicU64::new(0),
         }
-    }
-
-    /// Attaches the event-bus subscription used for call_id learning. Must
-    /// run before the first turn; the receiver is the gate's private one.
-    pub fn attach_bus(&self, receiver: tokio::sync::broadcast::Receiver<shadow_protocol::Event>) {
-        *self.bus.lock().expect("question bus lock") = Some(receiver);
-    }
-
-    /// The correlation id for a new park: the most recent unanswered
-    /// `AskUserQuestion` `ToolCall` on the private bus subscription, or a
-    /// fallback token when no bus is attached (tests, pre-assembly).
-    fn next_call_id(&self) -> String {
-        let mut bus = self.bus.lock().expect("question bus lock");
-        let mut latest = None;
-        if let Some(receiver) = bus.as_mut() {
-            while let Ok(event) = receiver.try_recv() {
-                if let shadow_protocol::EventKind::ToolCall {
-                    call_id, tool_name, ..
-                } = event.kind
-                    && tool_name == ASK_USER_QUESTION_TOOL_NAME
-                {
-                    latest = Some(call_id);
-                }
-            }
-        }
-        latest.unwrap_or_else(|| {
-            format!(
-                "question-{}",
-                self.fallback
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            )
-        })
     }
 
     /// Resolves whatever is parked, whatever its id (the TUI face: the open
     /// dialog is the single routing source). Returns the resolved park's
     /// payload, or `None` when nothing was parked.
     pub fn resolve(&self, outcome: QuestionOutcome) -> Option<QuestionPayload> {
-        let taken = self.slot.lock().expect("question slot lock").take();
-        taken.map(|parked| {
-            let _unused = parked.sender.send(outcome);
-            parked.payload
-        })
+        self.slot.resolve(outcome)
     }
 
     /// Resolves the park with the given correlation id (the rpc / serve
@@ -256,47 +282,53 @@ impl ParkQuestionGate {
     /// — an unknown or stale call_id must not disturb a different in-flight
     /// park.
     pub fn resolve_call(&self, call_id: &str, outcome: QuestionOutcome) -> Result<(), String> {
-        let mut slot = self.slot.lock().expect("question slot lock");
-        match slot.as_ref() {
-            Some(parked) if parked.call_id == call_id => {
-                let parked = slot.take().expect("slot checked above");
-                let _unused = parked.sender.send(outcome);
-                Ok(())
-            }
-            Some(parked) => Err(format!(
-                "call_id `{call_id}` does not match the parked question `{}`",
-                parked.call_id
+        match self.slot.resolve_id(call_id, outcome) {
+            super::park::ParkResolve::Matched => Ok(()),
+            super::park::ParkResolve::Mismatch { parked } => Err(format!(
+                "call_id `{call_id}` does not match the parked question `{parked}`"
             )),
-            None => Err(format!("no question is parked for call_id `{call_id}`")),
+            super::park::ParkResolve::Empty => {
+                Err(format!("no question is parked for call_id `{call_id}`"))
+            }
+        }
+    }
+
+    /// Resolves the park from RAW per-question inputs (the serve/WebUI
+    /// face): the outcome is assembled through the core single-source
+    /// [`build_outcome`] with the PARKED ASK'S OWN payload, so every face
+    /// backfills the model with identical text (2026-09-11 review fix —
+    /// the JS face no longer re-implements the assembly).
+    pub fn resolve_raw(&self, call_id: &str, raw: &[RawQuestionAnswer]) -> Result<(), String> {
+        match self
+            .slot
+            .resolve_id_with(call_id, |payload| build_outcome(payload, raw))
+        {
+            super::park::ParkResolve::Matched => Ok(()),
+            super::park::ParkResolve::Mismatch { parked } => Err(format!(
+                "call_id `{call_id}` does not match the parked question `{parked}`"
+            )),
+            super::park::ParkResolve::Empty => {
+                Err(format!("no question is parked for call_id `{call_id}`"))
+            }
         }
     }
 }
 
 impl QuestionGate for ParkQuestionGate {
-    fn ask<'a>(&'a self, payload: &'a QuestionPayload) -> BoxFuture<'a, QuestionOutcome> {
+    fn ask<'a>(
+        &'a self,
+        call_id: &'a str,
+        payload: &'a QuestionPayload,
+    ) -> BoxFuture<'a, QuestionOutcome> {
         Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let call_id = self.next_call_id();
-            {
-                let mut slot = self.slot.lock().expect("question slot lock");
-                // Defensive, same discipline as the approval gate: the serial
-                // barrier means the slot is free. A stale park (a dropped
-                // future's slot never resolved) is declined by the
-                // replacement — its receiver observes the send, a newer
-                // orphan observes a dropped sender -> Declined below.
-                if let Some(stale) = slot.replace(ParkedQuestion {
-                    call_id: call_id.clone(),
-                    payload: payload.clone(),
-                    sender: tx,
-                }) {
-                    let _unused = stale.sender.send(QuestionOutcome::Declined);
-                }
-            }
-            // Same critical section as the park, from the face's viewpoint:
-            // the callback fires only after the slot exists.
-            (self.notify)(payload, &call_id);
-            // A dropped resolver (turn death, session teardown) resolves to
-            // Declined: the question is refused when nobody can answer it.
+            // ParkSlot owns the stale-replace and dropped-resolver discipline
+            // (declining with `Declined`); the callback fires only after the
+            // slot exists — the same critical section from the face's
+            // viewpoint.
+            let rx = self
+                .slot
+                .park(call_id, payload.clone(), QuestionOutcome::Declined);
+            (self.notify)(payload, call_id);
             rx.await.unwrap_or(QuestionOutcome::Declined)
         })
     }
@@ -377,6 +409,14 @@ impl Tool for AskUserQuestionTool {
             // no sanitize pipeline (contract 189).
             external_output: false,
             outer_timeout_arg: None,
+            // The park is operator-paced: exempt from the per-call exec
+            // timeout, declared on the definition (2026-09-11 review fix —
+            // the orchestrator reads this attribute, no tool-name match).
+            parks_on_operator: true,
+            // The operator sits at the main loop, never inside a subagent
+            // (2026-09-11 review fix: the subagent face filters on this
+            // attribute, no tool-name match).
+            main_agent_only: true,
         })
     }
 
@@ -394,12 +434,16 @@ impl Tool for AskUserQuestionTool {
             let Some(gate) = ctx.question.as_ref() else {
                 return Ok(ToolOutput::error(NO_GATE_TEXT));
             };
+            // The orchestrator stamps the dispatch point's call_id onto the
+            // per-call context (2026-09-11 review fix): the gate receives
+            // the real ToolCall correlation id directly — no bus sniffing.
+            let call_id = ctx.call_id.as_deref().unwrap_or_default();
             // The park races the owning turn's cancel flag (the
             // `approve_or_cancelled` discipline, contracts 153/169): a
             // cancelled turn declines its parked question instead of hanging
             // — a run task can never be left waiting on an unattended park.
             let cancelled = super::cancel_poller(ctx.cancel.get());
-            let asked = gate.ask(&payload);
+            let asked = gate.ask(call_id, &payload);
             let outcome = tokio::select! {
                 outcome = asked => outcome,
                 () = cancelled => QuestionOutcome::Declined,
@@ -423,11 +467,14 @@ mod tests {
     use std::sync::Arc;
 
     use shadow_protocol::{
-        QuestionAnnotation, QuestionAnnotationEntry, QuestionAnswer, QuestionOutcome,
-        QuestionPayload,
+        QuestionAnnotationEntry, QuestionAnswer, QuestionOutcome, QuestionPayload,
+        RawQuestionAnswer,
     };
 
-    use super::{QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, answered_text, clarify_feedback};
+    use super::{
+        QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, answered_text, build_outcome,
+        clarify_feedback,
+    };
     use crate::tools::{
         InterruptBehavior, Tool, ToolContext, ToolError, ToolRegistry, ask::AskUserQuestionTool,
         ask::ParkQuestionGate, ask::QuestionGate,
@@ -589,11 +636,11 @@ mod tests {
             recorded.lock().expect("parked list").push(payload.clone());
         }));
         let payload = QuestionPayload::parse(&payload_json(1)).expect("valid");
-        let mut stale_ask = Box::pin(gate.ask(&payload));
+        let mut stale_ask = Box::pin(gate.ask("call-1", &payload));
         drive_until_parked(&mut stale_ask, &parked).await;
         // The second park replaces the first slot: the stale sender receives
         // Declined (the defensive replace discipline the approval gate uses).
-        let mut second_ask = Box::pin(gate.ask(&payload));
+        let mut second_ask = Box::pin(gate.ask("call-2", &payload));
         assert!(
             second_ask.as_mut().now_or_never().is_none(),
             "the second ask parks (pending) after replacing the stale slot"
@@ -836,10 +883,8 @@ mod tests {
             &[answered("Which layout?", "sidebar")],
             &[QuestionAnnotationEntry {
                 question: "Which layout?".to_owned(),
-                annotation: QuestionAnnotation {
-                    preview: Some("+----+\n| sb |\n+----+".to_owned()),
-                    notes: Some("keep it compact".to_owned()),
-                },
+                preview: Some("+----+\n| sb |\n+----+".to_owned()),
+                notes: Some("keep it compact".to_owned()),
             }],
         );
         assert!(
@@ -907,5 +952,202 @@ mod tests {
         assert!(tool.definition().description.contains("(Recommended)"));
         assert!(tool.definition().description.contains("Preview feature:"));
         assert!(!tool.definition().description.contains("Plan mode note"));
+    }
+
+    #[test]
+    fn test_ask_definition_carries_park_attributes() {
+        // The orchestration attributes live on the definition (the routing
+        // source of truth): the park is operator-paced (timeout exemption)
+        // and the tool is main-agent-only (subagent exclusion) — the
+        // orchestrator and the subagent face read THESE, not tool names.
+        let definition = AskUserQuestionTool.definition();
+        assert!(
+            definition.parks_on_operator,
+            "the question park is exempt from the per-call timeout"
+        );
+        assert!(
+            definition.main_agent_only,
+            "the question tool never enters a subagent registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_park_call_id_matches_tool_call_dispatch() {
+        // Two batched AskUserQuestion calls (the serial barrier runs them in
+        // original order): each park's correlation id is EXACTLY its own
+        // ToolCall call_id, handed in by the orchestrator's dispatch point —
+        // the direct pass that replaced bus sniffing (a lagged bus or the
+        // batch's second ToolCall event can no longer mis-attribute ids),
+        // and each park resolves by its own id.
+        use crate::tools::ToolCallRequest;
+        use crate::tools::orchestrator::{ResultLimits, ToolOrchestrator};
+
+        let (enter_tx, mut enter_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let gate = Arc::new(ParkQuestionGate::new(Box::new(move |_payload, call_id| {
+            let _unused = enter_tx.send(call_id.to_owned());
+        })));
+        let ctx = Arc::new(
+            ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+                .with_question(Arc::clone(&gate) as Arc<dyn QuestionGate>),
+        );
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(AskUserQuestionTool));
+        let orchestrator = ToolOrchestrator::new(Arc::clone(&registry), ResultLimits::default());
+        let calls = vec![
+            ToolCallRequest {
+                call_id: "call-a".to_owned(),
+                tool_name: "AskUserQuestion".to_owned(),
+                arguments: payload_json(1),
+                original_order: 0,
+            },
+            ToolCallRequest {
+                call_id: "call-b".to_owned(),
+                tool_name: "AskUserQuestion".to_owned(),
+                arguments: payload_json(1),
+                original_order: 1,
+            },
+        ];
+        let execute = tokio::spawn(async move {
+            orchestrator
+                .execute_asked(ctx, calls, &std::collections::HashSet::new())
+                .await
+        });
+        // Resolve each ask AS it parks, in park order — the serial barrier
+        // runs the second call only after the first resolves, so awaiting
+        // the second park BEFORE resolving the first would deadlock the
+        // test against its own barrier (and each park must resolve by its
+        // OWN id, never the batch neighbor's).
+        let first = enter_rx.recv().await.expect("first ask parks");
+        assert_eq!(first, "call-a");
+        assert!(
+            gate.resolve_call("call-a", QuestionOutcome::Declined)
+                .is_ok(),
+            "the first park resolves by its own id"
+        );
+        let second = enter_rx
+            .recv()
+            .await
+            .expect("second ask parks after the first resolves");
+        assert_eq!(second, "call-b");
+        assert!(
+            gate.resolve_call("call-b", QuestionOutcome::Declined)
+                .is_ok(),
+            "the second park resolves by its own id"
+        );
+        let outcomes = execute.await.expect("orchestrator joins");
+        assert_eq!(outcomes.len(), 2);
+    }
+
+    #[test]
+    fn test_build_outcome_raw_semantics() {
+        // The single-source assembly every face feeds: option-order join,
+        // Other as answer element or residual notes, preview annotation on
+        // an exact label match, and partial submission (absent questions
+        // produce no entry).
+        let payload = QuestionPayload::parse(&serde_json::json!({
+            "questions": [
+                {
+                    "question": "Which layout?",
+                    "header": "layout",
+                    "options": [
+                        { "label": "sidebar", "description": "d",
+                          "preview": "+----+\n| sb |\n+----+" },
+                        { "label": "stacked", "description": "d" }
+                    ]
+                },
+                {
+                    "question": "Which features?",
+                    "header": "features",
+                    "options": [
+                        { "label": "fast", "description": "d" },
+                        { "label": "simple", "description": "d" },
+                        { "label": "cheap", "description": "d" }
+                    ],
+                    "multiSelect": true
+                }
+            ]
+        }))
+        .expect("valid");
+        let raw = vec![
+            RawQuestionAnswer {
+                question: "Which layout?".to_owned(),
+                // Arrival order reversed: the join still follows payload
+                // option order.
+                selected: vec!["stacked".to_owned(), "sidebar".to_owned()],
+                other_selected: false,
+                other_text: Some("keep it compact".to_owned()),
+            },
+            RawQuestionAnswer {
+                question: "Which features?".to_owned(),
+                selected: vec!["cheap".to_owned(), "fast".to_owned()],
+                other_selected: true,
+                other_text: Some("pg 14 support".to_owned()),
+            },
+        ];
+        let QuestionOutcome::Answered {
+            answers,
+            annotations,
+        } = build_outcome(&payload, &raw)
+        else {
+            panic!("raw answers assemble into an answered outcome");
+        };
+        assert_eq!(
+            answers,
+            vec![
+                QuestionAnswer {
+                    question: "Which layout?".to_owned(),
+                    answer: "sidebar".to_owned(),
+                },
+                QuestionAnswer {
+                    question: "Which features?".to_owned(),
+                    answer: "fast, cheap, pg 14 support".to_owned(),
+                },
+            ],
+            "single = the matched label, multi = option-order join plus Other"
+        );
+        assert_eq!(annotations.len(), 1, "only the layout question annotates");
+        assert_eq!(
+            annotations[0],
+            QuestionAnnotationEntry {
+                question: "Which layout?".to_owned(),
+                preview: Some("+----+\n| sb |\n+----+".to_owned()),
+                notes: Some("keep it compact".to_owned()),
+            },
+            "exact label match yields the preview; unconsumed Other text is notes"
+        );
+
+        // Single-select through Other: the trimmed text IS the answer, no
+        // notes annotation for it.
+        let raw_other = vec![RawQuestionAnswer {
+            question: "Which layout?".to_owned(),
+            selected: Vec::new(),
+            other_selected: true,
+            other_text: Some("  hybrid  ".to_owned()),
+        }];
+        let QuestionOutcome::Answered {
+            answers,
+            annotations,
+        } = build_outcome(&payload, &raw_other)
+        else {
+            panic!("other-only answers assemble");
+        };
+        assert_eq!(
+            answers[0].answer, "hybrid",
+            "other text trims into the answer"
+        );
+        assert!(annotations.is_empty(), "a consumed Other leaves no notes");
+
+        // Partial submission: an unanswered question is absent.
+        let raw_partial = vec![RawQuestionAnswer {
+            question: "Which features?".to_owned(),
+            selected: vec!["fast".to_owned()],
+            other_selected: false,
+            other_text: None,
+        }];
+        let QuestionOutcome::Answered { answers, .. } = build_outcome(&payload, &raw_partial)
+        else {
+            panic!("partial answers assemble");
+        };
+        assert_eq!(answers.len(), 1, "the unanswered layout question is absent");
     }
 }

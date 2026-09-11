@@ -19,7 +19,7 @@ use shadow_tui::env::{
     ColorMode, CrosstermControl, Mode, TermContext, TerminalGuard, install_signal_loop,
     probe_keyboard_enhancement,
 };
-use shadow_tui::render::{Activity, Model, Palette, Renderer};
+use shadow_tui::render::{Activity, Model, Palette, QuestionKey, Renderer};
 
 use crate::{err_out, out};
 
@@ -41,25 +41,17 @@ use crate::{err_out, out};
 /// dialog source those windows cannot exist and the states are gone.
 #[derive(Debug)]
 struct DialogApprovalGate {
-    /// The parked ask awaiting a decision, if any. `None` = nothing to
-    /// decide (the dialog is closed too — the loop and this slot move
-    /// together).
-    slot: std::sync::Mutex<Option<ApprovalSlot>>,
+    /// The parked ask awaiting a decision (the core `ParkSlot` primitive,
+    /// 2026-09-11 review fix: the single-slot park discipline — stale
+    /// replace denies, dropped resolver denies — is single-sourced in
+    /// shadow-core and composed by both operator gates; the payload is the
+    /// evaluated operation text). Empty = nothing to decide (the dialog is
+    /// closed too — the loop and this slot move together).
+    slot: shadow_core::tools::ParkSlot<String, shadow_core::tools::Approval>,
     /// park -> loop notification (dialog-open signal). Unbounded on purpose:
     /// park/resolve happen at human cadence and `send` must not await --
     /// `approve` polls inside an orchestrator JoinSet task.
     notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>,
-}
-
-/// One parked ask: the decision channel plus the dialog payload (the same
-/// `(kind, tool, text)` tuple `approve` was called with -- identical to what
-/// `emit_permission_events` put on the audit event).
-#[derive(Debug)]
-struct ApprovalSlot {
-    sender: tokio::sync::oneshot::Sender<shadow_core::tools::Approval>,
-    /// The evaluated operation text, returned by `resolve` so the `a`
-    /// key's session-allow side effect targets exactly what was judged.
-    text: String,
 }
 
 /// The loop-directed signal: a new ask parked and the dialog must open.
@@ -105,31 +97,18 @@ impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
         text: &'a str,
     ) -> futures::future::BoxFuture<'a, shadow_core::tools::Approval> {
         Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            {
-                let mut slot = self.slot.lock().expect("approval slot lock");
-                // Defensive: the serial-barrier invariant means the slot is
-                // free. If a stale park somehow lingers (a dropped future's
-                // slot that was never resolved), replacing it denies the OLD
-                // ask -- its receiver observes Err -> Deny -- and this new
-                // ask proceeds normally.
-                if let Some(stale) = slot.replace(ApprovalSlot {
-                    sender: tx,
-                    text: text.to_owned(),
-                }) {
-                    let _unused = stale.sender.send(shadow_core::tools::Approval::Deny);
-                }
-            }
-            // Same critical section as the park, from the loop's viewpoint:
-            // the dialog MUST NOT open before the slot exists, and this send
-            // never blocks (unbounded channel).
+            // ParkSlot owns the discipline (2026-09-11 review fix): stale
+            // replace denies the old ask, the callback fires only after the
+            // slot exists (this send never blocks — unbounded channel), and
+            // a dropped sender (turn death) resolves to Deny.
+            let rx = self
+                .slot
+                .park("", text.to_owned(), shadow_core::tools::Approval::Deny);
             let _unused = self.notify.send(ApprovalSignal::Opened {
                 permission_kind: permission_kind.to_owned(),
                 tool: tool.to_owned(),
                 text: text.to_owned(),
             });
-            // A dropped sender (turn death) resolves Err -> Deny: the ask is
-            // refused when nobody can answer it anymore (pre-153 semantics).
             rx.await.unwrap_or(shadow_core::tools::Approval::Deny)
         })
     }
@@ -139,7 +118,7 @@ impl DialogApprovalGate {
     /// Creates an empty gate whose dialog-open signals land on `notify`.
     fn new(notify: tokio::sync::mpsc::UnboundedSender<ApprovalSignal>) -> Self {
         Self {
-            slot: std::sync::Mutex::new(None),
+            slot: shadow_core::tools::ParkSlot::new(),
             notify,
         }
     }
@@ -152,11 +131,7 @@ impl DialogApprovalGate {
     /// the same key-handling step -- dialog and slot move together, no second
     /// source of truth.
     fn resolve(&self, decision: shadow_core::tools::Approval) -> Option<String> {
-        let taken = self.slot.lock().expect("approval slot lock").take();
-        taken.map(|slot| {
-            let _unused = slot.sender.send(decision);
-            slot.text
-        })
+        self.slot.resolve(decision)
     }
 
     /// Loop/test visibility into the slot (contract 169 revision): true when
@@ -167,7 +142,7 @@ impl DialogApprovalGate {
         expect(dead_code, reason = "slot peek is exercised by the gate tests only")
     )]
     fn slot_is_empty(&self) -> bool {
-        self.slot.lock().expect("approval slot lock").is_none()
+        self.slot.is_empty()
     }
 
     /// Cancel path (contract 153): settles a parked ask as Deny. NO
@@ -401,12 +376,6 @@ async fn build_agent(
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
-    // Contract 189: the question gate learns each park's call_id from the
-    // event bus (the ToolCall event precedes the orchestrator's run), so the
-    // subscription attaches here — after the loop exists, before any turn.
-    if let Some(gate) = &question_gate {
-        gate.attach_bus(agent.subscribe());
-    }
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed
@@ -2026,10 +1995,7 @@ async fn event_loop(
         // (contract 189, the same mode-exclusivity discipline): unlisted
         // keys are swallowed here, never leaked into the editor — typing
         // feeds the Other input, navigation walks the dialog.
-        if model.question.is_some() {
-            if let Some(key) = question_view_key(&event, true) {
-                apply_question_key(question_gate, model, key);
-            }
+        if route_question_key(question_gate, model, &event) {
             continue;
         }
         // All key routing goes through the pure reducer (contract 131): the
@@ -3369,10 +3335,7 @@ async fn drive_turn(
                 // The question dialog owns the keyboard exclusively while
                 // open (contract 189): same discipline as the approval view
                 // above — unlisted keys never reach the router.
-                if model.question.is_some() {
-                    if let Some(key) = question_view_key(&event, true) {
-                        apply_question_key(question_gate, model, key);
-                    }
+                if route_question_key(question_gate, model, &event) {
                     frame_dirty = false;
                     if terminal
                         .draw(|frame| renderer.draw(frame, model))
@@ -3690,34 +3653,9 @@ fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
     }
 }
 
-/// One key's meaning inside the open question dialog (contract 189). The
-/// dialog owns the keyboard exclusively (the approval-view discipline):
-/// every listed key drives the dialog, everything else is ignored outright.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuestionKey {
-    /// Move the cursor / review selection (`Up` / `Down`); carries direction.
-    Navigate(bool),
-    /// Enter — activate the row at the cursor.
-    Enter,
-    /// Space — toggle the multiSelect row at the cursor.
-    Space,
-    /// Esc — decline the whole dialog.
-    Escape,
-    /// Tab / Right — next question page (review past the last).
-    NextPage,
-    /// Shift+Tab / Left — previous page.
-    PrevPage,
-    /// A character for the Other input.
-    Char(char),
-    /// Backspace in the Other input.
-    Backspace,
-    /// A digit key 1-9 (direct select / footer activation).
-    Digit(usize),
-    /// Ctrl-C — retire only the dialog (decline); the turn keeps running.
-    CancelRequest,
-}
-
-/// Classifies one event against the open question dialog (contract 189).
+/// Classifies one event against the open question dialog (contract 189):
+/// the key semantics (including the Other-row typing capture) live on the
+/// view's single-source `apply_key` handler.
 /// Pure and directly testable; `dialog_open` gates everything. Only
 /// Press-kind keys count (auto-repeat must not double-activate).
 #[must_use]
@@ -3768,43 +3706,15 @@ fn apply_question_key(
     let Some(view) = model.question.as_mut() else {
         return;
     };
-    let action = match key {
-        QuestionKey::Navigate(down) => {
-            if down {
-                view.cursor_down();
-            } else {
-                view.cursor_up();
-            }
-            QuestionAction::None
-        }
-        QuestionKey::Enter => view.enter(),
-        QuestionKey::Space => {
-            view.toggle_at_cursor();
-            QuestionAction::None
-        }
-        QuestionKey::Escape | QuestionKey::CancelRequest => view.escape(),
-        QuestionKey::NextPage => {
-            view.next_page();
-            QuestionAction::None
-        }
-        QuestionKey::PrevPage => {
-            view.prev_page();
-            QuestionAction::None
-        }
-        QuestionKey::Char(c) => {
-            view.type_char(c);
-            QuestionAction::None
-        }
-        QuestionKey::Backspace => {
-            view.backspace();
-            QuestionAction::None
-        }
-        QuestionKey::Digit(d) => view.number_key(d),
-    };
+    // The view owns the key semantics (the single-source handler,
+    // 2026-09-11 review fix): idle and mid-turn sites route identically.
+    let action = view.apply_key(key);
     match action {
         QuestionAction::None => {}
         QuestionAction::Submit => {
-            let outcome = view.build_outcome();
+            // CC submitAnswers assembly is core's single source; the view
+            // only projects its state into raw per-question inputs.
+            let outcome = shadow_core::tools::build_outcome(&view.payload, &view.raw_answers());
             let _resolved = question_gate.resolve(outcome);
             model.question = None;
         }
@@ -3819,6 +3729,25 @@ fn apply_question_key(
                 question_gate.resolve(shadow_protocol::QuestionOutcome::Clarify { feedback });
             model.question = None;
         }
+    }
+}
+
+/// Routes one event while the question dialog owns the keyboard (contract
+/// 189 review fix): the ONE routing path shared by the idle and mid-turn
+/// sites — behavior identical in both, the caller decides repainting.
+/// Returns `true` when the event was consumed.
+fn route_question_key(
+    question_gate: &shadow_core::tools::ParkQuestionGate,
+    model: &mut Model,
+    event: &Event,
+) -> bool {
+    if model.question.is_some()
+        && let Some(key) = question_view_key(event, true)
+    {
+        apply_question_key(question_gate, model, key);
+        true
+    } else {
+        false
     }
 }
 
@@ -4613,7 +4542,7 @@ mod tests {
             let payload = payload.clone();
             tokio::spawn(async move {
                 use shadow_core::tools::QuestionGate as _;
-                gate.ask(&payload).await
+                gate.ask("call-1", &payload).await
             })
         };
         // The loop arm: the signal carries the payload and opens the view.

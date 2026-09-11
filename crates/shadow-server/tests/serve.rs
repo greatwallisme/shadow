@@ -124,9 +124,6 @@ impl Fixture {
             Arc::new(shadow_core::tooling::builtin_registry()),
             &context,
         );
-        if let Some(gate) = &questions {
-            gate.attach_bus(harness.subscribe());
-        }
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
         // The audit project root is a dedicated subdir of the store temp
         // dir (NOT the process cwd): each fixture's audit file lands inside
@@ -167,7 +164,8 @@ impl Fixture {
                         "question": "Which layout?",
                         "header": "layout",
                         "options": [
-                            { "label": "sidebar", "description": "left list" },
+                            { "label": "sidebar", "description": "left list",
+                              "preview": "+side preview" },
                             { "label": "tabs", "description": "top tabs" }
                         ]
                     }]
@@ -182,6 +180,43 @@ impl Fixture {
                 turns,
                 false,
                 false,
+                Some(Arc::clone(&gate)),
+            )),
+            gate,
+        )
+    }
+
+    /// The ask fixture over a vision session (contract 181 x 189): an
+    /// image submission runs the asking turn, so the image path's forward
+    /// loop must deliver the answer frame like the text path.
+    fn asking_vision() -> (Arc<Self>, Arc<shadow_core::tools::ParkQuestionGate>) {
+        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+            |_payload, _call_id| {},
+        )));
+        let turns = vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-q".to_owned(),
+                tool_name: "AskUserQuestion".to_owned(),
+                arguments: serde_json::json!({
+                    "questions": [{
+                        "question": "Which layout?",
+                        "header": "layout",
+                        "options": [
+                            { "label": "sidebar", "description": "left list" },
+                            { "label": "tabs", "description": "top tabs" }
+                        ]
+                    }]
+                }),
+            }],
+            vec![ProviderChunk::Text {
+                text: "done".to_owned(),
+            }],
+        ];
+        (
+            Arc::new(Self::with_turns_gate(
+                turns,
+                false,
+                true,
                 Some(Arc::clone(&gate)),
             )),
             gate,
@@ -704,12 +739,9 @@ async fn test_serve_question_answer_roundtrip() {
         serde_json::json!({
             "type": "question_answer",
             "call_id": call_id,
-            "outcome": {
-                "kind": "answered",
-                "answers": [
-                    { "question": "Which layout?", "answer": "sidebar" }
-                ]
-            }
+            "answers": [
+                { "question": "Which layout?", "selected": ["sidebar"] }
+            ]
         })
         .to_string(),
     ))
@@ -749,7 +781,7 @@ async fn test_serve_question_answer_unknown_callid() {
         serde_json::json!({
             "type": "question_answer",
             "call_id": "bogus-call",
-            "outcome": { "kind": "declined" }
+            "decline": true
         })
         .to_string(),
     ))
@@ -771,12 +803,9 @@ async fn test_serve_question_answer_unknown_callid() {
         serde_json::json!({
             "type": "question_answer",
             "call_id": "call-q",
-            "outcome": {
-                "kind": "answered",
-                "answers": [
-                    { "question": "Which layout?", "answer": "tabs" }
-                ]
-            }
+            "answers": [
+                { "question": "Which layout?", "selected": ["tabs"] }
+            ]
         })
         .to_string(),
     ))
@@ -789,6 +818,225 @@ async fn test_serve_question_answer_unknown_callid() {
                 .to_string()
                 .contains("User has answered")),
         "the real park was untouched by the bogus answer: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_raw_answer_assembled_with_annotations() {
+    // Contract 189 revision: the WebUI uplink is RAW per-question input —
+    // the outcome is assembled server-side through the core single-source
+    // builder, so a checked preview option plus leftover Other text
+    // backfills the SAME text the TUI face produces (preview + notes
+    // annotation segments).
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "pick a layout").await;
+    let mut call_id = String::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            call_id = frame["kind"]["call_id"].as_str().expect("id").to_owned();
+            break;
+        }
+    }
+    assert!(!call_id.is_empty(), "the question presented");
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": call_id,
+            "answers": [
+                {
+                    "question": "Which layout?",
+                    "selected": ["sidebar"],
+                    "other_text": "keep it compact"
+                }
+            ]
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("raw answer sends");
+    let frames = read_to_turn_completed(&mut ws).await;
+    let result = frames
+        .iter()
+        .find(|frame| frame["type"] == "tool_result")
+        .expect("answered tool_result rides the stream");
+    let text = result["kind"]["reference"].to_string();
+    assert!(
+        text.contains("selected preview:\\n+side preview"),
+        "the preview annotation assembled server-side: {text}"
+    );
+    assert!(
+        text.contains("user notes: keep it compact"),
+        "the residual Other text rides as notes: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_image_turn_question_answer() {
+    // Contract 189 revision: the image submission path shares the
+    // concurrent forward loop — a question parking inside an image turn
+    // receives its answer frame (the same-deadlock fix as the text path,
+    // 2026-09-11 review finding C6).
+    let (fixture, _gate) = Fixture::asking_vision();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input_image(
+        &mut ws,
+        "pick a layout with this screenshot",
+        &[serde_json::json!({
+            "media_type": "image/png",
+            "data_base64": "aW1hZ2UtaTE="
+        })],
+    )
+    .await;
+    let mut call_id = String::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            call_id = frame["kind"]["call_id"].as_str().expect("id").to_owned();
+            break;
+        }
+    }
+    assert!(!call_id.is_empty(), "the image turn presented the question");
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": call_id,
+            "answers": [
+                { "question": "Which layout?", "selected": ["tabs"] }
+            ]
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("answer frame sends");
+    let frames = read_to_turn_completed(&mut ws).await;
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "tool_result"
+            && frame["kind"]["reference"]
+                .to_string()
+                .contains("User has answered")),
+        "the image turn's park resolved mid-flight: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_inturn_input_queued_after_turn() {
+    // Contract 189 revision: an input arriving mid-turn (during a question
+    // park) rides the session queue and is submitted after the turn, in
+    // arrival order — the serial-era semantics restored; no busy frame, no
+    // silent drop (2026-09-11 review finding C5).
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "pick a layout").await;
+    let mut call_id = String::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            call_id = frame["kind"]["call_id"].as_str().expect("id").to_owned();
+            break;
+        }
+    }
+    assert!(!call_id.is_empty(), "the question presented");
+    // The follow-up arrives WHILE the turn is parked on the question.
+    send_input(&mut ws, "and then summarize").await;
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": call_id,
+            "answers": [
+                { "question": "Which layout?", "selected": ["sidebar"] }
+            ]
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("answer sends");
+    // TWO turn_completed frames follow: the asking turn, then the queued
+    // follow-up — and no busy error frame ever appears.
+    let mut completions = 0usize;
+    let mut saw_busy = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(10) && completions < 2 {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "turn_completed" {
+            completions += 1;
+        }
+        if frame["type"] == "error" && frame["kind"]["kind"] == "busy" {
+            saw_busy = true;
+        }
+    }
+    assert!(!saw_busy, "the in-turn follow-up was never refused");
+    assert_eq!(
+        completions, 2,
+        "the queued follow-up ran as its own turn after the asking turn"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_disconnect_resolves_parked_question() {
+    // Contract 189 revision: every disconnect path declines an in-flight
+    // question park — the turn converges (refused tool_result persists)
+    // and the single-flight lease releases, so a fresh connection can
+    // submit (2026-09-11 review finding C7: no Busy-wedge until restart).
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "pick a layout").await;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            break;
+        }
+    }
+    // Disconnect while parked.
+    let _ = ws.send(Message::Close(None)).await;
+    let _ = ws.close(None).await;
+    drop(ws);
+    // The turn converges and the lease releases: a NEW connection can
+    // submit within a bounded wait (retry absorbs the disconnect-to-cleanup
+    // propagation window).
+    let mut submitted = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(10) && !submitted {
+        let mut retry = connect(addr, "ask").await;
+        send_input(&mut retry, "next question please").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let frame = match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                next_json(&mut retry),
+            )
+            .await
+            {
+                Ok(frame) => frame.expect("frame"),
+                Err(_) => break,
+            };
+            if frame["type"] == "turn_completed" {
+                submitted = true;
+                break;
+            }
+            if frame["type"] == "error" && frame["kind"]["kind"] == "busy" {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        if !submitted {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    assert!(
+        submitted,
+        "the disconnect released the single-flight lease; a new connection submits"
     );
 }
 

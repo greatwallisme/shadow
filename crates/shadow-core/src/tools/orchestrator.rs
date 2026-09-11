@@ -253,6 +253,19 @@ async fn run_one(
     let args = call.arguments;
     let block = tool.definition().interrupt_behavior == InterruptBehavior::Block;
     let ask_gated = asked.contains(&call_id);
+    // A parking tool (definition-declared, 2026-09-11 review fix) waits on
+    // the operator with no per-call timeout — the same exemption an
+    // ask-gated approval park gets; declaring it on the definition means a
+    // second parking tool needs zero orchestrator edits.
+    let parks_on_operator = tool.definition().parks_on_operator;
+    // Per-call correlation stamp (2026-09-11 review fix, contract 189): the
+    // dispatch point hands the ToolCall call_id to the tool through the
+    // context — the question gate parks under exactly this id (the direct
+    // pass that replaced the gate's event-bus sniffing).
+    let call_ctx = ToolContext {
+        call_id: Some(call_id.clone()),
+        ..(*ctx).clone()
+    };
     // A tool-declared per-call outer-timeout argument (2026-09-01 CC
     // parity) must bound BOTH deadline layers: the outer drop here AND the
     // tool's inner graceful deadline. The argument KEY is declared on the
@@ -270,23 +283,19 @@ async fn run_one(
         .map_or(ctx.timeout, |ms| {
             std::time::Duration::from_millis(ms).min(crate::tools::MAX_EXEC_TIMEOUT)
         });
-    let outcome = if block || ask_gated {
+    let outcome = if block || ask_gated || parks_on_operator {
         finish_outcome(
             tool.as_ref(),
-            ctx.as_ref(),
+            &call_ctx,
             &call_id,
-            tool.run(ctx.as_ref(), args).await,
+            tool.run(&call_ctx, args).await,
             single_limit,
         )
     } else {
-        match tokio::time::timeout(per_call_timeout, tool.run(ctx.as_ref(), args)).await {
-            Ok(executed) => finish_outcome(
-                tool.as_ref(),
-                ctx.as_ref(),
-                &call_id,
-                executed,
-                single_limit,
-            ),
+        match tokio::time::timeout(per_call_timeout, tool.run(&call_ctx, args)).await {
+            Ok(executed) => {
+                finish_outcome(tool.as_ref(), &call_ctx, &call_id, executed, single_limit)
+            }
             Err(_) => ToolCallOutcome {
                 call_id: call_id.clone(),
                 ok: false,
@@ -547,6 +556,8 @@ mod tests {
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             },
             concurrent,
             max_seen: max,
@@ -718,6 +729,8 @@ mod tests {
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             },
             concurrent,
             max_seen: max,
@@ -829,6 +842,8 @@ mod tests {
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             },
         }));
         let orchestrator = ToolOrchestrator::new(Arc::new(registry), ResultLimits::default());
@@ -926,6 +941,8 @@ mod tests {
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 })
             }
             fn run<'a>(
@@ -1265,6 +1282,8 @@ mod tests {
                     interrupt_behavior: behavior,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 },
                 start,
                 finish,
@@ -1641,6 +1660,8 @@ mod tests {
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: true,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             })
         }
         fn run<'a>(

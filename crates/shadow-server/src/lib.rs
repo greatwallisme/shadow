@@ -186,11 +186,20 @@ pub enum ClientMessage {
     /// A user message entering the session.
     UserInput { text: String },
     /// An answer to a parked `AskUserQuestion` (contract 189): `call_id`
-    /// matches the ToolCall frame the client rendered the dialog from; the
-    /// outcome is the shared protocol shape.
+    /// matches the ToolCall frame the client rendered the dialog from. The
+    /// uplink is RAW per-question input (checked labels + Other text, or
+    /// `decline`) — the outcome is assembled server-side through the core
+    /// single-source builder, so every face backfills identical text
+    /// (2026-09-11 review fix; the wire is contract-189-new, reshaped in
+    /// place).
     QuestionAnswer {
         call_id: String,
-        outcome: shadow_protocol::QuestionOutcome,
+        /// Raw per-question inputs; ignored with `decline`.
+        #[serde(default)]
+        answers: Vec<shadow_protocol::RawQuestionAnswer>,
+        /// The user refused to answer (Esc / Decline).
+        #[serde(default)]
+        decline: bool,
     },
     /// A user message carrying image attachments (contract 181). The base64
     /// payloads ride this frame once; the protocol `UserPrompt` event and
@@ -340,38 +349,36 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                 let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                 match parsed {
                     Ok(ClientMessage::UserInput { text }) => {
-                        match state.driver.try_submit(&text, Vec::new()).await {
-                            Ok(mut stream) => {
-                                // Contract 189: the forward loop ALSO reads
-                                // the socket while the turn runs — a turn
-                                // parked on a question must receive its
-                                // `question_answer` frame mid-flight (the
-                                // serial forward would deadlock the park).
-                                if !forward_stream_and_answers(&mut socket, &state, &mut stream)
-                                    .await
-                                {
-                                    return;
-                                }
-                            }
-                            Err(submit_error) => {
-                                if !emit_error(
-                                    &mut socket,
-                                    &state,
-                                    submit_error.kind(),
-                                    submit_error.message(),
-                                )
-                                .await
-                                {
-                                    return;
-                                }
-                            }
+                        // Contract 189: the forward loop ALSO reads the
+                        // socket while the turn runs (a question park must
+                        // receive its answer frame mid-flight) and in-turn
+                        // inputs ride the queue for after the turn
+                        // (2026-09-11 review fix: the serial-era semantics,
+                        // no silent busy-drops).
+                        let mut queued = Vec::new();
+                        if !submit_queued_text(&mut socket, &state, &text, Vec::new(), &mut queued)
+                            .await
+                            || !drain_queued_submissions(&mut socket, &state, &mut queued).await
+                        {
+                            return;
                         }
                     }
-                    Ok(ClientMessage::QuestionAnswer { call_id, outcome }) => {
+                    Ok(ClientMessage::QuestionAnswer {
+                        call_id,
+                        answers,
+                        decline,
+                    }) => {
                         // No turn is in flight (a mid-turn answer is consumed
                         // by the forward loop): resolving against an absent
                         // park is an error frame, never a session disturbance.
-                        if let Err(reason) = state.questions.resolve_call(&call_id, outcome)
+                        let resolved = if decline {
+                            state
+                                .questions
+                                .resolve_call(&call_id, shadow_protocol::QuestionOutcome::Declined)
+                        } else {
+                            state.questions.resolve_raw(&call_id, &answers)
+                        };
+                        if let Err(reason) = resolved
                             && !emit_error(&mut socket, &state, "question", &reason).await
                         {
                             return;
@@ -381,7 +388,10 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                         // The caps run BEFORE any turn claims the slot
                         // (contract 181): a rejected upload is an error frame
                         // on the existing Error vocabulary, never a turn.
-                        if handle_image_input(&mut socket, &state, &text, images).await {
+                        let mut queued = Vec::new();
+                        if handle_image_input(&mut socket, &state, &text, images, &mut queued).await
+                            || !drain_queued_submissions(&mut socket, &state, &mut queued).await
+                        {
                             return;
                         }
                     }
@@ -444,50 +454,55 @@ async fn handle_image_input(
     state: &ServeState,
     text: &str,
     images: Vec<ImagePart>,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     match validate_upload(&images) {
         Err(reason) => !emit_error(socket, state, "invalid_prompt", &reason).await,
-        Ok(decoded) => match state.driver.try_submit(text, decoded).await {
-            Ok(mut stream) => !forward_stream(socket, state, &mut stream).await,
-            Err(submit_error) => {
-                !emit_error(socket, state, submit_error.kind(), submit_error.message()).await
-            }
-        },
+        Ok(decoded) => !submit_queued_text(socket, state, text, decoded, queued).await,
     }
 }
 
-/// Forwards one turn stream to the socket frame by frame. Returns `false`
-/// when the client is gone: the turn task keeps running and persists the
-/// full batch — dropping the stream never disturbs the turn.
-async fn forward_stream(
-    socket: &mut WebSocket,
-    state: &ServeState,
-    stream: &mut crate::driver::TurnStream,
-) -> bool {
-    while let Some(event) = stream.next().await {
-        if !send_event(socket, renumber(event, state)).await {
-            return false;
-        }
-    }
-    true
+/// An in-turn submission parked for after the turn (2026-09-11 review
+/// fix): the serial-era queue semantics — a `user_input` / image
+/// submission arriving mid-turn (during a question park especially) is
+/// executed after the turn in arrival order, never silently dropped.
+#[derive(Debug, Clone)]
+enum QueuedSubmission {
+    Text(String),
+    Image(String, Vec<ImagePart>),
+}
+
+/// Declines any parked question (the serve face's cleanup arm,
+/// 2026-09-11 review fix): every disconnect path — close, transport error,
+/// protocol close, a failed error-frame send — resolves an in-flight park
+/// as Declined so the turn converges (the refused `tool_result` persists)
+/// and the single-flight lease releases. Without this, a disconnect during
+/// a park wedges the session Busy until process restart.
+fn decline_parked_question(state: &ServeState) {
+    let _resolved = state
+        .questions
+        .resolve(shadow_protocol::QuestionOutcome::Declined);
 }
 
 /// The contract-189 forward loop: streams the turn's events WHILE still
 /// reading the socket, so a `question_answer` frame reaches the parked
-/// question mid-turn. Any other submission while a turn runs is the busy
-/// frame (the runner's single-flight would refuse it anyway); a malformed
-/// frame keeps the malformed-frame discipline (error + close). Returns
-/// `false` when the client is gone or the connection must close.
+/// question mid-turn. An in-turn `user_input` / image submission rides
+/// `queued` and is submitted after the turn (arrival order); a malformed
+/// frame keeps the malformed-frame discipline (error + close). Every
+/// client-gone path declines a parked question first. Returns `false`
+/// when the client is gone or the connection must close.
 async fn forward_stream_and_answers(
     socket: &mut WebSocket,
     state: &ServeState,
     stream: &mut crate::driver::TurnStream,
+    queued: &mut Vec<QueuedSubmission>,
 ) -> bool {
     loop {
         tokio::select! {
             maybe_event = stream.next() => match maybe_event {
                 Some(event) => {
                     if !send_event(socket, renumber(event, state)).await {
+                        decline_parked_question(state);
                         return false;
                     }
                 }
@@ -497,34 +512,40 @@ async fn forward_stream_and_answers(
                 Some(Ok(Message::Text(text))) => {
                     let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
                     match parsed {
-                        Ok(ClientMessage::QuestionAnswer { call_id, outcome }) => {
-                            if let Err(reason) =
-                                state.questions.resolve_call(&call_id, outcome)
+                        Ok(ClientMessage::QuestionAnswer { call_id, answers, decline }) => {
+                            let resolved = if decline {
+                                state.questions.resolve_call(
+                                    &call_id,
+                                    shadow_protocol::QuestionOutcome::Declined,
+                                )
+                            } else {
+                                state.questions.resolve_raw(&call_id, &answers)
+                            };
+                            if let Err(reason) = resolved
                                 && !emit_error(socket, state, "question", &reason).await
                             {
+                                decline_parked_question(state);
                                 return false;
                             }
                         }
-                        Ok(_) => {
-                            if !emit_error(
-                                socket,
-                                state,
-                                "busy",
-                                crate::driver::BUSY_MESSAGE,
-                            )
-                            .await
-                            {
-                                return false;
-                            }
+                        Ok(ClientMessage::UserInput { text }) => {
+                            queued.push(QueuedSubmission::Text(text));
+                        }
+                        Ok(ClientMessage::UserInputImage { text, images }) => {
+                            queued.push(QueuedSubmission::Image(text, images));
                         }
                         Err(e) => {
                             emit_error(socket, state, "ws_protocol", &e.to_string()).await;
                             let _ = socket.send(Message::Close(None)).await;
+                            decline_parked_question(state);
                             return false;
                         }
                     }
                 }
-                Some(Ok(Message::Close(_))) | None => return false,
+                Some(Ok(Message::Close(_))) | None => {
+                    decline_parked_question(state);
+                    return false;
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Binary(_))) => {
                     emit_error(
@@ -535,13 +556,63 @@ async fn forward_stream_and_answers(
                     )
                     .await;
                     let _ = socket.send(Message::Close(None)).await;
+                    decline_parked_question(state);
                     return false;
                 }
                 Some(Err(e)) => {
                     emit_error(socket, state, "ws_transport", &e.to_string()).await;
+                    decline_parked_question(state);
                     return false;
                 }
             },
+        }
+    }
+}
+
+/// Submits the queued in-turn inputs after a turn completes (arrival
+/// order; a submission's own forward loop may queue more, so the drain
+/// walks a growing vec — the same queue semantics recursively). A Busy
+/// frame from a competing connection keeps the single-flight refusal
+/// semantics for that submission. Returns `false` when the client is gone.
+async fn drain_queued_submissions(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    queued: &mut Vec<QueuedSubmission>,
+) -> bool {
+    let mut index = 0;
+    while index < queued.len() {
+        let submission = queued[index].clone();
+        index += 1;
+        let gone = match submission {
+            QueuedSubmission::Text(text) => {
+                submit_queued_text(socket, state, &text, Vec::new(), queued).await
+            }
+            QueuedSubmission::Image(text, images) => {
+                handle_image_input(socket, state, &text, images, queued).await
+            }
+        };
+        if gone {
+            return false;
+        }
+    }
+    queued.clear();
+    true
+}
+
+/// One queued submission's submit-and-forward pass (the text face): the
+/// forward loop keeps reading the socket concurrently, so a park inside a
+/// QUEUED turn is answerable exactly like the first one.
+async fn submit_queued_text(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    text: &str,
+    images: Vec<(String, String)>,
+    queued: &mut Vec<QueuedSubmission>,
+) -> bool {
+    match state.driver.try_submit(text, images).await {
+        Ok(mut stream) => forward_stream_and_answers(socket, state, &mut stream, queued).await,
+        Err(submit_error) => {
+            emit_error(socket, state, submit_error.kind(), submit_error.message()).await
         }
     }
 }

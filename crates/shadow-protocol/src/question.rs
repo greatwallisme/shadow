@@ -7,10 +7,17 @@
 //! notification / answer params, the serve answer frame and the TUI dialog —
 //! no face may re-shape the payload independently.
 //!
-//! Model-facing input rejects unknown fields (`deny_unknown_fields` on every
-//! layer): `answers` / `annotations` are host-side backfill structures that
-//! never travel through the model's JSON, so a model emitting them is a schema
-//! violation, not a silent passthrough.
+//! Unknown-field strictness: the model-facing input denies unknown fields at
+//! every nesting level of `QuestionPayload`, and the answer-side structs
+//! (`QuestionAnswer`, `QuestionAnnotationEntry`, `RawQuestionAnswer`) deny
+//! them too. The internally tagged `QuestionOutcome` enum is the one serde
+//! limitation — unknown variant CONTENT keys are ignored (a `kind` typo is an
+//! unknown-variant error and a missing required variant key is a missing-field
+//! error, but an optional-key typo inside a variant is dropped); faces that
+//! need full strictness rely on the struct layers above. `answers` /
+//! `annotations` are host-side backfill structures that never travel through
+//! the model's JSON, so a model emitting them is a schema violation, not a
+//! silent passthrough.
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +76,7 @@ pub struct QuestionPayload {
 
 /// One answered question, in question order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuestionAnswer {
     /// The question text (the key CC's answer record uses).
     pub question: String,
@@ -77,10 +85,38 @@ pub struct QuestionAnswer {
     pub answer: String,
 }
 
-/// Per-question annotation (CC `annotations`): the preview of the selected
-/// option and the "Other" box's residual text.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnnotation {
+/// One question's raw answer input (the serve/WebUI uplink shape, before
+/// assembly): the checked option labels plus the "Other" box text.
+/// shadow-core's single-source builder turns these into the joined
+/// [`QuestionAnswer`] and any [`QuestionAnnotationEntry`] annotations, so
+/// every face backfills the model with the same text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawQuestionAnswer {
+    /// The question text being answered.
+    pub question: String,
+    /// The checked option labels (any collection order; the builder joins
+    /// them in payload option order).
+    #[serde(default)]
+    pub selected: Vec<String>,
+    /// Whether the "Other" row is checked (its text then participates as an
+    /// answer element; unchecked leftover text becomes the notes
+    /// annotation, CC residual-text semantics).
+    #[serde(default)]
+    pub other_selected: bool,
+    /// The "Other" box text, verbatim (the builder trims and applies the CC
+    /// residual-text semantics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+}
+
+/// One question's annotation (CC `annotations`), keyed by question text: the
+/// preview of the selected option and the "Other" box's residual text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnnotationEntry {
+    /// The annotated question text.
+    pub question: String,
     /// The selected option's preview, when the answer exactly matches one
     /// option label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,16 +124,6 @@ pub struct QuestionAnnotation {
     /// Free-form user notes (the "Other" input's residual text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
-}
-
-/// One question's annotation, keyed by question text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnnotationEntry {
-    /// The annotated question text.
-    pub question: String,
-    /// The annotation body.
-    #[serde(flatten)]
-    pub annotation: QuestionAnnotation,
 }
 
 /// The terminal state of one parked question: what the user decided.
@@ -230,7 +256,10 @@ impl QuestionPayload {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASK_USER_QUESTION_TOOL_NAME, OPTIONS_MAX, QUESTIONS_MAX, QuestionPayload};
+    use super::{
+        ASK_USER_QUESTION_TOOL_NAME, OPTIONS_MAX, QUESTIONS_MAX, QuestionAnnotationEntry,
+        QuestionAnswer, QuestionOutcome, QuestionPayload, RawQuestionAnswer,
+    };
     use serde_json::json;
 
     #[test]
@@ -402,6 +431,75 @@ mod tests {
         assert!(
             error.contains("duplicate label \"same\""),
             "uniqueness error names the label: {error}"
+        );
+    }
+
+    #[test]
+    fn test_answer_wire_unknown_fields_rejected() {
+        // Extra keys are denied on every answer-side struct. On the outcome
+        // enum a `kind` typo is an unknown-variant error and a missing
+        // required variant key is a missing-field error; the internal-tag
+        // limitation for optional variant content keys is documented in the
+        // module header.
+        let raw = json!({
+            "question": "Which database?",
+            "selected": ["postgres"],
+            "other": "pg 14",
+            "extra": true
+        });
+        let error = serde_json::from_value::<RawQuestionAnswer>(raw)
+            .expect_err("raw answer denies unknown fields");
+        assert!(
+            error.to_string().contains("unknown field `extra`"),
+            "raw answer names the extra key: {error}"
+        );
+
+        let answer = json!({
+            "question": "Which database?",
+            "answer": "postgres",
+            "annotationz": []
+        });
+        let error = serde_json::from_value::<QuestionAnswer>(answer)
+            .expect_err("answer entry denies unknown fields");
+        assert!(
+            error.to_string().contains("unknown field `annotationz`"),
+            "answer entry names the extra key: {error}"
+        );
+
+        let entry = json!({
+            "question": "Which database?",
+            "preview": "schema mock",
+            "notez": "leftover"
+        });
+        let error = serde_json::from_value::<QuestionAnnotationEntry>(entry)
+            .expect_err("annotation entry denies unknown fields");
+        assert!(
+            error.to_string().contains("unknown field `notez`"),
+            "annotation entry names the extra key: {error}"
+        );
+
+        let outcome = json!({ "kind": "declineds" });
+        let error = serde_json::from_value::<QuestionOutcome>(outcome)
+            .expect_err("kind typo is an unknown variant");
+        assert!(
+            error.to_string().contains("unknown variant `declineds`"),
+            "kind typo names the variant: {error}"
+        );
+
+        let outcome = json!({ "kind": "answered", "annotations": [] });
+        let error = serde_json::from_value::<QuestionOutcome>(outcome)
+            .expect_err("answered without answers is missing a field");
+        assert!(
+            error.to_string().contains("missing field `answers`"),
+            "missing variant key names the field: {error}"
+        );
+
+        let outcome = json!({ "kind": "clarify" });
+        let error = serde_json::from_value::<QuestionOutcome>(outcome)
+            .expect_err("clarify without feedback is missing a field");
+        assert!(
+            error.to_string().contains("missing field `feedback`"),
+            "missing variant key names the field: {error}"
         );
     }
 }

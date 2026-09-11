@@ -131,6 +131,8 @@ fn def(
         interrupt_behavior: InterruptBehavior::Cancel,
         external_output,
         outer_timeout_arg: None,
+        parks_on_operator: false,
+        main_agent_only: false,
     }
 }
 

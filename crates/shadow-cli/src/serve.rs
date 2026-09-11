@@ -224,7 +224,6 @@ async fn assemble_driver()
     let harness = shadow_sdk::AgentHarness::from_assembled(agent);
     // Contract 189: the gate learns each park's call_id from the event bus
     // (the ToolCall id the client's answer frame carries).
-    questions.attach_bus(harness.subscribe());
     let store = Arc::new(crate::run::session_store());
     // Contract 165: the serve audit trail rides the same assembly. The
     // single-source switch read lives in run.rs's shared helper

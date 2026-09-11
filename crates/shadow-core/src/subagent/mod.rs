@@ -509,16 +509,19 @@ impl SubagentRuntime {
             if tool == TASK_TOOL_NAME && !child_may_spawn {
                 continue;
             }
-            // AskUserQuestion is main-agent-only (contract 189, CC parity): a
-            // subagent has no operator to ask — its caller is the parent
-            // loop's tool face, not a human — so the question tool never
-            // enters a child's registry regardless of the spec's allowlist.
-            if tool == shadow_protocol::ASK_USER_QUESTION_TOOL_NAME {
-                continue;
-            }
             let Some(registered) = self.registry.get(&tool) else {
                 continue;
             };
+            // Definition-attribute filter (2026-09-11 review fix, contract
+            // 189): a main-agent-only tool (AskUserQuestion — CC parity)
+            // needs the operator, and a subagent's caller is the parent
+            // loop's tool face, not a human — such tools never enter a
+            // child's registry regardless of the spec's allowlist. Routing
+            // reads the definition (the orchestration source of truth), not
+            // a tool-name literal.
+            if registered.definition().main_agent_only {
+                continue;
+            }
             let allowed = spec.allowed_tools.is_empty() || spec.allowed_tools.contains(&tool);
             let denied = spec.disallowed_tools.contains(&tool);
             if allowed && !denied {

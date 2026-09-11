@@ -2,12 +2,14 @@
 
 pub mod ask;
 pub mod orchestrator;
+pub mod park;
 
 pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
-    QuestionNotify, answered_text, clarify_feedback,
+    QuestionNotify, answered_text, build_outcome, clarify_feedback,
 };
 pub use orchestrator::{ResultLimits, ToolOrchestrator};
+pub use park::{ParkResolve, ParkSlot};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,6 +31,10 @@ pub enum InterruptBehavior {
 
 /// Static description of a tool, exposed to the model as part of the tool table.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent orchestration attribute (parallel safety, external output, operator-paced park, main-agent-only) — a flag-set record, not state to model"
+)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
@@ -49,6 +55,19 @@ pub struct ToolDefinition {
     /// second tool with a timeout argument needs no orchestrator edit).
     /// `None` for tools that always ride the context default.
     pub outer_timeout_arg: Option<&'static str>,
+    /// The tool's execution parks on operator input (a question dialog) and
+    /// is exempt from the per-call exec timeout: the wait is human-paced,
+    /// not machine-paced. Declared here instead of an orchestrator-side
+    /// tool-name match so a second parking tool needs no orchestrator edit
+    /// (2026-09-11 review fix, contract 189 — same declaration pattern as
+    /// `outer_timeout_arg` above).
+    pub parks_on_operator: bool,
+    /// The tool may only run in the main agent's registry: it needs the
+    /// operator, which a subagent does not have (its caller is the parent
+    /// loop's tool face, not a human). The subagent face filters on this
+    /// attribute instead of a tool-name literal (2026-09-11 review fix,
+    /// contract 189).
+    pub main_agent_only: bool,
 }
 
 /// Errors produced while running a tool.
@@ -448,6 +467,12 @@ pub struct ToolContext {
     /// no-interactive-user error — the same shape as an ask-gated call
     /// without an approval gate.
     pub question: Option<Arc<dyn QuestionGate>>,
+    /// The current call's correlation id, set per call by the orchestrator
+    /// (which holds the `ToolCall` call_id at the dispatch point — contract
+    /// 189 review fix: the id is HANDED to the tool, never re-derived by
+    /// sniffing the event bus). `None` on contexts built outside the
+    /// orchestrator (tests, embedders driving a tool directly).
+    pub call_id: Option<String>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -500,6 +525,7 @@ impl ToolContext {
             web_search: None,
             accepts_images: false,
             question: None,
+            call_id: None,
         }
     }
 
@@ -1227,6 +1253,8 @@ mod tests {
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 },
             })
         }
@@ -1290,6 +1318,8 @@ mod tests {
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 },
             })
         }
@@ -1356,6 +1386,8 @@ mod tests {
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 },
             })
         }
@@ -1416,6 +1448,8 @@ mod tests {
                     interrupt_behavior: InterruptBehavior::Cancel,
                     external_output: false,
                     outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
                 },
             })
         }

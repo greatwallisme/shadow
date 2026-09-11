@@ -9,7 +9,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 模块
 
 - `render/`（010）— 把 `shadow-protocol` 事件流投影为屏幕状态：流式文本、可折叠工具调用卡片、
-  diff 预览。**无业务逻辑**；通过 `ratatui::backend::TestBackend` 无真实终端即可全量测试。
+  diff 预览、`AskUserQuestion` 全屏问题对话框（`render/question.rs`，contract 189：`QuestionView`
+  纯视图状态 + `QuestionKey` 单源键处理——含 Other 行空格/数字捕获；作答组装在 `shadow-core`
+  的 `build_outcome` 单源，本层只投影 `raw_answers`）。**无业务逻辑**；通过
+  `ratatui::backend::TestBackend` 无真实终端即可全量测试。
   渲染健壮性：渲染异常降级为 notice，不 panic
 - `env/`（011）— 终端环境适配：TTY 检测、颜色协商、`TERM`/`NO_COLOR` 降级、stderr 路由、
   raw-mode / alternate-screen 生命周期、信号处理（SSH/tmux/CI 等环境鲁棒性）

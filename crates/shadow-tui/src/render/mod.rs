@@ -23,7 +23,7 @@ mod question;
 
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
-pub use question::{QuestionAction, QuestionPageState, QuestionRow, QuestionView};
+pub use question::{QuestionAction, QuestionKey, QuestionPageState, QuestionRow, QuestionView};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
@@ -3339,6 +3339,7 @@ impl Renderer {
         reason = "one render pass per dialog page: nav bar, question rows, preview pane and review screen read as one layout script; splitting would hide the row/number co-indexing"
     )]
     fn draw_question_overlay(&self, frame: &mut Frame, view: &QuestionView, area: Rect) {
+        use unicode_width::UnicodeWidthStr as _;
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -3355,6 +3356,13 @@ impl Renderer {
         // the Submit tab. Width-adaptive: when the chips overflow the line,
         // non-current labels truncate so the current chip always fits.
         let width = inner.width as usize;
+        // One answer snapshot per frame (2026-09-11 review fix): the chips,
+        // the review screen and the unanswered count all read THIS — never
+        // `page_answer` per call site (it rebuilds and joins strings each
+        // call, ~4N times a frame for the review screen).
+        let answers: Vec<Option<String>> = (0..view.payload.questions.len())
+            .map(|index| view.page_answer(index))
+            .collect();
         let mut chips: Vec<String> = Vec::new();
         for (index, spec) in view.payload.questions.iter().enumerate() {
             let label = if spec.header.trim().is_empty() {
@@ -3362,7 +3370,7 @@ impl Renderer {
             } else {
                 spec.header.clone()
             };
-            let check = if view.page_answer(index).is_some() {
+            let check = if answers[index].is_some() {
                 "✓ "
             } else {
                 "  "
@@ -3370,13 +3378,17 @@ impl Renderer {
             chips.push(format!("{check}{label}"));
         }
         chips.push(" Submit ".to_owned());
-        let total: usize = chips.iter().map(String::len).sum();
+        // Chip widths are TERMINAL CELLS, not bytes (2026-09-11 review fix):
+        // a CJK header costs 3 UTF-8 bytes per 2-cell character, so a
+        // byte-sum overflow check collapses chips that actually fit; the
+        // markdown renderer's unicode-width discipline applies here too.
+        let total: usize = chips.iter().map(|chip| chip.width()).sum();
         let shrink = total > width;
         let mut nav_spans = Vec::new();
         for (index, chip) in chips.iter().enumerate() {
             let current = index == view.page.min(view.payload.questions.len());
-            let text = if shrink && !current && chip.len() > 3 {
-                format!("{}…", chip.chars().take(2).collect::<String>())
+            let text = if shrink && !current && chip.width() > 3 {
+                format!("{}…", truncate_to_width(chip, 2))
             } else {
                 chip.clone()
             };
@@ -3394,10 +3406,11 @@ impl Renderer {
             ));
             rows.push(Line::from(""));
             for (index, spec) in view.payload.questions.iter().enumerate() {
-                let answer = view
-                    .page_answer(index)
+                let answered = answers[index].is_some();
+                let answer = answers[index]
+                    .clone()
                     .unwrap_or_else(|| "(No answer provided)".to_owned());
-                let (text, color) = if view.page_answer(index).is_some() {
+                let (text, color) = if answered {
                     (format!("- {answer}"), None)
                 } else {
                     (format!("- {answer}"), Some(self.palette.error))
@@ -3412,7 +3425,7 @@ impl Renderer {
                     self.span(text, color),
                 ]));
             }
-            let unanswered = view.unanswered_count();
+            let unanswered = answers.iter().filter(|answer| answer.is_none()).count();
             if unanswered > 0 {
                 rows.push(Line::from(self.span(
                     format!(
@@ -4453,6 +4466,25 @@ mod tier_underflow_regression {
             "zero-hidden body renders whole, no elision row"
         );
     }
+}
+
+/// Keeps the leading characters fitting `max_cells` terminal cells (the
+/// nav-chip truncation, 2026-09-11 review fix): display-width based, so a
+/// CJK header truncates on its own character grid, never mid-glyph byte
+/// arithmetic.
+fn truncate_to_width(text: &str, max_cells: usize) -> String {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut cells = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = ch.width().unwrap_or(0);
+        if cells + width > max_cells {
+            break;
+        }
+        cells += width;
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5509,6 +5541,58 @@ mod tests {
         let req = text.find("requested").expect("request notice");
         let denied = text.find("denied by approval").expect("denied notice");
         assert!(req < denied, "request before verdict");
+    }
+
+    #[test]
+    fn test_nav_chips_cjk_display_width() {
+        // Chip overflow is measured in TERMINAL CELLS (2026-09-11 review
+        // fix): CJK headers cost 3 UTF-8 bytes per 2-cell character, so a
+        // byte-sum check collapses chips that actually fit (the review
+        // finding), and truncation lands on the character grid with the
+        // current chip always preserved.
+        let payload: shadow_protocol::QuestionPayload = serde_json::from_value(serde_json::json!({
+            "questions": [
+                { "question": "Q1?", "header": "数据库选择", "options": [
+                    { "label": "a", "description": "d" },
+                    { "label": "b", "description": "d" }] },
+                { "question": "Q2?", "header": "端口配置", "options": [
+                    { "label": "c", "description": "d" },
+                    { "label": "d", "description": "d" }] },
+                { "question": "Q3?", "header": "缓存策略", "options": [
+                    { "label": "e", "description": "d" },
+                    { "label": "f", "description": "d" }] }
+            ]
+        }))
+        .expect("valid");
+        let mut view = QuestionView::new(payload);
+        // The single-select commit auto-advances to page 2 (端口配置) — the
+        // current chip under test.
+        view.number_key(1);
+        let mut model = Model::new();
+        model.question = Some(view);
+        // ~48 display cells vs ~63 bytes: at 50 columns the chips FIT by
+        // cells (byte arithmetic would have collapsed them).
+        // TestBackend renders wide glyphs as "char + space" cells, so the
+        // assertions match the spaced form (the tmux-debugging discipline).
+        let fits = text_content(&render_lines(&mut model, 50, 24));
+        for spaced in ["数 据 库 选 择", "端 口 配 置", "缓 存 策 略"] {
+            assert!(
+                fits.contains(spaced),
+                "cell-width fit keeps the {spaced} chip whole: {fits:?}"
+            );
+        }
+        // Genuinely narrow: non-current chips truncate, the current one
+        // (端口配置, page 2 of 3) survives whole, the answered check stays.
+        let narrow = text_content(&render_lines(&mut model, 24, 24));
+        assert!(
+            narrow.contains("端 口 配 置"),
+            "the current chip is preserved under shrink: {narrow:?}"
+        );
+        assert!(
+            !narrow.contains("数 据 库 选 择") && !narrow.contains("缓 存 策 略"),
+            "non-current chips collapsed: {narrow:?}"
+        );
+        assert!(narrow.contains('✓'), "answered check survives truncation");
     }
 
     #[test]

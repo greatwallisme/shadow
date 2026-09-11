@@ -267,6 +267,8 @@ impl shadow_core::tools::Tool for IncumbentTool {
             interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
+            parks_on_operator: false,
+            main_agent_only: false,
         })
     }
 
@@ -647,6 +649,8 @@ impl shadow_core::tools::Tool for StaticProbe {
             interrupt_behavior: shadow_core::tools::InterruptBehavior::Cancel,
             external_output: false,
             outer_timeout_arg: None,
+            parks_on_operator: false,
+            main_agent_only: false,
         })
     }
     fn run<'a>(

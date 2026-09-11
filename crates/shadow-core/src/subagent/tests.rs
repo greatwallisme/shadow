@@ -1171,6 +1171,8 @@ impl StaticTool {
                 interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             },
             output: output.to_owned(),
         }
@@ -1793,6 +1795,8 @@ fn test_depth_two_registry_filters_task() {
                 interrupt_behavior: crate::tools::InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             })
         }
         fn run<'a>(

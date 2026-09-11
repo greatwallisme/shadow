@@ -1792,6 +1792,8 @@ mod tests {
                 interrupt_behavior: InterruptBehavior::Cancel,
                 external_output: false,
                 outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
             })
         }
         fn run<'a>(

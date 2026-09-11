@@ -960,15 +960,6 @@ impl AgentLoop {
             if self.emit_permission_events(turn_id, events, call).await {
                 asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
             }
-            // An AskUserQuestion call parks on the question gate (contract
-            // 189), which must wait for the operator unboundedly — the same
-            // per-call-budget exemption an ask-gated approval park gets. Its
-            // id joins the asked set here; the permission pipeline itself
-            // stays out of the path (the question gate is independent of
-            // permission modes, so no PermissionRequest event is emitted).
-            if call.tool_name == shadow_protocol::ASK_USER_QUESTION_TOOL_NAME {
-                asked_calls.insert((call.call_id.clone(), call.tool_name.clone()));
-            }
         }
         self.backfill_hook_denials(&mut hook_denials, &tool_calls, turn_id, events)
             .await;
