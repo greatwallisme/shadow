@@ -721,6 +721,32 @@ impl AgentLoop {
                         origin: None,
                     };
                     self.emit_event(events, usage_event).await;
+                    // The break alert rides the same anchor (contract 190):
+                    // a detected break reaches every event subscriber — TUI
+                    // timeline, rpc, serve — instead of dying inside the
+                    // diagnostics accumulator. `cause` carries the rendered
+                    // attribution label (the single string source in core);
+                    // the wire never mirrors the enum. A sustained break
+                    // re-alerts every turn: the baseline walks back to the
+                    // pre-break peak, so an evicted entry stays loud.
+                    if let Some(alert) = self.cache_diagnostics.detect_cache_break() {
+                        self.emit_event(
+                            events,
+                            Event {
+                                seq: next_seq(events),
+                                ts: self.clock.now(),
+                                turn_id: turn_id.to_owned(),
+                                kind: EventKind::CacheBreakAlert {
+                                    from_hit_rate: alert.from_hit_rate,
+                                    to_hit_rate: alert.to_hit_rate,
+                                    drop_tokens: alert.drop_tokens,
+                                    cause: alert.cause.label().to_owned(),
+                                },
+                                origin: None,
+                            },
+                        )
+                        .await;
+                    }
                     // Capture for the turn's `TurnCompleted` terminal event
                     // (shadow-162 review fix): the boundary carries the same
                     // provider-truth numbers so consumers need no separate

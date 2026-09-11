@@ -910,9 +910,15 @@ impl AgentLoop {
     /// Swaps the provider's reasoning effort for the rest of the session
     /// (contract 182): the TUI `/effort` command's controlled write path to
     /// the private provider handle. Session-only — the next request body
-    /// carries the level, nothing is persisted.
+    /// carries the level, nothing is persisted. The flip is also tracked in
+    /// the prefix fingerprint's `latches` section (contract 190): the
+    /// override write changes the hash on every flip, so a post-flip cache
+    /// break attributes to `LatchFlipped` instead of misreporting
+    /// `ServerSide`. `/clear` and `/compact` reset the latch as usual.
     pub fn set_effort(&self, effort: shadow_provider::EffortLevel) {
         self.provider.set_effort(effort);
+        self.context_manager
+            .latch_override("effort", effort.as_str());
     }
 
     /// The turn id the next `run_turn` will produce.
@@ -2732,6 +2738,200 @@ mod tests {
             Err(super::LoopError::EmptyLatchKey)
         ));
         assert_eq!(loop_.latched(""), None, "no dirty latch recorded");
+    }
+
+    // --- Contract 190: cache-break alert emission + effort latch wiring ---
+
+    #[tokio::test]
+    async fn test_cache_break_alert_emitted() {
+        // A drop past both thresholds emits exactly one CacheBreakAlert on
+        // the event stream (contract 190): `cause` carries the attribution
+        // label's string single source, and as a parent-produced event
+        // (origin None) it persists into the session JSONL through the one
+        // append path — the wire-side version gate is pinned by the protocol
+        // contract test.
+        let (mut loop_, _guard) = usage_loop(&[(2_000, 20), (2_000, 20), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("baseline turn");
+        loop_.inject("three").expect("injects");
+        let events = loop_.run_turn().await.expect("break turn");
+
+        let alerts: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::CacheBreakAlert { .. }))
+            .collect();
+        assert_eq!(alerts.len(), 1, "exactly one alert for the break turn");
+        let EventKind::CacheBreakAlert {
+            from_hit_rate,
+            to_hit_rate,
+            drop_tokens,
+            cause,
+        } = &alerts[0].kind
+        else {
+            unreachable!("filtered to CacheBreakAlert above");
+        };
+        assert!(
+            from_hit_rate - to_hit_rate > 0.05,
+            "the rate drop exceeds five points"
+        );
+        assert!(*drop_tokens >= 2_000, "the absolute drop clears the floor");
+        // Between two loop turns only the conversation tail moves, so the
+        // attribution lands on ConversationChanged — the label text is the
+        // wire's single source, rendered in core.
+        assert_eq!(
+            cause.as_str(),
+            crate::diagnostics::CacheBreakCause::ConversationChanged.label()
+        );
+        assert!(
+            alerts[0].origin.is_none(),
+            "a parent-produced alert persists; subagent alerts carry origin"
+        );
+
+        // The session JSONL is the durability face: the alert survives the
+        // one append path and reloads as the same wire kind.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        store.append_batch(&id, &events).expect("appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert!(
+            loaded
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::CacheBreakAlert { .. })),
+            "the alert persists into the session JSONL"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sustained_break_emits_per_turn() {
+        // A break that persists re-alerts on EVERY turn's usage record
+        // (contract 190): the baseline walks back to the pre-break peak, so
+        // an evicted entry never goes quiet after the first alert.
+        let (mut loop_, _guard) = usage_loop(&[
+            (2_000, 20),
+            (2_000, 20),
+            (2_000, 20),
+            (0, 2_000),
+            (0, 2_000),
+        ]);
+        let mut alert_counts = Vec::new();
+        for message in ["one", "two", "three", "four", "five"] {
+            loop_.inject(message).expect("injects");
+            let events = loop_.run_turn().await.expect("turn succeeds");
+            alert_counts.push(
+                events
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::CacheBreakAlert { .. }))
+                    .count(),
+            );
+        }
+        assert_eq!(
+            alert_counts,
+            vec![0, 0, 0, 1, 1],
+            "the first miss turn and the sustained miss turn each alert once"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_no_alert_on_small_drop() {
+        // A drop failing EITHER threshold stays silent (contract 190): a
+        // small rate wobble below five points, and a steep rate drop whose
+        // absolute token loss stays under the 2000-token floor.
+        let (mut wobble, _guard_a) = usage_loop(&[(2_000, 20), (2_000, 20), (1_950, 50)]);
+        let (mut shallow, _guard_b) = usage_loop(&[(1_000, 10), (1_000, 10), (400, 600)]);
+        for loop_ in [&mut wobble, &mut shallow] {
+            let mut alerts = 0;
+            for message in ["one", "two", "three"] {
+                loop_.inject(message).expect("injects");
+                let events = loop_.run_turn().await.expect("turn succeeds");
+                alerts += events
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::CacheBreakAlert { .. }))
+                    .count();
+            }
+            assert_eq!(alerts, 0, "no alert below the thresholds");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_effort_flip_attributes_latch() {
+        // The effort flip lands in the fingerprint's `latches` section
+        // through the production `set_effort` path (contract 190), so the
+        // post-flip break attributes to LatchFlipped — never misreported as
+        // ServerSide.
+        let (mut loop_, _guard) = usage_loop(&[(2_000, 20), (2_000, 20), (0, 2_000)]);
+        loop_.inject("one").expect("injects");
+        loop_.run_turn().await.expect("first turn");
+        loop_.inject("two").expect("injects");
+        loop_.run_turn().await.expect("baseline turn");
+        let latched_before = loop_.cache_diagnostics().records()[1].prefix.latches;
+
+        loop_.set_effort(shadow_provider::EffortLevel::High);
+        loop_.inject("three").expect("injects");
+        let events = loop_.run_turn().await.expect("post-flip turn");
+
+        let latched_after = loop_.cache_diagnostics().records()[2].prefix.latches;
+        assert_ne!(
+            latched_before, latched_after,
+            "the effort flip changes the fingerprint's latches section"
+        );
+        let causes: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::CacheBreakAlert { cause, .. } => Some(cause.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![crate::diagnostics::CacheBreakCause::LatchFlipped.label()],
+            "the post-flip break attributes to the latch flip"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_effort_reflip_changes_fingerprint() {
+        // The latch write is an OVERRIDE (contract 190): a second and third
+        // flip keep changing the hash — first-write-wins would freeze the
+        // first tier and blind every later one.
+        let (loop_, _guard) = usage_loop(&[]);
+        let empty = loop_.context_manager().latches_hash();
+        loop_.set_effort(shadow_provider::EffortLevel::Low);
+        let low = loop_.context_manager().latches_hash();
+        loop_.set_effort(shadow_provider::EffortLevel::High);
+        let high = loop_.context_manager().latches_hash();
+        loop_.set_effort(shadow_provider::EffortLevel::Max);
+        let max = loop_.context_manager().latches_hash();
+        assert_ne!(empty, low, "the first tier leaves the empty-set hash");
+        assert_ne!(low, high, "the second flip re-hashes");
+        assert_ne!(high, max, "the third flip re-hashes again");
+        assert_eq!(
+            loop_.latched("effort").as_deref(),
+            Some("max"),
+            "the latest tier overwrites the slot (as_str single source)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear_resets_effort_latch() {
+        // `/clear`'s latch reset covers the effort tracking flag (contract
+        // 190): the table empties and the fingerprint returns to the
+        // empty-set hash.
+        let (mut loop_, _guard) = usage_loop(&[]);
+        let empty = loop_.context_manager().latches_hash();
+        loop_.set_effort(shadow_provider::EffortLevel::High);
+        assert_ne!(loop_.context_manager().latches_hash(), empty);
+
+        loop_.clear_session();
+        assert_eq!(
+            loop_.context_manager().latches_hash(),
+            empty,
+            "clearing returns the hash to the empty-set value"
+        );
+        assert_eq!(loop_.latched("effort"), None, "the effort slot is gone");
     }
 
     #[tokio::test]

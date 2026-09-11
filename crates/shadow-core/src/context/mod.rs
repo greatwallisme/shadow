@@ -71,6 +71,18 @@ impl Latch {
             .clone()
     }
 
+    /// Overwrites the value for `key` (contract 190): tracking flags — the
+    /// reasoning-effort tier — legitimately flip several times per session,
+    /// so first-write-wins would freeze the first tier and blind every later
+    /// flip. Shares the one values table with `lock`, so locked and tracked
+    /// flags land in the same `values_hash` fingerprint section.
+    pub fn set(&self, key: &str, value: &str) {
+        self.values
+            .write()
+            .expect("latch lock not poisoned")
+            .insert(key.to_owned(), value.to_owned());
+    }
+
     /// The current value for `key`, if latched.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<String> {
@@ -361,6 +373,15 @@ impl ContextManager {
     #[must_use]
     pub fn latch(&self, key: &str, value: &str) -> String {
         self.latches.lock(key, value)
+    }
+
+    /// Overwrites a tracked flag (contract 190): unlike `latch`'s
+    /// first-write-wins, a tracking flag may legitimately flip many times in
+    /// one session — each flip re-writes the same values table, so the
+    /// fingerprint's `latches` section changes and a cache break attributes
+    /// to `LatchFlipped` instead of `ServerSide`.
+    pub fn latch_override(&self, key: &str, value: &str) {
+        self.latches.set(key, value);
     }
 
     /// The latched value for `key`, if any.

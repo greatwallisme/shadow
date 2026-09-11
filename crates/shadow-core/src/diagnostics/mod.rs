@@ -14,6 +14,7 @@
 //!   the threshold.
 
 use chrono::{DateTime, Duration, Utc};
+use shadow_protocol::{Event, EventKind};
 
 /// A stable fingerprint of the request prefix one turn was built from
 /// (contract 051): the caller hashes the actual prefix sections
@@ -279,6 +280,51 @@ impl CacheDiagnostics {
     }
 }
 
+/// Rebuilds a diagnostics window from persisted `TurnUsage` events (contract
+/// 190 resume assembly): the replayed usage rows settle back into records
+/// verbatim — the envelope supplies `turn_id`/`ts` and, since wire v13, the
+/// exclusion flags and prefix fingerprint ride the event — so the rebuilt
+/// window's steady rate and break attribution are bit-identical to the
+/// pre-shutdown one. Only the tail [`CACHE_WINDOW_MAX`] rows are kept,
+/// matching the live window's bound. The caller gates on the session's
+/// on-disk (pre-migration) header version and passes the replayed events of
+/// a v13-or-newer session; older rows default-fill fake flags/zero
+/// fingerprints that would poison attribution, so they never reach this
+/// function.
+#[must_use]
+pub fn restore_cache_diagnostics(events: &[Event]) -> CacheDiagnostics {
+    let mut records: Vec<TurnUsage> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens,
+                prompt_cache_miss_tokens,
+                is_first,
+                is_post_compact,
+                prefix,
+                ..
+            } => Some(TurnUsage {
+                turn_id: event.turn_id.clone(),
+                hit_tokens: *prompt_cache_hit_tokens,
+                miss_tokens: *prompt_cache_miss_tokens,
+                is_first: *is_first,
+                is_post_compact: *is_post_compact,
+                at: event.ts,
+                prefix: prefix.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let overflow = records.len().saturating_sub(CACHE_WINDOW_MAX);
+    if overflow > 0 {
+        records.drain(..overflow);
+    }
+    CacheDiagnostics {
+        records,
+        post_compact_pending: None,
+    }
+}
+
 /// One recorded turn in a cache CI transcript.
 #[derive(Debug, Clone)]
 pub struct CiTurn {
@@ -394,8 +440,8 @@ mod tests {
     use chrono::TimeZone;
 
     use super::{
-        CacheBreakCause, CacheDiagnostics, CiFixture, CiTurn, PrefixFingerprint,
-        STEADY_STATE_THRESHOLD, TurnUsage, run_ci_guard,
+        CACHE_WINDOW_MAX, CacheBreakCause, CacheDiagnostics, CiFixture, CiTurn, PrefixFingerprint,
+        STEADY_STATE_THRESHOLD, TurnUsage, restore_cache_diagnostics, run_ci_guard,
     };
 
     fn fingerprint(
@@ -805,6 +851,106 @@ mod tests {
             alert.cause,
             CacheBreakCause::IdleGap,
             "gap attribution still works"
+        );
+    }
+
+    /// Builds a persisted-shape event carrying a `TurnUsage` row, the way the
+    /// session replay hands it to the resume assembly (contract 190).
+    fn usage_event(
+        seq: u64,
+        turn_id: &str,
+        hit: u64,
+        miss: u64,
+        is_first: bool,
+        is_post_compact: bool,
+    ) -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq,
+            ts: fixed_at(i64::try_from(seq).unwrap_or(i64::MAX)),
+            turn_id: turn_id.to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: hit,
+                prompt_cache_miss_tokens: miss,
+                completion_tokens: 0,
+                is_first,
+                is_post_compact,
+                prefix: fingerprint(1, 1, "model", 0),
+            },
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_restore_cache_diagnostics_rebuilds_window() {
+        // The resume assembly rebuilds the exact window from persisted
+        // TurnUsage events (contract 190): envelope turn_id/ts, exclusion
+        // flags and the prefix fingerprint ride along; non-usage kinds are
+        // skipped, and the steady rate excludes first/post-compact rows
+        // exactly like the live window did.
+        let mut text = usage_event(2, "turn-1", 0, 0, false, false);
+        text.kind = shadow_protocol::EventKind::TextDelta {
+            index: 0,
+            text: "chunk".to_owned(),
+        };
+        let events = vec![
+            usage_event(1, "turn-1", 0, 50_000, true, false),
+            text,
+            usage_event(3, "turn-2", 99_000, 1_000, false, false),
+            usage_event(4, "turn-3", 90_000, 10_000, false, true),
+        ];
+        let diagnostics = restore_cache_diagnostics(&events);
+        assert_eq!(diagnostics.len(), 3, "only usage rows rebuild");
+        let records = diagnostics.records();
+        assert_eq!(records[0].turn_id, "turn-1");
+        assert!(records[0].is_first, "the first-turn flag rides the wire");
+        assert!(
+            records[2].is_post_compact,
+            "the exclusion flag rides the wire"
+        );
+        assert_eq!(
+            records[1].prefix,
+            fingerprint(1, 1, "model", 0),
+            "the fingerprint rides the wire"
+        );
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(
+            (rate - 99_000.0 / 100_000.0).abs() < 1e-9,
+            "the rebuilt rate matches the pre-shutdown steady window: {rate}"
+        );
+    }
+
+    #[test]
+    fn test_restore_cache_diagnostics_keeps_window_tail() {
+        // Rows beyond CACHE_WINDOW_MAX drop from the FRONT (contract 190):
+        // the live window's eviction shape, so a long session resumes into
+        // the same bounded tail it held at shutdown.
+        let total = CACHE_WINDOW_MAX + 10;
+        let events: Vec<shadow_protocol::Event> = (0..total)
+            .map(|i| {
+                usage_event(
+                    u64::try_from(i).unwrap_or(u64::MAX) + 1,
+                    &format!("turn-{i}"),
+                    99_000,
+                    1_000,
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        let diagnostics = restore_cache_diagnostics(&events);
+        assert_eq!(
+            diagnostics.len(),
+            CACHE_WINDOW_MAX,
+            "the window stays bounded"
+        );
+        assert_eq!(
+            diagnostics.records().first().expect("tail kept").turn_id,
+            "turn-10",
+            "the oldest ten rows are evicted from the front"
+        );
+        assert_eq!(
+            diagnostics.records().last().expect("tail kept").turn_id,
+            format!("turn-{}", total - 1)
         );
     }
 }

@@ -46,6 +46,19 @@ pub enum EffortLevel {
 }
 
 impl EffortLevel {
+    /// The tier's canonical name (contract 190 single source): the session
+    /// latch slot value, log lines and display surfaces share this spelling,
+    /// so an effort flip hashes identically everywhere it is observed.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
     /// The provider reasoning parameter value for this level. `Max` saturates
     /// to `high` — OpenAI chat-completions only accepts the low/medium/high
     /// family, so wiring `max` verbatim got every effort=max request
@@ -63,14 +76,11 @@ impl EffortLevel {
     /// The verbatim wire value without the compatibility clamp (contract
     /// 135): endpoints whose thinking mode accepts `max` natively (DeepSeek)
     /// receive the configured tier as-is instead of the saturated `high`.
+    /// Shares the one spelling table with [`Self::as_str`] so the wire face
+    /// and the latch/display face can never drift apart (contract 190).
     #[must_use]
     pub fn reasoning_effort_verbatim(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
+        self.as_str()
     }
 }
 
