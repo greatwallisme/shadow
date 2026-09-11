@@ -893,6 +893,19 @@ impl AgentLoop {
         &self.cache_diagnostics
     }
 
+    /// Rebuilds the cache-diagnostics window from a resumed session's
+    /// replayed events (contract 190): the assembly itself lives in
+    /// [`crate::diagnostics::restore_cache_diagnostics`] — the single source
+    /// — so the steady rate, break attribution and a trailing uncompacted
+    /// post-compaction pending all come back bit-identical to the
+    /// pre-shutdown window. The CALLER gates on the session's original
+    /// on-disk header version (the CLI resume assembly passes only
+    /// v13-or-newer streams); feeding pre-v13 rows would default-fill fake
+    /// exclusion flags and zero fingerprints that poison attribution.
+    pub fn restore_cache_diagnostics(&mut self, events: &[shadow_protocol::Event]) {
+        self.cache_diagnostics = crate::diagnostics::restore_cache_diagnostics(events);
+    }
+
     /// Whether the loop has been cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {

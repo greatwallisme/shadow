@@ -1896,6 +1896,19 @@ async fn event_loop(
             }
             continue;
         }
+        // The `/status` panel owns the keyboard exclusively (contract 190):
+        // a static snapshot with a close-only vocabulary (Esc/Ctrl-C) — the
+        // same modal discipline the `/mcp` panel uses, so every other key is
+        // swallowed while it is open.
+        if model.status_panel.is_some() {
+            if matches!(
+                shadow_tui::render::status_panel_key(&event),
+                Some(shadow_tui::render::StatusPanelKey::Close)
+            ) {
+                model.status_panel = None;
+            }
+            continue;
+        }
         // Contract 142: with an open menu the navigation keys belong to
         // completion first — Up/Down move the selection, Tab applies without
         // submitting, Enter applies and a command selection falls through to
@@ -2486,6 +2499,16 @@ async fn submit_route(
                     ));
                 }
             }
+            return RouteOutcome::Handled;
+        }
+        // Contract 190: the cache-diagnostics panel — a purely local
+        // bottom-pane snapshot fed by the live window's `status_text`
+        // (steady hit rate plus the latest alert attribution). No provider
+        // round, no session event; Esc closes.
+        SubmitRoute::Status => {
+            model.status_panel = Some(shadow_tui::render::StatusPanel::from_status_text(
+                &agent.cache_diagnostics().status_text(),
+            ));
             return RouteOutcome::Handled;
         }
         // Contract 182: the runtime effort swap. Session-only —
@@ -3958,6 +3981,11 @@ pub enum SubmitRoute {
         /// `None` = overview, `Some(name)` = single-server panel.
         Option<String>,
     ),
+    /// The status command (contract 190): the cache-diagnostics panel — a
+    /// purely local bottom-pane snapshot fed by the live window's
+    /// `status_text`. No model turn, no session event; the dispatcher's
+    /// `status` builtin stays the non-interactive fallback.
+    Status,
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -4098,6 +4126,18 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // the generic slash arm / unknown-command notice).
         let arg = rest.strip_prefix(':').unwrap_or(rest).trim().to_owned();
         return SubmitRoute::Mcp((!arg.is_empty()).then_some(arg));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/status")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 190: the host-intercepted status panel — it must win over
+        // the generic slash arm so the interactive `/status` never reaches
+        // the dispatcher's readiness receipt. Same word-boundary guard:
+        // "/statusxyz" is NOT this command. Arguments are ignored (the
+        // panel has no parameter form), the `/clear` discipline.
+        let _ = rest;
+        return SubmitRoute::Status;
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -10289,13 +10329,12 @@ mod tests {
     #[test]
     fn test_enter_applies_slash_and_dispatches() {
         // Enter on a command selection applies the label and the same key
-        // submits it through the dispatcher (contract 142): /status routes
-        // to Command, applies to an empty prompt, and dispatch produces
-        // visible output.
-        assert!(matches!(
-            route_submit("/status"),
-            SubmitRoute::Command(line) if line == "/status"
-        ));
+        // submits it through the dispatcher (contract 142). Contract 190
+        // turned interactive `/status` into a host-intercepted panel route,
+        // so the first assertion pins the NEW route; the completion and
+        // dispatcher assertions below stay unchanged — the dispatcher's
+        // `status` builtin remains the non-interactive fallback.
+        assert_eq!(route_submit("/status"), SubmitRoute::Status);
         let mut prompt = crate::editing::LineEdit::from_text("/sta");
         let state = shadow_tui::complete::CompletionState::new(vec![
             shadow_tui::complete::CompletionItem {
@@ -10317,6 +10356,36 @@ mod tests {
         let result = dispatcher.dispatch_line("/status");
         let output = result.output().expect("status dispatches with output");
         assert!(output.contains("command"), "status output: {output}");
+    }
+
+    #[test]
+    fn test_status_routed_not_prompted() {
+        // Contract 190: `/status` is a host-intercepted panel command — it
+        // routes to its own arm, NEVER to `Prompt` (the only route that can
+        // reach the provider), so submitting it can never become a user
+        // message. Word-boundary guarded like the other built-ins: a bare
+        // prefix match falls through to the dispatcher arm.
+        assert_eq!(route_submit("/status"), SubmitRoute::Status);
+        assert_eq!(
+            route_submit("/status   "),
+            SubmitRoute::Status,
+            "trailing whitespace still routes to the panel"
+        );
+        assert_eq!(
+            route_submit("/status cache"),
+            SubmitRoute::Status,
+            "arguments are ignored (the panel has no parameter form)"
+        );
+        assert_eq!(
+            route_submit("/statusfoo"),
+            SubmitRoute::Command("/statusfoo".to_owned()),
+            "a bare prefix match is NOT the status command"
+        );
+        assert_eq!(
+            route_submit("status"),
+            SubmitRoute::Prompt,
+            "a plain word stays an ordinary prompt"
+        );
     }
 
     #[test]

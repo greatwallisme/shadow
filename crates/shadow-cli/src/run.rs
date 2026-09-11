@@ -395,6 +395,14 @@ pub(crate) fn seed_from_session(
     seed_from_store(agent, session_id, &session_store())
 }
 
+/// The wire version whose `TurnUsage` rows carry the diagnostic fields
+/// (contract 190): only sessions originally written at v13 or newer restore
+/// their cache-diagnostics window on resume. Older rows deserialize the
+/// additive keys as defaults — fake exclusion flags and zero fingerprints —
+/// that would poison the steady rate and break attribution, so pre-v13
+/// sessions rebuild an empty window (the pre-contract behavior).
+const DIAGNOSTICS_MIN_SESSION_VERSION: u32 = 13;
+
 /// The store-parameterized seeding path, so tests drive resume against a
 /// temp store without touching the process cwd.
 pub(crate) fn seed_from_store(
@@ -415,6 +423,13 @@ pub(crate) fn seed_from_store(
     // paths must re-enter the non-evicting set so the resumed session never
     // re-injects one.
     agent.seed_lazy_injected_from_events(&loaded.events);
+    // Rebuild the cache-diagnostics window from the SAME single read
+    // (contract 190): the gate is the session's ORIGINAL on-disk version —
+    // the migrated in-memory header always reads current and can never
+    // serve as the vintage check.
+    if loaded.raw_version >= DIAGNOSTICS_MIN_SESSION_VERSION {
+        agent.restore_cache_diagnostics(&loaded.events);
+    }
     Ok(LoadedSession {
         events: loaded.events,
         last_turn,
@@ -7883,6 +7898,173 @@ mod tests {
             Some("ab"),
             "reasoning joins the delta run (tool-call segment carries the replay field, contract 136/137)"
         );
+    }
+
+    /// A persisted `turn_usage` row at wire v13 (contract 190 test fixture):
+    /// exclusion flags and the prefix fingerprint ride the event.
+    fn usage_event(
+        seq: u64,
+        turn_id: &str,
+        hit: u64,
+        miss: u64,
+        is_first: bool,
+        conversation: u64,
+        model: &str,
+    ) -> Event {
+        event(
+            seq,
+            turn_id,
+            EventKind::TurnUsage {
+                prompt_cache_hit_tokens: hit,
+                prompt_cache_miss_tokens: miss,
+                completion_tokens: 5,
+                is_first,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint {
+                    system_prompt: 11,
+                    tool_schema: 22,
+                    latches: 33,
+                    conversation,
+                    model: model.to_owned(),
+                },
+            },
+        )
+    }
+
+    /// The seeded agent the resume tests drive: a scripted provider with no
+    /// remaining turns — resume seeding never calls it.
+    fn bare_agent(dir: &Path) -> AgentLoop {
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(dir.to_path_buf(), dir.to_path_buf()));
+        AgentLoop::new(provider, registry, context)
+    }
+
+    #[test]
+    fn test_resume_restores_hit_rate() {
+        // Contract 190: a v13 session's persisted `turn_usage` rows rebuild
+        // the cache-diagnostics window on resume — the steady hit rate and
+        // the exclusion flags come back bit-identical to the pre-shutdown
+        // window instead of accumulating from zero.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = vec![
+            // The first request is excluded from the steady window but the
+            // record itself must survive the rebuild.
+            usage_event(1, "turn-1", 0, 100, true, 1, "deepseek-v4-flash"),
+            usage_event(2, "turn-2", 90, 10, false, 2, "deepseek-v4-flash"),
+            usage_event(3, "turn-3", 80, 20, false, 3, "deepseek-v4-flash"),
+        ];
+        store.append_batch(&id, &batch).expect("persists usage");
+
+        let mut agent = bare_agent(&dir);
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        let diagnostics = agent.cache_diagnostics();
+        assert_eq!(diagnostics.records().len(), 3, "every row re-settles");
+        assert!(
+            diagnostics.records()[0].is_first,
+            "the exclusion flag rides the rebuild"
+        );
+        assert_eq!(
+            diagnostics.steady_state_hit_rate(),
+            Some(170.0 / 200.0),
+            "the steady rate is bit-identical to the pre-shutdown window"
+        );
+        assert!(
+            diagnostics.detect_cache_break().is_none(),
+            "a healthy window raises no alert"
+        );
+    }
+
+    #[test]
+    fn test_resume_preserves_attribution() {
+        // Contract 190: the rebuilt window keeps the full five-section
+        // prefix fingerprints, so a model-switch cache break attributes to
+        // `model changed` — never to the server-side fallback.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = vec![
+            usage_event(1, "turn-1", 0, 50, true, 1, "deepseek-v4-flash"),
+            // The steady baseline: near-perfect hits on the old model.
+            usage_event(2, "turn-2", 2_000, 20, false, 2, "deepseek-v4-flash"),
+            // The break turn: the model flipped, so the cold cache misses
+            // everything — exactly at both alert thresholds.
+            usage_event(3, "turn-3", 0, 2_000, false, 3, "deepseek-v4-flash-x"),
+        ];
+        store.append_batch(&id, &batch).expect("persists usage");
+
+        let mut agent = bare_agent(&dir);
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        let alert = agent
+            .cache_diagnostics()
+            .detect_cache_break()
+            .expect("the persisted break re-detects after resume");
+        assert_eq!(
+            alert.cause.label(),
+            "model changed",
+            "attribution survives the rebuild"
+        );
+        assert_eq!(alert.drop_tokens, 2_000);
+        assert!(
+            alert.to_hit_rate.abs() < f64::EPSILON,
+            "the break turn's rate bottoms out: {}",
+            alert.to_hit_rate
+        );
+    }
+
+    #[test]
+    fn test_resume_pre_v13_session_tolerated() {
+        // Contract 190: a pre-v13 session's `turn_usage` rows lack the
+        // additive keys — they deserialize through `serde(default)` without
+        // error, and the resume gate (the file's ORIGINAL on-disk version)
+        // keeps them out of the rebuilt window so fake flags and zero
+        // fingerprints never poison attribution.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let batch = vec![
+            usage_event(1, "turn-1", 0, 100, true, 1, "deepseek-v4-flash"),
+            usage_event(2, "turn-2", 90, 10, false, 2, "deepseek-v4-flash"),
+        ];
+        store.append_batch(&id, &batch).expect("persists usage");
+        // Downgrade to the REAL pre-v13 shape an older binary wrote: header
+        // v12 (the searched literal derives from CURRENT_SESSION_VERSION so
+        // the surgery survives future bumps) and `turn_usage` lines without
+        // the contract-190 keys.
+        let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&session_path).expect("session reads");
+        let current = format!("\"version\":{}", shadow_protocol::CURRENT_SESSION_VERSION);
+        let downgraded = raw.replacen(&current, "\"version\":12", 1);
+        assert_ne!(downgraded, raw, "header version literal found");
+        let mut lines = Vec::new();
+        for line in downgraded.lines() {
+            if line.contains("\"type\":\"turn_usage\"") {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(line).expect("usage line parses");
+                let object = value.as_object_mut().expect("event object");
+                object.remove("is_first");
+                object.remove("is_post_compact");
+                object.remove("prefix");
+                lines.push(serde_json::to_string(&value).expect("serializes"));
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        let mut rewritten = lines.join("\n");
+        rewritten.push('\n');
+        std::fs::write(&session_path, rewritten).expect("pre-v13 file writes");
+
+        let mut agent = bare_agent(&dir);
+        super::seed_from_store(&mut agent, &id, &store)
+            .expect("a pre-v13 session still resumes without error");
+        assert!(
+            agent.cache_diagnostics().is_empty(),
+            "pre-v13 rows never enter the rebuilt window"
+        );
+        assert_eq!(agent.cache_diagnostics().steady_state_hit_rate(), None);
     }
 
     /// One reasoning line total, a usage row present, no delta kinds

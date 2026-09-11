@@ -167,16 +167,8 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "debugging/introspection accessor over the frozen prefix",
     ),
     (
-        "status_text",
-        "rendered `/status` text; CLI surface pending the status command wiring",
-    ),
-    (
         "run_ci_guard",
         "CI-gate entry invoked by the cache-diagnostics CI job (contract 020)",
-    ),
-    (
-        "restore_cache_diagnostics",
-        "contract-190 resume assembly: the CLI resume wiring consumes it (190 Phase 4); core tests pin the rebuild semantics first",
     ),
     // --- Test-fixture constructors that live behind `pub` because the
     // crate's integration tests and downstream crates' tests construct them.
@@ -793,7 +785,7 @@ fn guard_allowlist_changes_require_explicit_reason() {
     // change (contract 072).
     assert_eq!(
         ZERO_CALLER_ALLOWLIST.len(),
-        40,
+        38,
         "allowlist size changed — update this bound together with the new entry's reason"
     );
 }

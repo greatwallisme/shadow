@@ -1135,6 +1135,58 @@ pub fn mcp_panel_key(event: &crossterm::event::Event) -> Option<McpPanelKey> {
     }
 }
 
+/// The `/status` panel view state (contract 190): a STATIC diagnostics
+/// snapshot — core's `CacheDiagnostics::status_text` rendered row by row.
+/// Unlike the `/mcp` panel there is nothing to select, so the panel carries
+/// no navigation state at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusPanel {
+    /// The status lines, verbatim from core's rendered text.
+    pub lines: Vec<String>,
+}
+
+impl StatusPanel {
+    /// Builds the panel from core's rendered `/status` text (contract 190):
+    /// one row per line, verbatim — core owns the wording (including the
+    /// no-steady-state `n/a` line), the TUI only projects it.
+    #[must_use]
+    pub fn from_status_text(text: &str) -> Self {
+        Self {
+            lines: text.lines().map(str::to_owned).collect(),
+        }
+    }
+}
+
+/// The status panel's key classification (contract 190): close-only —
+/// the panel is a static snapshot with nothing to navigate. Esc (or
+/// Ctrl-C, so the panel can never trap the operator) closes; the 130 key
+/// freeze forbids any new vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPanelKey {
+    /// Close the panel (Esc or Ctrl-C).
+    Close,
+}
+
+/// Classifies one terminal event against the status panel keys (contract
+/// 190): presses only — releases never close.
+#[must_use]
+pub fn status_panel_key(event: &crossterm::event::Event) -> Option<StatusPanelKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => Some(StatusPanelKey::Close),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(StatusPanelKey::Close)
+        }
+        _ => None,
+    }
+}
+
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
 /// at the CLI injection boundary. `Default` is a display-only tier: it means
@@ -1211,6 +1263,10 @@ pub struct Model {
     /// inventory snapshot opened by the Mcp submit arm, closed by Esc —
     /// modal view state, the loop owns the keyboard while it is open.
     pub mcp_panel: Option<McpPanel>,
+    /// The open `/status` panel (contract 190): the cache-diagnostics
+    /// snapshot opened by the Status submit arm, closed by Esc — same
+    /// modal discipline as the `/mcp` panel.
+    pub status_panel: Option<StatusPanel>,
     /// The open AskUserQuestion dialog (contract 189): a full-screen MODE
     /// REPLACEMENT while a question parks on the question gate — the editor
     /// suspends for its lifetime (one modal, one focus, the 169 discipline)
@@ -1701,6 +1757,7 @@ impl Model {
             approval_selected: 0,
             completion: None,
             mcp_panel: None,
+            status_panel: None,
             question: None,
             turn_count: 0,
             dreaming: false,
@@ -3205,10 +3262,12 @@ impl Renderer {
         // re-renders byte-identical once the view closes. The rules stay: the
         // band outline persists while the editor is replaced by the approval
         // view. The `/mcp` panel (contract 183 revision) suspends the editor
-        // the same way — a modal owns one focus — and so does the
-        // AskUserQuestion dialog (contract 189).
-        let editor_suspended =
-            model.approval.is_some() || model.mcp_panel.is_some() || model.question.is_some();
+        // the same way — a modal owns one focus — and so do the `/status`
+        // panel (contract 190) and the AskUserQuestion dialog (contract 189).
+        let editor_suspended = model.approval.is_some()
+            || model.mcp_panel.is_some()
+            || model.status_panel.is_some()
+            || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
             // the caret stays on the last visible row.
@@ -3234,11 +3293,22 @@ impl Renderer {
         {
             self.draw_completion_overlay(frame, state, input, area);
         }
+        self.draw_modal_overlays(frame, model, area);
+    }
+
+    /// The modal overlay dispatch (contracts 153/169/183/189/190): approval
+    /// dialog, `/mcp` panel, `/status` panel and the AskUserQuestion dialog,
+    /// each drawn over the full frame area when open. One modal owns the
+    /// focus at a time; the draw order is the visual stacking order.
+    fn draw_modal_overlays(&self, frame: &mut Frame, model: &Model, area: Rect) {
         if let Some(dialog) = &model.approval {
             self.draw_approval_overlay(frame, dialog, model.approval_selected, area);
         }
         if let Some(panel) = &model.mcp_panel {
             self.draw_mcp_panel_overlay(frame, panel, area);
+        }
+        if let Some(panel) = &model.status_panel {
+            self.draw_status_panel_overlay(frame, panel, area);
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
@@ -3343,6 +3413,41 @@ impl Renderer {
             .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
             .border_type(BorderType::Rounded)
             .title(self.span(title, Some(self.palette.accent)));
+        frame.render_widget(Clear, pane);
+        frame.render_widget(Paragraph::new(rows).block(block), pane);
+    }
+
+    /// The `/status` panel (contract 190): the same bottom-pane mode
+    /// replacement the approval view and `/mcp` panel use (ADR-00006 shape)
+    /// — core's `status_text` rows verbatim plus the key hint. A static
+    /// snapshot: no cursor, no expansion, Esc/Ctrl-C closes. An empty line
+    /// set still renders the `n/a` placeholder so the pane never reads as a
+    /// blank frame (the live path always feeds core's own `n/a` line).
+    fn draw_status_panel_overlay(&self, frame: &mut Frame, panel: &StatusPanel, area: Rect) {
+        let mut rows: Vec<Line> = if panel.lines.is_empty() {
+            vec![Line::from(
+                self.span("n/a".to_owned(), Some(self.palette.dim)),
+            )]
+        } else {
+            panel
+                .lines
+                .iter()
+                .map(|line| Line::from(self.span(line.clone(), None)))
+                .collect()
+        };
+        rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
+        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
+        let y = area.y + area.height.saturating_sub(height);
+        let pane = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height,
+        };
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" status ".to_owned(), Some(self.palette.accent)));
         frame.render_widget(Clear, pane);
         frame.render_widget(Paragraph::new(rows).block(block), pane);
     }
@@ -6793,6 +6898,123 @@ mod tests {
         assert!(
             connecting.contains("connecting to 2 MCP server(s)"),
             "connecting label renders: {connecting}"
+        );
+    }
+
+    #[test]
+    fn test_status_pane_shows_hit_rate() {
+        // Contract 190: the `/status` bottom pane renders core's status_text
+        // line by line — the steady hit rate plus the latest alert's
+        // attribution — with the pane title and the key hint; closing the
+        // panel removes every trace of it.
+        let mut model = Model::new();
+        model.status_panel = Some(super::StatusPanel::from_status_text(
+            "cache hit rate: 99.01% (0.9901)\ncache-break alert: 99.01% -> 12.34%, -2000 tok, cause: model changed",
+        ));
+        let content = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            content.contains("cache hit rate: 99.01%"),
+            "the hit-rate row renders: {content}"
+        );
+        assert!(
+            content.contains("cache-break alert"),
+            "the alert row renders: {content}"
+        );
+        assert!(
+            content.contains("model changed"),
+            "the attribution label renders: {content}"
+        );
+        assert!(
+            content.contains("esc close"),
+            "the key hint renders: {content}"
+        );
+        assert!(content.contains("status"), "the pane title renders");
+        model.status_panel = None;
+        let closed = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            !closed.contains("cache-break alert"),
+            "the closed panel leaves no trace"
+        );
+    }
+
+    #[test]
+    fn test_status_pane_empty_shows_na() {
+        // Contract 190: with no steady-state data the pane shows the `n/a`
+        // line core's status_text emits — never a blank pane; a wholly empty
+        // line set degrades to the same placeholder.
+        let mut model = Model::new();
+        model.status_panel = Some(super::StatusPanel::from_status_text(
+            "cache hit rate: n/a (no steady-state turns yet)",
+        ));
+        let content = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            content.contains("n/a (no steady-state turns yet)"),
+            "the placeholder row renders: {content}"
+        );
+        model.status_panel = Some(super::StatusPanel::default());
+        let fallback = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            fallback.contains("n/a"),
+            "an empty line set still shows the placeholder: {fallback}"
+        );
+    }
+
+    #[test]
+    fn test_status_pane_esc_dismiss() {
+        // Contract 190: the panel's key vocabulary is close-only — Esc and
+        // Ctrl-C close (the modal can never trap the operator), releases and
+        // every other key are not panel keys. While the panel is open the
+        // prompt editor suspends (one modal, one focus — the 169
+        // discipline); dismissing restores it byte-identical.
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let press = |code: KeyCode, modifiers: KeyModifiers| {
+            crossterm::event::Event::Key(KeyEvent::new_with_kind(
+                code,
+                modifiers,
+                crossterm::event::KeyEventKind::Press,
+            ))
+        };
+        assert_eq!(
+            super::status_panel_key(&press(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(super::StatusPanelKey::Close)
+        );
+        assert_eq!(
+            super::status_panel_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(super::StatusPanelKey::Close)
+        );
+        assert_eq!(
+            super::status_panel_key(&press(KeyCode::Enter, KeyModifiers::NONE)),
+            None,
+            "Enter is not a panel key (nothing to select)"
+        );
+        assert_eq!(
+            super::status_panel_key(&press(KeyCode::Up, KeyModifiers::NONE)),
+            None,
+            "no navigation vocabulary on a static snapshot"
+        );
+        let release = crossterm::event::Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert_eq!(super::status_panel_key(&release), None);
+        // Editor suspension and restoration, observable in the frame.
+        let mut model = Model::new();
+        model.prompt = "draft text".to_owned();
+        model.prompt_caret = model.prompt.len();
+        model.status_panel = Some(super::StatusPanel::from_status_text(
+            "cache hit rate: 99.01% (0.9901)",
+        ));
+        let open = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            !open.contains("draft text"),
+            "the editor suspends while the panel owns the focus: {open}"
+        );
+        model.status_panel = None;
+        let closed = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            closed.contains("draft text"),
+            "the editor returns byte-identical once dismissed: {closed}"
         );
     }
 

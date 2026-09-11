@@ -61,6 +61,11 @@ pub struct LoadedSession {
     pub events: Vec<Event>,
     /// Schema versions applied during migration, oldest first.
     pub migrated: Vec<u32>,
+    /// The leaf session's ORIGINAL on-disk header version, before migration
+    /// rewrote it (contract 190): `header.version` always reads current after
+    /// the in-place migration, so consumers that must gate on the file's real
+    /// vintage (the resume-side cache-diagnostics rebuild) read this instead.
+    pub raw_version: u32,
 }
 
 /// Audit export projection format.
@@ -441,21 +446,25 @@ impl SessionStore {
     ///
     /// Returns an error for unknown, corrupt or too-new sessions.
     pub fn load(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
-        let (header, events, migrated) = self.read_session(session_id)?;
+        let (header, events, migrated, raw_version) = self.read_session(session_id)?;
         Ok(LoadedSession {
             header,
             events,
             migrated,
+            raw_version,
         })
     }
 
     /// Reads a single session file (no parent walk), running the header
     /// through the contract migration so every read path (`load`, `resume`,
     /// fork-prefix walks) normalizes v0 files identically (contract 034).
+    /// The header's ORIGINAL on-disk version rides along as the fourth tuple
+    /// element (contract 190): migration rewrites it in place, so it must be
+    /// captured before [`shadow_contract::migrate_header`] runs.
     fn read_session(
         &self,
         session_id: &str,
-    ) -> Result<(SessionHeader, Vec<Event>, Vec<u32>), SessionError> {
+    ) -> Result<(SessionHeader, Vec<Event>, Vec<u32>, u32), SessionError> {
         let path = self.session_path(session_id)?;
         if !path.exists() {
             return Err(SessionError::NotFound {
@@ -546,7 +555,7 @@ impl SessionStore {
             })?;
             events.push(event);
         }
-        Ok((header, events, migrated.applied))
+        Ok((header, events, migrated.applied, raw_version as u32))
     }
 
     /// Loads a session for resume, walking the fork parent chain to rebuild the
@@ -565,6 +574,10 @@ impl SessionStore {
         let mut events: Vec<Event> = Vec::new();
         let mut header = None;
         let mut migrated = Vec::new();
+        // The leaf file's original on-disk version (contract 190): captured
+        // from the FIRST `read_session` — later iterations walk ancestors
+        // whose versions are irrelevant to the leaf's rebuild gate.
+        let mut raw_version = 0;
         let mut current = session_id.to_owned();
         // None means "take all events from the next file"; Some(limit) means the
         // child recorded a fork point this file must inherit up to.
@@ -581,10 +594,11 @@ impl SessionStore {
                     session_id: session_id.to_owned(),
                 });
             }
-            let (h, evs, applied) = self.read_session(&current)?;
+            let (h, evs, applied, raw) = self.read_session(&current)?;
             if header.is_none() {
                 header = Some(h.clone());
                 migrated = applied;
+                raw_version = raw;
             }
             let prefix = match inherited_upto {
                 Some(limit) => evs.into_iter().filter(|e| e.seq <= limit).collect(),
@@ -616,6 +630,7 @@ impl SessionStore {
             header,
             events,
             migrated,
+            raw_version,
         })
     }
 
