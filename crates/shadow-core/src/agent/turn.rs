@@ -728,8 +728,17 @@ impl AgentLoop {
                     // attribution label (the single string source in core);
                     // the wire never mirrors the enum. A sustained break
                     // re-alerts every turn: the baseline walks back to the
-                    // pre-break peak, so an evicted entry stays loud.
-                    if let Some(alert) = self.cache_diagnostics.detect_cache_break() {
+                    // pre-break peak, so an evicted entry stays loud. Only a
+                    // record that PARTICIPATES in detection may raise the
+                    // alert (190 review fix): an excluded row (the first
+                    // turn, or the post-compaction re-warm) never enters the
+                    // steady window, so `detect_cache_break` would re-return
+                    // the previous steady turn's alert and re-fire it
+                    // verbatim under this turn's id.
+                    if !settled.is_first
+                        && !settled.is_post_compact
+                        && let Some(alert) = self.cache_diagnostics.detect_cache_break()
+                    {
                         self.emit_event(
                             events,
                             Event {

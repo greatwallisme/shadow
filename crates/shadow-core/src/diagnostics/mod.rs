@@ -286,9 +286,18 @@ impl CacheDiagnostics {
 /// exclusion flags and prefix fingerprint ride the event — so the rebuilt
 /// window's steady rate and break attribution are bit-identical to the
 /// pre-shutdown one. Only the tail [`CACHE_WINDOW_MAX`] rows are kept,
-/// matching the live window's bound. The caller gates on the session's
-/// on-disk (pre-migration) header version and passes the replayed events of
-/// a v13-or-newer session; older rows default-fill fake flags/zero
+/// matching the live window's bound. A trailing `Compaction` event with no
+/// later `TurnUsage` row reinstates the pending post-compaction exclusion
+/// the shutdown dropped (190 review fix): the wire carries no pending
+/// marker, so it is re-derived with the model of the last usage row before
+/// the boundary — the only fingerprint section [`CacheDiagnostics::record`]
+/// consults when consuming the pending — and the first post-resume turn is
+/// excluded exactly like the live window. One accepted residual: a `/model`
+/// switch between the last pre-compaction turn and the compaction itself
+/// leaves the derived model stale and the exclusion unconsumed
+/// (attribution-only). The caller gates on the session's on-disk
+/// (pre-migration) header version and passes the replayed events of a
+/// v13-or-newer session; older rows default-fill fake flags/zero
 /// fingerprints that would poison attribution, so they never reach this
 /// function.
 #[must_use]
@@ -319,9 +328,29 @@ pub fn restore_cache_diagnostics(events: &[Event]) -> CacheDiagnostics {
     if overflow > 0 {
         records.drain(..overflow);
     }
+    let last_usage_seq = events
+        .iter()
+        .rev()
+        .find_map(|event| matches!(event.kind, EventKind::TurnUsage { .. }).then_some(event.seq));
+    let post_compact_pending = events
+        .iter()
+        .rposition(|event| matches!(event.kind, EventKind::Compaction { .. }))
+        .filter(|&index| last_usage_seq.is_none_or(|seq| events[index].seq > seq))
+        .and_then(|index| {
+            events[..index]
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::TurnUsage { prefix, .. } => Some(PrefixFingerprint {
+                        model: prefix.model.clone(),
+                        ..PrefixFingerprint::default()
+                    }),
+                    _ => None,
+                })
+        });
     CacheDiagnostics {
         records,
-        post_compact_pending: None,
+        post_compact_pending,
     }
 }
 
@@ -880,6 +909,24 @@ mod tests {
         }
     }
 
+    /// Builds a persisted `Compaction` boundary event, the way the session
+    /// replay hands it to the resume assembly (contract 190).
+    fn compaction_event(seq: u64) -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq,
+            ts: fixed_at(i64::try_from(seq).unwrap_or(i64::MAX)),
+            turn_id: format!("turn-{seq}"),
+            kind: shadow_protocol::EventKind::Compaction {
+                reason: "manual".to_owned(),
+                strategy: "session_memory".to_owned(),
+                tokens_before: 50_000,
+                tokens_after: 5_000,
+                summary: Some("summary".to_owned()),
+            },
+            origin: None,
+        }
+    }
+
     #[test]
     fn test_restore_cache_diagnostics_rebuilds_window() {
         // The resume assembly rebuilds the exact window from persisted
@@ -951,6 +998,84 @@ mod tests {
         assert_eq!(
             diagnostics.records().last().expect("tail kept").turn_id,
             format!("turn-{}", total - 1)
+        );
+    }
+
+    #[test]
+    fn test_restore_cache_diagnostics_reinstates_post_compact_pending() {
+        // A trailing Compaction with no later TurnUsage row means the
+        // shutdown dropped a pending exclusion (contract 190 review fix):
+        // the rebuild reinstates it from the boundary's preceding usage row,
+        // so the first post-resume turn is excluded exactly as the live
+        // window would have excluded it — no spurious break alert, no
+        // re-warm row poisoning the steady window.
+        let events = vec![
+            usage_event(1, "turn-1", 0, 50_000, true, false),
+            usage_event(2, "turn-2", 99_000, 1_000, false, false),
+            compaction_event(3),
+        ];
+        let mut diagnostics = restore_cache_diagnostics(&events);
+        let settled = diagnostics.record(TurnUsage {
+            turn_id: "turn-3".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(4),
+            prefix: fingerprint(1, 1, "model", 0),
+        });
+        assert!(
+            settled.is_post_compact,
+            "the reinstated pending excludes the cold re-warm turn"
+        );
+        assert!(
+            diagnostics.detect_cache_break().is_none(),
+            "no spurious alert for the designed-excluded re-warm"
+        );
+        let rate = diagnostics.steady_state_hit_rate().expect("rate computed");
+        assert!(
+            (rate - 99_000.0 / 100_000.0).abs() < 1e-9,
+            "the re-warm row never enters the steady window: {rate}"
+        );
+    }
+
+    #[test]
+    fn test_restore_cache_diagnostics_pending_respects_model_switch() {
+        // The reinstated pending binds the compacted provider's model
+        // (contract 190): a switch before the next turn must not consume
+        // the exclusion — that cold cache is a ModelChanged miss, not a
+        // post-compaction re-warm — and switching BACK still consumes it.
+        let events = vec![
+            usage_event(1, "turn-1", 0, 50_000, true, false),
+            usage_event(2, "turn-2", 99_000, 1_000, false, false),
+            compaction_event(3),
+        ];
+        let mut diagnostics = restore_cache_diagnostics(&events);
+        let switched = diagnostics.record(TurnUsage {
+            turn_id: "turn-3".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(4),
+            prefix: fingerprint(1, 1, "other-model", 0),
+        });
+        assert!(
+            !switched.is_post_compact,
+            "a model switch keeps the exclusion pending"
+        );
+        let back = diagnostics.record(TurnUsage {
+            turn_id: "turn-4".to_owned(),
+            hit_tokens: 0,
+            miss_tokens: 100_000,
+            is_first: false,
+            is_post_compact: false,
+            at: fixed_at(5),
+            prefix: fingerprint(1, 1, "model", 0),
+        });
+        assert!(
+            back.is_post_compact,
+            "switching back to the compacted model consumes the exclusion"
         );
     }
 }

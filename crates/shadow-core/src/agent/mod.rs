@@ -914,7 +914,12 @@ impl AgentLoop {
     /// the prefix fingerprint's `latches` section (contract 190): the
     /// override write changes the hash on every flip, so a post-flip cache
     /// break attributes to `LatchFlipped` instead of misreporting
-    /// `ServerSide`. `/clear` and `/compact` reset the latch as usual.
+    /// `ServerSide`. `/clear` resets the latch with every other session
+    /// flag; `/compact` deliberately RETAINS it — the provider keeps sending
+    /// the tier across compaction, so the fingerprint must keep it too:
+    /// resetting would flip the hash back to the empty set and misattribute
+    /// every later break against the pre-compaction baseline to
+    /// `LatchFlipped`.
     pub fn set_effort(&self, effort: shadow_provider::EffortLevel) {
         self.provider.set_effort(effort);
         self.context_manager
@@ -2854,6 +2859,41 @@ mod tests {
             }
             assert_eq!(alerts, 0, "no alert below the thresholds");
         }
+    }
+
+    #[tokio::test]
+    async fn test_post_compact_turn_no_stale_alert() {
+        // An excluded record never raises the alert (contract 190 review
+        // fix): the post-compaction re-warm turn does not participate in
+        // detection — its row never enters the steady window — so the
+        // previous turn's break alert must not re-fire under its id. Before
+        // the gate, `detect_cache_break` re-returned the same alert payload
+        // and the anchor re-emitted it verbatim with the new turn_id.
+        let (mut loop_, _guard) = usage_loop(&[(2_000, 20), (2_000, 20), (0, 2_000), (0, 2_000)]);
+        let mut alert_counts = Vec::new();
+        for (index, message) in ["one", "two", "three", "four"].into_iter().enumerate() {
+            if index == 3 {
+                loop_.mark_post_compact();
+            }
+            loop_.inject(message).expect("injects");
+            let events = loop_.run_turn().await.expect("turn succeeds");
+            alert_counts.push(
+                events
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::CacheBreakAlert { .. }))
+                    .count(),
+            );
+        }
+        assert_eq!(
+            alert_counts,
+            vec![0, 0, 1, 0],
+            "the break turn alerts once; the excluded re-warm turn stays quiet"
+        );
+        let records = loop_.cache_diagnostics().records();
+        assert!(
+            records[3].is_post_compact,
+            "the exclusion itself still lands on the recorded row"
+        );
     }
 
     #[tokio::test]

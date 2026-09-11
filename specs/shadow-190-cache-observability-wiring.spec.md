@@ -14,18 +14,19 @@ estimate: 3d
 
 ## 已定决策
 
-- 告警载体为新增 `EventKind::CacheBreakAlert { from_hit_rate: f64, to_hit_rate: f64, drop_tokens: u64, cause: String }`：`cause` 只载 `CacheBreakCause::label()` 的字符串单源（core 枚举渲染、protocol 仅载 wire 文本，不镜像枚举防双源）；发射点在 turn.rs 既有 usage 记录锚（`cache_diagnostics.record` + `publish_hit_rate_snapshot` 之后），`detect_cache_break()` 有则发射，持续破缓存逐回合再发（`test_sustained_cache_break_keeps_alerting` 已钉的持续告警语义随迁）；会话词表收录：`min_session_version` 置 13，父事件经 `persists_mid_turn` 默认持久化，**子代理 origin 的告警加入 `persists_mid_turn` 的子代理 matches 列表**（与 SubagentUsage/SubagentCacheGuard 同列——子代理回合共用 turn 机制同样发射告警，不收录则子代理告警 live-only 丢失）；不进 `is_audit_event` 031 审计投影（缓存性能诊断非审计事实，与 TurnUsage 同类别）；resume 历史重放照常展示（由 `test_cache_break_alert_emitted` 验证发射与归因 label）
+- 告警载体为新增 `EventKind::CacheBreakAlert { from_hit_rate: f64, to_hit_rate: f64, drop_tokens: u64, cause: String }`：`cause` 只载 `CacheBreakCause::label()` 的字符串单源（core 枚举渲染、protocol 仅载 wire 文本，不镜像枚举防双源）；发射点在 turn.rs 既有 usage 记录锚（`cache_diagnostics.record` + `publish_hit_rate_snapshot` 之后），`detect_cache_break()` 有则发射，持续破缓存逐回合再发（`test_sustained_cache_break_keeps_alerting` 已钉的持续告警语义随迁）；**仅当刚落窗记录参与检测（非 `is_first` 且非 `is_post_compact`）才发射**——排除行不进稳态窗，`detect_cache_break` 的 curr 停留在上一稳态回合，无门控则同一告警 payload 以新 turn_id 原样重发（评审修复轮根治，由 `test_post_compact_turn_no_stale_alert` 验证）；会话词表收录：`min_session_version` 置 13，父事件经 `persists_mid_turn` 默认持久化，**子代理 origin 的告警加入 `persists_mid_turn` 的子代理 matches 列表**（与 SubagentUsage/SubagentCacheGuard 同列——子代理回合共用 turn 机制同样发射告警，不收录则子代理告警 live-only 丢失）；不进 `is_audit_event` 031 审计投影（缓存性能诊断非审计事实，与 TurnUsage 同类别）；resume 历史重放照常展示（由 `test_cache_break_alert_emitted` 验证发射与归因 label）
 - `/status` 为 host-driven 底部模态面板：interactive.rs:3914 的 `SubmitRoute` 增 `Status` 路由臂，`/status` 解析优先于 dispatcher 派发（`/effort`、`/mcp` 同型先例），渲染镜像 `McpPanel` 形态——`StatusPanel` 结构、独立键位 handler（Esc 关闭）、overlay 绘制、`Model` 专属字段；面板内容 = `AgentLoop::cache_diagnostics().status_text()` 逐行（稳态命中率 + 最近告警归因），无稳态数据显示 n/a 行；dispatcher 的 `Builtin::Status` 就绪回执保留为非 interactive 面 fallback（由 `test_status_pane_shows_hit_rate` 验证）
 - `skip_cache_write` 请求彻底不放 message 级 marker：`plan_breakpoints` 对 skip 请求至多声明 StaticCoreSystem + Tools 两断点，`MessageMarkerPenultimate` 变体与 `marker_section` 的 skip 分支整体删除（布局与放置共享 `marker_section` 单源同步收窄，094 的 <2 消息无 marker 语义自然包含）；根因注释与 spec 027/028 修订钉入：fork one-shot 经 `keep_eligible` 剔除 system 且 `tools: None`，Anthropic 前缀渲染序 tools→system→messages 使其自 0 字节发散，penultimate marker 从未读命中；无 marker 后该请求 1x 全价不缓存，较 1.25x 死写严格更省（由 `test_skip_cache_write_no_message_marker` 验证全 body 无 message 级 `cache_control`）
 - `ChatRequest::skip_cache_write` 文档注释同步修订为「不放 message marker」语义；OpenAI/DeepSeek 适配器零改动（automatic 缓存无 per-request opt-out，claim 2 定夺不修）
-- 门闩追踪型写入：`ContextManager` 新增 `latch_override(key, value)` 覆盖写（与 first-write-wins 的 `latch` 共存同一 values 表与 `values_hash`——锁定型旗标与追踪型旗标同一指纹节），`AgentLoop::set_effort` 转发 provider 的同时写 `effort` 槽；`EffortLevel` 增 `as_str` 单源供槽值与展示共用；效果为 `/effort` 与 shift+tab 的每次翻转改变 fingerprint `latches` 节，破缓存归因 LatchFlipped 而非误报 ServerSide（由 `test_effort_flip_attributes_latch` 验证）；`/clear`、`/compact` 的 `reset_latches` 照常清 effort 门闩，其翻转窗本就在 post-compact 排除内
+- 门闩追踪型写入：`ContextManager` 新增 `latch_override(key, value)` 覆盖写（与 first-write-wins 的 `latch` 共存同一 values 表与 `values_hash`——锁定型旗标与追踪型旗标同一指纹节），`AgentLoop::set_effort` 转发 provider 的同时写 `effort` 槽；`EffortLevel` 增 `as_str` 单源供槽值与展示共用；效果为 `/effort` 与 shift+tab 的每次翻转改变 fingerprint `latches` 节，破缓存归因 LatchFlipped 而非误报 ServerSide（由 `test_effort_flip_attributes_latch` 验证）；`/clear` 清 effort 门闩（fork-at-zero 子会话 + `reset_latches`，门闩表回空集哈希），`/compact` **保留**——provider 档位跨压缩续存（`end_session_compact(false)` 不清门闩），指纹 latches 节须随请求保真：清则哈希翻回空集、此后每次破缓存对压缩前基线误归因 LatchFlipped
 - spec 005 门闩范围措辞原地修订：TTL 资格由 provider 能力模型 `TtlPolicy` 声明（1h TTL 官方已 GA、无 beta 头需求），beta 头无实现载体，门闩生产实例 = effort 追踪旗标 + embedder 锁定旗标；`invariant_guards.rs` 的 `set_latch`「awaiting integration」登记撤下，改记 `latch_override`/`set_effort` 消费链
-- resume 诊断精确重建：`EventKind::TurnUsage` 增 additive 字段（全部 `#[serde(default)]`）`is_first: bool`、`is_post_compact: bool`、`prefix: TurnPrefixFingerprint`（新共享结构：`system_prompt`/`tool_schema`/`latches`/`conversation` u64 + `model` String，shadow-protocol 定义供事件与 core 诊断共用——core 经 `pub use shadow_protocol::TurnPrefixFingerprint as PrefixFingerprint` 单源别名，无双份定义）；发射点 turn.rs 同锚填充（`record()` 返回 settled 记录，事件读返回值——`is_post_compact` 经 record 消费 pending 排除后回填，wire 恒等于内存窗）；core 增 `restore_cache_diagnostics` 单源装配，CLI resume 装配点取重放事件尾部 `CACHE_WINDOW_MAX` 条 TurnUsage 重建窗口——**按会话原始（迁移前）盘上 HEADER 版本门控：仅 v13+ 会话消费其 TurnUsage 行重建**（v12 及更早的行缺字段，default 出的假稳态标志与零指纹会污染窗口与归因，按空窗口重建与现状一致；`SessionStore::resume` 把 header 就地迁移后装入返回值，内存 header 恒读为 CURRENT 版本、不可作门控面——须取迁移前版本：盘上原始 header 或 `loaded.migrated` 步骤表）；v13 会话重建后排除标志与指纹完整，比率与归因均与关机前一致（由 `test_resume_restores_hit_rate` 验证）
+- resume 诊断精确重建：`EventKind::TurnUsage` 增 additive 字段（全部 `#[serde(default)]`）`is_first: bool`、`is_post_compact: bool`、`prefix: TurnPrefixFingerprint`（新共享结构：`system_prompt`/`tool_schema`/`latches`/`conversation` u64 + `model` String，shadow-protocol 定义供事件与 core 诊断共用——core 经 `pub use shadow_protocol::TurnPrefixFingerprint as PrefixFingerprint` 单源别名，无双份定义）；发射点 turn.rs 同锚填充（`record()` 返回 settled 记录，事件读返回值——`is_post_compact` 经 record 消费 pending 排除后回填，wire 恒等于内存窗）；core 增 `restore_cache_diagnostics` 单源装配，CLI resume 装配点取重放事件尾部 `CACHE_WINDOW_MAX` 条 TurnUsage 重建窗口——**按会话原始（迁移前）盘上 HEADER 版本门控：仅 v13+ 会话消费其 TurnUsage 行重建**（v12 及更早的行缺字段，default 出的假稳态标志与零指纹会污染窗口与归因，按空窗口重建与现状一致；`SessionStore::resume` 把 header 就地迁移后装入返回值，内存 header 恒读为 CURRENT 版本、不可作门控面——须取迁移前版本：盘上原始 header 或 `loaded.migrated` 步骤表）；v13 会话重建后排除标志与指纹完整，比率与归因均与关机前一致（由 `test_resume_restores_hit_rate` 验证）；**未消费的后压缩 pending 随窗口一并重建**：尾部 Compaction 事件 seq 新于尾部 TurnUsage 行即派生 `post_compact_pending`，model 取边界前最近 usage 行的 `prefix.model`（wire 唯一可恢复节——`record` 消费 pending 仅按 model 相等判定，哈希节零值不可达），关机前「压缩后未跑回合即退出」形态下首个新回合仍置 `is_post_compact`、稳态窗与告警均不被重warm 污染（由 `test_restore_cache_diagnostics_reinstates_post_compact_pending` 验证）；`/model` 夹在末回合与压缩之间的边缘使派生 model 失真、pending 不被消费（仅归因面偏差，钉为接受残余）；`/clear` 经 fork-at-zero 子会话零事件继承，pre-clear 行天然不进重建面，无需边界处理
 - wire `CURRENT_SESSION_VERSION` 12 步进 13——一次步进同时覆盖两形：新落盘 kind `CacheBreakAlert`（`min_session_version`=13）与 `TurnUsage` 的 additive 字段（v12 行缺键走 `#[serde(default)]` 反序列化，读旧不报错）；shadow-contract migration 增 v12→v13 步进与会话快照回归同步；`TurnCompleted` 的 `TurnUsageReport` 镜像不扩——终端自含载荷无诊断重建职责，避免第二指纹源（由 `test_session_version_v13` 验证版本与迁移）
 - 诊断口径零变化：`steady_state_hit_rate`、`detect_cache_break`、`status_text` 的算法与阈值不动；本合约只接线不改判（claim 1 分母定夺不修的边界由此钉住）
 - [190 修订 2026-09-11 Phase 2 边界扩] marker 根治的机械牵连超出原边界六处，先行收录：penultimate 语义的引入方合约 090/094/096 持有将删除变体与旧测试名的选择器/断言/prose（`test_skip_cache_write_marker_move` 更名 `test_skip_cache_write_no_message_marker`、`test_message_marker_placement` 更名 `test_normal_request_marker_last`、`test_plan_reflects_skip_cache_write_marker_shift` 折入前者删除、`test_skip_marker_absent_on_single_message` 保名改写体），三合约同步修订；compaction/llm.rs 与 compaction/tests.rs 各一处注释描述旧移位机制（行为零改动，仅注释同步）；doc/prd.md §152/§579 两句设计描述同步。`test_skip_marker_absent_on_single_message` 保名是因为 094/100 的选择器绑定仍描述真行为（skip 恒无 message marker 后单消息情形自然包含）
 - [190 修订 2026-09-11 Phase 2 评审修复轮] 评审 3 findings 全 CONFIRMED 全处置：(1) plan/wire 计数源漂移——`message_marker_placed` 原被喂两个总体（`plan_breakpoints` 取输入非 system 计数、`map_messages` 取合并后计数），相邻 plain user 合并压阈值（输入 2 → mapped 1）形态下布局声明了 wire 永不放置的消息级断点（评审探针实证）；根治为 `build_body` 先映射后以 `mapped.len()` 喂布局（`plan_breakpoints` 参数更名 `mapped_messages` 自文档化），并增「声明 ⟺ 放置」debug_assert 一致守卫把同总体从文档承诺升级为构造保证，新增 `test_plan_breakpoints_merged_user_run_no_marker`（094 marker-skip-shape 增场景绑定）；守卫首轮即抓到 181 回归夹具的合成退化形态（`assistant_tool_calls` 空调用 → 空 content 的 wire 非法 body，生产面无此形态——turn.rs/context 重建恒带真实调用），夹具随本轮加固为真实 tool_use，守卫对 wire 合法形状严格成立；(2) `plan_breakpoints` 文档注释为 Phase 2 漏改（仍描述 penultimate 移位），整段改写为根治后语义；(3) 三处 pub 项 doc-link 指向私有谓词触发 `rustdoc::private_intra_doc_links`，去方括号改普通代码体（谓词保持私有）。边界补登记 `crates/shadow-provider/src/anthropic/tests.rs`（Phase 2 已实际改动，原清单漏列）
 - [190 修订 2026-09-11 Phase 3 边界扩] `EffortLevel` 的定义处是 `crates/shadow-provider/src/openai/mod.rs`（:40），原边界清单只列 provider.rs/anthropic 两处——`as_str` 单源必须落在定义处（`AgentLoop::set_effort` 写 `effort` 门闩槽值/日志/展示共用一拼写，覆盖写语义随 `test_effort_reflip_changes_fingerprint` 验证），边界补登记该文件；同文件 `reasoning_effort_verbatim` 的档位拼写表与 `as_str` 逐字相同，改为委托 `as_str` 返回以消双 match 表（行为逐字不变，wire 值不受本合约改动）
+- [190 修订 2026-09-12 Phase 3 评审修复轮] 评审 3 findings 全 CONFIRMED 全处置：(1) resume 重建丢失未消费的后压缩 pending——rustdoc「bit-identical」承诺在「/compact 后未跑回合即退出」形态下破产：重建窗 pending 恒 None，首个新回合的冷重warm 行以 `is_post_compact=false` 落窗，稳态率被拖偏最长 1000 回合且对设计豁免的重warm 发伪告警；根治为 `restore_cache_diagnostics` 尾部派生（决策见上，wire 无 pending 载体，model 为唯一可恢复节）；(2) 告警发射锚对排除行无守卫——post-compact 回合不进稳态窗，`detect_cache_break` 重返回上一稳态回合的同 payload 告警并以新 turn_id 重发（破缓存回合紧接 /compact 即复现），根治为发射门控 `!settled.is_first && !settled.is_post_compact`（`is_first` 形态下 detect 恒 None，门控精确只改排除行语义）；(3) `set_effort` rustdoc 误称「/clear and /compact reset the latch」——/compact 实走 `end_session_compact(false)` 不清门闩且保留才是正确语义（清则指纹对压缩前基线误归因 LatchFlipped），注释与决策句同步修正防维护者按注释把正确代码改错
 
 ## 边界
 
@@ -94,6 +95,13 @@ estimate: 3d
   假设 两回合命中跌幅小于 5 个百分点或绝对跌小于 2000 token
   当 第二回合 usage 记录完成
   那么 事件流不出现 CacheBreakAlert
+
+场景: 后压缩排除回合不重发陈旧告警
+  测试: test_post_compact_turn_no_stale_alert
+  假设 上一回合已发射破缓存告警且本会话已标记 post-compact
+  当 后压缩重warm 回合 usage 记录完成
+  那么 该回合不发射 CacheBreakAlert
+  并且 落窗记录仍置 is_post_compact
 
 场景: TUI 渲染告警行
   测试: test_tui_renders_cache_break_alert
@@ -169,6 +177,19 @@ estimate: 3d
   假设 会话落盘含带新字段的 TurnUsage 事件
   当 resume 装配重放事件
   那么 重建窗口的 steady_state_hit_rate 与关机前逐位一致
+
+场景: 尾部未消费压缩重建 pending 排除
+  测试: test_restore_cache_diagnostics_reinstates_post_compact_pending
+  假设 落盘事件尾部为 Compaction 事件且其后无 TurnUsage 行
+  当 resume 装配重建诊断窗口
+  那么 首个新回合落窗置 is_post_compact
+  并且 稳态命中率与关机前一致且无伪告警发射
+
+场景: 换模型不消费重建的 pending
+  测试: test_restore_cache_diagnostics_pending_respects_model_switch
+  假设 重建的 pending 以压缩前最近 usage 行的 model 派生
+  当 下一回合以另一 model 落窗
+  那么 该回合不置 is_post_compact 且 pending 保留至原 model 回合消费
 
 场景: resume 后归因可用
   测试: test_resume_preserves_attribution
