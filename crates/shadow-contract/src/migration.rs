@@ -137,6 +137,19 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "subagent_usage drops in-kind attribution fields (review fix 187-F23)",
             "header unchanged; subagent_usage events attribute through the origin record only",
         ),
+        // v12 -> v13 (contract 190): cache observability joins the wire —
+        // the new `cache_break_alert` kind (min_session_version 13: a
+        // pre-v13 header file omits the line on downgrade) and three
+        // additive `turn_usage` diagnostic fields (`is_first` /
+        // `is_post_compact` / `prefix` fingerprint). A v12 usage line
+        // without the keys deserializes through the serde defaults, and
+        // the HEADER is untouched, so the step is an identity on the
+        // header.
+        step(
+            13,
+            "cache observability: cache_break_alert kind + turn_usage diagnostic fields (contract 190)",
+            "header unchanged; turn_usage events gain additive diagnostic fields and a new alert kind",
+        ),
     ]
 }
 

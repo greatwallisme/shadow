@@ -7261,6 +7261,7 @@ mod tests {
             prompt_cache_hit_tokens: hit,
             prompt_cache_miss_tokens: miss,
             completion_tokens: completion,
+            ..
         } = usage_events[0]
         else {
             unreachable!("filtered to TurnUsage above");
@@ -7466,9 +7467,11 @@ mod tests {
         // the tool_result image form at v8 / contract 181, the
         // hook_failed record at v9 / contract 184, the
         // hook_context_injected record at v10 / contract 184 revision, the
-        // subagent observability records at v11 / contract 187, and the
-        // usage-kind attribution dedup at v12 / review fix 187-F23).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 12);
+        // subagent observability records at v11 / contract 187, the
+        // usage-kind attribution dedup at v12 / review fix 187-F23, and
+        // the cache observability kind and usage fields at v13 /
+        // contract 190).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 13);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -7638,7 +7641,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 12);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 13);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),
@@ -7647,6 +7650,9 @@ mod tests {
                 prompt_cache_hit_tokens: 1,
                 prompt_cache_miss_tokens: 2,
                 completion_tokens: 3,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         };

@@ -13,7 +13,7 @@ use futures::StreamExt;
 
 use crate::tools::ToolCallRequest;
 use shadow_execpolicy::Decision;
-use shadow_protocol::{Event, EventKind, TurnUsageReport};
+use shadow_protocol::{Event, EventKind, TurnPrefixFingerprint, TurnUsageReport};
 use shadow_provider::{
     ChatMessage, ChatRequest, ProviderChunk, ProviderError, ToolCall, ToolCallFunction,
 };
@@ -676,7 +676,7 @@ impl AgentLoop {
                     // prior usage was ever recorded — a turn that failed before
                     // its usage frame must not exempt a later cold-cache miss
                     // from the steady window (contract 052).
-                    self.cache_diagnostics.record(TurnUsage {
+                    let usage = TurnUsage {
                         turn_id: turn_id.to_owned(),
                         hit_tokens: prompt_cache_hit_tokens,
                         miss_tokens: prompt_cache_miss_tokens,
@@ -684,7 +684,13 @@ impl AgentLoop {
                         is_post_compact: false,
                         at: self.clock.now(),
                         prefix: self.prefix_fingerprint(&schema_bytes),
-                    });
+                    };
+                    // `record` may consume a pending post-compaction
+                    // exclusion and flip `is_post_compact` on this very
+                    // record, so the event reads the flags AFTER the
+                    // record settles — the wire must carry what the
+                    // in-memory window actually holds (contract 190).
+                    self.cache_diagnostics.record(usage.clone());
                     // The new steady-state rate reaches the ticker within
                     // one tick of the usage chunk (2026-09-10 revision of
                     // contract 176): the footer no longer freezes the hit
@@ -693,15 +699,26 @@ impl AgentLoop {
                     // The same numbers ride the event stream (contract 150):
                     // one emission point, shared by the live bus, the JSONL
                     // and the diagnostics record — the footer's token flow
-                    // is provider truth, never a local estimate.
+                    // is provider truth, never a local estimate. The
+                    // contract-190 diagnostic fields mirror the recorded
+                    // usage so a resume rebuilds the exact window.
                     let usage_event = Event {
                         seq: next_seq(events),
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TurnUsage {
-                            prompt_cache_hit_tokens,
-                            prompt_cache_miss_tokens,
+                            prompt_cache_hit_tokens: usage.hit_tokens,
+                            prompt_cache_miss_tokens: usage.miss_tokens,
                             completion_tokens,
+                            is_first: usage.is_first,
+                            is_post_compact: usage.is_post_compact,
+                            prefix: TurnPrefixFingerprint {
+                                system_prompt: usage.prefix.system_prompt,
+                                tool_schema: usage.prefix.tool_schema,
+                                latches: usage.prefix.latches,
+                                conversation: usage.prefix.conversation,
+                                model: usage.prefix.model.clone(),
+                            },
                         },
                         origin: None,
                     };

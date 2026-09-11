@@ -1981,6 +1981,7 @@ impl Model {
                 prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens,
                 completion_tokens,
+                ..
             } => self.apply_turn_usage(
                 prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens,
@@ -2162,6 +2163,22 @@ impl Model {
             } => {
                 self.push_notice(Notice::warn(format!(
                     "hook {hook} failed on {event}: {reason}"
+                )));
+            }
+            // Contract 190: a cache-break alert renders as a warning-level
+            // timeline notice — the attribution label is the single text
+            // the diagnostics source rendered (core owns the cause
+            // vocabulary), the TUI adds the numbers and nothing else.
+            EventKind::CacheBreakAlert {
+                from_hit_rate,
+                to_hit_rate,
+                drop_tokens,
+                cause,
+            } => {
+                let from = Renderer::format_rate_percent(from_hit_rate);
+                let to = Renderer::format_rate_percent(to_hit_rate);
+                self.push_notice(Notice::warn(format!(
+                    "cache break: hit {from} -> {to} (-{drop_tokens} tokens, {cause})"
                 )));
             }
         }
@@ -4228,6 +4245,17 @@ impl Renderer {
         let whole = tenth / 10;
         let frac = tenth % 10;
         Some(format!("{whole}.{frac}%"))
+    }
+
+    /// Single-source fraction-to-percent text for timeline prose (contract
+    /// 190: the cache-break alert line). Basis-point rounding — never a
+    /// truncating multiply, the same precision discipline
+    /// [`Self::format_ctx_percent`] pins for the footer; whole percents
+    /// render bare ("95%"), halves keep the decimal ("99.5%").
+    #[must_use]
+    pub fn format_rate_percent(rate: f64) -> String {
+        let basis_points = (rate * 10_000.0).round().clamp(0.0, 10_000.0);
+        format!("{}%", basis_points / 100.0)
     }
 
     /// Narrow-footer compaction (contract 154): integer band or a sub-1%
@@ -7010,6 +7038,9 @@ mod tests {
                 prompt_cache_hit_tokens: hit,
                 prompt_cache_miss_tokens: miss,
                 completion_tokens: completion,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         }
@@ -9070,6 +9101,9 @@ mod dream_tests {
                 prompt_cache_hit_tokens: 100,
                 prompt_cache_miss_tokens: 20,
                 completion_tokens: 55,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
         );
         child_usage.origin = Some(shadow_protocol::EventOrigin {

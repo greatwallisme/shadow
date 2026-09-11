@@ -1499,6 +1499,7 @@ fn aggregate_usage(events: &[Event]) -> (u64, u64, u64, u32) {
             prompt_cache_hit_tokens,
             prompt_cache_miss_tokens,
             completion_tokens,
+            ..
         } = &event.kind
         {
             hit += prompt_cache_hit_tokens;

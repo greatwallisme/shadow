@@ -257,21 +257,22 @@ fn test_session_version_two_registered_and_v1_loads() {
 
 #[test]
 fn test_session_version_three_registered_and_v2_loads() {
-    // Contracts 141/150/169/155/027-rev/181/184(+revision)/187: the session
-    // surface is at v11 (additive bash_exec, then turn_usage event kinds,
-    // then the permission_request `text` field, then the reasoning_text/
-    // assistant_text whole-block kinds, then the compaction `summary`
-    // field, then the tool_result image reference form, then the
+    // Contracts 141/150/169/155/027-rev/181/184(+revision)/187/190: the
+    // session surface is at v13 (additive bash_exec, then turn_usage event
+    // kinds, then the permission_request `text` field, then the
+    // reasoning_text/assistant_text whole-block kinds, then the compaction
+    // `summary` field, then the tool_result image reference form, then the
     // hook_failed record, then the hook_context_injected record, then the
     // subagent observability origin field and kinds, then the usage-kind
-    // attribution deduplication of review fix 187-F23); a v2 header still
-    // loads and migrates through the identity steps, and the changelog
-    // registers the shipped extensions. Versions are pinned to literals:
-    // these ARE the v2->..->v12 steps.
-    assert_eq!(CURRENT_SESSION_VERSION, 12);
+    // attribution deduplication of review fix 187-F23, then the cache
+    // observability kind and usage fields of contract 190); a v2 header
+    // still loads and migrates through the identity steps, and the
+    // changelog registers the shipped extensions. Versions are pinned to
+    // literals: these ARE the v2->..->v13 steps.
+    assert_eq!(CURRENT_SESSION_VERSION, 13);
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        12
+        13
     );
     let v2 = json!({
         "format": "shadow-session",
@@ -285,26 +286,27 @@ fn test_session_version_three_registered_and_v2_loads() {
     let migrated = migrate_header(&v2).expect("v2 header migrates");
     assert_eq!(
         migrated.applied,
-        vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-        "the v2->..->v12 identity steps apply"
+        vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        "the v2->..->v13 identity steps apply"
     );
-    assert_eq!(migrated.header["version"], 12);
+    assert_eq!(migrated.header["version"], 13);
     assert_eq!(migrated.header["model"], "m", "header content is preserved");
 }
 
 #[test]
 fn test_session_version6_registration_and_roundtrip() {
-    // Contracts 155 + 027-rev + 181 + 184(+revision): v6 registers the two
-    // whole-block kinds, v7 the compaction `summary` field, v8 the
+    // Contracts 155 + 027-rev + 181 + 184(+revision) + 190: v6 registers
+    // the two whole-block kinds, v7 the compaction `summary` field, v8 the
     // tool_result image reference form, v9 the hook_failed record and v10
     // the hook_context_injected record, the v11 subagent-observability
-    // step (origin field + usage/cache-guard kinds) and the v12 usage-kind
-    // attribution-dedup step (review fix 187-F23) in BOTH the migration
-    // registry and the versioning changelog (pinned to literals — these ARE
-    // the v5->v6 ... v10->v11 and v11->v12 steps); the kinds roundtrip through
-    // serde snake_case tagging; a synthetic v13 header is refused with
-    // VersionTooNew (protection, not silent skip).
-    assert_eq!(CURRENT_SESSION_VERSION, 12);
+    // step (origin field + usage/cache-guard kinds), the v12 usage-kind
+    // attribution-dedup step (review fix 187-F23) and the v13 cache
+    // observability step (cache_break_alert kind + turn_usage diagnostic
+    // fields) in BOTH the migration registry and the versioning changelog
+    // (pinned to literals — these ARE the v5->v6 ... v12->v13 steps); the
+    // kinds roundtrip through serde snake_case tagging; a synthetic v14
+    // header is refused with VersionTooNew (protection, not silent skip).
+    assert_eq!(CURRENT_SESSION_VERSION, 13);
     let migrations = shadow_contract::migration::session_migrations();
     assert!(
         migrations.iter().any(|step| step.change.version == 6),
@@ -334,10 +336,14 @@ fn test_session_version6_registration_and_roundtrip() {
         migrations.iter().any(|step| step.change.version == 12),
         "migration registry carries the v12 usage-attribution-dedup step"
     );
+    assert!(
+        migrations.iter().any(|step| step.change.version == 13),
+        "migration registry carries the v13 cache-observability step"
+    );
     assert_eq!(
         shadow_contract::shipped_changelog().latest_version(Surface::Session),
-        12,
-        "changelog latest session version is the literal 12"
+        13,
+        "changelog latest session version is the literal 13"
     );
     for kind in [
         shadow_protocol::EventKind::ReasoningText {
@@ -362,23 +368,23 @@ fn test_session_version6_registration_and_roundtrip() {
             serde_json::from_str(&json).expect("roundtrip deserializes");
         assert_eq!(back.kind, kind);
     }
-    let v13 = json!({
+    let v14 = json!({
         "format": "shadow-session",
-        "version": 13,
+        "version": 14,
         "session_id": "s",
         "created_at": "2026-01-01T00:00:00Z",
         "parent_id": null,
         "model": "m"
     })
     .to_string();
-    let refused = migrate_header(&v13)
-        .expect_err("v13 must be refused with UnknownVersion, not silently loaded");
+    let refused = migrate_header(&v14)
+        .expect_err("v14 must be refused with UnknownVersion, not silently loaded");
     assert!(
         matches!(
             &refused,
             shadow_contract::migration::MigrationError::UnknownVersion {
-                found: 13,
-                current: 12
+                found: 14,
+                current: 13
             }
         ),
         "wrong refusal shape: {refused:?}"
@@ -386,13 +392,41 @@ fn test_session_version6_registration_and_roundtrip() {
 }
 
 #[test]
+fn test_session_version_v13() {
+    // Contract 190: the wire steps to v13 — the migration chain carries
+    // the v12->v13 step (the cache_break_alert kind plus the turn_usage
+    // diagnostic fields) and a v12 header migrates applying exactly that
+    // step. The fresh-session disk face (a new file's header carrying 13)
+    // is pinned by the record-sample asset guard in shadow-cli, which
+    // asserts the written header equals this same constant.
+    assert_eq!(CURRENT_SESSION_VERSION, 13);
+    let migrations = shadow_contract::migration::session_migrations();
+    assert!(
+        migrations.iter().any(|step| step.change.version == 13),
+        "migration chain contains the v12->v13 step"
+    );
+    let v12 = json!({
+        "format": "shadow-session",
+        "version": 12,
+        "session_id": "s",
+        "created_at": "2026-01-01T00:00:00Z",
+        "parent_id": null,
+        "model": "m"
+    })
+    .to_string();
+    let migrated = migrate_header(&v12).expect("v12 header migrates");
+    assert_eq!(migrated.applied, vec![13], "exactly the v13 step applies");
+    assert_eq!(migrated.header["version"], 13);
+}
+
+#[test]
 fn test_v7_session_migrates_to_v8_untouched() {
-    // Contract 181 + 184 + 187: a v7 session file (no image fields, no hook
-    // records, no subagent records) migrates to the current version through
-    // the registered identity steps — every event preserved verbatim, the
-    // additive forms deserializing cleanly when absent (the additive
-    // default).
-    assert_eq!(CURRENT_SESSION_VERSION, 12);
+    // Contract 181 + 184 + 187 + 190: a v7 session file (no image fields,
+    // no hook records, no subagent records) migrates to the current
+    // version through the registered identity steps — every event
+    // preserved verbatim, the additive forms deserializing cleanly when
+    // absent (the additive default).
+    assert_eq!(CURRENT_SESSION_VERSION, 13);
     let v7_header = json!({
         "format": "shadow-session",
         "version": 7,
@@ -409,7 +443,7 @@ fn test_v7_session_migrates_to_v8_untouched() {
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
     assert_eq!(
-        header["version"], 12,
+        header["version"], 13,
         "header bumped to the current version"
     );
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
@@ -445,7 +479,7 @@ fn test_v10_session_reads_unchanged() {
     assert_eq!(migrated.len(), 2, "header + event, nothing dropped");
     let header: serde_json::Value =
         serde_json::from_str(&migrated[0]).expect("migrated header parses");
-    assert_eq!(header["version"], 12, "header rides to the current version");
+    assert_eq!(header["version"], 13, "header rides to the current version");
     assert_eq!(migrated[1], event_line, "event line preserved verbatim");
     // The zero-migration read face: the line parses with origin absent.
     let event: shadow_protocol::Event = serde_json::from_str(event_line).expect("event reads");

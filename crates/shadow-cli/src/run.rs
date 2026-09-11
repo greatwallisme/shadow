@@ -7798,10 +7798,12 @@ mod tests {
         let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
         let id = store.create("deepseek-v4-flash").expect("creates");
         // Downgrade the header to v5 in place: the pre-v6 resume case.
-        // (The literal tracks CURRENT_SESSION_VERSION — currently v12.)
+        // (The searched literal derives from CURRENT_SESSION_VERSION so the
+        // surgery survives every future version bump.)
         let session_path = store.sessions_dir().join(format!("{id}.jsonl"));
         let raw = std::fs::read_to_string(&session_path).expect("session reads");
-        let downgraded = raw.replacen("\"version\":12", "\"version\":5", 1);
+        let current = format!("\"version\":{}", shadow_protocol::CURRENT_SESSION_VERSION);
+        let downgraded = raw.replacen(&current, "\"version\":5", 1);
         assert_ne!(
             downgraded, raw,
             "header version literal found and downgraded"
@@ -7967,6 +7969,9 @@ mod tests {
                     prompt_cache_hit_tokens: 7,
                     prompt_cache_miss_tokens: 3,
                     completion_tokens: 5,
+                    is_first: false,
+                    is_post_compact: false,
+                    prefix: shadow_protocol::TurnPrefixFingerprint::default(),
                 },
             ),
             event(

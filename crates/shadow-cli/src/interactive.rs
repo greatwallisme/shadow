@@ -6649,6 +6649,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         });
@@ -6668,6 +6671,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         };
@@ -6737,6 +6743,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         });
@@ -6764,6 +6773,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         };
@@ -6827,6 +6839,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         });
@@ -6938,6 +6953,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         });
@@ -6983,6 +7001,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         });
@@ -7447,6 +7468,9 @@ mod tests {
                 prompt_cache_hit_tokens: 700,
                 prompt_cache_miss_tokens: 300,
                 completion_tokens: 120,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         };

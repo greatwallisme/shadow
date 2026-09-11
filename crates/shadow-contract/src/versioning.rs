@@ -334,6 +334,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: usage kind attribution deduplicated — v11 usage lines read with origin fallback",
     )
     .expect("shipped session v12 migration registers");
+    // Contract 190: cache observability — the `cache_break_alert` kind
+    // (min_session_version 13, omitted on pre-v13 downgrade writes) and
+    // three additive `turn_usage` diagnostic fields deserialized through
+    // the serde defaults on v12 lines. Additive on EVENT lines only,
+    // header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 13,
+            surface: Surface::Session,
+            description:
+                "cache observability: cache_break_alert kind + turn_usage diagnostic fields (contract 190)"
+                    .to_owned(),
+        },
+        "session: additive alert kind and usage fields only — header identity, no data migration",
+    )
+    .expect("shipped session v13 migration registers");
     log
 }
 

@@ -223,11 +223,31 @@ pub enum EventKind {
     /// (contract 150): prompt-side cache hit/miss plus the completion
     /// (output) count. Emitted at the same point the cache-diagnostics
     /// record is written, so the footer's token flow is provider truth —
-    /// never a local estimate.
+    /// never a local estimate. The three additive diagnostic fields
+    /// (contract 190) mirror the in-memory diagnostics record so a resume
+    /// can rebuild the cache window exactly instead of from zero.
     TurnUsage {
         prompt_cache_hit_tokens: u64,
         prompt_cache_miss_tokens: u64,
         completion_tokens: u64,
+        /// Whether this was the session's first request (excluded from the
+        /// steady window). Additive (contract 190): a v12 line without the
+        /// key deserializes `false`.
+        #[serde(default)]
+        is_first: bool,
+        /// Whether this was the first request after a compaction (excluded
+        /// from the steady window). Additive (contract 190): a v12 line
+        /// without the key deserializes `false`.
+        #[serde(default)]
+        is_post_compact: bool,
+        /// The prefix fingerprint this turn's request was built from, for
+        /// resume-side window rebuild and break attribution (contract 190).
+        /// Additive: a v12 line without the key deserializes the zero
+        /// fingerprint — resume only consumes rows from v13+ sessions
+        /// (header-gated), so a defaulted row never pollutes the rebuilt
+        /// window or its attribution.
+        #[serde(default)]
+        prefix: TurnPrefixFingerprint,
     },
     /// A provider / tool / hook error surfaced into the stream.
     Error { kind: String, message: String },
@@ -380,6 +400,28 @@ pub enum EventKind {
         /// The fingerprint this spawn composed.
         current: u64,
     },
+    /// The cache-diagnostics window detected a cache break (contract 190):
+    /// one turn's hit rate fell far enough below the session's steady-state
+    /// baseline that the harness attributes a cause. Emitted right after the
+    /// turn's usage record and hit-rate snapshot; a sustained break alerts
+    /// again every turn, not just once. The wire carries only the
+    /// attribution label text (rendered by the diagnostics single source in
+    /// core) — never a mirrored enum, so the two faces cannot drift. Not an
+    /// audit event: cache performance diagnostics sit outside the audit
+    /// projection, the same category as [`EventKind::TurnUsage`].
+    CacheBreakAlert {
+        /// The steady-state baseline hit rate the window held before the
+        /// break, in the `[0.0, 1.0]` fraction domain the footer renders.
+        from_hit_rate: f64,
+        /// This turn's hit rate after the drop.
+        to_hit_rate: f64,
+        /// The absolute prompt-token drop between baseline and this turn.
+        drop_tokens: u64,
+        /// The attribution label (`system-prompt changed`, `latch flipped`,
+        /// …) — the rendered text of the diagnostics cause, single-sourced
+        /// in core.
+        cause: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -393,6 +435,27 @@ pub struct TurnUsageReport {
     pub prompt_cache_miss_tokens: u64,
     /// Completion (output) token count.
     pub completion_tokens: u64,
+}
+
+/// The prefix fingerprint of one turn's request (contract 190): the four
+/// FNV-1a section hashes plus the model name — the wire mirror of core's
+/// diagnostics fingerprint, shared by the [`EventKind::TurnUsage`] event
+/// and the in-memory diagnostics window so a resume rebuild consumes the
+/// exact recorded shape. A v12 session line without the `prefix` key
+/// deserializes the zero form; the header-version gate keeps that default
+/// out of any rebuilt window.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TurnPrefixFingerprint {
+    /// Hash of the frozen system prompt bytes.
+    pub system_prompt: u64,
+    /// Hash of the serialized tool schema.
+    pub tool_schema: u64,
+    /// Hash of the latched session-variable flags.
+    pub latches: u64,
+    /// Hash of the conversation tail.
+    pub conversation: u64,
+    /// The provider model name the request targeted.
+    pub model: String,
 }
 
 impl EventKind {
@@ -431,6 +494,7 @@ impl EventKind {
             Self::HookContextInjected { .. } => "hook_context_injected",
             Self::SubagentUsage { .. } => "subagent_usage",
             Self::SubagentCacheGuard { .. } => "subagent_cache_guard",
+            Self::CacheBreakAlert { .. } => "cache_break_alert",
         }
     }
 
@@ -512,6 +576,13 @@ impl EventKind {
             // fields (origin carries them), so its shape is v12.
             Self::SubagentUsage { .. } => 12,
             Self::SubagentCacheGuard { .. } => 11,
+            // A cache-break alert is v13 vocabulary (contract 190): the
+            // kind appears only when the diagnostics window fired an
+            // attribution. Writing into a pre-v13 header file OMITS the
+            // line (the established downgrade discipline — a bounded
+            // observability loss) instead of emitting a shape an older
+            // reader would reject.
+            Self::CacheBreakAlert { .. } => 13,
             _ => 1,
         }
     }
@@ -661,6 +732,11 @@ impl EventKind {
                     | Self::SubagentStop { .. }
                     | Self::SubagentUsage { .. }
                     | Self::SubagentCacheGuard { .. }
+                    // A subagent turn shares the turn machinery, so its
+                    // rounds can fire cache-break alerts too (contract
+                    // 190): without this arm a subagent-origin alert is
+                    // live-only and silently lost on replay.
+                    | Self::CacheBreakAlert { .. }
                     | Self::Error { .. }
             )
     }
@@ -1405,11 +1481,23 @@ mod tests {
     #[test]
     fn test_consolidate_preserves_turn_usage_line() {
         // The provider-truth usage row rides the projection untouched —
-        // one line, same three counts (contracts 150/155).
+        // one line, same three counts (contracts 150/155), and the
+        // contract-190 diagnostic fields (exclusion flags + prefix
+        // fingerprint) ride it verbatim too: the persistence projection
+        // must never strip what resume-side rebuild consumes.
         let usage = EventKind::TurnUsage {
             prompt_cache_hit_tokens: 7,
             prompt_cache_miss_tokens: 3,
             completion_tokens: 5,
+            is_first: true,
+            is_post_compact: false,
+            prefix: TurnPrefixFingerprint {
+                system_prompt: 11,
+                tool_schema: 22,
+                latches: 33,
+                conversation: 44,
+                model: "deepseek-v4-flash".to_owned(),
+            },
         };
         let batch = [
             event(
@@ -1549,6 +1637,9 @@ mod tests {
                     prompt_cache_hit_tokens: 1,
                     prompt_cache_miss_tokens: 2,
                     completion_tokens: 3,
+                    is_first: false,
+                    is_post_compact: false,
+                    prefix: TurnPrefixFingerprint::default(),
                 },
             ),
         ];
@@ -1612,6 +1703,9 @@ mod tests {
                     prompt_cache_hit_tokens: 1,
                     prompt_cache_miss_tokens: 2,
                     completion_tokens: 3,
+                    is_first: false,
+                    is_post_compact: false,
+                    prefix: TurnPrefixFingerprint::default(),
                 },
             ),
         ];
@@ -1710,12 +1804,14 @@ mod tests {
         // v6 pinned the constant at the time; contract 181 moves it to 8
         // (image tool results), contract 184 to 9 (the hook_failed record)
         // and to 10 (the hook additional-context record), contract 187 to
-        // 11 (subagent observability) and review fix 187-F23 to 12 (the
-        // usage kind loses its duplicate attribution fields). Whole-block
-        // kinds roundtrip through serde snake_case tagging. The migration
-        // registry lives in shadow-contract (checked there — protocol has
-        // no internal dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 12);
+        // 11 (subagent observability), review fix 187-F23 to 12 (the
+        // usage kind loses its duplicate attribution fields) and contract
+        // 190 to 13 (cache observability: the cache_break_alert kind and
+        // the turn_usage diagnostic fields). Whole-block kinds roundtrip
+        // through serde snake_case tagging. The migration registry lives
+        // in shadow-contract (checked there — protocol has no internal
+        // dependencies).
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 13);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1956,6 +2052,17 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: TurnPrefixFingerprint::default(),
+            },
+            // Contract 190: a parent-turn cache-break alert persists —
+            // the resume replay must show the alert history.
+            EventKind::CacheBreakAlert {
+                from_hit_rate: 0.9,
+                to_hit_rate: 0.1,
+                drop_tokens: 4000,
+                cause: "model changed".to_owned(),
             },
             EventKind::TurnCompleted {
                 usage: None,
@@ -2002,6 +2109,15 @@ mod tests {
                 agent_name: "worker".to_owned(),
                 previous: 0,
                 current: 1,
+            },
+            // Contract 190: a subagent round shares the turn machinery,
+            // so its cache-break alert persists like the usage rollup —
+            // live-only would silently lose the child's break history.
+            EventKind::CacheBreakAlert {
+                from_hit_rate: 0.8,
+                to_hit_rate: 0.2,
+                drop_tokens: 2500,
+                cause: "latch flipped".to_owned(),
             },
             EventKind::Error {
                 kind: "provider".to_owned(),
@@ -2050,6 +2166,9 @@ mod tests {
                 prompt_cache_hit_tokens: 0,
                 prompt_cache_miss_tokens: 0,
                 completion_tokens: 0,
+                is_first: false,
+                is_post_compact: false,
+                prefix: TurnPrefixFingerprint::default(),
             },
         ];
         for kind in &live_only_child_kinds {
@@ -2059,6 +2178,102 @@ mod tests {
                 kind.type_name()
             );
         }
+    }
+
+    #[test]
+    fn test_turn_usage_additive_fields_roundtrip_and_v12_default() {
+        // Contract 190: the three diagnostic fields serialize on every v13
+        // line, and a v12-shaped line (none of the new keys) deserializes
+        // through the serde defaults — reading old files never errors. The
+        // defaulted zero fingerprint is kept out of rebuilt windows by the
+        // session-header gate, never by the parse.
+        let kind = EventKind::TurnUsage {
+            prompt_cache_hit_tokens: 9,
+            prompt_cache_miss_tokens: 1,
+            completion_tokens: 4,
+            is_first: false,
+            is_post_compact: true,
+            prefix: TurnPrefixFingerprint {
+                system_prompt: 1,
+                tool_schema: 2,
+                latches: 3,
+                conversation: 4,
+                model: "deepseek-v4-flash".to_owned(),
+            },
+        };
+        let line = serde_json::to_string(&event(1, kind.clone())).expect("serializes");
+        assert!(
+            line.contains(r#""is_first":false"#)
+                && line.contains(r#""is_post_compact":true"#)
+                && line.contains(r#""prefix":"#),
+            "the additive fields ride the JSON: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back.kind, kind);
+        // The v12 shape: same counts, none of the new keys.
+        let v12_line = r#"{"seq":2,"ts":"2026-08-14T00:00:00Z","turn_id":"turn-1","kind":{"type":"turn_usage","prompt_cache_hit_tokens":9,"prompt_cache_miss_tokens":1,"completion_tokens":4}}"#;
+        let old: Event = serde_json::from_str(v12_line).expect("v12 line deserializes");
+        let EventKind::TurnUsage {
+            is_first,
+            is_post_compact,
+            prefix,
+            ..
+        } = old.kind
+        else {
+            unreachable!("parsed as turn_usage above")
+        };
+        assert!(!(is_first || is_post_compact), "v12 flags default false");
+        assert_eq!(
+            prefix,
+            TurnPrefixFingerprint::default(),
+            "v12 prefix defaults to the zero fingerprint"
+        );
+    }
+
+    #[test]
+    fn test_cache_break_alert_wire_shape_and_vocabulary_gates() {
+        // Contract 190: the alert kind's full wire contract — the
+        // discriminator, the field roundtrip, the v13 vocabulary gate,
+        // persistence for BOTH the parent and a subagent origin, and
+        // exclusion from the audit projection (the TurnUsage category,
+        // not the audit face).
+        let kind = EventKind::CacheBreakAlert {
+            from_hit_rate: 0.95,
+            to_hit_rate: 0.05,
+            drop_tokens: 4200,
+            cause: "system-prompt changed".to_owned(),
+        };
+        assert_eq!(kind.type_name(), "cache_break_alert");
+        assert_eq!(kind.min_session_version(), 13);
+        assert!(
+            !kind.is_audit_event(),
+            "cache diagnostics are not audit facts"
+        );
+        assert!(kind.persists_mid_turn(None), "a parent alert persists");
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        assert!(
+            kind.persists_mid_turn(Some(&origin)),
+            "a subagent alert persists"
+        );
+        let line = serde_json::to_string(&event(1, kind.clone())).expect("serializes");
+        assert!(
+            line.contains(r#""type":"cache_break_alert""#)
+                && line.contains(r#""cause":"system-prompt changed""#),
+            "the wire carries the label text: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back.kind, kind);
+        // The omission gate: an alert aimed at a pre-v13 header file is
+        // dropped by the persistence projection (the established
+        // downgrade discipline), while a v13 header keeps it.
+        let projected = consolidate_deltas_for_version(&[event(1, kind.clone())], 12);
+        assert!(projected.is_empty(), "v12 header omits the v13 kind");
+        let projected = consolidate_deltas_for_version(&[event(1, kind)], 13);
+        assert_eq!(projected.len(), 1, "v13 header keeps the kind");
     }
 
     #[test]

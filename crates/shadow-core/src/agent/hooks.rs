@@ -217,7 +217,11 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // bookkeeping, not lifecycle boundaries: the subagent_start /
         // subagent_stop faces already cover the delegation lifecycle.
         | EventKind::SubagentUsage { .. }
-        | EventKind::SubagentCacheGuard { .. } => None,
+        | EventKind::SubagentCacheGuard { .. }
+        // A cache-break alert (contract 190) is diagnostics bookkeeping —
+        // the turn_usage frame it rides has no hook face either, so the
+        // alert it conditions on cannot be one.
+        | EventKind::CacheBreakAlert { .. } => None,
     }
 }
 

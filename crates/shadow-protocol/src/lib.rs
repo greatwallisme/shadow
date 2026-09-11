@@ -20,8 +20,9 @@ pub mod redact;
 pub mod session;
 
 pub use event::{
-    Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER, ToolResultRef, TurnUsageReport,
-    UserImagePart, consolidate_deltas, consolidate_deltas_for_version,
+    Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER, ToolResultRef,
+    TurnPrefixFingerprint, TurnUsageReport, UserImagePart, consolidate_deltas,
+    consolidate_deltas_for_version,
 };
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
@@ -86,7 +87,18 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// reads a v11 file's usage lines verbatim: the removed keys deserialize
 /// as ignored unknown fields, and attribution falls back to the `origin`
 /// every usage line has carried since v11.
-pub const CURRENT_SESSION_VERSION: u32 = 12;
+///
+/// v13 (contract 190): cache observability lands on the wire in two
+/// additive shapes — the new `cache_break_alert` kind (min_session_version
+/// 13: writing into a pre-v13 header file omits the line, the established
+/// downgrade discipline) and three additive `turn_usage` fields
+/// (`is_first` / `is_post_compact` / `prefix` fingerprint). A v12 usage
+/// line without the keys deserializes through `#[serde(default)]`, so
+/// every v1..=12 file reads unchanged; resume-side diagnostics rebuild is
+/// gated on the session HEADER version (v13+ only) precisely so a
+/// defaulted zero fingerprint from an older row never pollutes the
+/// rebuilt window.
+pub const CURRENT_SESSION_VERSION: u32 = 13;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///

@@ -1544,6 +1544,9 @@ mod tests {
                 prompt_cache_hit_tokens: 1,
                 prompt_cache_miss_tokens: 1,
                 completion_tokens: 1,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             },
             origin: None,
         };
@@ -2494,6 +2497,9 @@ mod tests {
                 prompt_cache_hit_tokens: 1,
                 prompt_cache_miss_tokens: 2,
                 completion_tokens: 3,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
             }),
             child(EventKind::SubagentUsage {
                 prompt_cache_hit_tokens: 1,
