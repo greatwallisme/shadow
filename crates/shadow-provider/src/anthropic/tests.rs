@@ -433,6 +433,63 @@ fn test_plan_breakpoints_few_messages_no_marker() {
 }
 
 #[test]
+fn test_plan_breakpoints_merged_user_run_no_marker() {
+    // Contract 094 (190 review-fix round): two ADJACENT plain user messages
+    // (the live prompt plus a tail reminder, contract 172) merge into ONE
+    // wire message — the mapped count drops below the two-message
+    // threshold, so the wire places no marker AND the declared layout must
+    // not declare one either. `build_body` feeds `plan_breakpoints` the
+    // post-merge count, keeping the declaration and the placement over the
+    // same population (the raw input count here is 2 — an input-count feed
+    // would declare a phantom marker).
+    let provider = provider();
+    let options = CacheControlOptions::default();
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "live prompt"),
+        ChatMessage::text("user", "tail reminder"),
+    ]);
+    let body = provider.build_body(&req, options, provider.effort());
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        1,
+        "adjacent plain users merge into one wire message: {messages:?}"
+    );
+    for block in messages[0]["content"].as_array().expect("blocks") {
+        assert!(
+            block.get("cache_control").is_none(),
+            "the merged single message is the volatile tail: {messages:?}"
+        );
+    }
+    let layout = provider.plan_breakpoints(messages.len(), options);
+    assert!(
+        !layout
+            .breakpoints
+            .iter()
+            .any(|section| section.section == super::SectionKind::MessageMarker),
+        "layout must not declare a marker the wire does not place: {:?}",
+        layout.breakpoints
+    );
+    // Positive control: an assistant reply between the users keeps the run
+    // apart — three mapped messages place AND declare the marker.
+    let req = request(vec![
+        ChatMessage::text("system", "You are shadow.\ncore"),
+        ChatMessage::text("user", "live prompt"),
+        ChatMessage::text("assistant", "reply"),
+        ChatMessage::text("user", "follow-up"),
+    ]);
+    let body = provider.build_body(&req, options, provider.effort());
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 3);
+    let layout = provider.plan_breakpoints(messages.len(), options);
+    assert_eq!(
+        layout.breakpoints.last().map(|section| section.section),
+        Some(super::SectionKind::MessageMarker)
+    );
+}
+
+#[test]
 fn test_warmup_config_consistency() {
     let provider = provider();
     // Latching the same configuration twice is accepted.
@@ -2473,7 +2530,23 @@ fn test_anthropic_plain_text_session_bytes_unchanged() {
         ChatMessage::text("system", "You are shadow.\nCore instructions here."),
         ChatMessage::text("user", "hello"),
         ChatMessage::tool_result("call-1", "file body"),
-        ChatMessage::assistant_tool_calls(None, Vec::new()),
+        // A tool announcement with ZERO calls maps to an assistant message
+        // with an empty content array — a wire-illegal shape the Messages
+        // API rejects and production never emits (turn.rs / context
+        // reconstruction always carry the real calls). The 094/190
+        // declared-vs-placed guard surfaced this synthetic degenerate shape;
+        // the fixture now carries the real call (190 review-fix round).
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![crate::provider::ToolCall {
+                id: "call-1".to_owned(),
+                r#type: "function".to_owned(),
+                function: crate::provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ),
     ]);
     let body = provider.build_body(&plain, CacheControlOptions::default(), provider.effort());
     let serialized = serde_json::to_string(&body).expect("serializes");

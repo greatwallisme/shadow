@@ -66,7 +66,11 @@ penultimate 语义静默退化为末条放置。本合约把「官方 wire 清�
   skip 请求**彻底不放** message-level marker（190 根治：fork one-shot 前缀自
   0 字节发散，原 penultimate 移位从未读命中、纯付 1.25x 死写）；非 skip 且
   非 system 消息少于两条时同样不放（唯一消息即易变尾部，放置等于把整个尾部
-  写进缓存——反污染语义的反面）。
+  写进缓存——反污染语义的反面）。[094 修订 2026-09-11 随 190 评审修复轮]
+  谓词两侧须喂**同一总体**：`build_body` 先 `map_messages` 后以合并后计数
+  （`mapped.len()`）喂 `plan_breakpoints`——原输入计数喂入在相邻 plain user
+  合并压阈值（输入 2 → mapped 1）形态下声明了 wire 永不放置的幻影断点；
+  「声明 ⟺ 放置」另配 debug_assert 一致守卫。
 - 零回归纪律：090/091/028/052 既有场景原样通过——
   `test_static_core_cache_control`、`test_skip_cache_write_no_message_marker`、
   `test_warmup_config_consistency`、`test_warmup_failure_fallback`、
@@ -212,3 +216,12 @@ penultimate 语义静默退化为末条放置。本合约把「官方 wire 清�
   假设 090 建立的多消息 skip 基线
   当 skip_cache_write = true 构造 body
   那么 messages 数组所有块均无 cache_control 且布局至多声明静态核心与工具两断点（190：不再移位，彻底不放）
+
+场景: 合并用户 run 压阈值布局不声明（190 评审修复轮）
+  测试:
+    过滤: test_plan_breakpoints_merged_user_run_no_marker
+    层级: 单元
+  假设 system + 两条相邻 plain user 消息（实况提示 + 尾部提醒，172 合并形态）的非 skip 请求
+  当 build_body 构造请求
+  那么 合并后的单条 user 消息内容块均无 cache_control
+  并且 以合并后计数声明的布局不含消息级断点（布局声明与 wire 放置同一总体，无幻影断点）

@@ -24,6 +24,7 @@ estimate: 3d
 - wire `CURRENT_SESSION_VERSION` 12 步进 13——一次步进同时覆盖两形：新落盘 kind `CacheBreakAlert`（`min_session_version`=13）与 `TurnUsage` 的 additive 字段（v12 行缺键走 `#[serde(default)]` 反序列化，读旧不报错）；shadow-contract migration 增 v12→v13 步进与会话快照回归同步；`TurnCompleted` 的 `TurnUsageReport` 镜像不扩——终端自含载荷无诊断重建职责，避免第二指纹源（由 `test_session_version_v13` 验证版本与迁移）
 - 诊断口径零变化：`steady_state_hit_rate`、`detect_cache_break`、`status_text` 的算法与阈值不动；本合约只接线不改判（claim 1 分母定夺不修的边界由此钉住）
 - [190 修订 2026-09-11 Phase 2 边界扩] marker 根治的机械牵连超出原边界六处，先行收录：penultimate 语义的引入方合约 090/094/096 持有将删除变体与旧测试名的选择器/断言/prose（`test_skip_cache_write_marker_move` 更名 `test_skip_cache_write_no_message_marker`、`test_message_marker_placement` 更名 `test_normal_request_marker_last`、`test_plan_reflects_skip_cache_write_marker_shift` 折入前者删除、`test_skip_marker_absent_on_single_message` 保名改写体），三合约同步修订；compaction/llm.rs 与 compaction/tests.rs 各一处注释描述旧移位机制（行为零改动，仅注释同步）；doc/prd.md §152/§579 两句设计描述同步。`test_skip_marker_absent_on_single_message` 保名是因为 094/100 的选择器绑定仍描述真行为（skip 恒无 message marker 后单消息情形自然包含）
+- [190 修订 2026-09-11 Phase 2 评审修复轮] 评审 3 findings 全 CONFIRMED 全处置：(1) plan/wire 计数源漂移——`message_marker_placed` 原被喂两个总体（`plan_breakpoints` 取输入非 system 计数、`map_messages` 取合并后计数），相邻 plain user 合并压阈值（输入 2 → mapped 1）形态下布局声明了 wire 永不放置的消息级断点（评审探针实证）；根治为 `build_body` 先映射后以 `mapped.len()` 喂布局（`plan_breakpoints` 参数更名 `mapped_messages` 自文档化），并增「声明 ⟺ 放置」debug_assert 一致守卫把同总体从文档承诺升级为构造保证，新增 `test_plan_breakpoints_merged_user_run_no_marker`（094 marker-skip-shape 增场景绑定）；守卫首轮即抓到 181 回归夹具的合成退化形态（`assistant_tool_calls` 空调用 → 空 content 的 wire 非法 body，生产面无此形态——turn.rs/context 重建恒带真实调用），夹具随本轮加固为真实 tool_use，守卫对 wire 合法形状严格成立；(2) `plan_breakpoints` 文档注释为 Phase 2 漏改（仍描述 penultimate 移位），整段改写为根治后语义；(3) 三处 pub 项 doc-link 指向私有谓词触发 `rustdoc::private_intra_doc_links`，去方括号改普通代码体（谓词保持私有）。边界补登记 `crates/shadow-provider/src/anthropic/tests.rs`（Phase 2 已实际改动，原清单漏列）
 
 ## 边界
 
@@ -35,6 +36,7 @@ estimate: 3d
 - crates/shadow-core/src/agent/**
 - crates/shadow-core/src/subagent/mod.rs
 - crates/shadow-provider/src/anthropic/mod.rs
+- crates/shadow-provider/src/anthropic/tests.rs
 - crates/shadow-provider/src/provider.rs
 - crates/shadow-cli/src/interactive.rs
 - crates/shadow-cli/src/run.rs

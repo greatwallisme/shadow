@@ -124,13 +124,13 @@ pub struct CacheControlOptions {
     /// `skipCacheWrite`: the request places NO message-level marker, so the
     /// one-shot call writes nothing past the shared static prefix (contract
     /// 190; the marker used to move to the penultimate message and never
-    /// produced a read hit — see [`message_marker_placed`]).
+    /// produced a read hit — see `message_marker_placed`).
     pub skip_cache_write: bool,
 }
 
 /// The breakpoint layout the adapter produced for one request: the static
 /// system core and the tool table, plus a message-level marker when
-/// [`message_marker_placed`] — always within the API's 4-breakpoint cap.
+/// `message_marker_placed` — always within the API's 4-breakpoint cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakpointLayout {
     /// Cache-control placements in prefix order: `(section, ttl)`.
@@ -420,24 +420,27 @@ impl AnthropicProvider {
 
     /// Places the cache breakpoints for one request (contract 028).
     ///
-    /// `messages` counts the NON-SYSTEM messages that reach the wire as the
-    /// `messages` array — the same population `map_messages` places the marker
-    /// over — so the declared layout and the wire placement share both the
-    /// section decision and the shape precondition.
+    /// `mapped_messages` counts the messages AS THEY REACH THE WIRE — the
+    /// post-merge population `map_messages` produces (adjacent plain users
+    /// and parallel tool results collapse into single wire messages).
+    /// `build_body` maps first and feeds that count here, so the declared
+    /// layout and the wire placement share the placement predicate over the
+    /// SAME population: a marker the wire does not place is never declared
+    /// (contracts 094/190).
     ///
     /// Layout: breakpoint 1 on the static core system block (TTL 1h); the
     /// identity header prefix is never cached because it precedes the marker;
     /// breakpoint 2 on the tool table (or degenerates to the last tool's
     /// `cache_control`); breakpoint 3 is the message-level marker on the last
-    /// message's final block, moved to the second-to-last message under
-    /// `skipCacheWrite` — which requires a second-to-last message to exist
-    /// (with fewer than two messages the third breakpoint is not declared,
-    /// contract 094). The layout is 3 sections at most — under the
-    /// 4-breakpoint API cap — and `build_body` asserts the invariant.
+    /// message's final block, declared only when `message_marker_placed` —
+    /// never under `skipCacheWrite` and never with fewer than two mapped
+    /// messages (a lone message IS the volatile tail). The layout is 3
+    /// sections at most — under the 4-breakpoint API cap — and `build_body`
+    /// asserts the invariant.
     #[must_use]
     pub fn plan_breakpoints(
         &self,
-        messages: usize,
+        mapped_messages: usize,
         options: CacheControlOptions,
     ) -> BreakpointLayout {
         let mut breakpoints = Vec::new();
@@ -445,7 +448,7 @@ impl AnthropicProvider {
             section: SectionKind::StaticCoreSystem,
             ttl: Some(CacheTtl::OneHour),
         });
-        if messages == 0 {
+        if mapped_messages == 0 {
             return BreakpointLayout { breakpoints };
         }
         breakpoints.push(BreakpointSection {
@@ -453,10 +456,11 @@ impl AnthropicProvider {
             ttl: None,
         });
         // The declared layout and the wire placement share
-        // `message_marker_placed` (input message count here, mapped count at
-        // placement), so a request with no message marker on the wire never
-        // declares one (contracts 094/190).
-        if message_marker_placed(messages, options) {
+        // `message_marker_placed` over the same mapped population
+        // (`build_body` maps first and feeds `mapped.len()` here), so a
+        // request with no message marker on the wire never declares one
+        // (contracts 094/190).
+        if message_marker_placed(mapped_messages, options) {
             breakpoints.push(BreakpointSection {
                 section: SectionKind::MessageMarker,
                 ttl: None,
@@ -474,8 +478,8 @@ impl AnthropicProvider {
     /// The identity header ("You are shadow...") is emitted before the static
     /// core without a cache marker; the core block carries `cache_control`
     /// with a 1h TTL. The message-level marker lands on the last message's
-    /// final content block when [`message_marker_placed`] (never under
-    /// `skipCacheWrite`, never with fewer than two non-system messages),
+    /// final content block when `message_marker_placed` (never under
+    /// `skipCacheWrite`, never with fewer than two mapped messages),
     /// never on a thinking block.
     #[must_use]
     pub fn build_body(
@@ -484,10 +488,20 @@ impl AnthropicProvider {
         options: CacheControlOptions,
         effort: Option<EffortLevel>,
     ) -> Value {
-        let layout = self.plan_breakpoints(
-            request.messages.len() - system_message_count(&request.messages),
+        // Map FIRST: the marker placement and the declared layout both key
+        // off the post-merge population (adjacent plain users / parallel
+        // tool results collapse into single wire messages). Feeding
+        // `plan_breakpoints` the raw input count instead would declare a
+        // marker the wire never places whenever a merge shrinks the run
+        // below the two-message threshold (contracts 094/190).
+        let messages = map_messages(
+            request
+                .messages
+                .iter()
+                .skip(system_message_count(&request.messages)),
             options,
         );
+        let layout = self.plan_breakpoints(messages.len(), options);
         debug_assert!(
             layout
                 .breakpoints
@@ -495,6 +509,24 @@ impl AnthropicProvider {
                 .position(|section| section.section == SectionKind::MessageMarker)
                 .is_none_or(|pos| pos == layout.breakpoints.len() - 1),
             "a declared message-level marker must be the final planned breakpoint"
+        );
+        // Class-level guard: the declared layout and the wire placement must
+        // agree on the message-level marker — a phantom declaration (or an
+        // undeclared placement) is exactly the drift the shared predicate
+        // exists to prevent (contracts 094/190 review-fix round).
+        debug_assert_eq!(
+            layout
+                .breakpoints
+                .iter()
+                .any(|section| section.section == SectionKind::MessageMarker),
+            messages.iter().any(|message| {
+                message["content"].as_array().is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| block.get("cache_control").is_some())
+                })
+            }),
+            "declared layout and wire placement must agree on the message-level marker"
         );
         // Map ALL leading system messages into `system` blocks: the first is
         // split into identity header + cached static core; every subsequent
@@ -552,19 +584,11 @@ impl AnthropicProvider {
         if !tool_table.is_empty() {
             body["tools"] = json!(tool_table);
         }
-        // Messages: map to Anthropic content-block shape and place the
-        // message-level marker on the last message's final block when
-        // `message_marker_placed`. The `skipCacheWrite` anti-pollution
-        // semantics are the ABSENCE of that marker — the Messages API has
-        // no top-level cache_control parameter, so the request body must
-        // not carry one (contract 090).
-        let messages = map_messages(
-            request
-                .messages
-                .iter()
-                .skip(system_message_count(&request.messages)),
-            options,
-        );
+        // Messages were mapped at the top of this function (the layout
+        // depends on the post-merge count). The `skipCacheWrite`
+        // anti-pollution semantics are the ABSENCE of the message-level
+        // marker — the Messages API has no top-level cache_control
+        // parameter, so the request body must not carry one (contract 090).
         body["messages"] = json!(messages);
         if self.config.thinking {
             // The clamp keeps the block legal against THIS request's output
