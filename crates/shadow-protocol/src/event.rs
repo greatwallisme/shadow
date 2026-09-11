@@ -243,9 +243,9 @@ pub enum EventKind {
         /// The prefix fingerprint this turn's request was built from, for
         /// resume-side window rebuild and break attribution (contract 190).
         /// Additive: a v12 line without the key deserializes the zero
-        /// fingerprint — resume only consumes rows from v13+ sessions
-        /// (header-gated), so a defaulted row never pollutes the rebuilt
-        /// window or its attribution.
+        /// fingerprint — resume gates the rebuild on the session's ORIGINAL
+        /// (pre-migration) header version, so a defaulted row from a
+        /// pre-v13 file never enters the rebuilt window.
         #[serde(default)]
         prefix: TurnPrefixFingerprint,
     },
@@ -442,8 +442,9 @@ pub struct TurnUsageReport {
 /// diagnostics fingerprint, shared by the [`EventKind::TurnUsage`] event
 /// and the in-memory diagnostics window so a resume rebuild consumes the
 /// exact recorded shape. A v12 session line without the `prefix` key
-/// deserializes the zero form; the header-version gate keeps that default
-/// out of any rebuilt window.
+/// deserializes the zero form; the gate on the session's ORIGINAL
+/// (pre-migration) header version keeps that default out of any rebuilt
+/// window.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TurnPrefixFingerprint {
     /// Hash of the frozen system prompt bytes.

@@ -94,10 +94,15 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// downgrade discipline) and three additive `turn_usage` fields
 /// (`is_first` / `is_post_compact` / `prefix` fingerprint). A v12 usage
 /// line without the keys deserializes through `#[serde(default)]`, so
-/// every v1..=12 file reads unchanged; resume-side diagnostics rebuild is
-/// gated on the session HEADER version (v13+ only) precisely so a
-/// defaulted zero fingerprint from an older row never pollutes the
-/// rebuilt window.
+/// every v1..=12 file reads unchanged. Resume-side diagnostics rebuild is
+/// gated on the session's ORIGINAL (pre-migration) header version — the
+/// version the file carried on disk — so a defaulted zero fingerprint from
+/// an older row never pollutes the rebuilt window. (190 review fix F5:
+/// `SessionStore::resume` migrates the header in memory before returning
+/// it, so `loaded.header.version` always reads the CURRENT version and
+/// can never serve as this gate; the pre-migration value — e.g. the
+/// on-disk header or the `migrated` step table — is the only surface
+/// that distinguishes a real v13 session from a migrated older one.)
 pub const CURRENT_SESSION_VERSION: u32 = 13;
 
 /// Universal sensitive-key leaf names (contract 031 redaction single source).

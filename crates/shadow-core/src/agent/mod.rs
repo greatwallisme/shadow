@@ -2177,7 +2177,9 @@ mod tests {
     async fn test_post_compact_turn_flagged() {
         // After mark_post_compact, the next recorded turn is flagged as
         // post-compaction and excluded from the steady-state window (contract
-        // 051).
+        // 051) — and the wire event carries the SAME settled flag (contract
+        // 190 review fix F1): `record` returns the settled record and the
+        // emission anchor reads it, so the persisted line equals the window.
         let (cwd, _guard) = temp_cwd();
         let provider = Arc::new(super::ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -2195,12 +2197,28 @@ mod tests {
         let mut loop_ = AgentLoop::new(provider, registry, context);
         loop_.mark_post_compact();
         loop_.inject("go").expect("injects");
-        loop_.run_turn().await.expect("turn succeeds");
+        let events = loop_.run_turn().await.expect("turn succeeds");
         let records = loop_.cache_diagnostics().records();
         assert_eq!(records.len(), 1);
         assert!(
             records[0].is_post_compact,
             "the post-compaction re-warm turn is flagged"
+        );
+        let usage_events: Vec<&EventKind> = events
+            .iter()
+            .map(|e| &e.kind)
+            .filter(|k| matches!(k, EventKind::TurnUsage { .. }))
+            .collect();
+        assert_eq!(usage_events.len(), 1, "exactly one TurnUsage event");
+        assert!(
+            matches!(
+                usage_events[0],
+                EventKind::TurnUsage {
+                    is_post_compact: true,
+                    ..
+                }
+            ),
+            "the wire event mirrors the settled post-compact flag (no pre-record lie)"
         );
         assert!(
             loop_.cache_diagnostics().steady_state_hit_rate().is_none(),

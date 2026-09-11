@@ -13,7 +13,7 @@ use futures::StreamExt;
 
 use crate::tools::ToolCallRequest;
 use shadow_execpolicy::Decision;
-use shadow_protocol::{Event, EventKind, TurnPrefixFingerprint, TurnUsageReport};
+use shadow_protocol::{Event, EventKind, TurnUsageReport};
 use shadow_provider::{
     ChatMessage, ChatRequest, ProviderChunk, ProviderError, ToolCall, ToolCallFunction,
 };
@@ -685,12 +685,12 @@ impl AgentLoop {
                         at: self.clock.now(),
                         prefix: self.prefix_fingerprint(&schema_bytes),
                     };
-                    // `record` may consume a pending post-compaction
-                    // exclusion and flip `is_post_compact` on this very
-                    // record, so the event reads the flags AFTER the
-                    // record settles — the wire must carry what the
-                    // in-memory window actually holds (contract 190).
-                    self.cache_diagnostics.record(usage.clone());
+                    // `record` returns the record AS SETTLED: a pending
+                    // post-compaction exclusion flips `is_post_compact` on
+                    // this very record before it lands, and the event reads
+                    // the return value so the wire carries exactly what the
+                    // in-memory window holds (contract 190).
+                    let settled = self.cache_diagnostics.record(usage);
                     // The new steady-state rate reaches the ticker within
                     // one tick of the usage chunk (2026-09-10 revision of
                     // contract 176): the footer no longer freezes the hit
@@ -707,18 +707,16 @@ impl AgentLoop {
                         ts: self.clock.now(),
                         turn_id: turn_id.to_owned(),
                         kind: EventKind::TurnUsage {
-                            prompt_cache_hit_tokens: usage.hit_tokens,
-                            prompt_cache_miss_tokens: usage.miss_tokens,
+                            prompt_cache_hit_tokens: settled.hit_tokens,
+                            prompt_cache_miss_tokens: settled.miss_tokens,
                             completion_tokens,
-                            is_first: usage.is_first,
-                            is_post_compact: usage.is_post_compact,
-                            prefix: TurnPrefixFingerprint {
-                                system_prompt: usage.prefix.system_prompt,
-                                tool_schema: usage.prefix.tool_schema,
-                                latches: usage.prefix.latches,
-                                conversation: usage.prefix.conversation,
-                                model: usage.prefix.model.clone(),
-                            },
+                            is_first: settled.is_first,
+                            is_post_compact: settled.is_post_compact,
+                            // The window and the wire share the one
+                            // protocol-defined fingerprint shape (190
+                            // review fix F2): a plain clone, no field-by-
+                            // field bridge between two drifting structs.
+                            prefix: settled.prefix,
                         },
                         origin: None,
                     };

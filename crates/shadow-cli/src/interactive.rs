@@ -6615,6 +6615,26 @@ mod tests {
         assert_eq!(text, "streaming tail", "projected text equals the turn's");
     }
 
+    /// Contract 190 review fix F3: the TurnUsage closing-frame fixture — one
+    /// construction point so the next additive field lands here instead of
+    /// in every literal site.
+    fn turn_usage_event(seq: u64, hit: u64, miss: u64, completion: u64) -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq,
+            ts: chrono::Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnUsage {
+                prompt_cache_hit_tokens: hit,
+                prompt_cache_miss_tokens: miss,
+                completion_tokens: completion,
+                is_first: false,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
+            },
+            origin: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_flusher_tail_skips_already_landed_prefix() {
         // The completion arm's tail predicate (contract 155): only events
@@ -6641,20 +6661,7 @@ mod tests {
         flusher.push(event(1, "a"));
         flusher.push(event(2, "b"));
         assert!(flusher.take_batch().is_empty(), "the open run holds");
-        flusher.push(shadow_protocol::Event {
-            seq: 3,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        });
+        flusher.push(turn_usage_event(3, 0, 0, 0));
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 3, "the closer lands the whole run");
         store.append_batch(&id, &batch).expect("lands");
@@ -6663,20 +6670,7 @@ mod tests {
         // The returned list covers the same stream plus two further text
         // fragments (seq 4..=5, one new index run); only those may land
         // now, and the returned cursor (5) makes a re-flush a no-op.
-        let usage = |seq: u64| shadow_protocol::Event {
-            seq,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        };
+        let usage = |seq: u64| turn_usage_event(seq, 0, 0, 0);
         let events = vec![
             event(1, "a"),
             event(2, "b"),
@@ -6735,20 +6729,7 @@ mod tests {
         // One open text run: held until its closing usage frame arrives,
         // then landed whole (155 revision).
         assert!(flusher.take_batch().is_empty(), "the open run holds");
-        flusher.push(shadow_protocol::Event {
-            seq: 6,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        });
+        flusher.push(turn_usage_event(6, 0, 0, 0));
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 6, "the closer lands the whole run");
         flusher.settle_attempt(batch, true);
@@ -6765,20 +6746,7 @@ mod tests {
         // usage closer) heals everything past the cursor: the gap 7..=30
         // included. The mid-turn batch already landed 1..=6; the returned
         // seq 1..=6 rides below the cursor's filter.
-        let usage = shadow_protocol::Event {
-            seq: 6,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        };
+        let usage = turn_usage_event(6, 0, 0, 0);
         let mut returned: Vec<_> = (1..=35).map(|seq| event(seq, 'a')).collect();
         returned.insert(5, usage);
         let guard = TempDirGuard::new("gapheal");
@@ -6831,20 +6799,7 @@ mod tests {
         // frame lands it (155 revision).
         flusher.push(event(1, "a"));
         assert!(flusher.take_batch().is_empty(), "the open run holds");
-        flusher.push(shadow_protocol::Event {
-            seq: 2,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        });
+        flusher.push(turn_usage_event(2, 0, 0, 0));
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 2, "the closer lands the run");
         flusher.settle_attempt(batch, true);
@@ -6945,20 +6900,7 @@ mod tests {
         assert_eq!(flusher.pending.len(), 3, "nothing left pending-buffers");
         // The closing usage frame arrives: the whole block lands AT ONCE,
         // and the store's projection sees one line.
-        flusher.push(shadow_protocol::Event {
-            seq: 4,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        });
+        flusher.push(turn_usage_event(4, 0, 0, 0));
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 4, "block + closer land together");
         let consolidated = shadow_protocol::consolidate_deltas(&batch);
@@ -6993,20 +6935,7 @@ mod tests {
         flusher.push(event(2));
         // The open run holds until the closing usage frame lands the batch
         // (155 revision).
-        flusher.push(shadow_protocol::Event {
-            seq: 3,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 0,
-                prompt_cache_miss_tokens: 0,
-                completion_tokens: 0,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        });
+        flusher.push(turn_usage_event(3, 0, 0, 0));
         let batch = flusher.take_batch();
         assert_eq!(batch.len(), 3, "the closer lands the run");
         flusher.settle_attempt(batch, false);
@@ -7460,20 +7389,7 @@ mod tests {
         // provider here emits only text, so the usage event is applied by
         // hand to prove the model updates mid-turn (the receiver is not
         // needed for the assertion).
-        let usage = shadow_protocol::Event {
-            seq: 99,
-            ts: chrono::Utc::now(),
-            turn_id: "turn-1".to_owned(),
-            kind: shadow_protocol::EventKind::TurnUsage {
-                prompt_cache_hit_tokens: 700,
-                prompt_cache_miss_tokens: 300,
-                completion_tokens: 120,
-                is_first: false,
-                is_post_compact: false,
-                prefix: shadow_protocol::TurnPrefixFingerprint::default(),
-            },
-            origin: None,
-        };
+        let usage = turn_usage_event(99, 700, 300, 120);
         model.apply(usage);
         assert_eq!(model.stats.tokens_in, 1000, "live in-flight update");
         assert_eq!(model.stats.tokens_out, 120, "live in-flight output");

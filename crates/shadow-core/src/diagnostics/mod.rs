@@ -15,6 +15,18 @@
 
 use chrono::{DateTime, Duration, Utc};
 
+/// A stable fingerprint of the request prefix one turn was built from
+/// (contract 051): the caller hashes the actual prefix sections
+/// independently — the system prompt, the tool schema, the latched
+/// session-variable flags, and the conversation tail — so a change in one
+/// section can be attributed to that section rather than swallowed by a
+/// whole-prefix hash. The fingerprint is used for CHANGE DETECTION between
+/// turns, not as a proof of byte equality. The shape is single-sourced in
+/// `shadow-protocol` (contract 190): the wire event and the in-memory
+/// window share the one definition so the emission anchor never hand-copies
+/// fields between two parallel structs that can drift.
+pub use shadow_protocol::TurnPrefixFingerprint as PrefixFingerprint;
+
 /// Minimum steady-state cache hit rate (hard gate, contract 020).
 pub const STEADY_STATE_THRESHOLD: f64 = 0.99;
 /// A hit-rate drop beyond this many percentage points flags a cache break.
@@ -28,29 +40,6 @@ pub const CACHE_WINDOW_MAX: usize = 1_000;
 const IDLE_GAP: Duration = Duration::seconds(5 * 60);
 /// Time gap above which a break is attributed to a server-side TTL expiry.
 const TTL_EXPIRY: Duration = Duration::hours(24);
-
-/// A stable fingerprint of the request prefix one turn was built from.
-///
-/// The caller hashes the actual prefix sections independently — the system
-/// prompt, the tool schema, and the conversation tail — so a change in one
-/// section can be attributed to that section rather than swallowed by a
-/// whole-prefix hash. The fingerprint is used for CHANGE DETECTION between
-/// turns, not as a proof of byte equality (contract 051).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrefixFingerprint {
-    /// Hash of the frozen system prompt bytes only (not the schema).
-    pub system_prompt: u64,
-    /// Hash of the serialized tool schema.
-    pub tool_schema: u64,
-    /// The provider model name.
-    pub model: String,
-    /// Hash of the latched session-variable flags.
-    pub latches: u64,
-    /// Hash of the conversation tail (the most recent message), so a resume /
-    /// steer that drifts the session is attributed instead of falling into the
-    /// IdleGap / ServerSide buckets (contract 051).
-    pub conversation: u64,
-}
 
 /// One turn's cache usage, for the per-session rolling window.
 #[derive(Debug, Clone)]
@@ -146,7 +135,14 @@ impl CacheDiagnostics {
     /// Appends one turn's usage to the rolling window. The window is bounded
     /// by [`CACHE_WINDOW_MAX`]: the oldest records are evicted so a long
     /// session does not grow memory without limit (contract 068).
-    pub fn record(&mut self, mut usage: TurnUsage) {
+    ///
+    /// Returns the SETTLED record: a pending post-compaction exclusion may
+    /// flip `is_post_compact` on this very record before it lands. The wire
+    /// emission anchor reads this return value so the event carries exactly
+    /// what the in-memory window holds (contract 190) — passing a clone in
+    /// and reading the pre-record flags afterwards would persist the
+    /// pre-record lie.
+    pub fn record(&mut self, mut usage: TurnUsage) -> TurnUsage {
         if let Some(expected) = self.post_compact_pending.take() {
             // Consume the exclusion only when the fingerprint matches the
             // compacted context's provider/model; otherwise the exclusion
@@ -157,11 +153,13 @@ impl CacheDiagnostics {
                 self.post_compact_pending = Some(expected);
             }
         }
+        let settled = usage.clone();
         self.records.push(usage);
         let overflow = self.records.len().saturating_sub(CACHE_WINDOW_MAX);
         if overflow > 0 {
             self.records.drain(..overflow);
         }
+        settled
     }
 
     /// The recorded turns in append order.

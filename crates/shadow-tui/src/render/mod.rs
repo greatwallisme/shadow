@@ -1945,6 +1945,12 @@ impl Model {
                     | EventKind::SubagentStop { .. }
                     | EventKind::SubagentUsage { .. }
                     | EventKind::SubagentCacheGuard { .. }
+                    // Contract 190 review fix F4: a subagent turn's cache
+                    // break renders on the timeline exactly like a parent
+                    // alert (the protocol persists both origins — a kind
+                    // missing from this gate would be dropped here and the
+                    // replayed alert would render nothing).
+                    | EventKind::CacheBreakAlert { .. }
                     | EventKind::Error { .. }
             )
         {
@@ -8882,6 +8888,55 @@ mod dream_tests {
             _ => false,
         });
         assert!(warned, "the notice level is warn");
+    }
+
+    #[test]
+    fn test_tui_renders_cache_break_alert() {
+        // Contract 190: a cache-break alert renders as a warning-level
+        // timeline notice carrying the rates, the token drop and the
+        // attribution label — for BOTH the parent (origin None) and a
+        // subagent origin (review fix F4: the subagent gate keeps the
+        // kind on the timeline instead of dropping it into the live-payload
+        // fold, so a replayed alert renders the same as a live one).
+        for origin in [
+            None,
+            Some(shadow_protocol::EventOrigin {
+                subagent_id: "sub-1".to_owned(),
+                agent_name: "worker".to_owned(),
+                depth: 1,
+            }),
+        ] {
+            let mut model = Model::new();
+            model.apply(Event {
+                seq: 1,
+                ts: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("epoch"),
+                turn_id: "turn-1".to_owned(),
+                kind: EventKind::CacheBreakAlert {
+                    from_hit_rate: 0.95,
+                    to_hit_rate: 0.05,
+                    drop_tokens: 4200,
+                    cause: "model changed".to_owned(),
+                },
+                origin: origin.clone(),
+            });
+            assert!(
+                last_notice_contains(&model, "cache break"),
+                "the alert projects as a notice (origin {origin:?})"
+            );
+            assert!(
+                last_notice_contains(&model, "model changed"),
+                "the notice carries the attribution label (origin {origin:?})"
+            );
+            assert!(
+                last_notice_contains(&model, "4200"),
+                "the notice carries the token drop (origin {origin:?})"
+            );
+            let warned = model.blocks.back().is_some_and(|block| match block {
+                TimelineBlock::Notice { level, .. } => matches!(level, NoticeLevel::Warn),
+                _ => false,
+            });
+            assert!(warned, "the notice level is warn (origin {origin:?})");
+        }
     }
 
     #[test]
