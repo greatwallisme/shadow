@@ -43,10 +43,32 @@
 | `ping` | — | `{ "ok": true }` | 存活探针 |
 | `agent.inject` | `{ "message": "..." }` | `{ "ok": true }` | 注入用户提示 |
 | `agent.run` | — | `{ "ok": true, "events": [ ... ] }` | 驱动一个回合，返回类型化事件流 |
-| `agent.cancel` | — | `{ "ok": true }` | 取消在飞回合 |
+| `agent.cancel` | — | `{ "ok": true }` | 取消在飞回合（回合运行中即时生效，经共享取消句柄） |
 | `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
+| `agent.compact` | — | `{ "ok": true, "events": [ ... ] }` | 手动压缩回合 |
+| `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }` |
+| `mcp.servers` | — | `{ "servers": [ ... ] }` | 已接线 MCP 服务器报告（contract 183） |
 
 未知方法必须返回 `-32000` 错误且进程保持存活（contract 022 非法消息拒绝）。
+
+### 并发分发（contract 189）
+
+每行请求在独立任务中处理；`agent.run` 在回合全程持有 agent 互斥。响应可能跨 `id`
+交错到达（JSON-RPC 2.0 按 `id` 对应）；批请求在其自身任务内保持元素串行。
+`agent.cancel` 与 `agent.answer` 不等待该互斥——回合 park 在问题上时二者仍即时生效。
+stdin EOF 时服务端先取消在飞回合（park 中的问题按 declined 收尾）再退出。
+
+### 问题通知（contract 189）
+
+回合 park 在 `AskUserQuestion` 上时，服务端向 stdout 写一行 JSON-RPC 通知（无 `id`）：
+
+```json
+{ "jsonrpc": "2.0", "method": "agent.question",
+  "params": { "call_id": "call-q", "questions": [ ... ] } }
+```
+
+`call_id` 是该次工具调用的真实 ToolCall id；`questions` 复用 `shadow-protocol`
+的 `QuestionPayload` 形状。客户端经 `agent.answer` 以同一 `call_id` 作答。
 
 ## 事件流
 

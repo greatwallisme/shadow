@@ -92,3 +92,24 @@ main {
   cursor: pointer;
   padding: 0 2px;
 }
+
+/* AskUserQuestion dialog (contract 189): rendered from the streamed
+   tool_call frame, answered with a question_answer frame. */
+.qdialog {
+  position: fixed;
+  left: 50%;
+  bottom: 8rem;
+  transform: translateX(-50%);
+  max-width: 42rem;
+  width: calc(100% - 2rem);
+  background: var(--bg, #1e1e2e);
+  border: 1px solid #888;
+  border-radius: 8px;
+  padding: 1rem;
+  z-index: 50;
+}
+.qquestion { margin-bottom: 0.75rem; }
+.qtitle { font-weight: 600; margin-bottom: 0.35rem; }
+.qoption { display: flex; gap: 0.5rem; align-items: center; margin: 0.2rem 0; }
+.qother-text { flex: 1; }
+.qactions { display: flex; gap: 0.5rem; justify-content: flex-end; }

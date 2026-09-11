@@ -228,6 +228,44 @@ impl CancelFlag {
     fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
     }
+
+    /// A standalone cancel handle sharing this flag and epoch (contract
+    /// 189): see [`CancelHandle`].
+    fn handle(&self) -> CancelHandle {
+        CancelHandle {
+            cancelled: Arc::clone(&self.cancelled),
+            epoch: Arc::clone(&self.epoch),
+        }
+    }
+}
+
+/// A cloneable cancel control for drivers that cannot borrow the loop
+/// (contract 189 rpc concurrent dispatch): `agent.run` holds the loop's mutex
+/// for a whole turn, so a concurrently dispatched `agent.cancel` must apply
+/// the SAME epoch-advancing protocol as [`AgentLoop::cancel`] without
+/// waiting for that mutex — a bare flag clone would let a racing `reset`
+/// undo the cancel.
+#[derive(Debug, Clone)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    epoch: Arc<AtomicUsize>,
+}
+
+impl CancelHandle {
+    /// Requests cancellation; the identical consistency protocol to the
+    /// loop's own cancel (epoch advance, then flag), over the shared flag —
+    /// a cancel through the handle and one through the loop are
+    /// indistinguishable to the in-flight turn.
+    pub fn cancel(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation was requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 /// The agent main loop.
@@ -726,6 +764,15 @@ impl AgentLoop {
     #[must_use]
     pub fn cancel_signal(&self) -> Arc<AtomicBool> {
         self.cancel.flag()
+    }
+
+    /// A cloneable cancel handle (contract 189): the concurrent rpc dispatch
+    /// answers `agent.cancel` while an `agent.run` task still holds the loop,
+    /// so the epoch-advancing cancel must be reachable without the loop
+    /// borrow — same protocol as [`Self::cancel`], shared flag and epoch.
+    #[must_use]
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.handle()
     }
 
     /// Clears a previous cancel so the loop can be driven again. The clear is

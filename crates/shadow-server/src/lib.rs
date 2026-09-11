@@ -48,6 +48,10 @@ pub struct ServeState {
     pub auth: TokenAuth,
     /// Embedded Web UI assets.
     pub assets: WebAssets,
+    /// The parked-question gate (contract 189): the session's ToolContext
+    /// carries this same gate, so a `question_answer` frame resolves the
+    /// exact park the running turn waits on.
+    pub questions: std::sync::Arc<shadow_core::tools::ParkQuestionGate>,
     /// Session-wide monotonic event counter backing every WS frame's `seq`
     /// (HLD §2.2 append order). Shared across connections so a reconnect
     /// continues the session order instead of restarting at zero (contract
@@ -64,6 +68,7 @@ impl Clone for ServeState {
         Self {
             auth: self.auth.clone(),
             assets: self.assets.clone(),
+            questions: Arc::clone(&self.questions),
             event_seq: Arc::clone(&self.event_seq),
             driver: Arc::clone(&self.driver),
         }
@@ -180,6 +185,13 @@ async fn ws_handler(State(state): State<ServeState>, ws: WebSocketUpgrade) -> im
 pub enum ClientMessage {
     /// A user message entering the session.
     UserInput { text: String },
+    /// An answer to a parked `AskUserQuestion` (contract 189): `call_id`
+    /// matches the ToolCall frame the client rendered the dialog from; the
+    /// outcome is the shared protocol shape.
+    QuestionAnswer {
+        call_id: String,
+        outcome: shadow_protocol::QuestionOutcome,
+    },
     /// A user message carrying image attachments (contract 181). The base64
     /// payloads ride this frame once; the protocol `UserPrompt` event and
     /// every downstream frame carry only summaries, never the bytes.
@@ -330,7 +342,14 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                     Ok(ClientMessage::UserInput { text }) => {
                         match state.driver.try_submit(&text, Vec::new()).await {
                             Ok(mut stream) => {
-                                if !forward_stream(&mut socket, &state, &mut stream).await {
+                                // Contract 189: the forward loop ALSO reads
+                                // the socket while the turn runs — a turn
+                                // parked on a question must receive its
+                                // `question_answer` frame mid-flight (the
+                                // serial forward would deadlock the park).
+                                if !forward_stream_and_answers(&mut socket, &state, &mut stream)
+                                    .await
+                                {
                                     return;
                                 }
                             }
@@ -346,6 +365,16 @@ async fn ws_session(mut socket: WebSocket, state: ServeState) {
                                     return;
                                 }
                             }
+                        }
+                    }
+                    Ok(ClientMessage::QuestionAnswer { call_id, outcome }) => {
+                        // No turn is in flight (a mid-turn answer is consumed
+                        // by the forward loop): resolving against an absent
+                        // park is an error frame, never a session disturbance.
+                        if let Err(reason) = state.questions.resolve_call(&call_id, outcome)
+                            && !emit_error(&mut socket, &state, "question", &reason).await
+                        {
+                            return;
                         }
                     }
                     Ok(ClientMessage::UserInputImage { text, images }) => {
@@ -441,6 +470,80 @@ async fn forward_stream(
         }
     }
     true
+}
+
+/// The contract-189 forward loop: streams the turn's events WHILE still
+/// reading the socket, so a `question_answer` frame reaches the parked
+/// question mid-turn. Any other submission while a turn runs is the busy
+/// frame (the runner's single-flight would refuse it anyway); a malformed
+/// frame keeps the malformed-frame discipline (error + close). Returns
+/// `false` when the client is gone or the connection must close.
+async fn forward_stream_and_answers(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    stream: &mut crate::driver::TurnStream,
+) -> bool {
+    loop {
+        tokio::select! {
+            maybe_event = stream.next() => match maybe_event {
+                Some(event) => {
+                    if !send_event(socket, renumber(event, state)).await {
+                        return false;
+                    }
+                }
+                None => return true,
+            },
+            frame = socket.recv() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    let parsed: Result<ClientMessage, _> = serde_json::from_str(&text);
+                    match parsed {
+                        Ok(ClientMessage::QuestionAnswer { call_id, outcome }) => {
+                            if let Err(reason) =
+                                state.questions.resolve_call(&call_id, outcome)
+                                && !emit_error(socket, state, "question", &reason).await
+                            {
+                                return false;
+                            }
+                        }
+                        Ok(_) => {
+                            if !emit_error(
+                                socket,
+                                state,
+                                "busy",
+                                crate::driver::BUSY_MESSAGE,
+                            )
+                            .await
+                            {
+                                return false;
+                            }
+                        }
+                        Err(e) => {
+                            emit_error(socket, state, "ws_protocol", &e.to_string()).await;
+                            let _ = socket.send(Message::Close(None)).await;
+                            return false;
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => return false,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(_))) => {
+                    emit_error(
+                        socket,
+                        state,
+                        "ws_protocol",
+                        "binary frames are not part of the protocol",
+                    )
+                    .await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    return false;
+                }
+                Some(Err(e)) => {
+                    emit_error(socket, state, "ws_transport", &e.to_string()).await;
+                    return false;
+                }
+            },
+        }
+    }
 }
 
 /// Sends one event as a frame. The single send path every emitted frame

@@ -15,6 +15,7 @@ pub mod event;
 pub mod gitprobe;
 pub mod hashing;
 pub mod http;
+pub mod question;
 pub mod redact;
 pub mod session;
 
@@ -24,6 +25,10 @@ pub use event::{
 };
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
+pub use question::{
+    ASK_USER_QUESTION_TOOL_NAME, QuestionAnnotation, QuestionAnnotationEntry, QuestionAnswer,
+    QuestionOption, QuestionOutcome, QuestionPayload, QuestionSpec,
+};
 pub use redact::{REDACTED, redact_tree};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};
 

@@ -115,6 +115,26 @@ fn delegation_outcome(
 }
 
 #[test]
+fn test_subagent_restricted_excludes_askuserquestion() {
+    // Contract 189: AskUserQuestion is main-agent-only (CC parity) — the
+    // child registry filters it out even when the parent registry carries it
+    // and the spec's allowlist is empty (allow-everything): a subagent has
+    // no operator to ask.
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = Arc::new(crate::tooling::builtin_registry());
+    let runtime = SubagentRuntime::new(provider, registry, temp_context());
+    let child = runtime.child_registry_at_depth(&SubagentSpec::new("general-purpose"), 1);
+    assert!(
+        !child.names().iter().any(|name| name == "AskUserQuestion"),
+        "the child tool face never carries AskUserQuestion"
+    );
+    assert!(
+        child.names().iter().any(|name| name == "read"),
+        "the ordinary built-ins still pass through the filter"
+    );
+}
+
+#[test]
 fn test_subagent_context_carries_ssh() {
     // The parent's ssh target and session slot carry into the child with
     // the same discipline as the sandbox boundary (contract 124 R7): a

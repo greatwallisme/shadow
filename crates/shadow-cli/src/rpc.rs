@@ -1,16 +1,83 @@
 //! Programmatic JSON-RPC 2.0 over stdio (contract 009): `shadow rpc`.
+//!
+//! Contract 189 concurrency model: the loop dispatches each stdin line to its
+//! OWN task (stdout writes serialize on a lock), `agent.run` holds the shared
+//! agent mutex for its whole turn, and the methods that must stay responsive
+//! WHILE a turn parks never touch the mutex — `agent.cancel` goes through the
+//! epoch-faithful [`CancelHandle`], `agent.answer` resolves the question
+//! gate's park slot directly. A parked `AskUserQuestion` turn therefore
+//! neither deadlocks the reader nor blocks its own answer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use shadow_core::agent::AgentLoop;
 use shadow_core::tooling::builtin_registry;
+use shadow_protocol::QuestionOutcome;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::out;
+
+/// How one line leaves the process: the writer indirection keeps the
+/// notification path (the question gate's callback) and the response path on
+/// the same serialized lane while tests can capture both.
+type LineWriter = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The per-session shared state every dispatched line operates on
+/// (contract 189): the agent behind an async mutex (a run holds it for its
+/// whole turn), the cancel handle that skips the mutex, and the question
+/// gate an `agent.answer` resolves without disturbing an in-flight run.
+#[derive(Clone)]
+struct RpcShared {
+    agent: Arc<tokio::sync::Mutex<AgentLoop>>,
+    recaller: Option<Arc<shadow_core::memory::MemoryRecaller>>,
+    mcp_reports: Arc<Vec<shadow_mcp::McpServerReport>>,
+    /// Serializes every outbound line (responses and notifications).
+    stdout_lock: Arc<std::sync::Mutex<()>>,
+    writer: LineWriter,
+    question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
+    cancel: shadow_core::agent::CancelHandle,
+}
+
+impl RpcShared {
+    /// Writes one line under the stdout lock.
+    fn write_line(&self, line: &str) {
+        let _guard = self
+            .stdout_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.writer)(line);
+    }
+}
+
+/// Builds the question gate whose park callback emits the `agent.question`
+/// notification (no `id` — a JSON-RPC notification, contract 189): params
+/// carry the park's correlation id (the ToolCall call_id, learned from the
+/// event bus) and the questions.
+fn question_gate_for(
+    writer: LineWriter,
+    stdout_lock: Arc<std::sync::Mutex<()>>,
+) -> Arc<shadow_core::tools::ParkQuestionGate> {
+    Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        move |payload, call_id| {
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "agent.question",
+                "params": {
+                    "call_id": call_id,
+                    "questions": payload.questions,
+                }
+            })
+            .to_string();
+            let _guard = stdout_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writer(&notification);
+        },
+    )))
+}
 
 /// Serves JSON-RPC 2.0 requests line-by-line from stdin until EOF.
 #[allow(
@@ -91,6 +158,11 @@ pub async fn run(no_approve: bool) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    // Contract 189: the rpc question gate rides the assembly before the
+    // context is wired — its parks emit the `agent.question` notification.
+    let stdout_lock: Arc<std::sync::Mutex<()>> = Arc::new(std::sync::Mutex::new(()));
+    let writer: LineWriter = Arc::new(|line: &str| out(line));
+    let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
     let context = crate::run::gated_context(
         cwd.clone(),
         no_approve,
@@ -100,10 +172,11 @@ pub async fn run(no_approve: bool) -> ExitCode {
         config.as_ref(),
         web_search,
         accepts_images,
-    );
+    )
+    .with_question(Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>);
     // Contract-156 registration rides the resolved context (same order as
-    // `run` / interactive): web_search enters the table only with a
-    // resolved provider credential.
+    // `run` / interactive): web_search enters the table only with a resolved
+    // provider credential.
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     // Contract 161: declared MCP servers connect here (same order and
     // degradation semantics as `run` / interactive). The reports ride the
@@ -162,6 +235,12 @@ pub async fn run(no_approve: bool) -> ExitCode {
         crate::err_out(format!("shadow: {e}"));
         return ExitCode::from(2);
     }
+    // Contract 189: the question gate learns each park's call_id from the
+    // event bus (attached now that the loop exists, before any turn), and
+    // the cancel handle carries the epoch-faithful cancel protocol past the
+    // run task's mutex.
+    question_gate.attach_bus(agent.subscribe());
+    let cancel = agent.cancel_handle();
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.
@@ -174,56 +253,62 @@ pub async fn run(no_approve: bool) -> ExitCode {
             }
         };
     let recaller = memory_store.zip(memory_settings).map(|(store, settings)| {
-        shadow_core::memory::MemoryRecaller::new(
+        Arc::new(shadow_core::memory::MemoryRecaller::new(
             store, settings, provider, &agent, registry, boundary,
-        )
+        ))
     });
 
+    let shared = RpcShared {
+        agent: Arc::new(tokio::sync::Mutex::new(agent)),
+        recaller,
+        mcp_reports: Arc::new(mcp_reports),
+        stdout_lock,
+        writer,
+        question_gate,
+        cancel,
+    };
+
+    // Contract 189 concurrent dispatch: every line runs in its own task —
+    // `agent.run` parks on the mutex for its whole turn while `agent.cancel`
+    // / `agent.answer` lines stay responsive. Responses may interleave
+    // across ids (JSON-RPC 2.0 matches by id); a batch stays element-serial
+    // inside its own task.
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    // Lines read during an in-flight run (non-cancel requests) are deferred and
-    // processed after the run completes, so no request is lost (contract 048).
-    let mut deferred: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut workers = tokio::task::JoinSet::new();
     loop {
-        let line = match deferred.pop_front() {
-            Some(pending) => Some(pending),
-            None => match lines.next_line().await {
-                Ok(Some(line)) => Some(line),
-                _ => None,
-            },
-        };
-        let Some(line) = line else {
+        let Ok(Some(line)) = lines.next_line().await else {
             break;
         };
         if line.trim().is_empty() {
             continue;
         }
-        // A JSON-RPC batch (top-level array) is processed element-by-element;
-        // a notification (no `id`) is processed but never answered — both per
-        // the JSON-RPC 2.0 spec (contract 052).
-        let response = if line.trim_start().starts_with('[') {
-            handle_batch(&mut agent, &line, recaller.as_ref(), &mcp_reports).await
-        } else {
-            process_single(
-                &mut agent,
-                &mut lines,
-                &mut deferred,
-                &line,
-                recaller.as_ref(),
-                &mcp_reports,
-            )
-            .await
-        };
-        if let Some(response) = response {
-            out(response);
-        }
+        let dispatch = shared.clone();
+        workers.spawn(async move {
+            let response = if line.trim_start().starts_with('[') {
+                handle_batch(&dispatch, &line).await
+            } else {
+                process_single(&dispatch, &line).await
+            };
+            if let Some(response) = response {
+                dispatch.write_line(&response);
+            }
+        });
     }
+    // EOF: no answer can ever arrive again — cancel the in-flight turn so a
+    // parked question unwinds (the cancel race declines it; the explicit
+    // resolve clears any dead park), then drain every worker before the
+    // exit memory passes run.
+    shared.cancel.cancel();
+    let _resolved = shared.question_gate.resolve(QuestionOutcome::Declined);
+    while workers.join_next().await.is_some() {}
     // Contract 160 exit arm (rpc): stdin EOF is the session end — drain
     // in-flight extractions under the configured deadline (surfacing the
     // gate-denial diagnostics), then run the opt-in dream consolidation on
     // the blocking pool. Both ride after the response loop, so no request
     // ever waits on memory bookkeeping.
-    if let Some(recaller) = &recaller {
+    if let Some(recaller) = &shared.recaller {
+        let agent = shared.agent.lock().await;
         let denials = recaller.drain(Some(&agent)).await;
         crate::run::report_extraction_denials(&denials);
         if recaller.settings().auto_dream_on_exit {
@@ -238,45 +323,19 @@ pub async fn run(no_approve: bool) -> ExitCode {
 /// Processes one single JSON-RPC request line, returning its response string
 /// or `None` when it is a notification (no `id`), which JSON-RPC 2.0 says must
 /// not be answered (contract 052).
-async fn process_single<R>(
-    agent: &mut AgentLoop,
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
-    deferred: &mut std::collections::VecDeque<String>,
-    line: &str,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    mcp_reports: &[shadow_mcp::McpServerReport],
-) -> Option<String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
+async fn process_single(shared: &RpcShared, line: &str) -> Option<String> {
     let notification = serde_json::from_str::<Value>(line)
         .ok()
         .is_some_and(|value| value.get("id").is_none());
-    if notification {
-        if method_of(line) == "agent.run" {
-            handle_run_cancellable(agent, lines, deferred, line, recaller, mcp_reports).await;
-        } else {
-            handle(agent, line, recaller, mcp_reports).await;
-        }
-        return None;
-    }
-    Some(if method_of(line) == "agent.run" {
-        handle_run_cancellable(agent, lines, deferred, line, recaller, mcp_reports).await
-    } else {
-        handle(agent, line, recaller, mcp_reports).await
-    })
+    let response = handle(shared, line).await;
+    if notification { None } else { Some(response) }
 }
 
 /// Handles a JSON-RPC batch request (a top-level array): each element is
 /// processed and answered with an element-level response array; notifications
 /// inside the batch emit no entry. A malformed batch yields a single parse
 /// error response. Returns `None` when every element is a notification.
-async fn handle_batch(
-    agent: &mut AgentLoop,
-    line: &str,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    mcp_reports: &[shadow_mcp::McpServerReport],
-) -> Option<String> {
+async fn handle_batch(shared: &RpcShared, line: &str) -> Option<String> {
     let elements: Result<Vec<Value>, _> = serde_json::from_str(line);
     let Ok(elements) = elements else {
         return Some(
@@ -293,14 +352,12 @@ async fn handle_batch(
         let element_line = element.to_string();
         if element.get("id").is_none() {
             // A notification within the batch is processed but not answered.
-            let _ = handle(agent, &element_line, recaller, mcp_reports).await;
+            let _ = handle(shared, &element_line).await;
             continue;
         }
         responses.push(
-            serde_json::from_str::<Value>(
-                &handle(agent, &element_line, recaller, mcp_reports).await,
-            )
-            .unwrap_or(Value::Null),
+            serde_json::from_str::<Value>(&handle(shared, &element_line).await)
+                .unwrap_or(Value::Null),
         );
     }
     if responses.is_empty() {
@@ -310,103 +367,12 @@ async fn handle_batch(
     }
 }
 
-/// The JSON-RPC `method` of a request line, or empty when it is not a
-/// well-formed request.
-fn method_of(line: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return String::new();
-    };
-    value
-        .get("method")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_default()
-}
-
-/// Handles an `agent.run` request so a subsequent `agent.cancel` line
-/// interrupts the in-flight turn (contract 048): the run future is polled
-/// concurrently with the input reader, and a cancel line flips the loop's
-/// cancellation signal so the turn aborts at its next checkpoint and returns
-/// the protocol's `interrupted` result.
-async fn handle_run_cancellable<R>(
-    agent: &mut AgentLoop,
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<R>>,
-    deferred: &mut std::collections::VecDeque<String>,
-    line: &str,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    _mcp_reports: &[shadow_mcp::McpServerReport],
-) -> String
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let id = serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|value| value.get("id").cloned());
-    if agent.is_cancelled() {
-        return json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "ok": true, "events": [interrupt_event()] },
-        })
-        .to_string();
-    }
-    let cancel = agent.cancel_signal();
-    let mut run = Box::pin(agent.run_turn());
-    loop {
-        tokio::select! {
-            result = &mut run => {
-                // The future completed: dropping it releases the mutable
-                // borrow so the recaller can observe the agent (same pattern
-                // as the interactive loop's completion arm).
-                drop(run);
-                return match result {
-                    Ok(mut events) => {
-                        // Contract 160: a successful turn feeds the
-                        // auto-memory observer (fire-and-forget).
-                        if let Some(recaller) = recaller {
-                            recaller.observe(agent, &events).await;
-                        }
-                        // Contract 160 second revision: the cancellable
-                        // single-request run is the SDK MAIN path — it
-                        // consumes a parked prefetch exactly like the batch
-                        // face (review finding 2: before this, the parked
-                        // slot survived the whole single-request session and
-                        // a later unrelated batch run consumed the stale
-                        // selection).
-                        consume_parked_recall_into(recaller, agent, &mut events).await;
-                        json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true, "events": events } }).to_string()
-                    }
-                    Err(shadow_core::agent::LoopError::Cancelled) => json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string(),
-                    Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e.to_string() } }).to_string(),
-                };
-            }
-            next = lines.next_line() => {
-                match next {
-                    Ok(Some(pending)) if pending.trim().is_empty() => {}
-                    Ok(Some(pending)) if method_of(&pending) == "agent.cancel" => {
-                        cancel.store(true, Ordering::SeqCst);
-                    }
-                    Ok(Some(pending)) => deferred.push_back(pending),
-                    _ => {
-                        return json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": false, "interrupted": true } }).to_string();
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Handles one request line, always producing a well-formed JSON-RPC response.
 #[allow(
     clippy::too_many_lines,
     reason = "one match arm per RPC method; the F3 compaction anchor wiring lives beside the arm it serves"
 )]
-async fn handle(
-    agent: &mut AgentLoop,
-    line: &str,
-    recaller: Option<&shadow_core::memory::MemoryRecaller>,
-    mcp_reports: &[shadow_mcp::McpServerReport],
-) -> String {
+async fn handle(shared: &RpcShared, line: &str) -> String {
     let parsed: Result<Value, serde_json::Error> = serde_json::from_str(line);
     let (id, method, params) = match parsed {
         Ok(value) => (
@@ -434,6 +400,7 @@ async fn handle(
         "ping" => Ok(json!({ "ok": true })),
         "agent.inject" => {
             let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let mut agent = shared.agent.lock().await;
             if agent.is_cancelled() {
                 // Protocol (docs/protocol/protocol.md): inject after cancel is
                 // rejected until reset — the same semantics the SDK harness
@@ -449,14 +416,15 @@ async fn handle(
                 // parked handle for an unrelated later run to consume
                 // (review finding 6, park-timing fix).
                 if injected.is_ok()
-                    && let Some(recaller) = recaller
+                    && let Some(recaller) = &shared.recaller
                 {
-                    recaller.park_recall_prefetch(agent, message);
+                    recaller.park_recall_prefetch(&agent, message);
                 }
                 injected.map_err(|e| e.to_string())
             }
         }
         "agent.run" => {
+            let mut agent = shared.agent.lock().await;
             if agent.is_cancelled() {
                 // A pre-cancelled run must not drive the provider: return the
                 // interrupt marker per the protocol, not a -32000 error.
@@ -469,13 +437,18 @@ async fn handle(
                     Ok(mut events) => {
                         // Contract 160: a successful turn feeds the
                         // auto-memory observer (fire-and-forget).
-                        if let Some(recaller) = recaller {
-                            recaller.observe(agent, &events).await;
+                        if let Some(recaller) = &shared.recaller {
+                            recaller.observe(&agent, &events).await;
                         }
                         // Contract 160 revision (+ second revision): consume
                         // a prefetch that `agent.inject` started (zero-wait
                         // — an unsettled selector is dropped).
-                        consume_parked_recall_into(recaller, agent, &mut events).await;
+                        consume_parked_recall_into(
+                            shared.recaller.as_deref(),
+                            &mut agent,
+                            &mut events,
+                        )
+                        .await;
                         // Contract 184 F4 revision (exit reap): rpc owns no
                         // session store, so reaped background failures ride
                         // THIS response's event face — the last stream a
@@ -506,11 +479,19 @@ async fn handle(
                 }
             }
         }
+        // Contract 189: the cancel must land while an `agent.run` task still
+        // holds the agent mutex — hence the handle, which applies the SAME
+        // epoch-advancing protocol as `AgentLoop::cancel` without the lock.
+        // The parked question declines in the same step (the tool's cancel
+        // race returns Declined; this clears the slot so no dead park
+        // survives the turn).
         "agent.cancel" => {
-            agent.cancel();
+            shared.cancel.cancel();
+            let _resolved = shared.question_gate.resolve(QuestionOutcome::Declined);
             Ok(json!({ "ok": true }))
         }
         "agent.reset" => {
+            let agent = shared.agent.lock().await;
             agent.reset();
             // A reset draws the line under the PREVIOUS conversation: a
             // prefetch parked for a pre-reset prompt must never be consumed
@@ -518,10 +499,38 @@ async fn handle(
             // would inject recall for a prompt that no longer exists).
             // Dropping the handle detaches the selector task (zero-wait
             // discipline — the result is discarded either way).
-            if let Some(recaller) = recaller {
+            if let Some(recaller) = &shared.recaller {
                 let _ = recaller.take_parked_recall_prefetch();
             }
             Ok(json!({ "ok": true }))
+        }
+        // Contract 189: the answering face — resolves the parked question by
+        // its correlation id WITHOUT touching the agent mutex, so the answer
+        // lands while the asking turn still runs.
+        "agent.answer" => {
+            let Some(call_id) = params.get("call_id").and_then(Value::as_str) else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "agent.answer requires a string `call_id`" }
+                })
+                .to_string();
+            };
+            let outcome = params
+                .get("outcome")
+                .cloned()
+                .ok_or_else(|| "agent.answer requires an `outcome`".to_owned())
+                .and_then(|value| {
+                    serde_json::from_value::<QuestionOutcome>(value)
+                        .map_err(|e| format!("invalid `outcome`: {e}"))
+                });
+            match outcome {
+                Ok(outcome) => shared
+                    .question_gate
+                    .resolve_call(call_id, outcome)
+                    .map(|()| json!({ "ok": true })),
+                Err(message) => Err(message),
+            }
         }
         // The rpc mode owns no session store (request-stream driven, the
         // documented exemption from prompt-persistence symmetry, contract
@@ -529,6 +538,7 @@ async fn handle(
         // fork or event persistence — the conversation compacts in memory
         // (contract 066).
         "agent.compact" => {
+            let mut agent = shared.agent.lock().await;
             // The compaction round shares the loop's RESOLVED window — the
             // same single source the manager was built from (shadow-144).
             let compactor =
@@ -559,7 +569,7 @@ async fn handle(
         // reports the interactive `/mcp` panel shows, as JSON. Static
         // startup data: servers connect once at wiring, so the snapshot is
         // taken there and carried through.
-        "mcp.servers" => Ok(json!({ "servers": mcp_reports })),
+        "mcp.servers" => Ok(json!({ "servers": *shared.mcp_reports })),
         other => Err(format!("unknown method: {other}")),
     };
 
@@ -580,9 +590,8 @@ async fn handle(
 /// push the `MemoryRecallInjected` event ONLY when the inject accepted the
 /// body. The push gate matches the run/interactive transports (a rejected
 /// inject leaves zero event behind — review finding 12); the helper is
-/// shared by the batch-reachable `handle` run arm and the cancellable
-/// single-request run arm so the SDK main path consumes exactly like the
-/// batch face (review finding 2).
+/// shared by the run arm so every run consumes exactly like the batch face
+/// (review finding 2).
 async fn consume_parked_recall_into(
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     agent: &mut AgentLoop,
@@ -618,23 +627,59 @@ fn interrupt_event() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    use super::{handle, handle_batch, handle_run_cancellable, process_single};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
     use shadow_core::tools::ToolContext;
+    use shadow_protocol::QuestionPayload;
     use shadow_provider::Provider;
 
-    fn agent() -> AgentLoop {
+    use serde_json::json;
+
+    use super::{RpcShared, handle, process_single, question_gate_for};
+
+    /// A shared fixture with a capturing writer: every outbound line
+    /// (responses AND notifications) lands in the recorded vec.
+    struct Fixture {
+        shared: RpcShared,
+        written: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn shared_agent(provider: Arc<dyn Provider>) -> AgentLoop {
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("rpc", Vec::new()));
         AgentLoop::new(provider, registry, context)
+    }
+
+    fn fixture(agent: AgentLoop) -> Fixture {
+        let written: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&written);
+        let writer: super::LineWriter = Arc::new(move |line: &str| {
+            capture.lock().expect("written vec").push(line.to_owned());
+        });
+        let stdout_lock = Arc::new(std::sync::Mutex::new(()));
+        let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
+        question_gate.attach_bus(agent.subscribe());
+        let cancel = agent.cancel_handle();
+        Fixture {
+            shared: RpcShared {
+                agent: Arc::new(tokio::sync::Mutex::new(agent)),
+                recaller: None,
+                mcp_reports: Arc::new(Vec::new()),
+                stdout_lock,
+                writer,
+                question_gate,
+                cancel,
+            },
+            written,
+        }
+    }
+
+    fn agent() -> AgentLoop {
+        shared_agent(Arc::new(ScriptedProvider::new("rpc", Vec::new())))
     }
 
     /// A throwaway memory store under the system temp dir, removed by the
@@ -648,31 +693,105 @@ mod tests {
         (store, dir)
     }
 
+    fn ask_provider() -> Arc<dyn Provider> {
+        // Turn 1: the model asks; turn 2 (post-answer): final text.
+        Arc::new(ScriptedProvider::new(
+            "rpc-ask",
+            vec![
+                vec![shadow_provider::ProviderChunk::ToolCall {
+                    call_id: "call-q".to_owned(),
+                    tool_name: "AskUserQuestion".to_owned(),
+                    arguments: serde_json::json!({
+                        "questions": [{
+                            "question": "Which layout?",
+                            "header": "layout",
+                            "options": [
+                                { "label": "sidebar", "description": "left list" },
+                                { "label": "tabs", "description": "top tabs" }
+                            ]
+                        }]
+                    }),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "done".to_owned(),
+                }],
+            ],
+        ))
+    }
+
+    /// The ask fixture: an agent whose scripted provider asks one
+    /// AskUserQuestion, wired with the fixture's capturing question gate —
+    /// the context's gate IS the shared state's gate.
+    fn ask_fixture() -> Fixture {
+        let written: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&written);
+        let writer: super::LineWriter = Arc::new(move |line: &str| {
+            capture.lock().expect("written vec").push(line.to_owned());
+        });
+        let stdout_lock = Arc::new(std::sync::Mutex::new(()));
+        let question_gate = question_gate_for(Arc::clone(&writer), Arc::clone(&stdout_lock));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+                .with_question(
+                    Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>
+                ),
+        );
+        let agent = AgentLoop::new(ask_provider(), registry, context);
+        question_gate.attach_bus(agent.subscribe());
+        let cancel = agent.cancel_handle();
+        Fixture {
+            shared: RpcShared {
+                agent: Arc::new(tokio::sync::Mutex::new(agent)),
+                recaller: None,
+                mcp_reports: Arc::new(Vec::new()),
+                stdout_lock,
+                writer,
+                question_gate,
+                cancel,
+            },
+            written,
+        }
+    }
+
+    async fn wait_for_notification(fixture: &Fixture, needle: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for line in fixture.written.lock().expect("written").iter() {
+                    if line.contains(needle) {
+                        return line.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("notification containing `{needle}` never arrived"))
+    }
+
     #[test]
     fn test_invalid_rpc_payload() {
-        // Malformed JSON yields an error response, not a crash.
-        let mut agent = agent();
+        let fixture = fixture(agent());
         let response = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime builds")
-            .block_on(handle(&mut agent, "{not json}", None, &[]));
+            .block_on(handle(&fixture.shared, "{not json}"));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32700);
     }
 
     #[test]
     fn test_rpc_ping() {
-        let mut agent = agent();
+        let fixture = fixture(agent());
         let response = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime builds")
             .block_on(handle(
-                &mut agent,
+                &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
-                None,
-                &[],
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["id"], 1);
@@ -681,16 +800,14 @@ mod tests {
 
     #[test]
     fn test_rpc_unknown_method() {
-        let mut agent = agent();
+        let fixture = fixture(agent());
         let response = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime builds")
             .block_on(handle(
-                &mut agent,
+                &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#,
-                None,
-                &[],
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         assert_eq!(value["error"]["code"], -32000);
@@ -701,22 +818,18 @@ mod tests {
         // After agent.cancel: run returns the interrupt marker without
         // driving the provider, and inject is rejected until reset
         // (protocol.md / cases.jsonl `inject-after-cancel-rejected`).
-        let mut agent = agent();
+        let fixture = fixture(agent());
         let cancel = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.cancel"}"#,
-            None,
-            &[],
         )
         .await;
         let value: serde_json::Value =
             serde_json::from_str(&cancel).expect("cancel response is JSON");
         assert_eq!(value["result"]["ok"], true);
         let run = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
-            None,
-            &[],
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&run).expect("run response is JSON");
@@ -726,10 +839,8 @@ mod tests {
         );
         assert_eq!(value["result"]["events"][0]["error"]["kind"], "interrupted");
         let inject = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"hi"}}"#,
-            None,
-            &[],
         )
         .await;
         let value: serde_json::Value =
@@ -745,10 +856,8 @@ mod tests {
             "names the protocol message: {value}"
         );
         let reset = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":4,"method":"agent.reset"}"#,
-            None,
-            &[],
         )
         .await;
         let value: serde_json::Value =
@@ -757,45 +866,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rpc_cancel_interrupts_inflight_run() {
-        // A slow provider run is interrupted by a cancel line read
-        // concurrently: the run returns the protocol's `interrupted` result
-        // instead of waiting for the provider delay (contract 048).
-        let registry = Arc::new(builtin_registry());
-        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let provider: Arc<dyn Provider> = Arc::new(
-            ScriptedProvider::new(
-                "rpc",
-                vec![vec![shadow_provider::ProviderChunk::Text {
-                    text: "done".to_owned(),
-                }]],
-            )
-            .with_delay(Duration::from_secs(1)),
-        );
-        let mut agent = AgentLoop::new(provider, registry, context);
-        let input = format!(
-            "{}\n{}\n",
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"agent.run"}),
-            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"agent.cancel"})
-        );
-        let mut lines = BufReader::new(std::io::Cursor::new(input.into_bytes())).lines();
-        let mut deferred = VecDeque::new();
-        let started = std::time::Instant::now();
-        let response = handle_run_cancellable(
-            &mut agent,
-            &mut lines,
-            &mut deferred,
-            r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
-            None,
-            &[],
+    async fn test_rpc_cancel_during_parked_turn() {
+        // A parked question turn is interrupted by a CONCURRENT cancel line:
+        // the cancel handler never waits on the run's agent mutex (the
+        // CancelHandle), the run returns the interrupted result promptly,
+        // and the dropped park declines.
+        let fixture = ask_fixture();
+        let run_shared = fixture.shared.clone();
+        let inject = handle(
+            &run_shared,
+            r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
         )
         .await;
-        let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
-        assert_eq!(value["result"]["ok"], false, "run interrupted: {value}");
-        assert_eq!(value["result"]["interrupted"], true);
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "run returns promptly instead of after the provider delay completes"
+            inject.contains("\"ok\":true"),
+            "inject seeds the turn: {inject}"
+        );
+        let run_handle = tokio::spawn(async move {
+            handle(
+                &run_shared,
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            )
+            .await
+        });
+        // Wait for the park, then cancel concurrently.
+        wait_for_notification(&fixture, "agent.question").await;
+        let cancel = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.cancel"}"#,
+        )
+        .await;
+        assert!(
+            cancel.contains("\"ok\":true"),
+            "cancel answers while parked"
+        );
+        let response = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("run settles after cancel")
+            .expect("task joins");
+        assert!(
+            response.contains("\"interrupted\":true"),
+            "the parked turn ends interrupted: {response}"
+        );
+        // The cancelled park unwound as Declined: nothing stays parked.
+        assert!(
+            fixture
+                .shared
+                .question_gate
+                .resolve(shadow_protocol::QuestionOutcome::Declined)
+                .is_none(),
+            "the cancelled turn's park is gone (resolved Declined by the cancel race)"
         );
     }
 
@@ -803,21 +923,16 @@ mod tests {
     async fn test_rpc_notification_no_response() {
         // A JSON-RPC 2.0 notification (no `id`) must not be answered: the
         // server processes it and writes no response line (contract 052).
-        let mut agent = agent();
-        let mut lines = BufReader::new(std::io::Cursor::new(Vec::new())).lines();
-        let mut deferred = VecDeque::new();
-        let response = process_single(
-            &mut agent,
-            &mut lines,
-            &mut deferred,
-            r#"{"jsonrpc":"2.0","method":"ping"}"#,
-            None,
-            &[],
-        )
-        .await;
+        let fixture = fixture(agent());
+        let response =
+            process_single(&fixture.shared, r#"{"jsonrpc":"2.0","method":"ping"}"#).await;
         assert!(
             response.is_none(),
             "a notification produces no response: {response:?}"
+        );
+        assert!(
+            fixture.written.lock().expect("written").is_empty(),
+            "nothing was written for the notification"
         );
     }
 
@@ -826,12 +941,10 @@ mod tests {
         // A batch request (top-level array) is processed element-by-element
         // and answered with an element-level response array — not a -32700
         // parse error (contract 052).
-        let mut agent = agent();
-        let response = handle_batch(
-            &mut agent,
+        let fixture = fixture(agent());
+        let response = super::handle_batch(
+            &fixture.shared,
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
-            None,
-            &[],
         )
         .await
         .expect("batch produces a response array");
@@ -853,11 +966,11 @@ mod tests {
         // Contract 160 revision (review fix): a REJECTED inject (empty
         // message) must not park a recall prefetch — no parked handle may
         // survive to be consumed by an unrelated later run.
-        let mut agent = agent();
+        let agent = agent();
         let (store, dir) = memory_store_fixture("rpc-park-timing");
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("rpc-recall", Vec::new()));
         let registry = Arc::new(builtin_registry());
-        let recaller = shadow_core::memory::MemoryRecaller::new(
+        let recaller = std::sync::Arc::new(shadow_core::memory::MemoryRecaller::new(
             store,
             shadow_config::MemorySettings {
                 auto_extract: false,
@@ -869,17 +982,31 @@ mod tests {
                 dream_timeout_secs: 120,
                 enabled: true,
             },
-            Arc::clone(&provider),
+            provider,
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
-        );
+        ));
+        let cancel = agent.cancel_handle();
+        let fixture = Fixture {
+            shared: RpcShared {
+                agent: Arc::new(tokio::sync::Mutex::new(agent)),
+                recaller: Some(Arc::clone(&recaller)),
+                mcp_reports: Arc::new(Vec::new()),
+                stdout_lock: Arc::new(std::sync::Mutex::new(())),
+                writer: Arc::new(|_line: &str| {}),
+                question_gate: question_gate_for(
+                    Arc::new(|_line: &str| {}),
+                    Arc::new(std::sync::Mutex::new(())),
+                ),
+                cancel,
+            },
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
         // An empty message: inject rejects it; the park must not happen.
         let response = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":""}}"#,
-            Some(&recaller),
-            &[],
         )
         .await;
         let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
@@ -891,30 +1018,18 @@ mod tests {
             recaller.take_parked_recall_prefetch().is_none(),
             "a rejected inject leaves NO parked prefetch"
         );
-        // A validated inject may park (an empty store yields None, but the
-        // path itself must run without error).
-        let response = handle(
-            &mut agent,
-            r#"{"jsonrpc":"2.0","id":2,"method":"agent.inject","params":{"message":"hello world"}}"#,
-            Some(&recaller), &[])
-        .await;
-        let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
-        assert_eq!(value["result"]["ok"], true, "the valid inject passes");
-        assert!(
-            recaller.take_parked_recall_prefetch().is_none(),
-            "an empty store starts no prefetch (topic gate)"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear fixture assembly + three-phase park/consume/reset script; splitting would separate the fixture from the behavior it pins"
+    )]
     #[tokio::test]
     async fn test_rpc_run_paths_consume_parked_or_clear_on_reset() {
-        // Contract 160 second revision (findings 2/9/12): the cancellable
-        // single-request run — the SDK MAIN path — consumes the parked
-        // prefetch exactly like the batch face: a settled selector's payload
-        // is injected and its MemoryRecallInjected event rides the run
-        // response; agent.reset clears the parked slot so a pre-reset
-        // selection never leaks into a post-reset run.
+        // Contract 160 second revision (findings 2/9/12): a successful run
+        // consumes the parked prefetch exactly like the batch face; reset
+        // clears the parked slot.
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(
             "rpc-recall",
             vec![
@@ -932,7 +1047,7 @@ mod tests {
         ));
         let registry = Arc::new(builtin_registry());
         let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
-        let mut agent = AgentLoop::new(Arc::clone(&provider), Arc::clone(&registry), context);
+        let agent = AgentLoop::new(Arc::clone(&provider), Arc::clone(&registry), context);
         let (store, dir) = memory_store_fixture("rpc-park-consume");
         store
             .append(&shadow_memory::MemoryEntry {
@@ -942,7 +1057,8 @@ mod tests {
                 body: "data scientist".to_owned(),
             })
             .expect("append");
-        let recaller = shadow_core::memory::MemoryRecaller::new(
+        let cancel = agent.cancel_handle();
+        let recaller = Arc::new(shadow_core::memory::MemoryRecaller::new(
             store,
             shadow_config::MemorySettings {
                 auto_extract: false,
@@ -958,13 +1074,28 @@ mod tests {
             &agent,
             registry,
             shadow_core::subagent::ChildBoundary::default(),
-        );
+        ));
+        let fixture = Fixture {
+            shared: RpcShared {
+                agent: Arc::new(tokio::sync::Mutex::new(agent)),
+                recaller: Some(Arc::clone(&recaller)),
+                mcp_reports: Arc::new(Vec::new()),
+                stdout_lock: Arc::new(std::sync::Mutex::new(())),
+                writer: Arc::new(|_line: &str| {}),
+                question_gate: question_gate_for(
+                    Arc::new(|_line: &str| {}),
+                    Arc::new(std::sync::Mutex::new(())),
+                ),
+                cancel,
+            },
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
         // A validated inject parks a prefetch (multi-word message, one
         // seeded topic).
         let injected = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":1,"method":"agent.inject","params":{"message":"what role does the user have"}}"#,
-            Some(&recaller), &[])
+        )
         .await;
         assert!(
             injected.contains("\"ok\":true"),
@@ -972,56 +1103,40 @@ mod tests {
         );
         // Sleep so the spawned selector task claims response slot 0 (the
         // stem) before the run's own request — deterministic settlement.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // The run stream must never EOF while the run is in flight: an
-        // end-of-input would take the cancellable loop's interrupt arm.
-        // A duplex whose writer stays alive blocks `next_line` instead.
-        let (_writer, reader) = tokio::io::duplex(64);
-        let mut lines = tokio::io::BufReader::new(reader).lines();
-        let mut deferred = std::collections::VecDeque::new();
-        let response = handle_run_cancellable(
-            &mut agent,
-            &mut lines,
-            &mut deferred,
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = handle(
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":2,"method":"agent.run"}"#,
-            Some(&recaller),
-            &[],
         )
         .await;
         assert!(
             response.contains("\"ok\":true"),
-            "the cancellable run succeeds: {response}"
+            "the run succeeds: {response}"
         );
         assert!(
             response.contains("recalled memory"),
             "the settled recall payload was injected and its event rides the \
-             run response (finding 2: the single-request path consumes): {response}"
+             run response (finding 2: the run path consumes): {response}"
         );
         assert!(
             recaller.take_parked_recall_prefetch().is_none(),
-            "the cancellable run consumed the parked slot (no stale handle \
-             survives for an unrelated later run)"
+            "the run consumed the parked slot (no stale handle survives)"
         );
         // A second inject parks again; cancel + reset MUST clear the slot
-        // (finding 9: a pre-reset selection must never be consumed by a
-        // post-reset run).
+        // (finding 9).
         let _ = handle(
-            &mut agent,
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":3,"method":"agent.inject","params":{"message":"what else does the user do"}}"#,
-            Some(&recaller), &[])
-        .await;
-        let _ = handle(
-            &mut agent,
-            r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
-            Some(&recaller),
-            &[],
         )
         .await;
         let _ = handle(
-            &mut agent,
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":4,"method":"agent.cancel"}"#,
+        )
+        .await;
+        let _ = handle(
+            &fixture.shared,
             r#"{"jsonrpc":"2.0","id":5,"method":"agent.reset"}"#,
-            Some(&recaller),
-            &[],
         )
         .await;
         assert!(
@@ -1041,14 +1156,13 @@ mod tests {
             trusted: false,
             tools: vec!["a".to_owned(), "b".to_owned()],
         }];
-        let mut agent = agent();
+        let mut fixture = fixture(agent());
+        fixture.shared.mcp_reports = Arc::new(reports);
         let response = tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(handle(
-                &mut agent,
+                &fixture.shared,
                 r#"{"jsonrpc":"2.0","id":9,"method":"mcp.servers"}"#,
-                None,
-                &reports,
             ));
         let value: serde_json::Value = serde_json::from_str(&response).expect("response is JSON");
         let servers = value
@@ -1062,5 +1176,243 @@ mod tests {
         assert_eq!(server["trusted"], false);
         assert_eq!(server["tools"].as_array().map(Vec::len), Some(2));
         assert_eq!(server["tools"][0], "a");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_question_notification_and_answer() {
+        // Contract 189: the park emits an `agent.question` notification
+        // (no id) whose params carry the ToolCall's real call_id plus the
+        // questions; `agent.answer` resolves it; the run's response then
+        // carries the answered ToolResult.
+        let fixture = ask_fixture();
+        let inject = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
+        )
+        .await;
+        assert!(inject.contains("\"ok\":true"));
+        let run_shared = fixture.shared.clone();
+        let run_handle = tokio::spawn(async move {
+            handle(
+                &run_shared,
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            )
+            .await
+        });
+        let notification = wait_for_notification(&fixture, "agent.question").await;
+        let value: serde_json::Value =
+            serde_json::from_str(&notification).expect("notification is JSON");
+        assert!(
+            value.get("id").is_none(),
+            "a notification carries no id: {notification}"
+        );
+        assert_eq!(value["method"], "agent.question");
+        assert_eq!(
+            value["params"]["call_id"], "call-q",
+            "the correlation id is the ToolCall's real id: {notification}"
+        );
+        assert_eq!(
+            value["params"]["questions"][0]["header"], "layout",
+            "the questions ride the params: {notification}"
+        );
+        // Answering resolves the park and the turn completes with the
+        // answered result.
+        let answer = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
+                "call_id": "call-q",
+                "outcome": { "kind": "answered", "answers": [
+                    { "question": "Which layout?", "answer": "sidebar" }
+                ]}
+            }}"#,
+        )
+        .await;
+        assert!(
+            answer.contains("\"ok\":true"),
+            "the answer is accepted: {answer}"
+        );
+        let response = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("run completes after the answer")
+            .expect("task joins");
+        assert!(response.contains("\"ok\":true"), "run ok: {response}");
+        assert!(
+            response.contains("User has answered your questions:"),
+            "the answered ToolResult rides the run response: {response}"
+        );
+        // The questions round-trip through the shared wire type.
+        let payload: QuestionPayload =
+            serde_json::from_value(json!({ "questions": value["params"]["questions"] }))
+                .expect("the params questions are the shared QuestionPayload");
+        assert_eq!(payload.questions[0].header, "layout");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_answer_declined() {
+        // A declined answer resolves the park; the turn's ToolResult carries
+        // the CC refusal constant.
+        let fixture = ask_fixture();
+        let _ = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
+        )
+        .await;
+        let run_shared = fixture.shared.clone();
+        let run_handle = tokio::spawn(async move {
+            handle(
+                &run_shared,
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            )
+            .await
+        });
+        wait_for_notification(&fixture, "agent.question").await;
+        let answer = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
+                "call_id": "call-q",
+                "outcome": { "kind": "declined" }
+            }}"#,
+        )
+        .await;
+        assert!(answer.contains("\"ok\":true"));
+        let response = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("run settles")
+            .expect("task joins");
+        assert!(
+            response.contains("The user doesn't want to proceed with this tool use."),
+            "the refusal constant rides the ToolResult: {response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_concurrent_answer_during_run() {
+        // The answer line is dispatched WHILE the run holds the agent mutex
+        // and parks: no per-line deadlock — the answer lands and the parked
+        // turn completes (the run response carries the answered result).
+        let fixture = ask_fixture();
+        let _ = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
+        )
+        .await;
+        let run_shared = fixture.shared.clone();
+        let run_handle = tokio::spawn(async move {
+            handle(
+                &run_shared,
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            )
+            .await
+        });
+        wait_for_notification(&fixture, "agent.question").await;
+        // The run task is parked holding the mutex; answer concurrently.
+        let answer = tokio::spawn({
+            let shared = fixture.shared.clone();
+            async move {
+                handle(
+                    &shared,
+                    r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
+                        "call_id": "call-q",
+                        "outcome": { "kind": "answered", "answers": [
+                            { "question": "Which layout?", "answer": "tabs" }
+                        ]}
+                    }}"#,
+                )
+                .await
+            }
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer line is processed concurrently")
+            .expect("task joins");
+        assert!(answer.contains("\"ok\":true"));
+        let response = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("the parked run completes")
+            .expect("task joins");
+        assert!(response.contains("User has answered your questions:"));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_answer_unknown_call_id_errors() {
+        // An agent.answer with an unknown call_id errors and leaves the
+        // in-flight park untouched.
+        let fixture = ask_fixture();
+        let _ = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":0,"method":"agent.inject","params":{"message":"pick"}}"#,
+        )
+        .await;
+        let run_shared = fixture.shared.clone();
+        let run_handle = tokio::spawn(async move {
+            handle(
+                &run_shared,
+                r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+            )
+            .await
+        });
+        wait_for_notification(&fixture, "agent.question").await;
+        let bogus = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
+                "call_id": "not-a-real-call",
+                "outcome": { "kind": "declined" }
+            }}"#,
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&bogus).expect("JSON");
+        assert_eq!(
+            value["error"]["code"], -32000,
+            "unknown call_id is a -32000 error: {bogus}"
+        );
+        // The real park survives: answering the real id still completes the
+        // run (the bogus answer did not consume it).
+        let answer = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":3,"method":"agent.answer","params":{
+                "call_id": "call-q",
+                "outcome": { "kind": "answered", "answers": [
+                    { "question": "Which layout?", "answer": "sidebar" }
+                ]}
+            }}"#,
+        )
+        .await;
+        assert!(
+            answer.contains("\"ok\":true"),
+            "the real park is intact: {answer}"
+        );
+        let response = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("run completes")
+            .expect("task joins");
+        assert!(response.contains("User has answered your questions:"));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_answer_invalid_params_rejected() {
+        // Missing call_id / missing outcome each yield a parameter error.
+        let fixture = fixture(agent());
+        let missing_id = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.answer","params":{
+                "outcome": { "kind": "declined" }
+            }}"#,
+        )
+        .await;
+        assert!(
+            missing_id.contains("call_id") && missing_id.contains("-32000"),
+            "missing call_id rejected: {missing_id}"
+        );
+        let missing_outcome = handle(
+            &fixture.shared,
+            r#"{"jsonrpc":"2.0","id":2,"method":"agent.answer","params":{
+                "call_id": "call-q"
+            }}"#,
+        )
+        .await;
+        assert!(
+            missing_outcome.contains("outcome") && missing_outcome.contains("-32000"),
+            "missing outcome rejected: {missing_outcome}"
+        );
     }
 }

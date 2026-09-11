@@ -17,6 +17,118 @@
   // capped so long sessions cannot grow the DOM unbounded.
   var MAX_NODES = 500;
   var currentAssistant = null;
+  // The open AskUserQuestion dialog (contract 189): rendered from the
+  // streamed tool_call frame, answered with a question_answer frame.
+  var questionDialog = null;
+
+  // Renders the question dialog from the tool_call frame's arguments. Each
+  // question lists its options (radio for single-select, checkbox for
+  // multiSelect) plus a free-text "Other" row; Submit sends the answered
+  // outcome, Decline sends the declined one (contract 189 wire shape).
+  function openQuestionDialog(callId, questions) {
+    closeQuestionDialog();
+    var dialog = document.createElement("div");
+    dialog.className = "qdialog";
+    questions.forEach(function (q, qIndex) {
+      var block = document.createElement("div");
+      block.className = "qquestion";
+      var title = document.createElement("div");
+      title.className = "qtitle";
+      title.textContent = (qIndex + 1) + ". " + q.question;
+      block.appendChild(title);
+      q.options.forEach(function (opt) {
+        var row = document.createElement("label");
+        row.className = "qoption";
+        var input = document.createElement("input");
+        input.type = q.multiSelect ? "checkbox" : "radio";
+        input.name = "q" + qIndex;
+        input.value = opt.label;
+        row.appendChild(input);
+        var text = document.createElement("span");
+        text.textContent = opt.label + " — " + opt.description;
+        row.appendChild(text);
+        block.appendChild(row);
+      });
+      var other = document.createElement("label");
+      other.className = "qoption qother";
+      var otherInput = document.createElement("input");
+      otherInput.type = q.multiSelect ? "checkbox" : "radio";
+      otherInput.name = "q" + qIndex;
+      otherInput.value = "__other__";
+      other.appendChild(otherInput);
+      var otherText = document.createElement("input");
+      otherText.type = "text";
+      otherText.className = "qother-text";
+      otherText.placeholder = "Other: type something";
+      other.appendChild(otherText);
+      block.appendChild(other);
+      dialog.appendChild(block);
+    });
+    var actions = document.createElement("div");
+    actions.className = "qactions";
+    var submit = document.createElement("button");
+    submit.type = "button";
+    submit.textContent = "Submit";
+    var decline = document.createElement("button");
+    decline.type = "button";
+    decline.className = "qdecline";
+    decline.textContent = "Decline";
+    actions.appendChild(submit);
+    actions.appendChild(decline);
+    dialog.appendChild(actions);
+    document.body.appendChild(dialog);
+    questionDialog = { callId: callId, questions: questions, root: dialog };
+
+    function collectAnswers() {
+      var answers = [];
+      questions.forEach(function (q, qIndex) {
+        var picked = []
+          .slice.call(dialog.querySelectorAll('input[name="q' + qIndex + '"]:checked'))
+          .map(function (input) { return input.value; });
+        var otherText = dialog.querySelector(
+          '.qquestion:nth-of-type(' + (qIndex + 1) + ') .qother-text'
+        );
+        var otherValue = otherText ? otherText.value.trim() : "";
+        var parts = picked
+          .filter(function (value) { return value !== "__other__"; })
+          .map(function (value) { return value; });
+        if (picked.indexOf("__other__") >= 0 && otherValue) {
+          parts.push(otherValue);
+        }
+        if (parts.length) {
+          answers.push({ question: q.question, answer: parts.join(", ") });
+        }
+      });
+      return answers;
+    }
+
+    submit.addEventListener("click", function () {
+      var answers = collectAnswers();
+      ws.send(JSON.stringify({
+        type: "question_answer",
+        call_id: questionDialog.callId,
+        outcome: { kind: "answered", answers: answers }
+      }));
+      appendEvent("user", "answered the questions");
+      closeQuestionDialog();
+    });
+    decline.addEventListener("click", function () {
+      ws.send(JSON.stringify({
+        type: "question_answer",
+        call_id: questionDialog.callId,
+        outcome: { kind: "declined" }
+      }));
+      appendEvent("user", "declined the questions");
+      closeQuestionDialog();
+    });
+  }
+
+  function closeQuestionDialog() {
+    if (questionDialog) {
+      document.body.removeChild(questionDialog.root);
+      questionDialog = null;
+    }
+  }
 
   function setState(label, connected) {
     state.textContent = label;
@@ -82,7 +194,12 @@
       // Frames carry the discriminator at the top level (`type`) and the
       // payload nested under `kind` (the protocol Event shape).
       var kind = event.kind || {};
-      if (event.type === "text_delta") {
+      if (event.type === "tool_call" && kind.tool_name === "AskUserQuestion") {
+        // The question dialog renders from the ordinary tool_call frame —
+        // zero dedicated downstream frames (contract 189).
+        openQuestionDialog(kind.call_id, (kind.arguments || {}).questions || []);
+        appendEvent("info", "the assistant is asking you a question");
+      } else if (event.type === "text_delta") {
         appendDelta(kind.text || "");
       } else if (event.type === "user_prompt") {
         // The server echoes the prompt; the composer already rendered it.

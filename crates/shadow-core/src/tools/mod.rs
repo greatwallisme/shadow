@@ -1,7 +1,12 @@
 //! Tool system (contract 006): tool definitions, registry and orchestration.
 
+pub mod ask;
 pub mod orchestrator;
 
+pub use ask::{
+    ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
+    QuestionNotify, answered_text, clarify_feedback,
+};
 pub use orchestrator::{ResultLimits, ToolOrchestrator};
 
 use std::path::{Path, PathBuf};
@@ -438,6 +443,11 @@ pub struct ToolContext {
     /// The `read` image branch reads ONLY this flag — never a vendor name
     /// (capability single-source discipline).
     pub accepts_images: bool,
+    /// Interactive question gate for `AskUserQuestion` (contract 189):
+    /// `None` (the headless default) fails the call with the explicit
+    /// no-interactive-user error — the same shape as an ask-gated call
+    /// without an approval gate.
+    pub question: Option<Arc<dyn QuestionGate>>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -489,6 +499,7 @@ impl ToolContext {
             bash_command_prefix: None,
             web_search: None,
             accepts_images: false,
+            question: None,
         }
     }
 
@@ -512,6 +523,15 @@ impl ToolContext {
     #[must_use]
     pub fn with_approval(mut self, gate: Arc<dyn ApprovalGate>) -> Self {
         self.approval = Some(gate);
+        self
+    }
+
+    /// Attaches the interactive question gate (contract 189), the
+    /// `AskUserQuestion` park surface — same injection-point shape as
+    /// [`Self::with_approval`].
+    #[must_use]
+    pub fn with_question(mut self, gate: Arc<dyn QuestionGate>) -> Self {
+        self.question = Some(gate);
         self
     }
 

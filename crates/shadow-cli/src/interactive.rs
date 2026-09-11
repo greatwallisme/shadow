@@ -72,6 +72,31 @@ enum ApprovalSignal {
     },
 }
 
+/// The loop-directed question signal (contract 189): a question parked on
+/// the shared question gate and the full-screen dialog must open. The same
+/// park-driven discipline as [`ApprovalSignal`] — the audit wire carries the
+/// ToolCall / ToolResult events, never the dialog state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QuestionSignal {
+    Opened {
+        payload: shadow_protocol::QuestionPayload,
+    },
+}
+
+/// Builds the interactive question gate (contract 189): the shared park gate
+/// with the dialog-open signal on its notify channel.
+fn question_gate_with(
+    notify: tokio::sync::mpsc::UnboundedSender<QuestionSignal>,
+) -> std::sync::Arc<shadow_core::tools::ParkQuestionGate> {
+    std::sync::Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+        move |payload, _call_id| {
+            let _unused = notify.send(QuestionSignal::Opened {
+                payload: payload.clone(),
+            });
+        },
+    )))
+}
+
 impl shadow_core::tools::ApprovalGate for DialogApprovalGate {
     fn approve<'a>(
         &'a self,
@@ -173,6 +198,10 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // outside `build_agent` so the receiver belongs to the loop task alone.
     let (notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
     let approval_gate = Arc::new(DialogApprovalGate::new(notify_tx));
+    // The question dialog rides the same park-signal shape (contract 189):
+    // gate here, receiver owned by the loop task alone.
+    let (question_tx, question_rx) = tokio::sync::mpsc::unbounded_channel();
+    let question_gate = question_gate_with(question_tx);
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
@@ -181,6 +210,7 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
         no_approve,
         &mut session_id,
         Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
+        Some(Arc::clone(&question_gate)),
     )
     .await
     {
@@ -193,7 +223,18 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
     match context.mode() {
-        Mode::Tui => run_tui(context, approval_gate, notify_rx, session_id, assembled).await,
+        Mode::Tui => {
+            run_tui(
+                context,
+                approval_gate,
+                notify_rx,
+                question_gate,
+                question_rx,
+                session_id,
+                assembled,
+            )
+            .await
+        }
         Mode::Plain | Mode::Headless => {
             if !restored.is_empty() {
                 for event in restored {
@@ -249,6 +290,7 @@ async fn build_agent(
     no_approve: bool,
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
+    question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
 ) -> Result<TuiAssembly, String> {
     // Contract 184 F5 (revision): the single shared precheck runs FIRST —
     // the precheck physically precedes `build_provider` in every entry mode,
@@ -327,6 +369,14 @@ async fn build_agent(
         Some(gate) => context.with_approval(gate),
         None => context,
     };
+    // The question gate (contract 189): the same injection-point shape —
+    // interactive sessions park AskUserQuestion on the dialog gate.
+    let context = match question_gate.as_ref() {
+        Some(gate) => {
+            context.with_question(Arc::clone(gate) as Arc<dyn shadow_core::tools::QuestionGate>)
+        }
+        None => context,
+    };
     let limits = shadow_config::resolve_session_limits(
         provider.capability().context_window,
         config.as_ref(),
@@ -351,6 +401,12 @@ async fn build_agent(
     // Contract 163: the lifecycle-hook channel rides the shared assembly;
     // the wired context feeds the agent-hook bridge (163 review fix F2).
     crate::run::apply_hooks(&mut agent, &wired_context, config.as_ref())?;
+    // Contract 189: the question gate learns each park's call_id from the
+    // event bus (the ToolCall event precedes the orchestrator's run), so the
+    // subscription attaches here — after the loop exists, before any turn.
+    if let Some(gate) = &question_gate {
+        gate.attach_bus(agent.subscribe());
+    }
     // Contract 160: resolve the memory store and typed settings once (invalid
     // `[memory]` keys fail the session build — the classified startup error,
     // never a silent default), render the index layer into the composed
@@ -426,6 +482,8 @@ async fn run_tui(
     context: TermContext,
     approval_gate: Arc<DialogApprovalGate>,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
+    question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     session_id: Option<String>,
     assembled: TuiAssembly,
 ) -> ExitCode {
@@ -539,6 +597,8 @@ async fn run_tui(
             color: context.color_mode(),
             approval_gate: &approval_gate,
             notify_rx,
+            question_gate: &question_gate,
+            question_rx,
             tool_context: &tool_context,
             shutdown_rx,
             hangup_tx,
@@ -1410,6 +1470,9 @@ fn hangup_decision(ready: i32, errno: Option<i32>, revents: i16) -> bool {
 /// completion debounce deadline that demands a loop-back so the head-of-body
 /// refresh turns the dirty flag into a menu (contract 152 revision).
 enum IdleWake {
+    /// A question dialog signal arrived with no turn to own it (contract
+    /// 189): the same stale-window discipline as [`IdleWake::Approval`].
+    Question,
     /// A key / resize / paste event, or the receive timeout.
     Event(Result<Option<Event>, tokio::time::error::Elapsed>),
     /// The completion debounce deadline elapsed.
@@ -1441,6 +1504,8 @@ struct TuiLoop<'a> {
     color: ColorMode,
     approval_gate: &'a DialogApprovalGate,
     notify_rx: tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &'a shadow_core::tools::ParkQuestionGate,
+    question_rx: tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &'a shadow_core::ToolContext,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
@@ -1476,6 +1541,8 @@ async fn event_loop(
         color,
         approval_gate,
         mut notify_rx,
+        question_gate,
+        mut question_rx,
         tool_context,
         mut shutdown_rx,
         hangup_tx,
@@ -1698,6 +1765,12 @@ async fn event_loop(
                 signal.expect("gate sender outlives the interactive session");
                 IdleWake::Approval
             }
+            // The question dialog's late-park arm (contract 189): same
+            // window discipline as the approval arm above.
+            signal = question_rx.recv() => {
+                signal.expect("question gate sender outlives the session");
+                IdleWake::Question
+            }
             // The arm future must CONSTRUCT safely even after the task was
             // consumed (tokio::select! builds every arm expression before
             // the preconditions gate polling): a taken handle rides
@@ -1728,6 +1801,13 @@ async fn event_loop(
                 // drains the slot as Deny). Drawing nothing here keeps the
                 // idle frame unchanged.
                 model.approval = None;
+                continue;
+            }
+            IdleWake::Question => {
+                // The question twin of the approval arm (contract 189): a
+                // park whose turn already died resolves Declined on the next
+                // reset; the dialog never survives into the idle frame.
+                model.question = None;
                 continue;
             }
             IdleWake::McpWiring(joined) => {
@@ -1942,6 +2022,16 @@ async fn event_loop(
             }
             continue;
         }
+        // The question dialog owns the keyboard exclusively while open
+        // (contract 189, the same mode-exclusivity discipline): unlisted
+        // keys are swallowed here, never leaked into the editor — typing
+        // feeds the Other input, navigation walks the dialog.
+        if model.question.is_some() {
+            if let Some(key) = question_view_key(&event, true) {
+                apply_question_key(question_gate, model, key);
+            }
+            continue;
+        }
         // All key routing goes through the pure reducer (contract 131): the
         // loop is a thin shell that executes the returned action.
         let action = key_router(&event, &mut router, false, prompt.text());
@@ -2041,6 +2131,8 @@ async fn event_loop(
                             branch,
                             approval_gate,
                             &mut notify_rx,
+                            question_gate,
+                            &mut question_rx,
                             tool_context,
                             recaller,
                             &mut rx,
@@ -2685,6 +2777,8 @@ async fn drive_turn(
     branch: &str,
     approval_gate: &DialogApprovalGate,
     notify_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApprovalSignal>,
+    question_gate: &shadow_core::tools::ParkQuestionGate,
+    question_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QuestionSignal>,
     tool_context: &shadow_core::ToolContext,
     recaller: Option<&shadow_core::memory::MemoryRecaller>,
     rx: &mut tokio::sync::mpsc::Receiver<Event>,
@@ -2733,6 +2827,10 @@ async fn drive_turn(
     // A fresh turn must not inherit queued decisions from a
     // cancelled/dead predecessor (contract 153).
     approval_gate.reset(notify_rx);
+    // The question twin (contract 189): drain stale dialog-open signals and
+    // decline any leftover park.
+    while question_rx.try_recv().is_ok() {}
+    let _resolved = question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
     // Mid-turn streaming persistence (contract 155): per-turn
     // cursor, so no state leaks across turns. The flush lane
     // carries each throttled batch to a blocking task, so the
@@ -2786,6 +2884,11 @@ async fn drive_turn(
                 // A finished turn cannot still be asking (contract
                 // 153): any unresolved dialog is stale.
                 model.approval = None;
+                // The question twin (contract 189): a finished turn's
+                // leftover park declines and its dialog closes.
+                let _resolved =
+                    question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
+                model.question = None;
                 let events = match result {
                     Ok(events) => {
                         // Settle the mid-turn flush task FIRST
@@ -2973,6 +3076,24 @@ async fn drive_turn(
                 // Approval notify is an immediate wake (contract
                 // 176): the dialog opening paints the same frame
                 // (169's same-frame visibility, now explicit).
+                if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                }
+            }
+            // Park-driven question dialog (contract 189): the dialog opens
+            // from the gate's signal, never from the audit event stream —
+            // and it paints the same frame it opens in.
+            signal = question_rx.recv() => {
+                if let Some(QuestionSignal::Opened { payload }) = signal {
+                    model.question = Some(shadow_tui::render::QuestionView::new(payload));
+                    model.activity.streaming = false;
+                }
                 if render_policy(WakeKind::ApprovalNotify) == DrawDecision::DrawNow {
                     frame_dirty = false;
                     if terminal
@@ -3245,6 +3366,22 @@ async fn drive_turn(
                     }
                     continue;
                 }
+                // The question dialog owns the keyboard exclusively while
+                // open (contract 189): same discipline as the approval view
+                // above — unlisted keys never reach the router.
+                if model.question.is_some() {
+                    if let Some(key) = question_view_key(&event, true) {
+                        apply_question_key(question_gate, model, key);
+                    }
+                    frame_dirty = false;
+                    if terminal
+                        .draw(|frame| renderer.draw(frame, model))
+                        .is_err()
+                    {
+                        return TurnDrive::Exit;
+                    }
+                    continue;
+                }
                 let action = key_router(&event, router, true, prompt.text());
                 match action {
                     UiAction::Interrupt => {
@@ -3258,6 +3395,12 @@ async fn drive_turn(
                         // revision).
                         approval_gate.cancel_all_deny();
                         model.approval = None;
+                        // The cancelled turn's parked question declines
+                        // (contract 189): the turn unwinds with the refusal
+                        // backfilled, never hangs on the dialog.
+                        let _resolved = question_gate
+                            .resolve(shadow_protocol::QuestionOutcome::Declined);
+                        model.question = None;
                     }
                     UiAction::Exit => return TurnDrive::Exit,
                     UiAction::Scroll(delta) => model.scroll_by(delta),
@@ -3544,6 +3687,138 @@ fn approval_view_key(event: &Event, dialog_open: bool) -> Option<ApprovalKey> {
             Some(ApprovalKey::CancelRequest)
         }
         _ => None,
+    }
+}
+
+/// One key's meaning inside the open question dialog (contract 189). The
+/// dialog owns the keyboard exclusively (the approval-view discipline):
+/// every listed key drives the dialog, everything else is ignored outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionKey {
+    /// Move the cursor / review selection (`Up` / `Down`); carries direction.
+    Navigate(bool),
+    /// Enter — activate the row at the cursor.
+    Enter,
+    /// Space — toggle the multiSelect row at the cursor.
+    Space,
+    /// Esc — decline the whole dialog.
+    Escape,
+    /// Tab / Right — next question page (review past the last).
+    NextPage,
+    /// Shift+Tab / Left — previous page.
+    PrevPage,
+    /// A character for the Other input.
+    Char(char),
+    /// Backspace in the Other input.
+    Backspace,
+    /// A digit key 1-9 (direct select / footer activation).
+    Digit(usize),
+    /// Ctrl-C — retire only the dialog (decline); the turn keeps running.
+    CancelRequest,
+}
+
+/// Classifies one event against the open question dialog (contract 189).
+/// Pure and directly testable; `dialog_open` gates everything. Only
+/// Press-kind keys count (auto-repeat must not double-activate).
+#[must_use]
+fn question_view_key(event: &Event, dialog_open: bool) -> Option<QuestionKey> {
+    if !dialog_open {
+        return None;
+    }
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Up, KeyModifiers::NONE) => Some(QuestionKey::Navigate(false)),
+        (KeyCode::Down, KeyModifiers::NONE) => Some(QuestionKey::Navigate(true)),
+        (KeyCode::Enter, KeyModifiers::NONE) => Some(QuestionKey::Enter),
+        (KeyCode::Char(' '), KeyModifiers::NONE) => Some(QuestionKey::Space),
+        (KeyCode::Esc, KeyModifiers::NONE) => Some(QuestionKey::Escape),
+        (KeyCode::Tab | KeyCode::Right, KeyModifiers::NONE) => Some(QuestionKey::NextPage),
+        (KeyCode::Tab, KeyModifiers::SHIFT)
+        | (KeyCode::BackTab, _)
+        | (KeyCode::Left, KeyModifiers::NONE) => Some(QuestionKey::PrevPage),
+        (KeyCode::Backspace, KeyModifiers::NONE) => Some(QuestionKey::Backspace),
+        (KeyCode::Char(c @ '1'..='9'), KeyModifiers::NONE) => {
+            Some(QuestionKey::Digit(c as usize - '0' as usize))
+        }
+        (KeyCode::Char(c), KeyModifiers::NONE) => Some(QuestionKey::Char(c)),
+        // Same modifier discipline as the approval view: ctrl+c retires the
+        // dialog, never a turn interrupt.
+        (KeyCode::Char('c'), mods) if mods.contains(KeyModifiers::CONTROL) => {
+            Some(QuestionKey::CancelRequest)
+        }
+        _ => None,
+    }
+}
+
+/// Applies one question-dialog key (contract 189): drives the view state and
+/// resolves the parked ask the moment the key concludes an action — the
+/// dialog closes in the SAME step (the approval-view same-step discipline),
+/// and the clarify feedback template is core's single source.
+fn apply_question_key(
+    question_gate: &shadow_core::tools::ParkQuestionGate,
+    model: &mut Model,
+    key: QuestionKey,
+) {
+    use shadow_tui::render::QuestionAction;
+    let Some(view) = model.question.as_mut() else {
+        return;
+    };
+    let action = match key {
+        QuestionKey::Navigate(down) => {
+            if down {
+                view.cursor_down();
+            } else {
+                view.cursor_up();
+            }
+            QuestionAction::None
+        }
+        QuestionKey::Enter => view.enter(),
+        QuestionKey::Space => {
+            view.toggle_at_cursor();
+            QuestionAction::None
+        }
+        QuestionKey::Escape | QuestionKey::CancelRequest => view.escape(),
+        QuestionKey::NextPage => {
+            view.next_page();
+            QuestionAction::None
+        }
+        QuestionKey::PrevPage => {
+            view.prev_page();
+            QuestionAction::None
+        }
+        QuestionKey::Char(c) => {
+            view.type_char(c);
+            QuestionAction::None
+        }
+        QuestionKey::Backspace => {
+            view.backspace();
+            QuestionAction::None
+        }
+        QuestionKey::Digit(d) => view.number_key(d),
+    };
+    match action {
+        QuestionAction::None => {}
+        QuestionAction::Submit => {
+            let outcome = view.build_outcome();
+            let _resolved = question_gate.resolve(outcome);
+            model.question = None;
+        }
+        QuestionAction::Decline => {
+            let _resolved = question_gate.resolve(shadow_protocol::QuestionOutcome::Declined);
+            model.question = None;
+        }
+        QuestionAction::Clarify => {
+            let feedback =
+                shadow_core::tools::clarify_feedback(&view.payload, &view.answered_entries());
+            let _resolved =
+                question_gate.resolve(shadow_protocol::QuestionOutcome::Clarify { feedback });
+            model.question = None;
+        }
     }
 }
 
@@ -4297,13 +4572,274 @@ mod tests {
     use shadow_tui::render::Model;
 
     use super::{
-        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, RouterState, SubmitOutcome,
-        SubmitRoute, UiAction, WakeKind, apply_approval_key, approval_confirmed, approval_step,
-        approval_view_key, bang_busy_rejection, bash_exec_event, classify_submit,
-        cli_effort_to_display, cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c,
-        key_router, mcp_panel_from, render_policy, route_submit, run_bang_command,
-        skill_line_override, start_bang_guard,
+        ApprovalKey, BangResult, DRAIN_BOUND, DrawDecision, QuestionKey, QuestionSignal,
+        RouterState, SubmitOutcome, SubmitRoute, UiAction, WakeKind, apply_approval_key,
+        apply_question_key, approval_confirmed, approval_step, approval_view_key,
+        bang_busy_rejection, bash_exec_event, classify_submit, cli_effort_to_display,
+        cycle_runtime_mode, display_mode, is_bang_cancel_key, is_ctrl_c, key_router,
+        mcp_panel_from, question_gate_with, question_view_key, render_policy, route_submit,
+        run_bang_command, skill_line_override, start_bang_guard,
     };
+
+    /// The question payload the interactive tests park with (one
+    /// single-select question, four options).
+    fn test_question_payload() -> shadow_protocol::QuestionPayload {
+        serde_json::from_value(serde_json::json!({
+            "questions": [{
+                "question": "Which layout?",
+                "header": "layout",
+                "options": [
+                    { "label": "sidebar", "description": "left list" },
+                    { "label": "tabs", "description": "top tabs" },
+                    { "label": "split", "description": "side by side" },
+                    { "label": "wizard", "description": "step by step" }
+                ]
+            }]
+        }))
+        .expect("valid question payload")
+    }
+
+    #[tokio::test]
+    async fn test_interactive_wires_question_gate() {
+        // Contract 189: the interactive session's gate is the park-type
+        // dialog gate — a park lands as an Opened signal, the loop's arm
+        // opens the view, a key resolves the park with the built outcome and
+        // closes the dialog in the same step.
+        let (question_tx, mut question_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = question_gate_with(question_tx);
+        let payload = test_question_payload();
+        let ask = {
+            let gate = Arc::clone(&gate);
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                use shadow_core::tools::QuestionGate as _;
+                gate.ask(&payload).await
+            })
+        };
+        // The loop arm: the signal carries the payload and opens the view.
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(5), question_rx.recv())
+            .await
+            .expect("signal arrives")
+            .expect("gate alive");
+        match signal {
+            QuestionSignal::Opened { payload: signalled } => {
+                assert_eq!(signalled, payload, "the signal carries the parked payload");
+            }
+        }
+        let mut model = Model::new();
+        model.question = Some(shadow_tui::render::QuestionView::new(payload));
+        // Digit 3 answers the third option and submits (single-question
+        // single-select selects-and-submits).
+        apply_question_key(&gate, &mut model, QuestionKey::Digit(3));
+        assert!(
+            model.question.is_none(),
+            "the dialog closed with the answer"
+        );
+        let outcome = ask.await.expect("ask joins");
+        match outcome {
+            shadow_protocol::QuestionOutcome::Answered { answers, .. } => {
+                assert_eq!(answers[0].answer, "split");
+            }
+            other => panic!("answered outcome, got {other:?}"),
+        }
+        // Esc on a fresh dialog declines and closes.
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let gate2 = question_gate_with(tx2);
+        let mut model = Model::new();
+        model.question = Some(shadow_tui::render::QuestionView::new(
+            test_question_payload(),
+        ));
+        let _parked = gate2.resolve(shadow_protocol::QuestionOutcome::Declined);
+        apply_question_key(&gate2, &mut model, QuestionKey::Escape);
+        assert!(model.question.is_none(), "Esc closes the dialog");
+    }
+
+    #[test]
+    fn test_question_view_key_classification() {
+        // Contract 189 key faces: navigation, Enter, Space, Esc, Tab both
+        // ways, digits, Other-input characters, and ctrl+c retiring the
+        // dialog — every unlisted modified key stays None.
+        let press = |code: KeyCode, mods: KeyModifiers| {
+            Event::Key(crossterm::event::KeyEvent {
+                code,
+                modifiers: mods,
+                kind: crossterm::event::KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::NONE,
+            })
+        };
+        assert_eq!(
+            question_view_key(&press(KeyCode::Up, KeyModifiers::NONE), true),
+            Some(QuestionKey::Navigate(false))
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Enter, KeyModifiers::NONE), true),
+            Some(QuestionKey::Enter)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char(' '), KeyModifiers::NONE), true),
+            Some(QuestionKey::Space)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Esc, KeyModifiers::NONE), true),
+            Some(QuestionKey::Escape)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Tab, KeyModifiers::NONE), true),
+            Some(QuestionKey::NextPage)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::BackTab, KeyModifiers::empty()), true),
+            Some(QuestionKey::PrevPage)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char('3'), KeyModifiers::NONE), true),
+            Some(QuestionKey::Digit(3))
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char('x'), KeyModifiers::NONE), true),
+            Some(QuestionKey::Char('x'))
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL), true),
+            Some(QuestionKey::CancelRequest)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char('q'), KeyModifiers::CONTROL), true),
+            None,
+            "unlisted modified keys are swallowed, never leaked"
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Char('y'), KeyModifiers::NONE), false),
+            None,
+            "with the dialog closed every key takes its ordinary route"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_answer_persists_in_session_jsonl() {
+        // Contract 189: an answered question rides the ordinary ToolResult
+        // into the session JSONL — ok=true and the answered backfill text,
+        // exactly the face a resumed session replays.
+        let (question_tx, mut question_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = question_gate_with(question_tx);
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(std::env::temp_dir(), std::env::temp_dir())
+                .with_question(Arc::clone(&gate) as Arc<dyn shadow_core::tools::QuestionGate>),
+        );
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
+            "ask",
+            vec![
+                vec![shadow_provider::ProviderChunk::ToolCall {
+                    call_id: "call-q".to_owned(),
+                    tool_name: "AskUserQuestion".to_owned(),
+                    arguments: serde_json::json!({
+                        "questions": [{
+                            "question": "Which layout?",
+                            "header": "layout",
+                            "options": [
+                                { "label": "sidebar", "description": "left list" },
+                                { "label": "tabs", "description": "top tabs" }
+                            ]
+                        }]
+                    }),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "done".to_owned(),
+                }],
+            ],
+        ));
+        let mut agent = AgentLoop::new(provider, registry, context);
+        agent.inject("pick one").expect("injects");
+        let run = tokio::spawn(async move { agent.run_turn().await });
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(5), question_rx.recv())
+            .await
+            .expect("the question parks mid-turn")
+            .expect("gate alive");
+        let payload = match signal {
+            QuestionSignal::Opened { payload } => payload,
+        };
+        // The user answers the first option: resolve the park.
+        let _resolved = gate.resolve(shadow_protocol::QuestionOutcome::Answered {
+            answers: vec![shadow_protocol::QuestionAnswer {
+                question: payload.questions[0].question.clone(),
+                answer: "sidebar".to_owned(),
+            }],
+            annotations: Vec::new(),
+        });
+        let events = run
+            .await
+            .expect("turn joins")
+            .expect("turn completes")
+            .into_iter()
+            .filter(|event| matches!(event.kind, shadow_protocol::EventKind::ToolResult { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "one tool result for the question");
+        match &events[0].kind {
+            shadow_protocol::EventKind::ToolResult { ok, reference, .. } => {
+                assert!(ok, "the answered result is ok=true");
+                let text = reference.display_text();
+                assert!(
+                    text.contains("User has answered your questions:")
+                        && text.contains("\"Which layout?\"=\"sidebar\""),
+                    "answered backfill text rides the result: {text}"
+                );
+            }
+            other => panic!("tool result shape, got {other:?}"),
+        }
+        // The persistence face production uses: the store's append_batch.
+        let dir = std::env::temp_dir().join(format!("shadow-ask-jsonl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let session = store.create("ask").expect("session creates");
+        store
+            .append_batch(&session, &events)
+            .expect("batch appends");
+        let jsonl = std::fs::read_to_string(
+            dir.join(".shadow")
+                .join("sessions")
+                .join(format!("{session}.jsonl")),
+        )
+        .unwrap_or_else(|_| {
+            // The layout is store-owned; fall back to scanning the tree.
+            let mut found = String::new();
+            for entry in walkdir_files(&dir.join(".shadow")) {
+                if let Ok(text) = std::fs::read_to_string(&entry)
+                    && text.contains("User has answered")
+                {
+                    found = text;
+                }
+            }
+            found
+        });
+        assert!(
+            jsonl.contains("User has answered your questions:"),
+            "the answered ToolResult line lands in the session JSONL: {jsonl:?}"
+        );
+        assert!(jsonl.contains("\\\"Which layout?\\\"=\\\"sidebar\\\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collects every file under `root` (depth-first) for test assertions.
+    fn walkdir_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn test_orphan_owner_kill_no_cpu_burn_structural() {

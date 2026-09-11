@@ -19,9 +19,11 @@ use crate::env::ColorMode;
 
 mod diff;
 mod markdown;
+mod question;
 
 pub use diff::{DiffLine, DiffLineKind, parse_unified_diff};
 pub use markdown::{MarkdownRender, MdColors, render_markdown, render_markdown_with};
+pub use question::{QuestionAction, QuestionPageState, QuestionRow, QuestionView};
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
@@ -1209,6 +1211,13 @@ pub struct Model {
     /// inventory snapshot opened by the Mcp submit arm, closed by Esc —
     /// modal view state, the loop owns the keyboard while it is open.
     pub mcp_panel: Option<McpPanel>,
+    /// The open AskUserQuestion dialog (contract 189): a full-screen MODE
+    /// REPLACEMENT while a question parks on the question gate — the editor
+    /// suspends for its lifetime (one modal, one focus, the 169 discipline)
+    /// and the prompt re-renders byte-identical once it closes. Set by the
+    /// CLI loop from the gate's park signal, cleared when the outcome
+    /// resolves.
+    pub question: Option<QuestionView>,
     /// Live subagent rows are stored on their owning `task` card (contract
     /// 187, review 187-F6 revision): the former model-level side table is
     /// gone — rows and cards share one lifetime, so a completed historical
@@ -1692,6 +1701,7 @@ impl Model {
             approval_selected: 0,
             completion: None,
             mcp_panel: None,
+            question: None,
             turn_count: 0,
             dreaming: false,
             permission_mode: PermissionMode::Ask,
@@ -3172,8 +3182,10 @@ impl Renderer {
         // re-renders byte-identical once the view closes. The rules stay: the
         // band outline persists while the editor is replaced by the approval
         // view. The `/mcp` panel (contract 183 revision) suspends the editor
-        // the same way — a modal owns one focus.
-        let editor_suspended = model.approval.is_some() || model.mcp_panel.is_some();
+        // the same way — a modal owns one focus — and so does the
+        // AskUserQuestion dialog (contract 189).
+        let editor_suspended =
+            model.approval.is_some() || model.mcp_panel.is_some() || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
             // the caret stays on the last visible row.
@@ -3204,6 +3216,9 @@ impl Renderer {
         }
         if let Some(panel) = &model.mcp_panel {
             self.draw_mcp_panel_overlay(frame, panel, area);
+        }
+        if let Some(view) = &model.question {
+            self.draw_question_overlay(frame, view, area);
         }
     }
 
@@ -3307,6 +3322,224 @@ impl Renderer {
             .title(self.span(title, Some(self.palette.accent)));
         frame.render_widget(Clear, pane);
         frame.render_widget(Paragraph::new(rows).block(block), pane);
+    }
+
+    /// The AskUserQuestion dialog (contract 189): a FULL-SCREEN mode
+    /// replacement (user ruling D3, the CC shape) — it clears the whole
+    /// frame area, renders the question navigation bar (header chips with
+    /// answered checks plus the Submit tab, width-adaptive with the current
+    /// chip prioritized), the current question with numbered option rows,
+    /// the Other free-text row, the multiSelect advance button, the footer
+    /// clarify item, and the preview pane side-by-side when the question
+    /// qualifies (`QuestionView::preview_enabled`). The review page lists
+    /// every question with its answer, warns about unanswered ones (a
+    /// partial submission is legal), and offers the Submit/Cancel buttons.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one render pass per dialog page: nav bar, question rows, preview pane and review screen read as one layout script; splitting would hide the row/number co-indexing"
+    )]
+    fn draw_question_overlay(&self, frame: &mut Frame, view: &QuestionView, area: Rect) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" AskUserQuestion ", Some(self.palette.accent)));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+
+        // Navigation bar: one chip per question (answered check + header,
+        // falling back to the Q-number when the model sent no header) plus
+        // the Submit tab. Width-adaptive: when the chips overflow the line,
+        // non-current labels truncate so the current chip always fits.
+        let width = inner.width as usize;
+        let mut chips: Vec<String> = Vec::new();
+        for (index, spec) in view.payload.questions.iter().enumerate() {
+            let label = if spec.header.trim().is_empty() {
+                format!("Q{}", index + 1)
+            } else {
+                spec.header.clone()
+            };
+            let check = if view.page_answer(index).is_some() {
+                "✓ "
+            } else {
+                "  "
+            };
+            chips.push(format!("{check}{label}"));
+        }
+        chips.push(" Submit ".to_owned());
+        let total: usize = chips.iter().map(String::len).sum();
+        let shrink = total > width;
+        let mut nav_spans = Vec::new();
+        for (index, chip) in chips.iter().enumerate() {
+            let current = index == view.page.min(view.payload.questions.len());
+            let text = if shrink && !current && chip.len() > 3 {
+                format!("{}…", chip.chars().take(2).collect::<String>())
+            } else {
+                chip.clone()
+            };
+            nav_spans.push(self.span(format!(" {text} "), current.then_some(self.palette.accent)));
+        }
+        let nav_lines = vec![
+            Line::from(nav_spans),
+            Line::from(self.span("─".repeat(width), Some(self.palette.dim))),
+        ];
+
+        if view.on_review() {
+            let mut rows = nav_lines;
+            rows.push(Line::from(
+                self.span("Review answers", Some(self.palette.accent)),
+            ));
+            rows.push(Line::from(""));
+            for (index, spec) in view.payload.questions.iter().enumerate() {
+                let answer = view
+                    .page_answer(index)
+                    .unwrap_or_else(|| "(No answer provided)".to_owned());
+                let (text, color) = if view.page_answer(index).is_some() {
+                    (format!("- {answer}"), None)
+                } else {
+                    (format!("- {answer}"), Some(self.palette.error))
+                };
+                let label = if spec.header.trim().is_empty() {
+                    format!("Q{}", index + 1)
+                } else {
+                    spec.header.clone()
+                };
+                rows.push(Line::from(vec![
+                    self.span(format!("{label}: "), Some(self.palette.dim)),
+                    self.span(text, color),
+                ]));
+            }
+            let unanswered = view.unanswered_count();
+            if unanswered > 0 {
+                rows.push(Line::from(self.span(
+                    format!(
+                        "{unanswered} question(s) unanswered — Submit sends the answered ones only"
+                    ),
+                    Some(self.palette.error),
+                )));
+            }
+            rows.push(Line::from(""));
+            for (label, slot) in [("Submit", 0usize), ("Cancel", 1usize)] {
+                let selected = view.review_selected == slot;
+                let marker = if selected { "> " } else { "  " };
+                rows.push(Line::from(self.span(
+                    format!("{marker}{label}"),
+                    selected.then_some(self.palette.accent),
+                )));
+            }
+            rows.push(Line::from(self.span(
+                "enter confirm · up/down choose · esc cancel",
+                Some(self.palette.dim),
+            )));
+            frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
+            return;
+        }
+
+        let Some(spec) = view.current_spec() else {
+            return;
+        };
+        let state = &view.pages[view.page];
+
+        // Question page: nav bar, question text, then the numbered rows.
+        let mut left = nav_lines;
+        left.push(Line::from(
+            self.span(spec.question.clone(), Some(self.palette.accent)),
+        ));
+        left.push(Line::from(""));
+        let rows_model = QuestionView::rows(spec);
+        for (index, row) in rows_model.iter().enumerate() {
+            let is_cursor = state.cursor == index;
+            let marker = if is_cursor { "> " } else { "  " };
+            match row {
+                QuestionRow::Option(option_index) => {
+                    let option = &spec.options[*option_index];
+                    let toggle = if spec.multi_select {
+                        if state.selected.get(*option_index).copied().unwrap_or(false) {
+                            "[x] "
+                        } else {
+                            "[ ] "
+                        }
+                    } else {
+                        ""
+                    };
+                    let number = QuestionView::row_number(index, spec)
+                        .map_or_else(String::new, |n| format!("{n}. "));
+                    left.push(Line::from(self.span(
+                        format!("{marker}{number}{toggle}{}", option.label),
+                        is_cursor.then_some(self.palette.accent),
+                    )));
+                    left.push(Line::from(self.span(
+                        format!("      {}", option.description),
+                        Some(self.palette.dim),
+                    )));
+                }
+                QuestionRow::Other => {
+                    let number = QuestionView::row_number(index, spec)
+                        .map_or_else(String::new, |n| format!("{n}. "));
+                    let mut spans = vec![self.span(
+                        format!("{marker}{number}Other: "),
+                        is_cursor.then_some(self.palette.accent),
+                    )];
+                    if state.other_text.is_empty() {
+                        spans.push(self.span("Type something.", Some(self.palette.dim)));
+                    } else {
+                        spans.push(self.span(state.other_text.clone(), None));
+                    }
+                    left.push(Line::from(spans));
+                }
+                QuestionRow::Advance => {
+                    left.push(Line::from(self.span(
+                        format!("{marker}{}", view.advance_label()),
+                        is_cursor.then_some(self.palette.accent),
+                    )));
+                }
+                QuestionRow::Chat => {
+                    let number = QuestionView::row_number(index, spec)
+                        .map_or_else(String::new, |n| format!("{n}. "));
+                    left.push(Line::from(self.span(
+                        format!("{marker}{number}Chat about this"),
+                        is_cursor.then_some(self.palette.accent),
+                    )));
+                }
+            }
+        }
+        left.push(Line::from(""));
+        left.push(Line::from(
+            self.span(view.help_line(), Some(self.palette.dim)),
+        ));
+
+        if QuestionView::preview_enabled(spec) {
+            // Side-by-side: the option list left, the focused option's
+            // preview right (focus switches the pane instantly, CC
+            // PreviewQuestionView shape).
+            let halves =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(inner);
+            let preview_text = match rows_model.get(state.cursor) {
+                Some(QuestionRow::Option(option_index)) => spec
+                    .options
+                    .get(*option_index)
+                    .and_then(|option| option.preview.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), halves[0]);
+            let pane = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(self.span(" preview ", Some(self.palette.dim)));
+            frame.render_widget(
+                Paragraph::new(preview_text)
+                    .block(pane)
+                    .wrap(Wrap { trim: false }),
+                halves[1],
+            );
+        } else {
+            frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), inner);
+        }
     }
 
     /// The approval view (contract 153, 169 revision): a bottom-pane MODE
@@ -4234,8 +4467,9 @@ mod tests {
     use shadow_protocol::Event;
 
     use super::{
-        Activity, ApprovalDialog, Model, Palette, Renderer, TimelineBlock, bash_exec_row_texts,
-        caret_position, completion_popup_width, preview_ts, reasoning_row_texts, wrap_cells_prefix,
+        Activity, ApprovalDialog, Model, Palette, QuestionView, Renderer, TimelineBlock,
+        bash_exec_row_texts, caret_position, completion_popup_width, preview_ts,
+        reasoning_row_texts, wrap_cells_prefix,
     };
     use crate::env::ColorMode;
     use shadow_protocol::EventKind;
@@ -5101,6 +5335,135 @@ mod tests {
             "row 3 highlighted: {text:?}"
         );
         assert!(text.contains("  Yes, proceed"), "row 1 unmarked");
+    }
+
+    /// A one-question payload with previews, for the question render tests.
+    fn question_render_payload(multi: bool) -> shadow_protocol::QuestionPayload {
+        serde_json::from_value(serde_json::json!({
+            "questions": [{
+                "question": "Which layout should the settings page use?",
+                "header": "layout",
+                "multiSelect": multi,
+                "options": [
+                    { "label": "sidebar", "description": "list on the left",
+                      "preview": "PREVIEW-SIDEBAR" },
+                    { "label": "tabs", "description": "tabs on top",
+                      "preview": "PREVIEW-TABS" }
+                ]
+            }]
+        }))
+        .expect("valid question payload")
+    }
+
+    #[test]
+    fn test_question_view_suspends_editor_restores_prompt() {
+        // Contract 189: while the dialog is open the editor is suspended
+        // (the half-typed prompt is NOT rendered — one modal, one focus) and
+        // the prompt bytes re-render verbatim once it closes.
+        let mut model = Model::new();
+        model.prompt = "half typed pro".to_owned();
+        model.prompt_caret = "half typed pro".len();
+        model.question = Some(QuestionView::new(question_render_payload(false)));
+        let open = text_content(&render_lines(&mut model, 80, 24));
+        assert!(open.contains("AskUserQuestion"), "dialog renders: {open:?}");
+        assert!(
+            open.contains("Which layout should the settings page"),
+            "question text renders: {open:?}"
+        );
+        assert!(
+            !open.contains("half typed pro"),
+            "the editor is suspended while the dialog owns the frame: {open:?}"
+        );
+        model.question = None;
+        let closed = text_content(&render_lines(&mut model, 80, 24));
+        assert!(
+            closed.contains("half typed pro"),
+            "the prompt re-renders byte-identical after close: {closed:?}"
+        );
+    }
+
+    #[test]
+    fn test_question_preview_pane_layout_gating() {
+        // Contract 189: a single-select question with previews renders the
+        // side-by-side pane with the focused option's preview; a multiSelect
+        // question ignores previews entirely (option list only).
+        let mut model = Model::new();
+        model.question = Some(QuestionView::new(question_render_payload(false)));
+        let single = text_content(&render_lines(&mut model, 80, 24));
+        assert!(
+            single.contains("preview"),
+            "the preview pane renders: {single:?}"
+        );
+        assert!(
+            single.contains("PREVIEW-SIDEBAR"),
+            "the focused option's preview is visible: {single:?}"
+        );
+        assert!(single.contains("sidebar"), "the option list renders");
+
+        let mut model = Model::new();
+        model.question = Some(QuestionView::new(question_render_payload(true)));
+        let multi = text_content(&render_lines(&mut model, 80, 24));
+        assert!(
+            !multi.contains("PREVIEW-SIDEBAR") && !multi.contains("PREVIEW-TABS"),
+            "multiSelect previews are ignored: {multi:?}"
+        );
+        assert!(multi.contains("[ ] sidebar"), "the option list renders");
+    }
+
+    #[test]
+    fn test_question_nav_bar_and_review_warning_render() {
+        // Contract 189: the nav bar shows each question's header chip with
+        // the answered check plus the Submit tab; the review screen lists
+        // answers, marks unanswered ones and warns while Submit stays legal.
+        let payload: shadow_protocol::QuestionPayload = serde_json::from_value(serde_json::json!({
+            "questions": [
+                { "question": "Q1 text?", "header": "db",
+                  "options": [
+                    { "label": "sqlite", "description": "embedded" },
+                    { "label": "postgres", "description": "server" }
+                  ] },
+                { "question": "Q2 text?", "header": "port",
+                  "options": [
+                    { "label": "8080", "description": "http alt" },
+                    { "label": "3000", "description": "dev" }
+                  ] }
+            ]
+        }))
+        .expect("valid");
+        let mut view = QuestionView::new(payload);
+        view.number_key(1);
+        view.next_page();
+        let mut model = Model::new();
+        model.question = Some(view);
+        let review = text_content(&render_lines(&mut model, 80, 24));
+        assert!(
+            review.contains("✓ db"),
+            "answered chip carries the check: {review:?}"
+        );
+        assert!(review.contains("port"), "unanswered chip renders");
+        assert!(
+            review.contains("Submit"),
+            "the review submit button renders"
+        );
+        assert!(
+            review.contains("(No answer provided)"),
+            "the unanswered question is marked: {review:?}"
+        );
+        assert!(
+            review.contains("1 question(s) unanswered"),
+            "the partial-submission warning renders: {review:?}"
+        );
+        // The nav bar also renders on a question page.
+        let mut view = QuestionView::new(question_render_payload(false));
+        view.number_key(1);
+        let mut model = Model::new();
+        model.question = Some(view);
+        let page = text_content(&render_lines(&mut model, 80, 24));
+        assert!(
+            page.contains("✓ layout"),
+            "the answered check paints: {page:?}"
+        );
+        assert!(page.contains("Submit"), "the submit tab paints: {page:?}");
     }
 
     #[test]

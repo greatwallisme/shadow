@@ -35,6 +35,26 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
     ServeState {
         auth,
         assets: WebAssets::embedded(),
+        questions: Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+            |_payload, _call_id| {},
+        ))),
+        event_seq: Arc::new(AtomicU64::new(0)),
+        driver,
+    }
+}
+
+/// A serve state over a real scripted driver AND its question gate
+/// (contract 189): the gate is the same one the session's ToolContext
+/// carries, so the question scenarios resolve the real park.
+fn state_with_questions(
+    auth: TokenAuth,
+    driver: Arc<ServeRunner>,
+    questions: Arc<shadow_core::tools::ParkQuestionGate>,
+) -> ServeState {
+    ServeState {
+        auth,
+        assets: WebAssets::embedded(),
+        questions,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver,
     }
@@ -48,6 +68,9 @@ fn state_with(auth: TokenAuth, driver: Arc<ServeRunner>) -> ServeState {
 /// fix: no second fixture type to keep in lockstep).
 struct Fixture {
     runner: Arc<ServeRunner>,
+    /// The question gate this fixture's ToolContext carries (contract 189);
+    /// `None` for fixtures built without one (the legacy constructors).
+    questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
     store: Arc<SessionStore>,
     session_id: String,
     /// The project root the audit path resolved against (exposed so the
@@ -67,6 +90,17 @@ impl Fixture {
         audit_enabled: bool,
         accepts_images: bool,
     ) -> Self {
+        Self::with_turns_gate(turns, audit_enabled, accepts_images, None)
+    }
+
+    /// The full constructor (contract 189): an optional question gate wired
+    /// into the session's ToolContext.
+    fn with_turns_gate(
+        turns: Vec<Vec<ProviderChunk>>,
+        audit_enabled: bool,
+        accepts_images: bool,
+        questions: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    ) -> Self {
         let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new("serve-fixture", turns));
         let dir = TempDir::new().expect("temp store dir");
         let spill = TempDir::new().expect("temp spill dir");
@@ -78,12 +112,21 @@ impl Fixture {
             shadow_execpolicy::PermissionModel::default(),
         )));
         context = context.with_accepts_images(accepts_images);
+        // Contract 189: fixtures may carry the question gate (the ask
+        // scenarios); every other fixture keeps the headless default.
+        if let Some(gate) = &questions {
+            context = context
+                .with_question(Arc::clone(gate) as Arc<dyn shadow_core::tools::QuestionGate>);
+        }
         let context = Arc::new(context);
         let harness = shadow_sdk::AgentHarness::new(
             provider,
             Arc::new(shadow_core::tooling::builtin_registry()),
             &context,
         );
+        if let Some(gate) = &questions {
+            gate.attach_bus(harness.subscribe());
+        }
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
         // The audit project root is a dedicated subdir of the store temp
         // dir (NOT the process cwd): each fixture's audit file lands inside
@@ -100,12 +143,49 @@ impl Fixture {
         let session_id = serve_harness.session_id().to_owned();
         Self {
             runner: Arc::new(ServeRunner::new(Box::new(serve_harness))),
+            questions,
             store,
             session_id,
             project_root,
             _dir: dir,
             _spill: spill,
         }
+    }
+
+    /// An asking fixture (contract 189): turn 1 parks on AskUserQuestion,
+    /// turn 2 answers with final text; the returned gate is the session's.
+    fn asking() -> (Arc<Self>, Arc<shadow_core::tools::ParkQuestionGate>) {
+        let gate = Arc::new(shadow_core::tools::ParkQuestionGate::new(Box::new(
+            |_payload, _call_id| {},
+        )));
+        let turns = vec![
+            vec![ProviderChunk::ToolCall {
+                call_id: "call-q".to_owned(),
+                tool_name: "AskUserQuestion".to_owned(),
+                arguments: serde_json::json!({
+                    "questions": [{
+                        "question": "Which layout?",
+                        "header": "layout",
+                        "options": [
+                            { "label": "sidebar", "description": "left list" },
+                            { "label": "tabs", "description": "top tabs" }
+                        ]
+                    }]
+                }),
+            }],
+            vec![ProviderChunk::Text {
+                text: "done".to_owned(),
+            }],
+        ];
+        (
+            Arc::new(Self::with_turns_gate(
+                turns,
+                false,
+                false,
+                Some(Arc::clone(&gate)),
+            )),
+            gate,
+        )
     }
 
     /// Builds the fixture with the given provider turns.
@@ -145,7 +225,14 @@ impl Fixture {
             .await
             .expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
-        let state = state_with(configured(token), Arc::clone(&self.runner));
+        let state = match &self.questions {
+            Some(gate) => state_with_questions(
+                configured(token),
+                Arc::clone(&self.runner),
+                Arc::clone(gate),
+            ),
+            None => state_with(configured(token), Arc::clone(&self.runner)),
+        };
         tokio::spawn(async move {
             let _ = axum::serve(listener, router(state)).await;
         });
@@ -581,6 +668,152 @@ async fn test_serve_session_events_persisted_to_rollout() {
                 | shadow_protocol::EventKind::AssistantText { .. }
         )),
         "reply event persisted"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_question_answer_roundtrip() {
+    // Contract 189: the streamed ToolCall frame presents the question (zero
+    // new downstream frames), the client answers with a question_answer
+    // frame MID-TURN, and the turn continues with the answered ToolResult —
+    // the concurrent forward loop is what lets the answer reach the park.
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "pick a layout").await;
+    // Read until the tool_call frame (the question presentation).
+    let mut call_id = String::new();
+    let mut saw_tool_call = false;
+    let deadline = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    while started.elapsed() < deadline {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            call_id = frame["kind"]["call_id"]
+                .as_str()
+                .expect("call id")
+                .to_owned();
+            saw_tool_call = true;
+            break;
+        }
+    }
+    assert!(saw_tool_call, "the ToolCall frame presents the question");
+    assert_eq!(call_id, "call-q");
+    // Answer mid-turn with the real call_id.
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": call_id,
+            "outcome": {
+                "kind": "answered",
+                "answers": [
+                    { "question": "Which layout?", "answer": "sidebar" }
+                ]
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("answer frame sends");
+    // The turn completes with the answered result.
+    let frames = read_to_turn_completed(&mut ws).await;
+    let answered = frames.iter().any(|frame| {
+        frame["type"] == "tool_result"
+            && frame["kind"]["reference"]
+                .to_string()
+                .contains("User has answered your questions:")
+    });
+    assert!(
+        answered,
+        "the answered ToolResult rides the stream: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_serve_question_answer_unknown_callid() {
+    // Contract 189: an answer frame with an unknown call_id is an error
+    // frame and the connection (and any live park) is undisturbed.
+    let (fixture, _gate) = Fixture::asking();
+    let addr = fixture.spawn("ask").await;
+    let mut ws = connect(addr, "ask").await;
+    send_input(&mut ws, "pick a layout").await;
+    // Wait for the question to present, then answer with a bogus id.
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "tool_call" && frame["kind"]["tool_name"] == "AskUserQuestion" {
+            break;
+        }
+    }
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": "bogus-call",
+            "outcome": { "kind": "declined" }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("bogus answer sends");
+    // The bogus answer yields an error frame; the park survives and the
+    // real id still completes the turn.
+    let mut saw_question_error = false;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let frame = next_json(&mut ws).await.expect("frame");
+        if frame["type"] == "error" && frame["kind"]["kind"] == "question" {
+            saw_question_error = true;
+            break;
+        }
+    }
+    assert!(saw_question_error, "the unknown call_id errors: ");
+    ws.send(Message::text(
+        serde_json::json!({
+            "type": "question_answer",
+            "call_id": "call-q",
+            "outcome": {
+                "kind": "answered",
+                "answers": [
+                    { "question": "Which layout?", "answer": "tabs" }
+                ]
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("real answer sends");
+    let frames = read_to_turn_completed(&mut ws).await;
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "tool_result"
+            && frame["kind"]["reference"]
+                .to_string()
+                .contains("User has answered")),
+        "the real park was untouched by the bogus answer: {frames:?}"
+    );
+}
+
+#[test]
+fn test_webui_question_dialog_assets() {
+    // Contract 189: the WebUI knows the question dialog — the tool-name
+    // recognition, the option rendering and the question_answer frame
+    // assembly all live in the embedded assets.
+    let assets = shadow_webui::WebAssets::embedded();
+    let app = assets
+        .get("/app.js")
+        .expect("app.js embedded")
+        .body
+        .to_owned();
+    assert!(
+        app.contains("AskUserQuestion"),
+        "the tool name is recognized: {app}"
+    );
+    assert!(
+        app.contains("question_answer"),
+        "the answer frame is assembled: {app}"
+    );
+    assert!(
+        app.contains("openQuestionDialog"),
+        "the dialog rendering exists: {app}"
     );
 }
 

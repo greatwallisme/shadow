@@ -34,6 +34,9 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(Arc::new(SshTool));
     registry.register(Arc::new(TaskTool));
     registry.register(Arc::new(TodoTool));
+    // Contract 189: appended after the fixed eleven (append-only order, the
+    // web-tools precedent) — the main agent's interactive question surface.
+    registry.register(Arc::new(crate::tools::ask::AskUserQuestionTool));
     registry
 }
 
@@ -4364,7 +4367,8 @@ mod tests {
                 "bash",
                 "ssh",
                 "task",
-                "todo"
+                "todo",
+                "AskUserQuestion"
             ]
         );
     }
@@ -7434,8 +7438,9 @@ mod tests {
 
     #[test]
     fn test_registry_appends_web_tools_order_stable() {
-        // The built-in eleven keep their exact order; web tools append after
-        // todo; two builds serialize identically (006 byte stability).
+        // The built-in twelve keep their exact order (the fixed eleven plus
+        // AskUserQuestion, contract 189); web tools append after; two builds
+        // serialize identically (006 byte stability).
         let expected_prefix = [
             "read",
             "ls",
@@ -7448,6 +7453,7 @@ mod tests {
             "ssh",
             "task",
             "todo",
+            "AskUserQuestion",
         ];
         let mut first = builtin_registry();
         super::register_web_tools(&mut first, true);
@@ -7487,6 +7493,65 @@ mod tests {
         let mut rebuild = builtin_registry();
         super::register_web_tools(&mut rebuild, true);
         assert_eq!(defs(&first), defs(&rebuild), "byte-stable across builds");
+    }
+
+    #[test]
+    fn test_registry_registers_askuserquestion() {
+        // Contract 189: AskUserQuestion enters builtin_registry at the fixed
+        // insertion order's tail — after todo, before the appended web tools.
+        let registry = builtin_registry();
+        let names = registry.names();
+        let todo = names
+            .iter()
+            .position(|name| name == "todo")
+            .expect("todo registered");
+        let ask = names
+            .iter()
+            .position(|name| name == "AskUserQuestion")
+            .expect("AskUserQuestion registered");
+        assert_eq!(ask, todo + 1, "AskUserQuestion follows todo: {names:?}");
+    }
+
+    /// The independent transcription of the CC description pieces (prompt.ts
+    /// DESCRIPTION + ASK_USER_QUESTION_TOOL_PROMPT without the plan-mode
+    /// note + PREVIEW_FEATURE_PROMPT.markdown): double-entry against the
+    /// registry's live description — a drift on either side fails here.
+    #[test]
+    fn test_tool_description_verbatim_cc() {
+        let expected = concat!(
+            "Asks the user multiple choice questions to gather information, clarify ambiguity, ",
+            "understand preferences, make decisions or offer them choices.\n\n",
+            "Use this tool when you need to ask the user questions during execution. ",
+            "This allows you to:\n",
+            "1. Gather user preferences or requirements\n",
+            "2. Clarify ambiguous instructions\n",
+            "3. Get decisions on implementation choices as you work\n",
+            "4. Offer choices to the user about what direction to take.\n",
+            "\n",
+            "Usage notes:\n",
+            "- Users will always be able to select \"Other\" to provide custom text input\n",
+            "- Use multiSelect: true to allow multiple answers to be selected for a question\n",
+            "- If you recommend a specific option, make that the first option in the list and ",
+            "add \"(Recommended)\" at the end of the label\n",
+            "\n",
+            "\nPreview feature:\n",
+            "Use the optional `preview` field on options when presenting concrete artifacts ",
+            "that users need to visually compare:\n",
+            "- ASCII mockups of UI layouts or components\n",
+            "- Code snippets showing different implementations\n",
+            "- Diagram variations\n",
+            "- Configuration examples\n",
+            "\n",
+            "Preview content is rendered as markdown in a monospace box. Multi-line text with ",
+            "newlines is supported. When any option has a preview, the UI switches to a ",
+            "side-by-side layout with a vertical option list on the left and preview on the ",
+            "right. Do not use previews for simple preference questions where labels and ",
+            "descriptions suffice. Note: previews are only supported for single-select ",
+            "questions (not multiSelect).\n",
+        );
+        let registry = builtin_registry();
+        let tool = registry.get("AskUserQuestion").expect("registered");
+        assert_eq!(tool.definition().description, expected);
     }
 
     #[tokio::test]

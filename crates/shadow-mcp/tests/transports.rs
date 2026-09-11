@@ -272,6 +272,7 @@ async fn test_mcp_tool_uses_permission_pipeline() {
         bash_command_prefix: None,
         web_search: None,
         accepts_images: false,
+        question: None,
     };
     let result = tool
         .run(&context, serde_json::json!({ "message": "hi" }))

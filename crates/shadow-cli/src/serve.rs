@@ -55,8 +55,8 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let driver = match assemble_driver().await {
-        Ok(driver) => driver,
+    let (driver, questions) = match assemble_driver().await {
+        Ok(assembled) => assembled,
         Err(e) => {
             err_out(format!("shadow: {e}"));
             return ExitCode::from(2);
@@ -65,6 +65,9 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
     let state = ServeState {
         auth,
         assets: WebAssets::embedded(),
+        // Contract 189: the parked-question gate the session's ToolContext
+        // carries — a `question_answer` frame resolves the live park.
+        questions,
         event_seq: Arc::new(AtomicU64::new(0)),
         driver: Arc::new(driver),
     };
@@ -98,7 +101,8 @@ pub async fn run(addr: SocketAddr) -> ExitCode {
 /// adopts it — the composed-prompt discipline (158) and the memory/single
 /// resolution (160) are shared verbatim, so a serve session sees the same
 /// system prompt a `shadow run` session would.
-async fn assemble_driver() -> Result<ServeRunner, String> {
+async fn assemble_driver()
+-> Result<(ServeRunner, Arc<shadow_core::tools::ParkQuestionGate>), String> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     let config = match crate::run::precheck_hooks() {
@@ -136,6 +140,16 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // client never rides the operator's terminal trust override.
     let accepts_images =
         crate::run::resolve_accepts_images(provider.capability(), config.as_ref())?;
+    // Contract 189: the serve question gate — parks on a question wait for
+    // the client's `question_answer` frame (the WS session resolves the
+    // park; no notification frame needed, the ToolCall frame already told
+    // the client what to ask).
+    let questions: Arc<shadow_core::tools::ParkQuestionGate> = Arc::new(
+        shadow_core::tools::ParkQuestionGate::new(Box::new(|_payload, _call_id| {
+            // Serve adds zero downstream frames (contract 189): the WebUI
+            // renders from the streamed ToolCall frame.
+        })),
+    );
     let context = crate::run::gated_context(
         cwd.clone(),
         false,
@@ -145,7 +159,8 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         config.as_ref(),
         web_search,
         accepts_images,
-    );
+    )
+    .with_question(Arc::clone(&questions) as Arc<dyn shadow_core::tools::QuestionGate>);
     shadow_core::tooling::register_web_tools(&mut registry, context.web_search.is_some());
     // Contract 183: reports are the serve-side `mcp.servers` increment
     // source; the failed list rides for parity with interactive/rpc.
@@ -207,6 +222,9 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
         ))
     });
     let harness = shadow_sdk::AgentHarness::from_assembled(agent);
+    // Contract 189: the gate learns each park's call_id from the event bus
+    // (the ToolCall id the client's answer frame carries).
+    questions.attach_bus(harness.subscribe());
     let store = Arc::new(crate::run::session_store());
     // Contract 165: the serve audit trail rides the same assembly. The
     // single-source switch read lives in run.rs's shared helper
@@ -221,5 +239,5 @@ async fn assemble_driver() -> Result<ServeRunner, String> {
     // session, passed structurally instead of re-resolved in the driver).
     let audit_enabled = crate::run::resolve_serve_audit_enabled(config.as_ref())?;
     let serve_harness = ServeHarness::new(harness, store, recaller, audit_enabled, &cwd)?;
-    Ok(ServeRunner::new(Box::new(serve_harness)))
+    Ok((ServeRunner::new(Box::new(serve_harness)), questions))
 }
