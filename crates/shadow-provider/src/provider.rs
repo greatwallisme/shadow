@@ -255,9 +255,14 @@ pub struct ChatRequest {
     #[serde(skip_serializing)]
     pub stream: bool,
     /// Anti-pollution flag (contract 027): when set, the request must not
-    /// leave a cache write behind — the anthropic adapter moves its message
-    /// marker to the penultimate position so the volatile tail is not
-    /// cached. One-shot internal requests (compaction summaries, memory
+    /// leave a cache write behind — the anthropic adapter places NO
+    /// message-level marker at all (contract 190 root cause: the one-shot
+    /// summary request drops the system prompt and sends no tools, and the
+    /// Messages API renders the prefix as tools → system → messages, so the
+    /// request diverges from the main cache entry at byte 0 and the old
+    /// penultimate marker never produced a read hit — every summary paid
+    /// the 1.25x write premium for a dead entry; uncached at 1x is strictly
+    /// cheaper). One-shot internal requests (compaction summaries, memory
     /// extraction) are the intended setters; the wire shape is unchanged
     /// (never serialized), so this cannot break any byte-stable prefix.
     #[serde(skip_serializing)]

@@ -87,8 +87,8 @@ impl LlmSummaryGenerator {
             max_tokens: None,
             stream: true,
             // The anti-pollution contract travels on the wire request: the
-            // anthropic adapter moves its message marker so this one-shot
-            // request writes no cache tail (contract 027).
+            // anthropic adapter places no message marker for it, so this
+            // one-shot request writes no cache tail (contracts 027/190).
             skip_cache_write: true,
         };
         let mut streaming = self.provider.stream_chat(request).await?;

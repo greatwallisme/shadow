@@ -60,14 +60,15 @@ penultimate 语义静默退化为末条放置。本合约把「官方 wire 清�
   以 `const OFFICIAL_TOP_LEVEL_PARAMS: &[&str]` 常量单源存在于测试文件，供
   default / skip_cache_write / thinking / effort=Some 四种 options 形状的 body
   枚举断言共用——禁止任何自造清单（含 `reasoning_effort` 的旧清单即自造）。
-- **skipCacheWrite 标记前置形状校验**：`map_messages` 中
-  `marker_section(options) == MessageMarkerPenultimate && mapped.len() < 2` 时
-  **不放置** message-level marker（无倒数第二条消息存在，放置在唯一消息上等于
-  把整个易变尾部写进缓存——反污染语义的反面）；`mapped.len() >= 2` 行为不变。
-  `plan_breakpoints` 同步：跳过场景下消息数不足以构成 penultimate 时第三个
-  断点不声明（布局声明与 wire 放置同源不变）。
+- **skipCacheWrite 标记前置形状校验**：[094 修订 2026-09-11 随 190] 共享谓词
+  `message_marker_placed(messages, options)` = `!skip_cache_write && messages >= 2`
+  为布局声明（`plan_breakpoints`）与 wire 放置（`map_messages`）的唯一单源：
+  skip 请求**彻底不放** message-level marker（190 根治：fork one-shot 前缀自
+  0 字节发散，原 penultimate 移位从未读命中、纯付 1.25x 死写）；非 skip 且
+  非 system 消息少于两条时同样不放（唯一消息即易变尾部，放置等于把整个尾部
+  写进缓存——反污染语义的反面）。
 - 零回归纪律：090/091/028/052 既有场景原样通过——
-  `test_static_core_cache_control`、`test_skip_cache_write_marker_move`、
+  `test_static_core_cache_control`、`test_skip_cache_write_no_message_marker`、
   `test_warmup_config_consistency`、`test_warmup_failure_fallback`、
   `test_failed_warmup_releases_latch_for_config_retry`、
   `test_anthropic_warm_up_invoked_production`、`test_max_tokens_zero_warmup_body`
@@ -192,7 +193,7 @@ penultimate 语义静默退化为末条放置。本合约把「官方 wire 清�
   当 latch_config 校验待校验快照
   那么 返回 InvalidRequest（effort 一致性校验与序列化删除正交保留）
 
-### Rule: marker-penultimate-shape — skipCacheWrite 标记需要倒数第二条消息存在
+### Rule: marker-skip-shape — skipCacheWrite 请求无消息级标记（190 根治后语义）
 
 场景: 单消息请求 skip 不落末条标记
   标签: critical
@@ -202,12 +203,12 @@ penultimate 语义静默退化为末条放置。本合约把「官方 wire 清�
   假设 system + 单条 user 消息的请求与 skip_cache_write = true
   当 build_body 构造请求
   那么 messages 数组唯一消息的内容块均无 cache_control
-  并且 plan_breakpoints 声明的布局不含 MessageMarkerPenultimate 断点
+  并且 plan_breakpoints 声明的布局不含消息级断点
 
-场景: 多消息 skip 行为零回归
+场景: 多消息 skip 同样零消息级标记
   测试:
-    过滤: test_skip_cache_write_marker_move
+    过滤: test_skip_cache_write_no_message_marker
     层级: 单元
   假设 090 建立的多消息 skip 基线
   当 skip_cache_write = true 构造 body
-  那么 marker 仍落在倒数第二条消息的末块（行为不变）
+  那么 messages 数组所有块均无 cache_control 且布局至多声明静态核心与工具两断点（190：不再移位，彻底不放）

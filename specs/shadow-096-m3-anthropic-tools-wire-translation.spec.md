@@ -56,7 +56,7 @@ anthropic `build_body`（mod.rs:423-434）`tool_table.push(tool.clone())` **无�
 - **失败的翻译输入**：对缺少 `name`/`function` 的畸形工具条目，不 panic、不透传，
   跳过该条目（等价于该工具未注册）——反射「未知工具」的宽容降级，而非崩溃。
 - 零回归纪律：028 既有场景原样通过——`test_tools_breakpoint_on_last_tool`、
-  `test_message_marker_placement`、`test_skip_cache_write_marker_move`、
+  `test_normal_request_marker_last`、`test_skip_cache_write_no_message_marker`[096 修订 2026-09-11 随 190：两测试名随 marker 根治更名]、
   `test_static_core_cache_control`、`test_max_tokens_zero_warmup_body`、
   `test_anthropic_warm_up_invoked_production`、`test_warmup_passes_strict_endpoint`。
   这些场景若断言工具表元素数/内容，须与翻译后语义一致。

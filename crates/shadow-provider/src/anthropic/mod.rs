@@ -121,14 +121,16 @@ impl AnthropicConfig {
 /// The request-level cache options the adapter places (contract 028).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheControlOptions {
-    /// `skipCacheWrite`: the message-level marker moves to the second-to-last
-    /// message so the final turn's volatile tail is not written to the cache.
+    /// `skipCacheWrite`: the request places NO message-level marker, so the
+    /// one-shot call writes nothing past the shared static prefix (contract
+    /// 190; the marker used to move to the penultimate message and never
+    /// produced a read hit — see [`message_marker_placed`]).
     pub skip_cache_write: bool,
 }
 
-/// The breakpoint layout the adapter produced for one request. The layout is
-/// fixed at 3 sections (static system / tools / message marker), always
-/// within the API's 4-breakpoint cap.
+/// The breakpoint layout the adapter produced for one request: the static
+/// system core and the tool table, plus a message-level marker when
+/// [`message_marker_placed`] — always within the API's 4-breakpoint cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakpointLayout {
     /// Cache-control placements in prefix order: `(section, ttl)`.
@@ -176,20 +178,26 @@ pub enum SectionKind {
     Tools,
     /// The message-level marker on the last message.
     MessageMarker,
-    /// The message-level marker moved to the second-to-last message
-    /// (`skipCacheWrite`: the volatile tail must not enter the cache).
-    MessageMarkerPenultimate,
 }
 
-/// The marker section for one request: the single source of truth shared by
-/// `plan_breakpoints` (the declared layout) and `map_messages` (the actual
-/// wire placement) so the plan can never drift from the placement.
-fn marker_section(options: CacheControlOptions) -> SectionKind {
-    if options.skip_cache_write {
-        SectionKind::MessageMarkerPenultimate
-    } else {
-        SectionKind::MessageMarker
-    }
+/// Whether a request carries a message-level marker: the single source of
+/// truth shared by `plan_breakpoints` (the declared layout) and
+/// `map_messages` (the actual wire placement) so the plan can never drift
+/// from the placement. Two exclusions:
+///
+/// - `skip_cache_write` places NO message marker at all (contract 190 root
+///   cause): the compaction one-shot drops the system prompt
+///   (`keep_eligible`) and sends `tools: None`, and the Messages API
+///   renders the prefix as tools → system → messages, so the request
+///   diverges from the main cache entry at byte 0 — the old penultimate
+///   marker never produced a single cache read, and every summary paid the
+///   1.25x write premium for a dead entry. Uncached at 1x is strictly
+///   cheaper than a dead 1.25x write.
+/// - Fewer than two non-system messages: the only message IS the volatile
+///   tail, so caching it would be the pollution the marker discipline
+///   exists to avoid — no marker is declared or placed (contract 094).
+fn message_marker_placed(messages: usize, options: CacheControlOptions) -> bool {
+    !options.skip_cache_write && messages >= 2
 }
 
 /// Anthropic Messages provider.
@@ -444,14 +452,13 @@ impl AnthropicProvider {
             section: SectionKind::Tools,
             ttl: None,
         });
-        // The declared layout and the wire placement share `marker_section`
-        // AND the same shape precondition: penultimate placement needs a
-        // second-to-last message to exist. With fewer than two non-system
-        // messages there is no marker on the wire, so the layout must not
-        // declare one either (contract 094).
-        if !(marker_section(options) == SectionKind::MessageMarkerPenultimate && messages < 2) {
+        // The declared layout and the wire placement share
+        // `message_marker_placed` (input message count here, mapped count at
+        // placement), so a request with no message marker on the wire never
+        // declares one (contracts 094/190).
+        if message_marker_placed(messages, options) {
             breakpoints.push(BreakpointSection {
-                section: marker_section(options),
+                section: SectionKind::MessageMarker,
                 ttl: None,
             });
         }
@@ -467,7 +474,8 @@ impl AnthropicProvider {
     /// The identity header ("You are shadow...") is emitted before the static
     /// core without a cache marker; the core block carries `cache_control`
     /// with a 1h TTL. The message-level marker lands on the last message's
-    /// final content block (second-to-last message under `skipCacheWrite`),
+    /// final content block when [`message_marker_placed`] (never under
+    /// `skipCacheWrite`, never with fewer than two non-system messages),
     /// never on a thinking block.
     #[must_use]
     pub fn build_body(
@@ -484,12 +492,7 @@ impl AnthropicProvider {
             layout
                 .breakpoints
                 .iter()
-                .position(|section| {
-                    matches!(
-                        section.section,
-                        SectionKind::MessageMarker | SectionKind::MessageMarkerPenultimate
-                    )
-                })
+                .position(|section| section.section == SectionKind::MessageMarker)
                 .is_none_or(|pos| pos == layout.breakpoints.len() - 1),
             "a declared message-level marker must be the final planned breakpoint"
         );
@@ -550,11 +553,11 @@ impl AnthropicProvider {
             body["tools"] = json!(tool_table);
         }
         // Messages: map to Anthropic content-block shape and place the
-        // message-level marker on the target message's final block. The
-        // `skipCacheWrite` anti-pollution semantics live ENTIRELY in the
-        // marker shift (penultimate placement) — the Messages API has no
-        // top-level cache_control parameter, so the request body must not
-        // carry one (contract 090).
+        // message-level marker on the last message's final block when
+        // `message_marker_placed`. The `skipCacheWrite` anti-pollution
+        // semantics are the ABSENCE of that marker — the Messages API has
+        // no top-level cache_control parameter, so the request body must
+        // not carry one (contract 090).
         let messages = map_messages(
             request
                 .messages
@@ -673,9 +676,10 @@ impl AnthropicProvider {
         // the Messages API requires the conversation to END on a user message
         // (assistant prefill is unsupported), and that truncation keeps any
         // trailing tool_use/tool_result pairing plus the message-level marker
-        // (contract 100). If no user message exists there is no legal prefix,
-        // so the warm-up degrades: no illegal request is sent and the state is
-        // marked failed (fallback to un-warmed, contract 052).
+        // when the layout declares one (contract 100). If no user message
+        // exists there is no legal prefix, so the warm-up degrades: no
+        // illegal request is sent and the state is marked failed (fallback
+        // to un-warmed, contract 052).
         let prefix_end = body
             .get("messages")
             .and_then(Value::as_array)
@@ -1168,23 +1172,17 @@ fn map_messages<'a>(
     // A conversation ending on a plain-user run (the live prompt with tail
     // reminders, contract 172) still owes its merged user message.
     flush_user_run(&mut mapped, &mut pending_user_texts);
-    // Place the marker: the section decision comes from `marker_section` —
-    // the same source `plan_breakpoints` declares its layout from, so the
-    // planned layout and the wire placement cannot drift apart. The marker
-    // never lands on a thinking block (shadow emits text / tool_use /
-    // tool_result blocks only). Penultimate placement requires a second-to-
-    // last message to exist: with fewer than two messages there is no
-    // volatile tail to exclude, and placing the marker on the only message
-    // would cache that entire volatile message — the exact pollution
-    // `skipCacheWrite` exists to prevent — so no marker is placed at all
-    // (contract 094).
-    let target = match marker_section(options) {
-        SectionKind::MessageMarkerPenultimate if mapped.len() >= 2 => Some(mapped.len() - 2),
-        SectionKind::MessageMarkerPenultimate => None,
-        _ => Some(mapped.len().saturating_sub(1)),
-    };
-    if let Some(target) = target
-        && let Some(message) = mapped.get_mut(target)
+    // Place the marker: the placement decision comes from
+    // `message_marker_placed` — the same source `plan_breakpoints` declares
+    // its layout from, so the planned layout and the wire placement cannot
+    // drift apart. The marker lands on the last message's final block and
+    // never on a thinking block (shadow emits text / tool_use / tool_result
+    // blocks only). A `skip_cache_write` request places no marker at all
+    // (its prefix diverges from the main cache entry at byte 0, so a marker
+    // would only buy a dead 1.25x write), and fewer than two mapped
+    // messages are nothing but volatile tail (contracts 094/190).
+    if message_marker_placed(mapped.len(), options)
+        && let Some(message) = mapped.last_mut()
         && let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
         && let Some(last) = blocks.last_mut()
     {

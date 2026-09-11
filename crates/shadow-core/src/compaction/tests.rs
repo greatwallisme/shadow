@@ -204,8 +204,8 @@ async fn test_anti_pollution() {
     // main cache namespace: the compaction summary enters the conversation as
     // a fresh user message (contract 173 role change — system before); no
     // provider request is issued for it here, and the generator contract
-    // requires skip_cache_write on the wire (028 adapter places the marker
-    // accordingly).
+    // requires skip_cache_write on the wire (the 028 adapter places no
+    // message-level marker for it, contract 190).
     let compactor = compactor();
     let messages = long_conversation(3);
     let outcome = compactor

@@ -13,9 +13,9 @@ satisfies: [REQ-SHADOW-007]
 
 ## 已定决策
 
-- 显式断点布局（≤4 断点）：断点 1 静态核心 system（身份头不缓存 + 核心指令，TTL 1h）；断点 2 工具表（system 断点覆盖 tools 或退化为最后一个工具 `cache_control`）；断点 3 会话尾消息级 marker
+- 显式断点布局（≤4 断点）：断点 1 静态核心 system（身份头不缓存 + 核心指令，TTL 1h）；断点 2 工具表（system 断点覆盖 tools 或退化为最后一个工具 `cache_control`）；断点 3 会话尾消息级 marker（[028 修订 2026-09-11 随 190]`skipCacheWrite` 请求或非 system 消息少于两条时不声明此断点）
 - 能力模型：`controlMethod`=explicit、`warmUpSupported`=true、usage 映射 `cache_read_input_tokens`
-- 每轮恰一个消息级 marker 落最后一条消息末块；`skipCacheWrite` 时移倒数第二条；永不落 thinking 块
+- 每轮至多一个消息级 marker 落最后一条消息末块；永不落 thinking 块；[028 修订 2026-09-11 随 190]`skipCacheWrite` 时彻底不放消息级 marker（根治：压缩 one-shot 经 `keep_eligible` 剔 system 且 `tools: None`，前缀渲染序 tools→system→messages 自 0 字节发散，原「移倒数第二条」从未读命中、纯付 1.25x 死写溢价，不放后 1x 全价严格更省）
 - 最小可缓存 `1024` tok（claude-opus-4-8 / claude-sonnet-5）
 - 端点可配置：`provider.anthropic.base_url` 覆盖内置官方默认 `https://api.anthropic.com`（自建网关/代理），CLI 单点接线（用户需求 2026-08-23）
 - 预热：`max_tokens:0` 预热静态前缀（断点打共享前缀末）；预热请求与后续 thinking / effort 配置必须一致
@@ -53,19 +53,19 @@ satisfies: [REQ-SHADOW-007]
 
 场景: marker 落点正确
   测试:
-    过滤: test_message_marker_placement
+    过滤: test_normal_request_marker_last
     层级: 单元
   假设 一轮请求
   当 放置消息级 marker
   那么 恰一个 marker 落最后一条消息末块且不落 thinking 块
 
-场景: skipCacheWrite 移动 marker
+场景: skipCacheWrite 不放消息级 marker
   测试:
-    过滤: test_skip_cache_write_marker_move
+    过滤: test_skip_cache_write_no_message_marker
     层级: 单元
   假设 启用 `skipCacheWrite`
-  当 放置 marker
-  那么 marker 移到倒数第二条消息
+  当 构造请求
+  那么 messages 数组所有块均无 `cache_control` 且布局至多声明静态核心与工具两断点
 
 ### Rule: warmup — 预热
 

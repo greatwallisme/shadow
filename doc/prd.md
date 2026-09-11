@@ -149,7 +149,7 @@ shadow 的目标是在三者之间找到更优位置：**以更轻的体积、�
 **可借鉴机制（shadow 直接对齐）：**
 
 1. **系统提示按内容分块**：`splitSysPromptPrefix` 产出 3-4 块，身份头不缓存、核心指令缓存，块按内容而非位置识别。
-2. **每请求恰一个消息级 marker**：落在最后一条消息末块，永不落在 thinking 块；`skipCacheWrite` 时 marker 移到倒数第二条（让一次性调用不留尾）。
+2. **每请求至多一个消息级 marker**：落在最后一条消息末块，永不落在 thinking 块；`skipCacheWrite` 时不放消息级 marker（一次性调用的前缀自 0 字节与主缓存发散，移位标记从未读命中——彻底不放严格更省）。
 3. **门闩（latch）机制**：一切会话内会翻转且影响缓存键的状态（TTL 资格、beta 头、功能开关）首次确定后锁定，`/clear` 与 `/compact` 才重置——防「中途翻转 → 一次丢 50-70K 缓存」。
 4. **工具 schema 会话内序列化缓存**（`toolSchemaCache`），JSON key 顺序稳定，防序列化抖动破缓存。
 5. **压缩 = 共享前缀的 fork 请求**：摘要由 fork 子代理生成，复用父会话完全相同的 system+tools+前缀 → 摘要调用本身就是缓存命中（false 路径 98% miss）。
@@ -576,7 +576,7 @@ invalidationCauses: [...]                 # 归因诊断用
 - 显式断点布局（利用 ≤4 断点预算）：
   - **断点 1 · 静态核心**：`system` 前部（身份头不缓存 + 核心指令），TTL 用 1h（写仅首轮一次，对冲 5min 过期）。
   - **断点 2 · 工具表**：让 system 断点覆盖工具（tools 紧随 system 在 wire 上）省断点；实现验证后定（或退化为「最后一个工具 `cache_control`」，pi 三断点同款）。
-  - **断点 3 · 会话尾**：每请求恰一个消息级 marker，落最后一条消息末块；`skipCacheWrite` 时移到倒数第二条；**永不落在 thinking 块**。
+  - **断点 3 · 会话尾**：每请求至多一个消息级 marker，落最后一条消息末块；`skipCacheWrite` 时不放消息级 marker；**永不落在 thinking 块**。
 - 每轮 marker 前移 → 20 块回看窗口内必然命中（每轮新增块数远小于 20）。
 - 最小可缓存 1024 tok（`claude-opus-4-8` / `claude-sonnet-5`）。
 - 预热：`max_tokens:0` 预热静态前缀（断点打共享前缀末，非占位 user 消息）；**预热请求与后续请求的 thinking / effort 配置必须一致**。

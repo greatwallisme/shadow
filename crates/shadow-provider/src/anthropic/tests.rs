@@ -263,7 +263,9 @@ fn test_pass_through_existing_anthropic_tool() {
 }
 
 #[test]
-fn test_message_marker_placement() {
+fn test_normal_request_marker_last() {
+    // Normal request (skip_cache_write=false): exactly one message-level
+    // marker, on the last message's final content block (contracts 028/190).
     let provider = provider();
     let body = provider.build_body(
         &system_and_two_turns(),
@@ -295,38 +297,55 @@ fn test_message_marker_placement() {
 }
 
 #[test]
-fn test_skip_cache_write_marker_move() {
+fn test_skip_cache_write_no_message_marker() {
+    // Contract 190: a skip_cache_write request places NO message-level
+    // marker at all — the one-shot summary drops the system prompt and
+    // sends no tools, so its rendered prefix (tools → system → messages)
+    // diverges from the main cache entry at byte 0 and the old penultimate
+    // marker never produced a read hit; uncached at 1x beats a dead 1.25x
+    // write.
     let provider = provider();
-    let body = provider.build_body(
-        &system_and_two_turns(),
-        CacheControlOptions {
-            skip_cache_write: true,
-        },
-        provider.effort(),
-    );
+    let options = CacheControlOptions {
+        skip_cache_write: true,
+    };
+    let body = provider.build_body(&system_and_two_turns(), options, provider.effort());
     let messages = body["messages"].as_array().expect("messages");
-    let markers: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| {
-            message["content"].as_array().is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block.get("cache_control").is_some())
-            })
-        })
-        .map(|(index, _)| index)
-        .collect();
-    // The marker moved to the second-to-last message.
-    assert_eq!(markers, vec![messages.len() - 2]);
+    for (index, message) in messages.iter().enumerate() {
+        for block in message["content"].as_array().expect("blocks") {
+            assert!(
+                block.get("cache_control").is_none(),
+                "message {index} must carry no cache_control under skip_cache_write: {messages:?}"
+            );
+        }
+    }
+    // The declared layout shrinks to the two shared-prefix breakpoints.
+    let layout = provider.plan_breakpoints(4, options);
+    assert_eq!(
+        layout
+            .breakpoints
+            .iter()
+            .map(|section| section.section)
+            .collect::<Vec<_>>(),
+        vec![
+            super::SectionKind::StaticCoreSystem,
+            super::SectionKind::Tools
+        ],
+        "skip_cache_write declares at most the static-core and tools breakpoints"
+    );
+    // The shared-prefix breakpoints themselves are still placed on the wire.
+    let tools = body["tools"].as_array().expect("tool table");
+    assert_eq!(
+        tools.last().expect("last tool")["cache_control"]["type"],
+        "ephemeral"
+    );
 }
 
 #[test]
 fn test_skip_cache_write_no_top_level_field() {
     // The Messages API request body has no top-level `cache_control`
-    // parameter: `skipCacheWrite` semantics live entirely in the marker shift
-    // (penultimate placement). A top-level field would be a guaranteed 400
-    // once the fork wires it (contract 090).
+    // parameter: `skipCacheWrite` semantics are the ABSENCE of any
+    // message-level marker (contract 190). A top-level field would be a
+    // guaranteed 400 once the fork wires it (contract 090).
     let provider = provider();
     let body = provider.build_body(
         &system_and_two_turns(),
@@ -348,8 +367,8 @@ fn test_skip_cache_write_no_top_level_field() {
             "illegal top-level key {key}"
         );
     }
-    // The anti-pollution effect is real: the marker sits on the
-    // second-to-last message (checked by test_skip_cache_write_marker_move).
+    // The anti-pollution effect is real: no message carries a marker
+    // (checked by test_skip_cache_write_no_message_marker).
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 2);
 }
@@ -387,28 +406,29 @@ fn test_breakpoint_over_limit() {
 }
 
 #[test]
-fn test_plan_reflects_skip_cache_write_marker_shift() {
-    // The planned layout and the wire placement share `marker_section` as
-    // their single source of truth: skipCacheWrite shifts the declared
-    // message marker to the penultimate section, matching what
-    // `build_body`/`map_messages` actually place.
+fn test_plan_breakpoints_few_messages_no_marker() {
+    // Contract 190 (preserving the 094 shape rule): a non-skip request with
+    // fewer than two non-system messages declares NO message-level
+    // breakpoint — the only message is the volatile tail and must not be
+    // written to the cache.
     let provider = provider();
-    let normal = provider.plan_breakpoints(4, CacheControlOptions::default());
-    assert_eq!(
-        normal.breakpoints[2].section,
-        super::SectionKind::MessageMarker,
-        "default places the marker on the last message"
+    let one = provider.plan_breakpoints(1, CacheControlOptions::default());
+    assert!(
+        !one.breakpoints
+            .iter()
+            .any(|section| section.section == super::SectionKind::MessageMarker),
+        "fewer than two messages must not declare a message marker: {:?}",
+        one.breakpoints
     );
-    let skip = provider.plan_breakpoints(
-        4,
-        CacheControlOptions {
-            skip_cache_write: true,
-        },
-    );
+    // Zero messages stays static-core-only.
+    let zero = provider.plan_breakpoints(0, CacheControlOptions::default());
+    assert_eq!(zero.breakpoints.len(), 1);
+    // Positive control: two or more messages declare the marker as the
+    // final planned breakpoint.
+    let two = provider.plan_breakpoints(2, CacheControlOptions::default());
     assert_eq!(
-        skip.breakpoints[2].section,
-        super::SectionKind::MessageMarkerPenultimate,
-        "skipCacheWrite shifts the planned marker to the second-to-last message"
+        two.breakpoints.last().map(|section| section.section),
+        Some(super::SectionKind::MessageMarker)
     );
 }
 
@@ -2260,11 +2280,10 @@ fn test_anthropic_effort_alone_does_not_enable_thinking() {
 
 #[test]
 fn test_skip_marker_absent_on_single_message() {
-    // skipCacheWrite with a single wire message: no second-to-last message
-    // exists, so NO marker is placed (placing it on the only message would
-    // cache the entire volatile tail — the exact pollution the option exists
-    // to prevent), and the planned layout declares no penultimate breakpoint
-    // (contract 094).
+    // skipCacheWrite never places a message-level marker (contract 190), so
+    // a fortiori a single-message skip request carries none; the planned
+    // layout declares no message-level breakpoint either (the 094 shape
+    // rule — the only message is the volatile tail).
     let provider = provider();
     let req = request(vec![
         ChatMessage::text("system", "You are shadow.\ncore"),
@@ -2287,8 +2306,8 @@ fn test_skip_marker_absent_on_single_message() {
         !layout
             .breakpoints
             .iter()
-            .any(|section| section.section == super::SectionKind::MessageMarkerPenultimate),
-        "layout must not declare a penultimate breakpoint: {:?}",
+            .any(|section| section.section == super::SectionKind::MessageMarker),
+        "layout must not declare a message-level breakpoint: {:?}",
         layout.breakpoints
     );
 }

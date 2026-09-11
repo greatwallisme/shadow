@@ -34,7 +34,7 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
   （tests.rs:51、tests.rs:274 两处钉死错误契约的断言必须同步修正）。
 - **反污染通道正确落点**：删除顶层 `body["cache_control"] = {"skip_cache_write": true}` 字段。
   `skipCacheWrite` 语义在 shadow 内部由 `CacheControlOptions.skip_cache_write` 表达并已经通过
-  marker 移位（penultimate）实现实际的反污染效果；请求体上**不发送**任何顶层 cache_control。
+  marker 移位（penultimate）实现实际的反污染效果[090 修订 2026-09-11 随 190：移位机制经取证从未读命中（fork one-shot 前缀自 0 字节发散），已根治为**彻底不放消息级 marker**，见 028/094 同轮修订条]；请求体上**不发送**任何顶层 cache_control。
   该字段无生产调用方（fork 未接线），删除不构成行为回归。tests.rs:118 的断言同步删除。
 - **多 system 消息保真映射**：`build_body` 把**全部**前导 system 消息映射进 `body["system"]`
   blocks：第一条 system 按 `split_identity` 切分为 identity header + cached core（现状不变）；
@@ -53,7 +53,9 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
 - 零回归纪律：028 全部既有场景原样通过——断点布局 `test_breakpoint_over_limit`、预热
   `test_warmup_config_consistency` 与 `test_warmup_failure_fallback`、usage 映射
   `test_anthropic_usage_mapping`、tool_use 双向映射 `test_tool_messages_map_to_anthropic_blocks`、
-  marker 移位单源 `test_plan_reflects_skip_cache_write_marker_shift`；除「三处错误契约断言
+  skip 零消息级标记 `test_skip_cache_write_no_message_marker`[090 修订 2026-09-11 随 190：
+  原「marker 移位单源 `test_plan_reflects_skip_cache_write_marker_shift`」随 penultimate
+  变体删除折入该测试]；除「三处错误契约断言
   修正」（ttl "1h" / 顶层字段删除 / 多 system 块数）外零改动。
 
 ## 边界
@@ -68,9 +70,9 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
 ### 禁止做
 - 不改 `Provider` trait 形状与 `stream_chat` 签名
 - 不改 marker 移位单源机制（`marker_section` 与 `SectionKind::MessageMarkerPenultimate`
-  语义不变；`CacheControlOptions.skip_cache_write` 布尔字段本身保留）
+  语义不变；`CacheControlOptions.skip_cache_write` 布尔字段本身保留）[090 修订 2026-09-11 随 190：本条边界由 190 定点解除——`marker_section`/`MessageMarkerPenultimate` 已删除，单源收窄为 `message_marker_placed` 谓词，反污染改为彻底不放消息级 marker]
 - 不改 DeepSeek/OpenAI 适配器的消息映射
-- 不引入顶层 cache_control / skipCacheWrite 的任何替代 wire 字段（反污染只靠 marker 移位）
+- 不引入顶层 cache_control / skipCacheWrite 的任何替代 wire 字段（反污染只靠 marker 移位）[090 修订 2026-09-11 随 190：括号内机制描述同上解除；「不引入替代 wire 字段」本身仍然有效]
 - 不改 SSE 响应侧解析（sse.rs 归 091/093 范畴）
 - 不新增依赖
 
@@ -104,7 +106,7 @@ prefix」直接矛盾——注释与行为相反类缺陷（M3 R1 `drop_stale_ta
   假设 `CacheControlOptions { skip_cache_write: true }` 的完整请求
   当 `build_body` 构造请求体
   那么 顶层键集合为 Messages API 合法参数（model/max_tokens/stream/system/tools/messages 等）且不含 `cache_control` 键
-  并且 marker 仍移位到倒数第二条消息（反污染由 marker 移位实现）
+  并且 messages 数组所有块均无消息级 `cache_control`[090 修订 2026-09-11 随 190：反污染由「彻底不放消息级 marker」实现，原「marker 移位到倒数第二条」语义废除——fork one-shot 前缀自 0 字节发散，移位标记从未读命中]
 
 ### Rule: all-leading-system-preserved — 多 system 消息全量保真
 
@@ -150,10 +152,10 @@ Core", system "[compacted session summary]
 
 场景: 028 布局与映射基线零回归（critical）
   标签: critical
-  测试: test_message_marker_placement
+  测试: test_normal_request_marker_last
   假设 028 修复后的基线
-  当 `test_message_marker_placement` / `test_skip_cache_write_marker_move` / `test_tool_messages_map_to_anthropic_blocks` / `test_parallel_tool_results_merge_into_single_user_message` / `test_thinking_block_never_marked` / `test_breakpoint_over_limit` / `test_warmup_config_consistency` / `test_warmup_failure_fallback` / `test_anthropic_usage_mapping` / `test_plan_reflects_skip_cache_write_marker_shift` 全部执行
-  那么 全部原样通过（断点布局/预热/usage 映射/tool_use 双向映射/marker 移位单源不回归）
+  当 `test_normal_request_marker_last` / `test_skip_cache_write_no_message_marker` / `test_tool_messages_map_to_anthropic_blocks` / `test_parallel_tool_results_merge_into_single_user_message` / `test_thinking_block_never_marked` / `test_breakpoint_over_limit` / `test_warmup_config_consistency` / `test_warmup_failure_fallback` / `test_anthropic_usage_mapping` 全部执行
+  那么 全部原样通过（断点布局/预热/usage 映射/tool_use 双向映射/skip 零消息级标记不回归）[090 修订 2026-09-11 随 190：两个旧测试名更名（`test_message_marker_placement`→`test_normal_request_marker_last`、`test_skip_cache_write_marker_move`→`test_skip_cache_write_no_message_marker`），`test_plan_reflects_skip_cache_write_marker_shift` 折入后者删除]
 
 场景: 生产链路请求体合法性
   测试:

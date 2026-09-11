@@ -33,7 +33,11 @@ auto 压缩补连续失败熔断（CC 同参）——上述四项均为对照 CC
   `skip_cache_write: true` 不留缓存尾（原「fork 子代理复用父前缀=缓存命中」
   决策在此修订，理由见意图段）；`TruncatingGenerator` 降为无 provider 场景回退
 - 摘要请求反污染面：`ChatRequest.skip_cache_write`（serde skip-serializing，
-  wire 零变化）→ anthropic 适配器据此移动 message marker
+  wire 零变化）→ anthropic 适配器据此不放消息级 marker（[027 修订 2026-09-11
+  随 190] 根治原「移动 message marker 到倒数第二条」：one-shot 请求经
+  `keep_eligible` 剔除 system 且 `tools: None`，前缀渲染序 tools→system→messages
+  使其自 0 字节与主缓存条目发散，penultimate marker 从未读命中、纯付 1.25x 死写
+  溢价；不放后 1x 全价不缓存，严格更省）
 - [027 修订 2026-09-01] 摘要正文落盘：`Compaction` 事件增列
   `summary: Option<String>`（serde Option 缺省、旧文件零迁移；带 summary 的
   事件 `min_session_version = 7`，`CURRENT_SESSION_VERSION` 随之 bump）；

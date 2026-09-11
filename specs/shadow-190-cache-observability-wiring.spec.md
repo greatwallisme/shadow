@@ -23,6 +23,7 @@ estimate: 3d
 - resume 诊断精确重建：`EventKind::TurnUsage` 增 additive 字段（全部 `#[serde(default)]`）`is_first: bool`、`is_post_compact: bool`、`prefix: TurnPrefixFingerprint`（新共享结构：`system_prompt`/`tool_schema`/`latches`/`conversation` u64 + `model` String，shadow-protocol 定义供事件与 core 诊断共用——core 经 `pub use shadow_protocol::TurnPrefixFingerprint as PrefixFingerprint` 单源别名，无双份定义）；发射点 turn.rs 同锚填充（`record()` 返回 settled 记录，事件读返回值——`is_post_compact` 经 record 消费 pending 排除后回填，wire 恒等于内存窗）；core 增 `restore_cache_diagnostics` 单源装配，CLI resume 装配点取重放事件尾部 `CACHE_WINDOW_MAX` 条 TurnUsage 重建窗口——**按会话原始（迁移前）盘上 HEADER 版本门控：仅 v13+ 会话消费其 TurnUsage 行重建**（v12 及更早的行缺字段，default 出的假稳态标志与零指纹会污染窗口与归因，按空窗口重建与现状一致；`SessionStore::resume` 把 header 就地迁移后装入返回值，内存 header 恒读为 CURRENT 版本、不可作门控面——须取迁移前版本：盘上原始 header 或 `loaded.migrated` 步骤表）；v13 会话重建后排除标志与指纹完整，比率与归因均与关机前一致（由 `test_resume_restores_hit_rate` 验证）
 - wire `CURRENT_SESSION_VERSION` 12 步进 13——一次步进同时覆盖两形：新落盘 kind `CacheBreakAlert`（`min_session_version`=13）与 `TurnUsage` 的 additive 字段（v12 行缺键走 `#[serde(default)]` 反序列化，读旧不报错）；shadow-contract migration 增 v12→v13 步进与会话快照回归同步；`TurnCompleted` 的 `TurnUsageReport` 镜像不扩——终端自含载荷无诊断重建职责，避免第二指纹源（由 `test_session_version_v13` 验证版本与迁移）
 - 诊断口径零变化：`steady_state_hit_rate`、`detect_cache_break`、`status_text` 的算法与阈值不动；本合约只接线不改判（claim 1 分母定夺不修的边界由此钉住）
+- [190 修订 2026-09-11 Phase 2 边界扩] marker 根治的机械牵连超出原边界六处，先行收录：penultimate 语义的引入方合约 090/094/096 持有将删除变体与旧测试名的选择器/断言/prose（`test_skip_cache_write_marker_move` 更名 `test_skip_cache_write_no_message_marker`、`test_message_marker_placement` 更名 `test_normal_request_marker_last`、`test_plan_reflects_skip_cache_write_marker_shift` 折入前者删除、`test_skip_marker_absent_on_single_message` 保名改写体），三合约同步修订；compaction/llm.rs 与 compaction/tests.rs 各一处注释描述旧移位机制（行为零改动，仅注释同步）；doc/prd.md §152/§579 两句设计描述同步。`test_skip_marker_absent_on_single_message` 保名是因为 094/100 的选择器绑定仍描述真行为（skip 恒无 message marker 后单消息情形自然包含）
 
 ## 边界
 
@@ -47,6 +48,12 @@ estimate: 3d
 - specs/shadow-027-compaction.spec.md
 - specs/shadow-028-provider-anthropic.spec.md
 - specs/shadow-005-cache-discipline.spec.md
+- specs/shadow-090-m3-anthropic-wire-contract.spec.md
+- specs/shadow-094-m3-anthropic-warmup-wire-compliance.spec.md
+- specs/shadow-096-m3-anthropic-tools-wire-translation.spec.md
+- crates/shadow-core/src/compaction/llm.rs
+- crates/shadow-core/src/compaction/tests.rs
+- doc/prd.md
 
 ### Forbidden
 - 禁止修改 Provider trait 公共形状（marker 根治收敛在 anthropic 适配器内部）
