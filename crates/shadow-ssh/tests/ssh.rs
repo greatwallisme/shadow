@@ -87,6 +87,11 @@ async fn test_key_agent_forwarding() {
     // Agent path: with no agent reachable it is an explicit auth error
     // (never a password prompt). Environment mutation is sound here: the
     // test runtime's worker threads never read SSH_AUTH_SOCK concurrently.
+    // The socket path is restored right after the negative branch:
+    // remove_var mutates the whole process environment, and the live
+    // branch below (plus every later live test in this binary) needs the
+    // agent reachable again.
+    let agent_sock = std::env::var("SSH_AUTH_SOCK").ok();
     // SAFETY: no other thread reads or writes the process environment here.
     unsafe { std::env::remove_var("SSH_AUTH_SOCK") };
     let host = RemoteHost {
@@ -96,6 +101,12 @@ async fn test_key_agent_forwarding() {
     };
     let err = SshSession::connect_with_agent(host, &default_options()).await;
     assert!(matches!(err, Err(SshError::Auth(_))));
+
+    if let Some(sock) = agent_sock {
+        // SAFETY: restores the pre-test state; the negative branch above is
+        // the only reader that required the variable to be absent.
+        unsafe { std::env::set_var("SSH_AUTH_SOCK", sock) };
+    }
 
     // Live target, when provided: agent auth must succeed without a
     // password (zero-install contract).

@@ -1,5 +1,6 @@
 .codegraph/
 .claude/
+.env
 
 .agent-spec/runs/
 .agent-spec/trace/
