@@ -11,7 +11,8 @@ satisfies: [REQ-SHADOW-008]
 补齐 `/clear` 斜杠命令（claude-code 同款，用户 2026-09-01 定夺）：清空活会话上下文 +
 折叠 TUI 时间线，并在有 SessionStore 时把活跃指针切到 fork-at-zero 新会话文件——
 旧文件一字不动、仍可 `--resume` 出清空前完整历史。/clear 是被多处引用却从未落地的
-幽灵命令：005 钉了 latch「/clear 与 /compact 时重置」、062 钉了
+幽灵命令：005 钉了 latch「/clear 与 /compact 时重置」（[178 修订 2026-09-12 随 190] 005 已原地修订为
+「/clear 重置、/compact 保留不清」——此处为起草时 005 原文引述，/clear 重置语义不变）、062 钉了
 `end_session_compact(clear_latches=true)` 即 /clear 语义、`ContextManager::reset_latches`
 doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——三者实际均无 /clear 场景。
 本合约收编该命令。

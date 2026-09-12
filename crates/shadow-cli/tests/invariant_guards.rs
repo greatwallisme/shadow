@@ -133,13 +133,16 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
         "with_lazy_instructions",
         "AgentLoop builder knob for the lazy instruction channel (172): the core tests' lazy_loop fixture is the consumer; production wiring uses the set-form enable_lazy_instructions at the shared assembly point",
     ),
-    // --- R6 (contract 062) hook surface: exposed for the flags / reload
-    // integrations to consume; no CLI surface drives them yet (pending
-    // PRD §6.7 / §6.8), so they are forward wiring, not dead code.
+    // --- Contract 005/062 latch surface: the lock-type entry is exposed for
+    // embedders; the latch family's tracking-type chain is production-consumed
+    // (contract 190).
     (
         "set_latch",
         "lock-type latch entry for embedders (contract 005/062); the latch family's production consumption chain is the tracking-type latch_override via AgentLoop::set_effort (contract 190)",
     ),
+    // --- R6 (contract 062) hook surface: exposed for the reload integration
+    // to consume; no CLI surface drives it yet (pending PRD §6.7 / §6.8), so
+    // it is forward wiring, not dead code.
     (
         "toolset_changed_rebuild",
         "R6 hook surface awaiting the reload integration (PRD pending sections)",

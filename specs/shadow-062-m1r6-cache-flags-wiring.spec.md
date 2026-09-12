@@ -9,7 +9,9 @@ estimate: 1d
 
 处置 M1 第六轮评审发现的 3 项「机制存在但生产不可达」半接线（全部 CONFIRMED，grep 实证零生产调用者）。
 合约 005 要求门闩（latch）把会话内会翻转且影响请求字节的可变旗标首次确定后锁定、`/clear`/`/compact`
-才重置；合约 027/051 要求压缩后冷缓存重热轮排除出稳态命中率窗口。但现状：`Latch::lock`（翻转门闩的
+才重置（[062 修订 2026-09-12 随 190] 005 已原地修订为「/clear 重置门闩表、/compact 保留不清」——
+本合约 `end_session_compact` 的 `clear_latches` 门控即该语义载体，此处为起草时 005 原文引述）；
+合约 027/051 要求压缩后冷缓存重热轮排除出稳态命中率窗口。但现状：`Latch::lock`（翻转门闩的
 唯一入口）、`ContextManager::rebuild_system_prompt`（工具集变化后重建系统提示）、`AgentLoop::mark_post_compact`
 （标记压缩后重热）全仓零生产调用者。后果：latches 指纹字段恒为空哈希常量，`LatchFlipped` 缓存破坏归因
 不可达（任何门闩翻转被误归 ServerSide/TtlExpired）；系统提示在工具集变化后永不重建（`set_system_prompt`

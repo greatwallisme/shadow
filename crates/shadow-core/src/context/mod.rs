@@ -390,7 +390,13 @@ impl ContextManager {
         self.latches.get(key)
     }
 
-    /// Resets all latched flags (`/clear` / `/compact`).
+    /// Resets all latched flags (`/clear` only). `/compact` deliberately
+    /// RETAINS the latch table (contract 005 revision 2026-09-12): the flags
+    /// keep riding the request bytes across compaction, so resetting would
+    /// flip the fingerprint's `latches` section back to the empty-set hash
+    /// and misattribute every later break against the pre-compaction
+    /// baseline to `LatchFlipped`. The gating lives in
+    /// `AgentLoop::end_session_compact`.
     pub fn reset_latches(&self) {
         self.latches.reset();
     }
@@ -475,7 +481,9 @@ mod tests {
         // A flip attempt is ignored.
         assert_eq!(latch.lock("beta.header", "off"), "on");
         assert_eq!(latch.get("beta.header").as_deref(), Some("on"));
-        // /clear /compact reset.
+        // `/clear` resets the table (`/compact` deliberately retains it,
+        // contract 005 revision 2026-09-12); `reset()` is the primitive
+        // `end_session_compact(true)` invokes on the clear path.
         latch.reset();
         assert_eq!(latch.lock("beta.header", "off"), "off");
     }

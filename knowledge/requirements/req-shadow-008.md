@@ -28,7 +28,7 @@ Scenario: 跨轮前缀字节一致
 Scenario: 门闩翻转被锁定
   Given 会话内一个可变旗标（如功能开关）
   When 首次确定后试图翻转
-  Then 请求字节输出保持不变，直至 /clear 或 /compact 重置
+  Then 请求字节输出保持不变，直至门闩表重置（/clear 触发；/compact 保留不清——190 决策、005 同口径）
 
 Scenario: 系统提示变更触发前缀重建
   Given 工具集发生变更
