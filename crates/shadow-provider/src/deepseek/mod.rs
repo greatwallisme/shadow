@@ -85,6 +85,9 @@ pub struct DeepSeekProvider {
     /// reaches the wire on the next request — the deliberate session-only
     /// semantics (config file untouched).
     effort_override: RwLock<Option<EffortLevel>>,
+    /// Debug sink (contract 191): `None` unless the `--debug` assembly
+    /// injected one; every report is a no-op while it stays `None`.
+    debug_sink: Option<crate::debug::DebugSink>,
 }
 
 impl DeepSeekProvider {
@@ -106,6 +109,7 @@ impl DeepSeekProvider {
             client,
             breaker: std::sync::Mutex::new(CircuitBreaker::new()),
             effort_override: RwLock::new(None),
+            debug_sink: None,
         }
     }
 
@@ -130,6 +134,14 @@ impl DeepSeekProvider {
             Ok(slot) => slot.or(self.config.effort),
             Err(poisoned) => poisoned.into_inner().or(self.config.effort),
         }
+    }
+
+    /// Attaches the `--debug` reporting sink (contract 191): constructor
+    /// injection only, the `Provider` trait shape is unchanged.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: crate::debug::DebugSink) -> Self {
+        self.debug_sink = Some(sink);
+        self
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -291,6 +303,9 @@ impl Provider for DeepSeekProvider {
             // code after the loop).
             let attempts = self.config.max_retries + 1;
             let mut attempt = 0;
+            // Contract 191: one redacted request summary per dispatch cycle
+            // (the body is fixed across retry attempts).
+            crate::debug::report(&self.debug_sink, crate::debug::request_report(&request));
             loop {
                 // Re-check the breaker before every dispatch so an open breaker
                 // stops even in-flight retry loops.
@@ -303,13 +318,20 @@ impl Provider for DeepSeekProvider {
                         let bytes = resp.bytes_stream();
                         let sse = sse::parse_sse(bytes);
                         let stream = with_idle_timeout(sse, self.config.stream_idle_timeout);
-                        let streaming: Streaming = Box::pin(stream);
+                        let streaming = crate::debug::ReportingStream::box_stream(
+                            Box::pin(stream),
+                            self.debug_sink.clone(),
+                        );
                         return Ok(streaming);
                     }
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
                             let wait = backoff.next_interval();
+                            crate::debug::report(
+                                &self.debug_sink,
+                                crate::backoff::retry_backoff_report(attempt, wait, &e),
+                            );
                             tracing::warn!(
                                 provider = "deepseek",
                                 attempt,
@@ -730,6 +752,130 @@ mod tests {
         }
         assert_eq!(text, "ok", "second attempt succeeds");
         handle.join().expect("server thread joins");
+    }
+
+    /// Captures debug reports into a shared vec (contract 191 test seam).
+    fn debug_capture() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<crate::debug::DebugTraceReport>>>,
+        crate::debug::DebugSink,
+    ) {
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_reports = std::sync::Arc::clone(&reports);
+        let sink = crate::debug::DebugSink::new(move |report| {
+            sink_reports.lock().expect("capture lock").push(report);
+        });
+        (reports, sink)
+    }
+
+    #[tokio::test]
+    async fn test_debug_provider_request_emitted() {
+        // Contract 191: with the sink attached, one dispatch produces a
+        // provider_request trace naming the model and the message count,
+        // and the terminal usage chunk produces a provider_response trace.
+        let (base_url, thread) = serve_sse(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_cache_hit_tokens\":3,\"prompt_cache_miss_tokens\":4,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        let (reports, sink) = debug_capture();
+        let provider = provider_at(base_url).with_debug_sink(sink);
+        let mut stream = provider
+            .stream_chat(mock_request())
+            .await
+            .expect("stream starts");
+        while stream.next().await.is_some() {}
+        thread.join().expect("server thread joins");
+        let reports = reports.lock().expect("capture lock");
+        assert!(
+            reports.iter().any(|report| {
+                report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST
+                    && report.message.contains("model=deepseek-v4-flash")
+                    && report.message.contains("messages=1")
+            }),
+            "request trace with model and count expected: {reports:?}"
+        );
+        assert!(
+            reports.iter().any(|report| {
+                report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_RESPONSE
+                    && report.message.contains("hit=3")
+            }),
+            "response trace with usage counts expected: {reports:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_debug_provider_request_redacted() {
+        // Contract 191: a credential-shaped FIELD in the tool schema is
+        // stripped wholesale from the request trace — neither the sensitive
+        // name nor a secret value reaches any report.
+        let (base_url, thread) = serve_sse("data: [DONE]\n\n");
+        let (reports, sink) = debug_capture();
+        let provider = provider_at(base_url).with_debug_sink(sink);
+        let mut request = mock_request();
+        request.tools = Some(vec![serde_json::json!({
+            "name": "t",
+            "parameters": { "properties": { "api_key": { "default": "sk-secret-value" } } }
+        })]);
+        let _stream = provider.stream_chat(request).await.expect("stream starts");
+        thread.join().expect("server thread joins");
+        let reports = reports.lock().expect("capture lock");
+        assert!(
+            reports
+                .iter()
+                .any(|report| report.category == shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST),
+            "a request trace fired: {reports:?}"
+        );
+        for report in reports.iter() {
+            assert!(
+                !report.message.contains("api_key"),
+                "the sensitive field name must not appear: {}",
+                report.message
+            );
+            assert!(
+                !report.message.contains("sk-secret-value"),
+                "the secret value must not appear: {}",
+                report.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_debug_retry_backoff_trace() {
+        // Contract 191: each backoff decision emits a retry_backoff trace
+        // carrying the attempt number, the delay in milliseconds and the
+        // error class — the shared builder, called at the adapter's
+        // decision point.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let _ = read_request(&mut stream);
+                if i == 0 {
+                    respond(&mut stream, "HTTP/1.1 429 Too Many Requests", "");
+                } else {
+                    respond(
+                        &mut stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+                        "data: [DONE]\n\n",
+                    );
+                }
+            }
+        });
+        let (reports, sink) = debug_capture();
+        let provider = provider_at(format!("http://{addr}")).with_debug_sink(sink);
+        let _ = provider.stream_chat(mock_request()).await;
+        handle.join().expect("server thread joins");
+        let reports = reports.lock().expect("capture lock");
+        assert!(
+            reports.iter().any(|report| {
+                report.category == shadow_protocol::DEBUG_CATEGORY_RETRY_BACKOFF
+                    && report.message.contains("attempt=0")
+                    && report.message.contains("wait_ms=")
+                    && report.message.contains("class=rate_limited")
+            }),
+            "retry trace with attempt, delay and class expected: {reports:?}"
+        );
     }
 
     #[tokio::test]

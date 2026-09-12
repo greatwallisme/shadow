@@ -20,8 +20,10 @@ pub mod redact;
 pub mod session;
 
 pub use event::{
-    Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER, ToolResultRef,
-    TurnPrefixFingerprint, TurnUsageReport, UserImagePart, consolidate_deltas,
+    DEBUG_CATEGORIES, DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD,
+    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
+    DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER,
+    ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart, consolidate_deltas,
     consolidate_deltas_for_version,
 };
 pub use gitprobe::git_repository_root;
@@ -30,7 +32,7 @@ pub use question::{
     ASK_USER_QUESTION_TOOL_NAME, QuestionAnnotationEntry, QuestionAnswer, QuestionOption,
     QuestionOutcome, QuestionPayload, QuestionSpec, RawQuestionAnswer,
 };
-pub use redact::{REDACTED, redact_tree};
+pub use redact::{REDACTED, redact_sensitive_leaves, redact_tree, strip_sensitive_leaves};
 pub use session::{SessionFormat, SessionHeader, SessionVersion};
 
 /// Current session file format version.

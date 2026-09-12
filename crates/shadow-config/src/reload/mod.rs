@@ -6,9 +6,11 @@
 //! deleted counts, and flagged for cache-prefix rebuild when the system prompt
 //! or toolset is affected.
 
+pub mod diff;
 pub mod report;
 pub mod watcher;
 
+pub use diff::settings_diff_summary;
 pub use report::{
     ChangeOp, ReloadChange, ReloadKind, ReloadReport, ReloadScope, classify_scope, compute_changes,
     diff_named, fingerprint, reload_skills,

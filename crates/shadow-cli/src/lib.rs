@@ -18,6 +18,7 @@ pub mod serve;
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
@@ -36,6 +37,13 @@ pub struct Cli {
     /// contract 032 one-shot trust override).
     #[arg(long, global = true)]
     no_approve: bool,
+
+    /// Emit redacted debug traces (provider request/response summaries,
+    /// retry decisions, config reloads, per-turn cache usage) onto the live
+    /// event stream — TUI dim rows / run stderr / rpc `agent.debug`
+    /// notifications (contract 191). Session modes only; serve refuses it.
+    #[arg(long, global = true)]
+    debug: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -147,6 +155,44 @@ pub fn err_out(line: impl std::fmt::Display) {
     let _ = writeln!(stderr, "{line}");
 }
 
+/// The `--debug` assembly pair (contract 191): the late-fill slot plus the
+/// provider sink bound to it. `build_provider` runs BEFORE the bus-owning
+/// agent loop exists, so the sink reads the slot at fire time; the caller
+/// fills it with [`shadow_core::agent::DebugTraceTx`] right after the loop
+/// is built. With the slot unfilled (or debug off) the sink is inert — a
+/// report that arrives before the loop exists is dropped, not queued.
+#[must_use]
+pub fn debug_assembly_pair(
+    debug: bool,
+) -> Option<(
+    Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>>,
+    shadow_provider::DebugSink,
+)> {
+    if !debug {
+        // The default (no --debug) assembly allocates nothing: no slot, no
+        // sink, and the adapters keep their `None` sink (zero emission).
+        return None;
+    }
+    let slot: Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>> =
+        Arc::new(std::sync::OnceLock::new());
+    let sink_slot = Arc::clone(&slot);
+    let sink = shadow_provider::DebugSink::new(move |report| {
+        if let Some(tx) = sink_slot.get() {
+            tx.send(report.category, report.message);
+        }
+    });
+    Some((slot, sink))
+}
+
+/// Fills the `--debug` slot with the loop's live-only forwarding handle.
+/// The single fill site shared by the three session modes.
+pub fn fill_debug_slot(
+    slot: &Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>>,
+    tx: shadow_core::agent::DebugTraceTx,
+) {
+    let _unused = slot.set(tx);
+}
+
 /// Rejects the global trust-overriding flags on the commands that cannot
 /// honor them (contract 032 / 048 review fix F17: ONE guard function — the
 /// per-command copy-paste blocks had already drifted, rpc rejecting only
@@ -155,6 +201,7 @@ pub fn err_out(line: impl std::fmt::Display) {
 fn reject_unsupported_flags(
     resume: Option<&str>,
     no_approve: bool,
+    debug: bool,
     mode: &str,
     flags: &[&str],
 ) -> Option<ExitCode> {
@@ -164,6 +211,7 @@ fn reject_unsupported_flags(
         .filter(|flag| match *flag {
             "--resume" => resume.is_some(),
             "--no-approve" => no_approve,
+            "--debug" => debug,
             _ => false,
         })
         .collect();
@@ -183,70 +231,101 @@ fn reject_unsupported_flags(
 pub async fn dispatch(cli: Cli) -> ExitCode {
     // The commands that honor neither global trust flag.
     const NO_FLAGS: &[&str] = &["--resume", "--no-approve"];
+    // serve additionally refuses --debug (contract 191: no session event
+    // channel on the remote face).
+    const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--no-approve", "--debug"];
     match cli.command {
-        None => interactive::run(cli.resume, cli.no_approve).await,
+        None => interactive::run(cli.resume, cli.no_approve, cli.debug).await,
         Some(Command::Run {
             prompt,
             json,
             fixture,
-        }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve).await,
+        }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve, cli.debug).await,
         Some(Command::Rpc) => {
             // rpc accepts --no-approve (the one-shot trust override rides
             // the stdio session); only --resume is refused (contract 048).
             if let Some(code) = reject_unsupported_flags(
                 cli.resume.as_deref(),
                 cli.no_approve,
+                cli.debug,
                 "rpc",
                 &["--resume"],
             ) {
                 return code;
             }
-            rpc::run(cli.no_approve).await
+            rpc::run(cli.no_approve, cli.debug).await
         }
         Some(Command::Serve { addr }) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "serve", NO_FLAGS)
-            {
+            // --debug is refused on serve (contract 191 Forbidden): the
+            // remote session's log face stays on its own config surface,
+            // never the session event channel.
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "serve",
+                NO_FLAGS_DEBUG,
+            ) {
                 return code;
             }
             serve::run(addr).await
         }
         Some(Command::Config { init }) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "config", NO_FLAGS)
-            {
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "config",
+                NO_FLAGS,
+            ) {
                 return code;
             }
             config_cmd(init)
         }
         Some(Command::Doctor) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "doctor", NO_FLAGS)
-            {
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "doctor",
+                NO_FLAGS,
+            ) {
                 return code;
             }
             doctor_cmd()
         }
         Some(Command::Reload) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "reload", NO_FLAGS)
-            {
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "reload",
+                NO_FLAGS,
+            ) {
                 return code;
             }
             reload_cmd()
         }
         Some(Command::Audit { session_id, out }) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "audit", NO_FLAGS)
-            {
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "audit",
+                NO_FLAGS,
+            ) {
                 return code;
             }
             audit_cmd(&session_id, out)
         }
         Some(Command::Mcp { action }) => {
-            if let Some(code) =
-                reject_unsupported_flags(cli.resume.as_deref(), cli.no_approve, "mcp", NO_FLAGS)
-            {
+            if let Some(code) = reject_unsupported_flags(
+                cli.resume.as_deref(),
+                cli.no_approve,
+                cli.debug,
+                "mcp",
+                NO_FLAGS,
+            ) {
                 return code;
             }
             mcp_cmd(action).await
@@ -969,6 +1048,35 @@ fn write_reload_baseline(
 #[cfg(test)]
 mod tests {
     use super::SAMPLE_CONFIG;
+    use clap::Parser as _;
+
+    #[test]
+    fn test_debug_flag_parses_all_modes() {
+        // Contract 191: the global flag parses on all three session modes
+        // with the same value, and nothing cross-talks between invocations.
+        for argv in [
+            vec!["shadow", "--debug"],
+            vec!["shadow", "--debug", "run", "prompt"],
+            vec!["shadow", "--debug", "rpc"],
+        ] {
+            let cli = super::Cli::try_parse_from(argv).expect("parses with --debug");
+            assert!(cli.debug, "the flag lands on every session mode");
+            assert!(!cli.no_approve, "unrelated flags do not cross-talk");
+            assert!(cli.resume.is_none());
+        }
+        for argv in [
+            vec!["shadow"],
+            vec!["shadow", "run", "p"],
+            vec!["shadow", "rpc"],
+        ] {
+            let cli = super::Cli::try_parse_from(argv).expect("parses without --debug");
+            assert!(!cli.debug, "default is off (zero emission)");
+        }
+        // serve PARSES the flag (clap global) and dispatch refuses it — the
+        // refusal arm is exercised by the guard below.
+        let serve = super::Cli::try_parse_from(["shadow", "--debug", "serve"]);
+        assert!(serve.is_ok(), "clap-level parse stays global");
+    }
 
     #[test]
     fn test_shadow_toml_example_is_byte_mirror_of_sample() {

@@ -303,6 +303,9 @@ pub enum NoticeLevel {
     Warn,
     /// An error surfaced into the stream.
     Error,
+    /// A `--debug` trace row (contract 191): renders with the dim palette
+    /// so the timeline shows the trace without competing with content.
+    Debug,
 }
 
 /// A one-line status notice (turn start, permission, compaction, error, ...).
@@ -334,6 +337,13 @@ impl Notice {
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
         Self::new(NoticeLevel::Error, message)
+    }
+
+    /// Creates a `--debug` trace notice (contract 191): the dim palette
+    /// face of the timeline.
+    #[must_use]
+    pub fn debug_trace(message: impl Into<String>) -> Self {
+        Self::new(NoticeLevel::Debug, message)
     }
 
     fn new(level: NoticeLevel, message: impl Into<String>) -> Self {
@@ -658,7 +668,7 @@ const USER_PREFIX_CONTINUATION: &str = "  ";
 /// (contract 140 single-source).
 fn notice_prefix(level: NoticeLevel) -> &'static str {
     match level {
-        NoticeLevel::Info => "· ",
+        NoticeLevel::Info | NoticeLevel::Debug => "· ",
         NoticeLevel::Warn => "⚠ ",
         NoticeLevel::Error => "✖ ",
     }
@@ -2243,6 +2253,13 @@ impl Model {
                 self.push_notice(Notice::warn(format!(
                     "cache break: hit {from} -> {to} (-{drop_tokens} tokens, {cause})"
                 )));
+            }
+            EventKind::DebugTrace { category, message } => {
+                // Contract 191: one dim timeline row per debug trace — the
+                // category names the surface, the message is the redacted
+                // summary. The persisted CacheBreakAlert keeps its regular
+                // warn row (190); this face is live-only.
+                self.push_notice(Notice::debug_trace(format!("{category} {message}")));
             }
         }
     }
@@ -4102,6 +4119,7 @@ impl Renderer {
                     NoticeLevel::Info => Some(self.palette.accent),
                     NoticeLevel::Warn => Some(self.palette.warn),
                     NoticeLevel::Error => Some(self.palette.error),
+                    NoticeLevel::Debug => Some(self.palette.dim),
                 };
                 lines.push(Line::from(
                     self.span(format!("{}{message}", notice_prefix(*level)), color),
@@ -9173,6 +9191,40 @@ mod dream_tests {
         assert!(
             last_notice_contains(&model, "failed"),
             "the failure surfaces as an error notice"
+        );
+    }
+
+    #[test]
+    fn test_tui_debug_dim_render() {
+        // Contract 191: the debug trace lands on the timeline as a
+        // Debug-level notice — the dim palette face of the draw mapping —
+        // naming the category and carrying the summary.
+        let mut model = Model::new();
+        model.apply(typed_event(
+            1,
+            EventKind::DebugTrace {
+                category: shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST.to_owned(),
+                message: "request model=m messages=1".to_owned(),
+            },
+        ));
+        assert!(
+            last_notice_contains(&model, "provider_request")
+                && last_notice_contains(&model, "request model=m messages=1"),
+            "the dim row names the category and the summary"
+        );
+        let level = model
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                TimelineBlock::Notice { level, .. } => Some(*level),
+                _ => None,
+            })
+            .expect("a notice block exists");
+        assert_eq!(
+            level,
+            NoticeLevel::Debug,
+            "the row carries the Debug level (dim palette in the draw mapping)"
         );
     }
 

@@ -166,7 +166,7 @@ impl DialogApprovalGate {
     }
 }
 
-pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
+pub async fn run(resume: Option<String>, no_approve: bool, debug: bool) -> ExitCode {
     let mut session_id: Option<String> = None;
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
@@ -180,12 +180,16 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
     // The seed path loads the session once and hands the same events to the
     // render side — a second `store.resume` for the same session never runs
     // (contract 070).
+    // The --debug pair (contract 191): the sink rides the provider; the
+    // slot and the live-only handle fill right after the assembly lands.
+    let debug_pair = crate::debug_assembly_pair(debug);
     let assembled = match build_agent(
         resume.as_deref(),
         no_approve,
         &mut session_id,
         Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
         Some(Arc::clone(&question_gate)),
+        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
     )
     .await
     {
@@ -195,6 +199,17 @@ pub async fn run(resume: Option<String>, no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The slot fills from the SAME handle the assembly carried, so the
+    // provider sink and the bridges share one forwarding path (contract
+    // 191). The watcher starts here: baseline read at spawn, redacted diff
+    // per change (user decision option A).
+    if let (Some((slot, _)), Some(tx)) = (&debug_pair, &assembled.debug_tx) {
+        crate::fill_debug_slot(slot, tx.clone());
+        crate::run::spawn_config_reload_debug_watcher(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            tx.clone(),
+        );
+    }
     let TuiAssembly { restored, .. } = &assembled;
     let context = TermContext::detect();
     match context.mode() {
@@ -245,6 +260,9 @@ struct TuiAssembly {
     /// already encodes the flag (ask + flag => never), but `display_mode`
     /// consumes the boolean face.
     no_approve: bool,
+    /// Contract 191: the live-only debug handle (`None` without --debug);
+    /// feeds the cache_usage bridge in `drive_turn` and the config watcher.
+    debug_tx: Option<shadow_core::agent::DebugTraceTx>,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -266,6 +284,7 @@ async fn build_agent(
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
     question_gate: Option<Arc<shadow_core::tools::ParkQuestionGate>>,
+    debug_sink: Option<shadow_provider::DebugSink>,
 ) -> Result<TuiAssembly, String> {
     // Contract 184 F5 (revision): the single shared precheck runs FIRST —
     // the precheck physically precedes `build_provider` in every entry mode,
@@ -282,7 +301,7 @@ async fn build_agent(
         .as_ref()
         .map(crate::run::stripped_key_warnings)
         .unwrap_or_default();
-    let provider = crate::run::build_provider(None, config.as_ref())?;
+    let provider = crate::run::build_provider(None, config.as_ref(), debug_sink.clone())?;
     let model = provider.model().to_owned();
     let mut registry = builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -363,6 +382,10 @@ async fn build_agent(
     // through the caller's own error face).
     let agents = shadow_config::resolve_agent_settings(config.as_ref())?;
     let boundary = crate::run::child_boundary_from(&limits);
+    // Contract 191: the handle exists only under --debug (the sink marks
+    // the flag); the slot in the caller is filled from THIS handle so the
+    // provider sink and the bridges share one forwarding path.
+    let debug = debug_sink.is_some();
     let context = Arc::new(context);
     let (mut agent, wired_context) = shadow_core::subagent::wire_runtime_capabilities_tuned(
         Arc::clone(&provider),
@@ -392,6 +415,7 @@ async fn build_agent(
             store, settings, provider, &agent, registry, boundary,
         )
     });
+    let debug_tx = debug.then(|| agent.debug_trace_tx());
     if let Some(id) = resume {
         let loaded = crate::run::seed_from_session(&mut agent, id)?;
         agent.set_turn_counter(loaded.last_turn);
@@ -417,6 +441,7 @@ async fn build_agent(
             effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
             no_approve,
+            debug_tx,
         })
     } else {
         let store = crate::run::session_store();
@@ -438,11 +463,39 @@ async fn build_agent(
             effort: crate::run::resolve_effort(config.as_ref())?,
             mcp_background,
             no_approve,
+            debug_tx,
         })
     }
 }
 
 /// The full-screen interactive loop.
+/// The cache_usage debug bridge (contract 191): under `--debug`, one
+/// TurnUsage row forwards as a `cache_usage` trace so the dim timeline
+/// shows the per-turn token flow without double-rendering the persisted
+/// usage event. Decision lives HERE (the assembly), the send is the core
+/// handle's — core never gains a UI judgment.
+fn bridge_cache_usage(
+    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    kind: &shadow_protocol::EventKind,
+) {
+    if let Some(tx) = debug_tx
+        && let shadow_protocol::EventKind::TurnUsage {
+            prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens,
+            completion_tokens,
+            ..
+        } = kind
+    {
+        tx.send(
+            shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
+            format!(
+                "turn hit={prompt_cache_hit_tokens} miss={prompt_cache_miss_tokens} \
+                 completion={completion_tokens}"
+            ),
+        );
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one session assembly: terminal setup, signal wiring, the loop call and the exit dream each belong here; the pieces share no contract with the rest of the file"
@@ -466,6 +519,7 @@ async fn run_tui(
         effort,
         mcp_background,
         no_approve,
+        debug_tx,
     } = assembled;
     let branch = current_branch();
     let mut model = Model::new();
@@ -580,6 +634,7 @@ async fn run_tui(
             skills,
             recaller: recaller.as_ref(),
             mcp_background,
+            debug_tx,
         },
     )
     .await;
@@ -1494,6 +1549,9 @@ struct TuiLoop<'a> {
     /// timeline notices, then feeds the `/mcp` panel and the `/mcp:<name>`
     /// completion entries (contract 183 surfaces).
     mcp_background: crate::run::McpBackgroundWiring,
+    /// Contract 191: the live-only debug handle (`None` without --debug);
+    /// drives the cache_usage bridge inside `drive_turn`.
+    debug_tx: Option<shadow_core::agent::DebugTraceTx>,
 }
 
 #[allow(
@@ -1524,6 +1582,7 @@ async fn event_loop(
         skills,
         recaller,
         mut mcp_background,
+        debug_tx,
     } = ctx;
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
@@ -2119,6 +2178,7 @@ async fn event_loop(
                             &cancel,
                             &mut router,
                             &prompt,
+                            debug_tx.as_ref(),
                         )
                         .await
                         {
@@ -2775,6 +2835,7 @@ async fn drive_turn(
     cancel: &std::sync::atomic::AtomicBool,
     router: &mut RouterState,
     prompt: &crate::editing::LineEdit,
+    debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
 ) -> TurnDrive {
     // Submit the prompt through the single entry: inject plus the
     // matching UserPrompt event in one call (contract 076).
@@ -3219,6 +3280,7 @@ async fn drive_turn(
                             // of the turn's events as a gap.
                             flusher.push(first.clone());
                         }
+                        bridge_cache_usage(debug_tx, &first.kind);
                         model.apply(first);
                         drained += 1;
                         loop {
@@ -3240,6 +3302,7 @@ async fn drive_turn(
                                         // exclusion (187-F1).
                                         flusher.push(event.clone());
                                     }
+                                    bridge_cache_usage(debug_tx, &event.kind);
                                     model.apply(event);
                                     drained += 1;
                                 }

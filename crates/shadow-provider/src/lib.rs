@@ -16,6 +16,7 @@ pub mod backoff;
 pub mod capability;
 pub mod chat_completions_sse;
 pub mod credential;
+pub mod debug;
 pub mod deepseek;
 pub mod error;
 pub mod openai;
@@ -28,6 +29,7 @@ pub use capability::{CacheControlMethod, ProviderCapability, TtlPolicy, UsageFie
 pub use credential::{
     AuthFileStore, CredentialError, CredentialResolver, EnvCredential, SecretStore,
 };
+pub use debug::{DebugSink, DebugTraceReport};
 pub use error::ProviderError;
 pub use openai::{EffortLevel, OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{

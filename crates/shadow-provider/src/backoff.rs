@@ -141,6 +141,40 @@ impl Default for ExponentialBackoff {
     }
 }
 
+/// The shared retry-decision report (contract 191): attempt number, backoff
+/// delay in milliseconds and the error classification, built by ONE message
+/// builder that all three adapters' retry decision points call — the retry
+/// loops are per-adapter, the message is single-sourced here.
+#[must_use]
+pub fn retry_backoff_report(
+    attempt: u32,
+    wait: Duration,
+    error: &crate::ProviderError,
+) -> crate::debug::DebugTraceReport {
+    crate::debug::DebugTraceReport {
+        category: shadow_protocol::DEBUG_CATEGORY_RETRY_BACKOFF,
+        message: format!(
+            "retry attempt={} wait_ms={} class={} error={error}",
+            attempt,
+            wait.as_millis(),
+            retry_error_class(error),
+        ),
+    }
+}
+
+/// The retryable-error family of `error` (contract 191 debug face): the
+/// coarse label a `retry_backoff` trace carries alongside the raw error
+/// text.
+fn retry_error_class(error: &crate::ProviderError) -> &'static str {
+    match error {
+        crate::ProviderError::RateLimited { .. } => "rate_limited",
+        crate::ProviderError::Upstream { status, .. } if *status >= 500 => "upstream_server",
+        crate::ProviderError::Upstream { .. } => "upstream_client",
+        crate::ProviderError::Network(_) => "network",
+        _ => "other",
+    }
+}
+
 /// Consecutive-failure circuit breaker with a cooling period.
 #[derive(Debug)]
 pub struct CircuitBreaker {

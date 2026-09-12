@@ -100,6 +100,7 @@ pub(crate) fn resolve_effort(
 pub(crate) fn build_provider(
     fixture: Option<&str>,
     config: Option<&shadow_config::Config>,
+    debug_sink: Option<shadow_provider::DebugSink>,
 ) -> Result<Arc<dyn Provider>, String> {
     // Effort validation precedes the fixture short-circuit (contract 139):
     // a mistyped tier fails at startup regardless of how the provider is
@@ -107,22 +108,41 @@ pub(crate) fn build_provider(
     let effort = resolve_effort(config)?;
     if let Some(path) = fixture {
         let turns = load_fixture(path)?;
-        return Ok(Arc::new(ScriptedProvider::new("fixture", turns)));
+        // The fixture replay reports the request face too (contract 191):
+        // a scripted replay is a real `Provider` implementation, and the
+        // usage counts ride the recorded data rather than a live stream.
+        let scripted = ScriptedProvider::new("fixture", turns);
+        return Ok(Arc::new(match debug_sink {
+            Some(sink) => scripted.with_debug_sink(sink),
+            None => scripted,
+        }));
     }
     let provider_name = config
         .and_then(shadow_config::Config::default_provider)
         .unwrap_or("deepseek")
         .to_owned();
     match provider_name.as_str() {
-        "deepseek" => Ok(Arc::new(DeepSeekProvider::new(deepseek_config(
-            config, effort,
-        )?))),
-        "openai" => Ok(Arc::new(OpenAIProvider::new(openai_config(
-            config, effort,
-        )?))),
-        "anthropic" => Ok(Arc::new(AnthropicProvider::new(anthropic_config(
-            config, effort,
-        )?))),
+        "deepseek" => {
+            let adapter = DeepSeekProvider::new(deepseek_config(config, effort)?);
+            Ok(Arc::new(match debug_sink {
+                Some(sink) => adapter.with_debug_sink(sink),
+                None => adapter,
+            }))
+        }
+        "openai" => {
+            let adapter = OpenAIProvider::new(openai_config(config, effort)?);
+            Ok(Arc::new(match debug_sink {
+                Some(sink) => adapter.with_debug_sink(sink),
+                None => adapter,
+            }))
+        }
+        "anthropic" => {
+            let adapter = AnthropicProvider::new(anthropic_config(config, effort)?);
+            Ok(Arc::new(match debug_sink {
+                Some(sink) => adapter.with_debug_sink(sink),
+                None => adapter,
+            }))
+        }
         other => Err(format!("unknown provider `{other}`")),
     }
 }
@@ -2372,6 +2392,64 @@ fn fail_turn(
     ExitCode::from(1)
 }
 
+/// Drains the live debug rows a turn produced onto stderr (contract 191):
+/// one `debug <category> <message>` line per row, stdout untouched.
+pub(crate) fn drain_debug_traces_to_stderr(
+    rx: &mut tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
+) {
+    while let Ok(event) = rx.try_recv() {
+        if let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind {
+            err_out(format!("debug {category} {message}"));
+        }
+    }
+}
+
+/// The per-change step of the config watcher (contract 191): diffs the
+/// reloaded document against the last read and forwards the redacted
+/// summary as a `config_reload` trace. Factored out of the thread body so
+/// the diff→DebugTrace chain is testable without filesystem timing.
+pub(crate) fn forward_config_reload_trace(
+    tx: &shadow_core::agent::DebugTraceTx,
+    last: Option<&str>,
+    current: &str,
+) {
+    if let Some(summary) = shadow_config::reload::settings_diff_summary(last.unwrap_or(""), current)
+    {
+        tx.send(shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD, summary);
+    }
+}
+
+/// Spawns the config hot-reload watcher thread (contract 191, user decision
+/// option A): watches the project `shadow.toml` (019 `DebouncedWatcher`),
+/// diffs each change against the last read through the shadow-config single
+/// source, and forwards the redacted summary as a `config_reload` debug
+/// trace. Fire-and-forget: the thread dies with the process.
+pub(crate) fn spawn_config_reload_debug_watcher(
+    cwd: std::path::PathBuf,
+    tx: shadow_core::agent::DebugTraceTx,
+) {
+    std::thread::spawn(move || {
+        let Ok(watcher) = shadow_config::reload::DebouncedWatcher::watch(
+            &cwd,
+            std::time::Duration::from_millis(300),
+        ) else {
+            return;
+        };
+        let config_path = cwd.join("shadow.toml");
+        let mut last = std::fs::read_to_string(&config_path).ok();
+        // Blocks per coalesced change; the timeout only re-arms the wait,
+        // and a disconnected watcher ends the thread.
+        while watcher
+            .next_change(std::time::Duration::from_secs(1))
+            .is_some()
+        {
+            let current = std::fs::read_to_string(&config_path).unwrap_or_default();
+            forward_config_reload_trace(&tx, last.as_deref(), &current);
+            last = Some(current);
+        }
+    });
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one-shot assembly: provider, session limits, persistence and the report loop read as one linear script; splitting it would hide the ordering constraints (shadow-147 limits land before prompt seeding)"
@@ -2382,6 +2460,7 @@ pub async fn run(
     fixture: Option<String>,
     resume: Option<String>,
     no_approve: bool,
+    debug: bool,
 ) -> ExitCode {
     // Contract 184 F5 (revision): the single precheck runs FIRST — config
     // load errors (broken TOML included) and hook-section errors both
@@ -2391,7 +2470,14 @@ pub async fn run(
         Ok(config) => Some(config),
         Err(e) => return fail(json, e.strip_prefix("shadow: ").unwrap_or(&e), 2),
     };
-    let provider = match build_provider(fixture.as_deref(), config.as_ref()) {
+    // The --debug pair (contract 191): the sink rides the provider; the
+    // slot fills right after the loop exists.
+    let debug_pair = crate::debug_assembly_pair(debug);
+    let provider = match build_provider(
+        fixture.as_deref(),
+        config.as_ref(),
+        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+    ) {
         Ok(provider) => provider,
         Err(e) => {
             return fail(json, &e, 2);
@@ -2492,6 +2578,9 @@ pub async fn run(
         custom_specs,
         agents,
     );
+    if let Some((slot, _)) = &debug_pair {
+        crate::fill_debug_slot(slot, agent.debug_trace_tx());
+    }
     agent = apply_session_limits(agent, &limits);
     // Contract 163: resolve the hook section and enable the channel on the
     // shared assembly (a misconfigured hook fails the startup here, the
@@ -2563,10 +2652,16 @@ pub async fn run(
         persisted = false;
         err_out(format!("shadow: warning: failed to persist prompt: {e}"));
     }
+    // The --debug drain face (contract 191): subscribe BEFORE the turn so
+    // the live rows stream to stderr as they fire; stdout stays data-only.
+    let debug_rx = debug_pair.is_some().then(|| agent.subscribe());
     let mut events = match agent.run_turn().await {
         Ok(events) => events,
         Err(e) => return fail_turn(json, &store, session_id.as_deref(), &agent, &e),
     };
+    if let Some(mut rx) = debug_rx {
+        drain_debug_traces_to_stderr(&mut rx);
+    }
     // Contract 160: a successful turn feeds the auto-memory observer
     // (fire-and-forget; the derivation itself never blocks this path).
     if let Some(recaller) = &recaller {
@@ -2812,6 +2907,34 @@ const EXIT_DREAM_SETTLE_GRACE_SECS: u64 = 30;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn test_debug_config_reload_summary() {
+        // Contract 191 (option A): a shadow.toml key-level change forwards
+        // a redacted config_reload DebugTrace through the live-only handle
+        // — the full diff→trace chain, secret values masked.
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, registry, context);
+        let mut rx = agent.subscribe();
+        let tx = agent.debug_trace_tx();
+        super::forward_config_reload_trace(
+            &tx,
+            Some("model = \"gpt-5\"\napi_key = \"sk-old\"\n"),
+            "model = \"gpt-6\"\napi_key = \"sk-new\"\n",
+        );
+        let event = rx.try_recv().expect("trace arrives");
+        let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind else {
+            panic!("a debug trace arrives, got {:?}", event.kind);
+        };
+        assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
+        assert!(message.contains("model=\"gpt-6\""), "{message}");
+        assert!(
+            message.contains("api_key=\"<redacted>\""),
+            "credential masked: {message}"
+        );
+        assert!(!message.contains("sk-new") && !message.contains("sk-old"));
+    }
     /// The hermetic two-arg assembly the 158/159 test families drive: no
     /// store resolution, empty memory layer (fixtures must never touch the
     /// operator's real global memory directory). Production entries call
@@ -2925,8 +3048,8 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
             .expect("writes shadow.toml");
         let config = loader(&dir);
-        let error =
-            build_provider(None, Some(&config)).expect_err("a mistyped tier fails at startup");
+        let error = build_provider(None, Some(&config), None)
+            .expect_err("a mistyped tier fails at startup");
         assert!(error.contains("effort"), "error names the key: {error}");
     }
 
@@ -3564,7 +3687,7 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[effort]\ndefault = \"ultra\"\n")
             .expect("writes shadow.toml");
         let config = loader(&dir);
-        let error = build_provider(Some("unused-fixture.json"), Some(&config))
+        let error = build_provider(Some("unused-fixture.json"), Some(&config), None)
             .expect_err("invalid effort fails even with a fixture");
         assert!(error.contains("effort"), "error names the key: {error}");
     }
@@ -4498,7 +4621,7 @@ mod tests {
 
     #[test]
     fn test_build_provider_default_deepseek() {
-        let provider = super::build_provider(None, None).expect("builds");
+        let provider = super::build_provider(None, None, None).expect("builds");
         assert_eq!(provider.model(), "deepseek-v4-flash");
     }
 
@@ -4511,7 +4634,7 @@ mod tests {
         )
         .expect("writes config");
         let config = loader(&dir);
-        let provider = super::build_provider(None, Some(&config)).expect("builds openai");
+        let provider = super::build_provider(None, Some(&config), None).expect("builds openai");
         assert_eq!(provider.model(), "gpt-4o-mini");
     }
 
@@ -4524,7 +4647,7 @@ mod tests {
         )
         .expect("writes config");
         let config = loader(&dir);
-        let provider = super::build_provider(None, Some(&config)).expect("builds anthropic");
+        let provider = super::build_provider(None, Some(&config), None).expect("builds anthropic");
         assert_eq!(provider.model(), "claude-sonnet-5");
     }
 
@@ -4534,7 +4657,8 @@ mod tests {
         std::fs::write(dir.join("shadow.toml"), "[provider]\ndefault = \"groq\"\n")
             .expect("writes config");
         let config = loader(&dir);
-        let err = super::build_provider(None, Some(&config)).expect_err("unknown provider errors");
+        let err =
+            super::build_provider(None, Some(&config), None).expect_err("unknown provider errors");
         assert!(err.contains("groq"), "names the unknown provider: {err}");
     }
 

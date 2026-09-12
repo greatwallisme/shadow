@@ -112,7 +112,7 @@ async fn assemble_driver()
             return Err(e);
         }
     };
-    let provider = crate::run::build_provider(None, config.as_ref())?;
+    let provider = crate::run::build_provider(None, config.as_ref(), None)?;
     let mut registry = shadow_core::tooling::builtin_registry();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let rules = crate::load_rules(&cwd, config.as_ref())?;

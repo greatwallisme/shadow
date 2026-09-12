@@ -1044,7 +1044,7 @@ fn redact_security(table: &Table) -> Table {
 /// Elements are values, so their variable names never ride the dotted-path
 /// predicate; this is the display-side counterpart, keyed on the value
 /// shape rather than the key path.
-fn redact_env_array_credentials(value: serde_json::Value) -> serde_json::Value {
+pub(crate) fn redact_env_array_credentials(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(items) => serde_json::Value::Array(
             items

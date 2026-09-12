@@ -58,6 +58,53 @@ where
     }
 }
 
+/// Redacts every node whose LEAF key is in [`crate::SENSITIVE_KEYS`]
+/// (contract 191): the ASCII-case-insensitive leaf match the audit free-text
+/// and config display guards apply, single-sourced here so the config-reload
+/// diff summary consumes THIS instead of re-declaring the predicate. See
+/// [`redact_tree`] for the traversal contract.
+#[must_use]
+pub fn redact_sensitive_leaves(value: &Value) -> Value {
+    redact_tree(value, &|path| {
+        let leaf = path.rsplit('.').next().unwrap_or(path);
+        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str())
+    })
+}
+
+/// Removes every node whose LEAF key is in [`crate::SENSITIVE_KEYS`]
+/// (contract 191): the DebugTrace request-body face — a credential-shaped
+/// FIELD must not appear in a trace at all (neither its name nor its value),
+/// a strictly stronger guarantee than [`redact_sensitive_leaves`]'s value
+/// replacement, which the display faces keep (a redacted CONFIG diff still
+/// shows the key existed). Same traversal and case discipline as
+/// [`redact_tree`].
+#[must_use]
+pub fn strip_sensitive_leaves(value: &Value) -> Value {
+    fn walk<'a>(value: &'a Value, path: &mut Vec<&'a str>) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, item) in map {
+                    path.push(key.as_str());
+                    let leaf = path.last().copied().unwrap_or("");
+                    let sensitive =
+                        crate::SENSITIVE_KEYS.contains(&leaf.to_ascii_lowercase().as_str());
+                    if !sensitive {
+                        out.insert(key.clone(), walk(item, path));
+                    }
+                    path.pop();
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| walk(item, path)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    walk(value, &mut Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -124,5 +171,49 @@ mod tests {
                 "{rel} must delegate to the shared traversal"
             );
         }
+    }
+
+    #[test]
+    fn test_redact_sensitive_leaves_leaf_vocabulary() {
+        // Contract 191: the SENSITIVE_KEYS leaf match, single-sourced for
+        // the DebugTrace reporting surfaces. Case-insensitive on the leaf
+        // (the audit convention), array elements recurse with the enclosing
+        // key, and non-sensitive leaves pass through verbatim.
+        let value = json!({
+            "model": "deepseek-v4-flash",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "name": "t", "parameters": { "API_KEY": "sk-secret" } }],
+            "headers": { "Authorization": "Bearer tok" },
+            "nested": [{ "safe": "keep", "token": "drop" }],
+        });
+        let redacted = super::redact_sensitive_leaves(&value);
+        assert_eq!(redacted["model"], "deepseek-v4-flash");
+        assert_eq!(redacted["messages"][0]["content"], "hi");
+        assert_eq!(redacted["tools"][0]["parameters"]["API_KEY"], REDACTED);
+        assert_eq!(redacted["headers"]["Authorization"], REDACTED);
+        assert_eq!(redacted["nested"][0]["safe"], "keep");
+        assert_eq!(redacted["nested"][0]["token"], REDACTED);
+    }
+
+    #[test]
+    fn test_strip_sensitive_leaves_removes_fields() {
+        // Contract 191 request-body face: a credential-shaped FIELD is
+        // removed wholesale — neither the name nor the value survives —
+        // while sibling structure passes through untouched.
+        let value = json!({
+            "model": "m",
+            "tools": [{ "parameters": { "properties": { "api_key": { "type": "string" }, "q": {} } } }],
+            "headers": { "Authorization": "Bearer tok", "accept": "*/*" },
+            "list": [{ "token": "drop", "keep": 1 }],
+        });
+        let stripped = super::strip_sensitive_leaves(&value);
+        assert_eq!(stripped["model"], "m");
+        let tool = &stripped["tools"][0]["parameters"]["properties"];
+        assert!(tool.get("api_key").is_none(), "field removed, not redacted");
+        assert_eq!(tool["q"], json!({}));
+        assert!(stripped["headers"].get("Authorization").is_none());
+        assert_eq!(stripped["headers"]["accept"], "*/*");
+        assert!(stripped["list"][0].get("token").is_none());
+        assert_eq!(stripped["list"][0]["keep"], 1);
     }
 }

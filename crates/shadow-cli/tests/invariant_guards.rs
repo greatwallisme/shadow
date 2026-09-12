@@ -1102,7 +1102,7 @@ fn test_interactive_precheck_precedes_provider() {
         .find("crate::run::precheck_hooks()")
         .expect("the shared precheck is wired");
     let provider = source
-        .find("crate::run::build_provider(None, config.as_ref())")
+        .find("crate::run::build_provider(")
         .expect("the provider construction exists");
     assert!(
         precheck < provider,

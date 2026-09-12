@@ -221,7 +221,12 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // A cache-break alert (contract 190) is diagnostics bookkeeping —
         // the turn_usage frame it rides has no hook face either, so the
         // alert it conditions on cannot be one.
-        | EventKind::CacheBreakAlert { .. } => None,
+        | EventKind::CacheBreakAlert { .. }
+        // A debug trace (contract 191) never passes through the emit
+        // anchor at all — the live-only handle bypasses dispatch — so it
+        // has no face by construction; the arm documents that and keeps
+        // the table exhaustive.
+        | EventKind::DebugTrace { .. } => None,
     }
 }
 

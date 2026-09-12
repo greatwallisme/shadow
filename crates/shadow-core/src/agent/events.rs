@@ -8,11 +8,62 @@
 //! event append passes through here; the turn and compaction faces are
 //! consumers, not emitters.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use shadow_protocol::{Event, EventKind, UserImagePart};
 use shadow_provider::ChatMessage;
 
 use super::session_clock;
-use super::{AgentLoop, HookVerdict, LoopError, next_seq};
+use super::{AgentLoop, Clock, HookVerdict, LoopError, next_seq};
+
+/// The envelope turn id every debug trace carries (contract 191): a
+/// live-only bookkeeping row belongs to no turn.
+const DEBUG_TRACE_TURN_ID: &str = "debug";
+
+/// A live-only [`EventKind::DebugTrace`] forwarding handle (contract 191):
+/// the CLI captures one off the loop into the provider debug sink and the
+/// config-reload / TurnUsage bridges. [`DebugTraceTx::send`] places the row
+/// straight on the live broadcast bus — no persistence Vec push, no hook
+/// dispatch — and the session JSONL can never carry the kind (the
+/// `persists_mid_turn` negative arm is the second, enforcing layer). The
+/// seq is the loop's private counter: live-only rows are ordered within
+/// the process and consumed by category, never by seq.
+#[derive(Clone, Debug)]
+pub struct DebugTraceTx {
+    bus: tokio::sync::broadcast::Sender<Event>,
+    clock: Arc<dyn Clock>,
+    seq: Arc<AtomicU64>,
+}
+
+impl DebugTraceTx {
+    /// Assembles a handle from the loop's live bus, clock and seq counter
+    /// (`pub(super)`: only [`AgentLoop::debug_trace_tx`] constructs one).
+    pub(super) fn new(
+        bus: tokio::sync::broadcast::Sender<Event>,
+        clock: Arc<dyn Clock>,
+        seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self { bus, clock, seq }
+    }
+
+    /// Places one redacted trace row on the live bus. A missing subscriber
+    /// is fine (a headless window between subscribers), so the send result
+    /// is discarded like the anchor's broadcast.
+    pub fn send(&self, category: &str, message: String) {
+        let event = Event {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+            ts: self.clock.now(),
+            turn_id: DEBUG_TRACE_TURN_ID.to_owned(),
+            kind: EventKind::DebugTrace {
+                category: category.to_owned(),
+                message,
+            },
+            origin: None,
+        };
+        let _unused = self.bus.send(event);
+    }
+}
 
 impl AgentLoop {
     /// Appends `event` to the turn's Vec and broadcasts it on the live bus in

@@ -194,6 +194,9 @@ pub struct OpenAIProvider {
     /// reaches the wire on the next request — the deliberate session-only
     /// semantics (config file untouched).
     effort_override: RwLock<Option<EffortLevel>>,
+    /// Debug sink (contract 191): `None` unless the `--debug` assembly
+    /// injected one; every report is a no-op while it stays `None`.
+    debug_sink: Option<crate::debug::DebugSink>,
 }
 
 impl OpenAIProvider {
@@ -217,7 +220,16 @@ impl OpenAIProvider {
             client,
             breaker: std::sync::Mutex::new(CircuitBreaker::new()),
             effort_override: RwLock::new(None),
+            debug_sink: None,
         }
+    }
+
+    /// Attaches the `--debug` reporting sink (contract 191): constructor
+    /// injection only, the `Provider` trait shape is unchanged.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: crate::debug::DebugSink) -> Self {
+        self.debug_sink = Some(sink);
+        self
     }
 
     /// Swaps the reasoning effort for the rest of the session (contract 182):
@@ -416,6 +428,9 @@ impl Provider for OpenAIProvider {
             // code after the loop).
             let attempts = OPENAI_MAX_RETRIES + 1;
             let mut attempt = 0;
+            // Contract 191: one redacted request summary per dispatch cycle
+            // (the body is fixed across retry attempts).
+            crate::debug::report(&self.debug_sink, crate::debug::request_report(&request));
             loop {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
@@ -426,13 +441,20 @@ impl Provider for OpenAIProvider {
                         let bytes = resp.bytes_stream();
                         let sse = sse::parse_sse(bytes);
                         let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
-                        let streaming: Streaming = Box::pin(stream);
+                        let streaming = crate::debug::ReportingStream::box_stream(
+                            Box::pin(stream),
+                            self.debug_sink.clone(),
+                        );
                         return Ok(streaming);
                     }
                     Err(e) => {
                         if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
                             let wait = backoff.next_interval();
+                            crate::debug::report(
+                                &self.debug_sink,
+                                crate::backoff::retry_backoff_report(attempt, wait, &e),
+                            );
                             tracing::warn!(
                                 provider = "openai",
                                 attempt,

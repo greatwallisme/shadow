@@ -220,6 +220,9 @@ pub struct AnthropicProvider {
     /// also resets the latch/warm-up pair so the next request rebuilds the
     /// prefix at the new tier instead of tripping the consistency check.
     effort_override: RwLock<Option<EffortLevel>>,
+    /// Debug sink (contract 191): `None` unless the `--debug` assembly
+    /// injected one; every report is a no-op while it stays `None`.
+    debug_sink: Option<crate::debug::DebugSink>,
 }
 
 /// The request-shape configuration a request was built with.
@@ -300,6 +303,7 @@ impl AnthropicProvider {
             breaker: std::sync::Mutex::new(crate::backoff::CircuitBreaker::new()),
             state: std::sync::Mutex::new(AdapterState::default()),
             effort_override: RwLock::new(None),
+            debug_sink: None,
         }
     }
 
@@ -335,6 +339,14 @@ impl AnthropicProvider {
             Ok(slot) => slot.or(self.config.effort),
             Err(poisoned) => poisoned.into_inner().or(self.config.effort),
         }
+    }
+
+    /// Attaches the `--debug` reporting sink (contract 191): constructor
+    /// injection only, the `Provider` trait shape is unchanged.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: crate::debug::DebugSink) -> Self {
+        self.debug_sink = Some(sink);
+        self
     }
 
     /// Creates a provider with an explicitly resolved key.
@@ -840,6 +852,10 @@ impl Provider for AnthropicProvider {
             let mut backoff = crate::backoff::ExponentialBackoff::new();
             let attempts = self.config.max_retries + 1;
             let mut attempt = 0;
+            // Contract 191: one redacted request summary per dispatch cycle
+            // (the body is fixed across retry attempts; the best-effort
+            // warm-up pre-write is not separately traced).
+            crate::debug::report(&self.debug_sink, crate::debug::request_report(&request));
             loop {
                 // Re-check the breaker before every dispatch so an open
                 // breaker stops even in-flight retry loops.
@@ -852,13 +868,20 @@ impl Provider for AnthropicProvider {
                         let bytes = response.bytes_stream();
                         let sse = sse::parse_sse(bytes);
                         let stream = crate::with_idle_timeout(sse, self.config.stream_idle_timeout);
-                        let streaming: Streaming = Box::pin(stream);
+                        let streaming = crate::debug::ReportingStream::box_stream(
+                            Box::pin(stream),
+                            self.debug_sink.clone(),
+                        );
                         return Ok(streaming);
                     }
                     Err(e) => {
                         if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
                             self.record_breaker_failure();
                             let wait = backoff.next_interval();
+                            crate::debug::report(
+                                &self.debug_sink,
+                                crate::backoff::retry_backoff_report(attempt, wait, &e),
+                            );
                             tracing::warn!(
                                 provider = "anthropic",
                                 attempt,

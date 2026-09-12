@@ -120,6 +120,32 @@ fn test_run_json_structured_output() {
 }
 
 #[test]
+fn test_run_debug_stderr_output() {
+    // Contract 191: `run --debug` prints each trace row on stderr (the
+    // `debug <category> ...` line family) while stdout stays data-only.
+    let (dir, _guard) = temp_root();
+    let fixture = write_fixture(&dir);
+    let output = Command::new(binary())
+        .current_dir(&dir)
+        .args(["run", "读取 README", "--fixture"])
+        .arg(&fixture)
+        .arg("--debug")
+        .output()
+        .expect("shadow run spawns");
+    assert!(output.status.success(), "exit code 0");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("debug provider_request"),
+        "the request trace lands on stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("debug provider_request"),
+        "stdout stays data-only: {stdout}"
+    );
+}
+
+#[test]
 fn test_cli_runs_beyond_legacy_iteration_cap() {
     // A fixture with MORE tool rounds than the deleted legacy cap of 10 runs
     // to completion: the CLI reports `ok:true` with the final text and every

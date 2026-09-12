@@ -52,6 +52,35 @@ pub struct EventOrigin {
     pub depth: u32,
 }
 
+/// The `DebugTrace` category vocabulary (contract 191): the single source
+/// every reporting surface references — provider adapters (request /
+/// response), the backoff retry helper, the config-reload diff and the
+/// TurnUsage bridge. Plain string constants rather than an enum: the wire
+/// carries the category as a field and a new surface joins by adding one
+/// constant, not by touching every consumer match. Consumers import THESE,
+/// never a literal (the `test_debug_categories_single_source` structural
+/// guard scans the consumer crates for that).
+pub const DEBUG_CATEGORY_PROVIDER_REQUEST: &str = "provider_request";
+/// The response-arrival surface: one trace per terminal usage chunk.
+pub const DEBUG_CATEGORY_PROVIDER_RESPONSE: &str = "provider_response";
+/// The retry-decision surface: one trace per backoff decision.
+pub const DEBUG_CATEGORY_RETRY_BACKOFF: &str = "retry_backoff";
+/// The config hot-reload surface: one trace per applied key-level diff.
+pub const DEBUG_CATEGORY_CONFIG_RELOAD: &str = "config_reload";
+/// The per-turn cache-usage surface: the debug redundancy forward of the
+/// persisted [`EventKind::TurnUsage`] (dim timeline row under `--debug`).
+pub const DEBUG_CATEGORY_CACHE_USAGE: &str = "cache_usage";
+
+/// Every DebugTrace category, declaration order (contract 191): tests and
+/// consumers enumerate the vocabulary HERE, never a local literal list.
+pub const DEBUG_CATEGORIES: [&str; 5] = [
+    DEBUG_CATEGORY_PROVIDER_REQUEST,
+    DEBUG_CATEGORY_PROVIDER_RESPONSE,
+    DEBUG_CATEGORY_RETRY_BACKOFF,
+    DEBUG_CATEGORY_CONFIG_RELOAD,
+    DEBUG_CATEGORY_CACHE_USAGE,
+];
+
 /// Discriminated event payload (HLD §2.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -422,6 +451,21 @@ pub enum EventKind {
         /// in core.
         cause: String,
     },
+    /// A live-only debug trace row (contract 191): emitted only under the
+    /// `--debug` CLI flag, carrying one redacted diagnostic summary from
+    /// the provider / backoff / config-reload / cache-usage surfaces (the
+    /// category is one of the `DEBUG_CATEGORY_*` constants — never a
+    /// literal). Strictly live-only: `persists_mid_turn` is false for ANY
+    /// origin, so the session JSONL can never contain the kind and the
+    /// wire schema is unchanged — no version step, no downgrade
+    /// discipline. Not an audit event (the audit whitelist simply
+    /// excludes it).
+    DebugTrace {
+        /// The reporting surface (see `DEBUG_CATEGORIES`).
+        category: String,
+        /// The redacted, human-readable summary line.
+        message: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -496,6 +540,7 @@ impl EventKind {
             Self::SubagentUsage { .. } => "subagent_usage",
             Self::SubagentCacheGuard { .. } => "subagent_cache_guard",
             Self::CacheBreakAlert { .. } => "cache_break_alert",
+            Self::DebugTrace { .. } => "debug_trace",
         }
     }
 
@@ -726,6 +771,14 @@ impl EventKind {
     /// the four transports cannot drift into different disk faces.
     #[must_use]
     pub fn persists_mid_turn(&self, origin: Option<&EventOrigin>) -> bool {
+        // DebugTrace is live-only for ANY origin (contract 191): the
+        // session JSONL never carries the kind. This arm is the negative
+        // face of the append-batch enforcement point; the DebugTraceTx
+        // construction path also never touches the persistence Vec — both
+        // layers must agree.
+        if matches!(self, Self::DebugTrace { .. }) {
+            return false;
+        }
         origin.is_none()
             || matches!(
                 self,
@@ -2279,6 +2332,109 @@ mod tests {
         assert!(projected.is_empty(), "v12 header omits the v13 kind");
         let projected = consolidate_deltas_for_version(&[event(1, kind)], 13);
         assert_eq!(projected.len(), 1, "v13 header keeps the kind");
+    }
+
+    #[test]
+    fn test_debug_trace_wire_shape_and_live_only_gates() {
+        // Contract 191: the live-only kind's full wire contract — the
+        // discriminator, the field roundtrip, NO session-version step
+        // (live-only vocabulary never rides a bump), exclusion from the
+        // audit projection, and the persists_mid_turn negative arm for
+        // ANY origin (the session JSONL can never carry the kind).
+        let kind = EventKind::DebugTrace {
+            category: DEBUG_CATEGORY_PROVIDER_REQUEST.to_owned(),
+            message: "model=deepseek-v4-flash messages=3 tools=2".to_owned(),
+        };
+        assert_eq!(kind.type_name(), "debug_trace");
+        assert_eq!(
+            kind.min_session_version(),
+            1,
+            "live-only kind rides no version step"
+        );
+        assert!(!kind.is_audit_event(), "debug traces are not audit facts");
+        assert!(
+            !kind.persists_mid_turn(None),
+            "a parent debug trace is live-only"
+        );
+        let origin = EventOrigin {
+            subagent_id: "sub-1".to_owned(),
+            agent_name: "worker".to_owned(),
+            depth: 1,
+        };
+        assert!(
+            !kind.persists_mid_turn(Some(&origin)),
+            "a subagent debug trace is live-only too"
+        );
+        let line = serde_json::to_string(&event(1, kind.clone())).expect("serializes");
+        assert!(
+            line.contains(r#""type":"debug_trace""#)
+                && line.contains(r#""category":"provider_request""#)
+                && line.contains(r#""message":"model"#),
+            "the wire carries category and message: {line}"
+        );
+        let back: Event = serde_json::from_str(&line).expect("roundtrips");
+        assert_eq!(back.kind, kind);
+    }
+
+    #[test]
+    fn test_debug_categories_single_source() {
+        // Contract 191: the five category constants are the single
+        // vocabulary. Traversal face: the array enumerates exactly the five
+        // distinct values.
+        assert_eq!(DEBUG_CATEGORIES.len(), 5);
+        assert_eq!(DEBUG_CATEGORY_PROVIDER_REQUEST, "provider_request");
+        assert_eq!(DEBUG_CATEGORY_PROVIDER_RESPONSE, "provider_response");
+        assert_eq!(DEBUG_CATEGORY_RETRY_BACKOFF, "retry_backoff");
+        assert_eq!(DEBUG_CATEGORY_CONFIG_RELOAD, "config_reload");
+        assert_eq!(DEBUG_CATEGORY_CACHE_USAGE, "cache_usage");
+        let distinct: std::collections::HashSet<_> = DEBUG_CATEGORIES.iter().collect();
+        assert_eq!(distinct.len(), 5, "no duplicate categories");
+        // Structural face: no reporting consumer (provider adapters and
+        // backoff, the config diff, the core bridge, the CLI assembly)
+        // spells a category literal in production sources — they reference
+        // these constants, so the vocabulary cannot drift.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for dir in [
+            "crates/shadow-provider/src",
+            "crates/shadow-config/src",
+            "crates/shadow-core/src/agent",
+            "crates/shadow-cli/src",
+        ] {
+            for path in rust_sources_under(&root.join(dir)) {
+                let source = std::fs::read_to_string(&path).expect("source readable");
+                let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
+                for category in DEBUG_CATEGORIES {
+                    // Match the QUOTED literal: a category spelled out in
+                    // Rust source is always a string literal, while an
+                    // identifier like `retry_backoff_report` must not trip
+                    // the guard.
+                    let literal = format!("{category:?}");
+                    assert!(
+                        !non_test.contains(&literal),
+                        "{} must reference the DEBUG_CATEGORY_* constants, not the {category:?} literal",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Collects every `.rs` file under `dir`, recursively.
+    fn rust_sources_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let entries = std::fs::read_dir(dir).expect("dir readable");
+        for entry in entries {
+            let path = entry.expect("entry readable").path();
+            if path.is_dir() {
+                out.extend(rust_sources_under(&path));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+        out
     }
 
     #[test]

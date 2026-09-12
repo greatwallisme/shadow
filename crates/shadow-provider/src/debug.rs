@@ -1,0 +1,205 @@
+//! Debug reporting sink (contract 191): the `--debug` surface's provider
+//! side. Adapters report a redacted request summary before dispatch, a
+//! response summary when the terminal usage chunk arrives, and a retry
+//! decision at every backoff step — all through one sink, all redacted
+//! through the shadow-protocol single source. No sink attached (the default
+//! no-`--debug` assembly) makes every report a no-op and adds no dispatch
+//! cost.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use futures::Stream;
+use shadow_protocol::{
+    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE, strip_sensitive_leaves,
+};
+
+use crate::ProviderError;
+use crate::provider::{ChatRequest, ProviderChunk, Streaming};
+
+/// One debug trace report handed to a [`DebugSink`]: a category from the
+/// `shadow_protocol::DEBUG_CATEGORY_*` vocabulary plus the redacted summary
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugTraceReport {
+    /// The reporting surface (`provider_request` / `provider_response` /
+    /// `retry_backoff` / ...).
+    pub category: &'static str,
+    /// The redacted, human-readable summary.
+    pub message: String,
+}
+
+/// The adapter-side debug sink (contract 191): a shared closure the CLI
+/// installs to forward reports onto the live event bus. Constructor
+/// injection only — the `Provider` trait shape is unchanged. A newtype
+/// over the closure so the adapters' derived `Debug` never renders the
+/// callable (M-PUBLIC-DEBUG: the sink is an opaque handle).
+#[derive(Clone)]
+pub struct DebugSink(Arc<dyn Fn(DebugTraceReport) + Send + Sync>);
+
+impl DebugSink {
+    /// Builds a sink from a forwarding closure.
+    pub fn new(forward: impl Fn(DebugTraceReport) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(forward))
+    }
+
+    fn fire(&self, report: DebugTraceReport) {
+        (self.0)(report);
+    }
+}
+
+impl std::fmt::Debug for DebugSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DebugSink(..)")
+    }
+}
+
+/// Fires `report` at the sink when one is attached; a no-op otherwise (the
+/// default no-`--debug` assembly attaches none, so dispatch costs nothing).
+pub fn report(sink: &Option<DebugSink>, report: DebugTraceReport) {
+    if let Some(sink) = sink {
+        sink.fire(report);
+    }
+}
+
+/// The request summary (contract 191): model, message and tool counts and
+/// the FULL body, field-stripped through the shadow-protocol single source
+/// — a credential-shaped FIELD (neither name nor value) inside tool schemas
+/// never reaches the trace.
+#[must_use]
+pub fn request_report(request: &ChatRequest) -> DebugTraceReport {
+    let body = serde_json::to_value(request).map_or_else(
+        |_| String::from("{}"),
+        |value| strip_sensitive_leaves(&value).to_string(),
+    );
+    DebugTraceReport {
+        category: DEBUG_CATEGORY_PROVIDER_REQUEST,
+        message: format!(
+            "request model={} messages={} tools={} body={body}",
+            request.model,
+            request.messages.len(),
+            request.tools.as_ref().map_or(0, Vec::len),
+        ),
+    }
+}
+
+/// The response summary (contract 191): the terminal usage chunk's counts.
+#[must_use]
+pub fn response_report(
+    prompt_cache_hit_tokens: u64,
+    prompt_cache_miss_tokens: u64,
+    completion_tokens: u64,
+) -> DebugTraceReport {
+    DebugTraceReport {
+        category: DEBUG_CATEGORY_PROVIDER_RESPONSE,
+        message: format!(
+            "response hit={prompt_cache_hit_tokens} miss={prompt_cache_miss_tokens} \
+             completion={completion_tokens}"
+        ),
+    }
+}
+
+/// Wraps a provider stream, reporting the terminal usage chunk through the
+/// sink (contract 191). Pass-through otherwise — chunk order and contents
+/// are unchanged, and an unattached sink returns the inner stream verbatim
+/// (zero wrapper cost).
+pub(crate) struct ReportingStream {
+    inner: Streaming,
+    sink: Option<DebugSink>,
+}
+
+impl ReportingStream {
+    /// Boxes the reporting wrapper around `inner`, or returns `inner`
+    /// verbatim when no sink is attached.
+    #[must_use]
+    pub fn box_stream(inner: Streaming, sink: Option<DebugSink>) -> Streaming {
+        if sink.is_none() {
+            return inner;
+        }
+        Box::pin(Self { inner, sink })
+    }
+}
+
+impl Stream for ReportingStream {
+    type Item = Result<ProviderChunk, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(
+                chunk @ ProviderChunk::Usage {
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                    completion_tokens,
+                },
+            ))) => {
+                report(
+                    &self.sink,
+                    response_report(
+                        prompt_cache_hit_tokens,
+                        prompt_cache_miss_tokens,
+                        completion_tokens,
+                    ),
+                );
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shadow_protocol::{DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE};
+
+    use super::{DebugTraceReport, request_report, response_report};
+    use crate::provider::{ChatMessage, ChatRequest};
+
+    fn request_with_secret_tool() -> ChatRequest {
+        ChatRequest {
+            model: "deepseek-v4-flash".to_owned(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            tools: Some(vec![serde_json::json!({
+                "name": "t",
+                "parameters": { "properties": { "api_key": { "type": "string" } } }
+            })]),
+            max_tokens: None,
+            stream: true,
+            skip_cache_write: false,
+        }
+    }
+
+    #[test]
+    fn test_request_report_strips_and_counts() {
+        // Contract 191: the request trace names the model and the message
+        // count, and credential-shaped FIELDS are stripped wholesale —
+        // neither the sensitive leaf name nor its value reaches the message.
+        let report = request_report(&request_with_secret_tool());
+        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_REQUEST);
+        assert!(report.message.contains("model=deepseek-v4-flash"));
+        assert!(report.message.contains("messages=1"));
+        assert!(report.message.contains("tools=1"));
+        assert!(
+            !report.message.contains("api_key"),
+            "the sensitive field name must not appear: {report:?}"
+        );
+    }
+
+    #[test]
+    fn test_response_report_shape() {
+        let report = response_report(10, 5, 7);
+        assert_eq!(report.category, DEBUG_CATEGORY_PROVIDER_RESPONSE);
+        assert_eq!(report.message, "response hit=10 miss=5 completion=7");
+    }
+
+    #[test]
+    fn test_report_takes_static_category() {
+        // The category travels as &'static str: the wire vocabulary cannot
+        // be forged by a caller-owned String.
+        let report = DebugTraceReport {
+            category: DEBUG_CATEGORY_PROVIDER_REQUEST,
+            message: String::new(),
+        };
+        assert_eq!(report.category, "provider_request");
+    }
+}

@@ -72,6 +72,9 @@ struct RpcShared {
     out: LineSink,
     question_gate: Arc<shadow_core::tools::ParkQuestionGate>,
     cancel: shadow_core::agent::CancelHandle,
+    /// The `--debug` switch (contract 191): gates the `agent.debug`
+    /// notification drain in the run handler.
+    debug: bool,
 }
 
 impl RpcShared {
@@ -165,7 +168,7 @@ async fn dispatch_line(
     clippy::too_many_lines,
     reason = "one-shot assembly + request loop: provider, limits, memory wiring and the exit drain read as one linear script; splitting it would hide the ordering constraints (limits before prompt, drain after the loop)"
 )]
-pub async fn run(no_approve: bool) -> ExitCode {
+pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
     let config = match crate::run::precheck_hooks() {
@@ -175,7 +178,12 @@ pub async fn run(no_approve: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let provider = match crate::run::build_provider(None, config.as_ref()) {
+    let debug_pair = crate::debug_assembly_pair(debug);
+    let provider = match crate::run::build_provider(
+        None,
+        config.as_ref(),
+        debug_pair.as_ref().map(|(_, sink)| sink.clone()),
+    ) {
         Ok(provider) => provider,
         Err(e) => {
             crate::err_out(format!("shadow: {e}"));
@@ -338,6 +346,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
         ))
     });
 
+    if let Some((slot, _)) = &debug_pair {
+        crate::fill_debug_slot(slot, agent.debug_trace_tx());
+    }
     let shared = RpcShared {
         agent: Arc::new(tokio::sync::Mutex::new(agent)),
         recaller,
@@ -345,6 +356,9 @@ pub async fn run(no_approve: bool) -> ExitCode {
         out: out_lane,
         question_gate,
         cancel,
+        // Contract 191: the rpc face forwards debug traces as
+        // `agent.debug` notification frames on the outbound lane.
+        debug,
     };
 
     // Contract 189 mixed dispatch (2026-09-11 review fix): state methods
@@ -506,6 +520,9 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
                     "events": [interrupt_event()],
                 }))
             } else {
+                // Contract 191: subscribe BEFORE the turn so the live-only
+                // rows emitted during dispatch are all caught by the drain.
+                let mut debug_rx = shared.debug.then(|| agent.subscribe());
                 match agent.run_turn().await {
                     Ok(mut events) => {
                         // Contract 160: a successful turn feeds the
@@ -543,6 +560,37 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
                             })
                             .collect();
                         events.append(&mut reaped);
+                        // Contract 191: forwarded AFTER the reap fold and
+                        // BEFORE the response — the notification frames ride
+                        // the same serialized outbound lane, so a client
+                        // sees them ordered before the run's reply.
+                        while let Some(rx) = debug_rx.as_mut() {
+                            match rx.try_recv() {
+                                Ok(event) => {
+                                    if let shadow_protocol::EventKind::DebugTrace {
+                                        category,
+                                        message,
+                                    } = event.kind
+                                    {
+                                        shared.write_line(
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "agent.debug",
+                                                "params": {
+                                                    "category": category,
+                                                    "message": message,
+                                                }
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                                // Any receiver-side condition (empty,
+                                // closed, lagged) ends the drain: the rows
+                                // already forwarded stay forwarded.
+                                Err(_) => break,
+                            }
+                        }
                         Ok(json!({ "ok": true, "events": events }))
                     }
                     Err(shadow_core::agent::LoopError::Cancelled) => {
@@ -743,6 +791,7 @@ mod tests {
                 out: out_lane,
                 question_gate,
                 cancel,
+                debug: false,
             },
             written,
         }
@@ -750,6 +799,70 @@ mod tests {
 
     fn agent() -> AgentLoop {
         shared_agent(Arc::new(ScriptedProvider::new("rpc", Vec::new())))
+    }
+
+    #[tokio::test]
+    async fn test_rpc_debug_notification_forwarded() {
+        // Contract 191: a --debug rpc session forwards the provider's
+        // request trace as an `agent.debug` notification frame on the
+        // outbound lane, ordered BEFORE the run's reply.
+        let slot: Arc<std::sync::OnceLock<shadow_core::agent::DebugTraceTx>> =
+            Arc::new(std::sync::OnceLock::new());
+        let sink_slot = Arc::clone(&slot);
+        let sink = shadow_provider::DebugSink::new(move |report| {
+            if let Some(tx) = sink_slot.get() {
+                tx.send(report.category, report.message);
+            }
+        });
+        let scripted = ScriptedProvider::new(
+            "rpc",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "ok".to_owned(),
+            }]],
+        )
+        .with_debug_sink(sink);
+        let mut fixture = fixture(shared_agent(Arc::new(scripted)));
+        fixture.shared.debug = true;
+        {
+            let agent = fixture.shared.agent.lock().await;
+            let _unused = slot.set(agent.debug_trace_tx());
+        }
+        let reply = handle(
+            &fixture.shared.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"agent.run"}"#,
+        )
+        .await;
+        let written = fixture.written.lock().expect("written vec").clone();
+        let notification = written
+            .iter()
+            .find(|line| line.contains(r#""method":"agent.debug""#))
+            .expect("an agent.debug notification frame fires");
+        let value: serde_json::Value =
+            serde_json::from_str(notification).expect("the frame is JSON");
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(
+            value["params"]["category"],
+            shadow_protocol::DEBUG_CATEGORY_PROVIDER_REQUEST,
+            "the provider request trace forwards"
+        );
+        assert!(
+            value["params"]["message"]
+                .as_str()
+                .expect("message is a string")
+                .contains("model=rpc"),
+            "the summary names the model: {value}"
+        );
+        // The direct-handle path under test returns the reply by value; on
+        // the shared lane ONLY the notification frame appears here. In the
+        // production dispatch worker the reply is written AFTER `handle`
+        // returns, so an `agent.debug` frame always precedes its run's
+        // reply on the lane.
+        assert_eq!(
+            written.len(),
+            1,
+            "the lane carries exactly the notification: {written:?}"
+        );
+        assert!(!reply.is_empty(), "the reply returns through the value");
     }
 
     /// A throwaway memory store under the system temp dir, removed by the
@@ -818,6 +931,7 @@ mod tests {
                 out: out_lane,
                 question_gate,
                 cancel,
+                debug: false,
             },
             written,
         }
@@ -1064,6 +1178,7 @@ mod tests {
                 out: super::LineSink::new(Arc::new(|_line: &str| {})),
                 question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
+                debug: false,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
@@ -1147,6 +1262,7 @@ mod tests {
                 out: super::LineSink::new(Arc::new(|_line: &str| {})),
                 question_gate: question_gate_for(super::LineSink::new(Arc::new(|_line: &str| {}))),
                 cancel,
+                debug: false,
             },
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
         };

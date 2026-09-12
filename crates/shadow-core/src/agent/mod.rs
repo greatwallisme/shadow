@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -25,6 +25,7 @@ mod events;
 mod hooks;
 mod turn;
 
+pub use self::events::DebugTraceTx;
 use self::hooks::{HookEngine, HookVerdict};
 
 // The reminder's lead sentence (contract 174) lives in the prompt texts
@@ -317,6 +318,9 @@ pub struct AgentLoop {
     /// its REQUIRED field from the capability table instead (shadow-144).
     max_output_tokens: Option<u64>,
     turn_counter: usize,
+    /// The live-only debug trace seq counter (contract 191): one process-
+    /// stable ordering source shared by every [`DebugTraceTx`] handle.
+    debug_seq: Arc<AtomicU64>,
     /// Dedicated compaction id counter (contract 075): each compaction round
     /// allocates a `compact-<n>` turn id from this monotonic counter so the
     /// Compaction event never shares a turn id with the next real turn.
@@ -552,6 +556,7 @@ impl AgentLoop {
             turn_timeout: None,
             max_output_tokens: None,
             turn_counter: 0,
+            debug_seq: Arc::new(AtomicU64::new(0)),
             compact_counter: 0,
             rebuild_head_len: None,
             request_cache: None,
@@ -950,6 +955,20 @@ impl AgentLoop {
         format!("turn-{}", self.turn_counter + 1)
     }
 
+    /// The live-only debug forwarding handle (contract 191): the `--debug`
+    /// assembly forwards provider / config-reload / usage reports through
+    /// it onto the same live bus the TUI, run and rpc faces consume. The
+    /// handle is inert unless something sends through it — gating lives at
+    /// the assembly, no UI judgment sinks into core.
+    #[must_use]
+    pub fn debug_trace_tx(&self) -> DebugTraceTx {
+        DebugTraceTx::new(
+            self.event_bus.clone(),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.debug_seq),
+        )
+    }
+
     /// The turn id of the turn that just completed (or is in flight): the
     /// counter's own form, the sibling of [`Self::next_turn_id`]. The single
     /// source for every caller-side parent-attributed envelope (review fix
@@ -1002,6 +1021,10 @@ pub struct ScriptedProvider {
     /// injectable so cache-behavior tests can simulate any adapter without
     /// the vendor name leaking into the loop. Defaults to DeepSeek.
     capability: ProviderCapability,
+    /// Debug sink (contract 191): attached by the `run --fixture --debug`
+    /// assembly; a replay reports the request face only — the usage counts
+    /// ride the recorded data, not a live stream.
+    debug_sink: Option<shadow_provider::DebugSink>,
 }
 
 impl ScriptedProvider {
@@ -1016,7 +1039,16 @@ impl ScriptedProvider {
             delay: Duration::ZERO,
             hold_after_first: None,
             capability: ProviderCapability::deepseek(),
+            debug_sink: None,
         }
+    }
+
+    /// Attaches the `--debug` reporting sink (contract 191): constructor
+    /// injection, the `Provider` trait shape is unchanged.
+    #[must_use]
+    pub fn with_debug_sink(mut self, sink: shadow_provider::DebugSink) -> Self {
+        self.debug_sink = Some(sink);
+        self
     }
 
     /// A provider that always fails with a 5xx upstream error.
@@ -1030,6 +1062,7 @@ impl ScriptedProvider {
             delay: Duration::ZERO,
             hold_after_first: None,
             capability: ProviderCapability::deepseek(),
+            debug_sink: None,
         }
     }
 
@@ -1085,8 +1118,14 @@ impl Provider for ScriptedProvider {
 
     fn stream_chat(
         &self,
-        _request: ChatRequest,
+        request: ChatRequest,
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
+        // Contract 191: the replay reports the redacted request face when
+        // the `--debug` assembly attached a sink.
+        shadow_provider::debug::report(
+            &self.debug_sink,
+            shadow_provider::debug::request_report(&request),
+        );
         Box::pin(async move {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
@@ -8035,6 +8074,125 @@ mod tests {
         assert_eq!(
             collected, events,
             "broadcast sequence equals the returned list"
+        );
+    }
+
+    /// The adapter-level retry window, modeled below the loop (contract
+    /// 191 zero-emission fixture): the first dispatch absorbs a retryable
+    /// upstream failure the way a real adapter's backoff loop does — the
+    /// loop itself only ever sees the eventual stream.
+    #[derive(Debug)]
+    struct RetryWindowProvider {
+        inner: super::ScriptedProvider,
+        first_dispatch: std::sync::atomic::AtomicBool,
+    }
+
+    impl Provider for RetryWindowProvider {
+        fn capability(&self) -> &shadow_provider::ProviderCapability {
+            self.inner.capability()
+        }
+
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<shadow_provider::Streaming, ProviderError>>
+        {
+            let first = self
+                .first_dispatch
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if first {
+                    // The retryable failure + backoff wait the adapter
+                    // absorbs before the loop sees a stream.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                self.inner.stream_chat(request).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_debug_disabled_zero_emission() {
+        // Contract 191: with no --debug wiring (no provider sink, no
+        // bridges), a full turn that includes one retryable upstream error
+        // emits ZERO debug_trace rows — neither on the returned event list
+        // nor on the live bus.
+        let (cwd, _guard) = temp_cwd();
+        let inner = super::ScriptedProvider::new("deepseek-v4-flash", text_event(2));
+        let provider = Arc::new(RetryWindowProvider {
+            inner,
+            first_dispatch: std::sync::atomic::AtomicBool::new(true),
+        });
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let mut rx = loop_.subscribe();
+        let events = loop_
+            .run_turn()
+            .await
+            .expect("turn succeeds past the retry");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::DebugTrace { .. }))
+                .count(),
+            0,
+            "no debug trace on the returned list"
+        );
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(event.kind, EventKind::DebugTrace { .. }),
+                "no debug trace on the live bus"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_debug_trace_handle_is_live_only() {
+        // Contract 191: the handle broadcasts to subscribers and touches
+        // nothing else — the seq counter orders the rows, and the
+        // persistence Vec stays out of the path entirely.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            Vec::new(),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let loop_ = AgentLoop::new(provider, registry, context);
+        let mut rx = loop_.subscribe();
+        let tx = loop_.debug_trace_tx();
+        tx.send(
+            shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
+            String::from("hit=1"),
+        );
+        tx.send(
+            shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE,
+            String::from("hit=2"),
+        );
+        let mut rows = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            rows.push(event);
+        }
+        assert_eq!(rows.len(), 2, "both rows reach the live bus");
+        assert!(
+            rows.iter()
+                .all(|event| matches!(event.kind, EventKind::DebugTrace { .. })),
+            "only debug traces"
+        );
+        assert_eq!(rows[0].seq, 1);
+        assert_eq!(rows[1].seq, 2);
+        assert_eq!(
+            rows[0].turn_id, "debug",
+            "a live-only row belongs to no turn"
         );
     }
 

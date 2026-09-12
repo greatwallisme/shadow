@@ -3389,6 +3389,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "shadow-protocol",
  "thiserror 1.0.69",
  "tokio",
  "toml",

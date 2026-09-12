@@ -1593,6 +1593,51 @@ mod tests {
     }
 
     #[test]
+    fn test_debug_trace_not_persisted() {
+        // Contract 191: debug_trace rows are live-only — the append-batch
+        // filter (the one enforcement point) drops them regardless of
+        // origin, so the session JSONL never carries the kind; sibling
+        // rows in the same batch are unaffected and seq numbering stays
+        // dense.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let trace = |seq: u64| Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "debug".to_owned(),
+            kind: EventKind::DebugTrace {
+                category: "provider_request".to_owned(),
+                message: "request model=m messages=1".to_owned(),
+            },
+            origin: None,
+        };
+        let prompt = Event {
+            seq: 1,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: "go".to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        };
+        let batch: Vec<Event> = vec![prompt, trace(2), trace(3)];
+        store.append_batch(&id, &batch).expect("batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 1, "only the prompt lands");
+        assert_eq!(loaded.events[0].kind.type_name(), "user_prompt");
+        // The next real row continues after the SURVIVING seq, not after
+        // the dropped traces.
+        store
+            .append_batch(&id, &[event(1, "c")])
+            .expect("second batch appends");
+        let loaded = store.resume(&id).expect("resumes");
+        assert_eq!(loaded.events.len(), 2);
+        assert_eq!(loaded.events[1].seq, 2);
+    }
+
+    #[test]
     fn test_resume_self_parent_cycle_detected() {
         // A hand-edited header whose `parent_id` equals its own id must not
         // walk forever (contract 046).

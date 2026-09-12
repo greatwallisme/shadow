@@ -14,22 +14,25 @@ estimate: 2d
 ## 已定决策
 
 - 入口为 `shadow --debug` 全局 clap flag，interactive、run、rpc 三模式共享（`shadow run --debug`、rpc 会话同参）；serve 不在范围——其日志面走既有配置，不复用会话事件通道（由 `test_debug_flag_parses_all_modes` 验证）
-- 载体为新增 `EventKind::DebugTrace { category: String, message: String }`：live-only——`persists_mid_turn` 恒 false、不进会话 JSONL、无 wire 版本步进（落盘文件永不包含该 kind，旧读端零影响）；默认（无 --debug）零发射、装配点零额外分配（由 `test_debug_disabled_zero_emission` 验证）
+- 载体为新增 `EventKind::DebugTrace { category: String, message: String }`：live-only——`persists_mid_turn` 恒 false、不进会话 JSONL、无 wire 版本步进（落盘文件永不包含该 kind，旧读端零影响）；机制上 core `DebugTraceTx` 直接 broadcast send（绕过 emit_event：无 Vec push、无 hook dispatch），run/rpc 回合前 subscribe、回合后 drain，落盘由构造与 `persists_mid_turn` 否定臂（会话落盘唯一强制点）双层保证（JSONL 中该 kind 计数为零）；事件 `turn_id` 取 `"debug"` 常量（live-only 簿记行不属任何回合，TUI dim 渲染臂与 rpc 通知 params 均不消费 turn_id）；默认（无 --debug）零发射、装配点零额外分配（由 `test_debug_disabled_zero_emission` 验证）
 - category 词表为 shadow-protocol 单源常量，五类对齐 PRD §880 与 §616：`provider_request`、`provider_response`、`retry_backoff`、`config_reload`、`cache_usage`（由 `test_debug_categories_single_source` 验证）
 - provider 侧经 `DebugSink` 注入：shadow-provider 新增轻量 sink 类型（`Arc` 闭包或等价 trait），各适配器构造器 `with_debug_sink` 注入，`Provider` trait 公共形状零变化；适配器在请求发出前上报脱敏后请求摘要（模型、消息数、tools 数、完整脱敏 body）与 usage 到达时的响应摘要（由 `test_debug_provider_request_emitted` 验证）
 - 脱敏单源红线：所有上报内容先经 shadow-protocol 敏感键 redaction 同源函数再进 message——API key、凭证形字段不得出现在任何 DebugTrace（由 `test_debug_provider_request_redacted` 验证敏感键零出现）
-- retry_backoff 在 shadow-provider `backoff.rs` 共享路径的每次重试决策处上报：attempt 序号、退避延迟、错误分类（080 共享内核单点上报，三适配器同源）（由 `test_debug_retry_backoff_trace` 验证）
-- config_reload 在 shadow-config 热重载通知处上报键级 diff 摘要（值经同一 redaction；019 热重载通道单点）（由 `test_debug_config_reload_summary` 验证）
+- retry_backoff 在 shadow-provider `backoff.rs` 共享路径的每次重试决策处上报：attempt 序号、退避延迟、错误分类（080 共享内核单点上报，三适配器同源）；实现轮修订：三适配器重试循环各自持有（deepseek/openai/anthropic），单点落在 backoff.rs 共享摘要构建助手（消息单源拼装），三决策点各自调用——同源指消息同源，非单一物理循环（由 `test_debug_retry_backoff_trace` 验证）
+- config_reload 在 shadow-config 热重载通知处上报键级 diff 摘要（值经同一 redaction；019 热重载通道单点）；实现轮修订（用户定夺方案 A 2026-09-12）：会话内真实接线——interactive/rpc 装配 019 DebouncedWatcher 监视项目 shadow.toml，键级变更触发热重载重读 + 脱敏 diff 摘要 → config_reload DebugTrace（补 019 watcher 生产未接线缺口；`test_debug_config_reload_summary` 验证 diff→DebugTrace 全链路）
 - cache_usage 类别承载 190 已有 TurnUsage 的 debug 冗余转发：`--debug` 下桥接层把逐回合 hit/miss/completion 转 DebugTrace 供 TUI dim 行，非 debug 不转发（避免双渲染）
 - 渲染分面：TUI 以 dim 样式时间线行渲染 DebugTrace（CacheBreakAlert 在 190 已有常规告警行，不重复）；run 模式直印 stderr；rpc 模式经既有事件通知通道转发（由 `test_run_debug_stderr_output` 与 `test_tui_debug_dim_render` 验证）
-- 装配点在 shadow-cli：按 --debug 构造 sink、桥接进 AgentLoop 事件流（core 增桥接 helper 只做转发，不下沉任何 UI 判断——core 不注入 UI 的既有红线）
+- 装配点在 shadow-cli：按 --debug 构造 sink、桥接进 AgentLoop 事件流（core 增桥接 helper 只做转发，不下沉任何 UI 判断——core 不注入 UI 的既有红线）；sink 经 `Arc<OnceLock<DebugTraceTx>>` 槽绑定（provider 构造先于 bus 属主 AgentLoop，三模式共用 run.rs `build_provider` 构造点；关 debug 完全不注入 sink，恒 None 分支零分配）
 
 ## 边界
 
 ### Allowed Changes
 - crates/shadow-cli/src/**
 - crates/shadow-provider/src/**
+- crates/shadow-provider/Cargo.toml（shadow-protocol 依赖：类别常量单源引用，方向向下合法）
 - crates/shadow-protocol/src/event.rs
+- crates/shadow-protocol/src/redact.rs（SENSITIVE_KEYS 叶谓词 pub 单源助手）
+- crates/shadow-protocol/src/lib.rs（新 pub 助手再导出）
 - crates/shadow-core/src/agent/**
 - crates/shadow-tui/src/render/**
 - crates/shadow-config/src/**

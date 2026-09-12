@@ -38,7 +38,11 @@ pub struct CliContract {
 pub fn cli_surface() -> CliContract {
     CliContract {
         snapshot_version: 4,
-        global_flags: vec!["--resume".to_owned(), "--no-approve".to_owned()],
+        global_flags: vec![
+            "--debug".to_owned(),
+            "--no-approve".to_owned(),
+            "--resume".to_owned(),
+        ],
         commands: vec![
             CliCommand {
                 name: "run".to_owned(),

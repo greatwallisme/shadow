@@ -76,6 +76,23 @@ cancel 不会错落到后续回合。批请求整体排队，批内元素串行�
 `call_id` 是该次工具调用的真实 ToolCall id；`questions` 复用 `shadow-protocol`
 的 `QuestionPayload` 形状。客户端经 `agent.answer` 以同一 `call_id` 作答。
 
+### 调试通知（contract 191）
+
+`shadow rpc --debug` 会话内，provider 请求/响应摘要、重试退避决策、配置热加载
+diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事件总线，rpc 面
+在回合应答**之前**把它们逐帧写到 stdout（同一序列化出站通道，无 `id`）：
+
+```json
+{ "jsonrpc": "2.0", "method": "agent.debug",
+  "params": { "category": "provider_request", "message": "request model=... body=..." } }
+```
+
+`category` 取 `shadow-protocol` 五类常量词表（`provider_request` /
+`provider_response` / `retry_backoff` / `config_reload` / `cache_usage`）；
+`message` 已脱敏——敏感键字段经 `strip_sensitive_leaves` 整体剔除，凭证值零出现。
+`debug_trace` 严格 live-only：不落会话 JSONL、无 wire 版本步进、不进 `agent.run`
+响应的 `events` 数组（经通知帧转发即不再重复）。无 `--debug` 时零发射。
+
 ## 事件流
 
 `agent.run` 的 `events` 数组复用 `shadow-protocol` 的 [`Event`] 类型化契约，
