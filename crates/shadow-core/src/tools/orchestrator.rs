@@ -380,10 +380,13 @@ fn finish_outcome(
             // boundary every tool result passes through — an
             // external-output tool cannot ship unsanitized by forgetting
             // an in-tool call (tools may still sanitize earlier when they
-            // need the report for events; double application is a no-op
-            // because the canonical pipeline is idempotent on already
-            // wrapped text: the boundary marker lines contain no
-            // strippable characters and are re-wrapped unchanged).
+            // need the report for events). Re-application over an in-tool
+            // wrap stays single-layer: the canonical pipeline is idempotent
+            // by the shadow-sanitize wrapped-shape guard
+            // (`is_data_block_wrapped`), never by marker-line accident —
+            // the old "re-wrapped unchanged" claim here was false and
+            // stacked a second marker pair around every read/grep/bash/ssh
+            // result (2026-09-12 double-wrap fix, contract 033 revision).
             let text = if tool.definition().external_output {
                 shadow_sanitize::sanitize_for_model_context(&output.text)
             } else {

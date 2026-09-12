@@ -71,8 +71,8 @@ fn test_agent_priority_override() {
     assert!(errors.is_empty(), "{errors:?}");
     let helper = registry.get("helper").expect("helper registered");
     assert_eq!(
-        helper.description, "user version",
-        "user layer beats project layer (built-in > plugin > user > project > flag > managed)"
+        helper.description, "project version",
+        "project layer beats user layer (built-in > plugin > project > user > flag > managed)"
     );
 }
 

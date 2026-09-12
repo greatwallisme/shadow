@@ -679,7 +679,7 @@ invalidationCauses: [...]                 # 归因诊断用
 
 - **格式**：`.shadow/agents/*.md`，frontmatter：`name`（必填）/ `description`（必填，兼作 whenToUse）/ `tools` / `disallowedTools` / `model`（允许 `inherit`）/ `memory` / `isolation` / `effort` / `permissionMode` / `maxTurns` / `skills` / `initialPrompt` / `mcpServers` / `hooks`；正文为 system prompt。
   - 注意：**无 `temperature` 字段**（对齐 claude-code 事实，模型不暴露该参数）。
-- **优先级**：`built-in > plugin > user > project > flag > managed`（同名后者生效）。
+- **优先级**：`built-in > plugin > project > user > flag > managed`（同名后者生效；2026-09-12 层序定案=项目级优先于全局，与 skills/lua/config 合并序同向）。
 - **兜底**：同时支持在 `shadow.toml` 定义轻量 agent（同名字段）；文件与 toml 冲突**以文件为准**。
 - **spawn**：`Task` 工具按名 spawn，过滤 `requiredMcpServers`。
 

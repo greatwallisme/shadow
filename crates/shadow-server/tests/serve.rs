@@ -406,6 +406,48 @@ async fn test_webui_asset_load_failure() {
     assert_eq!(alive.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn test_webui_remote_drive() {
+    // Contract 029 Rule: webui — the browser face and the drive face over
+    // one origin. There is no headless browser in v1, so the browser face
+    // is pinned by the asset contract (the shell references its script;
+    // the script speaks the same wire the server accepts) and the drive
+    // face by the real turn that wire produces.
+    let fixture = Arc::new(Fixture::single_reply());
+    let addr = fixture.spawn("drive").await;
+    let page = http()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect("index answered");
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = page.text().await.expect("index body");
+    assert!(html.contains("app.js"), "the shell references its script");
+    let script = http()
+        .get(format!("http://{addr}/app.js"))
+        .send()
+        .await
+        .expect("app.js answered");
+    assert_eq!(script.status(), StatusCode::OK);
+    let app = script.text().await.expect("app.js body");
+    assert!(app.contains("/ws"), "the UI connects the event stream");
+    assert!(
+        app.contains("user_input"),
+        "the UI submits user messages on the wire"
+    );
+    let mut ws = connect(addr, "drive").await;
+    let frames = drive_turn(&mut ws, "hello from the web ui").await;
+    assert!(
+        frames.iter().any(|f| f["type"] == "text_delta"),
+        "the session streams text back: {frames:?}"
+    );
+    assert_eq!(
+        frames.last().and_then(|f| f["type"].as_str()),
+        Some("turn_completed"),
+        "the turn closes at its boundary event"
+    );
+}
+
 // --- Contract 162 Rule: real-driver ---
 
 #[tokio::test]

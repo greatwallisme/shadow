@@ -19,6 +19,8 @@ satisfies: [REQ-SHADOW-016]
 - 客户端形态：内建 Web UI（浏览器直连）、CLI 远程模式、SDK / API（第三方按协议）
 - 认证：WS 握手校验 `token`（合约 031）
 - 会话事件流经 WS 双向推送到客户端（`text_delta`）
+- [029 修订 2026-09-12] WS 双向流式 场景原选择器 `test_ws_bidirectional_streaming` 全库无匹配，重指真实覆盖测试 `test_serve_ws_message_drives_real_turn`（已认证 WS + JSON 协议 + 真实回合流式帧 + seq 严格递增，判据更强）
+- [029 修订 2026-09-12] 浏览器远程驱动 场景原选择器 `test_webui_remote_drive` 全库无匹配，已补齐真实测试；v1 无头浏览器不在范围，浏览器面以资产契约钉住，驱动面以同一 wire 真实回合钉住
 
 ## 边界
 
@@ -46,7 +48,7 @@ satisfies: [REQ-SHADOW-016]
 
 场景: WS 双向流式
   测试:
-    过滤: test_ws_bidirectional_streaming
+    过滤: test_serve_ws_message_drives_real_turn
     层级: 集成
   假设 已认证的 `WebSocket` 客户端连接（`JSON` 协议）
   当 发送一条消息

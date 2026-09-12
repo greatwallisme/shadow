@@ -1,7 +1,7 @@
 //! Custom agent definitions (contract 018).
 //!
 //! `.shadow/agents/*.md` frontmatter defines agents with a fixed precedence
-//! (`built-in > plugin > user > project > flag > managed`; the same name in a
+//! (`built-in > plugin > project > user > flag > managed`; the same name in a
 //! higher layer wins). There is deliberately no `temperature` field — the
 //! model does not expose that parameter.
 
@@ -29,7 +29,7 @@ pub enum AgentError {
 
 /// Precedence layer of an agent definition (contract 018).
 ///
-/// The priority order is `built-in > plugin > user > project > flag > managed`;
+/// The priority order is `built-in > plugin > project > user > flag > managed`;
 /// when two definitions share a name, the higher layer wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentPriority {
@@ -54,8 +54,8 @@ impl AgentPriority {
         match self {
             Self::BuiltIn => 6,
             Self::Plugin => 5,
-            Self::User => 4,
-            Self::Project => 3,
+            Self::Project => 4,
+            Self::User => 3,
             Self::Flag => 2,
             Self::Managed => 1,
         }

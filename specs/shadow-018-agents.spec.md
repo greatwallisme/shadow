@@ -15,7 +15,8 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
 
 - 格式：`.shadow/agents/*.md`，frontmatter 含 `name`（必填）/ `description`（必填，兼作 whenToUse）/ `tools` / `disallowedTools` / `model`（允许 `inherit`）/ `memory` / `isolation` / `effort` / `permissionMode` / `maxTurns` / `skills` / `initialPrompt` / `mcpServers` / `hooks`
 - 无 `temperature` 字段（模型不暴露该参数）
-- 优先级：`built-in > plugin > user > project > flag > managed`（同名后者生效）
+- 优先级：`built-in > plugin > project > user > flag > managed`（同名后者生效）
+- [018 修订 2026-09-12] 层序定案=项目级优先于全局（Project(4) > User(3)，用户定夺；与 skills/lua/config 合并序同向）——起草时决策写 user > project 而场景文本写「project 层覆盖 user 层」自相矛盾，本轮按用户定夺收敛到场景一侧
 - 兜底：`shadow.toml` 可定义轻量 agent；文件与 toml 冲突以文件为准
 - spawn：`Task` 工具按名 spawn，过滤 `requiredMcpServers`
 
@@ -48,7 +49,7 @@ satisfies: [REQ-SHADOW-012, REQ-SHADOW-015]
     层级: 单元
   假设 project 与 user 层各定义同名 agent
   当 解析
-  那么 project 层覆盖 user 层（built-in > plugin > user > project > flag > managed）
+  那么 project 层覆盖 user 层（built-in > plugin > project > user > flag > managed）
 
 场景: 无 temperature 字段
   测试:

@@ -4617,6 +4617,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_chokepoint_reapplication_single_layer() {
+        // Contract 033 revision (2026-09-12): grep wraps in-tool; the
+        // orchestrator chokepoint re-applies the pipeline over that wrap.
+        // The wrapped shape is the fixpoint — exactly one marker pair, raw
+        // content preserved. The old behavior stacked a second pair (four
+        // markers) because re-application was assumed (falsely) idempotent.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("alpha.txt"), "noise\nneedle here\n").expect("writes");
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir());
+        let registry = builtin_registry();
+        let out = registry
+            .get("grep")
+            .expect("grep registered")
+            .run(
+                &ctx,
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy() }),
+            )
+            .await
+            .expect("search succeeds");
+        let resanitized = shadow_sanitize::sanitize_for_model_context(&out.text);
+        assert_eq!(
+            resanitized
+                .matches(shadow_sanitize::EXTERNAL_DATA_BOUNDARY)
+                .count(),
+            2,
+            "chokepoint re-application stays single-layer: {resanitized}"
+        );
+        let body = unwrap_external(&resanitized);
+        assert!(
+            body.contains("alpha.txt:2:needle here"),
+            "content preserved under the single wrap: {body}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_grep_recursive_multifile_matches() {
         // Directory target runs the ripgrep kernel: every hit across every
         // file is reported as 相对路径:行号:行文本 (contract 157).

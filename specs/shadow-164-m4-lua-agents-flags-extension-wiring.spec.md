@@ -86,6 +86,10 @@ FlagState，lua 工具与实验面经其门控注册。本合约一并接线并�
   以 Project(3) 挂载，AgentRegistry 按 rank 比较判胜——同名时全局定义静
   默胜出（与 018 优先级序 built-in > plugin > user > project 一致；文档
   与样例已按此修正）
+- [164 修订 2026-09-12] 跨层层序随 018 层序定案翻转为项目胜出：全局层以
+  User(3)、项目层以 Project(4) 挂载——同名时项目定义静默胜出（与 018
+  修订序 built-in > plugin > project > user 及 skills/lua/config 的项目
+  先于全局合并序同向；此条取代上方 F4 的全局胜出方向，挂载机制本身不变）
 - [164 评审修订] 模型可见清单（F1）：agents_listing_layer 渲染
   <available_agents> 层（compose 第五标记层，171 同构+50 行帽+尖括号中性
   化），内容读自 SubagentRunner::spec_pairs()（=runtime 实际可派发表，单

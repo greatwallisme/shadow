@@ -47,9 +47,34 @@ pub fn sanitize_for_model_context(text: &str) -> String {
     wrap_for_model_context(&report.clean, &report.finding_labels())
 }
 
+/// Detects text that already carries the canonical contract-033 boundary:
+/// the last line is the marker and the head is either the marker line or
+/// a findings-prefix line introducing the marker. Wrapping such text is a
+/// no-op apart from a fresh findings prefix — the orchestrator chokepoint
+/// re-applies the pipeline over in-tool wraps (read/grep/bash/ssh,
+/// untrusted MCP), and without this guard every such result was stacked
+/// under a second marker pair (2026-09-12 double-wrap fix; the previous
+/// "re-wrapped unchanged" claim in the chokepoint comment was false).
+fn is_data_block_wrapped(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 3 {
+        return false;
+    }
+    let opens = lines[0].trim() == EXTERNAL_DATA_BOUNDARY
+        || (lines[0].trim().starts_with("[suspicious content stripped:")
+            && lines[1].trim() == EXTERNAL_DATA_BOUNDARY);
+    let closes = lines
+        .last()
+        .is_some_and(|l| l.trim() == EXTERNAL_DATA_BOUNDARY);
+    opens && closes
+}
+
 /// Wraps already-stripped content per the canonical contract-033 pipeline
 /// (control-char replacement + boundary marker + findings prefix). Callers
-/// holding a `strip_invisible` report reuse its cleaned text here.
+/// holding a `strip_invisible` report reuse its cleaned text here. The
+/// wrapped shape is the pipeline's fixpoint: text that already carries the
+/// boundary is returned as-is (plus a fresh findings prefix when the
+/// re-scan strips something new), never under a second marker pair.
 #[must_use]
 pub fn wrap_for_model_context(clean: &str, findings: &[String]) -> String {
     let cleaned: String = clean
@@ -62,6 +87,17 @@ pub fn wrap_for_model_context(clean: &str, findings: &[String]) -> String {
             }
         })
         .collect();
+    if is_data_block_wrapped(&cleaned) {
+        return if findings.is_empty() {
+            cleaned
+        } else {
+            format!(
+                "[suspicious content stripped: {}]\n{}",
+                findings.join(", "),
+                cleaned
+            )
+        };
+    }
     if findings.is_empty() {
         format!("{EXTERNAL_DATA_BOUNDARY}\n{cleaned}\n{EXTERNAL_DATA_BOUNDARY}")
     } else {
@@ -87,5 +123,49 @@ pub fn suspicious_content_event(seq: u64, turn_id: &str, source: &str, report: &
             findings: report.finding_labels(),
         },
         origin: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_data_block_wrap_idempotent() {
+        // Contract 033 revision (2026-09-12): the orchestrator chokepoint
+        // re-applies the pipeline over in-tool wraps (read/grep/bash/ssh,
+        // untrusted MCP). The wrapped shape is the pipeline's fixpoint —
+        // exactly one marker pair — not a stacked second pair.
+        let once = sanitize_for_model_context("hello");
+        assert_eq!(once.matches(EXTERNAL_DATA_BOUNDARY).count(), 2);
+        assert_eq!(
+            sanitize_for_model_context(&once),
+            once,
+            "wrapped text is the fixpoint"
+        );
+
+        // The findings-prefixed shape is equally stable.
+        let prefixed = format!("[suspicious content stripped: bidi]\n{once}");
+        assert_eq!(sanitize_for_model_context(&prefixed), prefixed);
+
+        // Cleaning still runs inside an already-wrapped block: a bidi
+        // character smuggled past the first wrap is stripped and reported,
+        // and the marker count stays at one pair.
+        let poisoned =
+            format!("{EXTERNAL_DATA_BOUNDARY}\nbad\u{202E}file\n{EXTERNAL_DATA_BOUNDARY}");
+        let resanitized = sanitize_for_model_context(&poisoned);
+        assert!(
+            !resanitized.contains('\u{202E}'),
+            "invisible bidi text is stripped even inside the boundary: {resanitized}"
+        );
+        assert!(
+            resanitized.starts_with("[suspicious content stripped:"),
+            "the fresh finding is surfaced on the prefix: {resanitized}"
+        );
+        assert_eq!(
+            resanitized.matches(EXTERNAL_DATA_BOUNDARY).count(),
+            2,
+            "no second marker pair: {resanitized}"
+        );
     }
 }

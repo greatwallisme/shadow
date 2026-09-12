@@ -1443,9 +1443,10 @@ fn global_lua_dir() -> Option<std::path::PathBuf> {
 /// ONLY for trusted projects (`trusted=false` skips the source entirely —
 /// a definition configures child permission gating, which the project layer
 /// is otherwise forbidden to set). Precedence follows contract 018's
-/// library semantics: `User` outranks `Project`, so the GLOBAL definition
-/// wins a cross-layer name conflict silently shadowing the project one
-/// (the same direction as the AGENTS.md chain). The built-in
+/// library semantics: `Project` outranks `User`, so the PROJECT definition
+/// wins a cross-layer name conflict, silently shadowing the global one
+/// (the project-first direction skills discovery, the lua tool pass and
+/// the config layer merge follow). The built-in
 /// `general-purpose` spec is reserved — a colliding definition is skipped
 /// with a startup warning; a parse failure warns and skips that file only.
 pub(crate) fn discover_agent_specs(
