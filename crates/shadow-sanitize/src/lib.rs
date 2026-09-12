@@ -30,6 +30,14 @@ use shadow_protocol::{Event, EventKind};
 /// the model's defense directives key on this exact spelling.
 pub const EXTERNAL_DATA_BOUNDARY: &str = "<external-data>";
 
+/// Findings-prefix stem shared by every face that labels stripped content
+/// over a wrapped block (contract 033): the canonical pipeline writes
+/// `{SUSPICIOUS_CONTENT_PREFIX}stripped: <labels>]` and the untrusted-MCP
+/// face writes `{SUSPICIOUS_CONTENT_PREFIX}from mcp:<server>]`. The
+/// wrapped-shape guard keys on this stem, so the producers and the guard
+/// cannot drift apart — a wording change here moves both together.
+pub const SUSPICIOUS_CONTENT_PREFIX: &str = "[suspicious content ";
+
 /// Sanitizes untrusted external content for the model context (contract 033
 /// 工具输出防劫持). Single canonical pipeline shared by every entry path
 /// (bash/read/grep tool output, MCP tool results):
@@ -49,19 +57,25 @@ pub fn sanitize_for_model_context(text: &str) -> String {
 
 /// Detects text that already carries the canonical contract-033 boundary:
 /// the last line is the marker and the head is either the marker line or
-/// a findings-prefix line introducing the marker. Wrapping such text is a
-/// no-op apart from a fresh findings prefix — the orchestrator chokepoint
+/// a findings-prefix line introducing the marker — both producer spellings
+/// count: the canonical `[suspicious content stripped: …]` and the
+/// untrusted-MCP `[suspicious content from mcp:…]` attribution (shared
+/// stem [`SUSPICIOUS_CONTENT_PREFIX`]). Wrapping such text is a no-op
+/// apart from a fresh findings prefix — the orchestrator chokepoint
 /// re-applies the pipeline over in-tool wraps (read/grep/bash/ssh,
 /// untrusted MCP), and without this guard every such result was stacked
 /// under a second marker pair (2026-09-12 double-wrap fix; the previous
-/// "re-wrapped unchanged" claim in the chokepoint comment was false).
+/// "re-wrapped unchanged" claim in the chokepoint comment was false; the
+/// same-day review extended the head check from the canonical spelling
+/// alone to the shared stem after the MCP attribution shape was
+/// reproduced still double-wrapped).
 fn is_data_block_wrapped(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 3 {
         return false;
     }
     let opens = lines[0].trim() == EXTERNAL_DATA_BOUNDARY
-        || (lines[0].trim().starts_with("[suspicious content stripped:")
+        || (lines[0].trim().starts_with(SUSPICIOUS_CONTENT_PREFIX)
             && lines[1].trim() == EXTERNAL_DATA_BOUNDARY);
     let closes = lines
         .last()
@@ -92,7 +106,7 @@ pub fn wrap_for_model_context(clean: &str, findings: &[String]) -> String {
             cleaned
         } else {
             format!(
-                "[suspicious content stripped: {}]\n{}",
+                "{SUSPICIOUS_CONTENT_PREFIX}stripped: {}]\n{}",
                 findings.join(", "),
                 cleaned
             )
@@ -102,7 +116,7 @@ pub fn wrap_for_model_context(clean: &str, findings: &[String]) -> String {
         format!("{EXTERNAL_DATA_BOUNDARY}\n{cleaned}\n{EXTERNAL_DATA_BOUNDARY}")
     } else {
         format!(
-            "[suspicious content stripped: {}]\n{EXTERNAL_DATA_BOUNDARY}\n{cleaned}\n{EXTERNAL_DATA_BOUNDARY}",
+            "{SUSPICIOUS_CONTENT_PREFIX}stripped: {}]\n{EXTERNAL_DATA_BOUNDARY}\n{cleaned}\n{EXTERNAL_DATA_BOUNDARY}",
             findings.join(", ")
         )
     }
@@ -147,6 +161,18 @@ mod tests {
         // The findings-prefixed shape is equally stable.
         let prefixed = format!("[suspicious content stripped: bidi]\n{once}");
         assert_eq!(sanitize_for_model_context(&prefixed), prefixed);
+
+        // The untrusted-MCP attribution prefix (shadow-mcp writes
+        // `[suspicious content from mcp:<server>]` over its wrap) is the
+        // same wrapped family: the chokepoint re-application over it stays
+        // single-layer too (2026-09-12 review fix — the first guard only
+        // knew the canonical spelling and left this shape stacked).
+        let mcp_prefixed = format!("{SUSPICIOUS_CONTENT_PREFIX}from mcp:srv]\n{once}");
+        assert_eq!(
+            sanitize_for_model_context(&mcp_prefixed),
+            mcp_prefixed,
+            "the MCP attribution shape is the fixpoint"
+        );
 
         // Cleaning still runs inside an already-wrapped block: a bidi
         // character smuggled past the first wrap is stripped and reported,

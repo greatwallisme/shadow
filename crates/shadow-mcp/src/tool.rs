@@ -183,8 +183,12 @@ impl Tool for McpTool {
                 {
                     sanitized
                 } else {
+                    // The attribution prefix shares the shadow-sanitize
+                    // findings stem, so the wrapped-shape guard recognizes
+                    // this shape at the orchestrator chokepoint.
                     format!(
-                        "[suspicious content from mcp:{}]\n{sanitized}",
+                        "{}from mcp:{}]\n{sanitized}",
+                        shadow_sanitize::SUSPICIOUS_CONTENT_PREFIX,
                         self.server_name
                     )
                 }
