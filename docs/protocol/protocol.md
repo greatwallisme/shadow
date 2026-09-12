@@ -89,7 +89,9 @@ diff 与逐回合缓存用量以 **live-only** 的 `debug_trace` 事件流经事
 
 `category` 取 `shadow-protocol` 五类常量词表（`provider_request` /
 `provider_response` / `retry_backoff` / `config_reload` / `cache_usage`）；
-`message` 已脱敏——敏感键字段经 `strip_sensitive_leaves` 整体剔除，凭证值零出现。
+`message` 的脱敏以字段名为准——命中敏感键清单的字段（键名与值）经
+`strip_sensitive_leaves` 整体剔除；该剔除不扫描消息正文的文本内容（用户粘贴
+进对话的凭证文本不属于字段级剔除范围，与 redaction 单源同界）。
 `debug_trace` 严格 live-only：不落会话 JSONL、无 wire 版本步进、不进 `agent.run`
 响应的 `events` 数组（经通知帧转发即不再重复）。无 `--debug` 时零发射。
 

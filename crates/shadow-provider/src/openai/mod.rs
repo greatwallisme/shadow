@@ -430,7 +430,7 @@ impl Provider for OpenAIProvider {
             let mut attempt = 0;
             // Contract 191: one redacted request summary per dispatch cycle
             // (the body is fixed across retry attempts).
-            crate::debug::report(&self.debug_sink, crate::debug::request_report(&request));
+            crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
             loop {
                 if self.breaker_is_open() {
                     return Err(ProviderError::CircuitOpen);
@@ -451,10 +451,9 @@ impl Provider for OpenAIProvider {
                         if is_retryable(&e) && attempt + 1 < attempts {
                             self.record_failure();
                             let wait = backoff.next_interval();
-                            crate::debug::report(
-                                &self.debug_sink,
-                                crate::backoff::retry_backoff_report(attempt, wait, &e),
-                            );
+                            crate::debug::report(&self.debug_sink, || {
+                                crate::backoff::retry_backoff_report(attempt, wait, &e)
+                            });
                             tracing::warn!(
                                 provider = "openai",
                                 attempt,

@@ -1088,6 +1088,32 @@ fn test_share_window_guard_uses_production_assembly() {
 }
 
 #[test]
+fn test_rpc_mode_wires_config_reload_debug_watcher() {
+    // Contract 191 (review fix): interactive AND rpc assemble the config
+    // hot-reload watcher — the rpc face once filled only the debug slot,
+    // leaving config_reload frames dead over rpc while the spec and
+    // protocol.md promised them for both modes.
+    let source = std::fs::read_to_string(format!(
+        "{}/../shadow-cli/src/rpc.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("rpc source reads");
+    assert!(
+        source.contains("crate::run::spawn_config_reload_debug_watcher("),
+        "the rpc assembly spawns the config-reload debug watcher"
+    );
+    let interactive = std::fs::read_to_string(format!(
+        "{}/../shadow-cli/src/interactive.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("interactive source reads");
+    assert!(
+        interactive.contains("crate::run::spawn_config_reload_debug_watcher("),
+        "the interactive assembly spawns the config-reload debug watcher"
+    );
+}
+
+#[test]
 fn test_interactive_precheck_precedes_provider() {
     // Contract 184 F5 (review revision): in the interactive assembly the
     // shared precheck PHYSICALLY precedes build_provider — the F5 promise
@@ -1102,7 +1128,11 @@ fn test_interactive_precheck_precedes_provider() {
         .find("crate::run::precheck_hooks()")
         .expect("the shared precheck is wired");
     let provider = source
-        .find("crate::run::build_provider(")
+        // The shape prefix keeps the pin through additive parameter growth
+        // (the sink third arg loosened this to a bare call once): the
+        // interactive assembly still constructs the provider FROM the
+        // prechecked config, not any build_provider occurrence.
+        .find("crate::run::build_provider(None, config.as_ref()")
         .expect("the provider construction exists");
     assert!(
         precheck < provider,

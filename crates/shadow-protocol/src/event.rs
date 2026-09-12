@@ -2402,6 +2402,7 @@ mod tests {
             "crates/shadow-config/src",
             "crates/shadow-core/src/agent",
             "crates/shadow-cli/src",
+            "crates/shadow-tui/src",
         ] {
             for path in rust_sources_under(&root.join(dir)) {
                 let source = std::fs::read_to_string(&path).expect("source readable");

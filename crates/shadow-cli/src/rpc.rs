@@ -347,7 +347,16 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
     });
 
     if let Some((slot, _)) = &debug_pair {
-        crate::fill_debug_slot(slot, agent.debug_trace_tx());
+        // Contract 191 (review fix): the rpc face wires the SAME config
+        // hot-reload watcher interactive does — the slot alone left the
+        // spec's "interactive/rpc 装配 019 watcher" promise half-delivered
+        // (config_reload frames never fired over rpc).
+        let tx = agent.debug_trace_tx();
+        crate::fill_debug_slot(slot, tx.clone());
+        crate::run::spawn_config_reload_debug_watcher(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            tx,
+        );
     }
     let shared = RpcShared {
         agent: Arc::new(tokio::sync::Mutex::new(agent)),
@@ -585,10 +594,21 @@ async fn handle(shared: &RpcShared, line: &str) -> String {
                                         );
                                     }
                                 }
-                                // Any receiver-side condition (empty,
-                                // closed, lagged) ends the drain: the rows
-                                // already forwarded stay forwarded.
-                                Err(_) => break,
+                                // Empty/closed end the drain (the rows
+                                // already forwarded stay forwarded). A
+                                // lagged receiver KEEPS draining (review
+                                // fix): `Lagged` reports the overflow
+                                // once, but every retained frame stays
+                                // receivable — breaking here abandoned
+                                // the retained tail in the busy turns
+                                // the debug face exists for. The Lagged
+                                // signal carries no frame of its own, so
+                                // the arm falls straight through.
+                                Err(
+                                    tokio::sync::broadcast::error::TryRecvError::Empty
+                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
+                                ) => break,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
                             }
                         }
                         Ok(json!({ "ok": true, "events": events }))

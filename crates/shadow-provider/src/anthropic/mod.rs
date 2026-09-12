@@ -855,7 +855,7 @@ impl Provider for AnthropicProvider {
             // Contract 191: one redacted request summary per dispatch cycle
             // (the body is fixed across retry attempts; the best-effort
             // warm-up pre-write is not separately traced).
-            crate::debug::report(&self.debug_sink, crate::debug::request_report(&request));
+            crate::debug::report(&self.debug_sink, || crate::debug::request_report(&request));
             loop {
                 // Re-check the breaker before every dispatch so an open
                 // breaker stops even in-flight retry loops.
@@ -878,10 +878,9 @@ impl Provider for AnthropicProvider {
                         if crate::backoff::is_retryable(&e) && attempt + 1 < attempts {
                             self.record_breaker_failure();
                             let wait = backoff.next_interval();
-                            crate::debug::report(
-                                &self.debug_sink,
-                                crate::backoff::retry_backoff_report(attempt, wait, &e),
-                            );
+                            crate::debug::report(&self.debug_sink, || {
+                                crate::backoff::retry_backoff_report(attempt, wait, &e)
+                            });
                             tracing::warn!(
                                 provider = "anthropic",
                                 attempt,

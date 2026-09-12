@@ -2394,14 +2394,33 @@ fn fail_turn(
 
 /// Drains the live debug rows a turn produced onto stderr (contract 191):
 /// one `debug <category> <message>` line per row, stdout untouched.
+/// Returns the rows forwarded. A lagged receiver keeps draining (review
+/// fix): `Lagged` reports the overflow once, but every row still retained
+/// in the ring stays receivable — breaking on it (the `while let Ok`
+/// shape) abandoned the retained tail exactly in the high-volume turns
+/// the debug face exists for.
 pub(crate) fn drain_debug_traces_to_stderr(
     rx: &mut tokio::sync::broadcast::Receiver<shadow_protocol::Event>,
-) {
-    while let Ok(event) = rx.try_recv() {
-        if let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind {
-            err_out(format!("debug {category} {message}"));
+) -> usize {
+    let mut forwarded = 0usize;
+    loop {
+        match rx.try_recv() {
+            Ok(event) => {
+                if let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind {
+                    err_out(format!("debug {category} {message}"));
+                    forwarded += 1;
+                }
+            }
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+            // The Lagged signal carries no row of its own: falling through
+            // re-enters the drain for everything still retained.
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
         }
     }
+    forwarded
 }
 
 /// The per-change step of the config watcher (contract 191): diffs the
@@ -2418,6 +2437,12 @@ pub(crate) fn forward_config_reload_trace(
         tx.send(shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD, summary);
     }
 }
+
+/// The config watcher's re-arm cadence (contract 191 review fix): a plain
+/// `wait_change` timeout re-arms the wait — the step only paces the re-arm,
+/// no semantics ride on its length (a shorter step wakes more often, a
+/// longer one sleeps longer; nothing else changes).
+const CONFIG_WATCH_WAIT_STEP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Spawns the config hot-reload watcher thread (contract 191, user decision
 /// option A): watches the project `shadow.toml` (019 `DebouncedWatcher`),
@@ -2437,12 +2462,25 @@ pub(crate) fn spawn_config_reload_debug_watcher(
         };
         let config_path = cwd.join("shadow.toml");
         let mut last = std::fs::read_to_string(&config_path).ok();
-        // Blocks per coalesced change; the timeout only re-arms the wait,
-        // and a disconnected watcher ends the thread.
-        while watcher
-            .next_change(std::time::Duration::from_secs(1))
-            .is_some()
-        {
+        // Long-lived wait (review fix): `wait_change` keeps quiet and death
+        // apart — a plain timeout re-arms the wait, only a gone watcher
+        // ends the thread. The first cut read `next_change(..).is_some()`,
+        // which collapses the two into one `None` and killed the loop
+        // after the first silent second, taking the config-reload face
+        // with it.
+        loop {
+            let changed = match watcher.wait_change(CONFIG_WATCH_WAIT_STEP) {
+                Ok(path) => path,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            // Only the project file's own changes re-read (review fix):
+            // the watch root is the whole cwd, so without the filter every
+            // target/ or .git/ churn would pay a read+parse+diff for a
+            // no-op summary.
+            if changed != config_path {
+                continue;
+            }
             let current = std::fs::read_to_string(&config_path).unwrap_or_default();
             forward_config_reload_trace(&tx, last.as_deref(), &current);
             last = Some(current);
@@ -2934,6 +2972,100 @@ mod tests {
             "credential masked: {message}"
         );
         assert!(!message.contains("sk-new") && !message.contains("sk-old"));
+    }
+
+    #[test]
+    fn test_debug_drain_survives_lag() {
+        // Contract 191 review fix: a lagged broadcast receiver still holds
+        // every retained row behind the one-shot `Lagged` error — the drain
+        // must keep going, not abandon them (the `while let Ok` shape
+        // forwarded 0 rows here, killing the debug face exactly in the
+        // busy turns it exists for).
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<shadow_protocol::Event>(2);
+        for i in 0..6u64 {
+            let event = shadow_protocol::Event {
+                seq: i,
+                ts: shadow_core::agent::session_clock().now(),
+                turn_id: "debug".to_owned(),
+                kind: shadow_protocol::EventKind::DebugTrace {
+                    category: shadow_protocol::DEBUG_CATEGORY_CACHE_USAGE.to_owned(),
+                    message: format!("m{i}"),
+                },
+                origin: None,
+            };
+            let _unused = tx.send(event);
+        }
+        drop(tx);
+        let forwarded = super::drain_debug_traces_to_stderr(&mut rx);
+        assert_eq!(
+            forwarded, 2,
+            "the two retained rows drain past the Lagged signal"
+        );
+    }
+
+    #[test]
+    fn test_config_reload_watcher_survives_quiet_period() {
+        // Contract 191 review fix: the watcher thread must survive a quiet
+        // period — the first cut read `next_change(..).is_some()`, which
+        // treats a plain timeout as watcher death and kills the loop after
+        // the first silent second. Sleep PAST that window, then a real
+        // shadow.toml change must still forward a config_reload trace; a
+        // sibling-file write must not (the path filter).
+        struct TempDirGuard {
+            path: std::path::PathBuf,
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cwd =
+            std::env::temp_dir().join(format!("shadow-config-watch-{n}-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).expect("cwd creates");
+        let _guard = TempDirGuard { path: cwd.clone() };
+        let config_path = cwd.join("shadow.toml");
+        std::fs::write(&config_path, "model = \"gpt-5\"\n").expect("baseline writes");
+
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", Vec::new()));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let agent = AgentLoop::new(provider, registry, context);
+        let mut rx = agent.subscribe();
+        super::spawn_config_reload_debug_watcher(cwd.clone(), agent.debug_trace_tx());
+
+        // The old-bug death window: one silent second.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::fs::write(&config_path, "model = \"gpt-6\"\n").expect("change writes");
+
+        let mut saw_reload = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(event) = rx.try_recv()
+                && let shadow_protocol::EventKind::DebugTrace { category, message } = event.kind
+            {
+                assert_eq!(category, shadow_protocol::DEBUG_CATEGORY_CONFIG_RELOAD);
+                assert!(message.contains("model=\"gpt-6\""), "{message}");
+                saw_reload = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(saw_reload, "the watcher survived the quiet period");
+
+        // Path filter: a sibling file under the same watch root re-reads
+        // nothing — no trace fires.
+        std::fs::write(cwd.join("notes.md"), "not config\n").expect("sibling writes");
+        let mut stray = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        while std::time::Instant::now() < deadline {
+            if rx.try_recv().is_ok() {
+                stray += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(stray, 0, "sibling-file churn forwards no trace");
     }
     /// The hermetic two-arg assembly the 158/159 test families drive: no
     /// store resolution, empty memory layer (fixtures must never touch the

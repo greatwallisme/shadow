@@ -3,8 +3,8 @@
 //! response summary when the terminal usage chunk arrives, and a retry
 //! decision at every backoff step — all through one sink, all redacted
 //! through the shadow-protocol single source. No sink attached (the default
-//! no-`--debug` assembly) makes every report a no-op and adds no dispatch
-//! cost.
+//! no-`--debug` assembly) makes every report a no-op that never even runs
+//! the report builder.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -55,11 +55,14 @@ impl std::fmt::Debug for DebugSink {
     }
 }
 
-/// Fires `report` at the sink when one is attached; a no-op otherwise (the
-/// default no-`--debug` assembly attaches none, so dispatch costs nothing).
-pub fn report(sink: &Option<DebugSink>, report: DebugTraceReport) {
+/// Fires `build()`'s report at the sink when one is attached; NEVER runs
+/// the builder otherwise (the default no-`--debug` assembly attaches none,
+/// so the summaries cost nothing to skip — building them is the expensive
+/// half: a whole-request serialization for [`request_report`]). Callers
+/// pass the builder as a closure, not a pre-built report.
+pub fn report<F: FnOnce() -> DebugTraceReport>(sink: &Option<DebugSink>, build: F) {
     if let Some(sink) = sink {
-        sink.fire(report);
+        sink.fire(build());
     }
 }
 
@@ -133,14 +136,13 @@ impl Stream for ReportingStream {
                     completion_tokens,
                 },
             ))) => {
-                report(
-                    &self.sink,
+                report(&self.sink, || {
                     response_report(
                         prompt_cache_hit_tokens,
                         prompt_cache_miss_tokens,
                         completion_tokens,
-                    ),
-                );
+                    )
+                });
                 Poll::Ready(Some(Ok(chunk)))
             }
             other => other,
@@ -201,5 +203,21 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(report.category, "provider_request");
+    }
+
+    #[test]
+    fn test_report_never_runs_builder_without_sink() {
+        // Contract 191 review fix: with no sink attached the builder must
+        // never run — the eager-call shape serialized the WHOLE request
+        // body on every no-`--debug` dispatch and threw it away.
+        let mut built = false;
+        super::report(&None, || {
+            built = true;
+            DebugTraceReport {
+                category: DEBUG_CATEGORY_PROVIDER_REQUEST,
+                message: String::new(),
+            }
+        });
+        assert!(!built, "the builder must not run without a sink");
     }
 }

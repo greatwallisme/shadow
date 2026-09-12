@@ -3266,19 +3266,32 @@ async fn drive_turn(
                 let mut drained = 0usize;
                 match received {
                     Ok(first) => {
-                        live_seq = first.seq;
-                        if let Some(streaming) = streaming_flag_for(&first.kind) {
-                            model.activity.streaming = streaming;
-                        }
-                        if store.is_some() {
-                            // Every received event is pushed: the
-                            // summary-persistence exclusion lives
-                            // at the store boundary (contract 187,
-                            // 187-F1 review fix) — a filtered push
-                            // would strand the flusher's cursor on
-                            // a never-pushed seq and park the rest
-                            // of the turn's events as a gap.
-                            flusher.push(first.clone());
+                        // Live-only rows never touch the cursor or the
+                        // flusher (review fix): a DebugTrace's seq rides
+                        // the process-wide debug counter, not the turn's
+                        // positional one — booking it as `live_seq` rolls
+                        // the replay dedup cursor BACKWARD (re-applying
+                        // already-applied events), and pushing it into
+                        // the flusher collides the two seq spaces in the
+                        // residue sort/dedup. Live-only rows render and
+                        // vanish; the store boundary never sees them.
+                        let live_only =
+                            matches!(first.kind, shadow_protocol::EventKind::DebugTrace { .. });
+                        if !live_only {
+                            live_seq = first.seq;
+                            if let Some(streaming) = streaming_flag_for(&first.kind) {
+                                model.activity.streaming = streaming;
+                            }
+                            if store.is_some() {
+                                // Every received event is pushed: the
+                                // summary-persistence exclusion lives
+                                // at the store boundary (contract 187,
+                                // 187-F1 review fix) — a filtered push
+                                // would strand the flusher's cursor on
+                                // a never-pushed seq and park the rest
+                                // of the turn's events as a gap.
+                                flusher.push(first.clone());
+                            }
                         }
                         bridge_cache_usage(debug_tx, &first.kind);
                         model.apply(first);
@@ -3289,18 +3302,27 @@ async fn drive_turn(
                             }
                             match turn_rx.try_recv() {
                                 Ok(event) => {
-                                    live_seq = event.seq;
-                                    if let Some(streaming) =
-                                        streaming_flag_for(&event.kind)
-                                    {
-                                        model.activity.streaming = streaming;
-                                    }
-                                    if store.is_some() {
-                                        // Same unfiltered push as
-                                        // the first event: the
-                                        // store boundary owns the
-                                        // exclusion (187-F1).
-                                        flusher.push(event.clone());
+                                    // Same live-only gate as the first
+                                    // event: traces never move `live_seq`
+                                    // nor enter the flusher.
+                                    let live_only = matches!(
+                                        event.kind,
+                                        shadow_protocol::EventKind::DebugTrace { .. }
+                                    );
+                                    if !live_only {
+                                        live_seq = event.seq;
+                                        if let Some(streaming) =
+                                            streaming_flag_for(&event.kind)
+                                        {
+                                            model.activity.streaming = streaming;
+                                        }
+                                        if store.is_some() {
+                                            // Same unfiltered push as
+                                            // the first event: the
+                                            // store boundary owns the
+                                            // exclusion (187-F1).
+                                            flusher.push(event.clone());
+                                        }
                                     }
                                     bridge_cache_usage(debug_tx, &event.kind);
                                     model.apply(event);

@@ -120,6 +120,18 @@ impl DebouncedWatcher {
     pub fn next_change(&self, timeout: Duration) -> Option<PathBuf> {
         self.rx.recv_timeout(timeout).ok()
     }
+
+    /// Waits up to `timeout` for the next coalesced change, surfacing WHY a
+    /// step ended empty (contract 191 review fix): `Err(Timeout)` is plain
+    /// quiet — the caller keeps waiting — while `Err(Disconnected)` means
+    /// the watcher thread is gone and a long-lived loop must end. Unlike
+    /// [`Self::next_change`], quiet and death do not collapse into one
+    /// `None`, so a session-spanning consumer cannot mistake quiet for
+    /// death (the exact bug the first `--debug` config watcher shipped
+    /// with).
+    pub fn wait_change(&self, timeout: Duration) -> Result<PathBuf, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +161,48 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn test_wait_change_distinguishes_timeout_from_disconnect() {
+        // Contract 191 review fix: a long-lived consumer must read
+        // `Err(Timeout)` as quiet (keep waiting), never as watcher death. A
+        // plain timeout on an untouched tree yields `Err(Timeout)`; a change
+        // yields `Ok(path)`; the sender side dying yields
+        // `Err(Disconnected)` — the loop-end signal the `--debug` config
+        // watcher keys on.
+        let (dir, _guard) = temp_dir();
+        let watcher = DebouncedWatcher::watch(&dir, Duration::from_millis(80)).expect("watches");
+        // Quiet step: no change within the window — Err(Timeout), the
+        // keep-waiting signal.
+        assert_eq!(
+            watcher.wait_change(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a quiet window is a timeout, not watcher death"
+        );
+        // Change step: a write surfaces as the coalesced path after the
+        // debounce.
+        let file = dir.join("quiet.toml");
+        std::fs::write(&file, "a = 1\n").expect("writes");
+        let changed = watcher
+            .wait_change(Duration::from_secs(3))
+            .expect("a change is not an error");
+        assert!(
+            changed.ends_with("quiet.toml"),
+            "the coalesced change carries the written file: {changed:?}"
+        );
+        // Disconnect step: the watcher half dying closes the shell thread's
+        // sender, which surfaces as Err(Disconnected).
+        let super::DebouncedWatcher {
+            rx,
+            _watcher: native,
+        } = watcher;
+        drop(native);
+        let gone = rx.recv_timeout(Duration::from_secs(3));
+        assert!(
+            matches!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+            "the closed channel surfaces as Disconnected: {gone:?}"
+        );
     }
 
     #[test]

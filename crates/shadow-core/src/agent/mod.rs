@@ -1122,10 +1122,9 @@ impl Provider for ScriptedProvider {
     ) -> futures::future::BoxFuture<'_, Result<Streaming, ProviderError>> {
         // Contract 191: the replay reports the redacted request face when
         // the `--debug` assembly attached a sink.
-        shadow_provider::debug::report(
-            &self.debug_sink,
-            shadow_provider::debug::request_report(&request),
-        );
+        shadow_provider::debug::report(&self.debug_sink, || {
+            shadow_provider::debug::request_report(&request)
+        });
         Box::pin(async move {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
