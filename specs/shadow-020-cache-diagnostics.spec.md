@@ -15,7 +15,7 @@ CI 守卫（录制转录 + mock provider 断言）。
 
 - 稳态命中率 = 缓存读 token / 输入总 token，按会话滚动窗口计，剔除首请求与压缩后首请求
 - 逐轮诊断：每轮记录缓存读写；破缓存告警当命中跌 >5% 且绝对跌 ≥ 2000 tok，归因到 系统提示变 / 工具变 / 模型变 / 门闩翻转 / TTL 过期 / idle 间隙 / 服务端
-- 可观测：`/status`、`--debug`、opt-in 遥测
+- 可观测：`/status`、opt-in 遥测（[020 修订 2026-09-12 随 190] 可观测面定稿：`/status` 为 host 拦截的底部模态诊断面板，逐行渲染 `status_text` 稳态命中率与最近告警归因；破缓存告警经 `CacheBreakAlert` 事件到达 TUI/rpc/serve 全部订阅面并持久化进会话 JSONL；resume 经 TurnUsage additive 字段精确重建诊断窗口（按会话盘上原始版本 v13 门控）；`--debug` 面移注 shadow-191；opt-in 遥测仍属 PRD §12.6 独立面）
 - CI 守卫：录制转录 + mock provider，断言 (i) 请求构造符合该 provider 缓存规范 (ii) 跨轮 wire 前缀字节一致 (iii) 稳态命中率 ≥ 99%
 
 ## 边界
@@ -65,7 +65,7 @@ CI 守卫（录制转录 + mock provider 断言）。
     层级: 单元
   假设 会话进行中
   当 执行 `/status`
-  那么 输出含缓存命中率与诊断信息
+  那么 输出含缓存命中率与诊断信息（interactive 面为底部模态面板逐行渲染 `status_text`，面板开合/占位/路由行为族钉于 190 场景）
 
 ### Rule: ci-guard — CI 守卫
 

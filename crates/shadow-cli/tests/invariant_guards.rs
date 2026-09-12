@@ -138,7 +138,7 @@ const ZERO_CALLER_ALLOWLIST: &[(&str, &str)] = &[
     // PRD §6.7 / §6.8), so they are forward wiring, not dead code.
     (
         "set_latch",
-        "R6 hook surface awaiting the flags integration (PRD pending sections)",
+        "lock-type latch entry for embedders (contract 005/062); the latch family's production consumption chain is the tracking-type latch_override via AgentLoop::set_effort (contract 190)",
     ),
     (
         "toolset_changed_rebuild",

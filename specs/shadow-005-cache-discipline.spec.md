@@ -16,7 +16,7 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
 - `system_prompt` 仅构建一次，只在工具集变化时重建
 - 工具 schema 会话内序列化一次并缓存，`JSON` key 顺序固定
 - 消息不可变：发送后禁止改动已存储的 assistant 消息，UI 回填一律克隆
-- 门闩（`latch`）：TTL 资格、功能开关、beta 头等可变旗标首次确定后锁定，/clear 与 /compact 时重置
+- 门闩（`latch`）：会话内影响请求字节的可变旗标首次确定后锁定，/clear 时重置门闩表（[005 修订 2026-09-12 随 190] 范围措辞定稿：TTL 资格不由门闩承载——由 provider 能力模型 `TtlPolicy` 声明，1h TTL 官方已 GA、无 beta 头需求，beta 头全仓无实现载体；门闩生产实例 = effort 追踪旗标（`latch_override` 覆盖写，经 `AgentLoop::set_effort` 每次翻转改写，破缓存归因 LatchFlipped）+ embedder 锁定旗标（`set_latch` 首写锁定）；/compact 保留门闩不清——effort 档位跨压缩续存，`end_session_compact(false)` 若重置则指纹翻回空集、对压缩前基线误归因 LatchFlipped）
 - 预算常量：`effectiveWindow` = model.contextWindow - reservedForSummary(<=20k)；`autocompactThreshold` = effectiveWindow - 13k；输出预留 4k 安全余量
 - 当前日期注入会话内固定，`currentDate` 不随轮次漂移
 
@@ -65,7 +65,7 @@ satisfies: [REQ-SHADOW-008, REQ-SHADOW-006]
     层级: 单元
   假设 会话内一个功能开关首次确定为开启
   当 会话内试图翻转 `latch`
-  那么 请求字节保持不变，直至 /clear 或 /compact 重置
+  那么 请求字节保持不变，直至门闩表重置（/clear 触发；/compact 保留不清——190 决策）
 
 ### Rule: budget-and-immutability — 预算与不可变
 
