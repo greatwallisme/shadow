@@ -395,14 +395,6 @@ pub(crate) fn seed_from_session(
     seed_from_store(agent, session_id, &session_store())
 }
 
-/// The wire version whose `TurnUsage` rows carry the diagnostic fields
-/// (contract 190): only sessions originally written at v13 or newer restore
-/// their cache-diagnostics window on resume. Older rows deserialize the
-/// additive keys as defaults — fake exclusion flags and zero fingerprints —
-/// that would poison the steady rate and break attribution, so pre-v13
-/// sessions rebuild an empty window (the pre-contract behavior).
-const DIAGNOSTICS_MIN_SESSION_VERSION: u32 = 13;
-
 /// The store-parameterized seeding path, so tests drive resume against a
 /// temp store without touching the process cwd.
 pub(crate) fn seed_from_store(
@@ -426,8 +418,12 @@ pub(crate) fn seed_from_store(
     // Rebuild the cache-diagnostics window from the SAME single read
     // (contract 190): the gate is the session's ORIGINAL on-disk version —
     // the migrated in-memory header always reads current and can never
-    // serve as the vintage check.
-    if loaded.raw_version >= DIAGNOSTICS_MIN_SESSION_VERSION {
+    // serve as the vintage check. The threshold lives at the wire-schema
+    // authority (`shadow_protocol::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS`),
+    // whose doc records the accepted residual: a straddling session
+    // (pre-v13 header, v13-binary tail rows) keeps its vintage and rebuilds
+    // an empty window.
+    if loaded.raw_version >= shadow_protocol::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS {
         agent.restore_cache_diagnostics(&loaded.events);
     }
     Ok(LoadedSession {

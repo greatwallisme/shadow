@@ -105,6 +105,24 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// that distinguishes a real v13 session from a migrated older one.)
 pub const CURRENT_SESSION_VERSION: u32 = 13;
 
+/// The wire version whose `turn_usage` rows carry the cache-diagnostics
+/// fields (contract 190): `is_first` / `is_post_compact` / the `prefix`
+/// fingerprint. The resume-side diagnostics rebuild gates on the session's
+/// ORIGINAL on-disk header version being at least this value — older rows
+/// deserialize the additive keys through `#[serde(default)]` into fake
+/// exclusion flags and zero fingerprints that would poison the steady rate
+/// and break attribution, so pre-v13 sessions rebuild an empty window (the
+/// pre-contract behavior). The vintage knowledge lives HERE at the schema
+/// authority (190 Phase 4 review fix) — consumers gate against this
+/// constant, never a local literal that a future version bump would have
+/// to hunt down. Accepted residual of the file-level gate: a session
+/// CREATED before v13 keeps its header vintage forever (append never
+/// rewrites the header line), so the fully-fielded tail rows a v13 binary
+/// later appended to it never restore the window either — the conservative
+/// direction (no poisoning) wins over per-row guessing at which rows a
+/// v13 binary genuinely wrote.
+pub const SESSION_VERSION_TURN_USAGE_DIAGNOSTICS: u32 = 13;
+
 /// Universal sensitive-key leaf names (contract 031 redaction single source).
 ///
 /// Every sink that can surface credential-shaped values — the audit

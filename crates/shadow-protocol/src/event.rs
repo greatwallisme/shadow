@@ -1813,6 +1813,10 @@ mod tests {
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
         assert_eq!(crate::CURRENT_SESSION_VERSION, 13);
+        // The diagnostics-rebuild gate constant rides the same pin (contract
+        // 190 Phase 4 review fix): it names the vintage that introduced the
+        // turn_usage diagnostic fields and must never drift from this bump.
+        assert_eq!(crate::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS, 13);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),

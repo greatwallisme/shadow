@@ -63,7 +63,11 @@ pub enum Command {
 /// until it is handled, instead of a runtime "unhandled built-in" error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
-    /// `/status`: a one-line readiness summary.
+    /// `/status`: the cache-diagnostics panel (contract 190). Host-driven
+    /// like `/effort` — the interactive loop intercepts the line at
+    /// `route_submit` and renders core's `status_text` in a bottom pane;
+    /// this builtin only serves non-interactive dispatchers with the
+    /// readiness summary.
     Status,
     /// `/help`: list the registered command names.
     Help,
@@ -93,7 +97,7 @@ impl Builtin {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            Self::Status => "One-line readiness summary",
+            Self::Status => "Show cache hit-rate and break diagnostics",
             Self::Help => "List the registered commands",
             Self::Compact => "Fold the conversation into a summary",
             Self::Dream => "Run the memory consolidation pass",

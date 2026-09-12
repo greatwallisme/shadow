@@ -901,9 +901,14 @@ impl AgentLoop {
     /// pre-shutdown window. The CALLER gates on the session's original
     /// on-disk header version (the CLI resume assembly passes only
     /// v13-or-newer streams); feeding pre-v13 rows would default-fill fake
-    /// exclusion flags and zero fingerprints that poison attribution.
+    /// exclusion flags and zero fingerprints that poison attribution. The
+    /// replacement republishes the atomic hit-rate snapshot (the
+    /// `clear_session` discipline: every window swap republishes) — the
+    /// footer reads ONLY that channel, so skipping it would hide the
+    /// restored rate until the first new turn settled.
     pub fn restore_cache_diagnostics(&mut self, events: &[shadow_protocol::Event]) {
         self.cache_diagnostics = crate::diagnostics::restore_cache_diagnostics(events);
+        self.publish_hit_rate_snapshot();
     }
 
     /// Whether the loop has been cancelled.
@@ -2247,6 +2252,65 @@ mod tests {
         assert!(
             loop_.cache_diagnostics().steady_state_hit_rate().is_none(),
             "the flagged turn is excluded from steady state"
+        );
+    }
+
+    #[test]
+    fn test_restore_cache_diagnostics_publishes_hit_rate_snapshot() {
+        // Contract 190 Phase 4 review fix: replacing the diagnostics window
+        // on resume must republish the atomic snapshot — the footer's ONLY
+        // channel — or the restored steady rate stays invisible until the
+        // first new turn settles (the `clear_session` discipline: every
+        // window swap republishes). Tenths of a percent: 85% -> 850.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            Vec::new(),
+        ));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        assert_eq!(
+            loop_.hit_rate_snapshot().get(),
+            None,
+            "no publication before any usage"
+        );
+        loop_.restore_cache_diagnostics(&[]);
+        assert_eq!(
+            loop_.hit_rate_snapshot().get(),
+            None,
+            "an empty rebuild publishes None (the steady window is empty)"
+        );
+        let usage = |seq: u64, turn_id: &str, hit: u64, miss: u64, is_first: bool| Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: turn_id.to_owned(),
+            kind: EventKind::TurnUsage {
+                prompt_cache_hit_tokens: hit,
+                prompt_cache_miss_tokens: miss,
+                completion_tokens: 5,
+                is_first,
+                is_post_compact: false,
+                prefix: shadow_protocol::TurnPrefixFingerprint {
+                    system_prompt: 11,
+                    tool_schema: 22,
+                    latches: 33,
+                    conversation: seq,
+                    model: "deepseek-v4-flash".to_owned(),
+                },
+            },
+            origin: None,
+        };
+        let events = vec![
+            usage(1, "turn-1", 0, 100, true),
+            usage(2, "turn-2", 90, 10, false),
+            usage(3, "turn-3", 80, 20, false),
+        ];
+        loop_.restore_cache_diagnostics(&events);
+        assert_eq!(
+            loop_.hit_rate_snapshot().get(),
+            Some(850),
+            "the restored 85% steady rate publishes on restore, not on the next turn"
         );
     }
 

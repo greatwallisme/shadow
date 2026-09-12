@@ -3315,6 +3315,31 @@ impl Renderer {
         }
     }
 
+    /// The ADR-00006 bottom-pane frame shared by the approval view and the
+    /// `/mcp` + `/status` panels (contracts 153/169/183/190): floats at the
+    /// frame's bottom edge sized to the content rows, clears the pane and
+    /// renders the rows in a rounded top/left/right-bordered block with the
+    /// accent title. Height = content rows + ONE border row (only the top
+    /// border is drawn — the pane's bottom edge IS the screen bottom, the
+    /// codex/CC shape); the approval view's v1 revision over-counted a
+    /// phantom bottom border and its blank row erased the footer stats bar.
+    fn draw_bottom_pane(&self, frame: &mut Frame, area: Rect, rows: Vec<Line>, title: String) {
+        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
+        let y = area.y + area.height.saturating_sub(height);
+        let pane = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height,
+        };
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Rounded)
+            .title(self.span(title, Some(self.palette.accent)));
+        frame.render_widget(Clear, pane);
+        frame.render_widget(Paragraph::new(rows).block(block), pane);
+    }
+
     /// The `/mcp` panel view (contract 183 revision): the same bottom-pane
     /// mode replacement the approval view uses (ADR-00006 shape) — every
     /// wired server as a `name · transport · trust · N tools` row, the
@@ -3400,21 +3425,12 @@ impl Renderer {
             Some(self.palette.dim),
         )));
 
-        let title = format!(" MCP servers ({}) ", panel.servers.len());
-        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
-        let y = area.y + area.height.saturating_sub(height);
-        let pane = Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height,
-        };
-        let block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-            .border_type(BorderType::Rounded)
-            .title(self.span(title, Some(self.palette.accent)));
-        frame.render_widget(Clear, pane);
-        frame.render_widget(Paragraph::new(rows).block(block), pane);
+        self.draw_bottom_pane(
+            frame,
+            area,
+            rows,
+            format!(" MCP servers ({}) ", panel.servers.len()),
+        );
     }
 
     /// The `/status` panel (contract 190): the same bottom-pane mode
@@ -3436,20 +3452,7 @@ impl Renderer {
                 .collect()
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
-        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
-        let y = area.y + area.height.saturating_sub(height);
-        let pane = Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height,
-        };
-        let block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-            .border_type(BorderType::Rounded)
-            .title(self.span(" status ".to_owned(), Some(self.palette.accent)));
-        frame.render_widget(Clear, pane);
-        frame.render_widget(Paragraph::new(rows).block(block), pane);
+        self.draw_bottom_pane(frame, area, rows, " status ".to_owned());
     }
 
     /// The AskUserQuestion dialog (contract 189): a FULL-SCREEN mode
@@ -3759,26 +3762,7 @@ impl Renderer {
             Some(self.palette.dim),
         )));
 
-        // Bottom-pane replacement: the view floats at the pane's bottom edge
-        // sized to its content; the loop suspends the editor while the view is
-        // open. Height = content rows + ONE border row (only the top border is
-        // drawn — the pane's bottom edge IS the screen bottom, codex/CC
-        // shape); the v1 revision over-counted a phantom bottom border and its
-        // blank row erased the footer stats bar.
-        let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
-        let y = area.y + area.height.saturating_sub(height);
-        let pane = Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height,
-        };
-        let block = Block::default()
-            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
-            .border_type(BorderType::Rounded)
-            .title(self.span(title, Some(self.palette.accent)));
-        frame.render_widget(Clear, pane);
-        frame.render_widget(Paragraph::new(rows).block(block), pane);
+        self.draw_bottom_pane(frame, area, rows, title);
     }
 
     /// The completion menu overlay (contract 142): anchored just above the

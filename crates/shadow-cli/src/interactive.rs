@@ -5037,7 +5037,10 @@ mod tests {
         // visible row carrying a description. Asserts through the SAME
         // completion_slash_entries path the event loop uses.
         let dispatcher = vec![
-            ("status".to_owned(), "One-line readiness summary".to_owned()),
+            (
+                "status".to_owned(),
+                "Show cache hit-rate and break diagnostics".to_owned(),
+            ),
             ("compact".to_owned(), "Fold the conversation".to_owned()),
         ];
         let entries = completion_slash_entries(&dispatcher);
