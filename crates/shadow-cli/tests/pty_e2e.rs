@@ -23,16 +23,32 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// The process-wide single PTY slot: every `script` child boots a full TUI
+/// (plus whatever the walked-up project config loads), and unbounded
+/// parallel boots starve the boot budget — under cargo's default test
+/// parallelism children surfaced as empty-read timeouts while the very same
+/// tests pass serially. The slot rides [`OutputReader`] (each test holds its
+/// reader for the child's whole lifetime and drops it only after
+/// [`ChildGuard`] has killed the child), so children never overlap and no
+/// test body changes.
+static PTY_SLOT: Mutex<()> = Mutex::new(());
 
 /// Drains a child's stdout into a shared buffer on a background thread.
 struct OutputReader {
     buffer: Arc<Mutex<String>>,
+    /// Holds the process-wide PTY slot for as long as this reader (and the
+    /// child behind it) lives — see [`PTY_SLOT`].
+    _pty_slot: MutexGuard<'static, ()>,
 }
 
 impl OutputReader {
     fn spawn(mut stdout: ChildStdout) -> Self {
+        let pty_slot = PTY_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let buffer = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&buffer);
         std::thread::spawn(move || {
@@ -47,7 +63,10 @@ impl OutputReader {
                 }
             }
         });
-        Self { buffer }
+        Self {
+            buffer,
+            _pty_slot: pty_slot,
+        }
     }
 
     /// The output collected so far.
