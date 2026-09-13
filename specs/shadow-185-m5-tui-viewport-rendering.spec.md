@@ -2,7 +2,7 @@ spec: task
 name: "TUI 视口切片渲染（长会话流式 CPU 根治）"
 inherits: project
 tags: [tui, performance, rendering]
-depends: [shadow-176-m4-render-discipline-ctx-freshness]
+depends: [shadow-176-m4-tui-render-discipline]
 estimate: 1d
 ---
 
