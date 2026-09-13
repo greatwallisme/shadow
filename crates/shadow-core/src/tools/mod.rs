@@ -581,6 +581,16 @@ impl ToolContext {
         self
     }
 
+    /// Stands the file-checkpoint engine down for this context (contract
+    /// 193 review): a host face that never persists a session file (rpc)
+    /// would otherwise write backup blobs no checkpoint line ever indexes
+    /// — the engine only pays its way where a session can carry it.
+    #[must_use]
+    pub fn without_file_history(mut self) -> Self {
+        self.file_history = None;
+        self
+    }
+
     /// Attaches a sandbox boundary (contract 032 tool-execution routing).
     #[must_use]
     pub fn with_sandbox(mut self, gate: Arc<dyn SandboxGate>) -> Self {

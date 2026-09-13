@@ -1,8 +1,9 @@
-//! Engine unit tests for contract 193: content-addressed dedup, the mtime
-//! fingerprint shortcut and its same-tick collision fallback, the mode /
-//! symlink / missing-blob / witnessed-birth restore rules. The fixed-clock
-//! and failure stand-ins bind through the same [`CheckpointFs`] seam
-//! production uses — no test-only production branches exist.
+//! Engine unit tests for contract 193: content-addressed dedup,
+//! content-based change detection (the mtime-preservation and same-tick
+//! rewrite cases), the mode / symlink / missing-blob / witnessed-birth
+//! restore rules. The fixed-clock and failure stand-ins bind through the
+//! same [`CheckpointFs`] seam production uses — no test-only production
+//! branches exist.
 
 use std::io;
 use std::path::Path;
@@ -12,13 +13,14 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use shadow_protocol::{Event, EventKind, FILE_CHECKPOINT_SOURCE_TURN, FileCheckpointEntry};
+use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
 
 use super::{BackupOutcome, CheckpointFs, FileHistory, RealFs, content_hash};
 
 /// The seam stand-in: real files and blobs, but every stat reports the
-/// controllable test clock as the mtime (a fixed-clock fingerprint) and
-/// blob writes can be made to fail (the fail-open stand-in).
+/// controllable test clock as the mtime (so tests can produce the
+/// externally-preserved-timestamp shape) and blob writes can be made to
+/// fail (the fail-open stand-in).
 #[derive(Debug)]
 struct TestFs {
     inner: RealFs,
@@ -35,13 +37,8 @@ impl TestFs {
         }
     }
 
-    fn advance(&self, seconds: u64) {
-        if let Ok(mut now) = self.now.lock() {
-            *now += Duration::from_secs(seconds);
-        }
-    }
-
-    /// Rewinds the test clock BEHIND the previously recorded fingerprint.
+    /// Rewinds the test clock behind the previously observed timestamp —
+    /// the shape an mtime-preserving rewrite (`cp -p` / `rsync -a`) leaves.
     fn rewind(&self, seconds: u64) {
         if let Ok(mut now) = self.now.lock() {
             *now -= Duration::from_secs(seconds);
@@ -171,16 +168,15 @@ fn test_checkpoint_content_addressed_dedup() {
 }
 
 #[test]
-fn test_checkpoint_fingerprint_skips_rehash() {
-    // Contract 193: with the size equal and the mtime STRICTLY earlier
-    // than the recorded fingerprint, the backup reuses the recorded hash
-    // without re-reading — even though the bytes differ, the fingerprint
-    // proves the file cannot have changed since the observation.
+fn test_checkpoint_preserved_mtime_change_is_recorded() {
+    // Contract 193 review fix: change detection is by CONTENT only. A
+    // same-size rewrite whose mtime moves backward (the externally
+    // preserved-timestamp shape: cp -p / rsync -a / tar -x) used to be
+    // misread as "unchanged" by the stat-fingerprint shortcut, silently
+    // skipping the write-before-edit backup — it must be recorded.
     let fixture = Fixture::new();
     let path = fixture.write("src/lib.rs", "AAAA");
-    let original_hash = content_hash(b"AAAA");
 
-    fixture.fs.advance(10);
     assert_eq!(
         fixture
             .engine
@@ -188,38 +184,40 @@ fn test_checkpoint_fingerprint_skips_rehash() {
             .expect("first backup"),
         BackupOutcome::Recorded
     );
-    // Same-size rewrite, then the clock steps BACK below the fingerprint
-    // (the filesystem's mtime is the fixture clock, so this is exactly
-    // the strictly-earlier shape).
+    // Same-size rewrite, then the observed timestamp steps BACK below the
+    // previous observation (the fixture clock is the reported mtime).
     std::fs::write(&path, "BBBB").expect("same-size rewrite");
     fixture.fs.rewind(5);
     assert_eq!(
         fixture
             .engine
             .backup_before_write(&path)
-            .expect("shortcut backup"),
-        BackupOutcome::Unchanged,
-        "the fingerprint shortcut fires without a read"
+            .expect("backup after preserved-mtime rewrite"),
+        BackupOutcome::Recorded,
+        "the content compare sees through the preserved mtime"
     );
-    assert_eq!(fixture.blob_count(), 1, "no new blob for the shortcut");
+    assert_eq!(
+        fixture.blob_count(),
+        2,
+        "the rewritten content lands as its own blob"
+    );
     let entries = fixture.engine.snapshot_files();
     assert_eq!(
         entries[0].hash.as_deref(),
-        Some(original_hash.as_str()),
-        "the recorded hash is reused verbatim"
+        Some(content_hash(b"BBBB").as_str()),
+        "the fresh content hash is recorded"
     );
 }
 
 #[test]
-fn test_checkpoint_mtime_granularity_collision_rehashes() {
+fn test_checkpoint_same_tick_rewrite_is_recorded() {
     // Contract 193: a same-size rewrite whose mtime does NOT move past
-    // the recorded fingerprint (the same-tick granularity collision) must
-    // NOT reuse the stale hash — the content compare backs it up and the
-    // new content lands as a new blob.
+    // the previous observation (the same-tick granularity shape) must
+    // never reuse the stale hash — the content compare backs it up and
+    // the new content lands as a new blob.
     let fixture = Fixture::new();
     let path = fixture.write("src/lib.rs", "AAAA");
 
-    fixture.fs.advance(10);
     assert_eq!(
         fixture
             .engine
@@ -227,7 +225,7 @@ fn test_checkpoint_mtime_granularity_collision_rehashes() {
             .expect("first backup"),
         BackupOutcome::Recorded
     );
-    // Rewrite at the SAME clock tick (equal mtime, not earlier).
+    // Rewrite at the SAME clock tick (equal mtime).
     std::fs::write(&path, "BBBB").expect("same-size same-tick rewrite");
     assert_eq!(
         fixture
@@ -235,7 +233,7 @@ fn test_checkpoint_mtime_granularity_collision_rehashes() {
             .backup_before_write(&path)
             .expect("collision backup"),
         BackupOutcome::Recorded,
-        "the content compare wins over the equal-mtime fingerprint"
+        "the content compare wins over the equal-mtime shape"
     );
     assert_eq!(fixture.blob_count(), 2, "the rewritten content lands");
     let entries = fixture.engine.snapshot_files();
@@ -381,11 +379,66 @@ fn checkpoint_event(seq: u64, entries: Vec<FileCheckpointEntry>) -> Event {
         ts: chrono::Utc::now(),
         turn_id: "turn-1".to_owned(),
         kind: EventKind::FileCheckpoint {
-            source: FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+            source: FileCheckpointSource::Turn.as_str().to_owned(),
             files: entries,
         },
         origin: None,
     }
+}
+
+#[test]
+fn test_checkpoint_disabled_engine_stands_down() {
+    // Contract 193 review fix: a pre-checkpoint session's file schema can
+    // no longer carry the vocabulary, so the host stands the engine down —
+    // no backup, no snapshot, and the persistence prefix stays prompt-only.
+    let fixture = Fixture::new();
+    let path = fixture.write("src/lib.rs", "content");
+    fixture.engine.set_enabled(false);
+
+    assert_eq!(
+        fixture
+            .engine
+            .backup_before_write(&path)
+            .expect("disabled backup"),
+        BackupOutcome::Disabled,
+        "the stand-down is observable, not a silent skip"
+    );
+    assert!(
+        fixture.engine.snapshot_files().is_empty(),
+        "no snapshot entries while disabled"
+    );
+    assert_eq!(fixture.engine.tracked_count(), 0, "nothing tracked");
+    let prompt = Event {
+        seq: 0,
+        ts: chrono::Utc::now(),
+        turn_id: "turn-1".to_owned(),
+        kind: EventKind::UserPrompt {
+            text: "hi".to_owned(),
+            images: Vec::new(),
+        },
+        origin: None,
+    };
+    assert!(
+        super::turn_checkpoint_event(
+            Some(&std::sync::Arc::new(FileHistory::with_fs(
+                fixture.blobs.path().to_path_buf(),
+                fixture.dir.path().to_path_buf(),
+                std::sync::Arc::new(TestFs::new()),
+            ))),
+            &prompt
+        )
+        .is_some(),
+        "a fresh engine participates"
+    );
+    fixture.engine.set_enabled(true);
+    assert_eq!(
+        fixture
+            .engine
+            .backup_before_write(&path)
+            .expect("re-enabled backup"),
+        BackupOutcome::Recorded,
+        "standing back up resumes the backups"
+    );
 }
 
 #[test]
@@ -466,7 +519,7 @@ fn test_checkpoint_snapshot_event_and_adopt_stream_roundtrip() {
     let event =
         fixture
             .engine
-            .snapshot_event("turn-1", chrono::Utc::now(), FILE_CHECKPOINT_SOURCE_TURN);
+            .snapshot_event("turn-1", chrono::Utc::now(), FileCheckpointSource::Turn);
     assert!(
         matches!(event.kind, EventKind::FileCheckpoint { .. }),
         "snapshot builds the checkpoint kind"

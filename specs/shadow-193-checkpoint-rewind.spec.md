@@ -32,9 +32,9 @@ shadow 的会话层现有 resume 与 fork 续写（003/192），文件编辑（e
   内容为当时全部已跟踪路径的 `{path, hash, mode}`；files 可为空（纯对话还原点）
 - 写前备份：edit/write/apply_patch 执行前，若当前回合 `FileCheckpoint` 未含该路径或该路径标记缺席：
   文件存在则先落当前内容 blob 再执行写入；文件不存在（ENOENT，新建）则以缺席标记进入跟踪、
-  不落 blob（CC createBackup null 同型）；快照已含路径仅在 size+mtime 均严格早于已记录指纹时
-  复用快照 hash（mtime 相等或更新则读内容比较哈希兜底，防同尺寸同时间戳改写，CC
-  checkOriginFileChanged 同型）；备份挂在 tooling 执行层单点，188 subagent 扇出的编辑同点覆盖
+  不落 blob（CC createBackup null 同型）；变更检测恒按内容哈希比较（193 评审修订：stat
+  mtime 指纹捷径不健全——cp -p/rsync -a 保旧 mtime 与时钟回拨都会漏检并静默跳过备份；
+  内容相同则免落新 blob）；备份挂在 tooling 执行层单点，188 subagent 扇出的编辑同点覆盖
 - 备份失败策略：写前备份 IO 失败时写工具照常执行且该路径保持未跟踪（`fail-open`，CC 与
   codex-rewind 同型尽力而为——备份是安全网不是闸门）；恢复侧 IO 失败按跳过计数
 - 开关：配置键 `features.checkpointing`（bool，默认 true，纳入安全键白名单与 [features] 段文档，
@@ -150,23 +150,23 @@ Cargo.toml / Cargo.lock 仅限 sha2 workspace 依赖登记。
   当 两个写工具先后执行
   那么 file-history 目录内只存在一个该内容的 sha2 blob
 
-场景: 指纹未变复用快照哈希
+场景: 保旧 mtime 改写按内容记录
   测试:
-    过滤: test_checkpoint_fingerprint_skips_rehash
+    过滤: test_checkpoint_preserved_mtime_change_is_recorded
     层级: 单元
-    替身: 临时目录真实文件（固定 mtime）
-  假设 路径 "src/lib.rs" 在上一快照后未被修改（size 相同且 mtime 早于已记录指纹）
-  当 下一回合快照执行
-  那么 该路径哈希与上一条 FileCheckpoint 相同且无新 blob 落盘
+    替身: 临时目录真实文件（可回拨 mtime）
+  假设 路径 "src/lib.rs" 已按内容备份记录
+  当 路径被同尺寸改写为不同内容且观测 mtime 回拨早于上一观测（cp -p/rsync -a 保旧时间戳同型）
+  那么 写前备份按内容比较记录新 blob 且快照记录新内容哈希（绝不复用旧哈希）
 
 场景: 同尺寸同时间戳改写走内容比较
   测试:
-    过滤: test_checkpoint_mtime_granularity_collision_rehashes
+    过滤: test_checkpoint_same_tick_rewrite_is_recorded
     层级: 单元
-    替身: 固定时钟指纹替身
-  假设 路径被改写为不同内容但 size 相同且 mtime 未越过已记录指纹
-  当 下一回合快照执行
-  那么 内容比较兜底生效且记录新哈希并落新 blob
+    替身: 临时目录真实文件
+  假设 路径已按内容备份记录
+  当 路径被同尺寸改写为不同内容且 mtime 未前移（同刻改写）
+  那么 写前备份按内容比较记录新哈希并落新 blob
 
 场景: /rewind 打开 picker 列出检查点
   测试: test_rewind_picker_lists_checkpoints

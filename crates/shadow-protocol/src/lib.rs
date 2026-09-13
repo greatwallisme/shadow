@@ -23,13 +23,11 @@ pub use event::{
     CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CLOSE_REASONS, DEBUG_CATEGORIES,
     DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
-    FileCheckpointEntry, ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES,
-    TRUNCATION_MARKER, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart,
-    consolidate_deltas, consolidate_deltas_for_version,
+    FileCheckpointEntry, FileCheckpointSource, ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER,
+    TITLE_SOURCES, TRUNCATION_MARKER, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
+    UserImagePart, consolidate_deltas, consolidate_deltas_for_version,
 };
-pub use event::{
-    FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN, FILE_CHECKPOINT_SOURCES,
-};
+pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
 pub use question::{

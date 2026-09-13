@@ -446,6 +446,24 @@ pub(crate) fn seed_from_store(
     if loaded.raw_version >= shadow_protocol::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS {
         agent.restore_cache_diagnostics(&loaded.events);
     }
+    // Contract 193: the checkpoint engine's tracked state rebuilds from the
+    // SAME single read (tracking = the union of the session's checkpoint
+    // lines) — every resume path funnels through this seeding, so a
+    // resumed or forked session keeps its rewind coverage. A pre-v15 file
+    // is the exception: its schema never defines the checkpoint kind, so
+    // appends would be silently omitted by the persistence downgrade
+    // discipline — the engine stands down for that session instead of
+    // writing backups no line will ever index (a fork child, a fresh
+    // current-version file, stands it back up).
+    if let Some(engine) = agent.tool_context().file_history.clone() {
+        let checkpointable = loaded.raw_version >= shadow_protocol::SESSION_VERSION_FILE_CHECKPOINT;
+        engine.set_enabled(checkpointable);
+        // Unconditional rebuild: the adopt clears whatever a previously
+        // active session left, and a pre-v15 stream carries no checkpoint
+        // lines to fold (the load gate already omitted them), so the state
+        // lands empty for a stood-down session.
+        engine.adopt_stream(&loaded.events);
+    }
     Ok(LoadedSession {
         events: loaded.events,
         last_turn,
@@ -1235,14 +1253,16 @@ pub(crate) fn gated_context(
     // never the vendor.
     context = context.with_accepts_images(accepts_images);
     // File checkpointing (contract 193): assembled here so every host
-    // face that routes through this factory (run / rpc / serve, plus the
-    // interactive loop) shares one engine — the write-before-edit backup
-    // single point AND the turn-snapshot source. Disabled by config or a
-    // missing home dir means no engine: the tools keep their exact
-    // pre-193 behavior.
-    if shadow_config::checkpointing_from_config(config).unwrap_or(true)
-        && let Some(dir) = shadow_config::file_history_dir()
-    {
+    // face that routes through this factory shares one engine — the
+    // write-before-edit backup single point AND the turn-snapshot source.
+    // Disabled by config or a missing home dir means no engine: the tools
+    // keep their exact pre-193 behavior. The rpc face stands the engine
+    // back down (`without_file_history`): it never persists a session
+    // file, so no checkpoint line could ever index the blobs.
+    let checkpointing = shadow_config::checkpointing_from_config(config).unwrap_or_else(|error| {
+        panic!("checkpointing config resolves before gated_context: {error}")
+    });
+    if checkpointing && let Some(dir) = shadow_config::file_history_dir() {
         context = context.with_file_history(std::sync::Arc::new(
             shadow_core::filehistory::FileHistory::new(dir, cwd),
         ));
@@ -2720,16 +2740,13 @@ pub async fn run(
     // downgrade discipline (a single-event `append` would write the v15
     // kind into a pre-v15 header file).
     if let Some(sid) = &session_id {
-        let checkpoint = agent.tool_context().file_history.as_ref().map(|engine| {
-            engine.snapshot_event(
-                &prompt_event.turn_id,
-                prompt_event.ts,
-                shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN,
-            )
-        });
-        let mut batch = Vec::with_capacity(2);
-        batch.extend(checkpoint);
-        batch.push(prompt_event.clone());
+        // The single persistence prefix (contract 193 review): the turn's
+        // file checkpoint when active, then the prompt — shared with the
+        // interactive and serve faces so the three cannot drift.
+        let batch = shadow_core::filehistory::checkpoint_prompt_batch(
+            agent.tool_context().file_history.as_ref(),
+            &prompt_event,
+        );
         if let Err(e) = store.append_batch(sid, &batch) {
             persisted = false;
             err_out(format!("shadow: warning: failed to persist prompt: {e}"));
@@ -5008,6 +5025,66 @@ mod tests {
         assert_eq!(messages[2].role, "tool");
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(messages[2].content.as_deref(), Some("file content"));
+    }
+
+    #[test]
+    fn test_seed_from_store_rebuilds_checkpoint_coverage_and_vintage_gate() {
+        // Contract 193 review fix: the single resume seeding rebuilds the
+        // engine's tracked state from the loaded stream (every resume path
+        // funnels through here, so a resumed session keeps its rewind
+        // coverage), and a pre-v15 file stands the engine DOWN — its schema
+        // can no longer carry the checkpoint vocabulary, so backups would
+        // land in blobs no session line will ever index.
+        let (dir, _guard) = temp_dir();
+        let store = shadow_rollout::SessionStore::new(dir.join(".shadow"));
+        let engine = std::sync::Arc::new(shadow_core::filehistory::FileHistory::new(
+            dir.join("blobs"),
+            dir.clone(),
+        ));
+        let provider = Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![]));
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(
+            ToolContext::new(dir.clone(), std::env::temp_dir())
+                .with_file_history(std::sync::Arc::clone(&engine)),
+        );
+
+        // A current-version session carries its stream checkpoint into the
+        // engine (tracking = the union of the session's checkpoint lines).
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let checkpoint: shadow_protocol::Event = serde_json::from_str(
+            r#"{"seq":0,"ts":"2026-09-01T00:00:02Z","turn_id":"t1","kind":{"type":"file_checkpoint","source":"turn","files":[{"path":"src/lib.rs","hash":"aa","mode":420}]}}"#,
+        )
+        .expect("checkpoint parses");
+        store.append_batch(&id, &[checkpoint]).expect("appends");
+        let mut agent = AgentLoop::new(
+            Arc::new(ScriptedProvider::new("deepseek-v4-flash", vec![])),
+            Arc::clone(&registry),
+            Arc::clone(&context),
+        );
+        super::seed_from_store(&mut agent, &id, &store).expect("seeds");
+        assert!(
+            engine.is_enabled(),
+            "a current-version session participates"
+        );
+        assert_eq!(engine.tracked_count(), 1, "the stream entry is adopted");
+
+        // A pre-v15 file (the on-disk header stays 14 forever — append-only)
+        // stands the engine down instead of writing unindexable backups.
+        let v14_id = "a1b2c3d4-0000-4000-8000-00000000000a";
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":14,\"session_id\":\"{v14_id}\",\"created_at\":\"2026-09-01T00:00:00Z\",\"parent_id\":null,\"model\":\"m\"}}"
+        );
+        let line = r#"{"seq":1,"ts":"2026-09-01T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hello"}}"#;
+        let path = store.sessions_dir().join(format!("{v14_id}.jsonl"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        std::fs::write(&path, format!("{header}\n{line}\n")).expect("writes v14 fixture");
+        let mut agent = AgentLoop::new(provider, registry, context);
+        super::seed_from_store(&mut agent, v14_id, &store).expect("seeds v14");
+        assert!(
+            !engine.is_enabled(),
+            "the pre-v15 vintage stands the engine down"
+        );
+        assert_eq!(engine.tracked_count(), 0, "nothing was adopted");
     }
 
     #[tokio::test]

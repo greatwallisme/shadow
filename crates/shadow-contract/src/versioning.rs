@@ -378,6 +378,22 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive checkpoint kind only — header identity, no data migration",
     )
     .expect("shipped session v15 migration registers");
+    // Contract 193: the configuration surface — the `[features]` section
+    // with the single `checkpointing` key (the file-checkpoint
+    // recoverability switch, security-classified). Additive schema on
+    // EVENT-independent data: an absent section reads the enabled default,
+    // an unknown key fails loudly at load (the features catalogue), so
+    // nothing has to migrate.
+    log.register(
+        BreakingChange {
+            version: 2,
+            surface: Surface::Config,
+            description: "config: [features] section + features.checkpointing key (contract 193)"
+                .to_owned(),
+        },
+        "config: additive section only — absent key reads the enabled default, no migration",
+    )
+    .expect("shipped config v2 registration registers");
     log
 }
 

@@ -3970,8 +3970,11 @@ impl Renderer {
         area: Rect,
     ) {
         // A centered pane roughly half the frame: tall enough for the
-        // option rows plus the two chrome lines, never wider than needed.
-        let width = area.width.clamp(20, 64);
+        // option rows plus the two chrome lines, never wider than needed —
+        // and never wider than the FRAME (a clamp FLOOR here would push the
+        // pane past the buffer on a sub-20-column terminal and panic the
+        // render; the height already takes the same min-direction).
+        let width = area.width.min(64);
         let height = area
             .height
             .min(u16::try_from(choice.options.len() + 5).unwrap_or(u16::MAX));
@@ -5266,6 +5269,41 @@ mod tests {
             .draw(|frame| frame.render_widget(paragraph.clone(), frame.area()))
             .expect("draw frame");
         buffer_lines(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn test_rewind_choice_overlay_narrow_frame_no_panic() {
+        // Contract 193 review fix: the three-choice pane's width is capped
+        // by the FRAME, never floored — a sub-20-column terminal used to
+        // push the pane past the buffer and panic the render mid-draw (the
+        // no-panic render discipline). The narrow frame now draws, degraded
+        // layout is acceptable, a panic is not.
+        let mut model = Model::new();
+        model.rewind_picker = Some(crate::render::RewindPickerPanel {
+            rows: vec![],
+            filter: String::new(),
+            selected: 0,
+        });
+        model.rewind_choice = Some(crate::render::RewindChoicePanel {
+            seq: 3,
+            options: vec![
+                "restore code + conversation".to_owned(),
+                "restore conversation only".to_owned(),
+                "restore code only".to_owned(),
+            ],
+            selected: 0,
+        });
+        for (width, height) in [(15u16, 10u16), (1, 5), (4, 3)] {
+            // The draw itself is the assertion: any size renders without a
+            // panic. The title text only fits where the frame allows it.
+            let lines = render_lines(&mut model, width, height);
+            if width >= 15 {
+                assert!(
+                    lines.iter().any(|line| line.contains("Rewind")),
+                    "the dialog draws its title within the {width}x{height} frame: {lines:?}"
+                );
+            }
+        }
     }
 
     fn buffer_lines(buffer: &ratatui::buffer::Buffer) -> Vec<String> {

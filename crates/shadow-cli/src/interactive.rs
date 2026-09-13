@@ -1264,59 +1264,29 @@ pub(crate) fn refresh_resume_rows(model: &mut Model, all: &[shadow_rollout::Sess
     }
 }
 
-/// One loaded checkpoint for the `/rewind` picker (contract 193): the
-/// open-time facts, loaded ONCE per open — the rows render them and the
-/// three-choice resolution consumes them (the same open-time discipline
-/// as the `/resume` picker's summaries list).
-#[derive(Debug, Clone)]
-pub(crate) struct RewindCheckpoint {
-    /// The checkpoint line's session seq — the `fork_at` target and the
-    /// `FileHistory::rewind_plan` anchor.
-    pub seq: u64,
-    /// When the snapshot ran (the row's relative-time source).
-    pub ts: chrono::DateTime<chrono::Utc>,
-    /// `"turn"` or `"restore"` — the `FILE_CHECKPOINT_SOURCE_*` values.
-    pub source: String,
-    /// The target entries for the file restore (empty = a pure
-    /// conversation restore point).
-    pub files: Vec<shadow_protocol::FileCheckpointEntry>,
-    /// The full prompt text of the turn that followed the checkpoint
-    /// (refilled into the editor on a conversation rewind); `None` for a
-    /// restore record or a checkpoint no `UserPrompt` follows.
-    pub prompt: Option<String>,
-}
-
 /// A checkpoint row's title line (contract 193): a restore record reads
 /// as the restore-point annotation; a turn checkpoint reads as its
 /// prompt's first line (a multi-line paste collapses to the head line).
-fn rewind_title_line(checkpoint: &RewindCheckpoint) -> String {
+fn rewind_title_line(checkpoint: &shadow_rollout::CheckpointFact) -> String {
     if checkpoint.source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE {
         return "restore point (state before a rewind)".to_owned();
     }
-    checkpoint.prompt.as_deref().map_or_else(
+    checkpoint.following_prompt.as_deref().map_or_else(
         || "(no prompt followed)".to_owned(),
         |text| text.lines().next().map_or_else(String::new, str::to_owned),
     )
 }
 
 /// Loads the session's checkpoints (contract 193), NEWEST-first — the
-/// rewind target the operator wants is usually the most recent. The
-/// facts are the store's checkpoint projection (the 070 single-read
-/// discipline: the picker never materializes the conversation).
+/// rewind target the operator wants is usually the most recent. The facts
+/// are the store's checkpoint projection (the fork parent prefix
+/// included); newest-first is presentation only, the rewind resolution
+/// selects by seq.
 #[must_use]
 pub(crate) fn load_rewind_checkpoints(
     facts: &[shadow_rollout::CheckpointFact],
-) -> Vec<RewindCheckpoint> {
-    let mut checkpoints: Vec<RewindCheckpoint> = facts
-        .iter()
-        .map(|fact| RewindCheckpoint {
-            seq: fact.seq,
-            ts: fact.ts,
-            source: fact.source.clone(),
-            files: fact.files.clone(),
-            prompt: fact.following_prompt.clone(),
-        })
-        .collect();
+) -> Vec<shadow_rollout::CheckpointFact> {
+    let mut checkpoints = facts.to_vec();
     checkpoints.reverse();
     checkpoints
 }
@@ -1324,34 +1294,35 @@ pub(crate) fn load_rewind_checkpoints(
 /// The visible rewind rows for one filter pass (contract 193): a
 /// case-insensitive subsequence match over the title line, newest-first
 /// as the checkpoints arrived (reversed). An empty filter passes
-/// everything.
+/// everything. The title line is built once per row, for the filter and
+/// the render alike.
 #[must_use]
 pub(crate) fn filtered_rewind_rows(
-    all: &[RewindCheckpoint],
+    all: &[shadow_rollout::CheckpointFact],
     filter: &str,
     now: std::time::SystemTime,
 ) -> Vec<shadow_tui::render::RewindPickerRow> {
     let needle = filter.to_lowercase();
     all.iter()
-        .filter(|checkpoint| {
-            needle.is_empty()
-                || is_subsequence(&needle, &rewind_title_line(checkpoint).to_lowercase())
-        })
-        .map(|checkpoint| {
+        .filter_map(|checkpoint| {
+            let title = rewind_title_line(checkpoint);
+            if !needle.is_empty() && !is_subsequence(&needle, &title.to_lowercase()) {
+                return None;
+            }
             let files_label = if checkpoint.files.is_empty() {
                 "no files".to_owned()
             } else {
                 format!("{} files", checkpoint.files.len())
             };
-            shadow_tui::render::RewindPickerRow {
+            Some(shadow_tui::render::RewindPickerRow {
                 seq: checkpoint.seq,
-                title_line: rewind_title_line(checkpoint),
+                title_line: title,
                 meta_line: format!(
                     "{} · {files_label} · {}",
                     relative_time(now, checkpoint.ts.into()),
                     checkpoint.source
                 ),
-            }
+            })
         })
         .collect()
 }
@@ -1366,7 +1337,7 @@ pub(crate) fn open_rewind_picker(
     store: Option<&shadow_rollout::SessionStore>,
     session_id: Option<&str>,
     model: &mut Model,
-) -> Option<Vec<RewindCheckpoint>> {
+) -> Option<Vec<shadow_rollout::CheckpointFact>> {
     if agent.tool_context().file_history.is_none() {
         model.warn_notice(
             "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
@@ -1401,7 +1372,7 @@ pub(crate) fn open_rewind_picker(
 
 /// Re-applies the filter after an edit (contract 193): rows rebuild from
 /// the SAME open-time list, the cursor clamps.
-pub(crate) fn refresh_rewind_rows(model: &mut Model, all: &[RewindCheckpoint]) {
+pub(crate) fn refresh_rewind_rows(model: &mut Model, all: &[shadow_rollout::CheckpointFact]) {
     if let Some(panel) = model.rewind_picker.as_mut() {
         panel.rows = filtered_rewind_rows(all, &panel.filter, std::time::SystemTime::now());
         panel.clamp_selection();
@@ -1460,7 +1431,7 @@ fn execute_rewind(
     store: Option<&shadow_rollout::SessionStore>,
     session_id: &mut Option<String>,
     model: &mut Model,
-    checkpoints: &[RewindCheckpoint],
+    checkpoints: &[shadow_rollout::CheckpointFact],
     target_seq: u64,
     mode: RewindMode,
 ) -> Option<String> {
@@ -1487,6 +1458,18 @@ fn execute_rewind(
             );
             return None;
         };
+        if !engine.is_enabled() {
+            // The pre-v15 session shape (contract 193 review): this file's
+            // schema can no longer carry the checkpoint vocabulary, so the
+            // restore-safety floor could not be persisted. Refusing beats a
+            // "successful" rewind that silently dropped its own undo path.
+            model.warn_notice(
+                "code restore unavailable: this session predates file checkpointing (pre-v15), \
+                 so the rewind could not be made reversible"
+                    .to_owned(),
+            );
+            return None;
+        }
         let (target, witnessed) = shadow_core::filehistory::FileHistory::rewind_plan_from_facts(
             checkpoints
                 .iter()
@@ -1500,13 +1483,17 @@ fn execute_rewind(
         let safety = engine.snapshot_event(
             "rewind",
             chrono::Utc::now(),
-            shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE,
+            shadow_protocol::FileCheckpointSource::Restore,
         );
         if let Err(e) = store.append_batch(&sid, std::slice::from_ref(&safety)) {
             model.warn_notice(format!("persist failed: {e}"));
         }
         let report = engine.restore(&target, &witnessed);
-        restored_note = report.notice_text();
+        restored_note = if target.is_empty() {
+            "nothing to restore (the checkpoint tracks no files)".to_owned()
+        } else {
+            report.notice_text()
+        };
     }
     let mut refill = None;
     let mut conversation_note = String::new();
@@ -1514,7 +1501,7 @@ fn execute_rewind(
         let original_prompt = checkpoints
             .iter()
             .find(|checkpoint| checkpoint.seq == target_seq)
-            .and_then(|checkpoint| checkpoint.prompt.clone());
+            .and_then(|checkpoint| checkpoint.following_prompt.clone());
         let forked = store
             .fork(&sid, agent.model(), Some(target_seq))
             .map_err(|e| e.to_string())
@@ -1576,12 +1563,6 @@ pub(crate) fn resume_into_session(
     target: &str,
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
-    // Contract 193: the checkpoint engine's tracked state rebuilds from
-    // the event stream (tracking = the union of the session's checkpoint
-    // lines) — a resumed or forked session keeps its rewind coverage.
-    if let Some(engine) = agent.tool_context().file_history.as_ref() {
-        engine.adopt_stream(&loaded.events);
-    }
     *session_id = Some(target.to_owned());
     model.clear_timeline();
     for event in loaded.events.iter().cloned() {
@@ -1738,20 +1719,12 @@ pub(crate) fn persist_user_prompt(
         return;
     };
     // Contract 193: the turn checkpoint rides the SAME batch as the
-    // prompt, immediately BEFORE it — the rewind target precedes the
-    // conversation it guards — and through `append_batch`, the one path
-    // that applies the version downgrade discipline (a single-event
-    // `append` would write the v15 kind into a pre-v15 header file).
-    let checkpoint = file_history.map(|engine| {
-        engine.snapshot_event(
-            &prompt_event.turn_id,
-            prompt_event.ts,
-            shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN,
-        )
-    });
-    let mut batch = Vec::with_capacity(2);
-    batch.extend(checkpoint);
-    batch.push(prompt_event.clone());
+    // prompt, immediately BEFORE it — the single persistence prefix shared
+    // with `run` and serve (checkpoint_prompt_batch), through
+    // `append_batch`, the one path that applies the version downgrade
+    // discipline (a single-event `append` would write the v15 kind into a
+    // pre-v15 header file).
+    let batch = shadow_core::filehistory::checkpoint_prompt_batch(file_history, prompt_event);
     if let Err(e) = store.append_batch(sid, &batch) {
         // Timeline surface, not stderr: a raw write into the alternate screen
         // corrupts the ratatui grid offset (the phantom-row class) and a
@@ -2366,7 +2339,7 @@ async fn event_loop(
     // Contract 193 rewind staging: the open-time checkpoint facts (the
     // three-choice resolution reads its fork plan from them). Cleared
     // whenever a picker closes.
-    let mut rewind_checkpoints: Vec<RewindCheckpoint> = Vec::new();
+    let mut rewind_checkpoints: Vec<shadow_rollout::CheckpointFact> = Vec::new();
     // The contract-192 pre-open face: `--resume` with no value (or an
     // ambiguous title argument) starts the session INSIDE the picker —
     // the fresh session underneath stays the fallback when the operator
@@ -3269,7 +3242,7 @@ async fn submit_route(
     mcp_failed: &[String],
     resume_all: &mut Vec<shadow_rollout::SessionSummary>,
     rename_target: &mut Option<String>,
-    rewind_checkpoints: &mut Vec<RewindCheckpoint>,
+    rewind_checkpoints: &mut Vec<shadow_rollout::CheckpointFact>,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -7812,33 +7785,33 @@ mod tests {
             }
         };
         let checkpoints = vec![
-            super::RewindCheckpoint {
+            shadow_rollout::CheckpointFact {
                 seq: 9,
                 ts: chrono::Utc::now(),
                 source: shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE.to_owned(),
                 files: vec![],
-                prompt: None,
+                following_prompt: None,
             },
-            super::RewindCheckpoint {
+            shadow_rollout::CheckpointFact {
                 seq: 7,
                 ts: chrono::Utc::now(),
                 source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
                 files: vec![entry("src/lib.rs", Some("aa".to_owned()))],
-                prompt: Some("fix the login bug".to_owned()),
+                following_prompt: Some("fix the login bug".to_owned()),
             },
-            super::RewindCheckpoint {
+            shadow_rollout::CheckpointFact {
                 seq: 3,
                 ts: chrono::Utc::now(),
                 source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
                 files: vec![],
-                prompt: Some("start the work".to_owned()),
+                following_prompt: Some("start the work".to_owned()),
             },
-            super::RewindCheckpoint {
+            shadow_rollout::CheckpointFact {
                 seq: 1,
                 ts: chrono::Utc::now(),
                 source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
                 files: vec![],
-                prompt: None,
+                following_prompt: None,
             },
         ];
         let rows = super::filtered_rewind_rows(&checkpoints, "", now);
@@ -8000,6 +7973,59 @@ mod tests {
                 .iter()
                 .all(|sid| sid != &format!("{id}-child")),
             "no fork happened"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewind_code_arm_refuses_on_stood_down_engine() {
+        // Contract 193 review: a stood-down engine (the pre-v15 vintage —
+        // seed_from_store disables it because the file can no longer carry
+        // the checkpoint vocabulary) refuses the code arm: the
+        // restore-safety floor could not be persisted, so a "successful"
+        // rewind would silently drop its own undo path. The refusal touches
+        // nothing.
+        let guard = TempDirGuard::new("cp-stand-down");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let checkpoint_seq =
+            drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
+
+        // The pre-checkpoint shape: the engine stands down (seed_from_store
+        // does this for a pre-v15 file's vintage).
+        engine.set_enabled(false);
+
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let mut session_id: Option<String> = Some(id.clone());
+        let mut model = Model::default();
+        let refill = super::execute_rewind(
+            &mut agent,
+            Some(&store),
+            &mut session_id,
+            &mut model,
+            &checkpoints,
+            checkpoint_seq,
+            super::RewindMode::Code,
+        );
+        assert!(refill.is_none(), "the code arm never refills");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/lib.rs")).expect("read"),
+            "final body",
+            "the refused rewind never touched the file"
+        );
+        let loaded = store.resume(&id).expect("resumes");
+        assert!(
+            loaded.events.iter().all(|event| !matches!(
+                event.kind,
+                shadow_protocol::EventKind::FileCheckpoint { ref source, .. }
+                    if source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE
+            )),
+            "no restore-safety line was written for the refused rewind"
         );
     }
 

@@ -23,6 +23,14 @@
 //! the union of the session's `FileCheckpoint` events, rebuilt by
 //! [`FileHistory::adopt_stream`] on resume/fork (003 append-only single
 //! source). All file IO dispatches through the [`CheckpointFs`] seam.
+//!
+//! Change detection is always by CONTENT, never by stat fingerprints: an
+//! mtime-based "unchanged" shortcut is unsound (mtime-preserving writes —
+//! `cp -p` / `rsync -a` / `tar -x` — and clock steps both defeat it), and a
+//! missed change silently skips the write-before-edit backup. The cost is a
+//! full read of each touched path per backup / snapshot call; the
+//! content-hash compare against the recorded observation keeps the blob
+//! store free of duplicate writes.
 
 mod fs;
 mod restore;
@@ -34,14 +42,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
 use sha2::Digest as _;
-use shadow_protocol::{
-    Event, EventKind, FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN,
-    FileCheckpointEntry,
-};
+use shadow_protocol::{Event, EventKind, FileCheckpointEntry, FileCheckpointSource};
 use std::fmt::Write as _;
 
 pub use fs::{CheckpointFs, FileStat, RealFs, apply_mode, blob_path, mode_of};
@@ -61,15 +67,11 @@ pub fn content_hash(bytes: &[u8]) -> String {
 
 /// The latest observed state of one tracked path. `hash: None` is the
 /// absent marker (the path did not exist at the last observation — the
-/// witnessed-birth deletion rule reads it). `size` / `mtime` power the
-/// fingerprint shortcut; a rebuilt-from-stream entry carries the epoch
-/// values, which simply disables the shortcut until the next observation
-/// (the shortcut requires a strictly-earlier mtime, and no clock reads
-/// before the epoch).
+/// witnessed-birth deletion rule reads it). A rebuilt-from-stream entry
+/// carries only what the stream records (hash + mode); the next observation
+/// on disk completes it.
 #[derive(Debug, Clone)]
 struct Tracked {
-    size: u64,
-    mtime: SystemTime,
     hash: Option<String>,
     mode: Option<u32>,
 }
@@ -78,11 +80,9 @@ struct Tracked {
 /// test-observable face of the fail-open contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupOutcome {
-    /// The pre-write content landed as a blob and the path's fingerprint
-    /// advanced.
+    /// The pre-write content landed as a blob and the path's hash advanced.
     Recorded,
-    /// The current content is already the recorded hash (or the mtime
-    /// fingerprint proved it unchanged) — no new blob.
+    /// The current content is already the recorded hash — no new blob.
     Unchanged,
     /// The path did not exist: it entered tracking as an absent marker,
     /// no blob (the create-file arm, CC's `createBackup: null`).
@@ -90,6 +90,9 @@ pub enum BackupOutcome {
     /// The path exists but is not a trackable regular file (symlink /
     /// hardlink / directory / other): skipped, untracked.
     NotTrackable,
+    /// The engine stands down for this session (a pre-checkpoint file whose
+    /// schema can no longer carry the vocabulary): no backup, no tracking.
+    Disabled,
 }
 
 /// The checkpoint engine. Shared as `Arc` between the tool context (the
@@ -101,6 +104,7 @@ pub struct FileHistory {
     cwd: PathBuf,
     fs: Arc<dyn CheckpointFs>,
     state: Mutex<BTreeMap<String, Tracked>>,
+    enabled: AtomicBool,
 }
 
 impl std::fmt::Debug for FileHistory {
@@ -134,7 +138,24 @@ impl FileHistory {
             cwd,
             fs,
             state: Mutex::new(BTreeMap::new()),
+            enabled: AtomicBool::new(true),
         }
+    }
+
+    /// Stands the engine up or down for the current session (contract 193
+    /// review): a pre-checkpoint file's schema never defines the
+    /// `FileCheckpoint` kind, so its appends would be silently omitted by
+    /// the persistence downgrade discipline — the engine stands down
+    /// instead of writing backups no session line will ever index. A fork
+    /// child (a fresh current-version file) stands it back up.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the engine is active for the current session.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
     }
 
     /// The blob directory.
@@ -181,6 +202,9 @@ impl FileHistory {
     /// Returns IO errors from the stat / read / blob-write faces; the
     /// write tool treats every one as fail-open.
     pub fn backup_before_write(&self, abs_path: &Path) -> io::Result<BackupOutcome> {
+        if !self.is_enabled() {
+            return Ok(BackupOutcome::Disabled);
+        }
         let stored = self.storage_path(abs_path);
         let stat = match self.fs.stat(abs_path) {
             // The create-file arm: track the path as absent, no blob (the
@@ -195,25 +219,7 @@ impl FileHistory {
         if !self.fs.is_trackable_file(abs_path) {
             return Ok(BackupOutcome::NotTrackable);
         }
-        let size = stat.size;
-        let mtime = stat.mtime;
         let mode = stat.mode;
-        // mtime STRICTLY earlier than the recorded fingerprint and the
-        // same size: the file cannot have changed since the observation,
-        // reuse the recorded hash without a read. (Equal-or-newer mtime
-        // falls through to the content compare — the same-size same-tick
-        // rewrite case.)
-        let shortcut = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.get(&stored).cloned())
-            .is_some_and(|previous| {
-                previous.hash.is_some() && previous.size == size && mtime < previous.mtime
-            });
-        if shortcut {
-            return Ok(BackupOutcome::Unchanged);
-        }
         let bytes = self.fs.read(abs_path)?;
         let hash = content_hash(&bytes);
         let unchanged = self
@@ -223,14 +229,13 @@ impl FileHistory {
             .and_then(|state| state.get(&stored).and_then(|tracked| tracked.hash.clone()))
             .is_some_and(|recorded| recorded == hash);
         if unchanged {
-            // Same content as the recorded observation: refresh the
-            // fingerprint (mtime moved) without a second blob.
+            // Same content as the recorded observation: no second blob.
             return self
-                .track(&stored, size, mtime, Some(hash), Some(mode))
+                .track(&stored, Some(hash), Some(mode))
                 .map(|()| BackupOutcome::Unchanged);
         }
         self.fs.write_blob(&self.root, &hash, &bytes)?;
-        self.track(&stored, size, mtime, Some(hash), Some(mode))
+        self.track(&stored, Some(hash), Some(mode))
             .map(|()| BackupOutcome::Recorded)
     }
 
@@ -243,6 +248,9 @@ impl FileHistory {
     /// time the mapping is returned — the picker's restore depends on it.
     #[must_use]
     pub fn snapshot_files(&self) -> Vec<FileCheckpointEntry> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
         let stored_keys: Vec<String> = self
             .state
             .lock()
@@ -274,22 +282,25 @@ impl FileHistory {
         entries
     }
 
-    /// Builds the session event for a snapshot (`source` is the
-    /// `FILE_CHECKPOINT_SOURCE_*` single source). The host appends this
+    /// Builds the session event for a snapshot (the source is the
+    /// [`FileCheckpointSource`] constructor vocabulary — a host face cannot
+    /// mint a string the projection would misread). The host appends this
     /// through `SessionStore::append_batch` — the single-event `append`
     /// path skips the version downgrade discipline (192 lesson), and this
     /// kind is v15 vocabulary.
     #[must_use]
-    pub fn snapshot_event(&self, turn_id: &str, ts: DateTime<Utc>, source: &'static str) -> Event {
-        debug_assert!(
-            source == FILE_CHECKPOINT_SOURCE_TURN || source == FILE_CHECKPOINT_SOURCE_RESTORE
-        );
+    pub fn snapshot_event(
+        &self,
+        turn_id: &str,
+        ts: DateTime<Utc>,
+        source: FileCheckpointSource,
+    ) -> Event {
         Event {
             seq: 0,
             ts,
             turn_id: turn_id.to_owned(),
             kind: EventKind::FileCheckpoint {
-                source: source.to_owned(),
+                source: source.as_str().to_owned(),
                 files: self.snapshot_files(),
             },
             origin: None,
@@ -297,20 +308,22 @@ impl FileHistory {
     }
 
     /// Rebuilds tracked state from a session event stream (resume / fork
-    /// seed): every `FileCheckpoint` line's entries fold in append order,
-    /// last writer wins per path. Fingerprint values from the wire are
-    /// epoch sentinels — they disable the mtime shortcut until the next
-    /// observation, never a wrong one (the shortcut requires a
-    /// strictly-earlier mtime and no clock reads before the epoch).
+    /// seed): the state REPLACES whatever a previously active session left
+    /// (tracking is session-scoped — a resume swap must not inherit the old
+    /// session's paths), then every `FileCheckpoint` line's entries fold in
+    /// append order, last writer wins per path. A stream entry knows only
+    /// what the wire records (hash + mode); the next disk observation
+    /// completes it.
     pub fn adopt_stream(&self, events: &[Event]) {
+        if let Ok(mut state) = self.state.lock() {
+            state.clear();
+        }
         for event in events {
             let EventKind::FileCheckpoint { files, .. } = &event.kind else {
                 continue;
             };
             for entry in files {
                 let tracked = Tracked {
-                    size: 0,
-                    mtime: SystemTime::UNIX_EPOCH,
                     hash: entry.hash.clone(),
                     mode: entry.mode,
                 };
@@ -324,9 +337,10 @@ impl FileHistory {
     /// The target entries for a rewind to the checkpoint at `target_seq`,
     /// plus the witnessed-birth set (paths any LATER snapshot saw exist)
     /// — the exact pair [`FileHistory::restore`] consumes. `facts` is the
-    /// session's checkpoint projection in append order (seq + entries);
-    /// the checkpoint at `target_seq` itself contributes only its own
-    /// entries. The witnessed-birth rule's SINGLE SOURCE — the event and
+    /// session's checkpoint projection in any order: selection is by seq
+    /// equality (`target_seq`, whose own entries are the restore targets)
+    /// and seq order (later seqs feed the witnessed set), never by
+    /// position. The witnessed-birth rule's SINGLE SOURCE — the event and
     /// projection faces both funnel through here.
     #[must_use]
     pub fn rewind_plan_from_facts<'a, I>(
@@ -372,30 +386,10 @@ impl FileHistory {
 
     // -- internals --------------------------------------------------------
 
-    /// Snapshots one existing, trackable path: the fingerprint shortcut
-    /// first, then the content compare / blob write.
+    /// Snapshots one existing, trackable path: read, hash, and (when the
+    /// content is new) land the blob.
     fn snapshot_existing(&self, stored: &str, abs: &Path, stat: &FileStat) -> FileCheckpointEntry {
-        let size = stat.size;
-        let mtime = stat.mtime;
         let mode = stat.mode;
-        let previous = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.get(stored).cloned());
-        if let Some(previous) = previous
-            && previous.hash.is_some()
-            && previous.size == size
-            && mtime < previous.mtime
-        {
-            let hash = previous.hash.clone().unwrap_or_default();
-            let _unused = self.track(stored, size, mtime, previous.hash, Some(mode));
-            return FileCheckpointEntry {
-                path: stored.to_owned(),
-                hash: Some(hash),
-                mode: Some(mode),
-            };
-        }
         let Ok(bytes) = self.fs.read(abs) else {
             return self.previous_entry(stored);
         };
@@ -406,7 +400,7 @@ impl FileHistory {
         if !self.fs.blob_exists(&self.root, &hash) {
             let _unused = self.fs.write_blob(&self.root, &hash, &bytes);
         }
-        let _unused = self.track(stored, size, mtime, Some(hash.clone()), Some(mode));
+        let _unused = self.track(stored, Some(hash.clone()), Some(mode));
         FileCheckpointEntry {
             path: stored.to_owned(),
             hash: Some(hash),
@@ -436,25 +430,10 @@ impl FileHistory {
         }
     }
 
-    fn track(
-        &self,
-        stored: &str,
-        size: u64,
-        mtime: SystemTime,
-        hash: Option<String>,
-        mode: Option<u32>,
-    ) -> io::Result<()> {
+    fn track(&self, stored: &str, hash: Option<String>, mode: Option<u32>) -> io::Result<()> {
         match self.state.lock() {
             Ok(mut state) => {
-                state.insert(
-                    stored.to_owned(),
-                    Tracked {
-                        size,
-                        mtime,
-                        hash,
-                        mode,
-                    },
-                );
+                state.insert(stored.to_owned(), Tracked { hash, mode });
                 Ok(())
             }
             Err(poisoned) => Err(io::Error::other(poisoned.to_string())),
@@ -462,6 +441,46 @@ impl FileHistory {
     }
 
     fn track_absent(&self, stored: &str) -> io::Result<()> {
-        self.track(stored, 0, SystemTime::UNIX_EPOCH, None, None)
+        self.track(stored, None, None)
     }
+}
+
+/// The turn's file checkpoint event (contract 193), keyed to the prompt it
+/// guards: `None` when checkpointing is off or the engine stands down (a
+/// pre-checkpoint session). Hosts capture this BEFORE the turn's tools run —
+/// the snapshot is the pre-turn disk state a later rewind restores to; a
+/// host that persists at turn end (serve) must therefore capture the event
+/// early and prepend it to the persist batch.
+#[must_use]
+pub fn turn_checkpoint_event(
+    file_history: Option<&Arc<FileHistory>>,
+    prompt_event: &Event,
+) -> Option<Event> {
+    let engine = file_history?;
+    if !engine.is_enabled() {
+        return None;
+    }
+    Some(engine.snapshot_event(
+        &prompt_event.turn_id,
+        prompt_event.ts,
+        FileCheckpointSource::Turn,
+    ))
+}
+
+/// The persistence prefix every session-writing host shares (contract 193
+/// review, single source): the turn's file checkpoint when active, then the
+/// prompt itself — checkpoint first, so the rewind target precedes the
+/// conversation it guards. The batch must go through
+/// `SessionStore::append_batch`, the one path that applies the version
+/// downgrade discipline (a single-event `append` would write the v15 kind
+/// into a pre-v15 header file).
+#[must_use]
+pub fn checkpoint_prompt_batch(
+    file_history: Option<&Arc<FileHistory>>,
+    prompt_event: &Event,
+) -> Vec<Event> {
+    let mut batch = Vec::with_capacity(2);
+    batch.extend(turn_checkpoint_event(file_history, prompt_event));
+    batch.push(prompt_event.clone());
+    batch
 }

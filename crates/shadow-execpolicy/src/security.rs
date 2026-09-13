@@ -46,6 +46,13 @@ pub enum SecurityKey {
     /// real Bearer credential at an attacker's server — credential
     /// exfiltration is the same threat as a stolen credential key.
     WebSearchCredential,
+    /// The file-checkpoint recoverability switch `features.checkpointing`
+    /// (contract 193): the operator's write-before-edit safety net and the
+    /// rewind coverage. A project-layer `shadow.toml` must not be able to
+    /// stand the net down silently — an operator coding against a hostile
+    /// checkout would lose every backup without any signal — so only
+    /// global/env/trusted-local layers may set it.
+    Checkpointing,
 }
 
 /// Policy over security-sensitive keys.
@@ -68,6 +75,11 @@ impl SecurityKeyPolicy {
         }
         if k == "tools.bash.command_prefix" {
             return Some(SecurityKey::BashCommandPrefix);
+        }
+        // The checkpoint recoverability switch (contract 193): a project
+        // layer can never stand the write-before-edit safety net down.
+        if k == "features.checkpointing" {
+            return Some(SecurityKey::Checkpointing);
         }
         // The hooks executable-shell family (contract 163, 163 review fix):
         // `hooks.<event>.command` AND `hooks.<event>.prompt` — both compile
@@ -160,6 +172,15 @@ mod tests {
         // The runtime auto-approve switch is a security key: a project can
         // never set `permissions.mode` (contract 042).
         assert!(!SecurityKeyPolicy::project_can_override("permissions.mode"));
+        // The checkpoint recoverability switch is a security key: a project
+        // can never stand the write-before-edit safety net down (contract
+        // 193).
+        assert!(!SecurityKeyPolicy::project_can_override(
+            "features.checkpointing"
+        ));
+        assert!(SecurityKeyPolicy::is_security_sensitive(
+            "features.checkpointing"
+        ));
         // Non-security keys remain project-overridable.
         assert!(SecurityKeyPolicy::project_can_override("model.catalog_url"));
     }

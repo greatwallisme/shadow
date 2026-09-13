@@ -55,6 +55,20 @@ fn test_shipped_changelog_registered() {
             .any(|s| s.change.surface == shadow_contract::Surface::Session),
         "the shipped session migration must be registered"
     );
+    // Contract 193: the config surface registers its first post-freeze
+    // change — the additive `[features]` section with the
+    // `features.checkpointing` switch (config v1→v2).
+    assert_eq!(
+        log.latest_version(shadow_contract::Surface::Config),
+        2,
+        "the config schema change is version-registered, never silent"
+    );
+    assert!(
+        log.steps().iter().any(|s| {
+            s.change.surface == shadow_contract::Surface::Config && s.change.version == 2
+        }),
+        "the shipped config registration must be present"
+    );
 }
 
 #[test]

@@ -393,6 +393,16 @@ impl ServeDriver for ServeHarness {
             let session_id = self.session_id.clone();
             let (tx, rx) = mpsc::channel::<Event>(64);
             let prompt_for_persist = prompt_event.clone();
+            // Contract 193 review: capture the turn's file checkpoint NOW —
+            // the snapshot is the PRE-turn disk state, while persistence
+            // happens at turn end when the disk has already moved. The
+            // single-source helper builds it from the same engine the run /
+            // interactive faces use, so serve sessions carry checkpoint
+            // lines (the backup blobs never turn into unindexed orphans).
+            let checkpoint_for_persist = shadow_core::filehistory::turn_checkpoint_event(
+                guard.agent_ref().tool_context().file_history.as_ref(),
+                &prompt_event,
+            );
             // Take the lease out of the passthrough: it moves into the turn
             // task below and keeps the slot held for turn + persistence.
             let owned_lease = lease
@@ -465,7 +475,10 @@ impl ServeDriver for ServeHarness {
                         // Authoritative persistence: the turn's own batch,
                         // prompt included — never the forwarding side (a
                         // lagged stream must not shorten the session file).
-                        let mut batch = Vec::with_capacity(events.len() + 1);
+                        // The turn checkpoint (captured pre-turn) heads the
+                        // batch, same shape as run / interactive.
+                        let mut batch = Vec::with_capacity(events.len() + 2);
+                        batch.extend(checkpoint_for_persist);
                         batch.push(prompt_for_persist);
                         batch.extend(events);
                         persist_logged(&store, &session_id, &batch, false);
@@ -490,7 +503,8 @@ impl ServeDriver for ServeHarness {
                         // retained terminal batch so a resume never replays
                         // a dangling unanswered prompt (contract 048).
                         let terminal = harness.lock().await.last_events().to_vec();
-                        let mut batch = Vec::with_capacity(terminal.len() + 1);
+                        let mut batch = Vec::with_capacity(terminal.len() + 2);
+                        batch.extend(checkpoint_for_persist);
                         batch.push(prompt_for_persist);
                         batch.extend(terminal);
                         persist_logged(&store, &session_id, &batch, true);

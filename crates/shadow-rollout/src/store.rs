@@ -642,6 +642,52 @@ impl SessionStore {
         Ok((header, events, migrated.applied, raw_version as u32))
     }
 
+    /// The session's checkpoint facts (contract 193): the projection face
+    /// the rewind picker consumes, in append order. The projection walks
+    /// the SAME fork parent chain [`Self::resume`] walks — a fork-derived
+    /// child lists the checkpoints it inherited — and resolves, per
+    /// checkpoint, the prompt text of the turn that followed it (one
+    /// reverse pass over the spliced stream; the prompt clones once per
+    /// checkpoint, never once per scanned event).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same session-read errors as [`Self::resume`]: unknown,
+    /// corrupt, too-new, cycle-bound or too-deep sessions.
+    pub fn checkpoint_facts(&self, session_id: &str) -> Result<Vec<CheckpointFact>, SessionError> {
+        let loaded = self.resume(session_id)?;
+        let events = &loaded.events;
+        let mut facts: Vec<CheckpointFact> = Vec::new();
+        // The reverse pass tracks only the INDEX of the nearest following
+        // `UserPrompt`; each checkpoint clones its prompt text once, at
+        // projection time.
+        let mut next_prompt: Option<usize> = None;
+        for (index, event) in events.iter().enumerate().rev() {
+            match &event.kind {
+                shadow_protocol::EventKind::UserPrompt { .. } => next_prompt = Some(index),
+                shadow_protocol::EventKind::FileCheckpoint { source, files } => {
+                    let following_prompt =
+                        next_prompt.and_then(|prompt_index| match &events[prompt_index].kind {
+                            shadow_protocol::EventKind::UserPrompt { text, .. } => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        });
+                    facts.push(CheckpointFact {
+                        seq: event.seq,
+                        ts: event.ts,
+                        source: source.clone(),
+                        files: files.clone(),
+                        following_prompt,
+                    });
+                }
+                _ => {}
+            }
+        }
+        facts.reverse();
+        Ok(facts)
+    }
+
     /// Loads a session for resume, walking the fork parent chain to rebuild the
     /// inherited prefix.
     ///
@@ -654,41 +700,6 @@ impl SessionStore {
     ///
     /// Returns an error for unknown, corrupt, too-new, cycle-bound or
     /// too-deep sessions.
-    /// The session's checkpoint facts (contract 193): the projection face
-    /// the rewind picker consumes. Same single-read discipline as
-    /// [`Self::resume`] — one pass over the file, no migration — but
-    /// bounded to the checkpoint projection, so the picker never
-    /// materializes the conversation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the session read errors verbatim.
-    pub fn checkpoint_facts(&self, session_id: &str) -> Result<Vec<CheckpointFact>, SessionError> {
-        let (_header, events, _migrated, _raw) = self.read_session(session_id)?;
-        let mut facts: Vec<CheckpointFact> = Vec::new();
-        for (index, event) in events.iter().enumerate() {
-            let shadow_protocol::EventKind::FileCheckpoint { source, files } = &event.kind else {
-                continue;
-            };
-            let following_prompt =
-                events
-                    .iter()
-                    .skip(index + 1)
-                    .find_map(|later| match &later.kind {
-                        shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.clone()),
-                        _ => None,
-                    });
-            facts.push(CheckpointFact {
-                seq: event.seq,
-                ts: event.ts,
-                source: source.clone(),
-                files: files.clone(),
-                following_prompt,
-            });
-        }
-        Ok(facts)
-    }
-
     pub fn resume(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
         let mut events: Vec<Event> = Vec::new();
         let mut header = None;
@@ -1653,6 +1664,80 @@ mod tests {
         assert_eq!(loaded.events[0].seq, 1);
         assert_eq!(loaded.events[2].seq, 3);
         assert_eq!(loaded.header.parent_id.as_deref(), Some(parent.as_str()));
+    }
+
+    fn checkpoint_line(seq: u64, path: &str) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::FileCheckpoint {
+                source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                files: vec![shadow_protocol::FileCheckpointEntry {
+                    path: path.to_owned(),
+                    hash: Some("aa".to_owned()),
+                    mode: Some(0o644),
+                }],
+            },
+            origin: None,
+        }
+    }
+
+    fn prompt_line(seq: u64, text: &str) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_facts_walks_fork_parent_chain() {
+        // Contract 193 review fix: the projection walks the same parent
+        // chain resume walks — a fork child lists the checkpoints it
+        // inherited from the parent prefix, in append order, each with the
+        // nearest prompt that follows it in the SPLICED stream.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("deepseek-v4-flash").expect("creates parent");
+        store
+            .append(&parent, &checkpoint_line(1, "a.rs"))
+            .expect("checkpoint appends");
+        store
+            .append(&parent, &prompt_line(2, "parent work"))
+            .expect("prompt appends");
+        let child = store
+            .fork(&parent, "deepseek-v4-flash", Some(2))
+            .expect("forks");
+        store
+            .append(&child, &checkpoint_line(3, "b.rs"))
+            .expect("checkpoint appends");
+        store
+            .append(&child, &prompt_line(4, "child work"))
+            .expect("prompt appends");
+
+        let facts = store.checkpoint_facts(&child).expect("facts");
+        assert_eq!(facts.len(), 2, "the inherited + the own checkpoint");
+        assert_eq!(facts[0].seq, 1, "append order: parent checkpoint first");
+        assert_eq!(facts[0].files[0].path, "a.rs");
+        assert_eq!(
+            facts[0].following_prompt.as_deref(),
+            Some("parent work"),
+            "the nearest later prompt in the spliced stream"
+        );
+        assert_eq!(facts[1].seq, 3);
+        assert_eq!(facts[1].files[0].path, "b.rs");
+        assert_eq!(facts[1].following_prompt.as_deref(), Some("child work"));
+
+        // The parent's own projection is unchanged by the child's existence.
+        let parent_facts = store.checkpoint_facts(&parent).expect("facts");
+        assert_eq!(parent_facts.len(), 1);
+        assert_eq!(parent_facts[0].seq, 1);
     }
 
     #[test]

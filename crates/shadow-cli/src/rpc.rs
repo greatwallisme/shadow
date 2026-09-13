@@ -262,7 +262,11 @@ pub async fn run(no_approve: bool, debug: bool) -> ExitCode {
         web_search,
         accepts_images,
     )
-    .with_question(Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>);
+    .with_question(Arc::clone(&question_gate) as Arc<dyn shadow_core::tools::QuestionGate>)
+    // Contract 193 review: rpc never persists a session file, so no
+    // checkpoint line could ever index the backup blobs — the engine
+    // stands down for this face instead of leaking unindexed blobs.
+    .without_file_history();
     // Contract-156 registration rides the resolved context (same order as
     // `run` / interactive): web_search enters the table only with a resolved
     // provider credential.

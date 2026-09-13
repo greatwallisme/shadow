@@ -167,13 +167,10 @@ fn test_subagent_context_carries_ssh() {
     .with_ssh(endpoint);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    // The default child mode is "ask" (headless deny); the checkpoint
-    // behavior is mode-independent, so the test runs the permissive
-    // editorial mode a real delegation would use for file edits.
-    let spec = SubagentSpec {
-        permission_mode: "bypassPermissions".to_owned(),
-        ..SubagentSpec::new("general-purpose")
-    };
+    // The DEFAULT spec (child gate "ask"): the inheritance under test is
+    // mode-independent, so the default mode keeps pinning the original
+    // guarantee — capability inheritance survives the ask gate.
+    let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
         child.ssh,
@@ -206,13 +203,10 @@ fn test_subagent_context_carries_bash_command_prefix() {
     .with_bash_command_prefix("export TEAM_ENV=1".to_owned());
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    // The default child mode is "ask" (headless deny); the checkpoint
-    // behavior is mode-independent, so the test runs the permissive
-    // editorial mode a real delegation would use for file edits.
-    let spec = SubagentSpec {
-        permission_mode: "bypassPermissions".to_owned(),
-        ..SubagentSpec::new("general-purpose")
-    };
+    // The DEFAULT spec (child gate "ask"): the inheritance under test is
+    // mode-independent, so the default mode keeps pinning the original
+    // guarantee — capability inheritance survives the ask gate.
+    let spec = SubagentSpec::new("general-purpose");
     let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
         child.bash_command_prefix.as_deref(),

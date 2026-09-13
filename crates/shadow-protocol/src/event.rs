@@ -116,9 +116,29 @@ pub const FILE_CHECKPOINT_SOURCE_TURN: &str = "turn";
 /// in the rewind picker annotated as restore-prior-state records.
 pub const FILE_CHECKPOINT_SOURCE_RESTORE: &str = "restore";
 
-/// Every `FileCheckpoint` source, declaration order (contract 193).
-pub const FILE_CHECKPOINT_SOURCES: [&str; 2] =
-    [FILE_CHECKPOINT_SOURCE_TURN, FILE_CHECKPOINT_SOURCE_RESTORE];
+/// The single-source constructor vocabulary for the `FileCheckpoint.source`
+/// wire field (contract 193 review): snapshot builders take this enum, so a
+/// host face cannot mint a source string the rewind projection would
+/// misread. The wire keeps the two string values — this is a
+/// constructor-side type, not a wire change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCheckpointSource {
+    /// The per-turn snapshot appended before each turn's `UserPrompt` line.
+    Turn,
+    /// The pre-restore safety snapshot appended before any file restore.
+    Restore,
+}
+
+impl FileCheckpointSource {
+    /// The wire value this source serializes to.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => FILE_CHECKPOINT_SOURCE_TURN,
+            Self::Restore => FILE_CHECKPOINT_SOURCE_RESTORE,
+        }
+    }
+}
 
 /// One tracked path's state at a checkpoint (contract 193). `path` is
 /// stored cwd-relative with forward slashes; a path outside the workspace

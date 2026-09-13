@@ -1993,9 +1993,10 @@ const FEATURE_KEYS: [&str; 1] = ["checkpointing"];
 /// Resolves the single `[features] checkpointing` switch (contract 193).
 /// Absent section or key means enabled (the default). Boolean-STRING
 /// values are accepted through the crate-wide `parse_bool` convention.
-/// The key is deliberately NOT security-classified: it only widens or
-/// narrows the harness's own recoverability net, so every trusted layer
-/// may set it, and the 6-layer merge order is untouched.
+/// The key IS security-classified (`SecurityKey::Checkpointing`,
+/// contract 193 review): a project layer can never stand the
+/// write-before-edit safety net down — only global/env/trusted-local
+/// layers may set it. The 6-layer merge order is untouched.
 ///
 /// # Errors
 ///
@@ -2591,6 +2592,47 @@ mod tests {
             violations
                 .iter()
                 .any(|v| v.layer == Layer::Project && v.key == "provider.deepseek.api_key")
+        );
+    }
+
+    #[test]
+    fn test_project_cannot_disable_checkpointing() {
+        // Contract 193: the checkpoint recoverability switch is a security
+        // key — the project layer's stand-down is stripped (the operator's
+        // write-before-edit net cannot be silenced by a hostile checkout),
+        // the global layer's value survives, and the violation names the
+        // stripped key.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[features]\ncheckpointing = false\n");
+        let global = toml::from_str("[features]\ncheckpointing = false\n").expect("parses global");
+        let config = loader_with(BTreeMap::new())
+            .with_global(global)
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert!(
+            !super::checkpointing_from_config(Some(&config)).expect("resolves"),
+            "the global stand-down survives"
+        );
+        let violations = config.violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.layer == Layer::Project && v.key == "features.checkpointing"),
+            "the violation names the stripped key: {violations:?}"
+        );
+
+        // Without a global value, the stripped project key leaves the
+        // enabled default standing — never a silent project-layer off.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[features]\ncheckpointing = false\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .load()
+            .expect("loads merged config");
+        assert!(
+            super::checkpointing_from_config(Some(&config)).expect("resolves"),
+            "the stripped project stand-down never disables checkpointing"
         );
     }
 
@@ -4332,27 +4374,44 @@ mod tests {
     #[test]
     fn test_checkpointing_from_config_defaults_true_and_validates() {
         // Contract 193: the `[features] checkpointing` read defaults to
-        // enabled when the section is absent; `false` disables; an unknown
-        // key or a non-boolean value is a classified startup error naming
-        // the key and the catalogue.
+        // enabled when the section is absent; `false` disables (from a
+        // TRUSTED layer — the key is security-classified, so an untrusted
+        // repo's stand-down is stripped); an unknown key or a non-boolean
+        // value is a classified startup error naming the key and the
+        // catalogue.
         let config = loader_with(BTreeMap::new()).load().expect("loads");
         assert!(super::checkpointing_from_config(Some(&config)).expect("resolves"));
         assert!(super::checkpointing_from_config(None).expect("resolves"));
 
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[features]\ncheckpointing = false\n").expect("toml"))
+            .with_project_trust(true)
             .load()
             .expect("loads");
         assert!(!super::checkpointing_from_config(Some(&config)).expect("resolves"));
 
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[features]\ncheckpointing = \"no\"\n").expect("toml"))
+            .with_project_trust(true)
             .load()
             .expect("loads");
         assert!(!super::checkpointing_from_config(Some(&config)).expect("string boolean parses"));
 
+        // The untrusted-local defense (contract 193 review): the project is
+        // not trusted, so its local layer's stand-down is stripped and the
+        // enabled default keeps standing.
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[features]\ncheckpointing = false\n").expect("toml"))
+            .load()
+            .expect("loads");
+        assert!(
+            super::checkpointing_from_config(Some(&config)).expect("resolves"),
+            "an untrusted local layer cannot stand the safety net down"
+        );
+
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[features]\nnosuchkey = true\n").expect("toml"))
+            .with_project_trust(true)
             .load()
             .expect("loads");
         let error = super::checkpointing_from_config(Some(&config)).expect_err("unknown key fails");
@@ -4363,6 +4422,7 @@ mod tests {
 
         let config = loader_with(BTreeMap::new())
             .with_local(toml::from_str("[features]\ncheckpointing = 3\n").expect("toml"))
+            .with_project_trust(true)
             .load()
             .expect("loads");
         let error = super::checkpointing_from_config(Some(&config)).expect_err("non-boolean fails");

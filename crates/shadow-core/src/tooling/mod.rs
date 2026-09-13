@@ -1231,7 +1231,7 @@ fn tracked_write(
                     name: "filehistory.backup.done",
                     target = %path.display(),
                     outcome = ?outcome,
-                    "checkpoint backup {{outcome}} for {{target}}"
+                    "checkpoint backup recorded"
                 );
             }
             Err(error) => {
@@ -1239,7 +1239,7 @@ fn tracked_write(
                     name: "filehistory.backup.failed",
                     target = %path.display(),
                     error_message = %error,
-                    "checkpoint backup failed (fail-open): {{error_message}} for {{target}}"
+                    "checkpoint backup failed (fail-open)"
                 );
             }
         }
