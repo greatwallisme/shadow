@@ -1324,6 +1324,189 @@ pub fn resume_picker_key(event: &crossterm::event::Event) -> Option<ResumePicker
     }
 }
 
+/// One row of the `/rewind` picker (contract 193): the host-computed
+/// display pair for one checkpoint. The TUI renders the strings verbatim —
+/// the host owns every word (prompt-first-line resolution, relative time,
+/// the restore annotation and the file-change marker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindPickerRow {
+    /// The checkpoint's session seq — the host reads it back on Enter (the
+    /// TUI never parses its own strings).
+    pub seq: u64,
+    /// The title line: the turn's prompt first line, or the restore-
+    /// annotation line for a `source: "restore"` snapshot.
+    pub title_line: String,
+    /// The metadata line: relative time · file marker · source tag
+    /// (dim-rendered).
+    pub meta_line: String,
+}
+
+/// The `/rewind` picker view state (contract 193): the filtered row list
+/// (the HOST applies the filter and writes `rows`), the filter text, the
+/// cursor. Pure data + pure navigation; no decision lives here — the same
+/// discipline as the `/resume` picker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewindPickerPanel {
+    /// The visible rows AFTER the host's filter pass.
+    pub rows: Vec<RewindPickerRow>,
+    /// The filter text (rendered in the search line; typed characters are
+    /// mirrored here by the host).
+    pub filter: String,
+    /// The cursor's row index over `rows`.
+    pub selected: usize,
+}
+
+impl RewindPickerPanel {
+    /// Moves the cursor up one row, wrapping to the end. Empty lists clamp
+    /// to zero — Enter on an empty picker is the host's no-op, never a
+    /// panic here.
+    pub fn move_up(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + self.rows.len() - 1) % self.rows.len();
+        }
+    }
+
+    /// Moves the cursor down one row, wrapping to the start.
+    pub fn move_down(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + 1) % self.rows.len();
+        }
+    }
+
+    /// Re-anchors the cursor after the host rewrote `rows` for a new
+    /// filter: keep the index when it still points at a row, else clamp to
+    /// the last row (an empty list clamps to zero).
+    pub fn clamp_selection(&mut self) {
+        if self.selected >= self.rows.len() {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    /// The selected checkpoint seq, when a row exists.
+    #[must_use]
+    pub fn selected_seq(&self) -> Option<u64> {
+        self.rows.get(self.selected).map(|row| row.seq)
+    }
+}
+
+/// The inline three-choice view (contract 193) over one selected
+/// checkpoint: which half(s) to rewind. The host computes the option
+/// labels (a checkpoint with empty `files` only offers the conversation
+/// arm); the panel navigates. Enter confirms, Esc pops back to the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindChoicePanel {
+    /// The target checkpoint's session seq.
+    pub seq: u64,
+    /// The host-computed option labels, in display order.
+    pub options: Vec<String>,
+    /// The cursor's option index.
+    pub selected: usize,
+}
+
+impl RewindChoicePanel {
+    /// Moves the cursor up one option, wrapping to the end.
+    pub fn move_up(&mut self) {
+        if !self.options.is_empty() {
+            self.selected = (self.selected + self.options.len() - 1) % self.options.len();
+        }
+    }
+
+    /// Moves the cursor down one option, wrapping to the start.
+    pub fn move_down(&mut self) {
+        if !self.options.is_empty() {
+            self.selected = (self.selected + 1) % self.options.len();
+        }
+    }
+
+    /// The selected option label, when an option exists.
+    #[must_use]
+    pub fn selected_option(&self) -> Option<&str> {
+        self.options.get(self.selected).map(String::as_str)
+    }
+}
+
+/// The `/rewind` picker's key classification (contract 193): presses only.
+/// Type-to-filter uses the plain printable characters; Enter opens the
+/// three-choice view, Esc/Ctrl-C closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindPickerKey {
+    /// Move the cursor up (wrapping).
+    Up,
+    /// Move the cursor down (wrapping).
+    Down,
+    /// Open the three-choice view for the selected checkpoint (Enter).
+    Confirm,
+    /// Close the picker (Esc or Ctrl-C).
+    Close,
+    /// A printable character joined the filter (Ctrl/Meta chords excluded).
+    FilterPush(char),
+    /// Backspace removed one filter character.
+    FilterPop,
+}
+
+/// Classifies one terminal event against the rewind picker keys (contract
+/// 193): presses only — releases never navigate.
+#[must_use]
+pub fn rewind_picker_key(event: &crossterm::event::Event) -> Option<RewindPickerKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Up => Some(RewindPickerKey::Up),
+        KeyCode::Down => Some(RewindPickerKey::Down),
+        KeyCode::Enter => Some(RewindPickerKey::Confirm),
+        KeyCode::Esc => Some(RewindPickerKey::Close),
+        KeyCode::Backspace => Some(RewindPickerKey::FilterPop),
+        KeyCode::Char('c') if ctrl => Some(RewindPickerKey::Close),
+        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::META) => {
+            Some(RewindPickerKey::FilterPush(c))
+        }
+        _ => None,
+    }
+}
+
+/// The three-choice view's keys (contract 193): Up/Down navigate, Enter
+/// confirms, Esc pops back to the picker list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindChoiceKey {
+    /// Move the cursor up (wrapping).
+    Up,
+    /// Move the cursor down (wrapping).
+    Down,
+    /// Execute the selected rewind (Enter).
+    Confirm,
+    /// Pop back to the picker list (Esc or Ctrl-C).
+    Back,
+}
+
+/// Classifies one terminal event against the three-choice keys (contract
+/// 193): presses only.
+#[must_use]
+pub fn rewind_choice_key(event: &crossterm::event::Event) -> Option<RewindChoiceKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(RewindChoiceKey::Up),
+        KeyCode::Down => Some(RewindChoiceKey::Down),
+        KeyCode::Enter => Some(RewindChoiceKey::Confirm),
+        KeyCode::Esc => Some(RewindChoiceKey::Back),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(RewindChoiceKey::Back)
+        }
+        _ => None,
+    }
+}
+
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
 /// at the CLI injection boundary. `Default` is a display-only tier: it means
@@ -1409,6 +1592,17 @@ pub struct Model {
     /// every action; the panel is display + navigation state under the
     /// same modal discipline (the editor suspends while it is open).
     pub resume_picker: Option<ResumePickerPanel>,
+    /// The open `/rewind` picker (contract 193): a full-screen checkpoint
+    /// chooser — the host loads the session's checkpoints, applies the
+    /// filter and resolves the three-choice restore; the panel is display
+    /// + navigation state under the same modal discipline.
+    pub rewind_picker: Option<RewindPickerPanel>,
+    /// The inline three-choice view (contract 193) over the selected
+    /// checkpoint: which half(s) to rewind (code / conversation / both —
+    /// the host computes the option list, empty-file checkpoints only
+    /// offer the conversation arm). Drawn ON TOP of the picker; Esc pops
+    /// back to the list.
+    pub rewind_choice: Option<RewindChoicePanel>,
     /// The open AskUserQuestion dialog (contract 189): a full-screen MODE
     /// REPLACEMENT while a question parks on the question gate — the editor
     /// suspends for its lifetime (one modal, one focus, the 169 discipline)
@@ -1901,6 +2095,8 @@ impl Model {
             mcp_panel: None,
             status_panel: None,
             resume_picker: None,
+            rewind_picker: None,
+            rewind_choice: None,
             question: None,
             turn_count: 0,
             dreaming: false,
@@ -2220,10 +2416,15 @@ impl Model {
             // list-face data — the picker reads titles through the store,
             // the close record feeds the startup unclean-exit check — never
             // timeline content a replay should render.
+            //
+            // Contract 193 rides the same group: a file checkpoint is
+            // recoverability bookkeeping — the rewind picker reads the
+            // mapping through the store, the timeline never renders it.
             EventKind::PermissionGranted { .. }
             | EventKind::TodoReminderInjected { .. }
             | EventKind::SessionTitleSet { .. }
-            | EventKind::SessionClosed { .. } => {
+            | EventKind::SessionClosed { .. }
+            | EventKind::FileCheckpoint { .. } => {
                 // Harness/audit surfaces with no render-side fold.
             }
             EventKind::PermissionDenied {
@@ -3426,6 +3627,8 @@ impl Renderer {
             || model.mcp_panel.is_some()
             || model.status_panel.is_some()
             || model.resume_picker.is_some()
+            || model.rewind_picker.is_some()
+            || model.rewind_choice.is_some()
             || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
@@ -3471,6 +3674,15 @@ impl Renderer {
         }
         if let Some(picker) = &model.resume_picker {
             self.draw_resume_picker_overlay(frame, picker, area);
+        }
+        if let Some(picker) = &model.rewind_picker {
+            self.draw_rewind_picker_overlay(frame, picker, area);
+        }
+        // The three-choice view stacks ON TOP of the picker (contract
+        // 193): Esc pops back to the list, so the list stays visible
+        // underneath — the draw order is the visual stacking order.
+        if let Some(choice) = &model.rewind_choice {
+            self.draw_rewind_choice_overlay(frame, choice, area);
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
@@ -3683,6 +3895,123 @@ impl Renderer {
             "enter resume · ctrl+v preview · ctrl+r rename · ctrl+f fork · type to filter · esc close",
             Some(self.palette.dim),
         )));
+        let paragraph = Paragraph::new(rows);
+        frame.render_widget(paragraph, inner);
+    }
+
+    /// The `/rewind` picker (contract 193): the `/resume` picker's
+    /// full-screen shape pointed at checkpoints — search line, one
+    /// two-line entry per visible row (title + dim metadata), the key
+    /// footer. Every string is host-computed (`RewindPickerRow`); this
+    /// pass only lays them out and marks the cursor.
+    fn draw_rewind_picker_overlay(
+        &self,
+        frame: &mut Frame,
+        picker: &RewindPickerPanel,
+        area: Rect,
+    ) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" Rewind to checkpoint ", Some(self.palette.accent)));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+        let mut rows: Vec<Line> = Vec::new();
+        let filter_label = if picker.filter.is_empty() {
+            "type to filter".to_owned()
+        } else {
+            format!("filter: {}", picker.filter)
+        };
+        rows.push(Line::from(self.span(filter_label, Some(self.palette.dim))));
+        if picker.rows.is_empty() {
+            rows.push(Line::from(self.span(
+                "no checkpoints in this session yet".to_owned(),
+                Some(self.palette.dim),
+            )));
+        } else {
+            for (index, row) in picker.rows.iter().enumerate() {
+                let is_selected = index == picker.selected;
+                let marker = if is_selected { "→ " } else { "  " };
+                let mut spans = vec![
+                    self.span(
+                        format!("{marker}{}", row.title_line),
+                        is_selected.then_some(self.palette.accent),
+                    ),
+                    self.span(format!("  {}", row.meta_line), Some(self.palette.dim)),
+                ];
+                if is_selected {
+                    let style = Style::new().bg(self.palette.user_bg);
+                    for span in &mut spans {
+                        span.style = span.style.patch(style);
+                    }
+                }
+                rows.push(Line::from(spans));
+            }
+        }
+        rows.push(Line::from(self.span(
+            "enter choose · type to filter · esc close",
+            Some(self.palette.dim),
+        )));
+        let paragraph = Paragraph::new(rows);
+        frame.render_widget(paragraph, inner);
+    }
+
+    /// The inline three-choice view (contract 193): a centered dialog over
+    /// the picker list — the target checkpoint's title, one `→`-marked
+    /// option row per host-computed choice, the key footer.
+    fn draw_rewind_choice_overlay(
+        &self,
+        frame: &mut Frame,
+        choice: &RewindChoicePanel,
+        area: Rect,
+    ) {
+        // A centered pane roughly half the frame: tall enough for the
+        // option rows plus the two chrome lines, never wider than needed.
+        let width = area.width.clamp(20, 64);
+        let height = area
+            .height
+            .min(u16::try_from(choice.options.len() + 5).unwrap_or(u16::MAX));
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let pane = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, pane);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" Rewind ", Some(self.palette.accent)));
+        let inner = block.inner(pane);
+        frame.render_widget(block, pane);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+        let mut rows: Vec<Line> = Vec::new();
+        for (index, option) in choice.options.iter().enumerate() {
+            let is_selected = index == choice.selected;
+            let marker = if is_selected { "→ " } else { "  " };
+            let mut spans = vec![self.span(
+                format!("{marker}{option}"),
+                is_selected.then_some(self.palette.accent),
+            )];
+            if is_selected {
+                let style = Style::new().bg(self.palette.user_bg);
+                for span in &mut spans {
+                    span.style = span.style.patch(style);
+                }
+            }
+            rows.push(Line::from(spans));
+        }
+        rows.push(Line::from(
+            self.span("enter confirm · esc back", Some(self.palette.dim)),
+        ));
         let paragraph = Paragraph::new(rows);
         frame.render_widget(paragraph, inner);
     }

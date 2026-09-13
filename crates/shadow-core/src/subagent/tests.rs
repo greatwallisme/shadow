@@ -86,6 +86,20 @@ impl PermissionGate for RecordingGate {
     }
 }
 
+/// A stand-in gate that allows everything (the permissive parent the
+/// subagent-checkpoint test needs so the file write reaches the tool).
+#[derive(Debug)]
+struct AllowGate;
+
+impl PermissionGate for AllowGate {
+    fn evaluate(&self, _command: &str) -> shadow_execpolicy::PermissionVerdict {
+        shadow_execpolicy::PermissionVerdict {
+            decision: shadow_execpolicy::Decision::Allow,
+            kind: shadow_execpolicy::PermissionKind::Command,
+        }
+    }
+}
+
 fn temp_context() -> Arc<ToolContext> {
     let dir = std::env::temp_dir().join(format!("shadow-subagent-{}", std::process::id()));
     Arc::new(ToolContext::new(dir.clone(), dir))
@@ -153,7 +167,14 @@ fn test_subagent_context_carries_ssh() {
     .with_ssh(endpoint);
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"), 1);
+    // The default child mode is "ask" (headless deny); the checkpoint
+    // behavior is mode-independent, so the test runs the permissive
+    // editorial mode a real delegation would use for file edits.
+    let spec = SubagentSpec {
+        permission_mode: "bypassPermissions".to_owned(),
+        ..SubagentSpec::new("general-purpose")
+    };
+    let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
         child.ssh,
         Some(crate::tools::SshTarget::Configured(
@@ -185,7 +206,14 @@ fn test_subagent_context_carries_bash_command_prefix() {
     .with_bash_command_prefix("export TEAM_ENV=1".to_owned());
     let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
     let runtime = SubagentRuntime::new(provider, Arc::new(ToolRegistry::new()), Arc::new(parent));
-    let child = runtime.child_context_for(&SubagentSpec::new("general-purpose"), 1);
+    // The default child mode is "ask" (headless deny); the checkpoint
+    // behavior is mode-independent, so the test runs the permissive
+    // editorial mode a real delegation would use for file edits.
+    let spec = SubagentSpec {
+        permission_mode: "bypassPermissions".to_owned(),
+        ..SubagentSpec::new("general-purpose")
+    };
+    let child = runtime.child_context_for(&spec, 1);
     assert_eq!(
         child.bash_command_prefix.as_deref(),
         Some("export TEAM_ENV=1"),
@@ -986,6 +1014,68 @@ async fn test_task_runner_caps_and_events() {
     );
     // A second call does not replay the drained events.
     assert!(runner.take_events().is_empty());
+}
+
+#[tokio::test]
+async fn test_subagent_edits_are_tracked() {
+    // Contract 193: the checkpoint engine rides the parent context into
+    // EVERY composed child context — a `task` fan-out's write tool lands
+    // on the same write-before-edit backup single point as the parent
+    // loop (the coverage argument for backing up inside the tooling
+    // layer). The child write of an untracked path produces the blob AND
+    // the tracking entry.
+    let guard = crate::agent::testutil::TempDirGuard::new();
+    let dir = guard.path().to_path_buf();
+    let blobs = tempfile::tempdir().expect("blob dir");
+    let engine = std::sync::Arc::new(crate::filehistory::FileHistory::new(
+        blobs.path().to_path_buf(),
+        dir.clone(),
+    ));
+    // Production parents always carry a real policy gate; the test's
+    // allow-gate stands in so the file write reaches the tool body.
+    let parent = ToolContext::new(dir.clone(), std::env::temp_dir())
+        .with_permission(Arc::new(AllowGate) as Arc<dyn PermissionGate>)
+        .with_file_history(std::sync::Arc::clone(&engine));
+    let provider: Arc<dyn Provider> = Arc::new(EchoProvider::default());
+    let registry = ToolRegistry::new();
+    let runtime = SubagentRuntime::new(provider, Arc::new(registry), Arc::new(parent));
+    // The default child mode is "ask" (headless deny); the checkpoint
+    // behavior is mode-independent, so the test runs the permissive
+    // editorial mode a real delegation would use for file edits.
+    let spec = SubagentSpec {
+        permission_mode: "bypassPermissions".to_owned(),
+        ..SubagentSpec::new("general-purpose")
+    };
+    let child = runtime.child_context_for(&spec, 1);
+    assert!(
+        child.file_history.is_some(),
+        "the child context carries the engine"
+    );
+
+    // A subagent-issued write through the child context: the pre-write
+    // content lands as a blob and the path enters tracking.
+    let target = dir.join("child_write.txt");
+    std::fs::write(&target, "pre-edit body").expect("seed");
+    let write = crate::tooling::builtin_registry()
+        .get("write")
+        .expect("write registered");
+    write
+        .run(
+            &child,
+            serde_json::json!({ "path": target.to_string_lossy(), "content": "child rewrite" }),
+        )
+        .await
+        .expect("child write succeeds");
+    assert!(
+        blobs
+            .path()
+            .join(crate::filehistory::content_hash(b"pre-edit body"))
+            .exists(),
+        "the pre-write blob landed through the child context"
+    );
+    assert_eq!(engine.tracked_count(), 1);
+    let entries = engine.snapshot_files();
+    assert_eq!(entries[0].path, "child_write.txt");
 }
 
 #[test]

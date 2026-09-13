@@ -7853,9 +7853,10 @@ mod tests {
         // subagent observability records at v11 / contract 187, the
         // usage-kind attribution dedup at v12 / review fix 187-F23, and
         // the cache observability kind and usage fields at v13 /
-        // contract 190, and the resume-surface metadata kinds at v14 /
-        // contract 192).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 14);
+        // contract 190, the resume-surface metadata kinds at v14 /
+        // contract 192, and the file_checkpoint kind at v15 /
+        // contract 193).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 15);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8025,7 +8026,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 14);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 15);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

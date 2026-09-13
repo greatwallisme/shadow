@@ -1131,6 +1131,32 @@ pub fn platform_global_config_path() -> Option<std::path::PathBuf> {
         .map(|home| home.join(".shadow").join("shadow.toml"))
 }
 
+/// The checkpoint blob store directory (contract 193):
+/// `<HOME>/.shadow/file-history` (`<USERPROFILE>\.shadow\file-history` on
+/// windows) — the same dedicated dot-directory discipline as
+/// [`platform_global_config_path`] (XDG/APPDATA deliberately not
+/// consulted) and the same empty-home unset rule. `None` when the home is
+/// unset or empty: checkpointing then assembles off (no home, no blob
+/// store — the fail-open shape at the assembly face).
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn file_history_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("file-history"))
+}
+
+/// The windows twin (`<USERPROFILE>\.shadow\file-history`).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn file_history_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".shadow").join("file-history"))
+}
+
 /// The session boundary parameters resolved at ONE assembly point and
 /// shared by the CLI and SDK surfaces (shadow-143/144/147): the effective
 /// context window, the optional output-cap override and the opt-in
@@ -1957,6 +1983,55 @@ pub fn flags_from_config(config: Option<&Config>) -> Result<Vec<(String, bool)>,
         overrides.push((name.to_owned(), enabled));
     }
     Ok(overrides)
+}
+
+/// The built-in `[features]` catalogue (contract 193): the only keys the
+/// section accepts, so a typo fails loudly at load with the supported set
+/// printed — the same discipline `flags_from_config` applies to `[flags]`.
+const FEATURE_KEYS: [&str; 1] = ["checkpointing"];
+
+/// Resolves the single `[features] checkpointing` switch (contract 193).
+/// Absent section or key means enabled (the default). Boolean-STRING
+/// values are accepted through the crate-wide `parse_bool` convention.
+/// The key is deliberately NOT security-classified: it only widens or
+/// narrows the harness's own recoverability net, so every trusted layer
+/// may set it, and the 6-layer merge order is untouched.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the offending key when a `[features]`
+/// entry is not boolean-shaped or names no key in the catalogue.
+pub fn checkpointing_from_config(config: Option<&Config>) -> Result<bool, String> {
+    let Some(config) = config else {
+        return Ok(true);
+    };
+    let Some(features) = config.get_table("features") else {
+        return Ok(true);
+    };
+    let mut checkpointing = true;
+    for (name, value) in features {
+        if !FEATURE_KEYS.contains(&name.as_str()) {
+            return Err(format!(
+                "features.{name}: unknown feature key (the supported keys are: {})",
+                FEATURE_KEYS.join(", ")
+            ));
+        }
+        let enabled = match value {
+            toml::Value::Boolean(enabled) => *enabled,
+            toml::Value::String(text) => parse_bool(text).ok_or_else(|| {
+                format!("features.{name}: the value must be a boolean (true or false)")
+            })?,
+            _ => {
+                return Err(format!(
+                    "features.{name}: the value must be a boolean (true or false)"
+                ));
+            }
+        };
+        if name == "checkpointing" {
+            checkpointing = enabled;
+        }
+    }
+    Ok(checkpointing)
 }
 
 /// The single read of the `[lua] enabled` switch (contract 164): a boolean
@@ -4251,6 +4326,46 @@ mod tests {
             .load()
             .expect("loads");
         let error = super::flags_from_config(Some(&config)).expect_err("non-boolean fails");
+        assert!(error.contains("must be a boolean"), "{error}");
+    }
+
+    #[test]
+    fn test_checkpointing_from_config_defaults_true_and_validates() {
+        // Contract 193: the `[features] checkpointing` read defaults to
+        // enabled when the section is absent; `false` disables; an unknown
+        // key or a non-boolean value is a classified startup error naming
+        // the key and the catalogue.
+        let config = loader_with(BTreeMap::new()).load().expect("loads");
+        assert!(super::checkpointing_from_config(Some(&config)).expect("resolves"));
+        assert!(super::checkpointing_from_config(None).expect("resolves"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[features]\ncheckpointing = false\n").expect("toml"))
+            .load()
+            .expect("loads");
+        assert!(!super::checkpointing_from_config(Some(&config)).expect("resolves"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[features]\ncheckpointing = \"no\"\n").expect("toml"))
+            .load()
+            .expect("loads");
+        assert!(!super::checkpointing_from_config(Some(&config)).expect("string boolean parses"));
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[features]\nnosuchkey = true\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::checkpointing_from_config(Some(&config)).expect_err("unknown key fails");
+        assert!(
+            error.contains("features.nosuchkey") && error.contains("checkpointing"),
+            "the error names the key AND the catalogue: {error}"
+        );
+
+        let config = loader_with(BTreeMap::new())
+            .with_local(toml::from_str("[features]\ncheckpointing = 3\n").expect("toml"))
+            .load()
+            .expect("loads");
+        let error = super::checkpointing_from_config(Some(&config)).expect_err("non-boolean fails");
         assert!(error.contains("must be a boolean"), "{error}");
     }
 

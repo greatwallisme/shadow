@@ -804,6 +804,12 @@ enabled = false
 # [flags]
 # experimental_lua = true
 
+# ---- checkpointing（合约 193：文件备份与 /rewind 回退）----
+# false 关闭每回合文件快照与写前备份（零 blob 落盘、会话无 file_checkpoint
+# 事件），/rewind 报告不可用。不写即默认开。
+# [features]
+# checkpointing = false
+
 # ---- 用户 Lua 工具脚本（合约 164：双闸实验通道）----
 # enabled 与 [flags] experimental_lua 两个开关都打开时，启动期扫描项目目录
 # .shadow/lua/ 下每个 *.lua 脚本：每个脚本在自己独立的 Lua 虚拟机里执行，

@@ -229,10 +229,14 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         //
         // Session metadata records (contract 192: title / clean-close) are
         // host-written list-face data outside the conversation lifecycle —
-        // no hook face, same bookkeeping discipline.
+        // no hook face, same bookkeeping discipline. A file checkpoint
+        // (contract 193) rides the same discipline: it is host-written
+        // recoverability bookkeeping appended around the turn boundary,
+        // never a lifecycle boundary of its own.
         | EventKind::DebugTrace { .. }
         | EventKind::SessionTitleSet { .. }
-        | EventKind::SessionClosed { .. } => None,
+        | EventKind::SessionClosed { .. }
+        | EventKind::FileCheckpoint { .. } => None,
     }
 }
 

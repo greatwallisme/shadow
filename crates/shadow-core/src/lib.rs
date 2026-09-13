@@ -14,6 +14,7 @@ pub mod agent;
 pub mod compaction;
 pub mod context;
 pub mod diagnostics;
+pub mod filehistory;
 pub mod memory;
 pub mod prompt;
 pub mod subagent;

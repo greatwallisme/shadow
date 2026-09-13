@@ -458,6 +458,14 @@ impl SubagentRuntime {
         child_context
             .web_search
             .clone_from(&self.context.web_search);
+        // Contract 193: the checkpoint engine is a session capability —
+        // a subagent's edit / write / apply_patch lands on the SAME
+        // write-before-edit backup single point as the parent loop, which
+        // is the whole coverage argument for backing up inside the
+        // tooling layer.
+        child_context
+            .file_history
+            .clone_from(&self.context.file_history);
         // Contract 181: the image gate is a session capability, not a
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.

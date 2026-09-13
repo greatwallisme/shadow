@@ -57,6 +57,25 @@ pub enum SessionError {
 pub const SESSION_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// A session plus its header, loaded for resume.
+/// One checkpoint fact (contract 193): the projection the rewind picker
+/// and the rewind resolution consume — the session's `file_checkpoint`
+/// lines in append order plus, per checkpoint, the prompt text of the
+/// turn that followed it (the conversation rewind's editor refill).
+#[derive(Debug, Clone)]
+pub struct CheckpointFact {
+    /// The checkpoint line's seq — the `fork_at` target.
+    pub seq: u64,
+    /// When the snapshot ran.
+    pub ts: chrono::DateTime<chrono::Utc>,
+    /// `"turn"` or `"restore"` (the `FILE_CHECKPOINT_SOURCE_*` values).
+    pub source: String,
+    /// The snapshot's path entries (empty = a pure conversation point).
+    pub files: Vec<shadow_protocol::FileCheckpointEntry>,
+    /// The full prompt text of the first `UserPrompt` after this
+    /// checkpoint; `None` when none follows (e.g. a restore record).
+    pub following_prompt: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedSession {
     pub header: SessionHeader,
@@ -635,6 +654,41 @@ impl SessionStore {
     ///
     /// Returns an error for unknown, corrupt, too-new, cycle-bound or
     /// too-deep sessions.
+    /// The session's checkpoint facts (contract 193): the projection face
+    /// the rewind picker consumes. Same single-read discipline as
+    /// [`Self::resume`] — one pass over the file, no migration — but
+    /// bounded to the checkpoint projection, so the picker never
+    /// materializes the conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session read errors verbatim.
+    pub fn checkpoint_facts(&self, session_id: &str) -> Result<Vec<CheckpointFact>, SessionError> {
+        let (_header, events, _migrated, _raw) = self.read_session(session_id)?;
+        let mut facts: Vec<CheckpointFact> = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let shadow_protocol::EventKind::FileCheckpoint { source, files } = &event.kind else {
+                continue;
+            };
+            let following_prompt =
+                events
+                    .iter()
+                    .skip(index + 1)
+                    .find_map(|later| match &later.kind {
+                        shadow_protocol::EventKind::UserPrompt { text, .. } => Some(text.clone()),
+                        _ => None,
+                    });
+            facts.push(CheckpointFact {
+                seq: event.seq,
+                ts: event.ts,
+                source: source.clone(),
+                files: files.clone(),
+                following_prompt,
+            });
+        }
+        Ok(facts)
+    }
+
     pub fn resume(&self, session_id: &str) -> Result<LoadedSession, SessionError> {
         let mut events: Vec<Event> = Vec::new();
         let mut header = None;
@@ -3472,7 +3526,14 @@ mod tests {
             loaded.header.version.0,
             shadow_protocol::CURRENT_SESSION_VERSION
         );
-        assert_eq!(loaded.migrated, vec![14], "exactly the v14 step applies");
+        // Contract 193: the identity tail now runs [14, 15] — the resume
+        // migration applies every registered step up to the current
+        // version, and the v15 checkpointing step is header-identity.
+        assert_eq!(
+            loaded.migrated,
+            vec![14, 15],
+            "exactly the v14 + v15 identity steps apply"
+        );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
         // The resume-side consumers (title, unclean rule) exempt the
@@ -3483,6 +3544,61 @@ mod tests {
             }
             .min_session_version(),
             14
+        );
+    }
+
+    #[test]
+    fn test_v14_session_migrates_to_v15() {
+        // Contract 193: a v14 session file (pre-checkpointing vocabulary —
+        // no file_checkpoint lines) loads through the registered identity
+        // step; the migrated record contains 15, the in-memory header rides
+        // to the current version, and the events are preserved verbatim.
+        // Resume-side rewind coverage then rebuilds from the stream alone.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = "a1b2c3d4-0000-4000-8000-000000000001";
+        let header = format!(
+            "{{\"format\":\"shadow-session\",\"version\":14,\"session_id\":\"{id}\",\"created_at\":\"2026-09-01T00:00:00Z\",\"parent_id\":null,\"model\":\"m\"}}"
+        );
+        let event = r#"{"seq":1,"ts":"2026-09-01T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"hello"}}"#;
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(store.sessions_dir()).expect("sessions dir");
+        std::fs::write(&path, format!("{header}\n{event}\n")).expect("writes v14 fixture");
+
+        let loaded = store.resume(id).expect("v14 session resumes");
+        assert_eq!(loaded.raw_version, 14, "the on-disk vintage is preserved");
+        assert_eq!(
+            loaded.migrated,
+            vec![15],
+            "exactly the v14 -> v15 identity step applies"
+        );
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.events.len(), 1, "the event is preserved verbatim");
+        assert_eq!(loaded.events[0].seq, 1);
+
+        // Downgrade discipline face (the established protocol law): the
+        // ON-DISK header stays 14 forever (append-only), so a v15
+        // checkpoint appended to THIS file is omitted by the append gate —
+        // a bounded recoverability loss, never a line an old reader would
+        // reject. Sessions CREATED by a v15 binary carry the 15 header and
+        // persist checkpoints normally.
+        let checkpoint: shadow_protocol::Event = serde_json::from_str(
+            r#"{"seq":2,"ts":"2026-09-01T00:00:02Z","turn_id":"t2","kind":{"type":"file_checkpoint","source":"turn","files":[]}}"#,
+        )
+        .expect("checkpoint parses");
+        store
+            .append_batch(id, std::slice::from_ref(&checkpoint))
+            .expect("appends without error");
+        let reloaded = store.resume(id).expect("resumes");
+        assert!(
+            !reloaded.events.iter().any(|event| matches!(
+                event.kind,
+                shadow_protocol::EventKind::FileCheckpoint { .. }
+            )),
+            "the pre-v15 file omits the new vocabulary (downgrade discipline)"
         );
     }
 }

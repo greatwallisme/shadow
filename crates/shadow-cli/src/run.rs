@@ -1176,7 +1176,7 @@ pub(crate) fn gated_context(
     web_search: Option<shadow_core::tools::WebSearchTarget>,
     accepts_images: bool,
 ) -> ToolContext {
-    let mut context = ToolContext::new(cwd, std::env::temp_dir());
+    let mut context = ToolContext::new(cwd.clone(), std::env::temp_dir());
     context.permission = Some(Arc::new(shadow_core::PolicyGate::new(
         crate::permission_model(no_approve, mode, rules),
     )));
@@ -1234,6 +1234,19 @@ pub(crate) fn gated_context(
     // capability by the entry point — the tool layer reads the flag,
     // never the vendor.
     context = context.with_accepts_images(accepts_images);
+    // File checkpointing (contract 193): assembled here so every host
+    // face that routes through this factory (run / rpc / serve, plus the
+    // interactive loop) shares one engine — the write-before-edit backup
+    // single point AND the turn-snapshot source. Disabled by config or a
+    // missing home dir means no engine: the tools keep their exact
+    // pre-193 behavior.
+    if shadow_config::checkpointing_from_config(config).unwrap_or(true)
+        && let Some(dir) = shadow_config::file_history_dir()
+    {
+        context = context.with_file_history(std::sync::Arc::new(
+            shadow_core::filehistory::FileHistory::new(dir, cwd),
+        ));
+    }
     context
 }
 
@@ -2701,12 +2714,26 @@ pub async fn run(
         Err(e) => return fail(json, &e.to_string(), 2),
     };
     // Record the prompt in the session so a later --resume can restore it and
-    // the audit projection includes the user's input.
-    if let Some(sid) = &session_id
-        && let Err(e) = store.append(sid, &prompt_event)
-    {
-        persisted = false;
-        err_out(format!("shadow: warning: failed to persist prompt: {e}"));
+    // the audit projection includes the user's input. Contract 193: the
+    // turn checkpoint rides the SAME batch immediately before the prompt —
+    // through `append_batch`, the one path that applies the version
+    // downgrade discipline (a single-event `append` would write the v15
+    // kind into a pre-v15 header file).
+    if let Some(sid) = &session_id {
+        let checkpoint = agent.tool_context().file_history.as_ref().map(|engine| {
+            engine.snapshot_event(
+                &prompt_event.turn_id,
+                prompt_event.ts,
+                shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN,
+            )
+        });
+        let mut batch = Vec::with_capacity(2);
+        batch.extend(checkpoint);
+        batch.push(prompt_event.clone());
+        if let Err(e) = store.append_batch(sid, &batch) {
+            persisted = false;
+            err_out(format!("shadow: warning: failed to persist prompt: {e}"));
+        }
     }
     // The --debug drain face (contract 191): subscribe BEFORE the turn so
     // the live rows stream to stderr as they fire; stdout stays data-only.

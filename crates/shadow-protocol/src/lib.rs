@@ -23,9 +23,12 @@ pub use event::{
     CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CLOSE_REASONS, DEBUG_CATEGORIES,
     DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
     DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
-    ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
-    ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart, consolidate_deltas,
-    consolidate_deltas_for_version,
+    FileCheckpointEntry, ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES,
+    TRUNCATION_MARKER, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart,
+    consolidate_deltas, consolidate_deltas_for_version,
+};
+pub use event::{
+    FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN, FILE_CHECKPOINT_SOURCES,
 };
 pub use gitprobe::git_repository_root;
 pub use hashing::fnv1a;
@@ -111,7 +114,15 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// only: `session_title_set` and `session_closed` appear in files written
 /// by the resume-surface hosts, the HEADER is untouched, and every
 /// v1..=13 file reads unchanged (the kinds are absent, not defaulted).
-pub const CURRENT_SESSION_VERSION: u32 = 14;
+///
+/// v14 -> v15 (contract 193) is additive NEW vocabulary on EVENT lines
+/// only: `file_checkpoint` appears in files written by hosts with
+/// checkpointing enabled, the HEADER is untouched, and every v1..=14 file
+/// reads unchanged (the kind is absent, not defaulted). The kind rides the
+/// same downgrade discipline as every post-v1 vocabulary addition:
+/// `min_session_version` gates the append, so writing a checkpoint into a
+/// pre-v15 header file omits the line.
+pub const CURRENT_SESSION_VERSION: u32 = 15;
 
 /// The wire version that introduced the resume-surface metadata kinds
 /// (contract 192): `session_title_set` (user `/rename` + post-first-turn
@@ -122,6 +133,14 @@ pub const CURRENT_SESSION_VERSION: u32 = 14;
 /// diagnostics, where defaulted additive fields could poison data) — the
 /// constant documents the surface boundary and anchors tests.
 pub const SESSION_VERSION_RESUME_SURFACE: u32 = 14;
+
+/// The wire version that introduced the file-checkpoint kind (contract
+/// 193): `file_checkpoint` — the per-turn snapshot line the rewind picker
+/// lists and the pre-restore safety line. NEW vocabulary, not an additive
+/// field: an older file simply never contains it, so readers need no
+/// vintage gate for correctness. The constant documents the surface
+/// boundary and anchors the migration registration and tests.
+pub const SESSION_VERSION_FILE_CHECKPOINT: u32 = 15;
 
 /// The wire version whose `turn_usage` rows carry the cache-diagnostics
 /// fields (contract 190): `is_first` / `is_post_compact` / the `prefix`

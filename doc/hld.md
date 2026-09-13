@@ -156,7 +156,7 @@ crash_reports = false        # opt-in
 [effort]
 default = "medium"           # low | medium | high | max
 [features]
-# feature flags 默认值
+checkpointing = true         # 文件快照与 /rewind（合约 193）；false 关闭
 ```
 
 ### 3.3 安全键白名单（禁止项目层覆盖，仅全局/环境/本地）

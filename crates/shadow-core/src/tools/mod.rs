@@ -473,6 +473,13 @@ pub struct ToolContext {
     /// sniffing the event bus). `None` on contexts built outside the
     /// orchestrator (tests, embedders driving a tool directly).
     pub call_id: Option<String>,
+    /// The file-checkpoint engine (contract 193): present when the host
+    /// assembled checkpointing (config enabled AND a home dir resolved).
+    /// The edit / write / apply_patch tools route every disk write through
+    /// its write-before-edit backup — fail-open — so main-loop and
+    /// subagent editors share one backup single point. `None` keeps the
+    /// tools byte-identical to the pre-193 behavior.
+    pub file_history: Option<std::sync::Arc<crate::filehistory::FileHistory>>,
 }
 
 /// The default per-call execution timeout (2026-09-01 CC parity revision —
@@ -526,6 +533,7 @@ impl ToolContext {
             accepts_images: false,
             question: None,
             call_id: None,
+            file_history: None,
         }
     }
 
@@ -558,6 +566,18 @@ impl ToolContext {
     #[must_use]
     pub fn with_question(mut self, gate: Arc<dyn QuestionGate>) -> Self {
         self.question = Some(gate);
+        self
+    }
+
+    /// Attaches the file-checkpoint engine (contract 193) — the assembly
+    /// face for the write-before-edit backup single point. Same
+    /// injection-point shape as [`Self::with_approval`].
+    #[must_use]
+    pub fn with_file_history(
+        mut self,
+        engine: std::sync::Arc<crate::filehistory::FileHistory>,
+    ) -> Self {
+        self.file_history = Some(engine);
         self
     }
 

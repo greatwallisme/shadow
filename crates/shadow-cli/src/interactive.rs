@@ -1264,6 +1264,284 @@ pub(crate) fn refresh_resume_rows(model: &mut Model, all: &[shadow_rollout::Sess
     }
 }
 
+/// One loaded checkpoint for the `/rewind` picker (contract 193): the
+/// open-time facts, loaded ONCE per open — the rows render them and the
+/// three-choice resolution consumes them (the same open-time discipline
+/// as the `/resume` picker's summaries list).
+#[derive(Debug, Clone)]
+pub(crate) struct RewindCheckpoint {
+    /// The checkpoint line's session seq — the `fork_at` target and the
+    /// `FileHistory::rewind_plan` anchor.
+    pub seq: u64,
+    /// When the snapshot ran (the row's relative-time source).
+    pub ts: chrono::DateTime<chrono::Utc>,
+    /// `"turn"` or `"restore"` — the `FILE_CHECKPOINT_SOURCE_*` values.
+    pub source: String,
+    /// The target entries for the file restore (empty = a pure
+    /// conversation restore point).
+    pub files: Vec<shadow_protocol::FileCheckpointEntry>,
+    /// The full prompt text of the turn that followed the checkpoint
+    /// (refilled into the editor on a conversation rewind); `None` for a
+    /// restore record or a checkpoint no `UserPrompt` follows.
+    pub prompt: Option<String>,
+}
+
+/// A checkpoint row's title line (contract 193): a restore record reads
+/// as the restore-point annotation; a turn checkpoint reads as its
+/// prompt's first line (a multi-line paste collapses to the head line).
+fn rewind_title_line(checkpoint: &RewindCheckpoint) -> String {
+    if checkpoint.source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE {
+        return "restore point (state before a rewind)".to_owned();
+    }
+    checkpoint.prompt.as_deref().map_or_else(
+        || "(no prompt followed)".to_owned(),
+        |text| text.lines().next().map_or_else(String::new, str::to_owned),
+    )
+}
+
+/// Loads the session's checkpoints (contract 193), NEWEST-first — the
+/// rewind target the operator wants is usually the most recent. The
+/// facts are the store's checkpoint projection (the 070 single-read
+/// discipline: the picker never materializes the conversation).
+#[must_use]
+pub(crate) fn load_rewind_checkpoints(
+    facts: &[shadow_rollout::CheckpointFact],
+) -> Vec<RewindCheckpoint> {
+    let mut checkpoints: Vec<RewindCheckpoint> = facts
+        .iter()
+        .map(|fact| RewindCheckpoint {
+            seq: fact.seq,
+            ts: fact.ts,
+            source: fact.source.clone(),
+            files: fact.files.clone(),
+            prompt: fact.following_prompt.clone(),
+        })
+        .collect();
+    checkpoints.reverse();
+    checkpoints
+}
+
+/// The visible rewind rows for one filter pass (contract 193): a
+/// case-insensitive subsequence match over the title line, newest-first
+/// as the checkpoints arrived (reversed). An empty filter passes
+/// everything.
+#[must_use]
+pub(crate) fn filtered_rewind_rows(
+    all: &[RewindCheckpoint],
+    filter: &str,
+    now: std::time::SystemTime,
+) -> Vec<shadow_tui::render::RewindPickerRow> {
+    let needle = filter.to_lowercase();
+    all.iter()
+        .filter(|checkpoint| {
+            needle.is_empty()
+                || is_subsequence(&needle, &rewind_title_line(checkpoint).to_lowercase())
+        })
+        .map(|checkpoint| {
+            let files_label = if checkpoint.files.is_empty() {
+                "no files".to_owned()
+            } else {
+                format!("{} files", checkpoint.files.len())
+            };
+            shadow_tui::render::RewindPickerRow {
+                seq: checkpoint.seq,
+                title_line: rewind_title_line(checkpoint),
+                meta_line: format!(
+                    "{} · {files_label} · {}",
+                    relative_time(now, checkpoint.ts.into()),
+                    checkpoint.source
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Opens the `/rewind` picker (contract 193): checkpointing disabled (no
+/// engine) renders the unavailable notice and opens NOTHING; a store or
+/// session problem is an error notice; zero checkpoints opens the picker
+/// WITH its empty state (the "no checkpoints yet" line). Returns the
+/// open-time state for the loop only when the picker actually opened.
+pub(crate) fn open_rewind_picker(
+    agent: &AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: Option<&str>,
+    model: &mut Model,
+) -> Option<Vec<RewindCheckpoint>> {
+    if agent.tool_context().file_history.is_none() {
+        model.warn_notice(
+            "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
+                .to_owned(),
+        );
+        return None;
+    }
+    let Some(store) = store else {
+        model.error_notice("Error rewinding: no session store".to_owned());
+        return None;
+    };
+    let Some(sid) = session_id else {
+        model.error_notice("rewind: no active session".to_owned());
+        return None;
+    };
+    let facts = match store.checkpoint_facts(sid) {
+        Ok(facts) => facts,
+        Err(e) => {
+            model.error_notice(format!("Error rewinding: {e}"));
+            return None;
+        }
+    };
+    let checkpoints = load_rewind_checkpoints(&facts);
+    let rows = filtered_rewind_rows(&checkpoints, "", std::time::SystemTime::now());
+    model.rewind_picker = Some(shadow_tui::render::RewindPickerPanel {
+        rows,
+        filter: String::new(),
+        selected: 0,
+    });
+    Some(checkpoints)
+}
+
+/// Re-applies the filter after an edit (contract 193): rows rebuild from
+/// the SAME open-time list, the cursor clamps.
+pub(crate) fn refresh_rewind_rows(model: &mut Model, all: &[RewindCheckpoint]) {
+    if let Some(panel) = model.rewind_picker.as_mut() {
+        panel.rows = filtered_rewind_rows(all, &panel.filter, std::time::SystemTime::now());
+        panel.clamp_selection();
+    }
+}
+
+/// The three-choice option labels (contract 193): a checkpoint with files
+/// offers the full triple; an empty-file checkpoint (a pure conversation
+/// restore point) only offers the conversation arm — there is no file
+/// state to restore (the CC menu discipline).
+#[must_use]
+pub(crate) fn rewind_choice_options(has_files: bool) -> Vec<String> {
+    if has_files {
+        vec![
+            "restore code + conversation".to_owned(),
+            "restore conversation only".to_owned(),
+            "restore code only".to_owned(),
+        ]
+    } else {
+        vec!["restore conversation only".to_owned()]
+    }
+}
+
+/// The rewind halves one execution performs (contract 193's three
+/// choices; the option label is the single source, this is its parse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewindMode {
+    /// Restore files only.
+    Code,
+    /// Fork the conversation only.
+    Conversation,
+    /// Restore files AND fork the conversation.
+    CodeAndConversation,
+}
+
+/// Parses a three-choice option label into its halves.
+#[must_use]
+fn rewind_mode(label: &str) -> RewindMode {
+    match label {
+        "restore code only" => RewindMode::Code,
+        "restore code + conversation" => RewindMode::CodeAndConversation,
+        _ => RewindMode::Conversation,
+    }
+}
+
+/// Executes one rewind (contract 193). The [`RewindMode::Code`] and
+/// [`RewindMode::CodeAndConversation`] arms restore the file half: the
+/// restore-safety checkpoint (source `"restore"`, appended FIRST — the
+/// rewind itself must be reversible) lands through `append_batch`, then
+/// the engine restores with skip accounting. The conversation arm forks
+/// at the checkpoint seq and resumes the child; the original prompt
+/// comes back to the editor. Returns the refill text when the
+/// conversation half ran and a prompt followed the checkpoint.
+fn execute_rewind(
+    agent: &mut AgentLoop,
+    store: Option<&shadow_rollout::SessionStore>,
+    session_id: &mut Option<String>,
+    model: &mut Model,
+    checkpoints: &[RewindCheckpoint],
+    target_seq: u64,
+    mode: RewindMode,
+) -> Option<String> {
+    let want_code = matches!(mode, RewindMode::Code | RewindMode::CodeAndConversation);
+    let want_conversation = matches!(
+        mode,
+        RewindMode::Conversation | RewindMode::CodeAndConversation
+    );
+    let Some(store) = store else {
+        model.error_notice("Error rewinding: no session store".to_owned());
+        return None;
+    };
+    let Some(sid) = session_id.clone() else {
+        model.error_notice("rewind: no active session".to_owned());
+        return None;
+    };
+    let engine = agent.tool_context().file_history.clone();
+    let mut restored_note = String::new();
+    if want_code {
+        let Some(engine) = engine.as_ref() else {
+            model.warn_notice(
+                "rewind unavailable: checkpointing is disabled (features.checkpointing = false)"
+                    .to_owned(),
+            );
+            return None;
+        };
+        let (target, witnessed) = shadow_core::filehistory::FileHistory::rewind_plan_from_facts(
+            checkpoints
+                .iter()
+                .map(|checkpoint| (checkpoint.seq, checkpoint.files.as_slice())),
+            target_seq,
+        );
+        // The restore-safety floor (contract 193): snapshot the CURRENT
+        // state before touching anything, so this rewind is itself
+        // reversible — the record lands in the picker annotated as a
+        // restore point.
+        let safety = engine.snapshot_event(
+            "rewind",
+            chrono::Utc::now(),
+            shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE,
+        );
+        if let Err(e) = store.append_batch(&sid, std::slice::from_ref(&safety)) {
+            model.warn_notice(format!("persist failed: {e}"));
+        }
+        let report = engine.restore(&target, &witnessed);
+        restored_note = report.notice_text();
+    }
+    let mut refill = None;
+    let mut conversation_note = String::new();
+    if want_conversation {
+        let original_prompt = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.seq == target_seq)
+            .and_then(|checkpoint| checkpoint.prompt.clone());
+        let forked = store
+            .fork(&sid, agent.model(), Some(target_seq))
+            .map_err(|e| e.to_string())
+            .and_then(|child| resume_into_session(agent, store, session_id, model, &child));
+        match forked {
+            Ok(_) => {
+                conversation_note.push_str(" · conversation rewound");
+                refill = original_prompt;
+            }
+            Err(e) => {
+                model.error_notice(format!("Error rewinding conversation: {e}"));
+            }
+        }
+    }
+    if want_code || want_conversation {
+        let mut notice = format!("Rewound (rewind @seq {target_seq}");
+        if !restored_note.is_empty() {
+            notice.push_str(" · files: ");
+            notice.push_str(&restored_note);
+        }
+        notice.push_str(&conversation_note);
+        notice.push(')');
+        model.info_notice(notice);
+    }
+    refill
+}
+
 /// True when the session's event tail reads as an interrupted turn
 /// (contract 192): the last complete event is neither a turn-completion
 /// nor a clean-close record — a session that quit between a prompt and
@@ -1298,6 +1576,12 @@ pub(crate) fn resume_into_session(
     target: &str,
 ) -> Result<String, String> {
     let loaded = crate::run::seed_from_store(agent, target, store)?;
+    // Contract 193: the checkpoint engine's tracked state rebuilds from
+    // the event stream (tracking = the union of the session's checkpoint
+    // lines) — a resumed or forked session keeps its rewind coverage.
+    if let Some(engine) = agent.tool_context().file_history.as_ref() {
+        engine.adopt_stream(&loaded.events);
+    }
     *session_id = Some(target.to_owned());
     model.clear_timeline();
     for event in loaded.events.iter().cloned() {
@@ -1328,6 +1612,7 @@ pub(crate) fn resume_into_session(
 pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
     match route_submit(line) {
         SubmitRoute::Resume(_) => Some("resume waits for the current turn to finish".to_owned()),
+        SubmitRoute::Rewind => Some("rewind waits for the current turn to finish".to_owned()),
         _ => None,
     }
 }
@@ -1446,11 +1731,28 @@ pub(crate) fn persist_user_prompt(
     store: &shadow_rollout::SessionStore,
     session_id: Option<&str>,
     prompt_event: &shadow_protocol::Event,
+    file_history: Option<&std::sync::Arc<shadow_core::filehistory::FileHistory>>,
     notice: &mut Model,
 ) {
-    if let Some(sid) = session_id
-        && let Err(e) = store.append(sid, prompt_event)
-    {
+    let Some(sid) = session_id else {
+        return;
+    };
+    // Contract 193: the turn checkpoint rides the SAME batch as the
+    // prompt, immediately BEFORE it — the rewind target precedes the
+    // conversation it guards — and through `append_batch`, the one path
+    // that applies the version downgrade discipline (a single-event
+    // `append` would write the v15 kind into a pre-v15 header file).
+    let checkpoint = file_history.map(|engine| {
+        engine.snapshot_event(
+            &prompt_event.turn_id,
+            prompt_event.ts,
+            shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN,
+        )
+    });
+    let mut batch = Vec::with_capacity(2);
+    batch.extend(checkpoint);
+    batch.push(prompt_event.clone());
+    if let Err(e) = store.append_batch(sid, &batch) {
         // Timeline surface, not stderr: a raw write into the alternate screen
         // corrupts the ratatui grid offset (the phantom-row class) and a
         // diff-based renderer never repaints the damage.
@@ -2061,6 +2363,10 @@ async fn event_loop(
     // picker and stages the selected id for the next `/rename` submit).
     let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
     let mut rename_target: Option<String> = None;
+    // Contract 193 rewind staging: the open-time checkpoint facts (the
+    // three-choice resolution reads its fork plan from them). Cleared
+    // whenever a picker closes.
+    let mut rewind_checkpoints: Vec<RewindCheckpoint> = Vec::new();
     // The contract-192 pre-open face: `--resume` with no value (or an
     // ambiguous title argument) starts the session INSIDE the picker —
     // the fresh session underneath stays the fallback when the operator
@@ -2410,6 +2716,109 @@ async fn event_loop(
                 }
             },
         };
+        // The `/rewind` three-choice view owns the keyboard FIRST
+        // (contract 193): it stacks on top of the picker, so its keys
+        // outrank the list's. Up/Down navigate, Enter executes the
+        // selected rewind, Esc pops back to the list, and every other key
+        // is swallowed — the modal discipline.
+        if model.rewind_choice.is_some() {
+            match shadow_tui::render::rewind_choice_key(&event) {
+                Some(shadow_tui::render::RewindChoiceKey::Up) => {
+                    if let Some(choice) = model.rewind_choice.as_mut() {
+                        choice.move_up();
+                    }
+                }
+                Some(shadow_tui::render::RewindChoiceKey::Down) => {
+                    if let Some(choice) = model.rewind_choice.as_mut() {
+                        choice.move_down();
+                    }
+                }
+                Some(shadow_tui::render::RewindChoiceKey::Back) => {
+                    model.rewind_choice = None;
+                }
+                Some(shadow_tui::render::RewindChoiceKey::Confirm) => {
+                    let selected = model.rewind_choice.as_ref().and_then(|choice| {
+                        choice
+                            .selected_option()
+                            .map(|label| (choice.seq, label.to_owned()))
+                    });
+                    model.rewind_choice = None;
+                    model.rewind_picker = None;
+                    let checkpoints = std::mem::take(&mut rewind_checkpoints);
+                    if let Some((seq, label)) = selected {
+                        let mode = rewind_mode(&label);
+                        let refill = execute_rewind(
+                            agent,
+                            store.as_ref(),
+                            session_id,
+                            model,
+                            &checkpoints,
+                            seq,
+                            mode,
+                        );
+                        if let Some(text) = refill {
+                            prompt.clear();
+                            prompt.insert(&text);
+                        }
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
+        // The `/rewind` picker owns the keyboard exclusively (contract
+        // 193): type-to-filter drives the row list, Enter opens the
+        // three-choice view over the selected checkpoint, Esc/Ctrl-C
+        // closes, and every unlisted key is swallowed.
+        if model.rewind_picker.is_some() {
+            match shadow_tui::render::rewind_picker_key(&event) {
+                Some(shadow_tui::render::RewindPickerKey::Up) => {
+                    if let Some(picker) = model.rewind_picker.as_mut() {
+                        picker.move_up();
+                    }
+                }
+                Some(shadow_tui::render::RewindPickerKey::Down) => {
+                    if let Some(picker) = model.rewind_picker.as_mut() {
+                        picker.move_down();
+                    }
+                }
+                Some(shadow_tui::render::RewindPickerKey::FilterPush(c)) => {
+                    if let Some(picker) = model.rewind_picker.as_mut() {
+                        picker.filter.push(c);
+                    }
+                    refresh_rewind_rows(model, &rewind_checkpoints);
+                }
+                Some(shadow_tui::render::RewindPickerKey::FilterPop) => {
+                    if let Some(picker) = model.rewind_picker.as_mut() {
+                        picker.filter.pop();
+                    }
+                    refresh_rewind_rows(model, &rewind_checkpoints);
+                }
+                Some(shadow_tui::render::RewindPickerKey::Close) => {
+                    model.rewind_picker = None;
+                    rewind_checkpoints.clear();
+                }
+                Some(shadow_tui::render::RewindPickerKey::Confirm) => {
+                    let selected = model
+                        .rewind_picker
+                        .as_ref()
+                        .and_then(shadow_tui::render::RewindPickerPanel::selected_seq);
+                    if let Some(seq) = selected {
+                        let has_files = rewind_checkpoints
+                            .iter()
+                            .find(|checkpoint| checkpoint.seq == seq)
+                            .is_some_and(|checkpoint| !checkpoint.files.is_empty());
+                        model.rewind_choice = Some(shadow_tui::render::RewindChoicePanel {
+                            seq,
+                            options: rewind_choice_options(has_files),
+                            selected: 0,
+                        });
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         // The `/resume` picker owns the keyboard exclusively (contract
         // 192): type-to-filter drives the row list, Ctrl-chords act
         // (Ctrl+V preview / Ctrl+R rename / Ctrl+F fork), Enter resumes,
@@ -2725,6 +3134,7 @@ async fn event_loop(
                     &mcp_failed,
                     &mut resume_all,
                     &mut rename_target,
+                    &mut rewind_checkpoints,
                 )
                 .await;
                 match outcome {
@@ -2859,6 +3269,7 @@ async fn submit_route(
     mcp_failed: &[String],
     resume_all: &mut Vec<shadow_rollout::SessionSummary>,
     rename_target: &mut Option<String>,
+    rewind_checkpoints: &mut Vec<RewindCheckpoint>,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -3194,6 +3605,20 @@ async fn submit_route(
             }
             return RouteOutcome::Handled;
         }
+        // Contract 193: `/rewind` — opens the checkpoint picker from the
+        // ACTIVE session's stream. The open-time state (checkpoints +
+        // events) rides back to the loop in the rewind staging slots; the
+        // three-choice resolution consumes them.
+        SubmitRoute::Rewind => {
+            if let Some(checkpoints) =
+                open_rewind_picker(agent, store, session_id.as_deref(), model)
+            {
+                *rewind_checkpoints = checkpoints;
+            } else {
+                rewind_checkpoints.clear();
+            }
+            return RouteOutcome::Handled;
+        }
         // Contract 192: `/rename` — the picker's Ctrl+R stages a target
         // session; without staging the ACTIVE session is renamed. Empty
         // text shows the current title.
@@ -3505,7 +3930,13 @@ async fn drive_turn(
     // The prompt enters the session JSONL before the turn runs, so
     // the audit projection carries the user's input (contract 065).
     if let Some(store) = store {
-        persist_user_prompt(store, session_id, &prompt_event, model);
+        persist_user_prompt(
+            store,
+            session_id,
+            &prompt_event,
+            agent.tool_context().file_history.as_ref(),
+            model,
+        );
     }
     // Drive the turn in a nested scope: the run future borrows the
     // agent mutably, and a cancel line interrupts it via the cloned
@@ -4758,6 +5189,11 @@ pub enum SubmitRoute {
         /// The title text (may be empty — the host shows the current title).
         String,
     ),
+    /// The rewind command (contract 193): opens the checkpoint picker
+    /// (idle-only; the mid-turn submit arm refuses with a notice). No
+    /// argument form exists — any trailing text is ignored, the `/status`
+    /// discipline.
+    Rewind,
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -4925,6 +5361,16 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         return SubmitRoute::Rename(rest.trim().to_owned());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/rewind")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 193: same word-boundary rule — "/rewindfoo" is NOT this
+        // command. Arguments are ignored (the picker has no parameter
+        // form), the `/status` discipline.
+        let _ = rest;
+        return SubmitRoute::Rewind;
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -7196,6 +7642,531 @@ mod tests {
         }
     }
 
+    // ---- Contract 193: checkpoint snapshot, picker and rewind flows ----
+
+    /// An agent wired with a checkpoint engine over `ws` (workspace) and
+    /// `blobs` — the interactive-loop assembly shape.
+    fn checkpoint_agent(
+        ws: &std::path::Path,
+        blobs: &std::path::Path,
+    ) -> (
+        AgentLoop,
+        std::sync::Arc<shadow_core::filehistory::FileHistory>,
+    ) {
+        let engine = std::sync::Arc::new(shadow_core::filehistory::FileHistory::new(
+            blobs.to_path_buf(),
+            ws.to_path_buf(),
+        ));
+        // Three scripted rounds: the rewind fixture drives two tracked
+        // turns and leaves one spare for any post-rewind turn.
+        let provider = Arc::new(ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok one".to_owned(),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok two".to_owned(),
+                }],
+                vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok three".to_owned(),
+                }],
+            ],
+        ));
+        let context = Arc::new(
+            ToolContext::new(ws.to_path_buf(), std::env::temp_dir())
+                .with_file_history(std::sync::Arc::clone(&engine)),
+        );
+        (
+            AgentLoop::new(provider, Arc::new(builtin_registry()), context),
+            engine,
+        )
+    }
+
+    /// Drives two persisted turns: each contributes a prompt + checkpoint
+    /// line, one tracked file edit and a turn-completion tail. Returns the
+    /// SECOND checkpoint's seq — the first turn's snapshot is legitimately
+    /// EMPTY (nothing is tracked before the session's first edit), so the
+    /// rewind target a real operator would pick is the second one, which
+    /// records the already-modified path.
+    async fn drive_two_tracked_turns(
+        store: &shadow_rollout::SessionStore,
+        id: &str,
+        agent: &mut AgentLoop,
+        engine: &shadow_core::filehistory::FileHistory,
+        ws: &std::path::Path,
+        notice: &mut Model,
+    ) -> u64 {
+        let target = ws.join("src/lib.rs");
+        std::fs::create_dir_all(target.parent().expect("parent")).expect("dirs");
+        std::fs::write(&target, "original body").expect("seed file");
+        for (prompt_text, new_body) in [
+            ("rewrite src/lib.rs", "rewritten body"),
+            ("tweak src/lib.rs again", "final body"),
+        ] {
+            let prompt_event = agent.submit_prompt(prompt_text).expect("submits");
+            super::persist_user_prompt(
+                store,
+                Some(id),
+                &prompt_event,
+                agent.tool_context().file_history.as_ref(),
+                notice,
+            );
+            // The turn's edit: backup single point, then the tool's write.
+            let _unused = engine.backup_before_write(&target);
+            std::fs::write(&target, new_body).expect("edit");
+            let mut events = agent.run_turn().await.expect("turn completes");
+            events.push(shadow_protocol::Event {
+                seq: 0,
+                ts: chrono::Utc::now(),
+                turn_id: prompt_event.turn_id.clone(),
+                kind: shadow_protocol::EventKind::TurnCompleted {
+                    usage: None,
+                    failure: None,
+                },
+                origin: None,
+            });
+            store.append_batch(id, &events).expect("persists tail");
+        }
+        let loaded = store.resume(id).expect("resumes");
+        loaded
+            .events
+            .iter()
+            .rev()
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    shadow_protocol::EventKind::FileCheckpoint { ref source, .. }
+                        if source == shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN
+                )
+            })
+            .map(|event| event.seq)
+            .expect("the turn checkpoints persisted")
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_snapshot_at_turn_start() {
+        // Contract 193: before the turn's UserPrompt line lands exactly one
+        // `file_checkpoint` (source "turn") carrying the tracked paths with
+        // hashes and mode bits.
+        let guard = TempDirGuard::new("cp-snapshot");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+
+        // Two tracked files enter tracking through the backup single point.
+        for name in ["a.rs", "b.rs"] {
+            let path = ws.join(name);
+            std::fs::write(&path, format!("body of {name}")).expect("seed");
+            let _unused = engine.backup_before_write(&path);
+        }
+
+        let prompt_event = agent.submit_prompt("next turn").expect("submits");
+        super::persist_user_prompt(
+            &store,
+            Some(&id),
+            &prompt_event,
+            agent.tool_context().file_history.as_ref(),
+            &mut notice,
+        );
+        let loaded = store.resume(&id).expect("resumes");
+        let kinds: Vec<&str> = loaded.events.iter().map(|e| e.kind.type_name()).collect();
+        assert_eq!(
+            kinds,
+            vec!["file_checkpoint", "user_prompt"],
+            "the checkpoint immediately precedes the prompt: {kinds:?}"
+        );
+        let shadow_protocol::EventKind::FileCheckpoint { source, files } = &loaded.events[0].kind
+        else {
+            unreachable!("the kind assert above pins the shape");
+        };
+        assert_eq!(
+            source.as_str(),
+            shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN
+        );
+        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec!["a.rs", "b.rs"]);
+        for entry in files {
+            assert!(entry.hash.is_some(), "existing files carry hashes");
+            assert!(entry.mode.is_some(), "existing files carry mode bits");
+        }
+    }
+
+    #[test]
+    fn test_rewind_picker_lists_checkpoints() {
+        // Contract 193: the picker lists turn snapshots AND restore
+        // records (annotated as restore points); entries with files carry
+        // the file marker, newest first.
+        let now = std::time::SystemTime::now();
+        let entry = |path: &str, hash: Option<String>| {
+            let mode = hash.as_ref().map(|_| 0o644);
+            shadow_protocol::FileCheckpointEntry {
+                path: path.to_owned(),
+                hash,
+                mode,
+            }
+        };
+        let checkpoints = vec![
+            super::RewindCheckpoint {
+                seq: 9,
+                ts: chrono::Utc::now(),
+                source: shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE.to_owned(),
+                files: vec![],
+                prompt: None,
+            },
+            super::RewindCheckpoint {
+                seq: 7,
+                ts: chrono::Utc::now(),
+                source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                files: vec![entry("src/lib.rs", Some("aa".to_owned()))],
+                prompt: Some("fix the login bug".to_owned()),
+            },
+            super::RewindCheckpoint {
+                seq: 3,
+                ts: chrono::Utc::now(),
+                source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                files: vec![],
+                prompt: Some("start the work".to_owned()),
+            },
+            super::RewindCheckpoint {
+                seq: 1,
+                ts: chrono::Utc::now(),
+                source: shadow_protocol::FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                files: vec![],
+                prompt: None,
+            },
+        ];
+        let rows = super::filtered_rewind_rows(&checkpoints, "", now);
+        assert_eq!(rows.len(), 4, "every checkpoint lists");
+        assert!(
+            rows[0].title_line.contains("restore point"),
+            "the restore record is annotated: {}",
+            rows[0].title_line
+        );
+        assert!(
+            rows[1].meta_line.contains("1 files"),
+            "the file-bearing entry carries the marker: {}",
+            rows[1].meta_line
+        );
+        assert_eq!(rows[1].title_line, "fix the login bug");
+        assert!(
+            rows[2].meta_line.contains("no files"),
+            "the empty-file entry says so: {}",
+            rows[2].meta_line
+        );
+        // A filtered pass keeps only matching titles.
+        let filtered = super::filtered_rewind_rows(&checkpoints, "login", now);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].seq, 7);
+    }
+
+    #[tokio::test]
+    async fn test_rewind_picker_empty_state() {
+        // Contract 193: a session with zero checkpoints opens the picker
+        // WITH its empty state — no panic, no data.
+        let guard = TempDirGuard::new("cp-empty");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (agent, _engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut model = Model::default();
+        let opened = super::open_rewind_picker(&agent, Some(&store), Some(&id), &mut model);
+        assert!(opened.is_some(), "the picker opens");
+        let panel = model.rewind_picker.expect("panel set");
+        assert!(panel.rows.is_empty(), "zero checkpoints, zero rows");
+    }
+
+    #[test]
+    fn test_rewind_during_turn_refused() {
+        // Contract 193: `/rewind` is idle-only — a mid-turn submit is
+        // refused with a notice, the same discipline as `/resume`.
+        let refusal = super::busy_refusal_for("/rewind");
+        assert!(refusal.is_some(), "the refusal notice exists");
+        assert_eq!(super::busy_refusal_for("/rewindfoo"), None, "word boundary");
+    }
+
+    #[tokio::test]
+    async fn test_checkpointing_disabled_by_config() {
+        // Contract 193: no engine (features.checkpointing = false) means
+        // zero snapshot lines AND the unavailable notice — never a picker.
+        let guard = TempDirGuard::new("cp-disabled");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, _no_engine) = {
+            let provider = Arc::new(ScriptedProvider::new(
+                "deepseek-v4-flash",
+                vec![vec![shadow_provider::ProviderChunk::Text {
+                    text: "ok".to_owned(),
+                }]],
+            ));
+            let context = Arc::new(ToolContext::new(ws.clone(), std::env::temp_dir()));
+            (
+                AgentLoop::new(provider, Arc::new(builtin_registry()), context),
+                blobs,
+            )
+        };
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let prompt_event = agent.submit_prompt("turn").expect("submits");
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
+        let loaded = store.resume(&id).expect("resumes");
+        assert!(
+            loaded
+                .events
+                .iter()
+                .all(|e| !matches!(e.kind, shadow_protocol::EventKind::FileCheckpoint { .. })),
+            "no checkpoint lines without the engine"
+        );
+        let opened = super::open_rewind_picker(&agent, Some(&store), Some(&id), &mut notice);
+        assert!(opened.is_none(), "no picker without the engine");
+        let notices: Vec<String> = notice
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                shadow_tui::render::TimelineBlock::Notice { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|m| m.contains("checkpointing is disabled")),
+            "the unavailable notice renders: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewind_files_only_restores() {
+        // Contract 193: the code-only rewind restores the file content in
+        // place — the active session, its message sequence and the disk
+        // history stay untouched (no fork).
+        let guard = TempDirGuard::new("cp-files-only");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let checkpoint_seq =
+            drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
+
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let mut session_id: Option<String> = Some(id.clone());
+        let mut model = Model::default();
+        let refill = super::execute_rewind(
+            &mut agent,
+            Some(&store),
+            &mut session_id,
+            &mut model,
+            &checkpoints,
+            checkpoint_seq,
+            super::RewindMode::Code,
+        );
+        assert!(refill.is_none(), "no prompt refill on the code-only arm");
+        assert_eq!(
+            session_id.as_deref(),
+            Some(id.as_str()),
+            "the active session never changes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/lib.rs")).expect("read"),
+            "rewritten body",
+            "the file content is restored to the checkpoint's record"
+        );
+        // The session stream only gained the restore-safety line.
+        let loaded = store.resume(&id).expect("resumes");
+        assert!(
+            loaded.events.iter().any(|event| matches!(
+                event.kind,
+                shadow_protocol::EventKind::FileCheckpoint { ref source, .. }
+                    if source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE
+            )),
+            "the restore-safety checkpoint persisted"
+        );
+        assert!(
+            store
+                .session_ids()
+                .iter()
+                .all(|sid| sid != &format!("{id}-child")),
+            "no fork happened"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewind_conversation_only_forks() {
+        // Contract 193: the conversation-only rewind forks at the
+        // checkpoint seq (parent untouched), leaves disk files alone, and
+        // refills the original prompt text into the editor.
+        let guard = TempDirGuard::new("cp-conv");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let checkpoint_seq =
+            drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
+
+        let parent_events_before = store.resume(&id).expect("resumes").events.len();
+        let disk_before = std::fs::read_to_string(ws.join("src/lib.rs")).expect("read");
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let mut session_id: Option<String> = Some(id.clone());
+        let mut model = Model::default();
+        let refill = super::execute_rewind(
+            &mut agent,
+            Some(&store),
+            &mut session_id,
+            &mut model,
+            &checkpoints,
+            checkpoint_seq,
+            super::RewindMode::Conversation,
+        );
+        assert_eq!(
+            refill.as_deref(),
+            Some("tweak src/lib.rs again"),
+            "the target checkpoint's own prompt is refilled"
+        );
+        // A new forked session became active.
+        let child = session_id.expect("active session switched");
+        assert_ne!(child, id);
+        let child_loaded = store.resume(&child).expect("child resumes");
+        assert_eq!(
+            child_loaded.header.parent_id.as_deref(),
+            Some(id.as_str()),
+            "the child forks from the parent"
+        );
+        // The child's own events start after the inherited prefix
+        // (fork_at semantics: the checkpoint line is the last inherited
+        // parent event).
+        let inherited: Vec<&shadow_protocol::Event> = child_loaded
+            .events
+            .iter()
+            .take_while(|event| event.seq <= checkpoint_seq)
+            .collect();
+        assert!(
+            inherited.iter().any(|event| event.seq == checkpoint_seq),
+            "the prefix ends ON the checkpoint (inclusive)"
+        );
+        // Parent history intact, disk untouched.
+        assert_eq!(
+            store.resume(&id).expect("resumes").events.len(),
+            parent_events_before,
+            "the parent file is never rewritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/lib.rs")).expect("read"),
+            disk_before,
+            "conversation-only does not touch files"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rewind_code_and_conversation() {
+        // Contract 193: the double rewind restores the file content AND
+        // makes the forked branch the active session.
+        let guard = TempDirGuard::new("cp-both");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let checkpoint_seq =
+            drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
+
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let mut session_id: Option<String> = Some(id.clone());
+        let mut model = Model::default();
+        let refill = super::execute_rewind(
+            &mut agent,
+            Some(&store),
+            &mut session_id,
+            &mut model,
+            &checkpoints,
+            checkpoint_seq,
+            super::RewindMode::CodeAndConversation,
+        );
+        assert_eq!(refill.as_deref(), Some("tweak src/lib.rs again"));
+        let child = session_id.expect("active session switched");
+        assert_ne!(child, id, "the forked branch became active");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/lib.rs")).expect("read"),
+            "rewritten body",
+            "the file content is restored to the checkpoint's record"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_checkpoints_current_state_first() {
+        // Contract 193: ANY file restore first appends the safety
+        // checkpoint (source "restore") to the CURRENT session — the
+        // rewind itself is reversible, and the record surfaces in the
+        // picker annotated as a restore point.
+        let guard = TempDirGuard::new("cp-restore-first");
+        let ws = guard.path.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let blobs = tempfile::tempdir().expect("blobs");
+        let (mut agent, engine) = checkpoint_agent(&ws, blobs.path());
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        let id = store.create("deepseek-v4-flash").expect("creates");
+        let mut notice = Model::default();
+        let checkpoint_seq =
+            drive_two_tracked_turns(&store, &id, &mut agent, &engine, &ws, &mut notice).await;
+
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let mut session_id: Option<String> = Some(id.clone());
+        let mut model = Model::default();
+        let _unused = super::execute_rewind(
+            &mut agent,
+            Some(&store),
+            &mut session_id,
+            &mut model,
+            &checkpoints,
+            checkpoint_seq,
+            super::RewindMode::Code,
+        );
+        // The parent stream gained the restore-safety line.
+        let parent = store.resume(&id).expect("resumes");
+        let restore_line = parent
+            .events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    shadow_protocol::EventKind::FileCheckpoint { ref source, .. }
+                        if source == shadow_protocol::FILE_CHECKPOINT_SOURCE_RESTORE
+                )
+            })
+            .expect("the restore-safety checkpoint persisted");
+        // And the picker lists it, annotated.
+        let checkpoints =
+            super::load_rewind_checkpoints(&store.checkpoint_facts(&id).expect("facts"));
+        let row = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.seq == restore_line.seq)
+            .expect("the restore record loads");
+        assert!(
+            super::rewind_title_line(row).contains("restore point"),
+            "the picker annotates the restore record"
+        );
+    }
+
     fn plain_agent() -> AgentLoop {
         let provider = Arc::new(ScriptedProvider::new(
             "deepseek-v4-flash",
@@ -7218,7 +8189,7 @@ mod tests {
         let mut agent = plain_agent();
         let prompt_event = agent.submit_prompt("帮我重构").expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
         let events = agent.run_turn().await.expect("turn");
         store.append_batch(&id, &events).expect("persists");
         let loaded = store.resume(&id).expect("resumes");
@@ -7258,7 +8229,7 @@ mod tests {
         for text in ["first", "second"] {
             let prompt_event = agent.submit_prompt(text).expect("submits");
             let mut notice = Model::default();
-            super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
+            super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -7291,7 +8262,7 @@ mod tests {
         let mut agent = AgentLoop::new(provider, registry, context);
         let prompt_event = agent.submit_prompt("go").expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
         agent.run_turn().await.expect_err("turn fails");
         let mut notice = Model::default();
         let _ = super::persist_turn_tail(&store, Some(&id), agent.last_events(), 0, &mut notice);
@@ -7325,7 +8296,7 @@ mod tests {
         let (mut agent, notify) = live_turn_agent();
         let prompt_event = agent.submit_prompt("go").expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
+        super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
         let mut turn_rx = agent.subscribe();
         let mut flusher = super::LiveTurnFlusher::new(std::time::Duration::from_millis(0));
         let mut run = Box::pin(agent.run_turn());
@@ -9174,7 +10145,7 @@ mod tests {
         for text in ["prompt one", "prompt two"] {
             let prompt_event = agent.submit_prompt(text).expect("submits");
             let mut notice = Model::default();
-            super::persist_user_prompt(&store, Some(&id), &prompt_event, &mut notice);
+            super::persist_user_prompt(&store, Some(&id), &prompt_event, None, &mut notice);
             let events = agent.run_turn().await.expect("turn");
             store.append_batch(&id, &events).expect("persists");
         }
@@ -9213,7 +10184,7 @@ mod tests {
             .submit_prompt("interactive prompt")
             .expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(&store, Some(&id), &interactive_event, &mut notice);
+        super::persist_user_prompt(&store, Some(&id), &interactive_event, None, &mut notice);
         // Run-mode side (the run.rs path: submit_prompt then append).
         let mut run_agent = plain_agent();
         let run_event = run_agent.submit_prompt("run prompt").expect("submits");
@@ -9825,7 +10796,7 @@ mod tests {
     ) {
         let prompt_event = agent.submit_prompt(text).expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(store, Some(session_id), &prompt_event, &mut notice);
+        super::persist_user_prompt(store, Some(session_id), &prompt_event, None, &mut notice);
         let events = agent.run_turn().await.expect("turn");
         store.append_batch(session_id, &events).expect("persists");
     }
@@ -9949,7 +10920,7 @@ mod tests {
         };
         let prompt_event = failing.submit_prompt("failing prompt").expect("submits");
         let mut notice = Model::default();
-        super::persist_user_prompt(&store, Some(&child), &prompt_event, &mut notice);
+        super::persist_user_prompt(&store, Some(&child), &prompt_event, None, &mut notice);
         failing.run_turn().await.expect_err("turn fails");
         let _ =
             super::persist_turn_tail(&store, Some(&child), failing.last_events(), 0, &mut notice);

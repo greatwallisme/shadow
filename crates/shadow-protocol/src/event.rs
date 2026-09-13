@@ -105,6 +105,40 @@ pub const CLOSE_REASON_HANGUP: &str = "hangup";
 /// Every `SessionClosed` reason, declaration order (contract 192).
 pub const CLOSE_REASONS: [&str; 2] = [CLOSE_REASON_QUIT, CLOSE_REASON_HANGUP];
 
+/// The `FileCheckpoint` source for the per-turn snapshot (contract 193):
+/// appended immediately before each turn's `UserPrompt` line, capturing the
+/// tracked file state the turn starts from.
+pub const FILE_CHECKPOINT_SOURCE_TURN: &str = "turn";
+
+/// The `FileCheckpoint` source for the pre-restore safety snapshot
+/// (contract 193): appended before any file restore runs, so a rewind is
+/// itself reversible (the codex-rewind floor rule). These entries surface
+/// in the rewind picker annotated as restore-prior-state records.
+pub const FILE_CHECKPOINT_SOURCE_RESTORE: &str = "restore";
+
+/// Every `FileCheckpoint` source, declaration order (contract 193).
+pub const FILE_CHECKPOINT_SOURCES: [&str; 2] =
+    [FILE_CHECKPOINT_SOURCE_TURN, FILE_CHECKPOINT_SOURCE_RESTORE];
+
+/// One tracked path's state at a checkpoint (contract 193). `path` is
+/// stored cwd-relative with forward slashes; a path outside the workspace
+/// keeps its absolute form. `hash` is the SHA-256 blob key of the file's
+/// content at this point — `None` marks the path ABSENT at this point
+/// (the deletion-safety marker: a rewind may only delete a file whose
+/// later snapshots witnessed it exist). `mode` carries the captured
+/// permission bits when the path existed (`None` for an absent marker);
+/// unix captures the full permission word, windows the read-only bit
+/// projected into the same field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCheckpointEntry {
+    /// The tracked path (cwd-relative, forward slashes).
+    pub path: String,
+    /// The content blob key, or `None` when the path did not exist here.
+    pub hash: Option<String>,
+    /// The captured permission bits, or `None` for an absent marker.
+    pub mode: Option<u32>,
+}
+
 /// Discriminated event payload (HLD §2.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -515,6 +549,22 @@ pub enum EventKind {
         /// `CLOSE_REASON_*` constants).
         reason: String,
     },
+    /// A file checkpoint (contract 193): one snapshot of every tracked
+    /// path's state (`path`, content blob key or absent marker, mode).
+    /// Emitted once per turn immediately before the turn's `UserPrompt`
+    /// line (`source: "turn"`, the rewind target the picker lists) and once
+    /// before any file restore (`source: "restore"`, the reversibility
+    /// floor). The blob payloads live content-addressed under the shadow
+    /// home; the event carries only the mapping. Not an audit event —
+    /// bookkeeping about file state, the same category as `turn_usage`.
+    FileCheckpoint {
+        /// Why the snapshot ran (`"turn"` / `"restore"` — the
+        /// `FILE_CHECKPOINT_SOURCE_*` constants).
+        source: String,
+        /// The tracked paths at this point; may be empty (a pure
+        /// conversation restore point).
+        files: Vec<FileCheckpointEntry>,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -592,6 +642,7 @@ impl EventKind {
             Self::DebugTrace { .. } => "debug_trace",
             Self::SessionTitleSet { .. } => "session_title_set",
             Self::SessionClosed { .. } => "session_closed",
+            Self::FileCheckpoint { .. } => "file_checkpoint",
         }
     }
 
@@ -686,6 +737,12 @@ impl EventKind {
             // discipline — a bounded metadata loss) instead of emitting a
             // shape an older reader would reject.
             Self::SessionTitleSet { .. } | Self::SessionClosed { .. } => 14,
+            // A file checkpoint is v15 vocabulary (contract 193): the
+            // checkpointing engine only writes it. Writing into a pre-v15
+            // header file OMITS the line (the established downgrade
+            // discipline — a bounded recoverability loss) instead of
+            // emitting a shape an older reader would reject.
+            Self::FileCheckpoint { .. } => 15,
             _ => 1,
         }
     }
@@ -1908,6 +1965,16 @@ mod tests {
             .min_session_version(),
             1
         );
+        // Contract 193: a file checkpoint is v15 vocabulary — writing into
+        // a pre-v15 header file omits the line (downgrade discipline).
+        assert_eq!(
+            EventKind::FileCheckpoint {
+                source: FILE_CHECKPOINT_SOURCE_TURN.to_owned(),
+                files: Vec::new(),
+            }
+            .min_session_version(),
+            15
+        );
     }
 
     #[test]
@@ -1918,12 +1985,13 @@ mod tests {
         // 11 (subagent observability), review fix 187-F23 to 12 (the
         // usage kind loses its duplicate attribution fields), contract
         // 190 to 13 (cache observability: the cache_break_alert kind and
-        // the turn_usage diagnostic fields) and contract 192 to 14 (the
-        // resume-surface metadata kinds). Whole-block kinds roundtrip
+        // the turn_usage diagnostic fields), contract 192 to 14 (the
+        // resume-surface metadata kinds) and contract 193 to 15 (the
+        // file-checkpoint kind). Whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 14);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 15);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
@@ -1931,6 +1999,9 @@ mod tests {
         // The resume-surface constant names the vintage that introduced the
         // title / clean-close metadata kinds (contract 192).
         assert_eq!(crate::SESSION_VERSION_RESUME_SURFACE, 14);
+        // The checkpoint constant names the vintage that introduced the
+        // file_checkpoint kind (contract 193).
+        assert_eq!(crate::SESSION_VERSION_FILE_CHECKPOINT, 15);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),

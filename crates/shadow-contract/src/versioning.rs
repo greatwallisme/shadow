@@ -365,6 +365,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive metadata kinds only — header identity, no data migration",
     )
     .expect("shipped session v14 migration registers");
+    // Contract 193: the checkpointing surface — the `file_checkpoint`
+    // kind (the per-turn snapshot line the rewind picker lists and the
+    // pre-restore safety line). Additive NEW vocabulary on EVENT lines
+    // only, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 15,
+            surface: Surface::Session,
+            description: "checkpointing: file_checkpoint kind (contract 193)".to_owned(),
+        },
+        "session: additive checkpoint kind only — header identity, no data migration",
+    )
+    .expect("shipped session v15 migration registers");
     log
 }
 

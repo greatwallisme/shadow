@@ -88,6 +88,12 @@ pub enum Builtin {
     /// line at `route_submit` and applies the runtime state; this builtin
     /// only serves non-interactive dispatchers with the usage summary.
     Effort,
+    /// `/rewind`: open the checkpoint rewind picker (contract 193).
+    /// Host-driven like `/compact` — the interactive loop intercepts the
+    /// line at `route_submit`, opens the picker and resolves the
+    /// three-choice restore; this builtin only serves non-interactive
+    /// dispatchers with the usage summary.
+    Rewind,
 }
 
 impl Builtin {
@@ -103,6 +109,7 @@ impl Builtin {
             Self::Dream => "Run the memory consolidation pass",
             Self::Remember => "Append a manual memory entry",
             Self::Effort => "Show or set the reasoning effort level",
+            Self::Rewind => "Rewind files and/or conversation to a checkpoint",
         }
     }
 }
@@ -124,6 +131,7 @@ impl CommandDispatcher {
         dispatcher.register("dream", Command::Builtin(Builtin::Dream));
         dispatcher.register("remember", Command::Builtin(Builtin::Remember));
         dispatcher.register("effort", Command::Builtin(Builtin::Effort));
+        dispatcher.register("rewind", Command::Builtin(Builtin::Rewind));
         dispatcher
     }
 
@@ -238,6 +246,14 @@ impl CommandDispatcher {
             // lines before dispatch and never reaches this arm.
             Builtin::Effort => CommandResult::Output(
                 "effort: usage `/effort <low|medium|high|max>` (session only); `/effort` alone shows the current level"
+                    .to_owned(),
+            ),
+            // Contract 193: in a non-interactive dispatcher there is no
+            // picker to open; the builtin reports the usage contract. The
+            // interactive loop routes `/rewind` lines before dispatch and
+            // never reaches this arm.
+            Builtin::Rewind => CommandResult::Output(
+                "rewind: interactive only — open /rewind in the TUI to pick a checkpoint"
                     .to_owned(),
             ),
         }

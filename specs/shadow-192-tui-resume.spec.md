@@ -76,7 +76,7 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
 - 跨项目会话列举（会话天生 cwd 隔离，无全局索引）
 - 会话删除/归档（codex `/archive`、`/delete` 同型面）
 - picker 全文深搜（CC Fuse deep-search 同型）
-- `--rewind-files` 类文件状态回卷
+- `--rewind-files` 类文件状态回卷（由 shadow-193-checkpoint-rewind 承接，本合约仅交付 fork 键）
 - serve/webui/rpc 侧 resume 面（v1 仅本地 TUI 与 CLI）
 - auto-title 的多语言/长度策略调优
 

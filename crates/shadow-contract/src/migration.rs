@@ -160,6 +160,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "resume surface: session_title_set + session_closed kinds (contract 192)",
             "header unchanged; event lines gain additive session_title_set/session_closed kinds",
         ),
+        // v14 -> v15 is additive on EVENT lines only (contract 193): the
+        // host-written `file_checkpoint` kind appears only in files written
+        // by checkpointing-enabled hosts, the HEADER is untouched, and
+        // older files never contain it — the step is an identity on the
+        // header.
+        step(
+            15,
+            "checkpointing: file_checkpoint kind (contract 193)",
+            "header unchanged; event lines gain the additive file_checkpoint kind",
+        ),
     ]
 }
 

@@ -1212,6 +1212,41 @@ impl Tool for GlobTool {
     }
 }
 
+/// The write-before-edit backup single point (contract 193): every disk
+/// write from `edit` / `write` / `apply_patch` funnels here. The
+/// pre-write backup fires FIRST, fail-open — an engine IO failure logs
+/// and proceeds (the backup is a safety net, not a gate; the path just
+/// stays untracked) — and only then does the tool's own write run. The
+/// engine rides the tool context, so a `task` fan-out's subagent editor
+/// (a context clone) lands on this same seam with no second hook.
+fn tracked_write(
+    file_history: Option<&crate::filehistory::FileHistory>,
+    path: &std::path::Path,
+    contents: &str,
+) -> std::io::Result<()> {
+    if let Some(engine) = file_history {
+        match engine.backup_before_write(path) {
+            Ok(outcome) => {
+                tracing::debug!(
+                    name: "filehistory.backup.done",
+                    target = %path.display(),
+                    outcome = ?outcome,
+                    "checkpoint backup {{outcome}} for {{target}}"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    name: "filehistory.backup.failed",
+                    target = %path.display(),
+                    error_message = %error,
+                    "checkpoint backup failed (fail-open): {{error_message}} for {{target}}"
+                );
+            }
+        }
+    }
+    std::fs::write(path, contents)
+}
+
 /// `edit` — applies a string replacement to a file.
 #[derive(Debug)]
 struct EditTool;
@@ -1260,6 +1295,7 @@ impl Tool for EditTool {
             // shape.
             let (added, removed) = line_diff_counts(&old_string, &new_string);
             let display_owned = display.clone();
+            let file_history = ctx.file_history.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "edit".to_owned(),
@@ -1282,9 +1318,12 @@ impl Tool for EditTool {
                     });
                 }
                 let updated = content.replace(&old_string, &new_string);
-                std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
-                    tool: "edit".to_owned(),
-                    message: format!("{label}: {e}"),
+                // Contract 193: the write-before-edit backup single point.
+                tracked_write(file_history.as_deref(), &path, &updated).map_err(|e| {
+                    ToolError::Execution {
+                        tool: "edit".to_owned(),
+                        message: format!("{label}: {e}"),
+                    }
                 })
             })
             .await
@@ -1344,16 +1383,22 @@ impl Tool for WriteTool {
             // from it, matching the edit summary's count family. Counted
             // BEFORE the move into the blocking pool.
             let lines = content.lines().count();
-            tokio::task::spawn_blocking(move || std::fs::write(&path, content))
-                .await
-                .map_err(|e| ToolError::Execution {
-                    tool: "write".to_owned(),
-                    message: e.to_string(),
-                })?
-                .map_err(|e| ToolError::Execution {
-                    tool: "write".to_owned(),
-                    message: format!("{display}: {e}"),
-                })?;
+            let file_history = ctx.file_history.clone();
+            tokio::task::spawn_blocking(move || {
+                // Contract 193: the write-before-edit backup single point.
+                // An ENOENT target tracks as the absent marker (the
+                // create-file arm) inside the backup, then lands fresh.
+                tracked_write(file_history.as_deref(), &path, &content)
+            })
+            .await
+            .map_err(|e| ToolError::Execution {
+                tool: "write".to_owned(),
+                message: e.to_string(),
+            })?
+            .map_err(|e| ToolError::Execution {
+                tool: "write".to_owned(),
+                message: format!("{display}: {e}"),
+            })?;
             Ok(ToolOutput::ok(format!("wrote {display} (+{lines})")))
         })
     }
@@ -1388,15 +1433,19 @@ impl Tool for ApplyPatchTool {
             let patch_text = arg(&args, "patch")?.to_owned();
             let label = path.display().to_string();
             let display = label.clone();
+            let file_history = ctx.file_history.clone();
             tokio::task::spawn_blocking(move || {
                 let content = std::fs::read_to_string(&path).map_err(|e| ToolError::Execution {
                     tool: "apply_patch".to_owned(),
                     message: format!("{label}: {e}"),
                 })?;
                 let updated = apply_line_patch(&content, &patch_text)?;
-                std::fs::write(&path, updated).map_err(|e| ToolError::Execution {
-                    tool: "apply_patch".to_owned(),
-                    message: format!("{label}: {e}"),
+                // Contract 193: the write-before-edit backup single point.
+                tracked_write(file_history.as_deref(), &path, &updated).map_err(|e| {
+                    ToolError::Execution {
+                        tool: "apply_patch".to_owned(),
+                        message: format!("{label}: {e}"),
+                    }
                 })
             })
             .await
@@ -7813,5 +7862,196 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "aborts promptly, not at the 20s timeout"
         );
+    }
+    // ---- Contract 193: write-before-edit backup single point ----
+
+    /// A checkpoint seam that fails every blob write: the fail-open
+    /// stand-in for the tool-level test (the engine surfaces `Err`; the
+    /// tool must still write).
+    #[derive(Debug)]
+    struct FailingBlobFs;
+
+    impl crate::filehistory::CheckpointFs for FailingBlobFs {
+        fn stat(&self, path: &std::path::Path) -> std::io::Result<crate::filehistory::FileStat> {
+            let metadata = std::fs::metadata(path)?;
+            Ok(crate::filehistory::FileStat {
+                size: metadata.len(),
+                mtime: metadata.modified()?,
+                mode: crate::filehistory::mode_of(&metadata),
+            })
+        }
+
+        fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+
+        fn is_trackable_file(&self, path: &std::path::Path) -> bool {
+            crate::filehistory::RealFs.is_trackable_file(path)
+        }
+
+        fn write_blob(
+            &self,
+            _dir: &std::path::Path,
+            _hash: &str,
+            _bytes: &[u8],
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected blob-store outage"))
+        }
+
+        fn blob_exists(&self, _dir: &std::path::Path, _hash: &str) -> bool {
+            false
+        }
+
+        fn copy_blob(
+            &self,
+            _dir: &std::path::Path,
+            _hash: &str,
+            _dest: &std::path::Path,
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected blob-store outage"))
+        }
+
+        fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)
+        }
+
+        fn create_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(path)
+        }
+
+        fn set_mode(&self, path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+            crate::filehistory::apply_mode(path, mode)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_tracks_edit_before_write() {
+        // Contract 193: the edit tool's disk write goes through the
+        // write-before-edit backup — the PRE-edit content lands as a blob
+        // (proving the backup preceded the write: the blob holds the old
+        // bytes while the file already carries the new ones) and the path
+        // enters the engine's tracking.
+        let (dir, _guard) = temp_dir();
+        let blobs = tempfile::tempdir().expect("blob dir");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+        std::fs::write(&file, "original body").expect("writes");
+        let engine = std::sync::Arc::new(crate::filehistory::FileHistory::new(
+            blobs.path().to_path_buf(),
+            dir.clone(),
+        ));
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_file_history(std::sync::Arc::clone(&engine));
+
+        let edit = registry.get("edit").expect("edit registered");
+        let out = edit
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "path": file.to_string_lossy(),
+                    "old_string": "original",
+                    "new_string": "rewritten"
+                }),
+            )
+            .await
+            .expect("edit succeeds");
+        assert!(out.text.contains("edited"));
+
+        // The old content's blob exists (backup ran BEFORE the write).
+        let old_hash = crate::filehistory::content_hash(b"original body");
+        assert!(
+            blobs.path().join(&old_hash).exists(),
+            "the pre-write content blob landed"
+        );
+        // The tool's write itself already happened.
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "rewritten body"
+        );
+        // And the path is tracked (the next snapshot covers it).
+        assert_eq!(engine.tracked_count(), 1);
+        let entries = engine.snapshot_files();
+        assert_eq!(entries[0].path, "src/lib.rs");
+        assert_eq!(
+            entries[0].hash.as_deref(),
+            Some(crate::filehistory::content_hash(b"rewritten body").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_backup_failure_does_not_block_write() {
+        // Contract 193 fail-open: with the blob store unwritable, the
+        // edit STILL runs — the write succeeds, no panic, the path simply
+        // stays untracked (the backup is a safety net, not a gate).
+        let (dir, _guard) = temp_dir();
+        let blobs = tempfile::tempdir().expect("blob dir");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+        std::fs::write(&file, "original body").expect("writes");
+        let engine = std::sync::Arc::new(crate::filehistory::FileHistory::with_fs(
+            blobs.path().to_path_buf(),
+            dir.clone(),
+            std::sync::Arc::new(FailingBlobFs),
+        ));
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_file_history(std::sync::Arc::clone(&engine));
+
+        let edit = registry.get("edit").expect("edit registered");
+        let out = edit
+            .run(
+                &ctx,
+                serde_json::json!({
+                    "path": file.to_string_lossy(),
+                    "old_string": "original",
+                    "new_string": "rewritten"
+                }),
+            )
+            .await
+            .expect("the write proceeds through the backup outage");
+        assert!(out.text.contains("edited"));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "rewritten body"
+        );
+        assert_eq!(engine.tracked_count(), 0, "the path stays untracked");
+        assert_eq!(
+            std::fs::read_dir(blobs.path()).expect("blob dir").count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_ignores_non_edit_tool_writes() {
+        // Contract 193: only the edit / write / apply_patch family is
+        // tracked — a bash write to an untracked path stays invisible to
+        // the next snapshot (the honest limitation, CC parity).
+        let (dir, _guard) = temp_dir();
+        let blobs = tempfile::tempdir().expect("blob dir");
+        let engine = std::sync::Arc::new(crate::filehistory::FileHistory::new(
+            blobs.path().to_path_buf(),
+            dir.clone(),
+        ));
+        let registry = builtin_registry();
+        let ctx = crate::tools::ToolContext::new(dir.clone(), std::env::temp_dir())
+            .with_file_history(std::sync::Arc::clone(&engine));
+
+        let bash = registry.get("bash").expect("bash registered");
+        bash.run(
+            &ctx,
+            serde_json::json!({ "command": "echo bash-wrote-this > bash_only.txt" }),
+        )
+        .await
+        .expect("bash succeeds");
+        assert!(dir.join("bash_only.txt").exists(), "the bash write landed");
+
+        // The next turn snapshot does NOT carry the bash-written path.
+        let entries = engine.snapshot_files();
+        assert!(
+            entries.iter().all(|entry| entry.path != "bash_only.txt"),
+            "untracked by the checkpoint: {entries:?}"
+        );
+        assert!(engine.tracked_count() == 0, "nothing entered tracking");
     }
 }
