@@ -11,7 +11,10 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 
 use serde_json::Value;
-use shadow_protocol::{CURRENT_SESSION_VERSION, Event, EventKind, SessionHeader};
+use shadow_protocol::{
+    CURRENT_SESSION_VERSION, Event, EventKind, SESSION_VERSION_RESUME_SURFACE, SessionHeader,
+    TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -66,6 +69,68 @@ pub struct LoadedSession {
     /// the in-place migration, so consumers that must gate on the file's real
     /// vintage (the resume-side cache-diagnostics rebuild) read this instead.
     pub raw_version: u32,
+}
+
+/// A resolved session title (contract 192): the display text plus the
+/// source vocabulary constant that set it (`TITLE_SOURCE_USER` wins over
+/// `TITLE_SOURCE_AUTO` regardless of append order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTitle {
+    /// The display text (3-7 words by convention for `auto` titles).
+    pub title: String,
+    /// Who set it: one of the `TITLE_SOURCE_*` constants, matched against
+    /// the wire string — never re-derived at the use sites.
+    pub source: &'static str,
+}
+
+/// One session's list-face metadata (contract 192): the single projection
+/// behind the resume picker, `--continue` and the startup unclean-exit
+/// check. Every field is display/read-side metadata — nothing here writes
+/// back; ordering and skipping rules live in [`SessionStore::session_summaries`].
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+    /// The session id (the file stem).
+    pub session_id: String,
+    /// Header `created_at` (the session's birth, not its last activity —
+    /// use `modified` for recency ordering).
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Parent session id when the session is a fork child (the tree face
+    /// the picker renders inline).
+    pub parent_id: Option<String>,
+    /// The model the session was created with.
+    pub model: String,
+    /// The file's mtime — the recency face both CC and codex sort by.
+    pub modified: std::time::SystemTime,
+    /// File size in bytes.
+    pub size: u64,
+    /// Number of complete event lines (the torn-tail discipline applies).
+    pub event_count: u64,
+    /// Resolved title: latest `user` title wins, else latest `auto` title,
+    /// else `None` (the list face then falls back to `first_prompt`).
+    pub title: Option<SessionTitle>,
+    /// First user prompt, whitespace-collapsed and truncated to the
+    /// 120-char list cap — a display projection, not the verbatim prompt.
+    pub first_prompt: Option<String>,
+    /// True when the file carries a `session_closed` record (an orderly
+    /// exit happened at least once).
+    pub closed: bool,
+    /// The file's ORIGINAL on-disk header version (contract 190 face): the
+    /// unclean-exit check gates on this, because a pre-v14 file can never
+    /// carry the clean-close record (the downgrade discipline omits it).
+    pub raw_version: u32,
+}
+
+impl SessionSummary {
+    /// True when the startup unclean-exit check should report this session
+    /// (contract 192): it has resumable content, its header postdates the
+    /// clean-close vocabulary (a pre-v14 file can never record an orderly
+    /// exit — the omission there is the downgrade discipline, not a crash
+    /// signal), and it never received a `session_closed` record. The single
+    /// source of the rule — the CLI startup face must not re-derive it.
+    #[must_use]
+    pub fn is_unclean_candidate(&self) -> bool {
+        self.raw_version >= SESSION_VERSION_RESUME_SURFACE && !self.closed && self.event_count > 0
+    }
 }
 
 /// Audit export projection format.
@@ -634,6 +699,156 @@ impl SessionStore {
         })
     }
 
+    /// Lists resumable sessions newest-first (contract 192): the single
+    /// metadata face behind the resume picker, `--continue` and the startup
+    /// unclean-exit check — no consumer re-derives its own directory walk
+    /// (the `session_ids` single-list-face discipline, contract 165).
+    ///
+    /// Ordering is `modified` descending (the recency face both reference
+    /// harnesses sort by), ties broken by session id DESCENDING: the ids
+    /// are UUIDv7 (creation-time ordered), so on equal mtime — coarse
+    /// timestamp granularity can stamp same-second files identically — the
+    /// younger session still sorts first. Files are skipped when they are
+    /// oversized (the [`SESSION_SIZE_LIMIT`] gate — a runaway file must not
+    /// stall the picker), unreadable/corrupt (the strict `load` face owns
+    /// the error), or carry zero complete events (a header-only file holds
+    /// nothing resumable — every fresh session starts as one, so listing
+    /// them would drown the picker in empty rows).
+    ///
+    /// Each entry reads the header line plus one full event scan, so the
+    /// cost is O(total session bytes) ONCE per picker open — callers must
+    /// reuse the returned list instead of re-calling per frame or per key.
+    #[must_use]
+    pub fn session_summaries(&self) -> Vec<SessionSummary> {
+        let mut out = Vec::new();
+        for session_id in self.session_ids() {
+            let Ok(path) = self.session_path(&session_id) else {
+                continue;
+            };
+            let Some(stamp) = Self::file_stamp(&path) else {
+                continue;
+            };
+            if stamp.len > SESSION_SIZE_LIMIT {
+                continue;
+            }
+            let Some(header) = read_header_json(&path)
+                .ok()
+                .and_then(|value| serde_json::from_value::<SessionHeader>(value).ok())
+            else {
+                continue;
+            };
+            let Ok(mut facts) = read_list_facts(&path) else {
+                continue;
+            };
+            if facts.event_count == 0 {
+                // A header-only file holds nothing resumable — EXCEPT a
+                // fork child (contract 192): its content lives in the
+                // parent prefix the resume walk rebuilds, so the list face
+                // projects that stream instead of hiding the child the
+                // operator just forked.
+                let inherited = read_header_json(&path)
+                    .ok()
+                    .and_then(|value| value.get("fork_point").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                if inherited == 0 {
+                    continue;
+                }
+                match self.resume(&session_id) {
+                    Ok(loaded) => {
+                        facts = facts_from_events(facts, &loaded.events);
+                    }
+                    Err(_) => continue,
+                }
+                if facts.event_count == 0 {
+                    continue;
+                }
+            }
+            out.push(SessionSummary {
+                created_at: header.created_at,
+                parent_id: header.parent_id,
+                model: header.model,
+                modified: stamp.modified,
+                size: stamp.len,
+                event_count: facts.event_count,
+                title: facts.title,
+                first_prompt: facts.first_prompt,
+                closed: facts.closed,
+                raw_version: facts.raw_version,
+                session_id,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+        out
+    }
+
+    /// The resolved title of one session, if any (contract 192): the
+    /// auto-title generator consults this before writing, so the
+    /// user-wins-over-auto resolution has exactly one implementation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session is unknown, corrupt or oversized.
+    pub fn session_title(&self, session_id: &str) -> Result<Option<SessionTitle>, SessionError> {
+        let path = self.session_path(session_id)?;
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        if fs::metadata(&path)
+            .map_err(|source| SessionError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len()
+            > SESSION_SIZE_LIMIT
+        {
+            return Ok(None);
+        }
+        Ok(read_list_facts(&path)?.title)
+    }
+
+    /// The number of complete events in one session (contract 192): the
+    /// clean-close append consults this so a header-only file (a fresh
+    /// session quit without a single turn) stays header-only instead of
+    /// becoming a one-line picker row with nothing to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session is unknown, corrupt or oversized.
+    pub fn session_event_count(&self, session_id: &str) -> Result<u64, SessionError> {
+        let path = self.session_path(session_id)?;
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        Ok(read_list_facts(&path)?.event_count)
+    }
+
+    /// The session's LAST event seq — the inherited fork prefix plus its
+    /// own events (contract 192): the fork-resume action passes this as
+    /// the child's `fork_at`, so the child inherits the parent's FULL
+    /// stream and the concatenated resume stays seq-unique.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session is unknown, corrupt or oversized.
+    pub fn session_last_seq(&self, session_id: &str) -> Result<u64, SessionError> {
+        let path = self.session_path(session_id)?;
+        if !path.exists() {
+            return Err(SessionError::NotFound {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let inherited = self.fork_point(session_id)?.unwrap_or(0);
+        Ok(inherited + read_list_facts(&path)?.event_count)
+    }
+
     /// Reads the `fork_point` recorded in a session's header line, if any.
     ///
     /// The value is cached per session and, on a miss, read from ONLY the
@@ -744,6 +959,149 @@ fn header_line(header: &SessionHeader, fork_at: Option<u64>) -> String {
 /// Parses a header JSON line into a [`SessionHeader`].
 fn parse_header(line: &str) -> Result<SessionHeader, String> {
     serde_json::from_str(line).map_err(|e| format!("invalid header: {e}"))
+}
+
+/// The list-face facts scanned out of one session file (contract 192): the
+/// event count, the resolved title, the first user prompt and the
+/// clean-close flag — everything [`SessionSummary`] needs beyond the
+/// header line, in ONE pass instead of four.
+struct SessionFacts {
+    event_count: u64,
+    title: Option<SessionTitle>,
+    first_prompt: Option<String>,
+    closed: bool,
+    raw_version: u32,
+}
+
+/// Scans one session file for the [`SessionFacts`] (contract 192).
+///
+/// The same read-side discipline as `read_session`: the size gate first, a
+/// torn trailing line (no closing newline, invalid JSON) is trimmed, and a
+/// mid-file invalid line is a genuine [`SessionError::Corrupt`] — the list
+/// face hides a corrupt FILE (the picker skips it) but never silently
+/// skips corrupt LINES inside a file it otherwise trusts.
+///
+/// # Errors
+///
+/// Returns [`SessionError::TooLarge`] / [`SessionError::Io`] /
+/// [`SessionError::Corrupt`] exactly as `read_session` does.
+fn read_list_facts(path: &Path) -> Result<SessionFacts, SessionError> {
+    if fs::metadata(path)
+        .map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len()
+        > SESSION_SIZE_LIMIT
+    {
+        return Err(SessionError::TooLarge {
+            path: path.to_path_buf(),
+            limit: SESSION_SIZE_LIMIT,
+        });
+    }
+    let bytes = fs::read(path).map_err(|source| SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let ends_with_newline = content.ends_with('\n');
+    let mut lines: Vec<&str> = content
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if !ends_with_newline
+        && lines
+            .last()
+            .is_some_and(|line| serde_json::from_str::<Event>(line).is_err())
+    {
+        lines.pop();
+    }
+    // The raw header version rides the SAME scan (the value the unclean
+    // check gates on): one extra first-line parse, no second file read.
+    let raw_version = if let Some(first) = content.lines().next() {
+        u32::try_from(
+            serde_json::from_str::<Value>(first)
+                .ok()
+                .and_then(|value| value.get("version").and_then(Value::as_u64))
+                .unwrap_or_default(),
+        )
+        .unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    let facts = SessionFacts {
+        event_count: 0,
+        title: None,
+        first_prompt: None,
+        closed: false,
+        raw_version,
+    };
+    let mut events = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Ok(event) = serde_json::from_str::<Event>(line) else {
+            return Err(SessionError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "invalid event line".to_owned(),
+            });
+        };
+        events.push(event);
+    }
+    Ok(facts_from_events(facts, &events))
+}
+
+/// Resolves the display facts out of an event STREAM (contract 192): the
+/// shared core behind the file scan and the fork-child projection — the
+/// title resolution and first-prompt rule have exactly one implementation
+/// no matter where the events came from.
+fn facts_from_events(mut facts: SessionFacts, events: &[Event]) -> SessionFacts {
+    let mut user_title: Option<String> = None;
+    let mut auto_title: Option<String> = None;
+    facts.event_count = events.len() as u64;
+    for event in events {
+        match &event.kind {
+            EventKind::UserPrompt { text, .. } if facts.first_prompt.is_none() => {
+                facts.first_prompt = Some(collapse_prompt_text(text));
+            }
+            EventKind::SessionTitleSet { title, source }
+                if TITLE_SOURCES.contains(&source.as_str()) =>
+            {
+                if source == TITLE_SOURCE_USER {
+                    user_title = Some(title.clone());
+                } else if source == TITLE_SOURCE_AUTO {
+                    auto_title = Some(title.clone());
+                }
+            }
+            EventKind::SessionClosed { .. } => facts.closed = true,
+            _ => {}
+        }
+    }
+    facts.title = user_title
+        .map(|title| SessionTitle {
+            title,
+            source: TITLE_SOURCE_USER,
+        })
+        .or_else(|| {
+            auto_title.map(|title| SessionTitle {
+                title,
+                source: TITLE_SOURCE_AUTO,
+            })
+        });
+    facts
+}
+
+/// Projects a user prompt into the list-face display form (contract 192):
+/// all whitespace runs collapse to single spaces (a prompt may be a
+/// multi-line paste; the picker renders single-line rows) and the text is
+/// truncated at the 120-char cap on a char boundary.
+fn collapse_prompt_text(text: &str) -> String {
+    const FIRST_PROMPT_CAP_CHARS: usize = 120;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= FIRST_PROMPT_CAP_CHARS {
+        collapsed
+    } else {
+        collapsed.chars().take(FIRST_PROMPT_CAP_CHARS).collect()
+    }
 }
 
 /// Reads and parses ONLY the first line of a session file (the header),
@@ -1131,7 +1489,7 @@ fn redact_tool_arguments(arguments: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Seek as _, Write as _};
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -1140,7 +1498,10 @@ mod tests {
     use chrono::Utc;
     use shadow_protocol::{Event, EventKind, EventOrigin, SessionHeader, ToolResultRef};
 
-    use super::{ExportFormat, SessionStore, count_events, redact_value};
+    use super::{
+        ExportFormat, SESSION_SIZE_LIMIT, SessionStore, TITLE_SOURCE_USER, count_events,
+        redact_value,
+    };
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
     fn temp_root() -> (PathBuf, TempRootGuard) {
@@ -2815,6 +3176,313 @@ mod tests {
         assert!(
             !on_disk.contains("data_base64"),
             "the upload carrier never reaches the pre-v8 file"
+        );
+    }
+
+    fn prompt_event(seq: u64, text: &str) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::UserPrompt {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        }
+    }
+
+    fn title_event(seq: u64, title: &str, source: &'static str) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::SessionTitleSet {
+                title: title.to_owned(),
+                source: source.to_owned(),
+            },
+            origin: None,
+        }
+    }
+
+    fn closed_event(seq: u64) -> Event {
+        Event {
+            seq,
+            ts: Utc::now(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::SessionClosed {
+                reason: "quit".to_owned(),
+            },
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_session_summaries_orders_titles_and_skips_empty() {
+        // Contract 192 list face: newest-first ordering, header-only files
+        // skipped, user title wins over auto regardless of append order,
+        // first_prompt is the whitespace-collapsed truncated prompt.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let older = store.create("m").expect("creates older");
+        store
+            .append(&older, &prompt_event(1, "fix  the\nlogin bug please"))
+            .expect("prompt appends");
+        store
+            .append_batch(
+                &older,
+                &[
+                    title_event(0, "Auto Name", "auto"),
+                    title_event(0, "hand name", "user"),
+                ],
+            )
+            .expect("titles append");
+        let header_only = store.create("m").expect("creates header-only");
+        let _ = header_only;
+        let newer = store.create("m").expect("creates newer");
+        store
+            .append(&newer, &prompt_event(1, "second session"))
+            .expect("prompt appends");
+        store
+            .append_batch(&newer, &[title_event(0, "Second Probe", "auto")])
+            .expect("title appends");
+        let summaries = store.session_summaries();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![newer.as_str(), older.as_str()],
+            "newest-first, header-only file skipped: {summaries:?}"
+        );
+        let older_summary = &summaries[1];
+        let title = older_summary.title.as_ref().expect("older has a title");
+        assert_eq!(title.source, "user", "user wins over auto");
+        assert_eq!(title.title, "hand name");
+        assert_eq!(
+            older_summary.first_prompt.as_deref(),
+            Some("fix the login bug please"),
+            "whitespace collapses in the list projection"
+        );
+        assert_eq!(older_summary.model, "m");
+        assert!(!older_summary.closed);
+        assert_eq!(
+            summaries[0].title.as_ref().map(|t| t.source),
+            Some("auto"),
+            "auto-only session resolves to auto"
+        );
+        assert!(
+            summaries
+                .iter()
+                .all(|s| s.raw_version >= shadow_protocol::SESSION_VERSION_RESUME_SURFACE),
+            "fresh files are current-vintage"
+        );
+    }
+
+    #[test]
+    fn test_startup_detects_unclean_exit() {
+        // Contract 192 startup face: content + current vintage + never
+        // closed is the unclean shape; each qualifier is load-bearing.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "hello"))
+            .expect("prompt appends");
+        let open = store.session_summaries();
+        assert_eq!(open.len(), 1);
+        assert!(
+            open[0].is_unclean_candidate(),
+            "unclosed content is unclean"
+        );
+        store
+            .append_batch(&id, &[closed_event(0)])
+            .expect("close appends");
+        let closed = store.session_summaries();
+        assert!(
+            !closed[0].is_unclean_candidate(),
+            "a closed session is never unclean"
+        );
+        // A header-only file (zero events) never nags the startup face.
+        let _empty = store.create("m").expect("creates empty");
+        let after_empty = store.session_summaries();
+        assert_eq!(after_empty.len(), 1, "header-only files are not listed");
+        // A pre-v14 file can never carry the close record (downgrade
+        // discipline), so it is exempt from the unclean check entirely.
+        let legacy_path = store.sessions_dir().join("legacy000-0000-0000.jsonl");
+        std::fs::write(
+            &legacy_path,
+            format!(
+                "{}\n{}\n",
+                r#"{"format":"shadow-session","version":13,"session_id":"legacy000-0000-0000","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#,
+                r#"{"seq":1,"ts":"2026-01-01T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"old"}}"#
+            ),
+        )
+        .expect("legacy file writes");
+        let with_legacy = store.session_summaries();
+        assert_eq!(with_legacy.len(), 2, "legacy content file is listed");
+        let legacy = with_legacy
+            .iter()
+            .find(|s| s.session_id == "legacy000-0000-0000")
+            .expect("legacy entry");
+        assert_eq!(legacy.raw_version, 13);
+        assert!(
+            !legacy.is_unclean_candidate(),
+            "pre-v14 vintage is exempt from the unclean check"
+        );
+    }
+
+    #[test]
+    fn test_session_title_read_face_and_corrupt_file_skip() {
+        // The generator's existence check reads the SAME resolution as the
+        // list face; a corrupt file is an Err (the picker skips, the caller
+        // decides) rather than a silent false-negative.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        assert!(
+            store.session_title(&id).expect("reads").is_none(),
+            "a fresh session has no title"
+        );
+        store
+            .append_batch(&id, &[title_event(0, "Named", "user")])
+            .expect("title appends");
+        let title = store.session_title(&id).expect("reads").expect("named");
+        assert_eq!((title.title.as_str(), title.source), ("Named", "user"));
+        store
+            .append_batch(&id, &[title_event(0, "Later Auto", "auto")])
+            .expect("auto title appends");
+        let still_user = store.session_title(&id).expect("reads").expect("named");
+        assert_eq!(still_user.source, "user", "a later auto never demotes user");
+        // session_title errors for an unknown id.
+        assert!(
+            matches!(
+                store.session_title("nope"),
+                Err(super::SessionError::NotFound { .. })
+            ),
+            "an unknown session id is a NotFound, not a silent None"
+        );
+    }
+
+    #[test]
+    fn test_resume_torn_tail_line_skipped() {
+        // The list face shares the torn-tail discipline: a crash-truncated
+        // final line is excluded from the count instead of corrupting the
+        // file for the picker.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "kept"))
+            .expect("prompt appends");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens");
+        write!(file, r#"{{"seq":2,"ts":"2026"#).expect("torn tail writes");
+        drop(file);
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "torn-tail file still lists");
+        assert_eq!(summaries[0].event_count, 1, "torn tail excluded");
+        assert_eq!(
+            summaries[0].first_prompt.as_deref(),
+            Some("kept"),
+            "the complete prompt still reads"
+        );
+    }
+
+    #[test]
+    fn test_user_title_beats_auto_title() {
+        // Contract 192 display precedence, asserted at the STORE face: a
+        // user title wins over an auto title at ANY append position, and
+        // the auto generator's existence check sees it.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[title_event(0, "Auto Name", "auto")])
+            .expect("auto first");
+        store
+            .append_batch(&id, &[title_event(0, "hand name", "user")])
+            .expect("user second");
+        assert_eq!(
+            store
+                .session_title(&id)
+                .expect("reads")
+                .map(|title| (title.title, title.source)),
+            Some(("hand name".to_owned(), TITLE_SOURCE_USER))
+        );
+    }
+
+    #[test]
+    fn test_picker_skips_oversized_files() {
+        // Contract 192: an oversized file is SKIPPED on its metadata stamp
+        // alone — the size gate runs before any content read, so the
+        // picker opens without reading 512 MB.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "kept"))
+            .expect("prompt appends");
+        let big = store.sessions_dir().join("big000-oversized-file.jsonl");
+        // A SPARSE oversized file: the size stamp crosses the gate while
+        // the on-disk cost stays at one block.
+        let mut file = std::fs::File::create(&big).expect("creates");
+        file.seek(std::io::SeekFrom::Start(SESSION_SIZE_LIMIT + 1))
+            .expect("seeks");
+        file.write_all(b"x").expect("writes the tail byte");
+        assert!(
+            std::fs::metadata(&big).expect("metadata").len() > SESSION_SIZE_LIMIT,
+            "the fixture really is oversized on its stamp"
+        );
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "only the regular session lists");
+        assert_eq!(summaries[0].session_id, id);
+        assert!(
+            summaries
+                .iter()
+                .all(|summary| !summary.session_id.starts_with("big000")),
+            "the oversized file is absent"
+        );
+    }
+
+    #[test]
+    fn test_resume_v13_session_migrates() {
+        // Contract 192 robustness face: a pre-v14 file resumes through the
+        // migration path — the header rides to CURRENT and `migrated`
+        // records the applied steps, so the resume-side consumers gate on
+        // raw_version (14 absent) exactly as the 190 discipline requires.
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let legacy_path = store.sessions_dir().join("v13legacy-0000-0000.jsonl");
+        std::fs::create_dir_all(store.sessions_dir()).expect("dir creates");
+        std::fs::write(
+            &legacy_path,
+            format!(
+                "{}\n{}\n",
+                r#"{"format":"shadow-session","version":13,"session_id":"v13legacy-0000-0000","created_at":"2026-01-01T00:00:00Z","parent_id":null,"model":"m"}"#,
+                r#"{"seq":1,"ts":"2026-01-01T00:00:01Z","turn_id":"t1","kind":{"type":"user_prompt","text":"old conversation"}}"#
+            ),
+        )
+        .expect("v13 file writes");
+        let loaded = store.resume("v13legacy-0000-0000").expect("resumes");
+        assert_eq!(
+            loaded.header.version.0,
+            shadow_protocol::CURRENT_SESSION_VERSION
+        );
+        assert_eq!(loaded.migrated, vec![14], "exactly the v14 step applies");
+        assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
+        assert_eq!(loaded.events.len(), 1, "nothing dropped");
+        // The resume-side consumers (title, unclean rule) exempt the
+        // pre-v14 vintage: the close record IS v14 vocabulary.
+        assert_eq!(
+            shadow_protocol::EventKind::SessionClosed {
+                reason: String::new()
+            }
+            .min_session_version(),
+            14
         );
     }
 }

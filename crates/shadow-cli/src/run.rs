@@ -2497,7 +2497,7 @@ pub async fn run(
     prompt: String,
     json: bool,
     fixture: Option<String>,
-    resume: Option<String>,
+    selection: crate::ResumeSelection,
     no_approve: bool,
     debug: bool,
 ) -> ExitCode {
@@ -2653,6 +2653,23 @@ pub async fn run(
         )
     });
     let store = session_store();
+    // The `--continue` face (contract 192): the most recent resumable
+    // session in THIS project resolves directly — headless run has no
+    // picker, so an empty store is a classified startup error.
+    let resume = match &selection {
+        crate::ResumeSelection::Continue => {
+            let summaries = store.session_summaries();
+            let Some(latest) = summaries.first() else {
+                err_out("shadow: --continue found no resumable session in this project");
+                return ExitCode::from(2);
+            };
+            Some(latest.session_id.clone())
+        }
+        other => other.session_id().map(str::to_owned),
+    };
+    // Contract 192: only a session CREATED by this run earns an auto title
+    // (a resumed or continued session keeps its own naming history).
+    let fresh_session = !selection.resumes_existing();
     let mut persisted = true;
     let resolved = resolve_session(
         &store,
@@ -2803,7 +2820,48 @@ pub async fn run(
             .await;
         }
     }
+    // Contract 192 auto-title (headless face): the first turn of a fresh
+    // session generates the 3-7 word title BEFORE the process exits — the
+    // awaited shape, because a spawned task would die with the runtime and
+    // the title would silently never land.
+    if fresh_session
+        && persisted
+        && let Some(sid) = session_id.as_deref()
+    {
+        let tail = shadow_core::agent::conversation_tail_text(agent.messages());
+        maybe_auto_title(agent.provider_handle(), store.clone(), sid.to_owned(), tail).await;
+    }
     ExitCode::SUCCESS
+}
+
+/// Generates and persists the automatic session title (contract 192): one
+/// side-channel request on the SAME provider handle, skipped when any
+/// title already exists (the user-wins rule — the check re-reads the file
+/// so a `/rename` racing the spawn still wins), silent on every failure
+/// (a failed title must never surface as a session event or a notice).
+pub(crate) async fn maybe_auto_title(
+    provider: std::sync::Arc<dyn shadow_provider::Provider>,
+    store: shadow_rollout::SessionStore,
+    session_id: String,
+    tail: String,
+) {
+    if matches!(store.session_title(&session_id), Ok(Some(_))) {
+        return;
+    }
+    let Ok(title) = shadow_core::agent::generate_session_title(provider, &tail).await else {
+        return;
+    };
+    let event = shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "title".to_owned(),
+        kind: shadow_protocol::EventKind::SessionTitleSet {
+            title,
+            source: shadow_protocol::TITLE_SOURCE_AUTO.to_owned(),
+        },
+        origin: None,
+    };
+    let _ = store.append_batch(&session_id, &[event]);
 }
 
 /// Surfaces the extraction gate-denial diagnostic trail on stderr (contract

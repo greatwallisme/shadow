@@ -20,9 +20,10 @@ pub mod redact;
 pub mod session;
 
 pub use event::{
-    DEBUG_CATEGORIES, DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD,
-    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
-    DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin, ImageRefKind, TRUNCATION_MARKER,
+    CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CLOSE_REASONS, DEBUG_CATEGORIES,
+    DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
+    DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
+    ImageRefKind, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
     ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart, consolidate_deltas,
     consolidate_deltas_for_version,
 };
@@ -105,7 +106,22 @@ pub use session::{SessionFormat, SessionHeader, SessionVersion};
 /// can never serve as this gate; the pre-migration value — e.g. the
 /// on-disk header or the `migrated` step table — is the only surface
 /// that distinguishes a real v13 session from a migrated older one.)
-pub const CURRENT_SESSION_VERSION: u32 = 13;
+///
+/// v13 -> v14 (contract 192) is additive NEW vocabulary on EVENT lines
+/// only: `session_title_set` and `session_closed` appear in files written
+/// by the resume-surface hosts, the HEADER is untouched, and every
+/// v1..=13 file reads unchanged (the kinds are absent, not defaulted).
+pub const CURRENT_SESSION_VERSION: u32 = 14;
+
+/// The wire version that introduced the resume-surface metadata kinds
+/// (contract 192): `session_title_set` (user `/rename` + post-first-turn
+/// auto title) and `session_closed` (the orderly-exit record whose absence
+/// in the newest file is the unclean-exit signal). Both are NEW vocabulary,
+/// not additive fields: an older file simply never contains them, so
+/// readers need no vintage gate for correctness (unlike the v13 usage
+/// diagnostics, where defaulted additive fields could poison data) — the
+/// constant documents the surface boundary and anchors tests.
+pub const SESSION_VERSION_RESUME_SURFACE: u32 = 14;
 
 /// The wire version whose `turn_usage` rows carry the cache-diagnostics
 /// fields (contract 190): `is_first` / `is_post_compact` / the `prefix`

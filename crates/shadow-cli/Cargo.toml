@@ -28,6 +28,9 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Session-id grammar for the `/resume` argument (contract 192): UUID-shaped
+# arguments match the store directly, anything else is a title match.
+uuid = { workspace = true }
 clap = { workspace = true }
 shadow-core = { path = "../shadow-core" }
 # Feature-flag runtime state: `[flags]` config feeds FlagState at startup

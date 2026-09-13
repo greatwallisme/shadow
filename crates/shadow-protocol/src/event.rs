@@ -81,6 +81,30 @@ pub const DEBUG_CATEGORIES: [&str; 5] = [
     DEBUG_CATEGORY_CACHE_USAGE,
 ];
 
+/// The `SessionTitleSet` source written by the `/rename` command
+/// (contract 192): a user title wins over any `auto` title in the same
+/// session, at any append position.
+pub const TITLE_SOURCE_USER: &str = "user";
+/// The `SessionTitleSet` source written by the post-first-turn automatic
+/// generator (contract 192): written at most once per session and never
+/// over an existing user title.
+pub const TITLE_SOURCE_AUTO: &str = "auto";
+
+/// Every `SessionTitleSet` source, declaration order (contract 192): the
+/// list face and the generators enumerate the vocabulary HERE.
+pub const TITLE_SOURCES: [&str; 2] = [TITLE_SOURCE_USER, TITLE_SOURCE_AUTO];
+
+/// The `SessionClosed` reason for an orderly interactive quit
+/// (contract 192).
+pub const CLOSE_REASON_QUIT: &str = "quit";
+/// The `SessionClosed` reason for the terminal-hangup cleanup path
+/// (contract 192): the process is still alive long enough to append the
+/// line, so a hangup is a clean close, not a crash.
+pub const CLOSE_REASON_HANGUP: &str = "hangup";
+
+/// Every `SessionClosed` reason, declaration order (contract 192).
+pub const CLOSE_REASONS: [&str; 2] = [CLOSE_REASON_QUIT, CLOSE_REASON_HANGUP];
+
 /// Discriminated event payload (HLD §2.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -466,6 +490,31 @@ pub enum EventKind {
         /// The redacted, human-readable summary line.
         message: String,
     },
+    /// A session title was set (contract 192): either by the user
+    /// (`source: "user"`, the `/rename` command — wins over any later or
+    /// earlier automatic title) or by the post-first-turn automatic
+    /// generator (`source: "auto"`, written at most once per session and
+    /// never over an existing user title). Appended as an ordinary event
+    /// line — the title is a fact about the session, so the list face reads
+    /// the LAST one in append order; the header line is never rewritten.
+    SessionTitleSet {
+        /// The display title (3-7 words by convention for the `auto`
+        /// source; free-form for the `user` source).
+        title: String,
+        /// Who set it: `"user"` or `"auto"` (the `TITLE_SOURCE_*`
+        /// constants — never a literal at the use sites).
+        source: String,
+    },
+    /// The session closed cleanly (contract 192): appended by the host on
+    /// every orderly exit path (quit, double-Ctrl-C, hangup cleanup). Its
+    /// ABSENCE in the newest session file is the crash signal the startup
+    /// face reports — a SIGKILL / power loss cannot write the line, which
+    /// is exactly the property the unclean-exit detection relies on.
+    SessionClosed {
+        /// Why the session closed (`"quit"` / `"hangup"` — the
+        /// `CLOSE_REASON_*` constants).
+        reason: String,
+    },
 }
 
 /// The provider's terminal usage counts for one turn (shadow-162 review
@@ -541,6 +590,8 @@ impl EventKind {
             Self::SubagentCacheGuard { .. } => "subagent_cache_guard",
             Self::CacheBreakAlert { .. } => "cache_break_alert",
             Self::DebugTrace { .. } => "debug_trace",
+            Self::SessionTitleSet { .. } => "session_title_set",
+            Self::SessionClosed { .. } => "session_closed",
         }
     }
 
@@ -629,6 +680,12 @@ impl EventKind {
             // observability loss) instead of emitting a shape an older
             // reader would reject.
             Self::CacheBreakAlert { .. } => 13,
+            // Session-title and clean-close records are v14 vocabulary
+            // (contract 192): host-written metadata lines. Writing into a
+            // pre-v14 header file OMITS the line (the established downgrade
+            // discipline — a bounded metadata loss) instead of emitting a
+            // shape an older reader would reject.
+            Self::SessionTitleSet { .. } | Self::SessionClosed { .. } => 14,
             _ => 1,
         }
     }
@@ -1859,17 +1916,21 @@ mod tests {
         // (image tool results), contract 184 to 9 (the hook_failed record)
         // and to 10 (the hook additional-context record), contract 187 to
         // 11 (subagent observability), review fix 187-F23 to 12 (the
-        // usage kind loses its duplicate attribution fields) and contract
+        // usage kind loses its duplicate attribution fields), contract
         // 190 to 13 (cache observability: the cache_break_alert kind and
-        // the turn_usage diagnostic fields). Whole-block kinds roundtrip
+        // the turn_usage diagnostic fields) and contract 192 to 14 (the
+        // resume-surface metadata kinds). Whole-block kinds roundtrip
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 13);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 14);
         // The diagnostics-rebuild gate constant rides the same pin (contract
         // 190 Phase 4 review fix): it names the vintage that introduced the
         // turn_usage diagnostic fields and must never drift from this bump.
         assert_eq!(crate::SESSION_VERSION_TURN_USAGE_DIAGNOSTICS, 13);
+        // The resume-surface constant names the vintage that introduced the
+        // title / clean-close metadata kinds (contract 192).
+        assert_eq!(crate::SESSION_VERSION_RESUME_SURFACE, 14);
         for kind in [
             EventKind::ReasoningText {
                 text: "thought".to_owned(),
@@ -1877,6 +1938,17 @@ mod tests {
             EventKind::AssistantText {
                 index: 0,
                 text: "reply".to_owned(),
+            },
+            EventKind::SessionTitleSet {
+                title: "fix login bug".to_owned(),
+                source: TITLE_SOURCE_USER.to_owned(),
+            },
+            EventKind::SessionTitleSet {
+                title: "Investigate flaky test".to_owned(),
+                source: TITLE_SOURCE_AUTO.to_owned(),
+            },
+            EventKind::SessionClosed {
+                reason: CLOSE_REASON_QUIT.to_owned(),
             },
         ] {
             let event = event(1, kind.clone());

@@ -1197,6 +1197,133 @@ pub fn status_panel_key(event: &crossterm::event::Event) -> Option<StatusPanelKe
     }
 }
 
+/// One row of the `/resume` picker (contract 192): the host-computed
+/// display pair (title line + metadata line) for one session. The TUI
+/// renders the strings verbatim — the host owns every word (the title
+/// resolution and relative-time wording are host decisions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePickerRow {
+    /// The session id this row restores (the host reads it back on Enter —
+    /// the TUI never parses its own strings).
+    pub session_id: String,
+    /// The title line: resolved title, else the first-prompt fallback.
+    pub title_line: String,
+    /// The metadata line: relative time · message count · model · fork
+    /// marker · id prefix (dim-rendered).
+    pub meta_line: String,
+}
+
+/// The `/resume` picker view state (contract 192): the filtered row list
+/// (the HOST applies the filter and writes `rows` — the panel is display +
+/// navigation only, the completion-menu discipline), the filter text for
+/// the search line, the cursor, and the optional preview page. Pure data +
+/// pure navigation; no decision lives here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumePickerPanel {
+    /// The visible rows AFTER the host's filter pass.
+    pub rows: Vec<ResumePickerRow>,
+    /// The filter text (rendered in the search line; typed characters are
+    /// mirrored here by the host).
+    pub filter: String,
+    /// The cursor's row index over `rows`.
+    pub selected: usize,
+    /// The preview page for the selected session (`Ctrl+V` toggles): the
+    /// host-computed tail lines, verbatim.
+    pub preview: Option<Vec<String>>,
+}
+
+impl ResumePickerPanel {
+    /// Moves the cursor up one row, wrapping to the end (the completion
+    /// menu's wrap discipline). Empty lists clamp to zero — Enter on an
+    /// empty picker is the host's no-op, never a panic here.
+    pub fn move_up(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + self.rows.len() - 1) % self.rows.len();
+        }
+    }
+
+    /// Moves the cursor down one row, wrapping to the start.
+    pub fn move_down(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + 1) % self.rows.len();
+        }
+    }
+
+    /// Re-anchors the cursor after the host rewrote `rows` for a new
+    /// filter: keep the index when it still points at a row, else clamp to
+    /// the last row (an empty list clamps to zero).
+    pub fn clamp_selection(&mut self) {
+        if self.selected >= self.rows.len() {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    /// The selected session id, when a row exists.
+    #[must_use]
+    pub fn selected_session_id(&self) -> Option<&str> {
+        self.rows
+            .get(self.selected)
+            .map(|row| row.session_id.as_str())
+    }
+}
+
+/// The `/resume` picker's key classification (contract 192): presses only.
+/// Type-to-filter uses the plain printable characters (the CC
+/// LogSelector discipline — any printable enters the search); the action
+/// keys are Ctrl-chords so they never collide with filtering: Ctrl+V
+/// preview (CC parity), Ctrl+R rename (CC parity), Ctrl+F fork. Enter
+/// resumes, Esc/Ctrl-C closes (the modal can never trap the operator).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePickerKey {
+    /// Move the cursor up (wrapping).
+    Up,
+    /// Move the cursor down (wrapping).
+    Down,
+    /// Resume the selected session (Enter).
+    Confirm,
+    /// Close the picker (Esc or Ctrl-C).
+    Close,
+    /// A printable character joined the filter (Ctrl/Meta chords excluded).
+    FilterPush(char),
+    /// Backspace removed one filter character.
+    FilterPop,
+    /// Toggle the preview page (Ctrl+V).
+    Preview,
+    /// Rename the selected session (Ctrl+R).
+    Rename,
+    /// Fork-resume the selected session under a new id (Ctrl+F).
+    Fork,
+}
+
+/// Classifies one terminal event against the resume picker keys (contract
+/// 192): presses only — releases never navigate.
+#[must_use]
+pub fn resume_picker_key(event: &crossterm::event::Event) -> Option<ResumePickerKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let crossterm::event::Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Up => Some(ResumePickerKey::Up),
+        KeyCode::Down => Some(ResumePickerKey::Down),
+        KeyCode::Enter => Some(ResumePickerKey::Confirm),
+        KeyCode::Esc => Some(ResumePickerKey::Close),
+        KeyCode::Backspace => Some(ResumePickerKey::FilterPop),
+        KeyCode::Char('c') if ctrl => Some(ResumePickerKey::Close),
+        KeyCode::Char('v') if ctrl => Some(ResumePickerKey::Preview),
+        KeyCode::Char('r') if ctrl => Some(ResumePickerKey::Rename),
+        KeyCode::Char('f') if ctrl => Some(ResumePickerKey::Fork),
+        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::META) => {
+            Some(ResumePickerKey::FilterPush(c))
+        }
+        _ => None,
+    }
+}
+
 /// The runtime reasoning effort the status bar displays (contract 182).
 /// Same display-vocabulary discipline as [`PermissionMode`]: owned here, mapped
 /// at the CLI injection boundary. `Default` is a display-only tier: it means
@@ -1277,6 +1404,11 @@ pub struct Model {
     /// snapshot opened by the Status submit arm, closed by Esc — same
     /// modal discipline as the `/mcp` panel.
     pub status_panel: Option<StatusPanel>,
+    /// The open `/resume` picker (contract 192): a full-screen session
+    /// chooser — the host loads summaries, applies the filter and resolves
+    /// every action; the panel is display + navigation state under the
+    /// same modal discipline (the editor suspends while it is open).
+    pub resume_picker: Option<ResumePickerPanel>,
     /// The open AskUserQuestion dialog (contract 189): a full-screen MODE
     /// REPLACEMENT while a question parks on the question gate — the editor
     /// suspends for its lifetime (one modal, one focus, the 169 discipline)
@@ -1768,6 +1900,7 @@ impl Model {
             completion: None,
             mcp_panel: None,
             status_panel: None,
+            resume_picker: None,
             question: None,
             turn_count: 0,
             dreaming: false,
@@ -2082,7 +2215,15 @@ impl Model {
             // delivered — an event-driven clear here could kill the NEXT
             // ask's freshly-parked dialog if the audit event lags. (Denied
             // keeps its notice arm below.)
-            EventKind::PermissionGranted { .. } | EventKind::TodoReminderInjected { .. } => {
+            //
+            // Contract 192 joins the no-fold group: session metadata is
+            // list-face data — the picker reads titles through the store,
+            // the close record feeds the startup unclean-exit check — never
+            // timeline content a replay should render.
+            EventKind::PermissionGranted { .. }
+            | EventKind::TodoReminderInjected { .. }
+            | EventKind::SessionTitleSet { .. }
+            | EventKind::SessionClosed { .. } => {
                 // Harness/audit surfaces with no render-side fold.
             }
             EventKind::PermissionDenied {
@@ -3284,6 +3425,7 @@ impl Renderer {
         let editor_suspended = model.approval.is_some()
             || model.mcp_panel.is_some()
             || model.status_panel.is_some()
+            || model.resume_picker.is_some()
             || model.question.is_some();
         if input_height > 0 && !editor_suspended {
             // The tail is kept in view when the prompt wraps past the cap:
@@ -3326,6 +3468,9 @@ impl Renderer {
         }
         if let Some(panel) = &model.status_panel {
             self.draw_status_panel_overlay(frame, panel, area);
+        }
+        if let Some(picker) = &model.resume_picker {
+            self.draw_resume_picker_overlay(frame, picker, area);
         }
         if let Some(view) = &model.question {
             self.draw_question_overlay(frame, view, area);
@@ -3470,6 +3615,76 @@ impl Renderer {
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
         self.draw_bottom_pane(frame, area, rows, " status ".to_owned());
+    }
+
+    /// The `/resume` picker (contract 192): a full-screen mode replacement
+    /// (the AskUserQuestion shape, user ruling D3) — search line, one
+    /// two-line entry per visible row (title + dim metadata), the key
+    /// footer, and the preview page that replaces the body while open.
+    /// Every string is host-computed (`ResumePickerRow`); this pass only
+    /// lays them out and marks the cursor.
+    fn draw_resume_picker_overlay(
+        &self,
+        frame: &mut Frame,
+        picker: &ResumePickerPanel,
+        area: Rect,
+    ) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(self.span(" Resume session ", Some(self.palette.accent)));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 4 || inner.height < 2 {
+            return;
+        }
+        let mut rows: Vec<Line> = Vec::new();
+        let filter_label = if picker.filter.is_empty() {
+            "type to filter".to_owned()
+        } else {
+            format!("filter: {}", picker.filter)
+        };
+        rows.push(Line::from(self.span(filter_label, Some(self.palette.dim))));
+        if let Some(preview) = &picker.preview {
+            rows.push(Line::from(self.span(
+                "── preview (Ctrl+V back) ──".to_owned(),
+                Some(self.palette.dim),
+            )));
+            for line in preview {
+                rows.push(Line::from(self.span(line.clone(), None)));
+            }
+        } else if picker.rows.is_empty() {
+            rows.push(Line::from(self.span(
+                "no resumable sessions in this project".to_owned(),
+                Some(self.palette.dim),
+            )));
+        } else {
+            for (index, row) in picker.rows.iter().enumerate() {
+                let is_selected = index == picker.selected;
+                let marker = if is_selected { "→ " } else { "  " };
+                let mut spans = vec![
+                    self.span(
+                        format!("{marker}{}", row.title_line),
+                        is_selected.then_some(self.palette.accent),
+                    ),
+                    self.span(format!("  {}", row.meta_line), Some(self.palette.dim)),
+                ];
+                if is_selected {
+                    let style = Style::new().bg(self.palette.user_bg);
+                    for span in &mut spans {
+                        span.style = span.style.patch(style);
+                    }
+                }
+                rows.push(Line::from(spans));
+            }
+        }
+        rows.push(Line::from(self.span(
+            "enter resume · ctrl+v preview · ctrl+r rename · ctrl+f fork · type to filter · esc close",
+            Some(self.palette.dim),
+        )));
+        let paragraph = Paragraph::new(rows);
+        frame.render_widget(paragraph, inner);
     }
 
     /// The AskUserQuestion dialog (contract 189): a FULL-SCREEN mode
@@ -8729,6 +8944,127 @@ mod tests {
                 "{site} also drops the global wrapped-height memo"
             );
         }
+    }
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use super::{ResumePickerKey, ResumePickerPanel, ResumePickerRow, resume_picker_key};
+
+    #[test]
+    fn test_resume_picker_renders_rows_cursor_and_filter() {
+        // Contract 192: the picker overlays the full frame — the selected
+        // row carries the cursor marker and highlight, the metadata line
+        // renders dim beside the title, and the filter line shows the
+        // live filter text.
+        let mut model = Model::new();
+        model.resume_picker = Some(ResumePickerPanel {
+            rows: vec![
+                ResumePickerRow {
+                    session_id: "aaa11111".to_owned(),
+                    title_line: "Fix the login bug".to_owned(),
+                    meta_line: "2h ago · 4 msg · m · aaa11111".to_owned(),
+                },
+                ResumePickerRow {
+                    session_id: "bbb22222".to_owned(),
+                    title_line: "second".to_owned(),
+                    meta_line: "1d ago · 1 msg · m · bbb22222".to_owned(),
+                },
+            ],
+            filter: "fix".to_owned(),
+            selected: 0,
+            preview: None,
+        });
+        let lines = render_lines(&mut model, 80, 24);
+        let joined = lines.join("\n");
+        for needle in [
+            "Resume session",
+            "filter: fix",
+            "→ Fix the login bug",
+            "2h ago · 4 msg · m · aaa11111",
+            "  second",
+            "enter resume",
+        ] {
+            assert!(joined.contains(needle), "picker renders {needle}: {joined}");
+        }
+    }
+
+    #[test]
+    fn test_resume_picker_key_classification() {
+        // Presses only; type-to-filter takes the plain chars, actions are
+        // the Ctrl chords, Esc/Ctrl-C close.
+        let key = |code: KeyCode, modifiers: KeyModifiers| {
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(code, modifiers))
+        };
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            Some(ResumePickerKey::Preview)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(ResumePickerKey::Rename)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            Some(ResumePickerKey::Fork)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(ResumePickerKey::Close)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Char('x'), KeyModifiers::empty())),
+            Some(ResumePickerKey::FilterPush('x'))
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Backspace, KeyModifiers::empty())),
+            Some(ResumePickerKey::FilterPop)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Enter, KeyModifiers::empty())),
+            Some(ResumePickerKey::Confirm)
+        );
+        assert_eq!(
+            resume_picker_key(&key(KeyCode::Esc, KeyModifiers::empty())),
+            Some(ResumePickerKey::Close)
+        );
+        // A key RELEASE never acts.
+        let release = crossterm::event::Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::empty(),
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert_eq!(resume_picker_key(&release), None);
+    }
+
+    #[test]
+    fn test_resume_picker_navigation_clamps_on_empty() {
+        let mut panel = ResumePickerPanel::default();
+        panel.move_up();
+        panel.move_down();
+        assert_eq!(panel.selected, 0, "an empty picker never panics");
+        panel.rows = vec![
+            ResumePickerRow {
+                session_id: "a".to_owned(),
+                title_line: "a".to_owned(),
+                meta_line: String::new(),
+            },
+            ResumePickerRow {
+                session_id: "b".to_owned(),
+                title_line: "b".to_owned(),
+                meta_line: String::new(),
+            },
+        ];
+        panel.move_down();
+        assert_eq!(panel.selected, 1);
+        panel.move_down();
+        assert_eq!(panel.selected, 0, "wraps to the top");
+        panel.selected = 9;
+        panel.clamp_selection();
+        assert_eq!(panel.selected, 1, "clamps to the last row");
+        assert_eq!(
+            panel.selected_session_id(),
+            Some("b"),
+            "the id read-back feeds the host, never a string parse"
+        );
     }
 }
 

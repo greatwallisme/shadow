@@ -7,4 +7,6 @@
 
 pub mod store;
 
-pub use store::{ExportFormat, LoadedSession, SessionError, SessionStore};
+pub use store::{
+    ExportFormat, LoadedSession, SessionError, SessionStore, SessionSummary, SessionTitle,
+};

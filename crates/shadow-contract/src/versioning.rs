@@ -350,6 +350,21 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive alert kind and usage fields only — header identity, no data migration",
     )
     .expect("shipped session v13 migration registers");
+    // Contract 192: the resume surface — the `session_title_set` kind
+    // (user `/rename` + post-first-turn auto title, the last line wins)
+    // and the `session_closed` kind (the orderly-exit record whose absence
+    // in the newest file is the unclean-exit signal). Additive NEW
+    // vocabulary on EVENT lines only, header identity, no data migration.
+    log.register(
+        BreakingChange {
+            version: 14,
+            surface: Surface::Session,
+            description: "resume surface: session_title_set + session_closed kinds (contract 192)"
+                .to_owned(),
+        },
+        "session: additive metadata kinds only — header identity, no data migration",
+    )
+    .expect("shipped session v14 migration registers");
     log
 }
 

@@ -23,10 +23,12 @@ use crate::tools::{ResultLimits, ToolCallRequest, ToolContext, ToolOrchestrator,
 mod compaction;
 mod events;
 mod hooks;
+mod title;
 mod turn;
 
 pub use self::events::DebugTraceTx;
 use self::hooks::{HookEngine, HookVerdict};
+pub use self::title::{clean_title, conversation_tail_text, generate_session_title};
 
 // The reminder's lead sentence (contract 174) lives in the prompt texts
 // single source; imported above.
@@ -928,6 +930,14 @@ impl AgentLoop {
     #[must_use]
     pub fn model(&self) -> &str {
         self.provider.model()
+    }
+
+    /// The provider handle (contract 192): one clone point for host-side
+    /// one-shot requests (the auto-title generator) — the SAME `Arc` the
+    /// loop streams on, never a second provider instance.
+    #[must_use]
+    pub fn provider_handle(&self) -> Arc<dyn Provider> {
+        Arc::clone(&self.provider)
     }
 
     /// Swaps the provider's reasoning effort for the rest of the session
@@ -7843,8 +7853,9 @@ mod tests {
         // subagent observability records at v11 / contract 187, the
         // usage-kind attribution dedup at v12 / review fix 187-F23, and
         // the cache observability kind and usage fields at v13 /
-        // contract 190).
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 13);
+        // contract 190, and the resume-surface metadata kinds at v14 /
+        // contract 192).
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 14);
         let event = Event {
             seq: 2,
             ts: chrono::Utc::now(),
@@ -8014,7 +8025,7 @@ mod tests {
         // v10 / contract 184 revision, the subagent observability records
         // at v11 / contract 187). The kind roundtrips through serde
         // snake_case.
-        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 13);
+        assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 14);
         let event = Event {
             seq: 1,
             ts: chrono::Utc::now(),

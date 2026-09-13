@@ -29,9 +29,20 @@ pub struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Resume an existing session by id (applies to run / interactive).
-    #[arg(long, global = true)]
-    resume: Option<String>,
+    /// Resume an existing session by id or title (applies to run /
+    /// interactive). Without a value, interactive mode opens the session
+    /// picker at startup (contract 192); run mode requires a value.
+    #[arg(long, global = true, num_args = 0..=1)]
+    #[expect(
+        clippy::option_option,
+        reason = "the tri-state IS the contract-192 grammar: absent / bare flag (the picker) / flag with an id-or-title value — clap's num_args(0..=1) cannot express it in fewer states"
+    )]
+    resume: Option<Option<String>>,
+
+    /// Resume the most recent resumable session in this project (contract
+    /// 192; applies to run / interactive).
+    #[arg(short = 'c', long = "continue", global = true)]
+    continue_session: bool,
 
     /// Intercept operations that would require approval (never auto-approve;
     /// contract 032 one-shot trust override).
@@ -193,15 +204,60 @@ pub fn fill_debug_slot(
     let _unused = slot.set(tx);
 }
 
+/// The global switch flags, grouped (contract 192): ONE struct rides the
+/// refusal guard instead of four positional bools — the guard reads which
+/// flags are present, and the struct is built once per dispatch.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the four switches ARE the CLI's global flag set; grouping them is the point — un-grouping them back into positional bools trips fn_params_excessive_bools instead"
+)]
+#[derive(Debug, Default)]
+struct GlobalSwitches {
+    resume_present: bool,
+    continue_present: bool,
+    no_approve: bool,
+    debug: bool,
+}
+
+/// The resolved session-start selection (contract 192): the `--resume` /
+/// `--continue` grammar folded into one value every entry mode consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeSelection {
+    /// No resume flag: a fresh session.
+    Fresh,
+    /// `--continue`: the most recent resumable session in this project.
+    Continue,
+    /// `--resume <id|title>`: resume that exact session.
+    Id(String),
+    /// Bare `--resume`: interactive opens the picker (run refuses it).
+    Picker,
+}
+
+impl ResumeSelection {
+    /// True for the selections that name an EXISTING session (the run
+    /// mode's resolve_session honors exactly these two).
+    #[must_use]
+    pub fn resumes_existing(&self) -> bool {
+        matches!(self, Self::Continue | Self::Id(_))
+    }
+
+    /// The explicit session id, when the selection carries one.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Id(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 /// Rejects the global trust-overriding flags on the commands that cannot
 /// honor them (contract 032 / 048 review fix F17: ONE guard function — the
 /// per-command copy-paste blocks had already drifted, rpc rejecting only
 /// `--resume`). Returns the classified exit code when a flag must be
 /// refused. `mode` names the command in the diagnostic.
 fn reject_unsupported_flags(
-    resume: Option<&str>,
-    no_approve: bool,
-    debug: bool,
+    switches: &GlobalSwitches,
     mode: &str,
     flags: &[&str],
 ) -> Option<ExitCode> {
@@ -209,9 +265,10 @@ fn reject_unsupported_flags(
         .iter()
         .copied()
         .filter(|flag| match *flag {
-            "--resume" => resume.is_some(),
-            "--no-approve" => no_approve,
-            "--debug" => debug,
+            "--resume" => switches.resume_present,
+            "--continue" => switches.continue_present,
+            "--no-approve" => switches.no_approve,
+            "--debug" => switches.debug,
             _ => false,
         })
         .collect();
@@ -228,29 +285,61 @@ fn reject_unsupported_flags(
 
 /// Dispatches one parsed invocation. The binary `main` delegates here so
 /// integration tests can drive the same dispatch path.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat match over the subcommands: every arm is the same guard-then-delegate pair, and splitting the arms would scatter the dispatch table"
+)]
 pub async fn dispatch(cli: Cli) -> ExitCode {
     // The commands that honor neither global trust flag.
-    const NO_FLAGS: &[&str] = &["--resume", "--no-approve"];
+    const NO_FLAGS: &[&str] = &["--resume", "--continue", "--no-approve"];
     // serve additionally refuses --debug (contract 191: no session event
     // channel on the remote face).
-    const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--no-approve", "--debug"];
+    const NO_FLAGS_DEBUG: &[&str] = &["--resume", "--continue", "--no-approve", "--debug"];
+    let switches = GlobalSwitches {
+        resume_present: cli.resume.is_some(),
+        continue_present: cli.continue_session,
+        no_approve: cli.no_approve,
+        debug: cli.debug,
+    };
+    // The contract-192 selection folds the two resume flags once: both at
+    // once is a usage error, a bare `--resume` is Picker (interactive
+    // only), and `--continue` wins nothing over an explicit id because it
+    // never reaches that combination.
+    let selection = match (cli.continue_session, cli.resume) {
+        (true, Some(_)) => {
+            err_out("shadow: choose one of --continue / --resume");
+            return ExitCode::from(2);
+        }
+        (true, None) => ResumeSelection::Continue,
+        (false, Some(Some(id))) => ResumeSelection::Id(id),
+        (false, Some(None)) => ResumeSelection::Picker,
+        (false, None) => ResumeSelection::Fresh,
+    };
     match cli.command {
-        None => interactive::run(cli.resume, cli.no_approve, cli.debug).await,
+        None => interactive::run(selection, cli.no_approve, cli.debug).await,
         Some(Command::Run {
             prompt,
             json,
             fixture,
-        }) => run::run(prompt, json, fixture, cli.resume, cli.no_approve, cli.debug).await,
+        }) => {
+            // The picker is an interactive surface (contract 192): a bare
+            // `--resume` in headless run mode is a usage error, not a
+            // silent fresh session. `--continue` needs no picker — the
+            // most recent session resolves directly.
+            if selection == ResumeSelection::Picker {
+                err_out(
+                    "shadow: --resume requires a value in run mode (the picker is interactive-only)",
+                );
+                return ExitCode::from(2);
+            }
+            run::run(prompt, json, fixture, selection, cli.no_approve, cli.debug).await
+        }
         Some(Command::Rpc) => {
             // rpc accepts --no-approve (the one-shot trust override rides
             // the stdio session); only --resume is refused (contract 048).
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "rpc",
-                &["--resume"],
-            ) {
+            if let Some(code) =
+                reject_unsupported_flags(&switches, "rpc", &["--resume", "--continue"])
+            {
                 return code;
             }
             rpc::run(cli.no_approve, cli.debug).await
@@ -259,73 +348,37 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             // --debug is refused on serve (contract 191 Forbidden): the
             // remote session's log face stays on its own config surface,
             // never the session event channel.
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "serve",
-                NO_FLAGS_DEBUG,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "serve", NO_FLAGS_DEBUG) {
                 return code;
             }
             serve::run(addr).await
         }
         Some(Command::Config { init }) => {
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "config",
-                NO_FLAGS,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "config", NO_FLAGS) {
                 return code;
             }
             config_cmd(init)
         }
         Some(Command::Doctor) => {
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "doctor",
-                NO_FLAGS,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "doctor", NO_FLAGS) {
                 return code;
             }
             doctor_cmd()
         }
         Some(Command::Reload) => {
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "reload",
-                NO_FLAGS,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "reload", NO_FLAGS) {
                 return code;
             }
             reload_cmd()
         }
         Some(Command::Audit { session_id, out }) => {
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "audit",
-                NO_FLAGS,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "audit", NO_FLAGS) {
                 return code;
             }
             audit_cmd(&session_id, out)
         }
         Some(Command::Mcp { action }) => {
-            if let Some(code) = reject_unsupported_flags(
-                cli.resume.as_deref(),
-                cli.no_approve,
-                cli.debug,
-                "mcp",
-                NO_FLAGS,
-            ) {
+            if let Some(code) = reject_unsupported_flags(&switches, "mcp", NO_FLAGS) {
                 return code;
             }
             mcp_cmd(action).await

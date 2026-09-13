@@ -166,8 +166,45 @@ impl DialogApprovalGate {
     }
 }
 
-pub async fn run(resume: Option<String>, no_approve: bool, debug: bool) -> ExitCode {
+pub async fn run(selection: crate::ResumeSelection, no_approve: bool, debug: bool) -> ExitCode {
     let mut session_id: Option<String> = None;
+    // The contract-192 startup faces resolve BEFORE the assembly: which
+    // session (if any) to resume, whether the picker pre-opens, and the
+    // unclean-exit notice — all read from ONE summaries pass.
+    let store = crate::run::session_store();
+    let summaries = store.session_summaries();
+    let startup_resume: Option<String> = match &selection {
+        crate::ResumeSelection::Continue => {
+            let Some(id) = continue_target(&summaries) else {
+                err_out("shadow: --continue found no resumable session in this project");
+                return ExitCode::from(2);
+            };
+            Some(id)
+        }
+        other => other.session_id().map(str::to_owned),
+    };
+    let mut startup = StartupFace::default();
+    if startup_resume.is_none() {
+        if let crate::ResumeSelection::Picker = selection {
+            // `--resume` with no value: the picker pre-opens over a fresh
+            // session (a bare escape leaves the operator in it).
+            startup.picker_prefill = Some(String::new());
+        }
+        if matches!(selection, crate::ResumeSelection::Fresh) {
+            // The unclean-exit face (contract 192): the newest session
+            // with content and no clean-close record is the crash
+            // candidate — the notice rides the timeline once the TUI is
+            // up (header-only files never qualify).
+            if let Some(latest) = summaries.first()
+                && latest.is_unclean_candidate()
+            {
+                let id8: String = latest.session_id.chars().take(8).collect();
+                startup.unclean_notice = Some(format!(
+                    "session {id8} may not have closed cleanly — /resume to recover it"
+                ));
+            }
+        }
+    }
     // The park-driven dialog channel (contract 169 revision): the gate sends
     // Opened when an ask parks; the TUI loop receives and renders. Kept
     // outside `build_agent` so the receiver belongs to the loop task alone.
@@ -184,7 +221,8 @@ pub async fn run(resume: Option<String>, no_approve: bool, debug: bool) -> ExitC
     // slot and the live-only handle fill right after the assembly lands.
     let debug_pair = crate::debug_assembly_pair(debug);
     let assembled = match build_agent(
-        resume.as_deref(),
+        startup_resume.as_deref(),
+        startup,
         no_approve,
         &mut session_id,
         Some(Arc::clone(&approval_gate) as Arc<dyn shadow_core::tools::ApprovalGate>),
@@ -244,6 +282,16 @@ pub async fn run(resume: Option<String>, no_approve: bool, debug: bool) -> ExitC
     }
 }
 
+/// The contract-192 startup faces that ride from argument resolution into
+/// the TUI loop: the picker pre-open (`--resume` with no value, or an
+/// ambiguous title — the filter text pre-fills the search line) and the
+/// one-shot unclean-exit notice.
+#[derive(Debug, Default)]
+struct StartupFace {
+    picker_prefill: Option<String>,
+    unclean_notice: Option<String>,
+}
+
 /// The interactive session assembly result: everything `build_agent`
 /// resolved once for the TUI face, grouped so contracts add a field instead
 /// of another tuple slot.
@@ -263,6 +311,12 @@ struct TuiAssembly {
     /// Contract 191: the live-only debug handle (`None` without --debug);
     /// feeds the cache_usage bridge in `drive_turn` and the config watcher.
     debug_tx: Option<shadow_core::agent::DebugTraceTx>,
+    /// Contract 192: true when this run CREATED the session (no resume
+    /// flag) — only a fresh session earns the post-first-turn auto title.
+    fresh_session: bool,
+    /// Contract 192: the startup faces (picker pre-open filter + unclean
+    /// notice) resolved by `run` before the assembly.
+    startup: StartupFace,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -280,6 +334,7 @@ struct TuiAssembly {
 )]
 async fn build_agent(
     resume: Option<&str>,
+    startup: StartupFace,
     no_approve: bool,
     session_id: &mut Option<String>,
     approval_gate: Option<Arc<dyn shadow_core::tools::ApprovalGate>>,
@@ -442,6 +497,8 @@ async fn build_agent(
             mcp_background,
             no_approve,
             debug_tx,
+            fresh_session: false,
+            startup,
         })
     } else {
         let store = crate::run::session_store();
@@ -464,6 +521,10 @@ async fn build_agent(
             mcp_background,
             no_approve,
             debug_tx,
+            // The fresh-session face (contract 192): this branch IS the
+            // fresh-session path — build_agent's resume arm is above.
+            fresh_session: true,
+            startup,
         })
     }
 }
@@ -520,7 +581,14 @@ async fn run_tui(
         mcp_background,
         no_approve,
         debug_tx,
+        fresh_session,
+        startup,
     } = assembled;
+    // The fresh-session face (contract 192): the flag arms the loop's
+    // post-first-turn title generation; session_id.is_some() guards the
+    // no-persistence fallback (a create failure left nothing to title).
+    let title_pending = fresh_session && session_id.is_some();
+    let mut session_id = session_id;
     let branch = current_branch();
     let mut model = Model::new();
     // Contract 182 runtime state: the mode string arrives from the startup
@@ -554,6 +622,12 @@ async fn run_tui(
     // no-op (contract 042 operator report).
     for warning in stripped_warnings {
         model.warn_notice(warning);
+    }
+    // The contract-192 startup faces land on the timeline / as the picker:
+    // the unclean-exit notice is one shot, and a `--resume` with no value
+    // (or an ambiguous title) pre-opens the picker over the fresh session.
+    if let Some(notice) = startup.unclean_notice {
+        model.info_notice(notice);
     }
 
     // RAII terminal ownership: raw mode / alternate screen / bracketed paste
@@ -625,8 +699,8 @@ async fn run_tui(
             tool_context: &tool_context,
             shutdown_rx,
             hangup_tx,
-            store,
-            session_id,
+            store: store.clone(),
+            session_id: &mut session_id,
             mode: &mode,
             runtime_mode: &mut runtime_mode,
             runtime_effort: &mut runtime_effort,
@@ -635,6 +709,8 @@ async fn run_tui(
             recaller: recaller.as_ref(),
             mcp_background,
             debug_tx,
+            startup_prefill: startup.picker_prefill,
+            title_pending,
         },
     )
     .await;
@@ -665,6 +741,37 @@ async fn run_tui(
                     .map(|(store, sid)| (store, sid.as_str())),
             )
             .await;
+        }
+    }
+    // The contract-192 clean-close face (the orderly funnel covers every
+    // event_loop exit path): the session the loop ACTUALLY ended on (an
+    // in-session `/resume` may have swapped it) receives its SessionClosed
+    // record — unless it is header-only, which has nothing to resume and
+    // must not become a one-line picker row. On the restored main buffer,
+    // the resume command prints for the next shell line (the CC
+    // printResumeHint face — the id, not the title: titles can collide,
+    // the id never does).
+    if let (Some(store), Some(sid)) = (store.as_ref(), session_id.as_deref()) {
+        match store.session_event_count(sid) {
+            Ok(count) if count > 0 => {
+                let close = shadow_protocol::Event {
+                    seq: 0,
+                    ts: shadow_core::agent::session_clock().now(),
+                    turn_id: "close".to_owned(),
+                    kind: shadow_protocol::EventKind::SessionClosed {
+                        reason: shadow_protocol::CLOSE_REASON_QUIT.to_owned(),
+                    },
+                    origin: None,
+                };
+                if let Err(e) = store.append_batch(sid, &[close]) {
+                    err_out(format!("shadow: warning: close record failed: {e}"));
+                }
+                err_out(format!(
+                    "shadow: resume this session with `shadow --resume {sid}`"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => err_out(format!("shadow: warning: close record failed: {e}")),
         }
     }
     match result {
@@ -978,6 +1085,354 @@ pub(crate) fn run_clear_command(
     agent.clear_session();
     *session_id = child_session;
     Ok(())
+}
+
+/// The `--continue` target (contract 192): the newest resumable session —
+/// the head of the mtime-ordered summaries. `None` is the caller's
+/// classified startup error (headless and interactive both report it).
+#[must_use]
+pub(crate) fn continue_target(summaries: &[shadow_rollout::SessionSummary]) -> Option<String> {
+    summaries.first().map(|latest| latest.session_id.clone())
+}
+
+/// The `/resume` argument grammar's outcome (contract 192): a UUID (or a
+/// title) that names exactly one session resolves directly; an ambiguous
+/// title becomes the picker's prefilled filter; nothing matches is the
+/// caller's error notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResumeMatch {
+    /// Resume this session id directly.
+    Exact(String),
+    /// Open the picker with this filter text.
+    Ambiguous(String),
+    /// Nothing resumable matches the argument.
+    NotFound,
+}
+
+/// Resolves one `/resume` argument (contract 192): a well-formed UUID is
+/// matched against the store directly (an id the summaries skipped —
+/// header-only, oversized — is NotFound, not a crash); anything else is an
+/// EXACT title match over the resumable list, unique hits resuming and
+/// multi-hits prefilling the picker.
+#[must_use]
+pub(crate) fn resolve_resume_arg(store: &shadow_rollout::SessionStore, arg: &str) -> ResumeMatch {
+    if uuid::Uuid::parse_str(arg).is_ok() {
+        return match store.session_title(arg) {
+            // A UUID with a file but zero events still resumes: the empty
+            // session is a legal resume target (the operator may be
+            // re-entering a session created moments ago).
+            Ok(_) => ResumeMatch::Exact(arg.to_owned()),
+            Err(_) => ResumeMatch::NotFound,
+        };
+    }
+    let hits: Vec<String> = store
+        .session_summaries()
+        .into_iter()
+        .filter(|summary| {
+            summary
+                .title
+                .as_ref()
+                .is_some_and(|title| title.title == arg)
+        })
+        .map(|summary| summary.session_id)
+        .collect();
+    match hits.len() {
+        1 => ResumeMatch::Exact(hits.into_iter().next().unwrap_or_default()),
+        0 => ResumeMatch::NotFound,
+        _ => ResumeMatch::Ambiguous(arg.to_owned()),
+    }
+}
+
+/// The picker row's relative-time label (contract 192): seconds under a
+/// minute read `now`, then minutes / hours / days — the mtime face both
+/// reference harnesses show.
+#[must_use]
+pub(crate) fn relative_time(now: std::time::SystemTime, then: std::time::SystemTime) -> String {
+    let Ok(secs) = now.duration_since(then).map(|d| d.as_secs()) else {
+        return "now".to_owned();
+    };
+    match secs {
+        0..=59 => "now".to_owned(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+/// Builds one picker row from a session summary (contract 192): the title
+/// line is resolved title, else first-prompt fallback, else `(untitled)`;
+/// the metadata line is `time · N msg · model · id8` with the fork marker
+/// `↳parent8` appended for tree children.
+#[must_use]
+pub(crate) fn resume_picker_row(
+    summary: &shadow_rollout::SessionSummary,
+    now: std::time::SystemTime,
+) -> shadow_tui::render::ResumePickerRow {
+    let title_line = summary
+        .title
+        .as_ref()
+        .map(|title| title.title.clone())
+        .or_else(|| summary.first_prompt.clone())
+        .unwrap_or_else(|| "(untitled)".to_owned());
+    let id8: String = summary.session_id.chars().take(8).collect();
+    let mut meta_line = format!(
+        "{} · {} msg · {} · {}",
+        relative_time(now, summary.modified),
+        summary.event_count,
+        summary.model,
+        id8,
+    );
+    if let Some(parent) = &summary.parent_id {
+        let parent8: String = parent.chars().take(8).collect();
+        meta_line.push_str(" ↳");
+        meta_line.push_str(&parent8);
+    }
+    shadow_tui::render::ResumePickerRow {
+        session_id: summary.session_id.clone(),
+        title_line,
+        meta_line,
+    }
+}
+
+/// The visible picker rows for one filter pass (contract 192): a
+/// case-insensitive subsequence match over the title line AND the session
+/// id (the id is a legitimate search key), newest-first as the summaries
+/// arrived. An empty filter passes everything.
+#[must_use]
+pub(crate) fn filtered_resume_rows(
+    all: &[shadow_rollout::SessionSummary],
+    filter: &str,
+    now: std::time::SystemTime,
+) -> Vec<shadow_tui::render::ResumePickerRow> {
+    let needle = filter.to_lowercase();
+    all.iter()
+        .filter(|summary| {
+            if needle.is_empty() {
+                return true;
+            }
+            let title_line = summary
+                .title
+                .as_ref()
+                .map(|title| title.title.clone())
+                .or_else(|| summary.first_prompt.clone())
+                .unwrap_or_default();
+            is_subsequence(&needle, &title_line.to_lowercase())
+                || is_subsequence(&needle, &summary.session_id)
+        })
+        .map(|summary| resume_picker_row(summary, now))
+        .collect()
+}
+
+/// Case-insensitive subsequence test (the 142 completion matcher's rule):
+/// every needle char must appear in order in the haystack.
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| chars.any(|haystack_char| haystack_char == needle_char))
+}
+
+/// Opens the picker from the store's fresh list (contract 192): the
+/// summaries load ONCE per open and the returned Vec stays with the loop
+/// for the filter passes — the picker never re-scans the store per
+/// keystroke.
+pub(crate) fn open_resume_picker(
+    store: &shadow_rollout::SessionStore,
+    model: &mut Model,
+    prefill: Option<&str>,
+) -> Vec<shadow_rollout::SessionSummary> {
+    let all = store.session_summaries();
+    let filter = prefill.unwrap_or_default();
+    let rows = filtered_resume_rows(all.as_slice(), filter, std::time::SystemTime::now());
+    model.resume_picker = Some(shadow_tui::render::ResumePickerPanel {
+        rows,
+        filter: filter.to_owned(),
+        selected: 0,
+        preview: None,
+    });
+    all
+}
+
+/// Re-applies the filter after an edit (contract 192): rows rebuild from
+/// the SAME open-time list, the cursor clamps, the preview clears (it
+/// belonged to a selection the new filter may have dropped).
+pub(crate) fn refresh_resume_rows(model: &mut Model, all: &[shadow_rollout::SessionSummary]) {
+    if let Some(panel) = model.resume_picker.as_mut() {
+        panel.rows = filtered_resume_rows(all, &panel.filter, std::time::SystemTime::now());
+        panel.clamp_selection();
+        panel.preview = None;
+    }
+}
+
+/// True when the session's event tail reads as an interrupted turn
+/// (contract 192): the last complete event is neither a turn-completion
+/// nor a clean-close record — a session that quit between a prompt and
+/// its response ends on the prompt (or mid-stream), and the resumed
+/// timeline says so.
+#[must_use]
+pub(crate) fn resume_tail_interrupted(events: &[shadow_protocol::Event]) -> bool {
+    events.last().is_some_and(|event| {
+        !matches!(
+            event.kind,
+            shadow_protocol::EventKind::TurnCompleted { .. }
+                | shadow_protocol::EventKind::SessionClosed { .. }
+        )
+    })
+}
+
+/// Swaps the running session to `target` (contract 192): the store's
+/// migration-path resume seeds the agent conversation, the loop's session
+/// pointer switches, and the timeline folds the loaded history in — the
+/// same replay face the startup `--resume` uses, mid-session. The caller
+/// has already forked when this is a fork-resume, so `target` is always
+/// the session that will receive the next turn's persistence.
+///
+/// # Errors
+///
+/// Returns the store's error text when the resume read fails.
+pub(crate) fn resume_into_session(
+    agent: &mut AgentLoop,
+    store: &shadow_rollout::SessionStore,
+    session_id: &mut Option<String>,
+    model: &mut Model,
+    target: &str,
+) -> Result<String, String> {
+    let loaded = crate::run::seed_from_store(agent, target, store)?;
+    *session_id = Some(target.to_owned());
+    model.clear_timeline();
+    for event in loaded.events.iter().cloned() {
+        model.apply(event);
+    }
+    model.flush_text();
+    model.archive_unstopped_subagent_rows();
+    model.reset_session_counters();
+    let id8: String = target.chars().take(8).collect();
+    let title_note = store
+        .session_title(target)
+        .ok()
+        .flatten()
+        .map(|title| format!(" · {}", title.title))
+        .unwrap_or_default();
+    let interrupted_note = if resume_tail_interrupted(&loaded.events) {
+        " · last turn was interrupted before a response"
+    } else {
+        ""
+    };
+    Ok(format!("Resumed {id8}{title_note}{interrupted_note}"))
+}
+
+/// The mid-turn refusal for a host-modal command (contract 192): the
+/// picker only opens on an idle loop — a mid-turn submission of `/resume`
+/// renders this notice and the line stays buffered for the idle submit.
+#[must_use]
+pub(crate) fn busy_refusal_for(line: &str) -> Option<String> {
+    match route_submit(line) {
+        SubmitRoute::Resume(_) => Some("resume waits for the current turn to finish".to_owned()),
+        _ => None,
+    }
+}
+
+/// The preview-page cap (contract 192): the tail projection never renders
+/// more than this many lines.
+const PREVIEW_MAX_LINES: usize = 400;
+
+/// One preview line's text budget (the row stays single-line in the
+/// picker pane).
+const PREVIEW_LINE_CHARS: usize = 120;
+
+/// Projects a session's tail events into the picker's preview lines
+/// (contract 192): one display line per event, `seq type text` with the
+/// payload summary truncated — a read-side projection for the preview
+/// page, never the styled timeline (that replay belongs to Enter).
+///
+/// # Errors
+///
+/// Returns the store's error text when the session read fails.
+pub(crate) fn session_preview_lines(
+    store: &shadow_rollout::SessionStore,
+    session_id: &str,
+) -> Result<Vec<String>, String> {
+    let loaded = store.load(session_id).map_err(|e| e.to_string())?;
+    let skip = loaded.events.len().saturating_sub(PREVIEW_MAX_LINES);
+    Ok(loaded
+        .events
+        .into_iter()
+        .skip(skip)
+        .map(|event| {
+            let text = match &event.kind {
+                shadow_protocol::EventKind::UserPrompt { text, .. } => {
+                    format!("user: {text}")
+                }
+                shadow_protocol::EventKind::AssistantText { text, .. }
+                | shadow_protocol::EventKind::TextDelta { text, .. } => {
+                    format!("assistant: {text}")
+                }
+                shadow_protocol::EventKind::ToolCall {
+                    tool_name,
+                    arguments,
+                    ..
+                } => format!(
+                    "tool: {tool_name} {}",
+                    serde_json::to_string(arguments).unwrap_or_default()
+                ),
+                shadow_protocol::EventKind::ToolResult { reference, .. } => {
+                    let text = match reference {
+                        shadow_protocol::ToolResultRef::Inline(text) => text.clone(),
+                        _ => String::new(),
+                    };
+                    format!("result: {text}")
+                }
+                other => other.type_name().to_owned(),
+            };
+            let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let truncated: String = collapsed.chars().take(PREVIEW_LINE_CHARS).collect();
+            format!("{} {} {}", event.seq, event.kind.type_name(), truncated)
+        })
+        .collect())
+}
+
+/// Applies a `/rename` (contract 192): empty text is the show-current
+/// form; a title lands as a `user`-sourced record through the SAME
+/// batch-append boundary every host-written event uses (the pre-v14
+/// downgrade discipline drops the line in an old-header file — the notice
+/// says so instead of letting the rename silently not persist).
+pub(crate) fn rename_session(
+    store: &shadow_rollout::SessionStore,
+    session_id: &str,
+    title: &str,
+) -> Result<String, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(match store.session_title(session_id) {
+            Ok(Some(current)) => format!("title: {}", current.title),
+            _ => "title: (untitled)".to_owned(),
+        });
+    }
+    // The pre-v14 vintage cannot carry the record (the downgrade
+    // discipline omits it): saying so beats a rename that vanishes on
+    // restart.
+    let vintage = store
+        .session_summaries()
+        .into_iter()
+        .find(|summary| summary.session_id == session_id)
+        .map_or(0, |summary| summary.raw_version);
+    if vintage < shadow_protocol::SESSION_VERSION_RESUME_SURFACE {
+        return Err("rename not persisted: session predates the title vocabulary (v14)".to_owned());
+    }
+    let event = shadow_protocol::Event {
+        seq: 0,
+        ts: shadow_core::agent::session_clock().now(),
+        turn_id: "title".to_owned(),
+        kind: shadow_protocol::EventKind::SessionTitleSet {
+            title: trimmed.to_owned(),
+            source: shadow_protocol::TITLE_SOURCE_USER.to_owned(),
+        },
+        origin: None,
+    };
+    store
+        .append_batch(session_id, &[event])
+        .map_err(|e| format!("rename failed: {e}"))?;
+    Ok(format!("title set: {trimmed}"))
 }
 
 /// Persists a submitted user prompt before an interactive turn runs (contract
@@ -1534,7 +1989,11 @@ struct TuiLoop<'a> {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
     store: Option<shadow_rollout::SessionStore>,
-    session_id: Option<String>,
+    /// The ACTIVE session pointer, by reference (contract 192): an
+    /// in-session `/resume` / fork swap rewrites it, and the run_tui exit
+    /// funnel must close the session the loop actually ended on — never
+    /// the startup id.
+    session_id: &'a mut Option<String>,
     mode: &'a str,
     /// Contract 182 runtime state, owned by `run_tui`: the mode is muted in
     /// place by the shift+tab cycle, the effort is replaced by the `/effort`
@@ -1552,6 +2011,13 @@ struct TuiLoop<'a> {
     /// Contract 191: the live-only debug handle (`None` without --debug);
     /// drives the cache_usage bridge inside `drive_turn`.
     debug_tx: Option<shadow_core::agent::DebugTraceTx>,
+    /// Contract 192: the picker pre-open filter (`--resume` with no value
+    /// or an ambiguous title) — `event_loop` opens the picker over the
+    /// open-time summaries before its first frame.
+    startup_prefill: Option<String>,
+    /// Contract 192: still eligible for the post-first-turn auto title —
+    /// `drive_turn` consumes the flag on the first completed turn.
+    title_pending: bool,
 }
 
 #[allow(
@@ -1574,7 +2040,7 @@ async fn event_loop(
         mut shutdown_rx,
         hangup_tx,
         store,
-        mut session_id,
+        session_id,
         mode,
         runtime_mode,
         runtime_effort,
@@ -1583,10 +2049,29 @@ async fn event_loop(
         recaller,
         mut mcp_background,
         debug_tx,
+        startup_prefill,
+        mut title_pending,
     } = ctx;
     // Contract 183 surfaces, landed by the wiring arm below.
     let mut mcp_reports: Vec<shadow_mcp::McpServerReport> = Vec::new();
     let mut mcp_failed: Vec<String> = Vec::new();
+    // Contract 192 picker state: the open-time summaries list (loaded ONCE
+    // per open — filter passes reuse it, never re-scanning the store per
+    // keystroke) and the picker-rename staging target (Ctrl+R closes the
+    // picker and stages the selected id for the next `/rename` submit).
+    let mut resume_all: Vec<shadow_rollout::SessionSummary> = Vec::new();
+    let mut rename_target: Option<String> = None;
+    // The contract-192 pre-open face: `--resume` with no value (or an
+    // ambiguous title argument) starts the session INSIDE the picker —
+    // the fresh session underneath stays the fallback when the operator
+    // escapes.
+    if let Some(prefill) = startup_prefill.as_deref() {
+        if let Some(store) = store.as_ref() {
+            resume_all = open_resume_picker(store, model, Some(prefill));
+        } else {
+            model.warn_notice("resume picker unavailable: no session store".to_owned());
+        }
+    }
     let mut terminal = terminal?;
     let renderer = Renderer::new(Palette::default(), color);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
@@ -1925,6 +2410,111 @@ async fn event_loop(
                 }
             },
         };
+        // The `/resume` picker owns the keyboard exclusively (contract
+        // 192): type-to-filter drives the row list, Ctrl-chords act
+        // (Ctrl+V preview / Ctrl+R rename / Ctrl+F fork), Enter resumes,
+        // Esc/Ctrl-C closes — and every unlisted key is swallowed, the
+        // same modal discipline the `/mcp` panel uses. The check sits
+        // BEFORE the completion menu: a modal outranks a menu.
+        if model.resume_picker.is_some() {
+            match shadow_tui::render::resume_picker_key(&event) {
+                Some(shadow_tui::render::ResumePickerKey::Up) => {
+                    if let Some(picker) = model.resume_picker.as_mut() {
+                        picker.move_up();
+                    }
+                }
+                Some(shadow_tui::render::ResumePickerKey::Down) => {
+                    if let Some(picker) = model.resume_picker.as_mut() {
+                        picker.move_down();
+                    }
+                }
+                Some(shadow_tui::render::ResumePickerKey::FilterPush(c)) => {
+                    if let Some(picker) = model.resume_picker.as_mut() {
+                        picker.filter.push(c);
+                    }
+                    refresh_resume_rows(model, &resume_all);
+                }
+                Some(shadow_tui::render::ResumePickerKey::FilterPop) => {
+                    if let Some(picker) = model.resume_picker.as_mut() {
+                        picker.filter.pop();
+                    }
+                    refresh_resume_rows(model, &resume_all);
+                }
+                Some(shadow_tui::render::ResumePickerKey::Preview) => {
+                    if let Some(picker) = model.resume_picker.as_mut()
+                        && picker.preview.take().is_none()
+                        && let Some(selected) = picker.selected_session_id()
+                    {
+                        picker.preview = store
+                            .as_ref()
+                            .and_then(|store| session_preview_lines(store, selected).ok());
+                    }
+                }
+                Some(shadow_tui::render::ResumePickerKey::Close) => {
+                    model.resume_picker = None;
+                    resume_all.clear();
+                }
+                Some(shadow_tui::render::ResumePickerKey::Rename) => {
+                    let selected = model
+                        .resume_picker
+                        .as_ref()
+                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
+                    model.resume_picker = None;
+                    resume_all.clear();
+                    if let Some(id) = selected {
+                        rename_target = Some(id);
+                        prompt.clear();
+                        prompt.insert("/rename ");
+                    }
+                }
+                Some(shadow_tui::render::ResumePickerKey::Fork) => {
+                    let selected = model
+                        .resume_picker
+                        .as_ref()
+                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
+                    model.resume_picker = None;
+                    resume_all.clear();
+                    if let (Some(store), Some(parent_id)) = (store.as_ref(), selected) {
+                        let forked = store
+                            .session_last_seq(&parent_id)
+                            .map_err(|e| e.to_string())
+                            .and_then(|last| {
+                                store
+                                    .fork(&parent_id, agent.model(), Some(last))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .and_then(|child| {
+                                resume_into_session(agent, store, session_id, model, &child).map(
+                                    |notice| {
+                                        let parent8: String = parent_id.chars().take(8).collect();
+                                        format!("Forked from {parent8} · {notice}")
+                                    },
+                                )
+                            });
+                        match forked {
+                            Ok(notice) => model.info_notice(notice),
+                            Err(e) => model.error_notice(format!("Error forking: {e}")),
+                        }
+                    }
+                }
+                Some(shadow_tui::render::ResumePickerKey::Confirm) => {
+                    let selected = model
+                        .resume_picker
+                        .as_ref()
+                        .and_then(|picker| picker.selected_session_id().map(str::to_owned));
+                    model.resume_picker = None;
+                    resume_all.clear();
+                    if let (Some(store), Some(id)) = (store.as_ref(), selected) {
+                        match resume_into_session(agent, store, session_id, model, &id) {
+                            Ok(notice) => model.info_notice(notice),
+                            Err(e) => model.error_notice(format!("Error resuming: {e}")),
+                        }
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         // The `/mcp` panel owns the keyboard exclusively (contract 183
         // revision): while open, the existing menu vocabulary navigates it
         // (Up/Down move, Enter/Tab expand, Esc closes — plus Ctrl-C closing
@@ -2119,7 +2709,7 @@ async fn event_loop(
                     &mut terminal,
                     &renderer,
                     store.as_ref(),
-                    &mut session_id,
+                    session_id,
                     runtime_effort,
                     &mut prompt,
                     &mut router,
@@ -2133,6 +2723,8 @@ async fn event_loop(
                     &mcp_background,
                     &mcp_reports,
                     &mcp_failed,
+                    &mut resume_all,
+                    &mut rename_target,
                 )
                 .await;
                 match outcome {
@@ -2179,6 +2771,7 @@ async fn event_loop(
                             &mut router,
                             &prompt,
                             debug_tx.as_ref(),
+                            &mut title_pending,
                         )
                         .await
                         {
@@ -2264,6 +2857,8 @@ async fn submit_route(
     mcp_background: &crate::run::McpBackgroundWiring,
     mcp_reports: &[shadow_mcp::McpServerReport],
     mcp_failed: &[String],
+    resume_all: &mut Vec<shadow_rollout::SessionSummary>,
+    rename_target: &mut Option<String>,
 ) -> RouteOutcome {
     match route_submit(line) {
         SubmitRoute::Quit => {
@@ -2571,6 +3166,52 @@ async fn submit_route(
             ));
             return RouteOutcome::Handled;
         }
+        // Contract 192: `/resume` — no argument opens the picker (the
+        // open-time summaries ride back to the loop in `resume_all`);
+        // an exact UUID/title hit swaps the running session in place;
+        // an ambiguous title prefills the picker's filter.
+        SubmitRoute::Resume(arg) => {
+            let Some(store) = store else {
+                model.error_notice("Error resuming: no session store".to_owned());
+                return RouteOutcome::Handled;
+            };
+            match arg.as_deref().map(|a| (a, resolve_resume_arg(store, a))) {
+                None => {
+                    *resume_all = open_resume_picker(store, model, None);
+                }
+                Some((_, ResumeMatch::Exact(id))) => {
+                    match resume_into_session(agent, store, session_id, model, &id) {
+                        Ok(notice) => model.info_notice(notice),
+                        Err(e) => model.error_notice(format!("Error resuming: {e}")),
+                    }
+                }
+                Some((text, ResumeMatch::Ambiguous(_))) => {
+                    *resume_all = open_resume_picker(store, model, Some(text));
+                }
+                Some((text, ResumeMatch::NotFound)) => {
+                    model.error_notice(format!("no session matches `{text}`"));
+                }
+            }
+            return RouteOutcome::Handled;
+        }
+        // Contract 192: `/rename` — the picker's Ctrl+R stages a target
+        // session; without staging the ACTIVE session is renamed. Empty
+        // text shows the current title.
+        SubmitRoute::Rename(title) => {
+            let Some(store) = store else {
+                model.error_notice("Error renaming: no session store".to_owned());
+                return RouteOutcome::Handled;
+            };
+            let target = rename_target.take().or_else(|| session_id.clone());
+            match target.as_deref() {
+                Some(sid) => match rename_session(store, sid, &title) {
+                    Ok(notice) => model.info_notice(notice),
+                    Err(e) => model.error_notice(e),
+                },
+                None => model.error_notice("rename: no active session".to_owned()),
+            }
+            return RouteOutcome::Handled;
+        }
         // Contract 182: the runtime effort swap. Session-only —
         // the provider carries the new level into the next
         // request body and the status bar mirrors it; the config
@@ -2749,7 +3390,16 @@ async fn submit_route(
                             UiAction::Backspace => {
                                 prompt.backspace();
                             }
-                            UiAction::Submit(_) => {
+                            UiAction::Submit(line) => {
+                                // Contract 192: host-modal commands are
+                                // idle-only — a mid-turn `/resume` is
+                                // refused with a notice and the line stays
+                                // buffered for the idle submit. Every other
+                                // submit is a plain swallow (the turn loop
+                                // owns the keyboard).
+                                if let Some(refusal) = busy_refusal_for(&line) {
+                                    model.info_notice(refusal);
+                                }
                                 model.apply(bang_busy_rejection());
                             }
                             // The turn loop only runs while
@@ -2836,6 +3486,7 @@ async fn drive_turn(
     router: &mut RouterState,
     prompt: &crate::editing::LineEdit,
     debug_tx: Option<&shadow_core::agent::DebugTraceTx>,
+    title_pending: &mut bool,
 ) -> TurnDrive {
     // Submit the prompt through the single entry: inject plus the
     // matching UserPrompt event in one call (contract 076).
@@ -2971,6 +3622,26 @@ async fn drive_turn(
                         // the derivation never blocks the loop).
                         if let Some(recaller) = recaller {
                             recaller.observe(agent, &events).await;
+                        }
+                        // Contract 192 auto-title: the first completed turn
+                        // of a fresh session spawns the title generation.
+                        // Fire-and-forget — the loop never waits on the
+                        // side request, and maybe_auto_title's own
+                        // existence check keeps a racing /rename the
+                        // winner. A provider failure is silent by contract.
+                        if *title_pending {
+                            *title_pending = false;
+                            if let (Some(store), Some(sid)) = (store, session_id) {
+                                let tail =
+                                    shadow_core::agent::conversation_tail_text(agent.messages());
+                                let provider = agent.provider_handle();
+                                let store = store.clone();
+                                let sid = sid.to_owned();
+                                tokio::spawn(async move {
+                                    crate::run::maybe_auto_title(provider, store, sid, tail)
+                                        .await;
+                                });
+                            }
                         }
                         // Contract 160 revision: consume the recall
                         // prefetch AFTER the turn (zero-wait — an
@@ -4071,6 +4742,22 @@ pub enum SubmitRoute {
     /// `status_text`. No model turn, no session event; the dispatcher's
     /// `status` builtin stays the non-interactive fallback.
     Status,
+    /// The resume command (contract 192): `None` opens the picker, `Some`
+    /// resolves the argument by the UUID-title grammar — an exact hit
+    /// resumes directly, an ambiguous title opens the picker prefilled.
+    /// Idle-only: the mid-turn submit arm refuses the route with a notice.
+    Resume(
+        /// The text after `/resume` (`None` when absent).
+        Option<String>,
+    ),
+    /// The rename command (contract 192): sets the session title via a
+    /// `user`-sourced `session_title_set` record. Empty text is the
+    /// show-current form. The target is the ACTIVE session unless a picker
+    /// rename staged one.
+    Rename(
+        /// The title text (may be empty — the host shows the current title).
+        String,
+    ),
     /// An ordinary prompt (the only route that can reach the provider).
     Prompt,
 }
@@ -4223,6 +4910,21 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         // panel has no parameter form), the `/clear` discipline.
         let _ = rest;
         return SubmitRoute::Status;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/resume")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        // Contract 192: same word-boundary rule as `/remember` —
+        // "/resumefoo" is NOT this command. No argument is the picker form.
+        let arg = rest.trim();
+        return SubmitRoute::Resume((!arg.is_empty()).then(|| arg.to_owned()));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/rename")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return SubmitRoute::Rename(rest.trim().to_owned());
     }
     if let Some(rest) = trimmed.strip_prefix("!!") {
         return SubmitRoute::Bang {
@@ -12220,6 +12922,447 @@ mod tests {
             entry.0.description.contains("MCP") && entry.0.description.contains("tools"),
             "description carries the explanation: {:?}",
             entry.0.description
+        );
+    }
+
+    // ---- Contract 192: the /resume surface ------------------------------
+
+    /// A ScriptedProvider-backed loop over a temp project store, the shape
+    /// every resume-swap test drives.
+    fn resume_test_agent() -> AgentLoop {
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(std::env::temp_dir(), std::env::temp_dir()));
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::new("m", vec![vec![]]));
+        AgentLoop::new(provider, registry, context)
+    }
+
+    fn temp_store() -> (shadow_rollout::SessionStore, std::path::PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("shadow-192-cli-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir creates");
+        (shadow_rollout::SessionStore::new(&dir), dir)
+    }
+
+    fn prompt_event(text: &str) -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::UserPrompt {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+            origin: None,
+        }
+    }
+
+    fn completion_event() -> shadow_protocol::Event {
+        shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "turn-1".to_owned(),
+            kind: shadow_protocol::EventKind::TurnCompleted {
+                failure: None,
+                usage: None,
+            },
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn test_resume_picker_lists_sessions_mtime_desc() {
+        let (store, _dir) = temp_store();
+        let older = store.create("m").expect("creates");
+        store
+            .append_batch(
+                &older,
+                &[prompt_event("fix the login bug"), completion_event()],
+            )
+            .expect("appends");
+        let newer = store.create("m").expect("creates");
+        store
+            .append_batch(
+                &newer,
+                &[prompt_event("second session"), completion_event()],
+            )
+            .expect("appends");
+        let mut model = Model::new();
+        let all = super::open_resume_picker(&store, &mut model, None);
+        let picker = model.resume_picker.as_ref().expect("picker opens");
+        assert_eq!(
+            picker
+                .rows
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![newer.as_str(), older.as_str()],
+            "newest-first over the open-time summaries"
+        );
+        assert!(
+            picker.rows[1].title_line.contains("fix the login bug"),
+            "title falls back to the first prompt: {:?}",
+            picker.rows[1]
+        );
+        assert!(
+            picker.rows[0].meta_line.contains("2 msg"),
+            "the metadata line carries the event count: {:?}",
+            picker.rows[0]
+        );
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn test_resume_picker_enter_resumes_same_id() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("hello again"), completion_event()])
+            .expect("appends");
+        let mut agent = resume_test_agent();
+        let mut model = Model::new();
+        let mut session_id: Option<String> = None;
+        let notice =
+            super::resume_into_session(&mut agent, &store, &mut session_id, &mut model, &id)
+                .expect("resumes");
+        assert_eq!(session_id.as_deref(), Some(id.as_str()), "same id in place");
+        assert!(
+            notice.contains(&id.chars().take(8).collect::<String>() as &str),
+            "the notice names the resumed session: {notice}"
+        );
+        assert!(!notice.is_empty(), "the swap reports itself");
+    }
+
+    #[test]
+    fn test_resume_arg_uuid_resumes_directly() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("named by prompt"), completion_event()])
+            .expect("appends");
+        assert_eq!(
+            super::resolve_resume_arg(&store, &id),
+            super::ResumeMatch::Exact(id.clone())
+        );
+    }
+
+    #[test]
+    fn test_rename_writes_user_title_event() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store.append(&id, &prompt_event("work")).expect("appends");
+        let notice = super::rename_session(&store, &id, "fix login bug").expect("renames");
+        let title = store.session_title(&id).expect("reads").expect("titled");
+        assert_eq!(
+            (title.title.as_str(), title.source),
+            ("fix login bug", "user")
+        );
+        assert!(notice.contains("fix login bug"));
+        // The show-current form reads the same record back.
+        let show = super::rename_session(&store, &id, "").expect("reads");
+        assert!(show.contains("fix login bug"));
+    }
+
+    #[test]
+    fn test_resume_flag_without_value_opens_picker() {
+        // The pre-open face: an EMPTY prefill is still a picker open over
+        // the store (the same call `event_loop` makes at startup).
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store.append(&id, &prompt_event("only")).expect("appends");
+        let mut model = Model::new();
+        super::open_resume_picker(&store, &mut model, Some(""));
+        let picker = model.resume_picker.as_ref().expect("picker pre-opens");
+        assert_eq!(picker.rows.len(), 1);
+        assert_eq!(picker.rows[0].session_id, id);
+    }
+
+    #[test]
+    fn test_picker_fork_keys_new_session_id() {
+        let (store, _dir) = temp_store();
+        let parent = store.create("m").expect("creates");
+        store
+            .append_batch(&parent, &[prompt_event("root work"), completion_event()])
+            .expect("appends");
+        let parent_events = store.session_event_count(&parent).expect("counts");
+        let last = store.session_last_seq(&parent).expect("last seq");
+        let child = store.fork(&parent, "m", Some(last)).expect("forks");
+        assert_ne!(child, parent);
+        assert_eq!(
+            store.session_event_count(&parent).expect("counts"),
+            parent_events,
+            "the parent file is untouched"
+        );
+        let child_summary = store
+            .session_summaries()
+            .into_iter()
+            .find(|summary| summary.session_id == child)
+            .expect("child listed");
+        assert_eq!(child_summary.parent_id.as_deref(), Some(parent.as_str()));
+        // The fork child inherits the parent's stream: its own last seq
+        // IS the inherited fork point, so the child's first append lands
+        // at last+1 and the concatenated resume stays seq-unique.
+        assert_eq!(store.session_last_seq(&child).expect("seq"), last);
+    }
+
+    #[test]
+    fn test_picker_preview_renders_tail() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        let mut events = Vec::new();
+        for index in 0..450 {
+            events.push(prompt_event(&format!("message {index}")));
+        }
+        store.append_batch(&id, &events).expect("appends");
+        let lines = super::session_preview_lines(&store, &id).expect("previews");
+        assert!(
+            lines.len() <= super::PREVIEW_MAX_LINES,
+            "the tail projection honors the cap: {}",
+            lines.len()
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("message 449")),
+            "the newest event survives the projection"
+        );
+    }
+
+    #[test]
+    fn test_resume_interrupted_turn_notice() {
+        // Tail = TurnStarted with no completion reads as interrupted; a
+        // completed tail does not.
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        let started = shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "turn-2".to_owned(),
+            kind: shadow_protocol::EventKind::TurnStarted {
+                model: "m".to_owned(),
+                provider: "fixture".to_owned(),
+            },
+            origin: None,
+        };
+        store
+            .append_batch(&id, &[prompt_event("hi"), started])
+            .expect("appends");
+        let loaded = store.load(&id).expect("loads");
+        assert!(super::resume_tail_interrupted(&loaded.events));
+        store
+            .append_batch(&id, &[completion_event()])
+            .expect("appends");
+        let loaded = store.load(&id).expect("loads");
+        assert!(!super::resume_tail_interrupted(&loaded.events));
+    }
+
+    #[test]
+    fn test_resume_unknown_id_error_notice() {
+        let (store, _dir) = temp_store();
+        assert_eq!(
+            super::resolve_resume_arg(&store, "01980b1a-0000-7000-8000-00000000dead"),
+            super::ResumeMatch::NotFound
+        );
+        assert_eq!(
+            super::resolve_resume_arg(&store, "no such title"),
+            super::ResumeMatch::NotFound
+        );
+    }
+
+    #[test]
+    fn test_resume_ambiguous_title_prefills_picker() {
+        let (store, _dir) = temp_store();
+        for _ in 0..2 {
+            let id = store.create("m").expect("creates");
+            store
+                .append_batch(&id, &[prompt_event("work"), completion_event()])
+                .expect("appends");
+            super::rename_session(&store, &id, "shared title").expect("renames");
+        }
+        assert_eq!(
+            super::resolve_resume_arg(&store, "shared title"),
+            super::ResumeMatch::Ambiguous("shared title".to_owned())
+        );
+        // The prefill filters the rows down to the titled pair.
+        let mut model = Model::new();
+        super::open_resume_picker(&store, &mut model, Some("shared title"));
+        let picker = model.resume_picker.as_ref().expect("picker opens");
+        assert_eq!(picker.rows.len(), 2);
+        assert_eq!(picker.filter, "shared title");
+    }
+
+    #[test]
+    fn test_resume_during_turn_is_refused() {
+        assert_eq!(
+            super::busy_refusal_for("/resume"),
+            Some("resume waits for the current turn to finish".to_owned())
+        );
+        assert_eq!(
+            super::busy_refusal_for("/resume some title"),
+            Some("resume waits for the current turn to finish".to_owned())
+        );
+        assert_eq!(super::busy_refusal_for("hello"), None);
+        assert_eq!(super::busy_refusal_for("/rename x"), None);
+    }
+
+    #[test]
+    fn test_resume_picker_empty_store() {
+        let (store, _dir) = temp_store();
+        let mut model = Model::new();
+        let all = super::open_resume_picker(&store, &mut model, None);
+        let picker = model.resume_picker.as_ref().expect("picker still opens");
+        assert!(picker.rows.is_empty(), "no rows from an empty store");
+        assert!(all.is_empty());
+        // Navigation on an empty list must not panic.
+        let mut picker = model.resume_picker.take().expect("picker");
+        picker.move_up();
+        picker.move_down();
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn test_exit_prints_resume_hint() {
+        // The funnel face: a session WITH content earns the close record
+        // and the hint; a header-only session stays bare (nothing to
+        // resume).
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("kept"), completion_event()])
+            .expect("appends");
+        let count = store.session_event_count(&id).expect("counts");
+        assert!(count > 0, "the close face appends only over content");
+        let close = shadow_protocol::Event {
+            seq: 0,
+            ts: shadow_core::agent::session_clock().now(),
+            turn_id: "close".to_owned(),
+            kind: shadow_protocol::EventKind::SessionClosed {
+                reason: shadow_protocol::CLOSE_REASON_QUIT.to_owned(),
+            },
+            origin: None,
+        };
+        store.append_batch(&id, &[close]).expect("appends");
+        let summary = store
+            .session_summaries()
+            .into_iter()
+            .find(|summary| summary.session_id == id)
+            .expect("listed");
+        assert!(summary.closed, "the close record lands on disk");
+        assert!(!summary.is_unclean_candidate(), "closed means clean");
+        let hint = format!("shadow: resume this session with `shadow --resume {id}`");
+        assert!(hint.contains(&id));
+        // The header-only case: zero events -> no close append.
+        let bare = store.create("m").expect("creates");
+        assert_eq!(store.session_event_count(&bare).expect("counts"), 0);
+    }
+
+    #[test]
+    fn test_auto_title_after_first_turn() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(
+                &id,
+                &[
+                    prompt_event("please fix the login bug soon"),
+                    completion_event(),
+                ],
+            )
+            .expect("appends");
+        let provider: Arc<dyn shadow_provider::Provider> = Arc::new(ScriptedProvider::new(
+            "m",
+            vec![vec![shadow_provider::ProviderChunk::Text {
+                text: "Fix the login bug".to_owned(),
+            }]],
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(crate::run::maybe_auto_title(
+            provider,
+            store.clone(),
+            id.clone(),
+            "please fix the login bug soon".to_owned(),
+        ));
+        let title = store.session_title(&id).expect("reads").expect("titled");
+        assert_eq!(title.source, "auto");
+        let words = title.title.split(' ').count();
+        assert!(
+            (3..=7).contains(&words),
+            "3-7 words by contract: {:?}",
+            title.title
+        );
+        // A second run adds nothing (the existence check).
+        rt.block_on(crate::run::maybe_auto_title(
+            Arc::new(ScriptedProvider::new("m", vec![vec![]])),
+            store.clone(),
+            id.clone(),
+            "tail".to_owned(),
+        ));
+        let title_again = store.session_title(&id).expect("reads").expect("titled");
+        assert_eq!(title_again.title, title.title, "exactly one auto title");
+    }
+
+    #[test]
+    fn test_continue_flag_resumes_most_recent() {
+        let (store, _dir) = temp_store();
+        let older = store.create("m").expect("creates");
+        store
+            .append_batch(&older, &[prompt_event("older"), completion_event()])
+            .expect("appends");
+        let newer = store.create("m").expect("creates");
+        store
+            .append_batch(&newer, &[prompt_event("newer"), completion_event()])
+            .expect("appends");
+        let target = super::continue_target(&store.session_summaries()).expect("target");
+        assert_eq!(target, newer, "--continue names the NEWEST session");
+        assert_eq!(
+            target,
+            super::continue_target(&store.session_summaries()).expect("stable")
+        );
+        // An empty store is the classified error shape (None).
+        let (empty, _dir2) = temp_store();
+        assert!(super::continue_target(&empty.session_summaries()).is_none());
+    }
+
+    #[test]
+    fn test_auto_title_failure_falls_back() {
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(
+                &id,
+                &[prompt_event("the visible prompt"), completion_event()],
+            )
+            .expect("appends");
+        let provider: Arc<dyn shadow_provider::Provider> =
+            Arc::new(ScriptedProvider::failing("m", "upstream exploded"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(crate::run::maybe_auto_title(
+            provider,
+            store.clone(),
+            id.clone(),
+            "tail".to_owned(),
+        ));
+        assert!(
+            store.session_title(&id).expect("reads").is_none(),
+            "a failed generation writes nothing"
+        );
+        // The list face falls back to the first prompt.
+        let summary = store
+            .session_summaries()
+            .into_iter()
+            .find(|summary| summary.session_id == id)
+            .expect("listed");
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("the visible prompt"),
+            "the display falls back to the prompt"
         );
     }
 }

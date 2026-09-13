@@ -147,6 +147,11 @@ pub const SKILL_GUIDANCE_PATHS: &str = "Resolve relative paths inside a SKILL.md
 /// three-source-same `{"agent": ..., "prompt": ...}` form).
 pub const AGENTS_GUIDANCE_INVOKE: &str = "When using the task tool, specify the agent parameter to select which agent to use: {\"agent\": \"<name>\", \"prompt\": \"<the task>\"}. If omitted, the general-purpose agent is used.";
 
+/// The one-shot session-title instruction (contract 192): the CC
+/// `sessionTitle.ts` shape — short plain-text title, no preamble — so the
+/// reply cleans to a display line without JSON parsing at the consumer.
+pub const SESSION_TITLE_PROMPT: &str = "You name coding-agent sessions. Reply with a 3-7 word title for the conversation excerpt below. Reply with the title only: no quotes, no explanation, no punctuation at the end.";
+
 #[cfg(test)]
 mod tests {
     use super::{COMPACT_ADDITIONAL_INSTRUCTIONS_HEADER, COMPACT_SUMMARY_PROMPT};

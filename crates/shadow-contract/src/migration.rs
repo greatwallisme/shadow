@@ -150,6 +150,16 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "cache observability: cache_break_alert kind + turn_usage diagnostic fields (contract 190)",
             "header unchanged; turn_usage events gain additive diagnostic fields and a new alert kind",
         ),
+        // v13 -> v14 is additive on EVENT lines only (contract 192): the
+        // host-written `session_title_set` and `session_closed` metadata
+        // kinds appear only in files written by the resume-surface hosts,
+        // the HEADER is untouched, and older files never contain them —
+        // the step is an identity on the header.
+        step(
+            14,
+            "resume surface: session_title_set + session_closed kinds (contract 192)",
+            "header unchanged; event lines gain additive session_title_set/session_closed kinds",
+        ),
     ]
 }
 

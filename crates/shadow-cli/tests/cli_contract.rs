@@ -31,9 +31,11 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v4 (contract 186 revision): the command set gains `mcp`; kept
-        // in lockstep with `shadow_contract::cli_surface`.
-        snapshot_version: 4,
+        // v5 (contract 192 revision): `--resume` becomes value-optional
+        // (bare flag opens the interactive picker) and `--continue` joins
+        // the global flags; kept in lockstep with
+        // `shadow_contract::cli_surface`.
+        snapshot_version: 5,
         global_flags,
         commands,
     }

@@ -226,7 +226,13 @@ pub(super) fn hook_face_for(kind: &EventKind) -> Option<HookFace> {
         // anchor at all — the live-only handle bypasses dispatch — so it
         // has no face by construction; the arm documents that and keeps
         // the table exhaustive.
-        | EventKind::DebugTrace { .. } => None,
+        //
+        // Session metadata records (contract 192: title / clean-close) are
+        // host-written list-face data outside the conversation lifecycle —
+        // no hook face, same bookkeeping discipline.
+        | EventKind::DebugTrace { .. }
+        | EventKind::SessionTitleSet { .. }
+        | EventKind::SessionClosed { .. } => None,
     }
 }
 
