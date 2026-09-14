@@ -3769,7 +3769,20 @@ impl Renderer {
     /// border is drawn — the pane's bottom edge IS the screen bottom, the
     /// codex/CC shape); the approval view's v1 revision over-counted a
     /// phantom bottom border and its blank row erased the footer stats bar.
-    fn draw_bottom_pane(&self, frame: &mut Frame, area: Rect, rows: Vec<Line>, title: String) {
+    ///
+    /// `follow` (contract 183 revision) is the cursor row's rendered-line
+    /// window `(start, count)` — tool descriptions make a pane outgrow the
+    /// screen, so when the rows exceed the pane the window scrolls to keep
+    /// the cursor row's every line visible; `None` (or a fitting pane)
+    /// renders from the top unchanged.
+    fn draw_bottom_pane(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        rows: Vec<Line>,
+        title: String,
+        follow: Option<(usize, usize)>,
+    ) {
         let height = (u16::try_from(rows.len() + 1).unwrap_or(u16::MAX)).min(area.height);
         let y = area.y + area.height.saturating_sub(height);
         let pane = Rect {
@@ -3778,12 +3791,28 @@ impl Renderer {
             width: area.width,
             height,
         };
+        // The pane shows `height - 1` content rows (the top border takes the
+        // last one); scrolling past that only helps when rows overflow, and
+        // the offset is clamped so the window never runs past the tail.
+        let inner = usize::from(height).saturating_sub(1);
+        let scroll = follow
+            .filter(|_| rows.len() > inner)
+            .map_or(0, |(start, count)| {
+                (start + count)
+                    .saturating_sub(inner)
+                    .min(rows.len() - inner)
+            });
         let block = Block::default()
             .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
             .border_type(BorderType::Rounded)
             .title(self.span(title, Some(self.palette.accent)));
         frame.render_widget(Clear, pane);
-        frame.render_widget(Paragraph::new(rows).block(block), pane);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(block)
+                .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            pane,
+        );
     }
 
     /// The `/mcp` panel view (contract 183 revision): the same bottom-pane
@@ -3803,7 +3832,14 @@ impl Renderer {
             rows.push(Line::from(self.span(label, Some(self.palette.dim))));
         }
         let navigable = panel.rows();
+        // The cursor row's rendered-line window (contract 183 revision): a
+        // tool row renders up to TWO lines (name + description), so the
+        // follow window is recorded in rendered lines, not navigable rows —
+        // this is what keeps the cursor's description on screen when the
+        // pane overflows.
+        let mut cursor_window: Option<(usize, usize)> = None;
         for (row_index, row) in navigable.iter().enumerate() {
+            let line_start = rows.len();
             match *row {
                 McpPanelRow::Server(index) => {
                     let server = &panel.servers[index];
@@ -3860,6 +3896,9 @@ impl Renderer {
                     }
                 }
             }
+            if row_index == panel.cursor {
+                cursor_window = Some((line_start, rows.len() - line_start));
+            }
         }
         for name in &panel.failed {
             rows.push(Line::from(self.span(
@@ -3886,6 +3925,7 @@ impl Renderer {
             area,
             rows,
             format!(" MCP servers ({}) ", panel.servers.len()),
+            cursor_window,
         );
     }
 
@@ -3908,7 +3948,7 @@ impl Renderer {
                 .collect()
         };
         rows.push(Line::from(self.span("esc close", Some(self.palette.dim))));
-        self.draw_bottom_pane(frame, area, rows, " status ".to_owned());
+        self.draw_bottom_pane(frame, area, rows, " status ".to_owned(), None);
     }
 
     /// The `/resume` picker (contract 192): a full-screen mode replacement
@@ -4413,7 +4453,7 @@ impl Renderer {
             Some(self.palette.dim),
         )));
 
-        self.draw_bottom_pane(frame, area, rows, title);
+        self.draw_bottom_pane(frame, area, rows, title, None);
     }
 
     /// The completion menu overlay (contract 142): anchored just above the
@@ -7883,6 +7923,58 @@ mod tests {
         assert!(
             content.contains("        does A"),
             "the indented description row renders: {content}"
+        );
+    }
+
+    #[test]
+    fn test_mcp_panel_follows_cursor_past_pane_height() {
+        // Contract 183 revision: descriptions DOUBLE the rendered row count,
+        // so an expanded server can outgrow the pane (height clamps at the
+        // screen). The window must follow the cursor: the selected tool's
+        // name AND its description stay visible while leading rows scroll
+        // out — navigation still walks one row per tool, nothing is
+        // selectable-but-invisible.
+        let mut model = Model::new();
+        let tools: Vec<super::McpPanelTool> = (0..8)
+            .map(|i| super::McpPanelTool {
+                name: format!("tool{i}"),
+                description: format!("description {i}"),
+            })
+            .collect();
+        let panel = super::McpPanel {
+            servers: vec![super::McpPanelServer {
+                name: "docs-rs".to_owned(),
+                transport: "stdio".to_owned(),
+                trusted: true,
+                tools,
+            }],
+            failed: Vec::new(),
+            connecting: 0,
+            // The cursor walks NAVIGABLE rows: row 0 is the server, so the
+            // last tool sits at row 8 — the deepest reachable selection.
+            cursor: 8,
+            expanded: Some(0),
+        };
+        model.mcp_panel = Some(panel);
+        // 1 server row + 8x2 tool lines + the key hint = 18 lines against an
+        // 11-line pane interior: without the follow window the last tools
+        // and the hint would clip.
+        let content = text_content(&render_lines(&mut model, 100, 12));
+        assert!(
+            content.contains("tool7"),
+            "the cursor tool's name stays visible: {content}"
+        );
+        assert!(
+            content.contains("description 7"),
+            "the cursor tool's description stays visible: {content}"
+        );
+        assert!(
+            !content.contains("tool0"),
+            "leading rows scroll out: {content}"
+        );
+        assert!(
+            !content.contains("docs-rs"),
+            "the scrolled-out server row is off-window: {content}"
         );
     }
 

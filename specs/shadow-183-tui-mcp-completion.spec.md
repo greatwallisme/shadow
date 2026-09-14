@@ -15,7 +15,10 @@ estimate: 1d
 信息面板。（2026-09-14 修订，用户实测反馈两项）其一：补全菜单列出全部 server 条目，与 `/mcp`
 命令已呈现的信息重复——**补全菜单不再列任何 MCP 条目**，`/mcp`（无参数）成为唯一入口；
 其二：面板展开只显示裸工具名、缺少工具描述——报告结构补上描述，展开后每工具渲染名字行 +
-独立描述行。纯本地语义不变：不落盘、不调模型。
+独立描述行。纯本地语义不变：不落盘、不调模型。（2026-09-14 评审修复轮）其一：描述行使展开
+渲染行数加倍、可超 pane 内高，排除项「仍远小于屏高」前提被证伪——面板渲染加滚动跟随光标；
+其二：退役参数形的空格形落 dispatcher 报 "unknown command `/mcp`"，误述裸命令可用——宿主
+改以「不收参数」准确提示承接。
 
 ## 已定决策
 
@@ -23,8 +26,14 @@ estimate: 1d
   `build_sources` 不再收 MCP 报告参数，`ItemKind::McpServer` 变体与「首次 Enter 落文本再提交」
   特殊分支一并退役；`/mcp` 面板是 server 信息的唯一呈现面。
 - **`/mcp:<name>` 与 `/mcp <name>` 定位形态退役（2026-09-14 修订推翻 2026-09-10 focus 定位）**：
-  仅精确 `/mcp` 路由为 `SubmitRoute::Mcp`（无参数）；带参数形按词边界保护不劫持，落通用斜杠臂
-  （未知命令提示）；`mcp_panel_from` 的 focus 参数与未知名错误分支随之删除。
+  仅精确 `/mcp` 路由为 `SubmitRoute::Mcp`（无参数）；带参数形按词边界保护不劫持，落通用斜杠臂：
+  空格形由宿主 `host_args_notice` 以「不收参数」提示承接（2026-09-14 评审修订：dispatcher 的
+  "unknown command `/mcp`" 会误述裸命令可用），冒号形与词边界外 token 仍走 dispatcher 未知命令；
+  `mcp_panel_from` 的 focus 参数与未知名错误分支随之删除。
+- **面板滚动跟随光标（2026-09-14 评审修订，推翻排除项「滚动待真实规模」）**：工具描述行把展开
+  渲染行数加倍、可超 pane 内高（pane 定高钳到屏高）——`draw_bottom_pane` 增加光标渲染行窗
+  `follow` 参数，内容溢出时滚动窗口钉住光标行（名字行 + 描述行整体可见），领先行滚出；
+  导航行模型不变（`rows()` 仍每工具一个导航单元），不发明翻页键位。
 - **报告结构携带工具描述（2026-09-14 修订）**：`McpServerReport.tools` 从 `Vec<String>` 改为
   `Vec<McpToolSummary>`（`name` + `description`，描述取自 `McpToolInfo`；注册顺序、077 幸存者
   清单语义不变）；rpc `mcp.servers` JSON 的 tools 形状随之变为 `[{name, description}]`。
@@ -51,7 +60,7 @@ estimate: 1d
 
 ### 允许修改
 - crates/shadow-mcp/src/**（报告类型 + 工具摘要结构单源）
-- crates/shadow-cli/src/interactive.rs（SubmitRoute::Mcp 臂 + 路由词边界）
+- crates/shadow-cli/src/interactive.rs（SubmitRoute::Mcp 臂 + 路由词边界 + Command 臂宿主参数提示 `host_args_notice`）
 - crates/shadow-cli/src/completion.rs（build_sources 去 MCP 来源参数）
 - crates/shadow-cli/src/run.rs（报告产出与消费面同步）
 - crates/shadow-cli/src/rpc.rs（mcp.servers 增量形状）
@@ -69,7 +78,7 @@ estimate: 1d
 
 - MCP server 的启停/重连控制（`/mcp off <name>` 之类管理动作）
 - 单工具级菜单条目与工具参数预填（2026-09-14 起菜单连 server 条目也不列）
-- 面板行翻页滚动（描述行加入后展开行数加倍，仍远小于屏高；滚动待真实规模需要再说）
+- 手动翻页/滚动键位（2026-09-14 评审修订后滚动为渲染期自动跟随光标，不发明新键位——130 键面冻结照旧）
 - run/rpc 模式的 MCP 补全（run 无输入栏；rpc 只暴露 JSON 报告面）
 
 ## 完成条件
@@ -159,6 +168,26 @@ estimate: 1d
   假设 面板展开含工具 "a"（描述 "does A"）的 server
   当 TestBackend 渲染
   那么 工具名行渲染 "a"、其后独立一行渲染缩进的 "does A"（描述行 dim、不占导航位）
+
+场景: 面板滚动跟随光标（2026-09-14 评审修订：描述行使展开可超屏高）
+  测试:
+    过滤: test_mcp_panel_follows_cursor_past_pane_height
+    层级: 单元
+  替身: TestBackend 渲染缓冲
+  假设 12 行终端展开 8 工具（各携描述行，渲染 18 行超 pane 内高 11 行）
+  当 光标钉在末位工具（导航行 8）后 TestBackend 渲染
+  那么 光标工具的名字行与描述行均可见、领先行（server 行与首工具行）滚出窗口、
+    pane 定高钳到屏高（`draw_bottom_pane` 以光标渲染行窗计算滚动偏移、
+    导航行模型 `rows()` 不变）
+
+场景: 宿主命令带参数形得到不收参数提示（2026-09-14 评审修订）
+  测试: test_host_command_with_args_gets_notice_not_unknown_command
+  假设 dispatcher 不承载 host 专属命令名（`host_args_notice` 纯函数单源判定）
+  当 以空格形 "/mcp docs-rs"（token "mcp"）查询宿主参数提示
+  那么 提示为 "`/mcp` takes no arguments — submit `/mcp` alone"（不落 dispatcher 的
+    "unknown command `/mcp`" 误述）、隐藏别名 "/quit x" 同样提示、
+    冒号形 "/mcp:docs-rs" 与词边界外 "/mcpdocs" 仍走 dispatcher 未知命令、
+    dispatcher 承载的 "/compact x" 不受影响
 
 场景: 面板空态与连接中态渲染
   测试: test_mcp_panel_empty_state

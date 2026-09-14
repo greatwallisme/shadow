@@ -2345,8 +2345,9 @@ struct TuiLoop<'a> {
     recaller: Option<&'a shadow_core::memory::MemoryRecaller>,
     /// Contract 186: the background MCP wiring rides the loop; its arm lands
     /// the registration (declaration order), the prompt rebuild and the
-    /// timeline notices, then feeds the `/mcp` panel and the `/mcp:<name>`
-    /// completion entries (contract 183 surfaces).
+    /// timeline notices, then feeds the `/mcp` panel (contract 183; the
+    /// revision retired the completion entries — the menu never lists MCP
+    /// servers, `/mcp` is the only server surface).
     mcp_background: crate::run::McpBackgroundWiring,
     /// Contract 191: the live-only debug handle (`None` without --debug);
     /// drives the cache_usage bridge inside `drive_turn`.
@@ -2535,8 +2536,8 @@ async fn event_loop(
     let mut last_key_at = std::time::Instant::now();
     // Contract 142 completion wiring: the dispatcher registry plus invocable
     // skills form the slash candidates; project files are scanned per
-    // keystroke under the entry cap. Contract 183 adds the wired MCP
-    // servers as `/mcp:<name>` entries.
+    // keystroke under the entry cap. Contract 183 revision: no MCP source —
+    // the menu never lists server entries, `/mcp` is the only server surface.
     let dispatcher = shadow_commands::CommandDispatcher::new();
     let dispatcher_entries = dispatcher
         .entries()
@@ -3562,10 +3563,20 @@ async fn submit_route(
             // turn: the prompt-type semantics (the expansion, never the
             // command line, is the user message). Priority built-ins >
             // dispatcher > skills keeps every existing name's meaning.
+            let dispatcher_names: Vec<&str> = dispatcher.names().collect();
             if let Some(expanded) =
-                skill_line_override(&line, dispatcher.names().collect::<Vec<_>>(), sources)
+                skill_line_override(&line, dispatcher_names.iter().copied(), sources)
             {
                 return RouteOutcome::Turn(expanded);
+            }
+            // Contract 183 revision: a host-only command submitted WITH
+            // arguments gets the accurate "takes no arguments" notice — the
+            // dispatcher's unknown-command error would deny a command the
+            // host itself routes (`/mcp docs-rs` must not claim `/mcp` is
+            // unknown while bare `/mcp` opens the panel).
+            if let Some(notice) = host_args_notice(&line, dispatcher_names.iter().copied()) {
+                model.info_notice(notice);
+                return RouteOutcome::Handled;
             }
             match dispatcher.dispatch_line(&line) {
                 shadow_commands::CommandResult::Output(text) => {
@@ -5134,6 +5145,37 @@ pub fn skill_line_override<'a>(
     crate::completion::expand_skill_line(line, sources)
 }
 
+/// The Command arm's host-argument decision (contract 183 revision): `Some`
+/// carries the accurate notice for a HOST-only slash command submitted WITH
+/// arguments. Every [`HOST_SLASH_TABLE`] entry is argument-free (hidden
+/// aliases included — hidden means "not in the menu", never "takes
+/// arguments"), so the honest answer is "takes no arguments" — the
+/// dispatcher's generic "unknown command `/name`" would deny a command the
+/// host itself routes, which misdirects the operator (the review finding:
+/// `/mcp docs-rs` reported `/mcp` as unknown while bare `/mcp` opens the
+/// panel). `None` keeps the dispatcher path: a dispatcher-claimed name keeps
+/// its own argument handling, the arg-less form never reaches the Command
+/// arm (earlier host routes), and a guarded token (`/mcpdocs`) or the colon
+/// form (`/mcp:docs-rs`, one whole unknown token) is genuinely unknown.
+/// Pure, so the host-vs-dispatcher priority is directly testable.
+#[must_use]
+fn host_args_notice<'a>(
+    line: &str,
+    dispatcher_names: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let (token, rest) = line
+        .trim()
+        .strip_prefix('/')?
+        .split_once(char::is_whitespace)?;
+    if rest.trim().is_empty() || dispatcher_names.into_iter().any(|known| known == token) {
+        return None;
+    }
+    HOST_SLASH_TABLE
+        .iter()
+        .any(|entry| entry.name == token)
+        .then(|| format!("`/{token}` takes no arguments — submit `/{token}` alone"))
+}
+
 // --- Contract 141: `!` direct shell execution ---
 
 /// Where a submitted line routes (contracts 141/142): the quit commands keep
@@ -5346,9 +5388,11 @@ pub fn route_submit(line: &str) -> SubmitRoute {
     if trimmed == "/mcp" {
         // Contract 183 revision: the local MCP panel — `/mcp` alone is the
         // route; the `/mcp:<name>` / `/mcp <name>` parameter forms are
-        // retired and fall through to the generic slash arm (visible
-        // unknown-command notice), while "/mcpdocs" is guarded out the same
-        // way it always was.
+        // retired and fall through to the generic slash arm, where the
+        // host-args notice answers the space form ("takes no arguments" —
+        // never the dispatcher's misleading "unknown command `/mcp`") and
+        // "/mcpdocs" / the colon form stay genuinely unknown the way they
+        // always were.
         return SubmitRoute::Mcp;
     }
     if let Some(rest) = trimmed
@@ -5777,7 +5821,7 @@ fn is_ctrl_c(event: &Event) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use super::{completion_slash_entries, mcp_pending_count};
+    use super::{completion_slash_entries, host_args_notice, mcp_pending_count};
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use shadow_core::agent::{AgentLoop, ScriptedProvider};
     use shadow_core::tooling::builtin_registry;
@@ -13894,6 +13938,40 @@ mod tests {
             route_submit("/mcpdocs"),
             SubmitRoute::Command("/mcpdocs".to_owned())
         );
+    }
+
+    #[test]
+    fn test_host_command_with_args_gets_notice_not_unknown_command() {
+        // Contract 183 revision (review fix): a host-only command submitted
+        // WITH arguments is answered by the accurate no-arguments notice —
+        // never the dispatcher's "unknown command `/name`", which would deny
+        // a command the host itself routes (bare `/mcp` opens the panel).
+        let none: [&str; 0] = [];
+        assert_eq!(
+            host_args_notice("/mcp docs-rs", none).as_deref(),
+            Some("`/mcp` takes no arguments — submit `/mcp` alone")
+        );
+        assert_eq!(
+            host_args_notice("/exit now", none).as_deref(),
+            Some("`/exit` takes no arguments — submit `/exit` alone")
+        );
+        // Hidden aliases stay covered: hidden means "not in the menu",
+        // never "not executable".
+        assert_eq!(
+            host_args_notice("/quit x", none).as_deref(),
+            Some("`/quit` takes no arguments — submit `/quit` alone")
+        );
+        // The arg-less form is routed by the host before this arm.
+        assert_eq!(host_args_notice("/mcp", none), None);
+        assert_eq!(host_args_notice("/exit", none), None);
+        // The colon form is ONE unknown token and the guarded token is not
+        // the command — both keep the dispatcher's honest unknown-command
+        // error.
+        assert_eq!(host_args_notice("/mcp:docs-rs", none), None);
+        assert_eq!(host_args_notice("/mcpdocs", none), None);
+        assert_eq!(host_args_notice("plain prompt", none), None);
+        // A dispatcher-claimed name keeps its own argument handling.
+        assert_eq!(host_args_notice("/compact x", ["compact"]), None);
     }
 
     #[test]

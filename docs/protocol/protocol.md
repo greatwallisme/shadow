@@ -47,7 +47,7 @@
 | `agent.reset` | — | `{ "ok": true }` | 清除取消状态，恢复控制平面 |
 | `agent.compact` | — | `{ "ok": true, "events": [ ... ] }` | 手动压缩回合 |
 | `agent.answer` | `{ "call_id", "outcome" }` | `{ "ok": true }` | 作答 park 中的 `AskUserQuestion`（contract 189）；`outcome` 为 `{ "kind": "answered", "answers": [...], "annotations": [...] }` / `{ "kind": "declined" }` / `{ "kind": "clarify", "feedback": "..." }`。**仅 shadow rpc 传输面实现**——`shadow rpc` 二进制与编程客户端；`shadow-sdk` 进程内 `AgentHarness` 的 gate 注入面为后续合约（当前 SDK 会话中该工具返回无交互面错误） |
-| `mcp.servers` | — | `{ "servers": [ ... ] }` | 已接线 MCP 服务器报告（contract 183） |
+| `mcp.servers` | — | `{ "servers": [ { "name", "transport", "trusted", "tools": [ { "name", "description" } ] } ] }` | 已接线 MCP 服务器报告（contract 183）；tools 元素为 `{name, description}` 摘要（2026-09-14 修订，v1 为字符串数组） |
 
 未知方法必须返回 `-32000` 错误且进程保持存活（contract 022 非法消息拒绝）。
 
