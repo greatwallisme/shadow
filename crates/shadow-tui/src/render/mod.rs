@@ -1713,6 +1713,19 @@ pub fn activity_glyph(color_mode: ColorMode, tick: u32, streaming: bool) -> (cha
     }
 }
 
+/// The running tool card's head marker (2026-09-14 revision): a pending
+/// card rides the SAME blink clock as the header indicator —
+/// [`activity_glyph`] is the single source — so the run state is visible at
+/// the point of gaze (the content area) instead of only in the header row.
+/// `None` when no turn is in flight: every card keeps its static state
+/// glyph (`●` dim / `✓` ok / `✗` error).
+#[must_use]
+pub fn running_card_marker(color_mode: ColorMode, activity: &Activity) -> Option<(char, Color)> {
+    activity
+        .running
+        .then(|| activity_glyph(color_mode, activity.tick, activity.streaming))
+}
+
 /// The run has outlived the default tool deadline (30s): the activity
 /// indicator switches to the warning color so a wedged turn (network
 /// hang / dead thread) stays visible (contract 131).
@@ -4489,6 +4502,7 @@ impl Renderer {
         let mut stats = ViewportFrameStats::default();
         let width_num = width.max(1) as usize;
         let (top, bottom) = Self::resolve_viewport(model, width, viewport_rows);
+        let running_marker = running_card_marker(self.color_mode, &model.activity);
         let mut offset = 0usize;
         for block in &model.blocks {
             let rows = Model::block_rows(block, width_num);
@@ -4498,7 +4512,7 @@ impl Renderer {
                 continue;
             }
             let mut built = Vec::new();
-            self.push_block_lines(block, width_num, &mut built);
+            self.push_block_lines(block, width_num, &mut built, running_marker);
             stats.built_rows += built.len();
             stats.blocks_built += 1;
             if block_top + rows <= top {
@@ -4555,6 +4569,11 @@ impl Renderer {
         let mut scroll_within: usize = 0;
         let mut offset = 0usize;
         let mut started = false;
+        // One blink phase per frame: every pending card in the frame shows
+        // the same phase (the header does too), computed once at the build
+        // entry and threaded down — the card arms never read the clock
+        // themselves.
+        let running_marker = running_card_marker(self.color_mode, &model.activity);
         for block in &model.blocks {
             let rows = Model::block_rows(block, width_num);
             let block_top = offset;
@@ -4568,7 +4587,7 @@ impl Renderer {
             } else if block_top >= bottom {
                 break;
             }
-            self.push_block_lines(block, width_num, &mut lines);
+            self.push_block_lines(block, width_num, &mut lines, running_marker);
         }
         (lines, u16::try_from(scroll_within).unwrap_or(u16::MAX))
     }
@@ -4617,16 +4636,24 @@ impl Renderer {
     fn content_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
         let width = width as usize;
         let mut lines: Vec<Line<'a>> = Vec::new();
+        let running_marker = running_card_marker(self.color_mode, &model.activity);
         for block in &model.blocks {
-            self.push_block_lines(block, width, &mut lines);
+            self.push_block_lines(block, width, &mut lines, running_marker);
         }
         lines
     }
 
     /// Appends one block's styled rows to `lines` (the per-block unit the
     /// full build and the viewport slice share — one row-assembly source,
-    /// contract 140/185).
-    fn push_block_lines(&self, block: &TimelineBlock, width: usize, lines: &mut Vec<Line<'_>>) {
+    /// contract 140/185). `running_marker` is this frame's blink phase for
+    /// pending tool cards, computed once per build entry.
+    fn push_block_lines(
+        &self,
+        block: &TimelineBlock,
+        width: usize,
+        lines: &mut Vec<Line<'_>>,
+        running_marker: Option<(char, Color)>,
+    ) {
         match block {
             TimelineBlock::User { text, .. } => {
                 // Full-width dark block (pi/claude-code user message),
@@ -4669,7 +4696,7 @@ impl Renderer {
                 );
             }
             TimelineBlock::Tool { card, .. } => {
-                lines.extend(self.tool_card_lines(card, width));
+                lines.extend(self.tool_card_lines(card, width, running_marker));
             }
             TimelineBlock::Notice { level, message, .. } => {
                 let color = match level {
@@ -4726,14 +4753,28 @@ impl Renderer {
     /// of the JSON-escaped single-string form, and the expanded result text
     /// gains a row cap — both capped families end in a `… (+N 行)` elision
     /// row so the operator always sees how much was withheld.
-    fn tool_card_lines<'a>(&self, card: &ToolCard, width: usize) -> Vec<Line<'a>> {
+    fn tool_card_lines<'a>(
+        &self,
+        card: &ToolCard,
+        width: usize,
+        running_marker: Option<(char, Color)>,
+    ) -> Vec<Line<'a>> {
         let plain = tool_card_row_texts(card, width);
-        self.styled_card_rows(card, plain)
+        self.styled_card_rows(card, plain, running_marker)
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
-    /// head colored by state, body dim.
-    fn styled_card_rows<'a>(&self, card: &ToolCard, plain: Vec<String>) -> Vec<Line<'a>> {
+    /// head colored by state, body dim. A PENDING card substitutes the
+    /// frame's blink glyph for the head marker at draw time (2026-09-14
+    /// revision) — the plain row text keeps the width-1 `●` so the wrap
+    /// measure stays the single source (contract 140/177), while the
+    /// visible marker rides the header's blink clock.
+    fn styled_card_rows<'a>(
+        &self,
+        card: &ToolCard,
+        plain: Vec<String>,
+        running_marker: Option<(char, Color)>,
+    ) -> Vec<Line<'a>> {
         let color = match &card.result {
             None => Some(self.palette.dim),
             Some(result) if result.ok => Some(self.palette.ok),
@@ -4780,8 +4821,18 @@ impl Renderer {
                 if marker_end > 0 {
                     let (marker, rest) = row.split_at(marker_end);
                     let name_end = rest.find('(').map_or(rest.len(), |end| end);
+                    // The pending card's marker is the one place a card
+                    // animates: the blink glyph and its blink color come
+                    // from the header's single source; every finished card
+                    // keeps its static state glyph and state color.
+                    let (marker, marker_color) = match (&card.result, running_marker) {
+                        (None, Some((glyph, glyph_color))) => {
+                            (glyph.to_string(), Some(glyph_color))
+                        }
+                        _ => (marker.to_owned(), color),
+                    };
                     out.push(Line::from(vec![
-                        self.span(marker.to_owned(), color),
+                        self.span(marker, marker_color),
                         self.span(
                             rest[..name_end].to_owned(),
                             Some(self.tool_family_color(&card.tool_name)),
@@ -7304,6 +7355,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_running_card_marker_blinks_with_activity_clock() {
+        // The pending card's head marker rides the header's blink clock
+        // through the activity_glyph single source: on-phase solid cyan,
+        // off-phase hollow dim, and NO marker when no turn is in flight
+        // (finished cards never subscribe to the clock).
+        let running = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let on = super::running_card_marker(ColorMode::Sixteen, &running)
+            .expect("a running turn has a marker");
+        assert_eq!(on, super::activity_glyph(ColorMode::Sixteen, 0, false));
+        assert_eq!(on.0, '●', "phase 0 is the on half");
+        let off = super::running_card_marker(
+            ColorMode::Sixteen,
+            &Activity {
+                tick: super::ACTIVITY_BLINK_TICKS,
+                ..running
+            },
+        )
+        .expect("still running after five ticks");
+        assert_eq!(off.0, '◌', "phase 1 is the off half");
+        assert_ne!(on.0, off.0, "the card marker blinks between phases");
+        assert_eq!(
+            super::running_card_marker(ColorMode::Sixteen, &Activity::idle()),
+            None,
+            "no turn in flight keeps the static state glyph"
+        );
+    }
+
+    #[test]
+    fn test_running_card_head_substitutes_blink_glyph_at_draw_time() {
+        // Draw-path level (contract 151 revision): the pending card's
+        // styled head substitutes the frame's blink glyph — the PLAIN row
+        // text keeps the width-1 solid marker so the wrap measure stays
+        // the single source (contract 140/177); a finished card ignores
+        // the clock entirely.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.apply(tool_call());
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
+        let block = model
+            .blocks
+            .iter()
+            .find(|b| matches!(b, TimelineBlock::Tool { card, .. } if card.result.is_none()))
+            .expect("pending card block");
+        let TimelineBlock::Tool { card, .. } = block else {
+            panic!("the pending block is a tool card");
+        };
+        let plain_head = super::tool_card_row_texts(card, 40).remove(0);
+        assert!(
+            plain_head.starts_with('●'),
+            "the measure source keeps the static glyph"
+        );
+
+        let mut on_frame = Vec::new();
+        renderer.push_block_lines(
+            block,
+            40,
+            &mut on_frame,
+            super::running_card_marker(ColorMode::Sixteen, &model.activity),
+        );
+        assert_eq!(&*on_frame[0].spans[0].content, "●");
+        assert_eq!(
+            on_frame[0].spans[0].style.fg,
+            Some(Color::Cyan),
+            "the on phase borrows the header's blink color"
+        );
+
+        let off_activity = Activity {
+            tick: super::ACTIVITY_BLINK_TICKS,
+            ..model.activity
+        };
+        let mut off_frame = Vec::new();
+        renderer.push_block_lines(
+            block,
+            40,
+            &mut off_frame,
+            super::running_card_marker(ColorMode::Sixteen, &off_activity),
+        );
+        assert_eq!(&*off_frame[0].spans[0].content, "◌");
+        assert_eq!(off_frame[0].spans[0].style.fg, Some(Color::DarkGray));
+
+        // Wrap parity: the substitution is width-1, so the styled head
+        // measures exactly like its plain source.
+        let styled_cells: usize = on_frame[0].spans.iter().map(Span::width).sum();
+        assert_eq!(
+            styled_cells,
+            Line::from(plain_head.as_str()).width(),
+            "the draw-time substitution is width-identical"
+        );
+
+        // A finished card never substitutes: the state glyph at any phase.
+        model.apply(tool_result_ok());
+        let done = model
+            .blocks
+            .iter()
+            .find(|b| matches!(b, TimelineBlock::Tool { card, .. } if card.result.is_some()))
+            .expect("finished card block");
+        let mut done_frame = Vec::new();
+        renderer.push_block_lines(
+            done,
+            40,
+            &mut done_frame,
+            super::running_card_marker(ColorMode::Sixteen, &model.activity),
+        );
+        assert_eq!(
+            &*done_frame[0].spans[0].content, "✓",
+            "a finished card keeps its state glyph"
+        );
+    }
+
     fn mcp_panel_fixture() -> super::McpPanel {
         super::McpPanel {
             servers: vec![
@@ -9192,7 +9362,12 @@ mod tests {
         let drawn = {
             use ratatui::widgets::{Paragraph, Wrap};
             let mut lines = Vec::new();
-            renderer.push_block_lines(model.blocks.back().expect("user block"), 40, &mut lines);
+            renderer.push_block_lines(
+                model.blocks.back().expect("user block"),
+                40,
+                &mut lines,
+                None,
+            );
             let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
             paragraph.line_count(40)
         };
@@ -10380,7 +10555,7 @@ mod dream_tests {
                 .expect("task block");
             let measured = Model::block_rows(block, width);
             let mut drawn = Vec::new();
-            renderer.push_block_lines(block, width, &mut drawn);
+            renderer.push_block_lines(block, width, &mut drawn, None);
             let drawn_rows = Paragraph::new(drawn)
                 .wrap(Wrap { trim: false })
                 .line_count(width as u16);
