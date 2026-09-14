@@ -194,8 +194,10 @@ pub async fn run(selection: crate::ResumeSelection, no_approve: bool, debug: boo
             // The unclean-exit face (contract 192): the newest session
             // with content and no clean-close record is the crash
             // candidate — the notice rides the timeline once the TUI is
-            // up (header-only files never qualify).
-            if let Some(latest) = summaries.first()
+            // up (header-only files never qualify). Degraded rows
+            // (contract 194) are not crash candidates — the face must
+            // keep pointing at a session a resume action can open.
+            if let Some(latest) = summaries.iter().find(|summary| summary.degraded.is_none())
                 && latest.is_unclean_candidate()
             {
                 let id8: String = latest.session_id.chars().take(8).collect();
@@ -1092,7 +1094,38 @@ pub(crate) fn run_clear_command(
 /// classified startup error (headless and interactive both report it).
 #[must_use]
 pub(crate) fn continue_target(summaries: &[shadow_rollout::SessionSummary]) -> Option<String> {
-    summaries.first().map(|latest| latest.session_id.clone())
+    // Degraded rows never answer `--continue` (contract 194): resuming an
+    // oversized or corrupt file is refused by construction, so the target
+    // is the newest resumable session.
+    summaries
+        .iter()
+        .find(|summary| summary.degraded.is_none())
+        .map(|summary| summary.session_id.clone())
+}
+
+/// The degraded-Enter gate (contract 194): the notice refusing the
+/// selected row's resume, when it refuses — a degraded row's content is
+/// never read, so no resume action can open it. `None` means the
+/// selection is healthy and the host resumes it.
+#[must_use]
+fn picker_refusal_notice(
+    resume_all: &[shadow_rollout::SessionSummary],
+    selected: Option<&str>,
+) -> Option<String> {
+    let id = selected?;
+    let reason = resume_all
+        .iter()
+        .find(|summary| summary.session_id == id)
+        .and_then(|summary| summary.degraded)?;
+    let id8: String = id.chars().take(8).collect();
+    let detail = match reason {
+        shadow_rollout::SessionDegraded::Oversized => format!(
+            "exceeds the {} MB size limit",
+            shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024),
+        ),
+        shadow_rollout::SessionDegraded::Corrupt => "has a corrupt event line".to_owned(),
+    };
+    Some(format!("cannot resume {id8}: the session file {detail}"))
 }
 
 /// The `/resume` argument grammar's outcome (contract 192): a UUID (or a
@@ -1175,22 +1208,39 @@ pub(crate) fn resume_picker_row(
         .or_else(|| summary.first_prompt.clone())
         .unwrap_or_else(|| "(untitled)".to_owned());
     let id8: String = summary.session_id.chars().take(8).collect();
-    let mut meta_line = format!(
-        "{} · {} msg · {} · {}",
-        relative_time(now, summary.modified),
-        summary.event_count,
-        summary.model,
-        id8,
-    );
-    if let Some(parent) = &summary.parent_id {
-        let parent8: String = parent.chars().take(8).collect();
-        meta_line.push_str(" ↳");
-        meta_line.push_str(&parent8);
-    }
+    let meta_line = if let Some(reason) = summary.degraded {
+        // The degraded row's annotation (contract 194): the reason rides
+        // the metadata line in place of the resumability facts the row
+        // does not carry.
+        let note = match reason {
+            shadow_rollout::SessionDegraded::Oversized => format!(
+                "oversized ({} MB > {} MB limit)",
+                summary.size.div_ceil(1024 * 1024),
+                shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024),
+            ),
+            shadow_rollout::SessionDegraded::Corrupt => "corrupt event line".to_owned(),
+        };
+        format!("{} · {note} · {id8}", relative_time(now, summary.modified))
+    } else {
+        let mut meta_line = format!(
+            "{} · {} msg · {} · {}",
+            relative_time(now, summary.modified),
+            summary.event_count,
+            summary.model,
+            id8,
+        );
+        if let Some(parent) = &summary.parent_id {
+            let parent8: String = parent.chars().take(8).collect();
+            meta_line.push_str(" ↳");
+            meta_line.push_str(&parent8);
+        }
+        meta_line
+    };
     shadow_tui::render::ResumePickerRow {
         session_id: summary.session_id.clone(),
         title_line,
         meta_line,
+        degraded: summary.degraded.is_some(),
     }
 }
 
@@ -2884,12 +2934,18 @@ async fn event_loop(
                         .resume_picker
                         .as_ref()
                         .and_then(|picker| picker.selected_session_id().map(str::to_owned));
-                    model.resume_picker = None;
-                    resume_all.clear();
-                    if let (Some(store), Some(id)) = (store.as_ref(), selected) {
-                        match resume_into_session(agent, store, session_id, model, &id) {
-                            Ok(notice) => model.info_notice(notice),
-                            Err(e) => model.error_notice(format!("Error resuming: {e}")),
+                    // A degraded row refuses the resume (contract 194): the
+                    // picker stays open so the operator can pick another.
+                    if let Some(notice) = picker_refusal_notice(&resume_all, selected.as_deref()) {
+                        model.error_notice(notice);
+                    } else {
+                        model.resume_picker = None;
+                        resume_all.clear();
+                        if let (Some(store), Some(id)) = (store.as_ref(), selected) {
+                            match resume_into_session(agent, store, session_id, model, &id) {
+                                Ok(notice) => model.info_notice(notice),
+                                Err(e) => model.error_notice(format!("Error resuming: {e}")),
+                            }
                         }
                     }
                 }
@@ -14360,6 +14416,95 @@ mod tests {
             summary.first_prompt.as_deref(),
             Some("the visible prompt"),
             "the display falls back to the prompt"
+        );
+    }
+
+    #[test]
+    fn test_continue_target_uses_facts_path() {
+        use std::io::{Seek, SeekFrom, Write as _};
+        let (store, _dir) = temp_store();
+        let older = store.create("m").expect("creates");
+        store
+            .append_batch(&older, &[prompt_event("older"), completion_event()])
+            .expect("appends");
+        let newest = store.create("m").expect("creates");
+        store
+            .append_batch(&newest, &[prompt_event("newest"), completion_event()])
+            .expect("appends");
+        // Force the NEWEST oversized on its stamp alone: sparse-extend the
+        // real session past the gate (a valid header, one block of disk).
+        let path = store.sessions_dir().join(format!("{newest}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("opens");
+        file.seek(SeekFrom::Start(
+            shadow_rollout::store::SESSION_SIZE_LIMIT + 1,
+        ))
+        .expect("seeks");
+        file.write_all(b"x").expect("writes the tail byte");
+        let summaries = store.session_summaries();
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|summary| summary.session_id == newest)
+                .and_then(|summary| summary.degraded),
+            Some(shadow_rollout::SessionDegraded::Oversized),
+            "the newest session lists degraded"
+        );
+        assert_eq!(
+            super::continue_target(&summaries).as_deref(),
+            Some(older.as_str()),
+            "continue skips the degraded newest for the newest resumable"
+        );
+    }
+
+    #[test]
+    fn test_picker_renders_degraded_row_and_refuses_enter() {
+        use std::io::{Seek, Write as _};
+        let (store, _dir) = temp_store();
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event("grew too big"), completion_event()])
+            .expect("appends");
+        // Sparse-extend past the gate: a valid header, one block of disk
+        // (write-mode — O_APPEND would ignore the seek).
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("opens");
+        file.seek(std::io::SeekFrom::Start(
+            shadow_rollout::store::SESSION_SIZE_LIMIT + 1,
+        ))
+        .expect("seeks");
+        file.write_all(b"x").expect("writes the tail byte");
+        let summaries = store.session_summaries();
+        let now = std::time::SystemTime::now();
+        let row = super::resume_picker_row(&summaries[0], now);
+        // The render face: the annotation rides the metadata line and the
+        // row carries the dim flag.
+        assert!(row.degraded, "the row is degraded");
+        assert!(
+            row.meta_line.contains("oversized"),
+            "the reason is annotated: {:?}",
+            row.meta_line
+        );
+        // The refusal face: Enter on the degraded row yields the notice and
+        // the host never reaches the resume swap (the activity face: the
+        // selection stays unresumed).
+        let notice =
+            super::picker_refusal_notice(&summaries, Some(summaries[0].session_id.as_str()))
+                .expect("the degraded row refuses");
+        let id8: String = id.chars().take(8).collect();
+        assert!(
+            notice.contains(&id8) && notice.contains("512 MB") && notice.contains("cannot resume"),
+            "the notice names the row and the reason: {notice}"
+        );
+        assert_eq!(
+            super::picker_refusal_notice(&summaries, None),
+            None,
+            "no selection never refuses"
         );
     }
 }

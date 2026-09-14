@@ -202,7 +202,8 @@ TUI 内 `/resume` picker）存在整层入口差距。本合约补齐该层并�
   测试: test_picker_skips_oversized_files
   假设 store 内存在超过 SESSION_SIZE_LIMIT 的会话文件
   当 打开 picker
-  那么 该文件不出现于条目且加载不读取其全量内容
+  那么 加载不读取该文件全量内容且该文件以降级行呈现（contract 194 修订：
+  降级行语义取代本合约原「不出现于条目」语义）
 
 场景: auto-title 失败静默回退
   测试:

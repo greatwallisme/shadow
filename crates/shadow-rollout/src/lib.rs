@@ -8,6 +8,6 @@
 pub mod store;
 
 pub use store::{
-    CheckpointFact, ExportFormat, LoadedSession, SessionError, SessionStore, SessionSummary,
-    SessionTitle,
+    CheckpointFact, ExportFormat, LoadedSession, SessionDegraded, SessionError, SessionStore,
+    SessionSummary, SessionTitle,
 };

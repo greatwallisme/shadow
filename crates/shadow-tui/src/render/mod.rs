@@ -75,7 +75,7 @@ fn wrap_cells_prefix(text: &str, budget: usize) -> &str {
 /// last row's text, clamped to the area's last column.
 /// Projects the edit caret onto the input area (contract 152): derives the
 /// (row, column-in-cells) from the PROMPT side with the SAME wrapping
-/// [`Renderer::input_lines`] applies — same splitter, same [`wrap_cells`],
+/// `Renderer::input_lines` applies — same splitter, same `wrap_cells`,
 /// plus the first row's `❯ ` prefix cells — so the caret can never drift
 /// from the rendered text regardless of script (the byte-budget walk over
 /// prefixed row text mis-counted CJK/ASCII differently; this derivation has
@@ -742,7 +742,7 @@ pub enum TimelineBlock {
     /// text stream.
     Reasoning {
         source: String,
-        /// Cached [`reasoning_row_texts`] rows (contract 071 cache
+        /// Cached `reasoning_row_texts` rows (contract 071 cache
         /// discipline): seeded once per source revision and shared by the
         /// height estimator and the styled renderer (contract 140); styling
         /// is applied at draw time.
@@ -779,7 +779,7 @@ pub enum TimelineBlock {
         /// True when the run was killed at the execution-timeout deadline
         /// (renders `timeout` instead of `cancelled`).
         timed_out: bool,
-        /// Cached [`bash_exec_row_texts`] rows: seeded once per block and
+        /// Cached `bash_exec_row_texts` rows: seeded once per block and
         /// shared by the height estimator and the styled renderer (contract
         /// 140 single-source discipline).
         rows: std::sync::OnceLock<Vec<String>>,
@@ -840,7 +840,7 @@ pub const COMPLETION_MAX_VISIBLE: usize = 8;
 
 /// The completion menu's minimum overlay width in columns (contract 142
 /// revision): the legacy fixed width, now the FLOOR of the responsive
-/// [`completion_popup_width`] instead of the cap.
+/// `completion_popup_width` instead of the cap.
 pub const COMPLETION_POPUP_MIN_WIDTH: u16 = 48;
 
 /// The completion popup width for one terminal width (contract 142
@@ -1209,8 +1209,13 @@ pub struct ResumePickerRow {
     /// The title line: resolved title, else the first-prompt fallback.
     pub title_line: String,
     /// The metadata line: relative time · message count · model · fork
-    /// marker · id prefix (dim-rendered).
+    /// marker · id prefix (dim-rendered). A degraded row's annotation
+    /// replaces the resumability facts (contract 194).
     pub meta_line: String,
+    /// True when the row cannot be resumed (oversized or corrupt, contract
+    /// 194): rendered dim — a presentation fact only, every decision
+    /// (refusal, notice wording) stays with the host.
+    pub degraded: bool,
 }
 
 /// The `/resume` picker view state (contract 192): the filtered row list
@@ -1741,7 +1746,7 @@ pub fn activity_label(elapsed_secs: u64) -> String {
 /// One-line readable tool argument summary (contract 131): the primary
 /// argument per tool (command for bash, path for file tools, action for
 /// ssh), falling back to a truncated single-line JSON serialization. The
-/// bash command digest rides the shared [`command_first_line`] discipline
+/// bash command digest rides the shared `command_first_line` discipline
 /// (contract 177): a multi-line heredoc renders as first line + elision
 /// count, never as one newline-stripped run-on row (ratatui drops `\n`
 /// graphemes inside a Span, so the raw string wrapped into a text wall —
@@ -2973,12 +2978,12 @@ impl Model {
 
     /// The wrapped height of the timeline content at the current content
     /// width (rows): MEASURED, not estimated. The lines the renderer draws
-    /// are laid out through ratatui's own [`WordWrapper`] — the exact
+    /// are laid out through ratatui's own `WordWrapper` — the exact
     /// algorithm the on-screen [`Paragraph`] uses — so the scroll bound and
     /// the render cannot diverge by construction (contract 140 revised:
     /// single source = the layout engine itself, not a hand-written
     /// estimator that drifts row-by-row). Memoized per width; every content
-    /// mutation calls [`Model::invalidate_wrapped_height`].
+    /// mutation calls `invalidate_wrapped_height`.
     #[must_use]
     pub fn wrapped_height(&self) -> usize {
         let width_u16 = self.content_width.max(1);
@@ -3875,11 +3880,16 @@ impl Renderer {
             for (index, row) in picker.rows.iter().enumerate() {
                 let is_selected = index == picker.selected;
                 let marker = if is_selected { "→ " } else { "  " };
+                // A degraded row renders dim (contract 194): the title line
+                // loses its normal color so the annotation reads as the row's
+                // headline fact. The selected row keeps its accent.
+                let title_color = if is_selected {
+                    Some(self.palette.accent)
+                } else {
+                    row.degraded.then_some(self.palette.dim)
+                };
                 let mut spans = vec![
-                    self.span(
-                        format!("{marker}{}", row.title_line),
-                        is_selected.then_some(self.palette.accent),
-                    ),
+                    self.span(format!("{marker}{}", row.title_line), title_color),
                     self.span(format!("  {}", row.meta_line), Some(self.palette.dim)),
                 ];
                 if is_selected {
@@ -9329,11 +9339,13 @@ mod tests {
                     session_id: "aaa11111".to_owned(),
                     title_line: "Fix the login bug".to_owned(),
                     meta_line: "2h ago · 4 msg · m · aaa11111".to_owned(),
+                    degraded: false,
                 },
                 ResumePickerRow {
                     session_id: "bbb22222".to_owned(),
                     title_line: "second".to_owned(),
                     meta_line: "1d ago · 1 msg · m · bbb22222".to_owned(),
+                    degraded: false,
                 },
             ],
             filter: "fix".to_owned(),
@@ -9413,11 +9425,13 @@ mod tests {
                 session_id: "a".to_owned(),
                 title_line: "a".to_owned(),
                 meta_line: String::new(),
+                degraded: false,
             },
             ResumePickerRow {
                 session_id: "b".to_owned(),
                 title_line: "b".to_owned(),
                 meta_line: String::new(),
+                degraded: false,
             },
         ];
         panel.move_down();
@@ -9431,6 +9445,77 @@ mod tests {
             panel.selected_session_id(),
             Some("b"),
             "the id read-back feeds the host, never a string parse"
+        );
+    }
+
+    #[test]
+    fn test_resume_picker_degraded_row_renders_dim() {
+        // Contract 194: a degraded row renders dim so the host's annotation
+        // reads as the row's headline fact; the selected healthy row keeps
+        // its accent. The refusal itself stays with the host.
+        let mut model = Model::new();
+        model.resume_picker = Some(ResumePickerPanel {
+            rows: vec![
+                ResumePickerRow {
+                    session_id: "aaa11111".to_owned(),
+                    title_line: "healthy".to_owned(),
+                    meta_line: "1h ago · 2 msg · m · aaa11111".to_owned(),
+                    degraded: false,
+                },
+                ResumePickerRow {
+                    session_id: "bbb22222".to_owned(),
+                    title_line: "oversized (600 MB > 512 MB limit)".to_owned(),
+                    meta_line: "3h ago · oversized (600 MB > 512 MB limit) · bbb22222".to_owned(),
+                    degraded: true,
+                },
+            ],
+            filter: String::new(),
+            selected: 0,
+            preview: None,
+        });
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        terminal
+            .draw(|frame| renderer.draw(frame, &mut model))
+            .expect("draw frame");
+        let buffer = terminal.backend().buffer();
+        let line_at = |y: u16| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let mut degraded_fg: Option<Color> = None;
+        let mut healthy_fg: Option<Color> = None;
+        for y in 0..buffer.area.height {
+            let line = line_at(y);
+            if let Some(x) = line.find("oversized (600 MB") {
+                degraded_fg = buffer[(u16::try_from(x).expect("column fits"), y)]
+                    .style()
+                    .fg;
+            }
+            if let Some(x) = line.find("healthy") {
+                healthy_fg = buffer[(u16::try_from(x).expect("column fits"), y)]
+                    .style()
+                    .fg;
+            }
+        }
+        let joined = (0..buffer.area.height)
+            .map(&line_at)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("oversized (600 MB > 512 MB limit)"),
+            "the host annotation renders verbatim: {joined}"
+        );
+        assert_eq!(
+            healthy_fg,
+            Some(Palette::default().accent),
+            "the selected healthy row keeps its accent"
+        );
+        assert_eq!(
+            degraded_fg,
+            Some(Color::DarkGray),
+            "the degraded row renders dim"
         );
     }
 }

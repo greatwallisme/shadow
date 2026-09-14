@@ -12,7 +12,7 @@
 //! system prompt with its FULL layer set (AGENTS.md chain, `[project]`
 //! instructions, memory, skills — the same `apply_memory_instructions` call
 //! the other entries make) and the turn-end memory recaller — then hands the
-//! assembled harness to `shadow_server` behind its [`ServeDriver`] face.
+//! assembled harness to `shadow_server` behind its `ServeDriver` face.
 //! `shadow-server` holds no assembly decisions of its own (the transport
 //! drives, it does not assemble); the driver-level test fixtures assemble
 //! the real harness over a scripted provider.

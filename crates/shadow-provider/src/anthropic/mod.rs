@@ -269,7 +269,7 @@ enum WarmupState {
     Inapplicable,
 }
 
-/// The payload-free, user-observable mirror of [`WarmupState`].
+/// The payload-free, user-observable mirror of `WarmupState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmupStatus {
     /// No warm-up has completed yet.

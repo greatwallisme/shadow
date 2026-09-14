@@ -311,7 +311,7 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     fn model(&self) -> &str;
 
     /// The provider adapter's stable identity (e.g. `deepseek`, `openai`,
-    /// `anthropic`, `fixture`). Recorded on [`crate::EventKind::TurnStarted`]
+    /// `anthropic`, `fixture`). Recorded on `EventKind::TurnStarted`
     /// so consumers see the real adapter rather than a fixed string
     /// (contract 044).
     fn name(&self) -> &'static str;

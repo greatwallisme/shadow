@@ -253,7 +253,7 @@ impl QuestionView {
 
     /// Toggles the row at the cursor (Space, multiSelect pages): an option
     /// toggles its selection, Other toggles its flag. Zero-clone (2026-09-11
-    /// review fix): the row shape comes from the owned [`Self::rows_current`]
+    /// review fix): the row shape comes from the owned `rows_current`
     /// projection and direct field paths — never a full `QuestionSpec` clone
     /// per keystroke.
     pub fn toggle_at_cursor(&mut self) {

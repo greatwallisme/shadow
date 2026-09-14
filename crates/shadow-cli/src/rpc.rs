@@ -7,7 +7,7 @@
 //! exactly like the serial era, which the spawn-per-line rewrite had lost).
 //! The two methods that must stay responsive WHILE a turn parks never queue
 //! and never touch the agent mutex: `agent.cancel` goes through the
-//! epoch-faithful [`CancelHandle`], `agent.answer` resolves the question
+//! epoch-faithful `CancelHandle`, `agent.answer` resolves the question
 //! gate's park slot directly — both are handled inline on the reader task.
 //! A parked `AskUserQuestion` turn therefore neither deadlocks the reader
 //! nor blocks its own answer, and a cancel can no longer land out of order

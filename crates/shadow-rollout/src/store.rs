@@ -102,6 +102,29 @@ pub struct SessionTitle {
     pub source: &'static str,
 }
 
+/// Why one session's list row cannot be resumed (contract 194): the row
+/// still lists — the silent-skip face this replaces let a runaway session
+/// vanish from the picker without a trace — but its jsonl content is never
+/// read and every resume action on it is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDegraded {
+    /// The file exceeds [`SESSION_SIZE_LIMIT`]; only its header line is read.
+    Oversized,
+    /// A mid-file event line failed to parse; the stream cannot be trusted.
+    Corrupt,
+}
+
+impl SessionDegraded {
+    /// The operator-facing reason word carried by the row's metadata line.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Oversized => "oversized",
+            Self::Corrupt => "corrupt",
+        }
+    }
+}
+
 /// One session's list-face metadata (contract 192): the single projection
 /// behind the resume picker, `--continue` and the startup unclean-exit
 /// check. Every field is display/read-side metadata — nothing here writes
@@ -137,6 +160,11 @@ pub struct SessionSummary {
     /// unclean-exit check gates on this, because a pre-v14 file can never
     /// carry the clean-close record (the downgrade discipline omits it).
     pub raw_version: u32,
+    /// Why the row cannot be resumed, when the file is oversized or its
+    /// stream is corrupt (contract 194): degraded rows carry no content
+    /// facts (zero count, no title, not closed) and are skipped by every
+    /// resume-resolution face.
+    pub degraded: Option<SessionDegraded>,
 }
 
 impl SessionSummary {
@@ -144,11 +172,16 @@ impl SessionSummary {
     /// (contract 192): it has resumable content, its header postdates the
     /// clean-close vocabulary (a pre-v14 file can never record an orderly
     /// exit — the omission there is the downgrade discipline, not a crash
-    /// signal), and it never received a `session_closed` record. The single
+    /// signal), it never received a `session_closed` record, and it is not
+    /// a degraded row (contract 194 — the unclean face must not point the
+    /// operator at a file no resume action can open). The single
     /// source of the rule — the CLI startup face must not re-derive it.
     #[must_use]
     pub fn is_unclean_candidate(&self) -> bool {
-        self.raw_version >= SESSION_VERSION_RESUME_SURFACE && !self.closed && self.event_count > 0
+        self.degraded.is_none()
+            && self.raw_version >= SESSION_VERSION_RESUME_SURFACE
+            && !self.closed
+            && self.event_count > 0
     }
 }
 
@@ -336,6 +369,24 @@ impl SessionStore {
                 source,
             })?;
         }
+        // The sidecar facts are born with the session (contract 194): a
+        // fresh root session carries zeros; a fork carries its inherited
+        // prefix so the list face never rebuilds the parent chain to count
+        // what the fork point already states.
+        if let Some(stamp) = Self::file_stamp(&path) {
+            self.write_facts(
+                &header.session_id,
+                &FactsFile {
+                    event_count: 0,
+                    title: None,
+                    first_prompt: None,
+                    closed: false,
+                    inherited_count: fork_at,
+                    raw_version: header.version.0,
+                    stamp: stamp.to_facts(),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -366,11 +417,19 @@ impl SessionStore {
         // Seq continues after the inherited prefix plus the child's own events.
         appended.seq = inherited + own_events + 1;
         let line = serde_json::to_string(&appended).expect("event serializes");
+        let pre_stamp = Self::file_stamp(&path);
         write_append_synced(&path, &line).map_err(|source| SessionError::Io {
             path: path.clone(),
             source,
         })?;
         self.bump_count(session_id, &path);
+        self.refresh_facts_after_append(
+            &path,
+            session_id,
+            std::slice::from_ref(&appended),
+            1,
+            pre_stamp,
+        );
         Ok(())
     }
 
@@ -475,6 +534,7 @@ impl SessionStore {
             lines.push_str(&serde_json::to_string(&appended).expect("event serializes"));
             lines.push('\n');
         }
+        let pre_stamp = Self::file_stamp(&path);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -519,6 +579,13 @@ impl SessionStore {
                 path.display()
             );
         }
+        self.refresh_facts_after_append(
+            &path,
+            session_id,
+            &consolidated,
+            consolidated.len() as u64,
+            pre_stamp,
+        );
         Ok(())
     }
 
@@ -764,25 +831,27 @@ impl SessionStore {
         })
     }
 
-    /// Lists resumable sessions newest-first (contract 192): the single
-    /// metadata face behind the resume picker, `--continue` and the startup
-    /// unclean-exit check — no consumer re-derives its own directory walk
-    /// (the `session_ids` single-list-face discipline, contract 165).
+    /// Lists resumable sessions newest-first (contracts 192 + 194): the
+    /// single metadata face behind the resume picker, `--continue` and the
+    /// startup unclean-exit check — no consumer re-derives its own directory
+    /// walk (the `session_ids` single-list-face discipline, contract 165).
     ///
     /// Ordering is `modified` descending (the recency face both reference
     /// harnesses sort by), ties broken by session id DESCENDING: the ids
     /// are UUIDv7 (creation-time ordered), so on equal mtime — coarse
     /// timestamp granularity can stamp same-second files identically — the
-    /// younger session still sorts first. Files are skipped when they are
-    /// oversized (the [`SESSION_SIZE_LIMIT`] gate — a runaway file must not
-    /// stall the picker), unreadable/corrupt (the strict `load` face owns
-    /// the error), or carry zero complete events (a header-only file holds
-    /// nothing resumable — every fresh session starts as one, so listing
-    /// them would drown the picker in empty rows).
+    /// younger session still sorts first.
     ///
-    /// Each entry reads the header line plus one full event scan, so the
-    /// cost is O(total session bytes) ONCE per picker open — callers must
-    /// reuse the returned list instead of re-calling per frame or per key.
+    /// Per-file cost (contract 194): the sidecar `<id>.facts.json` when its
+    /// stamp matches the jsonl's current size + mtime, else ONE full scan
+    /// whose result is written back (the lazy migration — a legacy session
+    /// pays it once). A file over [`SESSION_SIZE_LIMIT`] lists as a
+    /// [`SessionDegraded::Oversized`] row from its header line alone; a
+    /// file with an unparseable mid-file line lists as
+    /// [`SessionDegraded::Corrupt`] without breaking the rest of the walk.
+    /// A header-only file with no fork point still holds nothing resumable
+    /// and is skipped (every fresh session starts as one, so listing them
+    /// would drown the picker in empty rows).
     #[must_use]
     pub fn session_summaries(&self) -> Vec<SessionSummary> {
         let mut out = Vec::new();
@@ -793,54 +862,9 @@ impl SessionStore {
             let Some(stamp) = Self::file_stamp(&path) else {
                 continue;
             };
-            if stamp.len > SESSION_SIZE_LIMIT {
-                continue;
+            if let Some(summary) = self.session_summary(&session_id, &path, stamp) {
+                out.push(summary);
             }
-            let Some(header) = read_header_json(&path)
-                .ok()
-                .and_then(|value| serde_json::from_value::<SessionHeader>(value).ok())
-            else {
-                continue;
-            };
-            let Ok(mut facts) = read_list_facts(&path) else {
-                continue;
-            };
-            if facts.event_count == 0 {
-                // A header-only file holds nothing resumable — EXCEPT a
-                // fork child (contract 192): its content lives in the
-                // parent prefix the resume walk rebuilds, so the list face
-                // projects that stream instead of hiding the child the
-                // operator just forked.
-                let inherited = read_header_json(&path)
-                    .ok()
-                    .and_then(|value| value.get("fork_point").and_then(Value::as_u64))
-                    .unwrap_or(0);
-                if inherited == 0 {
-                    continue;
-                }
-                match self.resume(&session_id) {
-                    Ok(loaded) => {
-                        facts = facts_from_events(facts, &loaded.events);
-                    }
-                    Err(_) => continue,
-                }
-                if facts.event_count == 0 {
-                    continue;
-                }
-            }
-            out.push(SessionSummary {
-                created_at: header.created_at,
-                parent_id: header.parent_id,
-                model: header.model,
-                modified: stamp.modified,
-                size: stamp.len,
-                event_count: facts.event_count,
-                title: facts.title,
-                first_prompt: facts.first_prompt,
-                closed: facts.closed,
-                raw_version: facts.raw_version,
-                session_id,
-            });
         }
         out.sort_by(|a, b| {
             b.modified
@@ -848,6 +872,135 @@ impl SessionStore {
                 .then_with(|| b.session_id.cmp(&a.session_id))
         });
         out
+    }
+
+    /// One row of the list face (contract 194): the header line names the
+    /// row, the sidecar facts (or one full scan, written back) fill it, and
+    /// an oversized or corrupt stream degrades it instead of vanishing.
+    /// `None` skips the file entirely — only for an unreadable header
+    /// (nothing nameable) or a header-only root session (nothing resumable).
+    fn session_summary(
+        &self,
+        session_id: &str,
+        path: &Path,
+        stamp: FileStamp,
+    ) -> Option<SessionSummary> {
+        let raw = read_header_json(path).ok()?;
+        let header = serde_json::from_value::<SessionHeader>(raw.clone()).ok()?;
+        let fork_point = raw.get("fork_point").and_then(Value::as_u64);
+        let oversized = stamp.len > SESSION_SIZE_LIMIT;
+        let facts = if oversized {
+            None
+        } else {
+            match self.read_facts_fresh(session_id, stamp) {
+                Some(facts) => Some(facts),
+                None => match read_list_facts(path) {
+                    Ok(scanned) => {
+                        let file = facts_file_from_facts(&scanned, fork_point, stamp);
+                        self.write_facts(session_id, &file);
+                        Some(file)
+                    }
+                    // A corrupt stream degrades its row (the content was
+                    // never read past the failing line); every other error
+                    // (I/O) keeps the file hidden — the strict `load` face
+                    // owns the operator-facing error.
+                    Err(SessionError::Corrupt { .. }) => None,
+                    Err(_) => return None,
+                },
+            }
+        };
+        if oversized {
+            return Some(Self::degraded_summary(
+                session_id,
+                &header,
+                stamp,
+                SessionDegraded::Oversized,
+            ));
+        }
+        let Some(facts) = facts else {
+            return Some(Self::degraded_summary(
+                session_id,
+                &header,
+                stamp,
+                SessionDegraded::Corrupt,
+            ));
+        };
+        if facts.event_count == 0 {
+            // A header-only file holds nothing resumable — EXCEPT a fork
+            // child (contract 192): its content lives in the parent prefix,
+            // stated by the fork point itself, so the display count reads
+            // the inherited prefix without rebuilding the chain (contract
+            // 194 retires the resume-walk the old list face paid here).
+            match facts.inherited_count {
+                Some(inherited) if inherited > 0 => {
+                    return Some(Self::facts_summary(
+                        session_id, &header, stamp, facts, inherited,
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        let display_count = facts.event_count;
+        Some(Self::facts_summary(
+            session_id,
+            &header,
+            stamp,
+            facts,
+            display_count,
+        ))
+    }
+
+    /// Builds a degraded row (contract 194): identity from the header line,
+    /// zero content facts (the file's stream was never trusted), the reason
+    /// attached. The unclean-exit gate skips these via
+    /// [`SessionSummary::is_unclean_candidate`].
+    fn degraded_summary(
+        session_id: &str,
+        header: &SessionHeader,
+        stamp: FileStamp,
+        degraded: SessionDegraded,
+    ) -> SessionSummary {
+        SessionSummary {
+            session_id: session_id.to_owned(),
+            created_at: header.created_at,
+            parent_id: header.parent_id.clone(),
+            model: header.model.clone(),
+            modified: stamp.modified,
+            size: stamp.len,
+            event_count: 0,
+            title: None,
+            first_prompt: None,
+            closed: false,
+            raw_version: header.version.0,
+            degraded: Some(degraded),
+        }
+    }
+
+    /// Builds a healthy row out of the facts file (contract 194): the
+    /// display count is passed separately so a zero-own fork child shows its
+    /// inherited prefix (the rule the scan face used to rebuild a whole
+    /// chain to derive).
+    fn facts_summary(
+        session_id: &str,
+        header: &SessionHeader,
+        stamp: FileStamp,
+        facts: FactsFile,
+        display_count: u64,
+    ) -> SessionSummary {
+        SessionSummary {
+            session_id: session_id.to_owned(),
+            created_at: header.created_at,
+            parent_id: header.parent_id.clone(),
+            model: header.model.clone(),
+            modified: stamp.modified,
+            size: stamp.len,
+            event_count: display_count,
+            title: facts.title.map(facts_title_from_file),
+            first_prompt: facts.first_prompt,
+            closed: facts.closed,
+            raw_version: facts.raw_version,
+            degraded: None,
+        }
     }
 
     /// The resolved title of one session, if any (contract 192): the
@@ -874,7 +1027,10 @@ impl SessionStore {
         {
             return Ok(None);
         }
-        Ok(read_list_facts(&path)?.title)
+        Ok(self
+            .strict_facts(session_id, &path)?
+            .title
+            .map(facts_title_from_file))
     }
 
     /// The number of complete events in one session (contract 192): the
@@ -892,7 +1048,7 @@ impl SessionStore {
                 session_id: session_id.to_owned(),
             });
         }
-        Ok(read_list_facts(&path)?.event_count)
+        Ok(self.strict_facts(session_id, &path)?.event_count)
     }
 
     /// The session's LAST event seq — the inherited fork prefix plus its
@@ -911,7 +1067,124 @@ impl SessionStore {
             });
         }
         let inherited = self.fork_point(session_id)?.unwrap_or(0);
-        Ok(inherited + read_list_facts(&path)?.event_count)
+        Ok(inherited + self.strict_facts(session_id, &path)?.event_count)
+    }
+
+    /// The strict single-session facts face (contract 194): the sidecar
+    /// cache when its stamp matches the jsonl, else ONE full scan whose
+    /// result is written back — the same lazy migration the list face
+    /// pays. The strict error vocabulary (`NotFound` / `TooLarge` /
+    /// `Corrupt`) stays the callers'; this helper only decides where the
+    /// facts come from.
+    fn strict_facts(&self, session_id: &str, path: &Path) -> Result<FactsFile, SessionError> {
+        if let Some(stamp) = Self::file_stamp(path)
+            && let Some(facts) = self.read_facts_fresh(session_id, stamp)
+        {
+            return Ok(facts);
+        }
+        let scanned = read_list_facts(path)?;
+        let stamp = Self::file_stamp(path).unwrap_or_default();
+        let fork_point = self.fork_point(session_id).ok().flatten();
+        let file = facts_file_from_facts(&scanned, fork_point, stamp);
+        self.write_facts(session_id, &file);
+        Ok(file)
+    }
+
+    /// The sidecar facts path for one session id (contract 194). The
+    /// `.facts.json` name never matches the `.jsonl` suffix
+    /// [`Self::session_ids`] enumerates, so the cache file is invisible to
+    /// the session enumeration by construction.
+    fn facts_path(&self, session_id: &str) -> Result<PathBuf, SessionError> {
+        validate_session_id(session_id)?;
+        Ok(self.sessions_dir().join(format!("{session_id}.facts.json")))
+    }
+
+    /// Reads the sidecar facts when present AND stamped to the jsonl's
+    /// current size + mtime (contract 194): a hit is authoritative for the
+    /// list face. A missing, corrupt, unstamped or stale file reads as
+    /// `None` — the caller falls back to the full scan (and its writeback).
+    fn read_facts_fresh(&self, session_id: &str, stamp: FileStamp) -> Option<FactsFile> {
+        let facts = self.load_facts_any(session_id)?;
+        (facts.stamp == stamp.to_facts()).then_some(facts)
+    }
+
+    /// Reads the sidecar facts regardless of stamp (contract 194): the
+    /// append path's incremental update starts here and restamps the result.
+    fn load_facts_any(&self, session_id: &str) -> Option<FactsFile> {
+        let path = self.facts_path(session_id).ok()?;
+        let bytes = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&bytes).ok()
+    }
+
+    /// Writes the sidecar facts atomically — serialize, write a `.tmp`
+    /// sibling, fsync, rename — so a crash can never leave a half file that
+    /// a later read would misread as facts (contract 194). Best-effort by
+    /// design: the jsonl is the source of truth, a failed write only costs
+    /// one full-scan rebuild on the next open, and it must never block the
+    /// append path nor leak an error into it.
+    fn write_facts(&self, session_id: &str, facts: &FactsFile) {
+        let Ok(path) = self.facts_path(session_id) else {
+            return;
+        };
+        let tmp = path.with_extension("tmp");
+        let write = || -> std::io::Result<()> {
+            let Ok(mut serialized) = serde_json::to_string(facts) else {
+                return Ok(());
+            };
+            serialized.push('\n');
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        if write().is_err() {
+            // A failed write may leave the temp sibling behind; clear it so
+            // the sessions directory never accumulates residue.
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    /// Refreshes the sidecar facts after a successful append (contract
+    /// 194): when the pre-append facts match the pre-append stamp the just-
+    /// appended events apply incrementally (O(1)); otherwise — a legacy
+    /// session whose facts were never written, or a facts file another
+    /// writer left stale — one full scan rebuilds them (the D5 lazy
+    /// migration, paid once per session). The scan already includes the
+    /// appended events, so the two faces converge on identical content.
+    fn refresh_facts_after_append(
+        &self,
+        path: &Path,
+        session_id: &str,
+        events: &[Event],
+        count_delta: u64,
+        pre_stamp: Option<FileStamp>,
+    ) {
+        let Some(stamp) = Self::file_stamp(path) else {
+            return;
+        };
+        let facts = match (self.load_facts_any(session_id), pre_stamp) {
+            (Some(mut facts), Some(pre)) if facts.stamp == pre.to_facts() => {
+                facts.event_count += count_delta;
+                for event in events {
+                    facts_file_apply_event(&mut facts, event);
+                }
+                facts.stamp = stamp.to_facts();
+                facts
+            }
+            _ => {
+                let Ok(scanned) = read_list_facts(path) else {
+                    return;
+                };
+                let inherited = self.fork_point(session_id).ok().flatten();
+                facts_file_from_facts(&scanned, inherited, stamp)
+            }
+        };
+        self.write_facts(session_id, &facts);
     }
 
     /// Reads the `fork_point` recorded in a session's header line, if any.
@@ -1036,6 +1309,136 @@ struct SessionFacts {
     first_prompt: Option<String>,
     closed: bool,
     raw_version: u32,
+}
+
+/// The persisted sidecar facts for one session (contract 194): the list-face
+/// projection every [`SessionStore::session_summaries`] consumer reads
+/// instead of scanning the event stream. The jsonl stays the single source
+/// of truth — this file is a disposable cache, rebuilt from one full scan
+/// whenever its stamp stops matching, so every field in here is data the
+/// write path already knew at append time.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FactsFile {
+    /// The session's OWN complete event lines (the inherited fork prefix is
+    /// NOT included — the display face adds [`FactsFile::inherited_count`]
+    /// for zero-own fork children, matching the scan face it replaces).
+    event_count: u64,
+    /// The resolved title with its source vocabulary string.
+    title: Option<FactsTitle>,
+    /// First user prompt, already collapsed and truncated at the list cap.
+    first_prompt: Option<String>,
+    /// The file carries a `session_closed` record.
+    closed: bool,
+    /// The fork point recorded at fork creation — the zero-own fork child's
+    /// display count and [`SessionStore::session_last_seq`]'s base.
+    inherited_count: Option<u64>,
+    /// The header version at the time the facts were built.
+    raw_version: u32,
+    /// The jsonl size + mtime these facts were built from: a mismatch means
+    /// the cache is stale (or was never written) and must be rebuilt.
+    stamp: FactsStamp,
+}
+
+/// The title inside [`FactsFile`]: the display text plus the source
+/// vocabulary string (the `TITLE_SOURCE_*` constants as owned data — the
+/// file outlives the static lifetimes of the in-memory face).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FactsTitle {
+    title: String,
+    source: String,
+}
+
+/// The jsonl size + mtime a [`FactsFile`] was built from, in the
+/// fixed-width form serde can round-trip (`SystemTime` itself has no
+/// serde representation and u128 nanos exceed serde_json's integer range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FactsStamp {
+    jsonl_len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+impl FileStamp {
+    /// Projects the mtime + size stamp into the serializable facts form.
+    /// A pre-epoch mtime (an impossible-but-defensive face) clamps to epoch.
+    fn to_facts(self) -> FactsStamp {
+        let since_epoch = self
+            .modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        FactsStamp {
+            jsonl_len: self.len,
+            mtime_secs: since_epoch.as_secs(),
+            mtime_nanos: since_epoch.subsec_nanos(),
+        }
+    }
+}
+
+/// Builds the persisted form out of a full scan's facts (contract 194): the
+/// shared constructor behind the lazy writeback — the list face, the strict
+/// single-session queries and the append-path rebuild all land here.
+fn facts_file_from_facts(
+    facts: &SessionFacts,
+    inherited_count: Option<u64>,
+    stamp: FileStamp,
+) -> FactsFile {
+    FactsFile {
+        event_count: facts.event_count,
+        title: facts.title.as_ref().map(|title| FactsTitle {
+            title: title.title.clone(),
+            source: title.source.to_owned(),
+        }),
+        first_prompt: facts.first_prompt.clone(),
+        closed: facts.closed,
+        inherited_count,
+        raw_version: facts.raw_version,
+        stamp: stamp.to_facts(),
+    }
+}
+
+/// Applies one appended event to an INCREMENTALLY updated [`FactsFile`]
+/// (contract 194): the exact rules [`facts_from_events`] derives from the
+/// stream — the latest `user` title wins over any `auto` title regardless
+/// of order, the first prompt sticks, and a close record latches — so the
+/// incremental face and the scan face can never drift.
+fn facts_file_apply_event(facts: &mut FactsFile, event: &Event) {
+    match &event.kind {
+        EventKind::UserPrompt { text, .. } if facts.first_prompt.is_none() => {
+            facts.first_prompt = Some(collapse_prompt_text(text));
+        }
+        EventKind::SessionTitleSet { title, source }
+            if TITLE_SOURCES.contains(&source.as_str()) =>
+        {
+            let current_is_user = facts
+                .title
+                .as_ref()
+                .is_some_and(|existing| existing.source == TITLE_SOURCE_USER);
+            if source == TITLE_SOURCE_USER || !current_is_user {
+                facts.title = Some(FactsTitle {
+                    title: title.clone(),
+                    source: source.clone(),
+                });
+            }
+        }
+        EventKind::SessionClosed { .. } => facts.closed = true,
+        _ => {}
+    }
+}
+
+/// Maps a facts-file title back to the in-memory face: the source string is
+/// matched against the `TITLE_SOURCE_*` vocabulary constants (anything that
+/// is not `user` reads as `auto`, mirroring [`facts_from_events`]'s
+/// user-or-auto resolution).
+fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
+    let source = if title.source == TITLE_SOURCE_USER {
+        TITLE_SOURCE_USER
+    } else {
+        TITLE_SOURCE_AUTO
+    };
+    SessionTitle {
+        title: title.title,
+        source,
+    }
 }
 
 /// Scans one session file for the [`SessionFacts`] (contract 192).
@@ -1564,8 +1967,8 @@ mod tests {
     use shadow_protocol::{Event, EventKind, EventOrigin, SessionHeader, ToolResultRef};
 
     use super::{
-        ExportFormat, SESSION_SIZE_LIMIT, SessionStore, TITLE_SOURCE_USER, count_events,
-        redact_value,
+        ExportFormat, FactsFile, FactsStamp, OpenOptions, SESSION_SIZE_LIMIT, SessionDegraded,
+        SessionStore, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, count_events, redact_value,
     };
 
     /// Creates a unique temp root and returns a guard that removes it on drop.
@@ -3556,34 +3959,43 @@ mod tests {
 
     #[test]
     fn test_picker_skips_oversized_files() {
-        // Contract 192: an oversized file is SKIPPED on its metadata stamp
-        // alone — the size gate runs before any content read, so the
-        // picker opens without reading 512 MB.
+        // Contract 192 + the 194 revision: an oversized file's CONTENT is
+        // never read — the size gate runs before any content read, so the
+        // picker opens without touching 512 MB, and the session lists as a
+        // degraded row instead of vanishing (the 194 supersession).
         let (root, _guard) = temp_root();
         let store = SessionStore::new(&root);
         let id = store.create("m").expect("creates");
         store
             .append(&id, &prompt_event(1, "kept"))
             .expect("prompt appends");
-        let big = store.sessions_dir().join("big000-oversized-file.jsonl");
-        // A SPARSE oversized file: the size stamp crosses the gate while
-        // the on-disk cost stays at one block.
-        let mut file = std::fs::File::create(&big).expect("creates");
+        // Sparse-extend the REAL session past the gate: the size stamp
+        // crosses it while the on-disk cost stays at one block, and the
+        // header line stays a valid header. Write-mode (NOT append —
+        // O_APPEND would ignore the seek) punches the hole.
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let mut file = OpenOptions::new().write(true).open(&path).expect("opens");
         file.seek(std::io::SeekFrom::Start(SESSION_SIZE_LIMIT + 1))
             .expect("seeks");
         file.write_all(b"x").expect("writes the tail byte");
         assert!(
-            std::fs::metadata(&big).expect("metadata").len() > SESSION_SIZE_LIMIT,
+            std::fs::metadata(&path).expect("metadata").len() > SESSION_SIZE_LIMIT,
             "the fixture really is oversized on its stamp"
         );
         let summaries = store.session_summaries();
-        assert_eq!(summaries.len(), 1, "only the regular session lists");
-        assert_eq!(summaries[0].session_id, id);
+        assert_eq!(summaries.len(), 1, "the oversized session still lists");
+        assert_eq!(
+            summaries[0].degraded,
+            Some(SessionDegraded::Oversized),
+            "the row degrades instead of vanishing"
+        );
         assert!(
-            summaries
-                .iter()
-                .all(|summary| !summary.session_id.starts_with("big000")),
-            "the oversized file is absent"
+            !summaries[0].is_unclean_candidate(),
+            "degraded rows never answer the unclean face"
+        );
+        assert!(
+            store.load(&id).is_err(),
+            "the strict load face still rejects the oversized file"
         );
     }
 
@@ -3685,5 +4097,403 @@ mod tests {
             )),
             "the pre-v15 file omits the new vocabulary (downgrade discipline)"
         );
+    }
+
+    /// Forges a sidecar facts file stamped to the session's CURRENT jsonl,
+    /// with a hand-marked count — the probe that proves a reader adopted
+    /// the cache instead of scanning the stream (contract 194).
+    fn write_marker_facts(store: &SessionStore, session_id: &str, marker: u64) {
+        let path = store.sessions_dir().join(format!("{session_id}.jsonl"));
+        let stamp = SessionStore::file_stamp(&path).expect("the jsonl exists");
+        let facts = FactsFile {
+            event_count: marker,
+            title: Some(super::FactsTitle {
+                title: format!("forged {marker}"),
+                source: TITLE_SOURCE_USER.to_owned(),
+            }),
+            first_prompt: None,
+            closed: false,
+            inherited_count: None,
+            raw_version: 0,
+            stamp: stamp.to_facts(),
+        };
+        std::fs::write(
+            store.facts_path(session_id).expect("facts path"),
+            serde_json::to_string(&facts).expect("facts serialize"),
+        )
+        .expect("writes the facts file");
+    }
+
+    #[test]
+    fn test_session_summaries_adopt_facts_on_stamp_match() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "hello"))
+            .expect("prompt appends");
+        write_marker_facts(&store, &id, 99);
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "the session lists");
+        assert_eq!(
+            summaries[0].event_count, 99,
+            "the stamped facts are adopted verbatim — no stream scan"
+        );
+        assert_eq!(
+            summaries[0].title.as_ref().expect("forged title").title,
+            "forged 99",
+            "the title comes from the cache too"
+        );
+    }
+
+    #[test]
+    fn test_append_updates_facts_count_and_stamp() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "one"))
+            .expect("prompt appends");
+        store
+            .append(&id, &prompt_event(2, "two"))
+            .expect("prompt appends");
+        let facts: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        assert_eq!(facts.event_count, 2, "the count tracks the appends");
+        assert_eq!(
+            facts.first_prompt.as_deref(),
+            Some("one"),
+            "the first prompt sticks"
+        );
+        let stamp = SessionStore::file_stamp(&store.sessions_dir().join(format!("{id}.jsonl")))
+            .expect("jsonl stamp");
+        assert_eq!(facts.stamp, stamp.to_facts(), "the stamp tracks the jsonl");
+    }
+
+    #[test]
+    fn test_title_set_updates_facts() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "work"))
+            .expect("prompt appends");
+        store
+            .append(&id, &title_event(2, "auto title", TITLE_SOURCE_AUTO))
+            .expect("auto title appends");
+        store
+            .append(&id, &title_event(3, "user title", TITLE_SOURCE_USER))
+            .expect("user title appends");
+        let facts: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        let title = facts.title.expect("the title resolved");
+        assert_eq!(title.title, "user title", "the user title wins");
+        assert_eq!(title.source, TITLE_SOURCE_USER);
+        assert!(!facts.closed, "a title is not a close");
+    }
+
+    #[test]
+    fn test_session_closed_updates_facts() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "work"))
+            .expect("prompt appends");
+        store.append(&id, &closed_event(2)).expect("close appends");
+        let facts: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        assert!(facts.closed, "the close record latches");
+    }
+
+    #[test]
+    fn test_fork_writes_facts_with_inherited_count() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let parent = store.create("m").expect("creates");
+        store
+            .append_batch(
+                &parent,
+                &[
+                    prompt_event(1, "a"),
+                    prompt_event(2, "b"),
+                    prompt_event(3, "c"),
+                ],
+            )
+            .expect("appends");
+        let child = store.fork(&parent, "m", Some(3)).expect("forks");
+        let facts: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&child).expect("child facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        assert_eq!(facts.event_count, 0, "the child owns no events yet");
+        assert_eq!(
+            facts.inherited_count,
+            Some(3),
+            "the inherited prefix is stated at birth"
+        );
+    }
+
+    #[test]
+    fn test_fork_child_listed_without_full_chain_rebuild() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let grand = store.create("m").expect("creates");
+        let events: Vec<Event> = (1..=1000).map(|seq| prompt_event(seq, "filler")).collect();
+        store.append_batch(&grand, &events).expect("appends");
+        let child = store.fork(&grand, "m", Some(1000)).expect("forks");
+        let grandchild = store.fork(&child, "m", Some(1000)).expect("forks");
+        let summaries = store.session_summaries();
+        let row = summaries
+            .iter()
+            .find(|summary| summary.session_id == grandchild)
+            .expect("the zero-own grandchild lists");
+        assert_eq!(
+            row.event_count, 1000,
+            "the display count reads the fork point — no chain rebuild"
+        );
+        assert_eq!(row.degraded, None, "the row is healthy");
+        let child_row = summaries
+            .iter()
+            .find(|summary| summary.session_id == child)
+            .expect("the child lists");
+        assert_eq!(child_row.event_count, 1000);
+    }
+
+    #[test]
+    fn test_missing_facts_triggers_rebuild_and_writeback() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event(1, "a"), prompt_event(2, "b")])
+            .expect("appends");
+        std::fs::remove_file(store.facts_path(&id).expect("facts path")).expect("removes");
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].event_count, 2, "the scan face fills the row");
+        assert!(
+            store.facts_path(&id).expect("facts path").exists(),
+            "the facts file is written back (the lazy migration)"
+        );
+    }
+
+    #[test]
+    fn test_stale_stamp_falls_back_to_full_scan() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append_batch(&id, &[prompt_event(1, "a"), prompt_event(2, "b")])
+            .expect("appends");
+        // Forge facts with a zero stamp: stale by construction, whatever
+        // the jsonl's mtime granularity.
+        let stale = FactsFile {
+            event_count: 1,
+            title: None,
+            first_prompt: None,
+            closed: false,
+            inherited_count: None,
+            raw_version: 0,
+            stamp: FactsStamp {
+                jsonl_len: 0,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+            },
+        };
+        std::fs::write(
+            store.facts_path(&id).expect("facts path"),
+            serde_json::to_string(&stale).expect("facts serialize"),
+        )
+        .expect("writes");
+        let summaries = store.session_summaries();
+        assert_eq!(
+            summaries[0].event_count, 2,
+            "the stale cache is ignored, the stream wins"
+        );
+        let rebuilt: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        assert_eq!(rebuilt.event_count, 2, "the cache is rebuilt");
+        assert_ne!(
+            rebuilt.stamp, stale.stamp,
+            "the rebuilt stamp tracks the jsonl"
+        );
+    }
+
+    #[test]
+    fn test_corrupt_facts_falls_back_to_full_scan() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "hello"))
+            .expect("prompt appends");
+        std::fs::write(store.facts_path(&id).expect("facts path"), "not json")
+            .expect("writes garbage");
+        let summaries = store.session_summaries();
+        assert_eq!(
+            summaries.len(),
+            1,
+            "the corrupt cache never crashes the list"
+        );
+        assert_eq!(summaries[0].event_count, 1);
+        let rebuilt: Result<FactsFile, _> = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        );
+        assert!(rebuilt.is_ok(), "the cache is rebuilt as valid JSON");
+    }
+
+    #[test]
+    fn test_oversized_session_degraded_row() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "kept"))
+            .expect("prompt appends");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let mut file = OpenOptions::new().write(true).open(&path).expect("opens");
+        file.seek(std::io::SeekFrom::Start(SESSION_SIZE_LIMIT + 1))
+            .expect("seeks");
+        file.write_all(b"x").expect("writes the tail byte");
+        let summaries = store.session_summaries();
+        assert_eq!(summaries.len(), 1, "the oversized session still lists");
+        let row = &summaries[0];
+        assert_eq!(row.degraded, Some(SessionDegraded::Oversized));
+        assert_eq!(row.event_count, 0, "no content facts are read");
+        assert_eq!(row.title, None);
+        assert_eq!(row.first_prompt, None);
+        assert!(!row.closed);
+        assert!(
+            row.size > SESSION_SIZE_LIMIT,
+            "the row carries the oversized stamp"
+        );
+        assert!(
+            !row.is_unclean_candidate(),
+            "the unclean face skips degraded rows"
+        );
+        assert!(
+            store.session_event_count(&id).is_err(),
+            "the strict count face still rejects the oversized file"
+        );
+    }
+
+    #[test]
+    fn test_corrupt_session_degraded_row() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let broken = store.create("m").expect("creates");
+        store
+            .append(&broken, &prompt_event(1, "good line"))
+            .expect("prompt appends");
+        let healthy = store.create("m").expect("creates");
+        store
+            .append(&healthy, &prompt_event(1, "other session"))
+            .expect("prompt appends");
+        // Splice an unparseable line AFTER a valid event (a mid-file
+        // corruption, not a torn tail): the scan face must call the file
+        // corrupt while the rest of the walk continues.
+        let path = store.sessions_dir().join(format!("{broken}.jsonl"));
+        let content = std::fs::read_to_string(&path).expect("reads");
+        let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+        lines.insert(2, "not an event line".to_owned());
+        std::fs::write(&path, lines.join("\n") + "\n").expect("writes the corrupted file");
+        let summaries = store.session_summaries();
+        let row = summaries
+            .iter()
+            .find(|summary| summary.session_id == broken)
+            .expect("the corrupt session still lists");
+        assert_eq!(row.degraded, Some(SessionDegraded::Corrupt));
+        let healthy_row = summaries
+            .iter()
+            .find(|summary| summary.session_id == healthy)
+            .expect("the healthy session lists");
+        assert_eq!(healthy_row.degraded, None, "the walk is not interrupted");
+        assert_eq!(healthy_row.event_count, 1);
+    }
+
+    #[test]
+    fn test_append_succeeds_when_facts_unwritable() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "one"))
+            .expect("prompt appends");
+        // Occupy the facts path with a DIRECTORY: every facts write fails
+        // while the jsonl stays writable.
+        let facts_path = store.facts_path(&id).expect("facts path");
+        std::fs::remove_file(&facts_path).expect("removes the facts file");
+        std::fs::create_dir(&facts_path).expect("occupies the path");
+        store
+            .append(&id, &prompt_event(2, "two"))
+            .expect("the append never blocks on the cache");
+        assert_eq!(
+            store.session_event_count(&id).expect("count"),
+            2,
+            "the jsonl holds both events"
+        );
+        let tmp_residue: Vec<_> = std::fs::read_dir(store.sessions_dir())
+            .expect("dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_residue.is_empty(), "no temp file survives");
+    }
+
+    #[test]
+    fn test_facts_write_leaves_no_temp_file() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "hello"))
+            .expect("prompt appends");
+        std::fs::remove_file(store.facts_path(&id).expect("facts path")).expect("removes");
+        let _ = store.session_summaries();
+        let tmp_residue: Vec<_> = std::fs::read_dir(store.sessions_dir())
+            .expect("dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_residue.is_empty(), "the atomic swap cleans up");
+        let facts: Result<FactsFile, _> = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        );
+        assert!(facts.is_ok(), "the rebuilt facts are complete JSON");
+    }
+
+    #[test]
+    fn test_single_session_queries_read_facts() {
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "hello"))
+            .expect("prompt appends");
+        write_marker_facts(&store, &id, 99);
+        assert_eq!(
+            store.session_event_count(&id).expect("count"),
+            99,
+            "the count comes from the stamped cache"
+        );
+        let title = store.session_title(&id).expect("title").expect("titled");
+        assert_eq!(title.title, "forged 99", "the title comes from the cache");
+        assert_eq!(title.source, TITLE_SOURCE_USER);
     }
 }
