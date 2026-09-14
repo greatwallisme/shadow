@@ -2543,7 +2543,7 @@ async fn event_loop(
         .map(|(name, description)| (name.to_owned(), description.to_owned()))
         .collect::<Vec<_>>();
     let slash_entries = completion_slash_entries(&dispatcher_entries);
-    let mut sources = crate::completion::build_sources(&slash_entries, &skills, &mcp_reports);
+    let sources = crate::completion::build_sources(&slash_entries, &skills);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut menu: Option<(
         shadow_tui::complete::CompletionState,
@@ -2735,9 +2735,9 @@ async fn event_loop(
                         );
                     }
                 }
-                // The completion menu gains the new `/mcp:<name>` entries.
-                sources = crate::completion::build_sources(&slash_entries, &skills, &mcp_reports);
-                completion_dirty = true;
+                // The landing never touches the completion menu (contract
+                // 183 revision): the menu carries no MCP entries — `/mcp`
+                // is the only server surface.
                 continue;
             }
             IdleWake::Event(recv) => match recv {
@@ -3043,23 +3043,12 @@ async fn event_loop(
                     let outcome = menu.as_ref().and_then(|(state, kinds)| {
                         crate::completion::apply_selection(&mut prompt, state, kinds)
                     });
-                    // Contract 183: an MCP entry applies as text on the
-                    // FIRST Enter (the line stays `/mcp:<name>`, which
-                    // re-matches its own menu entry — without the close the
-                    // menu would swallow every later Enter and the panel
-                    // could never be submitted).
-                    let mcps = matches!(
-                        outcome,
-                        Some(crate::completion::ApplyOutcome::Text)
-                            if prompt.text().starts_with("/mcp:")
-                    );
                     let submits =
                         matches!(outcome, Some(crate::completion::ApplyOutcome::Submit(_)));
-                    if mcps || submits {
+                    if submits {
                         // Fall through: this same Enter now submits the
-                        // line through the ordinary path (command arm,
-                        // unknown-command notice or — for `/mcp:<name>` —
-                        // the host panel).
+                        // line through the ordinary path (command arm or
+                        // unknown-command notice).
                         menu = None;
                     } else {
                         menu = crate::completion::refresh(prompt.text(), &sources, &cwd);
@@ -3589,26 +3578,14 @@ async fn submit_route(
             return RouteOutcome::Handled;
         }
         // Contract 183 revision: the local MCP panel — a navigable
-        // bottom pane (server rows + expandable tools) replacing the
-        // notice-line rendering. Everything the operator sees comes from
-        // the wiring reports captured at startup; the timeline never
-        // persists this and no provider round runs. `/mcp:<name>` opens
-        // the panel focused and expanded on that server; an unknown name
-        // keeps the visible error with the panel closed.
-        SubmitRoute::Mcp(arg) => {
+        // bottom pane (server rows + expandable tools with descriptions)
+        // replacing the notice-line rendering. Everything the operator
+        // sees comes from the wiring reports captured at startup; the
+        // timeline never persists this and no provider round runs.
+        // `/mcp` alone is the route (parameter forms retired).
+        SubmitRoute::Mcp => {
             let connecting = mcp_pending_count(mcp_background, mcp_reports, mcp_failed);
-            match mcp_panel_from(mcp_reports, mcp_failed, connecting, arg.as_deref()) {
-                Some(panel) => model.mcp_panel = Some(panel),
-                None => {
-                    model.apply(transient_error_event(
-                        "mcp",
-                        &format!(
-                            "no MCP server named `{}` (try /mcp for the list)",
-                            arg.unwrap_or_default()
-                        ),
-                    ));
-                }
-            }
+            model.mcp_panel = Some(mcp_panel_from(mcp_reports, mcp_failed, connecting));
             return RouteOutcome::Handled;
         }
         // Contract 190: the cache-diagnostics panel — a purely local
@@ -5096,7 +5073,7 @@ const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
     HostSlashEntry {
         name: "mcp",
         visible: true,
-        description: "List wired MCP servers (/mcp:<name> for one)",
+        description: "List wired MCP servers",
     },
 ];
 
@@ -5204,14 +5181,11 @@ pub enum SubmitRoute {
     /// host-driven like `/compact` — carries the parsed level (`None` when
     /// absent: the show-current form) or the usage error text.
     Effort(Result<Option<shadow_provider::EffortLevel>, String>),
-    /// The MCP panel command (contract 183): a purely local presentation —
-    /// `None` renders the overview (all wired servers, or the empty state),
-    /// `Some(name)` renders one server's transport/trust/tool panel. No
-    /// model turn, no session event.
-    Mcp(
-        /// `None` = overview, `Some(name)` = single-server panel.
-        Option<String>,
-    ),
+    /// The MCP panel command (contract 183 revision): a purely local
+    /// presentation — all wired servers (or the empty state), tools expanded
+    /// in the panel. No model turn, no session event. Parameter forms are
+    /// retired: `/mcp` alone is the route.
+    Mcp,
     /// The status command (contract 190): the cache-diagnostics panel — a
     /// purely local bottom-pane snapshot fed by the live window's
     /// `status_text`. No model turn, no session event; the dispatcher's
@@ -5369,15 +5343,13 @@ pub fn route_submit(line: &str) -> SubmitRoute {
         };
         return SubmitRoute::Effort(parsed);
     }
-    if let Some(rest) = trimmed.strip_prefix("/mcp").filter(|rest| {
-        rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
-    }) {
-        // Contract 183: the local MCP panel — `/mcp`, `/mcp:<name>` and
-        // `/mcp <name>` are the same host arm. Word-boundary guarded like
-        // `/remember`: "/mcpdocs" is NOT this command (it falls through to
-        // the generic slash arm / unknown-command notice).
-        let arg = rest.strip_prefix(':').unwrap_or(rest).trim().to_owned();
-        return SubmitRoute::Mcp((!arg.is_empty()).then_some(arg));
+    if trimmed == "/mcp" {
+        // Contract 183 revision: the local MCP panel — `/mcp` alone is the
+        // route; the `/mcp:<name>` / `/mcp <name>` parameter forms are
+        // retired and fall through to the generic slash arm (visible
+        // unknown-command notice), while "/mcpdocs" is guarded out the same
+        // way it always was.
+        return SubmitRoute::Mcp;
     }
     if let Some(rest) = trimmed
         .strip_prefix("/status")
@@ -5459,11 +5431,9 @@ fn transient_error_event(kind: &str, message: &str) -> shadow_protocol::Event {
 }
 
 /// The `/mcp` panel snapshot (contract 183 revision): converts the wiring
-/// reports into the render layer's panel state — pure, so the focus
-/// semantics (`/mcp:<name>` opens on that server, expanded when it has
-/// tools; an unknown name yields `None` for the visible error) are
-/// directly testable. The conversion lives HERE because `shadow-tui`
-/// does not depend on the mcp crate.
+/// reports into the render layer's panel state — pure, so the row model is
+/// directly testable. The conversion lives HERE because `shadow-tui` does
+/// not depend on the mcp crate.
 ///
 /// `connecting` (contract 186 revision) is the count of declared servers
 /// whose handshakes are still in flight; failed servers ride the panel as
@@ -5472,32 +5442,29 @@ fn mcp_panel_from(
     reports: &[shadow_mcp::McpServerReport],
     failed: &[String],
     connecting: usize,
-    focus: Option<&str>,
-) -> Option<shadow_tui::render::McpPanel> {
-    let mut panel = shadow_tui::render::McpPanel {
+) -> shadow_tui::render::McpPanel {
+    shadow_tui::render::McpPanel {
         servers: reports
             .iter()
             .map(|report| shadow_tui::render::McpPanelServer {
                 name: report.name.clone(),
                 transport: report.transport.to_owned(),
                 trusted: report.trusted,
-                tools: report.tools.clone(),
+                tools: report
+                    .tools
+                    .iter()
+                    .map(|tool| shadow_tui::render::McpPanelTool {
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         failed: failed.to_vec(),
         connecting,
         cursor: 0,
         expanded: None,
-    };
-    if let Some(name) = focus {
-        let index = panel
-            .servers
-            .iter()
-            .position(|server| server.name == name)?;
-        panel.cursor = index;
-        panel.expanded = (!panel.servers[index].tools.is_empty()).then_some(index);
     }
-    Some(panel)
 }
 
 /// The pending-handshake count for the `/mcp` panel (contract 186
@@ -6321,7 +6288,7 @@ mod tests {
             ("compact".to_owned(), "Fold the conversation".to_owned()),
         ];
         let entries = completion_slash_entries(&dispatcher);
-        let sources = crate::completion::build_sources(&entries, &[], &[]);
+        let sources = crate::completion::build_sources(&entries, &[]);
         let labels: Vec<String> = sources
             .slash
             .iter()
@@ -6407,7 +6374,7 @@ mod tests {
             body: "Ship the release.".to_owned(),
         }];
         let entries = vec![("status".to_owned(), String::new())];
-        let sources = crate::completion::build_sources(&entries, &skills, &[]);
+        let sources = crate::completion::build_sources(&entries, &skills);
         // Unclaimed skill: expands with arguments.
         assert_eq!(
             skill_line_override("/deploy prod", ["status"], &sources).as_deref(),
@@ -6420,7 +6387,7 @@ mod tests {
             body: "shadowed".to_owned(),
             ..skills[0].clone()
         }];
-        let conflict = crate::completion::build_sources(&entries, &conflict_skills, &[]);
+        let conflict = crate::completion::build_sources(&entries, &conflict_skills);
         assert_eq!(skill_line_override("/status", ["status"], &conflict), None);
         // Unknown name: neither skill nor override.
         assert_eq!(skill_line_override("/nope", ["status"], &sources), None);
@@ -7367,7 +7334,16 @@ mod tests {
             name: "docs-rs".to_owned(),
             transport: "stdio",
             trusted: true,
-            tools: vec!["a".to_owned(), "b".to_owned()],
+            tools: vec![
+                shadow_mcp::McpToolSummary {
+                    name: "a".to_owned(),
+                    description: "description of a".to_owned(),
+                },
+                shadow_mcp::McpToolSummary {
+                    name: "b".to_owned(),
+                    description: "description of b".to_owned(),
+                },
+            ],
         };
         let notice = format!("mcp {} ready ({} tools)", report.name, report.tools.len());
         assert_eq!(notice, "mcp docs-rs ready (2 tools)");
@@ -11905,7 +11881,7 @@ mod tests {
             .entries()
             .map(|(name, description)| (name.to_owned(), description.to_owned()))
             .collect();
-        let sources = crate::completion::build_sources(&entries, &[], &[]);
+        let sources = crate::completion::build_sources(&entries, &[]);
         assert!(
             sources
                 .slash
@@ -13889,23 +13865,30 @@ mod tests {
             name: name.to_owned(),
             transport,
             trusted,
-            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            tools: tools
+                .iter()
+                .map(|t| shadow_mcp::McpToolSummary {
+                    name: (*t).to_owned(),
+                    description: format!("description of {t}"),
+                })
+                .collect(),
         }
     }
 
     #[test]
     fn test_route_prompt_mcp_prefix() {
-        // Contract 183: `/mcp` (overview), `/mcp <name>` (space form) and
-        // `/mcp:<name>` (colon form) route to the same host arm; the word
-        // boundary is guarded so "/mcpdocs" is NOT this command.
-        assert_eq!(route_submit("/mcp"), SubmitRoute::Mcp(None));
+        // Contract 183 revision: `/mcp` alone routes to the host arm; the
+        // `/mcp <name>` (space) and `/mcp:<name>` (colon) parameter forms
+        // are retired — they fall through to the generic slash arm — and
+        // "/mcpdocs" is word-boundary guarded the same way it always was.
+        assert_eq!(route_submit("/mcp"), SubmitRoute::Mcp);
         assert_eq!(
             route_submit("/mcp docs-rs"),
-            SubmitRoute::Mcp(Some("docs-rs".to_owned()))
+            SubmitRoute::Command("/mcp docs-rs".to_owned())
         );
         assert_eq!(
             route_submit("/mcp:docs-rs"),
-            SubmitRoute::Mcp(Some("docs-rs".to_owned()))
+            SubmitRoute::Command("/mcp:docs-rs".to_owned())
         );
         assert_eq!(
             route_submit("/mcpdocs"),
@@ -13918,34 +13901,30 @@ mod tests {
         // The empty panel opens (the operator asked): zero servers, the
         // empty state renders inside the pane. Nothing pretends a server
         // exists.
-        let panel = mcp_panel_from(&[], &[], 0, None).expect("panel builds");
+        let panel = mcp_panel_from(&[], &[], 0);
         assert!(panel.servers.is_empty());
         assert_eq!(panel.cursor, 0);
         assert_eq!(panel.expanded, None);
     }
 
     #[test]
-    fn test_mcp_unknown_server_error() {
-        // An unknown name is a visible error (None from the builder), not
-        // a silent empty panel.
-        let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        assert_eq!(mcp_panel_from(&reports, &[], 0, Some("nope")), None);
-    }
-
-    #[test]
     fn test_mcp_panel_lists_transport_trust_tools() {
         // The snapshot carries the full row data: name, transport, trust
-        // and the registered tools in registration order.
+        // and the registered tools in registration order — each summary
+        // with its description (contract 183 revision).
         let reports = vec![mcp_report("docs-rs", "stdio", false, &["a", "b"])];
-        let panel = mcp_panel_from(&reports, &[], 0, Some("docs-rs")).expect("focus builds");
+        let panel = mcp_panel_from(&reports, &[], 0);
         let server = panel.servers.first().expect("one server");
         assert_eq!(server.name, "docs-rs");
         assert_eq!(server.transport, "stdio");
         assert!(!server.trusted);
-        assert_eq!(server.tools, vec!["a".to_owned(), "b".to_owned()]);
-        // Focus lands on the named server, expanded when it has tools.
+        let names: Vec<&str> = server.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(server.tools[0].description, "description of a");
+        assert_eq!(server.tools[1].description, "description of b");
+        // No focus form anymore: the panel opens unexpanded on the first row.
         assert_eq!(panel.cursor, 0);
-        assert_eq!(panel.expanded, Some(0));
+        assert_eq!(panel.expanded, None);
     }
 
     #[test]
@@ -13953,19 +13932,20 @@ mod tests {
         // The report's tool list is the post-guard survivor list: a 077
         // collision skip never reaches any presentation surface.
         let reports = vec![mcp_report("x", "stdio", true, &["y"])];
-        let panel = mcp_panel_from(&reports, &[], 0, None).expect("panel builds");
-        assert_eq!(
-            panel.servers[0].tools,
-            vec!["y".to_owned()],
-            "skipped tool leaked into the panel"
-        );
+        let panel = mcp_panel_from(&reports, &[], 0);
+        let names: Vec<&str> = panel.servers[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["y"], "skipped tool leaked into the panel");
     }
 
     #[test]
     fn test_mcp_panel_reports_failed_server() {
         // A declared-but-failed server rides the panel as a failed row —
         // it must not silently disappear.
-        let panel = mcp_panel_from(&[], &["boom".to_owned()], 0, None).expect("builds");
+        let panel = mcp_panel_from(&[], &["boom".to_owned()], 0);
         assert_eq!(panel.failed, vec!["boom".to_owned()]);
     }
 
@@ -13974,11 +13954,11 @@ mod tests {
         // Contract 186 revision: with the first-frame decoupling, the panel
         // CAN be opened before any handshake lands — the connecting count
         // rides the snapshot alongside landed servers.
-        let panel = mcp_panel_from(&[], &[], 2, None).expect("builds");
+        let panel = mcp_panel_from(&[], &[], 2);
         assert_eq!(panel.connecting, 2);
         // A landed report alongside a still-connecting server: both ride.
         let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        let panel = mcp_panel_from(&reports, &[], 1, None).expect("builds");
+        let panel = mcp_panel_from(&reports, &[], 1);
         assert_eq!(panel.servers.len(), 1);
         assert_eq!(panel.connecting, 1);
     }
@@ -14008,19 +13988,22 @@ mod tests {
 
     #[test]
     fn test_help_lists_mcp() {
-        // The completion description doubles as the discoverable help line:
-        // the entry itself carries the one-sentence explanation.
-        let reports = vec![mcp_report("docs-rs", "stdio", false, &[])];
-        let sources = crate::completion::build_sources(&[], &[], &reports);
-        let entry = sources
-            .slash
+        // The host entry doubles as the discoverable help line (contract
+        // 183 revision): the `/mcp` command itself stays in the completion
+        // universe with its one-sentence explanation, and the retired
+        // parameter form no longer appears anywhere in the help face.
+        let entries = completion_slash_entries(&[]);
+        let (_, description) = entries
             .iter()
-            .find(|(item, _)| item.label == "/mcp:docs-rs")
-            .expect("mcp entry present");
+            .find(|(name, _)| name == "mcp")
+            .expect("host mcp entry present");
         assert!(
-            entry.0.description.contains("MCP") && entry.0.description.contains("tools"),
-            "description carries the explanation: {:?}",
-            entry.0.description
+            description.contains("MCP") && description.contains("server"),
+            "description carries the explanation: {description:?}"
+        );
+        assert!(
+            !description.contains("/mcp:"),
+            "the retired parameter form left the help face: {description:?}"
         );
     }
 

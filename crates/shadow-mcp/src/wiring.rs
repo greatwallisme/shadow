@@ -40,10 +40,10 @@ use shadow_core::tools::ToolRegistry;
 pub const MCP_CONNECT_CONCURRENCY: usize = 4;
 
 /// A successfully wired server's report (contract 183): the single source
-/// for every MCP-facing presentation surface — the `/mcp:<name>` completion
-/// entry, the local info panel and the rpc `mcp.servers` increment. Tool
-/// names are the post-guard survivor list (a 077 collision skip never
-/// appears), in registration order.
+/// for every MCP-facing presentation surface — the `/mcp` panel snapshot and
+/// the rpc `mcp.servers` increment. Tools are the post-guard survivor list
+/// (a 077 collision skip never appears), in registration order, each carried
+/// as a [`McpToolSummary`] so the description survives the report boundary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct McpServerReport {
     /// The configured server name.
@@ -52,8 +52,30 @@ pub struct McpServerReport {
     pub transport: &'static str,
     /// Whether tool output passes through unsanitized.
     pub trusted: bool,
-    /// The registered tools, registration order.
-    pub tools: Vec<String>,
+    /// The registered tools with their descriptions, registration order.
+    pub tools: Vec<McpToolSummary>,
+}
+
+/// One wired tool's presentation summary (contract 183 revision): the name
+/// plus the human-readable description from the server's `tools/list`, so a
+/// panel row can show what the tool does without touching the wire face.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct McpToolSummary {
+    /// Tool name.
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+}
+
+impl From<&crate::McpToolInfo> for McpToolSummary {
+    /// The single projection from the advertised `tools/list` face to the
+    /// presentation shape, so no consumer re-derives it.
+    fn from(info: &crate::McpToolInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            description: info.description.clone(),
+        }
+    }
 }
 
 impl McpServerReport {
@@ -76,49 +98,10 @@ impl McpServerReport {
         }
     }
 
-    /// The `/mcp:<name>` completion entry: label plus the fixed
-    /// `MCP · <transport> · N tools` description (contract 183 decision).
-    #[must_use]
-    pub fn completion_entry(&self) -> (String, String) {
-        (
-            format!("/mcp:{}", self.name),
-            format!("MCP · {} · {} tools", self.transport, self.tools.len()),
-        )
-    }
-
-    /// The local info panel for one server (contract 183 decision: local
-    /// rendering, no model turn). Lines, in order: header, transport +
-    /// trust (both the boolean and its `trusted`/`untrusted` reading), then
-    /// one line per tool.
-    #[must_use]
-    pub fn panel(&self) -> String {
-        let mut lines = vec![
-            format!("mcp server: {}", self.name),
-            format!(
-                "transport: {}  trusted: {} ({})",
-                self.transport,
-                self.trusted,
-                if self.trusted { "trusted" } else { "untrusted" }
-            ),
-            format!("tools ({}):", self.tools.len()),
-        ];
-        lines.extend(self.tools.iter().map(|tool| format!("  {tool}")));
-        lines.join("\n")
-    }
-
-    /// The overview line set for `/mcp` with no argument: one line per
-    /// wired server, or the empty-state message.
-    #[must_use]
-    pub fn overview(wired: &[McpServerReport]) -> String {
-        if wired.is_empty() {
-            return "no MCP servers connected".to_owned();
-        }
-        wired
-            .iter()
-            .map(|report| report.completion_entry().1 + " — " + &report.name)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+    // Contract 183 revision: the v1 presentation faces (`completion_entry`,
+    // `panel`, `overview`) are retired — the `/mcp` panel is the only
+    // server surface and it renders from the shadow-tui snapshot, so the
+    // report is pure data again.
 }
 
 /// A per-server wiring outcome warning (contract 161 failure semantics):
@@ -383,7 +366,7 @@ pub fn register_wired(
     registry: &ToolRegistry,
     servers: &[McpWiringServer],
     outcomes: Vec<HandshakeOutcome>,
-    reserved_tools: &[(String, Vec<String>)],
+    reserved: &[(String, Vec<ReservedHandle>)],
 ) -> (Vec<McpServerReport>, Vec<McpWiringWarning>) {
     let mut reports = Vec::new();
     let mut warnings = Vec::new();
@@ -408,14 +391,13 @@ pub fn register_wired(
         // here would trip the 077 guard against THIS server's own tools
         // and fake a collision warning. The report carries the reserved
         // names instead of re-deriving from the registry.
-        if let Some((_, reserved_names)) =
-            reserved_tools.iter().find(|(name, _)| *name == server.name)
+        if let Some((_, reserved_handles)) = reserved.iter().find(|(name, _)| *name == server.name)
         {
             reports.push(McpServerReport {
                 name: server.name.clone(),
                 transport: McpServerReport::transport_label(server),
                 trusted: server.trusted,
-                tools: reserved_names.clone(),
+                tools: reserved_handles.iter().map(|h| (&h.info).into()).collect(),
             });
             continue;
         }
@@ -423,7 +405,7 @@ pub fn register_wired(
         // guard's returns split it into the registered survivors and the
         // collision skips, so the report's tool list is exactly what
         // landed in the registry — no post-hoc re-derivation.
-        let names: Vec<String> = tools.iter().map(|info| info.name.clone()).collect();
+        let summaries: Vec<McpToolSummary> = tools.iter().map(Into::into).collect();
         let skipped = register_mcp_tools(registry, &server.name, &client, tools, server.trusted);
         if !skipped.is_empty() {
             warnings.push(McpWiringWarning {
@@ -439,9 +421,9 @@ pub fn register_wired(
             name: server.name.clone(),
             transport: McpServerReport::transport_label(server),
             trusted: server.trusted,
-            tools: names
+            tools: summaries
                 .into_iter()
-                .filter(|name| !skipped.contains(name))
+                .filter(|summary| !skipped.contains(&summary.name))
                 .collect(),
         });
     }

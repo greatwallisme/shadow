@@ -1348,13 +1348,23 @@ mod tests {
 
     #[test]
     fn test_rpc_mcp_servers_increment() {
-        // Contract 183: the `mcp.servers` method exposes the wiring reports
-        // as JSON — name, transport, trust and the post-guard tool list.
+        // Contract 183 revision: the `mcp.servers` method exposes the wiring
+        // reports as JSON — name, transport, trust and the post-guard tool
+        // list, each tool a {name, description} summary.
         let reports = vec![shadow_mcp::McpServerReport {
             name: "docs-rs".to_owned(),
             transport: "stdio",
             trusted: false,
-            tools: vec!["a".to_owned(), "b".to_owned()],
+            tools: vec![
+                shadow_mcp::McpToolSummary {
+                    name: "a".to_owned(),
+                    description: "does A".to_owned(),
+                },
+                shadow_mcp::McpToolSummary {
+                    name: "b".to_owned(),
+                    description: String::new(),
+                },
+            ],
         }];
         let mut fixture = fixture(agent());
         fixture.shared.mcp_reports = Arc::new(reports);
@@ -1375,7 +1385,8 @@ mod tests {
         assert_eq!(server["transport"], "stdio");
         assert_eq!(server["trusted"], false);
         assert_eq!(server["tools"].as_array().map(Vec::len), Some(2));
-        assert_eq!(server["tools"][0], "a");
+        assert_eq!(server["tools"][0]["name"], "a");
+        assert_eq!(server["tools"][0]["description"], "does A");
     }
 
     #[tokio::test]

@@ -1036,22 +1036,12 @@ pub(crate) fn land_mcp_wiring(
     }
     // Catalog-miss servers still land the classic way: register_wired
     // registers their tools now (one early-session prefix change — the
-    // pre-revision behavior). Reserved servers ride the report face only.
-    let reserved_names: Vec<(String, Vec<String>)> = reserved
-        .iter()
-        .map(|(name, handles)| {
-            (
-                name.clone(),
-                handles
-                    .iter()
-                    .map(|handle| handle.name().to_owned())
-                    .collect(),
-            )
-        })
-        .collect();
+    // pre-revision behavior). Reserved servers ride the report face only;
+    // the report summaries derive from the reserved handles in shadow-mcp
+    // (contract 183 revision: the name mapping lived here only to feed the
+    // retired name-only report shape).
     let declared: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
-    let (reports, warnings) =
-        shadow_mcp::register_wired(registry, servers, outcomes, &reserved_names);
+    let (reports, warnings) = shadow_mcp::register_wired(registry, servers, outcomes, reserved);
     // The failed list is declaration minus wired, so only servers with no
     // report at all count as unreachable.
     let wired: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();

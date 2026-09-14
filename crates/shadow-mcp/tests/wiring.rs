@@ -549,30 +549,29 @@ fn test_mcp_report_transport_labels() {
     assert_eq!(shadow_mcp::McpServerReport::transport_label(&sse), "sse");
 }
 
-/// Contract 183: the panel and completion entry render from the report —
-/// the single source the TUI surfaces consume.
+/// Contract 183 revision: the report's tool summaries derive from the
+/// advertised `tools/list` face — the single projection the TUI snapshot
+/// and the rpc JSON consume (the v1 completion-entry/panel/overview text
+/// faces are retired).
 #[test]
-fn test_mcp_report_panel_and_entry() {
+fn test_mcp_report_tool_summaries() {
+    let info = shadow_mcp::McpToolInfo {
+        name: "a".to_owned(),
+        description: "does A".to_owned(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let summary = shadow_mcp::McpToolSummary::from(&info);
+    assert_eq!(summary.name, "a");
+    assert_eq!(summary.description, "does A");
     let report = shadow_mcp::McpServerReport {
         name: "docs-rs".into(),
         transport: "stdio",
         trusted: false,
-        tools: vec!["a".into(), "b".into()],
+        tools: vec![summary],
     };
-    let (label, description) = report.completion_entry();
-    assert_eq!(label, "/mcp:docs-rs");
-    assert_eq!(description, "MCP · stdio · 2 tools");
-    let panel = report.panel();
-    for needle in ["docs-rs", "stdio", "untrusted", "a", "b"] {
-        assert!(panel.contains(needle), "{needle} missing: {panel}");
-    }
-    let overview = shadow_mcp::McpServerReport::overview(&[report]);
-    assert!(overview.contains("docs-rs"), "{overview}");
-    assert!(overview.contains("MCP · stdio · 2 tools"), "{overview}");
-    assert_eq!(
-        shadow_mcp::McpServerReport::overview(&[]),
-        "no MCP servers connected"
-    );
+    assert_eq!(report.tools.len(), 1);
+    assert_eq!(report.tools[0].name, "a");
+    assert_eq!(report.tools[0].description, "does A");
 }
 
 /// Contract 183: the with-reports wire returns the same warnings as the
@@ -605,7 +604,12 @@ fn test_mcp_wire_with_reports_skips_and_tools() {
                 shadow_mcp::wire_mcp_servers_with_reports(&registry, &[colliding]).await;
             assert!(warnings.is_empty(), "first wire succeeds: {warnings:?}");
             assert_eq!(reports[0].name, "collider");
-            assert!(reports[0].tools.contains(&"echo_tool".to_owned()));
+            assert!(
+                reports[0]
+                    .tools
+                    .iter()
+                    .any(|summary| summary.name == "echo_tool")
+            );
 
             // Rewire the same mock under a fresh registry that already owns
             // `echo_tool`: the tool is skipped, the warning rides, the report's

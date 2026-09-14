@@ -1018,8 +1018,20 @@ pub struct McpPanelServer {
     pub transport: String,
     /// Whether the project-level trust gate accepted this server.
     pub trusted: bool,
-    /// The wired tool names.
-    pub tools: Vec<String>,
+    /// The wired tools with their descriptions (registration order).
+    pub tools: Vec<McpPanelTool>,
+}
+
+/// One wired tool of the expanded server (contract 183 revision): the name
+/// line plus the description line beneath it. The CLI boundary builds these
+/// from the wiring reports because `shadow-tui` does not depend on the mcp
+/// crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPanelTool {
+    /// Tool name.
+    pub name: String,
+    /// Human-readable description (the dim line beneath the name).
+    pub description: String,
 }
 
 /// The `/mcp` panel view state (contract 183 revision): every wired server
@@ -3828,14 +3840,24 @@ impl Renderer {
                     rows.push(Line::from(spans));
                 }
                 McpPanelRow::Tool(server_index, tool_index) => {
-                    let name = panel
+                    let (name, description) = panel
                         .servers
                         .get(server_index)
                         .and_then(|server| server.tools.get(tool_index))
-                        .map_or("", |tool| tool.as_str());
+                        .map_or(("", ""), |tool| {
+                            (tool.name.as_str(), tool.description.as_str())
+                        });
+                    // Two rows per tool unit (contract 183 revision): the
+                    // name line, then the description indented beneath it —
+                    // the cursor model still walks ONE row per tool.
                     rows.push(Line::from(
                         self.span(format!("      {name}"), Some(self.palette.dim)),
                     ));
+                    if !description.is_empty() {
+                        rows.push(Line::from(
+                            self.span(format!("        {description}"), Some(self.palette.dim)),
+                        ));
+                    }
                 }
             }
         }
@@ -7643,13 +7665,25 @@ mod tests {
                     name: "docs-rs".to_owned(),
                     transport: "stdio".to_owned(),
                     trusted: true,
-                    tools: vec!["search".to_owned(), "readme".to_owned()],
+                    tools: vec![
+                        super::McpPanelTool {
+                            name: "search".to_owned(),
+                            description: "Search the docs".to_owned(),
+                        },
+                        super::McpPanelTool {
+                            name: "readme".to_owned(),
+                            description: "Read a README".to_owned(),
+                        },
+                    ],
                 },
                 super::McpPanelServer {
                     name: "context7".to_owned(),
                     transport: "http".to_owned(),
                     trusted: false,
-                    tools: vec!["query-docs".to_owned()],
+                    tools: vec![super::McpPanelTool {
+                        name: "query-docs".to_owned(),
+                        description: "Query library docs".to_owned(),
+                    }],
                 },
             ],
             failed: vec!["ghost".to_owned()],
@@ -7795,6 +7829,10 @@ mod tests {
         assert!(content.contains("→"), "the cursor row is marked");
         assert!(content.contains("search"), "the expanded tool row renders");
         assert!(
+            content.contains("Search the docs"),
+            "the tool description line renders: {content}"
+        );
+        assert!(
             content.contains("esc close"),
             "the key hint renders: {content}"
         );
@@ -7803,6 +7841,49 @@ mod tests {
         model.mcp_panel = None;
         let closed = text_content(&render_lines(&mut model, 100, 30));
         assert!(!closed.contains("esc close"), "closed panel hides the pane");
+    }
+
+    #[test]
+    fn test_mcp_panel_renders_tool_description_lines() {
+        // Contract 183 revision: an expanded tool renders TWO rows — the
+        // name line, then the description indented beneath it (dim) — while
+        // the row model still walks ONE navigable row per tool, so the
+        // cursor marker never lands on a description line.
+        let mut model = Model::new();
+        let panel = super::McpPanel {
+            servers: vec![super::McpPanelServer {
+                name: "docs-rs".to_owned(),
+                transport: "stdio".to_owned(),
+                trusted: true,
+                tools: vec![super::McpPanelTool {
+                    name: "a".to_owned(),
+                    description: "does A".to_owned(),
+                }],
+            }],
+            failed: Vec::new(),
+            connecting: 0,
+            cursor: 0,
+            expanded: Some(0),
+        };
+        let rows = panel.rows();
+        assert_eq!(
+            rows,
+            vec![
+                super::McpPanelRow::Server(0),
+                super::McpPanelRow::Tool(0, 0)
+            ],
+            "the description line is not a navigable row"
+        );
+        model.mcp_panel = Some(panel);
+        let content = text_content(&render_lines(&mut model, 100, 30));
+        assert!(
+            content.contains("      a"),
+            "the name row renders: {content}"
+        );
+        assert!(
+            content.contains("        does A"),
+            "the indented description row renders: {content}"
+        );
     }
 
     #[test]
