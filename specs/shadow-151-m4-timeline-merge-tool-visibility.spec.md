@@ -46,15 +46,20 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   段回到状态色；**行文本逐字节不变**——140/177 单源行族纪律不破，
   颜色拆分只发生在 styled 绘制时
 <!-- lint-ack: decision-coverage — 由卡头显示名与配色场景覆盖（test_tool_display_name_cc_parity、test_render_golden_frame_snapshot_scenes 配色臂） -->
-- 运行中卡片头行随活动时钟闪烁（2026-09-14 原地修订，用户人机功效定夺：
-  运行态必须显在内容区注视点，不能只靠 header 行）：pending 卡（result
-  尚为 None）的 head marker 在 styled 绘制期替换为 `running_card_marker`
-  ——`activity_glyph(color_mode, tick, streaming)` 单源（131 闪烁词汇），
-  `●`/`◌` 形状与 blink 颜色和 header 同相位；无回合在跑时恒 `None`
-  （卡片保持静态状态符）。**行文本逐字节不变**——纯文本测量源恒为宽度
+- 运行中卡片头行随活动时钟闪烁（2026-09-14 原地修订 + 同日评审修复，用户
+  人机功效定夺：运行态必须显在内容区注视点，不能只靠 header 行）：**回合
+  活跃**的 pending 卡（卡片 `live` 标记为真且 result 尚为 None）的 head
+  marker 在 styled 绘制期替换为 `running_card_marker`——`activity_glyph(
+  color_mode, tick, streaming)` 单源（131 闪烁词汇），`●`/`◌` 形状与
+  blink 颜色和 header 同相位，且随 header 的 30s 超限升级（131
+  `activity_over_threshold`）同取告警色——wedged turn 信号同样显在注视
+  点；无回合在跑时恒 `None`（卡片保持静态状态符）。`live` 标记退役为
+  单源清扫：`ToolResult` 折叠、回合结束（`TurnCompleted`，含 interrupted）
+  与 resume 重放收尾三处退役——中断/崩溃遗留的 pending 卡回到静态 dim
+  `●`，永不随后续回合闪烁。**行文本逐字节不变**——纯文本测量源恒为宽度
   1 的 `●`，替换只发生在 styled 绘制时（140/177 wrap 单源不破）；
   `✓`/`✗` 完成态永不参与闪烁
-<!-- lint-ack: decision-coverage — 由运行中卡头闪烁两场景覆盖（test_running_card_marker_blinks_with_activity_clock、test_running_card_head_substitutes_blink_glyph_at_draw_time） -->
+<!-- lint-ack: decision-coverage — 由运行中卡头闪烁四场景覆盖（test_running_card_marker_blinks_with_activity_clock、test_running_card_head_substitutes_blink_glyph_at_draw_time、test_running_card_marker_matches_header_warn_override、test_stale_pending_card_stays_static_after_turn_end） -->
 - 模块指令加载提示挂卡（2026-09-01 原地修订 + 评审修复，与 172 TUI 面联动）：
   `LazyInstructionInjected` 折入时间线上**读取目标位于被加载模块目录内**的
   最近 read 卡的 attached notices（缩进 `⎿ Loaded <path>` 结果行）——裸
@@ -179,7 +184,8 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   测试:
     过滤: test_running_card_marker_blinks_with_activity_clock
     层级: 单元
-  假设 回合进行中且时间线含 pending 卡（result 尚为 None）
+  假设 回合进行中且时间线含回合活跃 pending 卡（live 标记为真、result 尚
+  为 None）
   当 活动时钟跨过 blink 相位边界（tick 0 → ACTIVITY_BLINK_TICKS）
   那么 `running_card_marker` 返回的字形在 `●`/`◌` 间翻转且与
   `activity_glyph` 单源同值；无回合在跑时返回 `None`（卡片保持静态状态符）
@@ -188,10 +194,27 @@ TUI 把时间线（content 面板）与工具卡（tools 固定条）拆成上�
   测试:
     过滤: test_running_card_head_substitutes_blink_glyph_at_draw_time
     层级: 单元
-  假设 pending 卡 head 行纯文本恒以宽度 1 的 `●` 开头
+  假设 回合活跃 pending 卡 head 行纯文本恒以宽度 1 的 `●` 开头
   当 styled 绘制期以运行中 marker 渲染两个相位、随后完成该卡
   那么 head marker 分别呈现 `●`(Cyan)/`◌`(DarkGray) 且与纯文本宽度一致
   （140/177 wrap 单源不破）；完成卡恒显 `✓` 静态状态符
+
+场景: 运行 marker 随 header 30s 超限升级同色（2026-09-14 评审修复）
+  测试:
+    过滤: test_running_card_marker_matches_header_warn_override
+    层级: 单元
+  假设 回合进行中且活动时钟越过 ACTIVITY_WARN_SECS（30s）
+  当 header 与卡头各自取色
+  那么 两者同取告警色（wedged turn 信号显在注视点）；阈值内两者同取
+  blink 色——单源同相位含升级臂
+
+场景: 中断遗留 pending 卡不随新回合闪烁（2026-09-14 评审修复）
+  测试:
+    过滤: test_stale_pending_card_stays_static_after_turn_end
+    层级: 单元
+  假设 回合被中断（tool_call 永无 ToolResult）后发起新回合
+  当 回合结束清扫 live 标记后以运行中 marker 渲染该卡
+  那么 卡头保持静态 dim `●` 不参与闪烁；在飞期间该卡头随 blink 时钟取色
 
 场景: 模块指令加载挂 read 卡（2026-09-01 修订）
   测试:

@@ -46,6 +46,7 @@ user turn」不符；resume 出 `[system, assistant(tool_use), tool]` 形状时�
     tool_result 前需有 tool_use）。
   - 极端：无合法可保留前缀时，warm-up **跳过消息级 marker**（仅预热 system+tools，
     不发送非法请求），并把 WarmupState 置为 `Failed` 语义的 fallback（回退到不预热）。
+    （钉定场景：`test_warmup_no_legal_prefix_degrades`）
   - 核心是不变量：**warm-up 请求的 wire 形状必须合法**（无 400），且**尽量预热
     真实请求将覆盖的消息级前缀**。
 - **熔断器集成**：`AnthropicProvider` 增加 `breaker: Mutex<CircuitBreaker>` 字段；
@@ -57,6 +58,8 @@ user turn」不符；resume 出 `[system, assistant(tool_use), tool]` 形状时�
   - warm_up **不参与熔断器**（best-effort，与 retry 循环解耦，contract 052 视角）。
   - 与 openai/deepseek 的 `CircuitBreaker` 配置/阈值单源（backoff.rs 的
     `CircuitBreaker::new()`）一致。
+  （钉定场景：`test_anthropic_breaker_opens_and_fast_fails`、
+  `test_anthropic_breaker_recovers_on_success`、`test_anthropic_auth_error_does_not_trip_breaker`）
 - **并发 warm-up 互斥**：`stream_chat` 的 warm-up 触发改为「比较并置」原子：在
   单个 `state` critical section 内检查 `warmup == NotWarmed` 并置为「预热中」
   标记（`Warming` 中间态），仅一个调用方获得预热权，其余直接跳过（不重复发）。
@@ -65,10 +68,12 @@ user turn」不符；resume 出 `[system, assistant(tool_use), tool]` 形状时�
   - 保持 latch 原子性：`Warming` 只是预热状态的一个中间态，`latch` 字段不变更语义。
 - **单源**：复用 `crate::backoff::{CircuitBreaker, is_retryable}` 与既有
   `latch_config`；不新增第二套熔断/互斥机制。
+  （钉定场景：`test_warmup_not_breaker_gated`）
 - 零回归纪律：091/094/095 既有场景原样通过——`test_anthropic_429_retries_with_backoff`、
   `test_anthropic_auth_error_no_retry`、`test_warmup_passes_strict_endpoint`、
   `test_thinking_session_skips_warmup`、`test_skip_marker_absent_on_single_message`、
   `test_warmup_body_omits_stream`、`test_max_tokens_zero_warmup_body`。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试多属 091/094/095 合约场景面，由各合约 lifecycle 守护 -->
 
 ## 边界
 

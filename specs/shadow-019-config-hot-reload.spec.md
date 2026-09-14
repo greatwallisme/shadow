@@ -27,6 +27,10 @@ satisfies: [REQ-SHADOW-012]
   证明，相邻两写同处防抖窗是调度假设而非保证——首次全量运行伴随整树重编译的
   IO 压力下 >200ms 调度停顿把一个 burst 合法分裂成两窗（编译风暴锤击复现实锤，
   81 通过 1 失败与 608 边界数学精确吻合），防抖器行为正确、断言失败非产品缺陷。
+  钉定场景：`test_debounce_core_coalesces_burst_into_one_report`、
+  `test_debounce_core_long_writer_never_flushes_mid_write`、
+  `test_debounce_core_tracks_distinct_paths_in_one_window`、`test_watch_auto_reload`。
+<!-- lint-ack: decision-coverage — 钉定场景已逐名引用于本决策条内（见上四个反引号选择器），matcher 未关联结构化选择器行文，豁免为格式性而非覆盖性缺口 -->
 
 ## 边界
 

@@ -46,6 +46,7 @@ estimate: 2d
     的 `try_lock`，并发/重入时任一返回 Busy 则跳过该触发（不阻塞、不崩轮）。
   - `auto-compact` 具体生命周期事件（`EventKind::Compaction`）在触发时经
     `compaction_events` 产生并进入事件流。
+    （钉定场景：`test_auto_compaction_fires_in_turn`）
 - **CLI 接线**：CLI `build_agent` 把 `Compactor`（default_truncating）`Arc` 注入
   AgentLoop（新增字段或经方法装配）；交互/run/rpc 三模式经同一装配点，避免三处
   零散接线。`Compactor` 与 subagent 的 TaskRunner 装配同点（101），一次接线两能力。
@@ -56,6 +57,8 @@ estimate: 2d
   `test_micro_compaction_keeps_trailing_tool_run`、`test_session_memory_first`、
   `test_concurrent_compaction_rejected`、`test_compaction_failure_fallback`。
   生产触发为新增场景。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试多属 027/066 合约场景面（本合约本地钉定为「027 既有压缩场景零回归」），由各合约 lifecycle 守护 -->
+<!-- lint-ack: external-io-error-strength — 空闲超时经注入时钟与假 provider 钉定时间基触发 seam，非真实网络 I/O 承诺 -->
 
 ## 边界
 
@@ -104,7 +107,7 @@ estimate: 2d
   测试:
     过滤: test_auto_compaction_once_per_turn
     层级: 单元
-  假设 超阈值且压缩后摘要仍可能超阈值
+  假设 超阈值且压缩后摘要仍高于阈值
   当 同轮自动压缩
   那么 仅压缩一次（不重复压同轮，避免无界循环）
 

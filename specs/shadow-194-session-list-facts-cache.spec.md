@@ -43,6 +43,7 @@ CC / codex / pi 三家均不扫全文件，且 `SessionSummary` 全部字段写�
 - 192 场景修订：192 的「超大文件跳过不拖死 picker」场景钉的是「该文件不出现于条目」，
   被本合约降级呈现语义取代，须 authoring 修订该场景措辞（6110351 评审教训：新语义
   取代旧合约钉定行为时修订旧场景，测试选择器名保持不变）
+<!-- lint-ack: decision-coverage — 跨合约 authoring 指令：行为覆盖在 192 的「超大文件跳过不拖死 picker」场景（test_picker_skips_oversized_files），其措辞已按本条修订为降级呈现语义，指令已履行，不属 194 自身场景面 -->
 
 ## 边界
 

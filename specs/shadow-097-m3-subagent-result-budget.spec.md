@@ -45,6 +45,8 @@ deltas、一半给 result」钉为意图——但 events 与 final text 是**同
     末轮结束后以该累计文本作为注入父会话的 final_text（已处于预算内、已截断）。
   - 若某 turn 事件流为空（仅 tool 调用无文本），final_text 回落到子代理 messages
     的最后一条 assistant 文本并经独立预算（见下）计费一次，确保非空结果仍可达。
+    （钉定场景：`test_final_text_derived_from_capped_events_not_double_charged`、
+    `test_tool_only_turn_final_survives_independent_budget`、`test_result_budget_charges_bytes_once`）
 - **独立 fallback 预算**：当 final 不来自事件流（空事件流回退路径），用一个**新
   的、独立的**预算实例计费（不复用已被事件吃掉的 `remaining`），使回退结果也能
   完整到达父会话——覆盖「纯 tool 无文本→最终注入文本」场景，不再因事件已耗尽而
@@ -55,6 +57,8 @@ deltas、一半给 result」钉为意图——但 events 与 final text 是**同
   字符级近似（拉丁 4 字符/token、CJK 1 字符/token，与 `estimate_tokens` 同源）。
   - 单源：复用 `crate::compaction::estimate_tokens` 与 `truncate_tokens`，不在
     subagent 复制公式（两处写法即漂移）。
+    （钉定场景：`test_cjk_result_budget_weighted`、`test_truncation_stays_on_char_boundary`、
+    `test_latin_result_budget_unchanged`）
 - **语义再定义**：`RESULT_TOKEN_CAP=1000` 仍是「父会话单次注入结果的总 token 帽」，
   但解析为：**事件流各面合计 ≤ 1000 token（含 wrapper 预留）**，final 为事件流
   已计费用的目标面。`test_events_and_final_text_share_one_budget` 场景的意图
@@ -65,12 +69,10 @@ deltas、一半给 result」钉为意图——但 events 与 final text 是**同
   `test_no_parallel_fanout`。凡原断言改为与「单次计费 + CJK 加权」语义一致的等价
   值。
 
-## 边界
+<!-- lint-ack: error-path — 本合约七场景全部是预算超限失败面的钉定（双计清零/超限截断/回退可达/多字节边界），场景即失败路径，无独立 happy path 可言 -->
+<!-- lint-ack: decision-coverage — 零回归条引用的测试多属 026 合约自身场景面（由 026 lifecycle 守护）；本合约本地钉定为 026 结果封顶零回归（test_result_capped_1000）与拉丁零回归（test_latin_result_budget_unchanged） -->
 
-<!-- lint-ack: decision-coverage — 派生 final + 独立 fallback 预算决策由
-single-charge-budget 规则场景覆盖；CJK 加权决策由 cjk-weighted-budget 规则场景
-覆盖；语义再定义由 zero-regression 场景覆盖；决策关键词为技术中文表述未被
-matcher 识别 -->
+## 边界
 
 ### 允许修改
 - crates/shadow-core/src/subagent/mod.rs（ResultBudget 实现 + run_child 事件流派生

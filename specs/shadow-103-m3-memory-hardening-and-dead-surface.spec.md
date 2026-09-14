@@ -36,9 +36,12 @@ estimate: 1d
   拒绝含路径分隔符（`/`、`\`）、`.` 段、`..`、空/空白、控制字符的名字
   （`None` → 该 append 返回错误或跳过，绝不静默改写导致内容落错文件）。append 与
   DreamPass::run_phases 共用同一消毒（两处同源，一处写错即漂移）。
+  （钉定场景：`test_memory_name_rejects_path_traversal`、`test_memory_sanitize_single_source`、
+  `test_memory_dream_phase_sanitizes_names_too`）
   - 消毒在**拼接路径前**做，杜绝 `dir.join()` 前有路径注入。
   - 名称冲突：消毒后同名（如 `a b` 与 `a_b`）由调用方负责，本合约只防路径穿越，
     不引入新去重。
+<!-- lint-ack: decision-coverage — 显式不作为决策（不引入去重），无新增行为面可钉；穿越面由 test_memory_name_rejects_path_traversal 钉定 -->
 - **跨 crate 摘要 cap 单源**：anthropic 的 `SUMMARY_TOKEN_CAP` 删除或改为引用
   shadow-core 的 `compaction::SUMMARY_CAP_TOKENS`（因依赖方向 provider 不反向依赖
   core，故**删除**该独立常量，核心摘要 cap 以 `compaction::SUMMARY_CAP_TOKENS`
@@ -53,12 +56,15 @@ estimate: 1d
     `is_warmed_up`。若 `warmup_status` 也无消费者但为公共可观测 API，保留（审计/
     调试可观测面）；仅删除**完全无消费者**的方法与内含的重复状态读取。
   - `latch_snapshot()` 若零消费者则删除（保留 `latch_config` 内部状态）。
+    （钉定场景：`test_is_warmed_up_removed`、`test_warmup_status_observable`）
   - 逐项以 grep 确认零消费后删除；删除伴随守卫测试防回潮（同 093 的
     `test_collect_final_text_removed` 模式）。
 - **零回归**：025/028 既有场景原样通过——`test_append_and_index`、
   `test_dream_consolidates`、`test_static_core_cache_control`、
   `test_warmup_status`/`test_warmup_config_consistency`（若断言 `is_warmed_up`，
   改为 `warmup_status` 语义）。死面删除后注释/文档同步（注释如实化）。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试多属 025/028 合约场景面（本合约本地钉定为「025/028 零回归」场景），由各合约 lifecycle 守护 -->
+<!-- lint-ack: output-mode-coverage — 记忆 markdown 文件写入即本合约核心写路径，已由 append/消毒场景族钉定，模式枚举未识别中文场景措辞 -->
 
 ## 边界
 

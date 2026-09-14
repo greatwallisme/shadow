@@ -21,6 +21,7 @@ doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——�
 
 - 命令族：`/clear`，别名 `/reset`、`/new`（claude-code parity：无独立 /new 命令，
   二者皆 alias）；词边界匹配（`/clearxyz` 不劫持，落泛型 slash 臂）
+<!-- lint-ack: decision-coverage — 协议零扩展是不作为决策（不新增事件 variant）；「无 clear 标记事件写入旧文件」断言由 test_clear_command_resets_agent_and_forks_fresh_session / test_fork_at_zero_empty_prefix_and_seq_from_one 承载 -->
 - 会话文件形态（用户定夺「CC 同款开新文件」）：`store.fork(sid, model, Some(0))`——
   child 继承零条父事件、seq 从 1 起、无任何 clear 标记事件写入旧文件；
   旧文件与父链原样保留可独立 resume；fork header 的 model 取自 loop 自身
@@ -99,6 +100,17 @@ doc 以它为前提，而 066 排除范围误指「014/050/062 覆盖」——�
 场景: TUI 折叠与计数分治
   测试:
     过滤: test_clear_timeline_and_reset_counters
+
+场景: /clear fork 失败指针保持且会话不清空
+  测试: test_clear_fork_failure_keeps_pointer_and_reports
+  层级: 单元
+  替身: store seam（fork 未知会话 id）
+  假设 活动指针指向 store 未知的会话（在 fork seam 注入失败）
+  当 执行 /clear 路径
+  那么 返回命名 fork 失败的 Err 且指针保持旧会话不变
+  并且 活动会话不被清空（调用方将错误渲染为 Error clearing context notice）
+<!-- lint-ack: external-io-error-strength — fork 失败经 store seam 注入（未知会话 id 即磁盘失败触发的同一 Err 臂），073 纪律钉的是指针与清空次序而非 I/O 本身，无真实磁盘注入必要 -->
+<!-- lint-ack: verification-metadata-suggestion — 层级/替身已声明（store seam 单元面），matcher 未识别中文元数据键 -->
     层级: 单元
   假设 Model 有块流、归档与累计计数
   当 /compact 路径调 clear_timeline、/clear 路径再调 reset_session_counters

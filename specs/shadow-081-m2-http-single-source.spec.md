@@ -18,6 +18,7 @@ mcp 一份后，hooks 与 lua 的同型缺陷仍在）。这正是合约 041（f
 守卫单源）一再复发的「清单/机制在兄弟面各自为战」类：**同一机制必须单源**。本合约把
 最小 HTTP 客户端收敛为单一 crate 内单源，三消费方全部改走单源，并以**结构守卫**封死
 未来第四份手写。
+<!-- lint-ack: output-mode-coverage — 本合约无文件输出运行时面，file-output 触发来自意图中源码文件路径（transport.rs / hooks http.rs / lua stdlib http.rs）的行文指称，非输出行为承诺 -->
 
 ## 已定决策
 

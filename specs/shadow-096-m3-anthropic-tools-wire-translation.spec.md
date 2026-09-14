@@ -44,6 +44,9 @@ anthropic `build_body`（mod.rs:423-434）`tool_table.push(tool.clone())` **无�
   - 翻译发生在 `body["tools"]` 赋值处，替代当前的 `tool_table.push(tool.clone())`
   - `map_messages` 之外的工具 marker（`apply_cache_control` 于最后一个工具块）在
     翻译**之后**施加，落点在 Anthropic 形状的工具对象上
+    （钉定场景：`test_translate_tools_production_shape`、`test_wire_tools_no_function_wrapper`、
+    `test_end_to_end_anthropic_wire_tools`、`test_skip_cache_write_tools_translated_marker`）
+<!-- lint-ack: observable-decision-coverage — 该可观测行为由场景「skip_cache_write 变体工具 marker 落在翻译后形状（critical）」（test_skip_cache_write_tools_translated_marker）显式钉定，matcher 未关联行文同义表述 -->
 - **测试夹具改为生产形状**：anthropic `tests.rs` 的 `request()` 工具夹具改为
   喂入 core 真实产出的 OpenAI 形状 `{type,function:{...}}`，使测试覆盖生产 wire
   路径；新增断言：`build_body`/`build_body+skip_cache_write` 输出的 `body["tools"]`
@@ -60,6 +63,7 @@ anthropic `build_body`（mod.rs:423-434）`tool_table.push(tool.clone())` **无�
   `test_static_core_cache_control`、`test_max_tokens_zero_warmup_body`、
   `test_anthropic_warm_up_invoked_production`、`test_warmup_passes_strict_endpoint`。
   这些场景若断言工具表元素数/内容，须与翻译后语义一致。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试多属 028 合约自身场景面（由 028 lifecycle 守护）；本合约本地钉定为 028 工具场景零回归（test_tools_breakpoint_on_last_tool） -->
 
 ## 边界
 

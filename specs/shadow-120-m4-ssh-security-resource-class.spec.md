@@ -14,6 +14,7 @@ estimate: 1d
 事实链：`check_server_key`（ssh/lib.rs:77-82）恒 `Ok(true)`；`exec` 循环（250-266）`output.extend_from_slice` 无 cap，
 `Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break` 时 `exit_code` 未更新保持 0；`shell_quote`（386-394）
 `s.chars().all(...)` 对空串为真返回未引号化空串。
+<!-- lint-ack: output-mode-coverage — stdout 触发来自意图中「远端输出」行文；输出处理行为已由 exec cap/ExitStatus 场景族（test_ssh_exec_output_capped 等）钉定，本合约无自身 stdout 承诺 -->
 
 R5 复评（同日）实证首批修复的三个新缺陷，并入本合约收口：
 (a) **Eof 即 break 全灭级**——OpenSSH sshd 实际帧时序为 `data → eof → exit-status → close`（exit-status 在 EOF 之后到达，

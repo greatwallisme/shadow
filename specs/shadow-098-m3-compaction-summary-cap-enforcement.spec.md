@@ -35,6 +35,7 @@ estimate: 2d
   字符/token、CJK 按 1 字符/token 推进，与 `estimate_tokens` **同一加权公式**
   （同一函数判定 `is_cjk`，不复制第二套脚本判定）。在字符边界截断（不切断多字节）。
   - 纯拉丁输入产生与旧 `chars/4` **完全相同**的截断长度（零回归）。
+    钉定场景：`test_truncate_tokens_latin_unchanged`。
   - 纯 CJK 输入截断到约 `cap_tokens` 字符（≈ `cap_tokens` token），不再 4×。
   - truncate 后追加 `...` 省略号的既有行为保留。
 - **估算/截断单源**：`truncate_tokens` 复用 `estimate_tokens` 的脚本判定与
@@ -44,6 +45,8 @@ estimate: 2d
   最小保真门（≥10k/≥5 行）在截断**前**判定（保真门衡量磁盘摘要是否值得采用），
   截断后作为压缩结果进入上下文；调整后的 summary 若截断后低于最小保真门仍被采用
   （截断是 cap 而非保真门——已决定采用后不再二次弃用）。
+  （钉定场景：`test_session_memory_summary_capped`、`test_session_memory_and_full_share_cap`、
+  `test_session_memory_min_gate_before_truncate`）
 - **cap 常量单源**：`compaction::SUMMARY_CAP_TOKENS` 与 `context::RESERVED_FOR_SUMMARY`
   （=20_000）均来自同一预留窗意图，本合约在 compaction 内以
   `SUMMARY_CAP_TOKENS` 为单源，不再出现第二处独立 20_000 摘要 cap 字面量（若已有则收敛）。
@@ -51,12 +54,14 @@ estimate: 2d
   是独立语义槽而非摘要帽——它封顶「近期消息逐字保留区」，与摘要帽是两个上限；
   二者叠加受 `COMPACT_BASE_MAX_TOKENS` 总帽约束。允许的形态为恰好两处
   `20_000` 字面量、各自位于具名 const 定义行；结构守卫按此修订执法。
+  （钉定场景：`test_compaction_cap_single_source`）
   anthropic 的 `SUMMARY_TOKEN_CAP` 死常量（见 102 清理）不在本合约范围。
 - **CRC 零回归**：`should_compact`/`over_threshold`/`estimate_tokens` 语义不变；
   `estimate_tokens_messages`（含 tool 字段计费）不变；`truncate_chars` 保持工字面
   语义。既有 `test_summary_cap_20k`、`test_estimate_tokens_cjk_weighted`、
   `test_estimate_tokens_ascii_unchanged`、`test_truncate_tokens_boundary` 场景按新
   语义等价修正后仍通过。
+<!-- lint-ack: decision-coverage — 三个被标决策（拉丁零回归/session-memory 同帽/cap 常量单源）的钉定场景已在决策条内逐名反引号引用（test_truncate_tokens_latin_unchanged、test_session_memory_summary_capped、test_compaction_cap_single_source），matcher 未识别该行文形态 -->
 
 ## 边界
 

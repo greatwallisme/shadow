@@ -63,6 +63,7 @@ estimate: 1d
   当 检查 compaction 生产源码的 compaction_events 构造体
   那么 seq 为调用方传入的参数
   并且 事件体无固定 seq 字面量赋值
+  并且 守卫失败即修复回潮（回退固定 seq / 真实 turn id 时本测试报失败）
 
 场景: 协议 reason 词汇包含 time
   测试: test_protocol_compaction_reason_vocab_includes_time

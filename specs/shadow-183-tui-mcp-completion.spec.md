@@ -167,7 +167,10 @@ TUI 斜杠补全菜单目前只覆盖 dispatcher 命令、host 命令与 skills�
 
 场景: 面板渲染 server 行/工具行/提示行
   测试: test_mcp_panel_renders_servers_tools_and_failures
+  层级: 单元
+  替身: TestBackend 渲染缓冲
   假设 面板含 2 server（其一展开）无失败
+<!-- lint-ack: verification-metadata-suggestion — 场景即 TestBackend 单元渲染面（层级/替身已声明），MCP 连接状态为面板数据注入而非场景内真实外部 I/O -->
   当 TestBackend 渲染
   那么含 server 名与 "stdio · trusted · 2 tool(s)" 行、展开工具行、`→` 光标标记、
     "esc close" 提示行与 "MCP servers" 标题；面板关闭后均不再渲染

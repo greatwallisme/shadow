@@ -10,6 +10,7 @@ estimate: 2d
 
 处置 M3 六轮评审确认的**接线断层**类级缺陷：subagent 运行时（contract 026）
 在生产 CLI 路径**零接线**，`task` 工具恒报 `SubagentUnavailable`。
+<!-- lint-ack: output-mode-coverage — file-output 触发来自意图中 agent spec 注册/发现的行文指称；本合约输出面为工具结果与子代理事件流，无文件输出承诺 -->
 
 > **R7 记录修正（决策纠错例外，2026-08-18）**：本合约的「裸 prompt 解析修正」
 > 决策（F13）经 `git show ae5ed2b` 逐输入比对实证为**行为 no-op**——旧代码对
@@ -44,6 +45,7 @@ prompt 解析缺陷（下述 F13）：`TaskRunner::run`（420 行）对任何**�
   - 接线点**单一**：新增一个共享构建子代理运行时的函数（如
     `shadow_core::subagent::cli_runtime(provider, registry, context)` 或在 CLI
     封装），交互/run/rpc 三模式经同一 paths 复用，避免三处零散接线漂移。
+    （钉定场景：`test_build_agent_shares_subagent_wiring`）
   - spring：若 provider/registry 构造顺序限制，`TaskRunner` 可在 `context` 附件
     后于首个 turn 前惰性创建（延迟到实际需要时），但**必须在任何 `task` 调用前
     就位**。
@@ -63,6 +65,7 @@ prompt 解析缺陷（下述 F13）：`TaskRunner::run`（420 行）对任何**�
   `test_task_runner_caps_and_events`、`test_task_runner_error_maps_to_tool_error`、
   `test_no_parallel_fanout`、`test_result_message_user_role`、
   `test_restricted_permission_blocks`。生产接线为新场景。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试属 026 合约场景面（本合约本地钉定为「026 运行时零回归」场景），由 026 lifecycle 守护 -->
 
 ## 边界
 

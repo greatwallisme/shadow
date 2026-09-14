@@ -53,6 +53,8 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   - `Cancelled` / `TimedOut`（run_turn 外层 whole-turn 超时 drop 了 drive_turn future，
     drive_turn 不执行到注入点）→ **不注入**（future 被 drop；超时路径由 run_turn
     自推 `interrupted` 事件，不经过此处；Cancelled 由外部取消，不应改会话消息）。
+  （钉定场景：`test_failed_turn_injects_assistant_error_message`、
+  `test_empty_response_injects_assistant`、`test_cancel_and_timeout_do_not_inject_assistant`）
 - **消息去重/幂等**：注入前检查 `messages` 最后一条是否已是本轮已注入的
   assistant 错误消息，避免同一轮多次失败重复注入（`drive_turn` 单轮多次 provider
   尝试只会有一条最后错误，但防御性去重防重入）。
@@ -60,11 +62,13 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   事件照旧推进（本合约只补 messages 层的 assistant 占位，不改事件流）。
 - **参考实现对照**：行为与 claude code 的 `createAssistantAPIErrorMessage` 同构
   （失败后注入 assistant 错误消息）。
+<!-- lint-ack: decision-coverage — 参考实现对照属设计出处记录，行为本身由 test_failed_turn_injects_assistant_error_message 场景钉定 -->
 
 - 零回归纪律：038/044/052 既有失败场景原样通过——`test_provider_failure_surfaces_error_event`、
   `test_stream_idle_timeout_kind_is_timeout`、`test_phase_timeout_still_applies`
   （phase 超时 → provider idle 错误 → 注入）、`test_empty_response_is_error`
   （原列 `test_tool_iterations_exhausted` 已随迭代硬帽删除，见 shadow-143）。
+<!-- lint-ack: decision-coverage — 零回归条引用的测试属 038/044/052 合约场景面，由各合约 lifecycle 守护 -->
 
 ## 边界
 
@@ -129,6 +133,7 @@ alternate` 400，参考实现据此维持交替），一旦上游拒绝即整轮
   那么 messages 不被追加 assistant 错误占位
   （drive_turn future 被 drop 不执行到注入点；注入路径仅覆盖 drive_turn 内可达的
   失败返回）
+<!-- lint-ack: external-io-error-strength — Cancelled/whole-turn 超时是调度层取消语义（future drop）而非传输 I/O 失败，行为钉定在 drive_turn 注入点，假 provider 即真实 seam -->
 
 ### Rule: dedup-and-sent — 注入去重且标记 sent
 

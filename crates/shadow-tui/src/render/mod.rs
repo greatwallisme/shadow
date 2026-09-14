@@ -376,6 +376,13 @@ pub struct ToolCard {
     pub expanded: bool,
     /// Result of the invocation, when a `ToolResult` arrived.
     pub result: Option<ToolResultView>,
+    /// Whether the call is genuinely in flight (2026-09-14 review fix):
+    /// born `true` at the `ToolCall` fold, retired by the `ToolResult`
+    /// fold, a finished turn, or a resume replay's archival pass. The
+    /// draw-time blink substitutes only live cards — an interrupted
+    /// turn's orphaned pending card keeps its static dim `●` instead of
+    /// re-arming on the next turn's clock.
+    pub live: bool,
     /// Pretty-printed argument lines, serialized once on first expansion and
     /// reused by every later frame instead of re-running
     /// `serde_json::to_string_pretty` per redraw (contract 071). Arguments
@@ -482,6 +489,7 @@ impl ToolCard {
             arguments,
             expanded: false,
             result: None,
+            live: true,
             cached_arg_lines: std::sync::OnceLock::new(),
             summary_cache: std::sync::OnceLock::new(),
             attached_notices: Vec::new(),
@@ -1713,17 +1721,31 @@ pub fn activity_glyph(color_mode: ColorMode, tick: u32, streaming: bool) -> (cha
     }
 }
 
-/// The running tool card's head marker (2026-09-14 revision): a pending
-/// card rides the SAME blink clock as the header indicator —
-/// [`activity_glyph`] is the single source — so the run state is visible at
-/// the point of gaze (the content area) instead of only in the header row.
-/// `None` when no turn is in flight: every card keeps its static state
-/// glyph (`●` dim / `✓` ok / `✗` error).
+/// The running tool card's head marker (2026-09-14 revision, review fix):
+/// a LIVE pending card rides the SAME clock AND the same warning
+/// escalation as the header indicator — [`activity_glyph`] supplies the
+/// glyph, and past [`ACTIVITY_WARN_SECS`] both surfaces take `warn_color`
+/// (the header passes `palette.ctx_error`, contract 131's wedged-turn
+/// signal), so the run state is visible at the point of gaze (the content
+/// area) without ever contradicting the header row. `None` when no turn
+/// is in flight: every card keeps its static state glyph (`●` dim /
+/// `✓` ok / `✗` error).
 #[must_use]
-pub fn running_card_marker(color_mode: ColorMode, activity: &Activity) -> Option<(char, Color)> {
-    activity
-        .running
-        .then(|| activity_glyph(color_mode, activity.tick, activity.streaming))
+pub fn running_card_marker(
+    color_mode: ColorMode,
+    activity: &Activity,
+    warn_color: Color,
+) -> Option<(char, Color)> {
+    if !activity.running {
+        return None;
+    }
+    let (glyph, color) = activity_glyph(color_mode, activity.tick, activity.streaming);
+    let color = if activity_over_threshold(activity.elapsed_secs) {
+        warn_color
+    } else {
+        color
+    };
+    Some((glyph, color))
 }
 
 /// The run has outlived the default tool deadline (30s): the activity
@@ -2632,6 +2654,12 @@ impl Model {
         if let Some(class) = failure {
             self.push_notice(Notice::error(format!("turn failed ({class})")));
         }
+        // A finished turn retires every in-flight marker (2026-09-14
+        // review fix): an interrupted turn's tool_call never sees a
+        // ToolResult, and the orphaned card would otherwise blink like
+        // live work on the next turn. Row text is untouched (the blink
+        // substitutes at draw time only), so no height cache invalidates.
+        self.clear_live_tool_cards();
     }
 
     /// Arms or clears the `dreaming...` status display (contract 180). The
@@ -2824,6 +2852,19 @@ impl Model {
         false
     }
 
+    /// Retires the live marker of every tool card (2026-09-14 review
+    /// fix): called when a turn ends and after a resume replay, so only
+    /// the genuinely in-flight calls blink — a crash-cut replay's
+    /// orphaned pending card (its result never landed) stays static
+    /// instead of re-arming with the next turn's clock.
+    pub fn clear_live_tool_cards(&mut self) {
+        for block in &mut self.blocks {
+            if let TimelineBlock::Tool { card, .. } = block {
+                card.live = false;
+            }
+        }
+    }
+
     /// Archives the replay state of the subagent rows (review 187-F15):
     /// after a resumed session's event replay, every row still `Running`
     /// has lost its stop record — the delegation crashed mid-run. Folding
@@ -2943,6 +2984,7 @@ impl Model {
                 && card.call_id == call_id
             {
                 card.result = Some(view);
+                card.live = false;
                 height.invalidate();
                 resolved = true;
                 break;
@@ -4422,17 +4464,13 @@ impl Renderer {
             Some(_) => spans.push(Span::raw(" · run")),
             None => spans.push(Span::raw(" · idle")),
         }
-        if model.activity.running {
-            let (glyph, color) = activity_glyph(
-                self.color_mode,
-                model.activity.tick,
-                model.activity.streaming,
-            );
-            let color = if activity_over_threshold(model.activity.elapsed_secs) {
-                self.palette.ctx_error
-            } else {
-                color
-            };
+        // The activity indicator and the pending tool-card markers share
+        // one source: `running_card_marker` supplies the glyph, the blink
+        // color AND the 30s warn escalation (2026-09-14 review fix), so
+        // the two surfaces cannot drift.
+        if let Some((glyph, color)) =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error)
+        {
             spans.push(Span::raw("  "));
             // The compacting phase (contract 027 revision, claude-code
             // parity) replaces the elapsed label with the dedicated spinner
@@ -4502,7 +4540,8 @@ impl Renderer {
         let mut stats = ViewportFrameStats::default();
         let width_num = width.max(1) as usize;
         let (top, bottom) = Self::resolve_viewport(model, width, viewport_rows);
-        let running_marker = running_card_marker(self.color_mode, &model.activity);
+        let running_marker =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         let mut offset = 0usize;
         for block in &model.blocks {
             let rows = Model::block_rows(block, width_num);
@@ -4569,11 +4608,12 @@ impl Renderer {
         let mut scroll_within: usize = 0;
         let mut offset = 0usize;
         let mut started = false;
-        // One blink phase per frame: every pending card in the frame shows
-        // the same phase (the header does too), computed once at the build
-        // entry and threaded down — the card arms never read the clock
-        // themselves.
-        let running_marker = running_card_marker(self.color_mode, &model.activity);
+        // One blink phase per frame: every live pending card in the frame
+        // shows the same phase (the header does too), computed once at the
+        // build entry and threaded down — the card arms never read the
+        // clock themselves.
+        let running_marker =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         for block in &model.blocks {
             let rows = Model::block_rows(block, width_num);
             let block_top = offset;
@@ -4636,7 +4676,8 @@ impl Renderer {
     fn content_lines<'a>(&self, model: &Model, width: u16) -> Vec<Line<'a>> {
         let width = width as usize;
         let mut lines: Vec<Line<'a>> = Vec::new();
-        let running_marker = running_card_marker(self.color_mode, &model.activity);
+        let running_marker =
+            running_card_marker(self.color_mode, &model.activity, self.palette.ctx_error);
         for block in &model.blocks {
             self.push_block_lines(block, width, &mut lines, running_marker);
         }
@@ -4764,11 +4805,12 @@ impl Renderer {
     }
 
     /// The styled projection of one card's rows (contract 151): marker and
-    /// head colored by state, body dim. A PENDING card substitutes the
+    /// head colored by state, body dim. A LIVE pending card substitutes the
     /// frame's blink glyph for the head marker at draw time (2026-09-14
     /// revision) — the plain row text keeps the width-1 `●` so the wrap
     /// measure stays the single source (contract 140/177), while the
-    /// visible marker rides the header's blink clock.
+    /// visible marker rides the header's blink clock; an orphaned pending
+    /// card (live marker retired) stays static.
     fn styled_card_rows<'a>(
         &self,
         card: &ToolCard,
@@ -4821,12 +4863,16 @@ impl Renderer {
                 if marker_end > 0 {
                     let (marker, rest) = row.split_at(marker_end);
                     let name_end = rest.find('(').map_or(rest.len(), |end| end);
-                    // The pending card's marker is the one place a card
-                    // animates: the blink glyph and its blink color come
-                    // from the header's single source; every finished card
-                    // keeps its static state glyph and state color.
-                    let (marker, marker_color) = match (&card.result, running_marker) {
-                        (None, Some((glyph, glyph_color))) => {
+                    // The LIVE pending card's marker is the one place a
+                    // card animates: the blink glyph and its blink color
+                    // (warn override included) come from the header's
+                    // single source. A finished card keeps its static
+                    // state glyph and state color, and an ORPHANED pending
+                    // card (interrupted turn, live marker retired) stays
+                    // static — it must not blink like live work on a later
+                    // turn (2026-09-14 review fix).
+                    let (marker, marker_color) = match (&card.result, card.live, running_marker) {
+                        (None, true, Some((glyph, glyph_color))) => {
                             (glyph.to_string(), Some(glyph_color))
                         }
                         _ => (marker.to_owned(), color),
@@ -7357,16 +7403,17 @@ mod tests {
 
     #[test]
     fn test_running_card_marker_blinks_with_activity_clock() {
-        // The pending card's head marker rides the header's blink clock
-        // through the activity_glyph single source: on-phase solid cyan,
-        // off-phase hollow dim, and NO marker when no turn is in flight
-        // (finished cards never subscribe to the clock).
+        // The LIVE pending card's head marker rides the header's blink
+        // clock through the activity_glyph single source: on-phase solid
+        // cyan, off-phase hollow dim, and NO marker when no turn is in
+        // flight (finished cards never subscribe to the clock).
+        let warn = Palette::default().ctx_error;
         let running = Activity {
             running: true,
             streaming: false,
             ..Activity::idle()
         };
-        let on = super::running_card_marker(ColorMode::Sixteen, &running)
+        let on = super::running_card_marker(ColorMode::Sixteen, &running, warn)
             .expect("a running turn has a marker");
         assert_eq!(on, super::activity_glyph(ColorMode::Sixteen, 0, false));
         assert_eq!(on.0, '●', "phase 0 is the on half");
@@ -7376,12 +7423,13 @@ mod tests {
                 tick: super::ACTIVITY_BLINK_TICKS,
                 ..running
             },
+            warn,
         )
         .expect("still running after five ticks");
         assert_eq!(off.0, '◌', "phase 1 is the off half");
         assert_ne!(on.0, off.0, "the card marker blinks between phases");
         assert_eq!(
-            super::running_card_marker(ColorMode::Sixteen, &Activity::idle()),
+            super::running_card_marker(ColorMode::Sixteen, &Activity::idle(), warn),
             None,
             "no turn in flight keeps the static state glyph"
         );
@@ -7403,6 +7451,7 @@ mod tests {
             ..Activity::idle()
         };
         let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
+        let warn = Palette::default().ctx_error;
         let block = model
             .blocks
             .iter()
@@ -7422,7 +7471,7 @@ mod tests {
             block,
             40,
             &mut on_frame,
-            super::running_card_marker(ColorMode::Sixteen, &model.activity),
+            super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
         );
         assert_eq!(&*on_frame[0].spans[0].content, "●");
         assert_eq!(
@@ -7440,7 +7489,7 @@ mod tests {
             block,
             40,
             &mut off_frame,
-            super::running_card_marker(ColorMode::Sixteen, &off_activity),
+            super::running_card_marker(ColorMode::Sixteen, &off_activity, warn),
         );
         assert_eq!(&*off_frame[0].spans[0].content, "◌");
         assert_eq!(off_frame[0].spans[0].style.fg, Some(Color::DarkGray));
@@ -7466,11 +7515,124 @@ mod tests {
             done,
             40,
             &mut done_frame,
-            super::running_card_marker(ColorMode::Sixteen, &model.activity),
+            super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
         );
         assert_eq!(
             &*done_frame[0].spans[0].content, "✓",
             "a finished card keeps its state glyph"
+        );
+    }
+
+    #[test]
+    fn test_running_card_marker_matches_header_warn_override() {
+        // Review fix (2026-09-14): the card marker rides the header's
+        // warning escalation too — past ACTIVITY_WARN_SECS both surfaces
+        // take the warn color (the wedged-turn signal is visible at the
+        // point of gaze), and under the threshold both take the blink
+        // color. One source, both surfaces, both regimes.
+        let warn = Palette::default().ctx_error;
+        let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
+        let mut model = Model::new();
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            elapsed_secs: super::ACTIVITY_WARN_SECS + 1,
+            ..Activity::idle()
+        };
+        let wedged = renderer.header_line(&model);
+        assert_eq!(
+            wedged.spans.last().and_then(|span| span.style.fg),
+            Some(warn),
+            "the header escalates past the threshold"
+        );
+        assert_eq!(
+            super::running_card_marker(ColorMode::Sixteen, &model.activity, warn),
+            Some(('●', warn)),
+            "the card escalates with the header (tick 0 is the on phase)"
+        );
+        model.activity = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let fresh = renderer.header_line(&model);
+        assert_eq!(
+            fresh.spans.last().and_then(|span| span.style.fg),
+            Some(Color::Cyan),
+            "under the threshold the header keeps the blink color"
+        );
+        assert_eq!(
+            super::running_card_marker(ColorMode::Sixteen, &model.activity, warn)
+                .map(|(_, color)| color),
+            Some(Color::Cyan),
+            "under the threshold the card keeps the blink color"
+        );
+    }
+
+    #[test]
+    fn test_stale_pending_card_stays_static_after_turn_end() {
+        // Review fix (2026-09-14): an interrupted turn's tool_call never
+        // sees a ToolResult — the orphaned pending card retires its live
+        // marker at the turn boundary and keeps the static dim `●` when
+        // the NEXT turn re-arms the clock, instead of blinking like live
+        // work.
+        let warn = Palette::default().ctx_error;
+        let renderer = Renderer::new(Palette::default(), ColorMode::Sixteen);
+        let running = Activity {
+            running: true,
+            streaming: false,
+            ..Activity::idle()
+        };
+        let mut model = Model::new();
+        model.apply(tool_call());
+        assert!(
+            model.blocks.iter().any(|b| matches!(
+                b,
+                TimelineBlock::Tool { card, .. } if card.live && card.result.is_none()
+            )),
+            "a folded tool_call is live and pending"
+        );
+        let block = model.blocks.back().expect("tool block");
+        let mut in_flight = Vec::new();
+        renderer.push_block_lines(
+            block,
+            40,
+            &mut in_flight,
+            super::running_card_marker(ColorMode::Sixteen, &running, warn),
+        );
+        assert_eq!(
+            in_flight[0].spans[0].style.fg,
+            Some(Color::Cyan),
+            "the live card blinks (tick 0 is the on phase)"
+        );
+
+        model.apply_turn_completed(Some("interrupted".into()));
+        assert!(
+            model.blocks.iter().any(|b| matches!(
+                b,
+                TimelineBlock::Tool { card, .. } if !card.live && card.result.is_none()
+            )),
+            "the turn-end sweep retires the orphaned card"
+        );
+        // The sweep's failure notice joined the timeline, so address the
+        // card by predicate, not by recency.
+        let block = model
+            .blocks
+            .iter()
+            .find(|b| matches!(b, TimelineBlock::Tool { card, .. } if !card.live))
+            .expect("tool block");
+        let mut after = Vec::new();
+        renderer.push_block_lines(
+            block,
+            40,
+            &mut after,
+            super::running_card_marker(ColorMode::Sixteen, &running, warn),
+        );
+        assert_eq!(&*after[0].spans[0].content, "●", "the static glyph stays");
+        assert_eq!(
+            after[0].spans[0].style.fg,
+            Some(Palette::default().dim),
+            "static dim, not the blink color"
         );
     }
 
@@ -10547,22 +10709,45 @@ mod dream_tests {
         model.apply(subagent_start(5, "sub-10"));
         model.content_width = 40;
         let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
-        for width in [24usize, 40, 80] {
-            let block = model
-                .blocks
-                .iter()
-                .find(|b| matches!(b, TimelineBlock::Tool { card, .. } if card.tool_name == "task"))
-                .expect("task block");
-            let measured = Model::block_rows(block, width);
-            let mut drawn = Vec::new();
-            renderer.push_block_lines(block, width, &mut drawn, None);
-            let drawn_rows = Paragraph::new(drawn)
-                .wrap(Wrap { trim: false })
-                .line_count(width as u16);
-            assert_eq!(
-                measured, drawn_rows,
-                "measure == drawn at width {width} (the F5 fork would split these)"
-            );
+        // Review fix (2026-09-14): the pin renders THROUGH the live
+        // substitution arm — the pending task card is live, so both blink
+        // phases build at every width and the wrap parity holds with the
+        // substituted glyph, not just with the static `None` probe.
+        for tick in [0u32, super::ACTIVITY_BLINK_TICKS] {
+            model.activity = Activity {
+                running: true,
+                streaming: false,
+                tick,
+                ..Activity::idle()
+            };
+            for width in [24usize, 40, 80] {
+                let block = model
+                    .blocks
+                    .iter()
+                    .find(|b| {
+                        matches!(b, TimelineBlock::Tool { card, .. } if card.tool_name == "task")
+                    })
+                    .expect("task block");
+                let measured = Model::block_rows(block, width);
+                let mut drawn = Vec::new();
+                renderer.push_block_lines(
+                    block,
+                    width,
+                    &mut drawn,
+                    super::running_card_marker(
+                        ColorMode::TrueColor,
+                        &model.activity,
+                        renderer.palette.ctx_error,
+                    ),
+                );
+                let drawn_rows = Paragraph::new(drawn)
+                    .wrap(Wrap { trim: false })
+                    .line_count(width as u16);
+                assert_eq!(
+                    measured, drawn_rows,
+                    "measure == drawn at width {width}, tick {tick} (the F5 fork would split these)"
+                );
+            }
         }
         // The failed stop folds the cross face.
         model.apply(subagent_stop(6, "sub-10", false));

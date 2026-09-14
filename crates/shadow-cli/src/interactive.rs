@@ -617,7 +617,11 @@ async fn run_tui(
     // (the run crashed before the stop record landed). Every row still
     // `Running` has no stop coming — archive them to the unknown-terminal
     // fold instead of re-arming a permanent hourglass on every resume.
+    // The same archival retires orphaned tool cards (2026-09-14 review
+    // fix): a crash-cut replay's pending card never sees its ToolResult,
+    // so its live marker must not re-arm on the next turn's clock.
     model.archive_unstopped_subagent_rows();
+    model.clear_live_tool_cards();
     // Stripped security keys land on the timeline, not stderr: inside the
     // alternate screen the pre-session print never reaches the operator,
     // which turned every project-layer `permissions.mode` into a silent
@@ -1630,6 +1634,7 @@ pub(crate) fn resume_into_session(
     }
     model.flush_text();
     model.archive_unstopped_subagent_rows();
+    model.clear_live_tool_cards();
     model.reset_session_counters();
     let id8: String = target.chars().take(8).collect();
     let title_note = store
@@ -12333,6 +12338,37 @@ mod tests {
         assert!(!parent_loaded.events.is_empty(), "parent history intact");
         let child_loaded = store.resume(&child).expect("child resumes empty");
         assert!(child_loaded.events.is_empty(), "no events in the child yet");
+    }
+
+    #[test]
+    fn test_clear_fork_failure_keeps_pointer_and_reports() {
+        // Contract 178 failure semantics (coverage debt repaid): when the
+        // fork-at-zero errs, the pointer stays on the OLD session and the
+        // live conversation is NOT cleared — the caller turns the named
+        // error into the `Error clearing context` notice (the 073
+        // no-half-switched discipline). The failure is injected at the
+        // same seam any disk failure surfaces: fork of an unknown session.
+        let guard = TempDirGuard::new("clear-fork-fail");
+        let store = shadow_rollout::SessionStore::new(guard.path.join(".shadow"));
+        store.create("deepseek-v4-flash").expect("creates");
+        let mut agent = compactable_agent(20);
+        agent.inject("pre-clear context").expect("injects");
+        let mut active = Some("missing-parent".to_owned());
+        let err = super::run_clear_command(&mut agent, Some(&store), &mut active)
+            .expect_err("fork of an unknown session fails");
+        assert!(
+            err.contains("session fork failed") && err.contains("missing-parent"),
+            "the error names the fork failure: {err}"
+        );
+        assert_eq!(
+            active.as_deref(),
+            Some("missing-parent"),
+            "the pointer stays untouched on failure"
+        );
+        assert!(
+            !agent.messages().is_empty(),
+            "the live conversation is not cleared on failure"
+        );
     }
 
     #[test]
