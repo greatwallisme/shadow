@@ -2511,6 +2511,22 @@ async fn event_loop(
                     Ok(true) => {}
                 }
                 if let Ok(event) = crossterm::event::read() {
+                    // Contract 195 noise gate: with mouse capture on
+                    // (any-event tracking), the terminal streams a Moved
+                    // record for every pointer motion. No consumer acts on
+                    // it (the router maps it to None) and one forwarded
+                    // motion would wake the render loop into a full frame —
+                    // a redraw storm at the terminal's report rate, the
+                    // waste class 176/185 removed. Dropped at the single
+                    // ingestion point; the router keeps its inert arm as the
+                    // second line of defense.
+                    if matches!(
+                        &event,
+                        crossterm::event::Event::Mouse(mouse)
+                            if mouse.kind == crossterm::event::MouseEventKind::Moved
+                    ) {
+                        continue;
+                    }
                     if tx.blocking_send(event).is_err() {
                         break;
                     }
@@ -2540,6 +2556,17 @@ async fn event_loop(
     // Contract 196: Up/Down recall state (index + draft) and the history
     // log handle resolved once per session.
     let mut history_nav = crate::history::HistoryNav::new();
+    // Contract 196 fix round: the recall list is ONE session-scoped
+    // snapshot. The nav index stays meaningful against a stable list (a
+    // re-read between keystrokes could shift what the index points at), and
+    // the keystroke path never touches the disk. Refreshed when the session
+    // pointer swaps (/resume / fork, contract 192) or after a submit
+    // appends the newest entry.
+    let mut history_entries: Vec<shadow_rollout::HistoryEntry> =
+        history.as_ref().map_or(Vec::new(), |log| {
+            log.recent(session_id.as_deref().unwrap_or(""))
+        });
+    let mut history_entries_session: Option<String> = session_id.clone();
     // Debounced completion (contract 152): keystrokes only mark dirty; the
     // refresh (with its filesystem scan) runs after 120ms without a key, so
     // the key->frame path stays free of synchronous scans (the IME lag fix).
@@ -2576,6 +2603,11 @@ async fn event_loop(
         model.prompt.clear();
         model.prompt.push_str(prompt.text());
         model.prompt_caret = prompt.cursor();
+        // Contract 196 fix round: a buffer the operator emptied by hand
+        // (Backspace / Ctrl+U / …) returns the recall to the draft position
+        // and drops the saved draft — the spec's 清空复位 rule. No-op at the
+        // draft position.
+        history_nav.sync_input(prompt.text());
         // The completion menu rides the same sync: the model carries display
         // state only (contract 142).
         model.completion = menu.as_ref().map(|(state, _)| state.clone());
@@ -3149,16 +3181,19 @@ async fn event_loop(
                 completion_dirty = true;
             }
             UiAction::HistoryPrevious | UiAction::HistoryNext => {
-                // Contract 196: recall walks the project history (current
-                // session first); the installed text replaces the whole
-                // buffer, caret at the tail (LineEdit::replace_text). No
-                // log (no session store) degrades to a no-op.
+                // Contract 196: recall walks the session-scoped snapshot
+                // (current session first); the installed text replaces the
+                // whole buffer, caret at the tail (LineEdit::replace_text).
+                // No log (no session store) degrades to a no-op.
                 if let Some(log) = history.as_ref() {
-                    let entries = log.recent(session_id.as_deref().unwrap_or(""));
+                    if history_entries_session.as_deref() != session_id.as_deref() {
+                        history_entries = log.recent(session_id.as_deref().unwrap_or(""));
+                        history_entries_session = session_id.clone();
+                    }
                     let installed = if matches!(action, UiAction::HistoryPrevious) {
-                        history_nav.previous(&entries, prompt.text())
+                        history_nav.previous(&history_entries, prompt.text())
                     } else {
-                        history_nav.next(&entries)
+                        history_nav.next(&history_entries)
                     };
                     if let Some(text) = installed {
                         prompt.replace_text(&text);
@@ -3202,6 +3237,10 @@ async fn event_loop(
                     chrono::Utc::now(),
                 );
                 history_nav.reset();
+                // The snapshot is stale the moment the submission landed on
+                // disk: the next recall re-reads it with the new newest
+                // entry (contract 196 fix round).
+                history_entries_session = None;
                 let outcome = submit_route(
                     &text,
                     agent,
@@ -4690,6 +4729,13 @@ async fn drive_turn(
                     UiAction::Scroll(delta) => model.scroll_by(delta),
                     UiAction::ToggleLatestTool => model.toggle_latest_tool(),
                     UiAction::HelpToggle => model.help = !model.help,
+                    // Mid-turn the input bar is NOT an editing surface (every
+                    // edit action drops in the catch-all below), so the 195
+                    // vertical dispatch has no target here and the 131
+                    // timeline-scroll semantics carry: Up/Down scroll instead
+                    // of dying in the catch-all (the pre-195 behavior).
+                    UiAction::CaretUp | UiAction::HistoryPrevious => model.scroll_by(-1),
+                    UiAction::CaretDown | UiAction::HistoryNext => model.scroll_by(1),
                     _ => {}
                 }
                 // Input is an immediate wake (contract 176): the
@@ -4741,9 +4787,11 @@ pub enum UiAction {
     CaretLeft,
     /// Move the edit caret one char right (contract 152).
     CaretRight,
-    /// Move the edit caret to the buffer start (contract 152).
+    /// Move the edit caret to its hard line's start (contract 195 on the
+    /// 152 key: single-line buffers keep the buffer-start semantics).
     CaretHome,
-    /// Move the edit caret to the buffer end (contract 152).
+    /// Move the edit caret to its hard line's end (contract 195 on the
+    /// 152 key: single-line buffers keep the buffer-end semantics).
     CaretEnd,
     /// Delete the char after the edit caret (contract 152).
     DeleteForward,
@@ -4813,10 +4861,13 @@ pub fn key_router(
     caret: usize,
 ) -> UiAction {
     match event {
-        Event::Key(key) if key.kind == KeyEventKind::Release => {
-            state.exit_pending = false;
-            UiAction::None
-        }
+        // A kitty-protocol Release half (REPORT_EVENT_TYPES, contract 130)
+        // produces no action AND never touches the exit confirmation: the
+        // Press that armed it is still standing, and disarming here would
+        // let the key's own release swallow the double-Ctrl-C exit (contract
+        // 131 — the idle double-press semantics are frozen). `Repeat` keeps
+        // flowing so held-key auto-repeat still edits.
+        Event::Key(key) if key.kind == KeyEventKind::Release => UiAction::None,
         Event::Key(_) if is_ctrl_c(event) => {
             if running {
                 UiAction::Interrupt
@@ -4942,10 +4993,13 @@ pub fn key_router(
                 UiAction::Newline {
                     eat_backslash: false,
                 }
-            } else if prompt[..caret].ends_with('\\') {
-                // The universal newline fallback (contract 195): a `\`
-                // before the caret turns the submission into a newline,
-                // eating the backslash (CC's mechanism).
+            } else if caret == prompt.len() && prompt.ends_with('\\') {
+                // The universal newline fallback (contract 195, "输入尾部"):
+                // a `\` at the INPUT TAIL with the caret sitting at that tail
+                // turns the submission into a newline, eating the backslash
+                // (CC's mechanism). A caret parked mid-buffer after a literal
+                // `\` (a Windows path, a sed escape) never converts the
+                // submission — only the append position does.
                 UiAction::Newline {
                     eat_backslash: true,
                 }
@@ -6531,6 +6585,30 @@ mod tests {
     }
 
     #[test]
+    fn test_enter_midbuffer_backslash_still_submits() {
+        // Contract 195 fix round ("输入尾部"): the fallback triggers only at
+        // the input TAIL with the caret parked on it. A caret mid-buffer
+        // right after a literal `\` (a Windows path, a sed escape) never
+        // converts the submission — the old caret-prefix check ate the
+        // backslash and split the line instead of submitting.
+        let mut state = RouterState::default();
+        // "C:\a": the caret sits right after the `\` (offset 3 of 4).
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, r"C:\a", 3),
+            UiAction::Submit(r"C:\a".to_owned()),
+            "a mid-buffer caret after a backslash submits verbatim"
+        );
+        // The tail form still falls back to the newline.
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, r"cd C:\", 6),
+            UiAction::Newline {
+                eat_backslash: true
+            },
+            "the input-tail backslash keeps the CC fallback"
+        );
+    }
+
+    #[test]
     fn test_key_router_enter_submits_multiline() {
         // Contract 195: Enter submits the whole multi-line buffer when the
         // caret does not sit behind a backslash.
@@ -6641,6 +6719,54 @@ mod tests {
             key_router(&repeat_char, &mut state, false, "", 0),
             UiAction::Char('a'),
             "auto-repeat keeps editing"
+        );
+    }
+
+    #[test]
+    fn test_key_router_release_keeps_exit_armed() {
+        // Contract 131/195 fix round: the kitty Release half must not disarm
+        // the Press that armed the double-Ctrl-C confirmation — under
+        // REPORT_EVENT_TYPES the key's own release would otherwise swallow
+        // the arm before the second press, and idle double-Ctrl-C could
+        // never exit.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(
+                &ctrl_c(crossterm::event::KeyEventKind::Press),
+                &mut state,
+                false,
+                "",
+                0
+            ),
+            UiAction::None,
+            "first press arms"
+        );
+        assert!(state.exit_pending, "armed by the press");
+        assert_eq!(
+            key_router(
+                &ctrl_c(crossterm::event::KeyEventKind::Release),
+                &mut state,
+                false,
+                "",
+                0
+            ),
+            UiAction::None,
+            "the release itself is inert"
+        );
+        assert!(
+            state.exit_pending,
+            "the release half must not swallow the arm (contract 131 frozen semantics)"
+        );
+        assert_eq!(
+            key_router(
+                &ctrl_c(crossterm::event::KeyEventKind::Press),
+                &mut state,
+                false,
+                "",
+                0
+            ),
+            UiAction::Exit,
+            "second press exits"
         );
     }
 
@@ -6959,8 +7085,8 @@ mod tests {
             UiAction::Insert("列出目录里的文件".to_owned())
         );
         assert!(!state.exit_pending, "paste disarms the exit confirmation");
-        // Multi-line paste keeps its newlines; the input line renders them
-        // as spaces and Enter submits the full text.
+        // Multi-line paste keeps its newlines verbatim; the multi-line
+        // input bar (contract 195) renders each hard line on its own row.
         let multi = Event::Paste("第一行\n第二行".to_owned());
         assert_eq!(
             key_router(&multi, &mut state, false, "", 0),

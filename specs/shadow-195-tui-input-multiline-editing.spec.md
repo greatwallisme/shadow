@@ -21,8 +21,10 @@ estimate: 1d
 - 换行键：`Ctrl+Enter` 与 `Alt+Enter` 在 `key_router` 产出 `Newline` 动作——kitty 增强协议
   终端（合约 130 已 Push DISAMBIGUATE_ESCAPE_CODES）到达为带修饰的 Enter 事件，可与普通
   Enter 区分
-- 兜底：输入尾部为反斜杠时按 `Enter` 吃掉该反斜杠并插入新行（CC 原生机制，useTextInput
-  `cursor.text[cursor.offset-1] === '\\'`）；不支持增强协议的终端以此为本合约唯一换行入口
+- 兜底：输入尾部为反斜杠且光标停在该尾部时按 `Enter` 吃掉该反斜杠并插入新行（CC useTextInput
+  `cursor.text[cursor.offset-1] === '\\'` 的收紧版：CC 按光标前缀判定，光标停在行中字面反斜杠
+  （Windows 路径、sed 转义）之后按 Enter 会吞字符裂行——shadow 修正为「尾部+光标在尾」判定，
+  行中反斜杠场景记为已知偏差）；不支持增强协议的终端以此为本合约唯一换行入口
 - `Ctrl+J` 别名：Ctrl+Enter 退化为裸 LF（`\x0a`）的终端到达为 `Ctrl+J`，映射为换行（CC
   历史键位），绝不插入字面 `j`；纯 `j` 仍是普通字符
 - 多行缓冲：`LineEdit` 扩为多行（缓冲可含换行符），换行插入即缓冲内写入 `\n`；渲染面
@@ -34,6 +36,11 @@ estimate: 1d
 - 提交：`Enter`（非兜底形态）提交整段多行文本，`submit_route` 收到原文；trim 语义不变
 - 箭头让位：`Up`/`Down` 产出 `CaretUp`/`CaretDown`；光标已在顶/底硬行时产出
   `HistoryPrevious`/`HistoryNext`（历史回填本体归 196，本合约只钉动作产出）
+- 运行中回合面回落（fix round）：回合运行中输入栏不是编辑面（编辑动作整体丢弃），
+  `drive_turn` 把竖直键动作（CaretUp/CaretDown/HistoryPrevious/HistoryNext）映射回 131 的
+  `Scroll(-1/1)`——运行中键盘上下滚动不因箭头让位而丢失；`!` 直执行循环保持缓冲编辑面不变
+  <!-- lint-ack: decision-coverage — 运行中回落是 drive_turn 接线层两行映射，无可建的 195 纯函数场景（key_router 场景仍钉 idle 面） -->
+
 - 时间线滚动收敛：`PageUp`/`PageDown` 保持 `Scroll(-5/5)`；新增 mouse capture 协商模式入
   `TerminalGuard`（enable/disable 对称，沿 011 raw/alt-screen/bracketed-paste 恢复族形态）；
   `Event::Mouse` 的 `ScrollUp`/`ScrollDown` 映射 `Scroll(-1/1)`，其余鼠标事件忽略；滚轮永不

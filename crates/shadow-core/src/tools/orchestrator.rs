@@ -86,6 +86,31 @@ impl ToolOrchestrator {
         calls: Vec<ToolCallRequest>,
         asked: &std::collections::HashSet<String>,
     ) -> Vec<ToolCallOutcome> {
+        self.execute_batch(ctx, calls, asked, None).await
+    }
+
+    /// Executes a batch with a per-call completion witness (contract 197 fix
+    /// round): each outcome is cloned into `witness` the moment it resolves,
+    /// so an interrupt that drops the batch future can still salvage the
+    /// calls that actually finished instead of mislabeling them
+    /// "interrupted by user".
+    pub async fn execute_asked_witnessed(
+        &self,
+        ctx: Arc<ToolContext>,
+        calls: Vec<ToolCallRequest>,
+        asked: &std::collections::HashSet<String>,
+        witness: Arc<CompletionWitness>,
+    ) -> Vec<ToolCallOutcome> {
+        self.execute_batch(ctx, calls, asked, Some(&witness)).await
+    }
+
+    async fn execute_batch(
+        &self,
+        ctx: Arc<ToolContext>,
+        calls: Vec<ToolCallRequest>,
+        asked: &std::collections::HashSet<String>,
+        witness: Option<&CompletionWitness>,
+    ) -> Vec<ToolCallOutcome> {
         let limits = self.limits;
         let mut outcomes: Vec<Option<ToolCallOutcome>> = vec![None; calls.len()];
         let mut resolved = Vec::new();
@@ -93,7 +118,7 @@ impl ToolOrchestrator {
             let original_order = call.original_order;
             match self.registry.get(&call.tool_name) {
                 None => {
-                    outcomes[original_order] = Some(ToolCallOutcome {
+                    let outcome = ToolCallOutcome {
                         call_id: call.call_id.clone(),
                         ok: false,
                         reference: ToolResultRef::Inline(format!(
@@ -103,7 +128,9 @@ impl ToolOrchestrator {
                         budget_kind: "error".to_owned(),
                         result_chars: None,
                         refused_by_gate: false,
-                    });
+                    };
+                    witness_push(witness, &outcome);
+                    outcomes[original_order] = Some(outcome);
                 }
                 Some(tool) => resolved.push((call, tool)),
             }
@@ -132,6 +159,7 @@ impl ToolOrchestrator {
                     Arc::clone(&ctx),
                     limits.single_result_chars,
                     asked,
+                    witness,
                 )
                 .await;
                 index = segment_end;
@@ -157,6 +185,7 @@ impl ToolOrchestrator {
                     Some(Ok(ordered)) => ordered.outcome,
                     _ => panicked_outcome(call_id),
                 };
+                witness_push(witness, &outcome);
                 outcomes[order] = Some(outcome);
                 index += 1;
             }
@@ -179,6 +208,7 @@ async fn run_parallel_segment(
     ctx: Arc<ToolContext>,
     single_limit: usize,
     asked: &std::collections::HashSet<String>,
+    witness: Option<&CompletionWitness>,
 ) {
     let ids: Vec<(usize, String)> = segment
         .iter()
@@ -202,6 +232,9 @@ async fn run_parallel_segment(
     }
     while let Some(joined) = join.join_next().await {
         if let Ok((order, outcome)) = joined {
+            // Witnessed the moment it resolves (contract 197): a hung
+            // sibling must not bury a finished call's real result.
+            witness_push(witness, &outcome);
             outcomes[order] = Some(outcome);
         }
     }
@@ -209,6 +242,23 @@ async fn run_parallel_segment(
         if outcomes[order].is_none() {
             outcomes[order] = Some(panicked_outcome(call_id));
         }
+    }
+}
+
+/// Per-call completion record shared with the turn's tool segment (contract
+/// 197 fix round): the interrupt path reads it to salvage the calls that
+/// finished before the batch future was dropped.
+pub type CompletionWitness = std::sync::Mutex<Vec<ToolCallOutcome>>;
+
+/// Records one resolved outcome into the witness, when one is attached.
+/// A poisoned witness degrades to an empty one — the interrupt path then
+/// backfills everything as interrupted, the pre-fix behavior.
+fn witness_push(witness: Option<&CompletionWitness>, outcome: &ToolCallOutcome) {
+    let Some(witness) = witness else {
+        return;
+    };
+    if let Ok(mut slot) = witness.lock() {
+        slot.push(outcome.clone());
     }
 }
 

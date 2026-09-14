@@ -3217,19 +3217,202 @@ mod tests {
     /// kind is observed on the live bus (the operator's Ctrl+C arriving
     /// after the round begins).
     fn cancel_when(
+        rx: tokio::sync::broadcast::Receiver<Event>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        wanted: fn(&EventKind) -> bool,
+    ) -> tokio::task::JoinHandle<()> {
+        cancel_when_after(rx, cancel, wanted, Duration::from_millis(50))
+    }
+
+    /// [`cancel_when`] with an explicit arming delay (the unwind-grace tests
+    /// need a cancel that lands while a short tool is still running).
+    fn cancel_when_after(
         mut rx: tokio::sync::broadcast::Receiver<Event>,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         wanted: fn(&EventKind) -> bool,
+        delay: Duration,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             while let Ok(event) = rx.recv().await {
                 if wanted(&event.kind) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(delay).await;
                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
             }
         })
+    }
+
+    /// A named tool that sleeps for `delay` then succeeds; it declares
+    /// `is_concurrency_safe` so two of them form one parallel segment (the
+    /// contract 188 shape the salvage test interrupts mid-flight).
+    #[derive(Debug)]
+    struct NapTool {
+        def: ToolDefinition,
+        delay: Duration,
+    }
+
+    impl NapTool {
+        fn nap(name: &'static str, delay: Duration) -> Self {
+            Self {
+                def: ToolDefinition {
+                    name: name.to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: true,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
+                },
+                delay,
+            }
+        }
+    }
+
+    impl Tool for NapTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.def
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Ok(ToolOutput::ok("nap done"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_salvages_completed_tool_outcomes() {
+        // Contract 197 fix round: a cancel during a parallel segment keeps
+        // the finished call's REAL result (witness-cloned at resolution);
+        // only the uncompleted call backfills as "interrupted by user".
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![
+                ProviderChunk::ToolCall {
+                    call_id: "call-fast".to_owned(),
+                    tool_name: "fast".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                ProviderChunk::ToolCall {
+                    call_id: "call-hung".to_owned(),
+                    tool_name: "hung".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+            ]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(NapTool::nap("fast", Duration::from_millis(10))));
+        registry.register(Arc::new(NapTool::nap("hung", Duration::from_secs(30))));
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when_after(
+            rx,
+            cancel,
+            |kind| matches!(kind, EventKind::ToolCall { .. }),
+            Duration::from_millis(50),
+        );
+        loop_.inject("go").expect("injects");
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let events = loop_.last_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    ok: true,
+                    call_id,
+                    ..
+                } if call_id == "call-fast"
+            )),
+            "the finished call keeps its real ok=true result: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    ok: false,
+                    call_id,
+                    ..
+                } if call_id == "call-hung"
+            )),
+            "the uncompleted call backfills as failed: {events:?}"
+        );
+        let paired = loop_
+            .messages()
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter(|message| {
+                matches!(
+                    message.tool_call_id.as_deref(),
+                    Some("call-fast" | "call-hung")
+                )
+            })
+            .count();
+        assert_eq!(paired, 2, "044 pairing: one tool_result per announced call");
+        let last = events.last().expect("terminal event");
+        assert!(matches!(
+            &last.kind,
+            EventKind::TurnCompleted {
+                failure: Some(failure),
+                ..
+            } if failure == "interrupted"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_cancel_within_grace_keeps_real_outcome() {
+        // Contract 197 fix round: a cancel that lands while a short tool is
+        // still running does not drop it — the bounded unwind grace lets the
+        // batch finish, the real result is recorded, and the turn still ends
+        // cancelled.
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![ProviderChunk::ToolCall {
+                call_id: "call-x".to_owned(),
+                tool_name: "slow".to_owned(),
+                arguments: serde_json::json!({}),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(NapTool::nap("slow", Duration::from_millis(100))));
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when_after(
+            rx,
+            cancel,
+            |kind| matches!(kind, EventKind::ToolCall { .. }),
+            Duration::from_millis(20),
+        );
+        loop_.inject("go").expect("injects");
+        let result = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let result = result.expect("the turn must end before the deadline");
+        assert!(matches!(result, Err(super::LoopError::Cancelled)));
+        let events = loop_.last_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult {
+                    ok: true,
+                    call_id,
+                    ..
+                } if call_id == "call-x"
+            )),
+            "the call that finished inside the grace keeps its real result: {events:?}"
+        );
     }
 
     #[tokio::test]

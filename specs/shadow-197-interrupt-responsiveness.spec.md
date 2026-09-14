@@ -25,6 +25,14 @@ estimate: 1d
 - 回填形状零 wire 变更：复用现有 `ToolResult` 事件形状（`ok=false`），assistant_tool_calls
   消息与 tool_result 消息保持逐调用配对（防 contract 044 悬空面）；tool_result 文本为
   "interrupted by user"
+- 中断解束宽限（fix round）：cancel 臂命中后先给批 future 一个有界解束宽限（120ms）——
+  审批 park 解束（153/189 的 gate 路径）与刚 join 完的调用以真实 outcome 收束；
+  超窗才丢弃 future，kill_on_drop 子进程终止不变
+- 中断保留已完成调用的真实结果（fix round）：completion witness 在每个调用 resolve 时克隆
+  其 outcome；中断收束时已完成调用保留真实 ToolResult 与消息，仅未完成调用回填
+  "interrupted by user"
+  <!-- lint-ack: decision-coverage — 场景「中断保留已完成调用的真实结果」已绑 test_cancel_salvages_completed_tool_outcomes，启发式未识别同名词面 -->
+
 - 终止路径不变：回填后 `drive_turn` 循环头观察到取消、经既有 `LoopError::Cancelled` 路径
   收束，`TurnCompleted{failure:"interrupted"}` 由 `run_turn` 既有代码发出——CLI 不合成尾事件
 - Esc 中断：`key_router` 在 running 分支把 `Esc`（Press）映射为 `Interrupt`；idle 分支 Esc 为
@@ -78,6 +86,18 @@ estimate: 1d
   假设 本轮存在未完成调用
   当 取消触发工具段收束
   那么 每个未完成调用产出一条 ToolResult 事件且 ok 为 false
+
+场景: 中断保留已完成调用的真实结果
+  测试: test_cancel_salvages_completed_tool_outcomes
+  假设 并行段中一个调用已完成、另一个挂住
+  当 取消触发工具段收束
+  那么 已完成调用保留 ok=true 的真实 ToolResult，仅挂住调用回填 ok=false
+
+场景: 宽限窗内完成的调用不被误标
+  测试: test_cancel_within_grace_keeps_real_outcome
+  假设 取消置位时短运行调用仍在执行且能在宽限窗内完成
+  当 工具段收束
+  那么 该调用产出真实 ToolResult 且回合仍以 Cancelled 收束
 
 场景: 回填保持调用结果配对
   测试: test_cancelled_round_keeps_call_result_paired

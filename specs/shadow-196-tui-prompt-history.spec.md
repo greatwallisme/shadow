@@ -98,6 +98,12 @@ estimate: 1d
   当 连按 Down 到索引 0 以下
   那么 输入恢复为保存的草稿
 
+场景: 手动清空复位历史导航
+  测试: test_history_nav_sync_input_resets_on_clear
+  假设 已翻入历史且草稿已保存
+  当 输入被手动清空（Backspace / Ctrl+U 后缓冲为空）
+  那么 索引复位为草稿位（Up 重新从最新开始）且草稿丢弃（Down 不再恢复旧草稿）
+
 场景: 空输入进入的历史无草稿位
   测试: test_down_past_newest_restores_empty_input
   假设 空输入起翻且未保存草稿

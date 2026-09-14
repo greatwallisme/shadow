@@ -20,6 +20,50 @@ async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
     }
 }
 
+/// How long the cancelled tool segment lets the in-flight batch unwind
+/// before its future is dropped (contract 197 fix round). Covers the
+/// approval-park unwind (the gate resolves within a poll tick once
+/// `cancel_all_deny` fires) and a call whose outcome landed mid-join —
+/// both then surface REAL outcomes instead of being dropped with the
+/// future. Bounded so the interrupt stays imperceptible next to the ~1s
+/// teardown budget; a longer window would delay the kill_on_drop teardown
+/// of a wedged child.
+const CANCEL_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Builds the interrupted round's outcome list (contract 197): a call whose
+/// real outcome the witness captured keeps it; every UNCOMPLETED announced
+/// call gets the failed placeholder — the provider wire never sees an
+/// assistant_tool_calls message with missing results, the session log
+/// carries the interruption as the uncompleted calls' outcome, and a call
+/// that actually finished keeps its real result (never mislabeled).
+fn interrupted_outcomes(
+    tool_calls: &[ToolCallRequest],
+    salvaged: Vec<crate::tools::ToolCallOutcome>,
+) -> Vec<crate::tools::ToolCallOutcome> {
+    let salvaged: std::collections::HashMap<String, crate::tools::ToolCallOutcome> = salvaged
+        .into_iter()
+        .map(|outcome| (outcome.call_id.clone(), outcome))
+        .collect();
+    tool_calls
+        .iter()
+        .map(|call| {
+            salvaged
+                .get(&call.call_id)
+                .cloned()
+                .unwrap_or_else(|| crate::tools::ToolCallOutcome {
+                    call_id: call.call_id.clone(),
+                    ok: false,
+                    reference: shadow_protocol::ToolResultRef::Inline(
+                        "interrupted by user".to_owned(),
+                    ),
+                    budget_kind: "inline".to_owned(),
+                    result_chars: None,
+                    refused_by_gate: false,
+                })
+        })
+        .collect()
+}
+
 use crate::tools::ToolCallRequest;
 use shadow_execpolicy::Decision;
 use shadow_protocol::{Event, EventKind, TurnUsageReport};
@@ -841,46 +885,6 @@ impl AgentLoop {
     /// false "denied by approval" here both mislabels the audit trail and
     /// blames the operator for a command failure they approved (the field
     /// report behind contract 169's follow-up).
-    /// Backfills the interrupted round's calls (contract 197): every
-    /// announced call gets a failed ToolResult event and its paired
-    /// tool_result message — the provider wire never sees an
-    /// assistant_tool_calls message with missing results, and the session
-    /// log carries the interruption as the calls' outcome.
-    async fn backfill_interrupted_tools(
-        &mut self,
-        tool_calls: &[ToolCallRequest],
-        turn_id: &str,
-        events: &mut Vec<Event>,
-    ) {
-        for call in tool_calls {
-            self.emit_event(
-                events,
-                Event {
-                    seq: next_seq(events),
-                    ts: self.clock.now(),
-                    turn_id: turn_id.to_owned(),
-                    kind: EventKind::ToolResult {
-                        call_id: call.call_id.clone(),
-                        ok: false,
-                        tool_name: Some(call.tool_name.clone()),
-                        budget_kind: Some("inline".to_owned()),
-                        reference: shadow_protocol::ToolResultRef::Inline(
-                            "interrupted by user".to_owned(),
-                        ),
-                    },
-                    origin: None,
-                },
-            )
-            .await;
-            self.messages.push(ChatMessage::tool_result(
-                call.call_id.clone(),
-                "interrupted by user",
-            ));
-        }
-        self.messages.mark_sent();
-        self.publish_ctx_snapshot();
-    }
-
     pub(super) async fn backfill_ask_decision(
         &mut self,
         asked_calls: &std::collections::HashSet<(String, String)>,
@@ -1109,8 +1113,18 @@ impl AgentLoop {
             .as_ref()
             .and_then(|runner| runner.take_live_receiver());
         let orchestrator = Arc::clone(&self.orchestrator);
-        let tool_future =
-            orchestrator.execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids);
+        // Contract 197 fix round: the per-call completion witness — the
+        // orchestrator clones every outcome into it the moment it resolves,
+        // so an interrupt can salvage the calls that finished even though
+        // the batch future itself is dropped (kill_on_drop teardown stays).
+        let tool_witness: Arc<crate::tools::CompletionWitness> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tool_future = orchestrator.execute_asked_witnessed(
+            Arc::clone(&self.context),
+            tool_calls.clone(),
+            &asked_ids,
+            Arc::clone(&tool_witness),
+        );
         tokio::pin!(tool_future);
         let mut live = live_receiver;
         let cancel_flag = self.cancel.flag();
@@ -1134,13 +1148,29 @@ impl AgentLoop {
                     }
                 }
                 // Contract 197: the tool segment races the cancel flag. On
-                // interrupt the future is DROPPED — a bash child dies with
-                // it (kill_on_drop) — and every announced call is backfilled
-                // below so the assistant_tool_calls message keeps its paired
-                // tool_result messages (contract 044's no-orphan rule).
+                // interrupt the batch gets ONE bounded unwind grace: a parked
+                // approval resolves through the gate the moment
+                // `cancel_all_deny` fires, and a call may sit mid-join — the
+                // grace lets both surface as REAL outcomes (a real Deny
+                // decision, a real result) instead of being dropped. Past the
+                // grace the future is DROPPED — a bash child dies with it
+                // (kill_on_drop) — the witness-separated completions are
+                // salvaged below, and every remaining announced call is
+                // backfilled so the assistant_tool_calls message keeps its
+                // paired tool_result messages (contract 044's no-orphan rule).
                 () = wait_cancelled(Arc::clone(&cancel_flag)) => {
-                    interrupted = true;
-                    outcomes = None;
+                    let grace = tokio::time::sleep(CANCEL_UNWIND_GRACE);
+                    tokio::pin!(grace);
+                    tokio::select! {
+                        outcome = &mut tool_future => {
+                            interrupted = false;
+                            outcomes = Some(outcome);
+                        }
+                        () = &mut grace => {
+                            interrupted = true;
+                            outcomes = None;
+                        }
+                    }
                     break;
                 }
                 outcome = &mut tool_future => {
@@ -1164,8 +1194,38 @@ impl AgentLoop {
                 interrupted,
                 "the loop only exits None through the cancel arm"
             );
-            self.backfill_interrupted_tools(&tool_calls, turn_id, events)
+            // The salvage face (contract 197 fix round). Faces first: the
+            // child records that raced the interrupt drain exactly like the
+            // completion arm above — live receiver tail, then the runner's
+            // queue — so the session vec carries them before the
+            // ToolResult events.
+            if let Some(mut receiver) = live.take() {
+                while let Ok(event) = receiver.try_recv() {
+                    self.forward_live_event(events, event).await;
+                }
+            }
+            if let Some(runner) = self.context.subagent.as_ref() {
+                for mut event in runner.drain_events() {
+                    if Self::already_live_forwarded(&mut self.live_forwarded, &event) {
+                        continue;
+                    }
+                    event.seq = next_seq(events);
+                    self.emit_event(events, event).await;
+                }
+            }
+            // Completed calls keep their REAL results (witness-cloned at
+            // resolution); only the uncompleted ones backfill as
+            // "interrupted by user". The messages leave through the same
+            // single emission source as the normal face.
+            let salvaged = match tool_witness.lock() {
+                Ok(mut slot) => std::mem::take(&mut *slot),
+                Err(_) => Vec::new(),
+            };
+            let outcomes = interrupted_outcomes(&tool_calls, salvaged);
+            self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
                 .await;
+            self.messages.mark_sent();
+            self.publish_ctx_snapshot();
             return Err(LoopError::Cancelled);
         };
         // Lazy instruction channel triggers (contract 172): every successful
@@ -1205,6 +1265,24 @@ impl AgentLoop {
                 self.emit_event(events, event).await;
             }
         }
+        self.emit_outcome_results(&tool_calls, &asked_calls, turn_id, events, &outcomes)
+            .await;
+        Ok(())
+    }
+
+    /// Emits one ToolResult event plus its paired tool_result message per
+    /// outcome, and rides the ask decision along (contract 153/044). The
+    /// single message-shaping source shared by the normal completion face
+    /// and the interrupt salvage face — spill paths and image parts never
+    /// diverge between the two.
+    async fn emit_outcome_results(
+        &mut self,
+        tool_calls: &[ToolCallRequest],
+        asked_calls: &std::collections::HashSet<(String, String)>,
+        turn_id: &str,
+        events: &mut Vec<Event>,
+        outcomes: &[crate::tools::ToolCallOutcome],
+    ) {
         for outcome in outcomes {
             let tool_name = tool_calls
                 .iter()
@@ -1227,7 +1305,7 @@ impl AgentLoop {
                 },
             )
             .await;
-            self.backfill_ask_decision(&asked_calls, &outcome, turn_id, events)
+            self.backfill_ask_decision(asked_calls, outcome, turn_id, events)
                 .await;
             // Spilled results carry their file:// path so the model can follow
             // up; image results become a structured tool message whose parts
@@ -1262,7 +1340,6 @@ impl AgentLoop {
             };
             self.messages.push(message);
         }
-        Ok(())
     }
 
     /// Arms lazy instruction triggers from one tool round's outcomes

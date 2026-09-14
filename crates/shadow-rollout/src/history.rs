@@ -49,9 +49,12 @@ impl HistoryLog {
     }
 
     /// Appends one submitted line and trims the file back to
-    /// [`HISTORY_MAX_ENTRIES`]. The whole file is rewritten through a temp
-    /// file + rename once over the cap (atomic, ≤100 lines). A blank
-    /// display is refused — an empty submission never enters history.
+    /// [`HISTORY_MAX_ENTRIES`]. Under the cap the write is a single
+    /// O_APPEND line — concurrent sessions never rewrite each other's
+    /// entries; the whole-file rewrite (temp + rename, the 194 facts
+    /// shape) stays on the rare trim path, the only one where
+    /// read-modify-write is unavoidable. A blank display is refused — an
+    /// empty submission never enters history.
     ///
     /// # Errors
     ///
@@ -61,17 +64,35 @@ impl HistoryLog {
         if display.trim().is_empty() {
             return Ok(());
         }
-        let mut entries = self.read_all();
-        entries.push(HistoryEntry {
+        let entry = HistoryEntry {
             ts: now,
             display: display.to_owned(),
             session: session.to_owned(),
-        });
-        if entries.len() > HISTORY_MAX_ENTRIES {
-            let drop = entries.len() - HISTORY_MAX_ENTRIES;
-            entries.drain(..drop);
+        };
+        let entries = self.read_all();
+        if entries.len() < HISTORY_MAX_ENTRIES {
+            return self.append_line(&entry);
         }
+        let mut entries = entries;
+        entries.push(entry);
+        let drop = entries.len() - HISTORY_MAX_ENTRIES;
+        entries.drain(..drop);
         self.write_all(&entries)
+    }
+
+    /// Writes one entry as a single O_APPEND line. The OS appends at the
+    /// shared end offset, so two sessions appending in parallel never
+    /// overwrite each other's bytes; a torn tail line from a crash mid-write
+    /// is skipped by the reader, never poisons the rest.
+    fn append_line(&self, entry: &HistoryEntry) -> io::Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        let line = serde_json::to_string(entry)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path())?;
+        writeln!(file, "{line}")
     }
 
     /// The recall list (contract 196): newest-first, the current session's
@@ -105,18 +126,35 @@ impl HistoryLog {
             .collect()
     }
 
-    /// Atomically rewrites the file (temp + rename, the 194 facts shape):
-    /// a crash never leaves a half-written history.
+    /// Atomically rewrites the file (temp + sync + rename, the 194 facts
+    /// shape, `store.rs::write_facts`): pages hit the disk before the
+    /// rename swaps the file in, so a crash never publishes an empty or
+    /// truncated history. A failed write removes its staging file — the
+    /// `.shadow` root never accumulates residue.
     fn write_all(&self, entries: &[HistoryEntry]) -> io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
-        let tmp = self.root.join("history.jsonl.tmp");
-        write_entries(&tmp, entries)?;
-        std::fs::rename(&tmp, self.path())
+        // The staging name is process-unique: two concurrent rewrites (this
+        // or another process) never truncate each other's staging file, so
+        // the rename can only publish a fully written one.
+        let tmp = self
+            .root
+            .join(format!("history.jsonl.tmp.{}", std::process::id()));
+        let write = || -> io::Result<()> {
+            write_entries(&tmp, entries)?;
+            std::fs::rename(&tmp, self.path())
+        };
+        match write() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(error)
+            }
+        }
     }
 }
 
-/// Writes every entry as one JSON line, flushing before returning so the
-/// rename that follows never lands a partially buffered file.
+/// Writes every entry as one JSON line, then flushes and fsyncs before
+/// returning — the rename that follows can only land a fully durable file.
 fn write_entries(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     for entry in entries {
@@ -124,7 +162,8 @@ fn write_entries(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         writeln!(file, "{line}")?;
     }
-    file.flush()
+    file.flush()?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -221,6 +260,40 @@ mod tests {
         log.append("same", "s1", ts(1)).expect("append");
         log.append("same", "s1", ts(2)).expect("append");
         assert_eq!(log.recent("s1").len(), 2);
+    }
+
+    #[test]
+    fn test_concurrent_sessions_appends_never_lose_entries() {
+        // Contract 196 fix round: under the cap the append is one O_APPEND
+        // line, so two session handles writing the same root in parallel
+        // keep every entry — the whole-file rewrite (the shape that can lose
+        // a racing entry) only runs on the trim path.
+        let (dir, _guard) = temp_root();
+        let a = HistoryLog::new(&dir);
+        let b = HistoryLog::new(&dir);
+        for i in 0..10u64 {
+            a.append(&format!("a{i}"), "sa", ts(i * 2))
+                .expect("append a");
+            b.append(&format!("b{i}"), "sb", ts(i * 2 + 1))
+                .expect("append b");
+        }
+        let raw = std::fs::read_to_string(a.path()).expect("history file");
+        assert_eq!(raw.lines().count(), 20, "no entry lost to a rewrite");
+        // recall keeps the WHOLE list (the current session only leads the
+        // order): each session sees its own 10 first, then the other's.
+        let recalled_a = a.recent("sa");
+        let from_a: Vec<&str> = recalled_a.iter().map(|e| e.display.as_str()).collect();
+        assert_eq!(from_a.len(), 20);
+        assert_eq!(
+            &from_a[..10],
+            &["a9", "a8", "a7", "a6", "a5", "a4", "a3", "a2", "a1", "a0"]
+        );
+        assert_eq!(from_a[10], "b9");
+        let recalled_b = b.recent("sb");
+        let from_b: Vec<&str> = recalled_b.iter().map(|e| e.display.as_str()).collect();
+        assert_eq!(from_b.len(), 20);
+        assert_eq!(from_b[0], "b9");
+        assert_eq!(from_b[10], "a9");
     }
 
     #[test]

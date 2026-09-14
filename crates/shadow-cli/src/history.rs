@@ -59,6 +59,18 @@ impl HistoryNav {
         self.index = 0;
         self.draft = None;
     }
+
+    /// Re-syncs the navigation with manual edits (contract 196 fix round,
+    /// the spec's 清空复位 rule): a buffer the operator emptied by hand —
+    /// Backspace, Ctrl+U, delete-forward — returns the recall to the draft
+    /// position and drops the saved draft, exactly like a submission does.
+    /// A no-op at the draft position or with a non-empty buffer, so this is
+    /// safe to call once per loop iteration.
+    pub fn sync_input(&mut self, current_input: &str) {
+        if current_input.is_empty() {
+            self.reset();
+        }
+    }
 }
 
 /// Records one accepted submission (contract 196): best-effort — a failed
@@ -170,6 +182,35 @@ mod tests {
         let _ = nav.previous(&entries, "").expect("recalls only");
         let restored = nav.next(&entries).expect("restores empty");
         assert_eq!(restored, "");
+    }
+
+    #[test]
+    fn test_history_nav_sync_input_resets_on_clear() {
+        // Contract 196 fix round (the spec's 清空复位 rule): a manually
+        // emptied buffer returns the recall to the draft position and drops
+        // the saved draft — Up starts from the newest again, and Down can
+        // never resurrect text the operator deleted. A non-empty buffer
+        // never disturbs the walk.
+        let (log, _guard) = seeded(&["e2", "e1"]);
+        let entries = log.recent("s1");
+        let mut nav = HistoryNav::new();
+        assert_eq!(nav.previous(&entries, "draft").expect("e1"), "e1");
+        assert_eq!(nav.previous(&entries, "").expect("e2"), "e2");
+        nav.sync_input("e2 edited");
+        assert_eq!(nav.next(&entries).expect("e1"), "e1");
+        // The operator empties the line by hand (Backspace / Ctrl+U): the
+        // recall restarts from the newest and the saved draft is gone.
+        nav.sync_input("");
+        assert_eq!(
+            nav.previous(&entries, "").expect("fresh e1"),
+            "e1",
+            "a cleared buffer ends the dead-Up state"
+        );
+        assert_eq!(
+            nav.next(&entries).expect("draft position"),
+            "",
+            "the cleared draft never resurrects"
+        );
     }
 
     #[test]

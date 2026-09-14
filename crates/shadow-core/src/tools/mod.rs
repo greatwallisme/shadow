@@ -8,7 +8,7 @@ pub use ask::{
     ParkQuestionGate, QUESTION_CLARIFY_PREFIX, QUESTION_DECLINED_TEXT, QuestionGate,
     QuestionNotify, answered_text, build_outcome, clarify_feedback,
 };
-pub use orchestrator::{ResultLimits, ToolOrchestrator};
+pub use orchestrator::{CompletionWitness, ResultLimits, ToolOrchestrator};
 pub use park::{ParkResolve, ParkSlot};
 
 use std::path::{Path, PathBuf};
