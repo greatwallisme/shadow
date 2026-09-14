@@ -5,8 +5,10 @@
 //! following line is one [`shadow_protocol::Event`]. Zero database
 //! dependencies: the file *is* the state.
 
+pub mod history;
 pub mod store;
 
+pub use history::{HISTORY_MAX_ENTRIES, HistoryEntry, HistoryLog};
 pub use store::{
     CheckpointFact, ExportFormat, LoadedSession, SessionDegraded, SessionError, SessionStore,
     SessionSummary, SessionTitle,

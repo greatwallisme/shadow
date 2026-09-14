@@ -225,10 +225,10 @@ TUI（pi、claude-code、codex）观感差距大。
     （<60s 纯秒；<1h 分秒两段；>=1h 时分秒三段；零值段不省略）
 
 ### Rule: key-router — 键位路由为纯 reducer
-场景: 方向键滚动
-  测试: test_key_router_arrow_up_down_scroll
-  当 ↑/↓ 键入（reducer 输入）
-  那么 产生 Scroll(±1) Action（PageUp/PageDown 产生 Scroll(±N)）
+场景: 翻页键滚动
+  测试: test_key_router_page_keys_still_scroll
+  当 PageUp/PageDown 键入（reducer 输入）
+  那么 产生 Scroll(±N) Action（↑/↓ 自合约 195 起归光标/历史导航，滚轮经鼠标捕获滚动）
 
 场景: Ctrl+C 双按退出与中断
   测试:
@@ -258,7 +258,8 @@ TUI（pi、claude-code、codex）观感差距大。
 场景: 帮助内容完整
   测试: test_render_help_overlay_lists_exit_scroll_slash
   当 打开帮助总览（ShortcutOverlay 形态：整行 dim、单列）
-  那么 包含完整键位清单：`↑/↓` 滚动、`PageUp/PageDown` 翻页、`Ctrl+C` 中断运行/双按退出、
+  那么 包含完整键位清单：`↑/↓` 历史/光标、`PageUp/PageDown` 翻页、滚轮滚动、
+      `Ctrl+Enter`/`Alt+Enter`/`\+Enter` 换行、`Ctrl+A/E/U` 行编辑、`Ctrl+C` 中断运行/双按退出、
       `/quit` `/exit` 退出、`/compact`、`?` 关闭帮助（用户可据此完成全部操作，无隐藏键位）
 
 ### Rule: tool-cards — 工具三态与单行摘要

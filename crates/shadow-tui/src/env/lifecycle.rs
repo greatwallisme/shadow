@@ -68,6 +68,15 @@ pub trait TerminalControl: Debug {
     ///
     /// Returns an I/O error when the protocol cannot be disabled.
     fn disable_keyboard_enhancement(&mut self) -> io::Result<()>;
+
+    /// Enables mouse capture: the terminal reports wheel / click events
+    /// instead of scrolling its own (alternate-screen-empty) scrollback.
+    /// Contract 195: the wheel drives the timeline scroll.
+    fn enable_mouse_capture(&mut self) -> io::Result<()>;
+
+    /// Disables mouse capture (the restore twin of
+    /// [`TerminalControl::enable_mouse_capture`]).
+    fn disable_mouse_capture(&mut self) -> io::Result<()>;
 }
 
 /// The production [`TerminalControl`] backed by crossterm.
@@ -113,6 +122,14 @@ impl TerminalControl for CrosstermControl {
     fn disable_keyboard_enhancement(&mut self) -> io::Result<()> {
         crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags)
     }
+
+    fn enable_mouse_capture(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)
+    }
+
+    fn disable_mouse_capture(&mut self) -> io::Result<()> {
+        crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)
+    }
 }
 
 /// RAII ownership of the terminal's interactive modes.
@@ -132,6 +149,7 @@ pub struct TerminalGuard<C: TerminalControl> {
     alt_screen: bool,
     bracketed: bool,
     keyboard_enhancement: bool,
+    mouse_capture: bool,
 }
 
 impl<C: TerminalControl> TerminalGuard<C> {
@@ -142,11 +160,16 @@ impl<C: TerminalControl> TerminalGuard<C> {
     /// Returns an error when raw mode, the alternate screen, bracketed
     /// paste or the enhanced keyboard protocol cannot be enabled. Modes
     /// already enabled before the failure are rolled back before returning.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "one boolean per negotiated terminal mode (contract 011/130/195): the parallel enable list reads clearer than a modes struct, same rationale as the field list above"
+    )]
     pub fn enter(
         control: C,
         use_alt_screen: bool,
         use_bracketed_paste: bool,
         use_keyboard_enhancement: bool,
+        use_mouse_capture: bool,
     ) -> Result<Self, TuiError> {
         let mut guard = Self {
             control,
@@ -154,11 +177,13 @@ impl<C: TerminalControl> TerminalGuard<C> {
             alt_screen: false,
             bracketed: false,
             keyboard_enhancement: false,
+            mouse_capture: false,
         };
         guard.enable_all(
             use_alt_screen,
             use_bracketed_paste,
             use_keyboard_enhancement,
+            use_mouse_capture,
         )?;
         Ok(guard)
     }
@@ -182,6 +207,12 @@ impl<C: TerminalControl> TerminalGuard<C> {
                 failure = Some(error);
             }
             self.bracketed = false;
+        }
+        if self.mouse_capture {
+            if let Err(error) = self.control.disable_mouse_capture() {
+                failure = Some(error);
+            }
+            self.mouse_capture = false;
         }
         if self.alt_screen {
             if let Err(error) = self.control.leave_alternate_screen() {
@@ -250,11 +281,16 @@ impl<C: TerminalControl> TerminalGuard<C> {
         Ok(())
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "one boolean per negotiated terminal mode (contract 011/130/195), mirroring enter()"
+    )]
     fn enable_all(
         &mut self,
         use_alt_screen: bool,
         use_bracketed_paste: bool,
         use_keyboard_enhancement: bool,
+        use_mouse_capture: bool,
     ) -> Result<(), TuiError> {
         self.control.enable_raw_mode().map_err(TuiError::Io)?;
         self.raw = true;
@@ -275,6 +311,10 @@ impl<C: TerminalControl> TerminalGuard<C> {
                 .enable_keyboard_enhancement()
                 .map_err(TuiError::Io)?;
             self.keyboard_enhancement = true;
+        }
+        if use_mouse_capture {
+            self.control.enable_mouse_capture().map_err(TuiError::Io)?;
+            self.mouse_capture = true;
         }
         Ok(())
     }
@@ -351,12 +391,60 @@ mod tests {
             self.push("disable_kb");
             Ok(())
         }
+        fn enable_mouse_capture(&mut self) -> std::io::Result<()> {
+            self.push("enable_mouse");
+            Ok(())
+        }
+        fn disable_mouse_capture(&mut self) -> std::io::Result<()> {
+            self.push("disable_mouse");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_terminal_guard_restores_mouse_capture() {
+        // Contract 195: mouse capture is a negotiated guard mode — entered
+        // with the rest, disabled EXACTLY once on restore, ahead of the
+        // alt-screen/raw teardown (the 011 restore-family order).
+        let control = MockControl::default();
+        let mut guard =
+            TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");
+        guard.restore().expect("restore succeeds");
+        guard.restore().expect("restore is idempotent");
+        let events = guard.control().events();
+        let enabled = events
+            .iter()
+            .filter(|event| **event == "enable_mouse")
+            .count();
+        let disabled = events
+            .iter()
+            .filter(|event| **event == "disable_mouse")
+            .count();
+        assert_eq!(enabled, 1, "exactly one EnableMouseCapture");
+        assert_eq!(disabled, 1, "exactly one DisableMouseCapture");
+        let disable_at = events
+            .iter()
+            .position(|event| *event == "disable_mouse")
+            .expect("disable present");
+        let leave_at = events
+            .iter()
+            .position(|event| *event == "leave_alt")
+            .expect("alt teardown present");
+        let raw_at = events
+            .iter()
+            .position(|event| *event == "disable_raw")
+            .expect("raw teardown present");
+        assert!(
+            disable_at < leave_at && disable_at < raw_at,
+            "mouse capture releases before the alt-screen/raw teardown"
+        );
     }
 
     #[test]
     fn test_exit_restores_terminal() {
         let control = MockControl::default();
-        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+        let mut guard =
+            TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");
         assert!(guard.raw_mode_active());
         assert!(guard.alternate_screen_active());
         assert!(guard.bracketed_paste_active());
@@ -374,7 +462,9 @@ mod tests {
                 "enable_raw",
                 "enter_alt",
                 "enable_bp",
+                "enable_mouse",
                 "disable_bp",
+                "disable_mouse",
                 "leave_alt",
                 "disable_raw",
             ]
@@ -387,7 +477,8 @@ mod tests {
         let control = MockControl::default();
         let log = Arc::clone(&control.log);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+            let _guard =
+                TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");
             panic!("simulated forced exit");
         }));
         assert!(outcome.is_err(), "simulated panic must propagate");
@@ -397,7 +488,9 @@ mod tests {
                 "enable_raw",
                 "enter_alt",
                 "enable_bp",
+                "enable_mouse",
                 "disable_bp",
+                "disable_mouse",
                 "leave_alt",
                 "disable_raw"
             ],
@@ -412,13 +505,21 @@ mod tests {
         let control = MockControl::default();
         let log = Arc::clone(&control.log);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::enter(control, true, false, false).expect("enter succeeds");
+            let _guard =
+                TerminalGuard::enter(control, true, false, false, true).expect("enter succeeds");
             panic!("simulated render panic");
         }));
         assert!(outcome.is_err(), "the panic propagates");
         assert_eq!(
             *log.lock().expect("log lock"),
-            ["enable_raw", "enter_alt", "leave_alt", "disable_raw"],
+            [
+                "enable_raw",
+                "enter_alt",
+                "enable_mouse",
+                "disable_mouse",
+                "leave_alt",
+                "disable_raw",
+            ],
             "guard Drop restores the terminal after a panic"
         );
     }
@@ -454,9 +555,17 @@ mod tests {
             fn disable_keyboard_enhancement(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
+
+            fn enable_mouse_capture(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn disable_mouse_capture(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
-        let result = TerminalGuard::enter(FailingAltControl, true, true, true);
+        let result = TerminalGuard::enter(FailingAltControl, true, true, true, false);
         assert!(result.is_err(), "enter must surface the failure");
     }
 
@@ -466,7 +575,8 @@ mod tests {
         // mode, then enables via the guard — restore pops symmetrically,
         // exactly like the enter-time negotiation of contract 130.
         let control = MockControl::default();
-        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+        let mut guard =
+            TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");
         assert!(!guard.keyboard_enhancement_active());
         guard
             .enable_keyboard_enhancement()
@@ -480,9 +590,11 @@ mod tests {
                 "enable_raw",
                 "enter_alt",
                 "enable_bp",
+                "enable_mouse",
                 "enable_kb",
                 "disable_kb",
                 "disable_bp",
+                "disable_mouse",
                 "leave_alt",
                 "disable_raw",
             ]
@@ -531,13 +643,22 @@ mod tests {
                 self.log.lock().expect("log lock").push("disable_kb");
                 Ok(())
             }
+            fn enable_mouse_capture(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("enable_mouse");
+                Ok(())
+            }
+            fn disable_mouse_capture(&mut self) -> std::io::Result<()> {
+                self.log.lock().expect("log lock").push("disable_mouse");
+                Ok(())
+            }
         }
 
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let control = FailingEnhancementControl {
             log: std::sync::Arc::clone(&log),
         };
-        let mut guard = TerminalGuard::enter(control, true, true, false).expect("enter succeeds");
+        let mut guard =
+            TerminalGuard::enter(control, true, true, false, true).expect("enter succeeds");
         assert!(guard.enable_keyboard_enhancement().is_err());
         assert!(!guard.keyboard_enhancement_active());
         assert!(guard.raw_mode_active());
@@ -550,7 +671,9 @@ mod tests {
                 "enable_raw",
                 "enter_alt",
                 "enable_bp",
+                "enable_mouse",
                 "disable_bp",
+                "disable_mouse",
                 "leave_alt",
                 "disable_raw"
             ],
@@ -564,7 +687,7 @@ mod tests {
         // owner shape as bracketed paste — negotiate in (Push on enter),
         // restore out (Pop on exit), idempotent across repeated restore.
         let control = MockControl::default();
-        let mut guard = TerminalGuard::enter(control, true, true, true)
+        let mut guard = TerminalGuard::enter(control, true, true, true, false)
             .expect("enter with keyboard enhancement succeeds");
         assert!(guard.keyboard_enhancement_active());
 
@@ -594,7 +717,8 @@ mod tests {
         let control = MockControl::default();
         let log = Arc::clone(&control.log);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::enter(control, true, true, true).expect("enter succeeds");
+            let _guard =
+                TerminalGuard::enter(control, true, true, true, false).expect("enter succeeds");
             panic!("simulated forced exit");
         }));
         assert!(outcome.is_err(), "simulated panic must propagate");

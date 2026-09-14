@@ -3160,6 +3160,302 @@ mod tests {
         let err = loop_.run_turn().await.expect_err("cancelled turn aborts");
         assert!(matches!(err, super::LoopError::Cancelled));
     }
+    /// A tool that parks for 30s — long enough that only a genuine
+    /// mid-execution cancel can end the turn inside the test deadline
+    /// (contract 197).
+    #[derive(Debug)]
+    struct HangingTool;
+
+    impl Tool for HangingTool {
+        fn definition(&self) -> &ToolDefinition {
+            static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+            DEF.get_or_init(|| ToolDefinition {
+                name: "slow".to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+                is_concurrency_safe: false,
+                interrupt_behavior: InterruptBehavior::Cancel,
+                external_output: false,
+                outer_timeout_arg: None,
+                parks_on_operator: false,
+                main_agent_only: false,
+            })
+        }
+        fn run<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+            _args: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(ToolOutput::ok("never"))
+            })
+        }
+    }
+
+    /// Builds a loop whose single scripted response announces one `slow`
+    /// tool call; the registry carries [`HangingTool`]. The returned signal
+    /// flips the loop's cancel flag (contract 197 test harness).
+    fn interrupted_tool_round(cwd: &std::path::Path) -> AgentLoop {
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![ProviderChunk::ToolCall {
+                call_id: "call-x".to_owned(),
+                tool_name: "slow".to_owned(),
+                arguments: serde_json::json!({}),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        registry.register(Arc::new(HangingTool));
+        let context = Arc::new(ToolContext::new(cwd.to_path_buf(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        loop_.inject("go").expect("injects");
+        loop_
+    }
+
+    /// Spawns a watcher that flips the cancel flag once the named event
+    /// kind is observed on the live bus (the operator's Ctrl+C arriving
+    /// after the round begins).
+    fn cancel_when(
+        mut rx: tokio::sync::broadcast::Receiver<Event>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        wanted: fn(&EventKind) -> bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(event) = rx.recv().await {
+                if wanted(&event.kind) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_cancel_interrupts_pending_stream() {
+        // Contract 197: a cancel during a SILENT stream stretch (the
+        // provider parks after the first chunk) aborts the turn inside the
+        // poll window instead of waiting for the next chunk.
+        let (cwd, _guard) = temp_cwd();
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(
+            super::ScriptedProvider::new("deepseek-v4-flash", vec![vec![text_chunk("held")]])
+                .with_hold_after_first(Arc::clone(&hold)),
+        );
+        let registry = Arc::new(builtin_registry());
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::TextDelta { .. })
+        });
+        loop_.inject("go").expect("injects");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let result = result.expect("the turn must end before the deadline");
+        assert!(matches!(result, Err(super::LoopError::Cancelled)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel lands inside the poll window, not on the next chunk"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_aborts_running_tool() {
+        // Contract 197: a cancel while a tool runs drops the tool future —
+        // the turn ends well inside the tool's (30s) runtime.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = interrupted_tool_round(&cwd);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::ToolCall { .. })
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let result = result.expect("the turn must end before the deadline");
+        assert!(matches!(result, Err(super::LoopError::Cancelled)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the 30s tool must not run to completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_tool_backfills_failed_result() {
+        // Contract 197: the interrupted round backfills a failed ToolResult
+        // event for the announced call.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = interrupted_tool_round(&cwd);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::ToolCall { .. })
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let events = loop_.last_events();
+        let backfilled = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ToolResult { ok: false, call_id, .. }
+                    if call_id == "call-x"
+            )
+        });
+        assert!(backfilled, "a failed ToolResult lands: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_round_keeps_call_result_paired() {
+        // Contract 197 (the 044 no-orphan rule): the assistant_tool_calls
+        // message keeps EXACTLY one paired tool_result message after an
+        // interrupted round.
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = interrupted_tool_round(&cwd);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::ToolCall { .. })
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let announced = loop_
+            .messages()
+            .iter()
+            .any(|message| message.role == "assistant" && message.tool_calls.is_some());
+        let paired = loop_
+            .messages()
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter(|message| message.tool_call_id.as_deref() == Some("call-x"))
+            .count();
+        assert!(announced, "the announcing assistant message stays");
+        assert_eq!(paired, 1, "exactly one paired tool_result");
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_turn_emits_completed_failure_marker() {
+        // Contract 197: the interrupted turn's terminal marker still lands
+        // (run_turn's own emission path, never a caller-synthesized tail).
+        let (cwd, _guard) = temp_cwd();
+        let mut loop_ = interrupted_tool_round(&cwd);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::ToolCall { .. })
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let last = loop_.last_events().last().expect("terminal event");
+        assert!(matches!(
+            &last.kind,
+            EventKind::TurnCompleted {
+                failure: Some(failure),
+                ..
+            } if failure == "interrupted"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_cancel_kills_bash_child_process() {
+        // Contract 197: dropping the tool future kills its child — the
+        // spawned `sleep` dies with the cancelled round (kill_on_drop).
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct ChildTool {
+            pid: Arc<Mutex<Option<i32>>>,
+        }
+        impl Tool for ChildTool {
+            fn definition(&self) -> &ToolDefinition {
+                static DEF: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+                DEF.get_or_init(|| ToolDefinition {
+                    name: "slow".to_owned(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({}),
+                    is_concurrency_safe: false,
+                    interrupt_behavior: InterruptBehavior::Cancel,
+                    external_output: false,
+                    outer_timeout_arg: None,
+                    parks_on_operator: false,
+                    main_agent_only: false,
+                })
+            }
+            fn run<'a>(
+                &'a self,
+                _ctx: &'a ToolContext,
+                _args: serde_json::Value,
+            ) -> futures::future::BoxFuture<'a, Result<ToolOutput, ToolError>> {
+                Box::pin(async move {
+                    let pid_slot = Arc::clone(&self.pid);
+                    let child = tokio::process::Command::new("sh")
+                        .arg("-c")
+                        .arg("sleep 30")
+                        .kill_on_drop(true)
+                        .spawn()
+                        .expect("child spawns");
+                    *pid_slot.lock().expect("pid lock") =
+                        child.id().map(|id| i32::try_from(id).expect("fits"));
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(ToolOutput::ok("never"))
+                })
+            }
+        }
+
+        let (cwd, _guard) = temp_cwd();
+        let provider = Arc::new(super::ScriptedProvider::new(
+            "deepseek-v4-flash",
+            vec![vec![ProviderChunk::ToolCall {
+                call_id: "call-x".to_owned(),
+                tool_name: "slow".to_owned(),
+                arguments: serde_json::json!({}),
+            }]],
+        ));
+        let registry = Arc::new(builtin_registry());
+        let pid: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        registry.register(Arc::new(ChildTool {
+            pid: Arc::clone(&pid),
+        }));
+        let context = Arc::new(ToolContext::new(cwd.clone(), std::env::temp_dir()));
+        let mut loop_ = AgentLoop::new(provider, registry, context);
+        let cancel = loop_.cancel_signal();
+        let rx = loop_.subscribe();
+        let watcher = cancel_when(rx, cancel, |kind| {
+            matches!(kind, EventKind::ToolCall { .. })
+        });
+        loop_.inject("go").expect("injects");
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_.run_turn()).await;
+        watcher.await.expect("watcher ends");
+        let pid = *pid.lock().expect("pid lock");
+        let pid = pid.expect("the child pid was recorded");
+        // The SIGKILLed child is reaped on an unbounded window: poll /proc
+        // until the process is gone (or a zombie awaiting its reaper).
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => {
+                    alive = false;
+                    break;
+                }
+                Ok(stat) => {
+                    let state = stat.rsplit(')').next().unwrap_or("").trim();
+                    if state.starts_with('Z') {
+                        alive = false;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive, "the child process must not outlive the cancel");
+    }
+
     #[test]
     fn test_no_external_harness_dependency() {
         // The core loop must be fully self-built: no external agent-harness

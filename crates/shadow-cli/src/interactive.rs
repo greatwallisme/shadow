@@ -648,6 +648,7 @@ async fn run_tui(
         context.use_alternate_screen(),
         context.use_bracketed_paste(),
         false,
+        true,
     ) {
         Ok(guard) => guard,
         Err(e) => {
@@ -706,6 +707,9 @@ async fn run_tui(
             shutdown_rx,
             hangup_tx,
             store: store.clone(),
+            history: store
+                .as_ref()
+                .map(|s| shadow_rollout::HistoryLog::new(s.root().to_path_buf())),
             session_id: &mut session_id,
             mode: &mode,
             runtime_mode: &mut runtime_mode,
@@ -2329,6 +2333,9 @@ struct TuiLoop<'a> {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     hangup_tx: tokio::sync::watch::Sender<bool>,
     store: Option<shadow_rollout::SessionStore>,
+    /// Contract 196: the project prompt-history log (`None` without a
+    /// session store root — history recall degrades to no-ops).
+    history: Option<shadow_rollout::HistoryLog>,
     /// The ACTIVE session pointer, by reference (contract 192): an
     /// in-session `/resume` / fork swap rewrites it, and the run_tui exit
     /// funnel must close the session the loop actually ended on — never
@@ -2381,6 +2388,7 @@ async fn event_loop(
         mut shutdown_rx,
         hangup_tx,
         store,
+        history,
         session_id,
         mode,
         runtime_mode,
@@ -2529,6 +2537,9 @@ async fn event_loop(
     let cancel = agent.cancel_signal();
     let mut prompt = crate::editing::LineEdit::new();
     let mut router = RouterState::default();
+    // Contract 196: Up/Down recall state (index + draft) and the history
+    // log handle resolved once per session.
+    let mut history_nav = crate::history::HistoryNav::new();
     // Debounced completion (contract 152): keystrokes only mark dirty; the
     // refresh (with its filesystem scan) runs after 120ms without a key, so
     // the key->frame path stays free of synchronous scans (the IME lag fix).
@@ -2568,6 +2579,10 @@ async fn event_loop(
         // The completion menu rides the same sync: the model carries display
         // state only (contract 142).
         model.completion = menu.as_ref().map(|(state, _)| state.clone());
+        // Contract 197 fix: the armed double-Ctrl-C confirmation lives in
+        // the router; without this sync the footer hint NEVER renders (the
+        // operator saw a first Ctrl-C do nothing visible).
+        model.exit_pending = router.exit_pending;
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
         // second Ctrl-C (contract 131).
@@ -3105,7 +3120,7 @@ async fn event_loop(
         }
         // All key routing goes through the pure reducer (contract 131): the
         // loop is a thin shell that executes the returned action.
-        let action = key_router(&event, &mut router, false, prompt.text());
+        let action = key_router(&event, &mut router, false, prompt.text(), prompt.cursor());
         match action {
             UiAction::Scroll(delta) => model.scroll_by(delta),
             UiAction::Exit => return Ok(()),
@@ -3117,8 +3132,40 @@ async fn event_loop(
             }
             UiAction::CaretLeft => prompt.left(),
             UiAction::CaretRight => prompt.right(),
-            UiAction::CaretHome => prompt.home(),
-            UiAction::CaretEnd => prompt.end(),
+            UiAction::CaretHome => prompt.line_home(),
+            UiAction::CaretEnd => prompt.line_end(),
+            UiAction::Newline { eat_backslash } => {
+                prompt.newline(eat_backslash);
+                completion_dirty = true;
+            }
+            UiAction::CaretUp => {
+                prompt.caret_up();
+            }
+            UiAction::CaretDown => {
+                prompt.caret_down();
+            }
+            UiAction::KillToLineStart => {
+                prompt.kill_to_line_start();
+                completion_dirty = true;
+            }
+            UiAction::HistoryPrevious | UiAction::HistoryNext => {
+                // Contract 196: recall walks the project history (current
+                // session first); the installed text replaces the whole
+                // buffer, caret at the tail (LineEdit::replace_text). No
+                // log (no session store) degrades to a no-op.
+                if let Some(log) = history.as_ref() {
+                    let entries = log.recent(session_id.as_deref().unwrap_or(""));
+                    let installed = if matches!(action, UiAction::HistoryPrevious) {
+                        history_nav.previous(&entries, prompt.text())
+                    } else {
+                        history_nav.next(&entries)
+                    };
+                    if let Some(text) = installed {
+                        prompt.replace_text(&text);
+                        completion_dirty = true;
+                    }
+                }
+            }
             UiAction::DeleteForward => {
                 prompt.delete_forward();
                 completion_dirty = true;
@@ -3145,6 +3192,16 @@ async fn event_loop(
                 if text.is_empty() {
                     continue;
                 }
+                // Contract 196: the accepted submission enters the project
+                // history verbatim (before any slash/skill expansion), and
+                // navigation resets to the draft position.
+                crate::history::record(
+                    history.as_ref(),
+                    &text,
+                    session_id.as_deref(),
+                    chrono::Utc::now(),
+                );
+                history_nav.reset();
                 let outcome = submit_route(
                     &text,
                     agent,
@@ -3818,8 +3875,13 @@ async fn submit_route(
                         {
                             let _ = tx.send(());
                         }
-                        let action =
-                            key_router(&raw, router, true, prompt.text());
+                        let action = key_router(
+                            &raw,
+                            router,
+                            true,
+                            prompt.text(),
+                            prompt.cursor(),
+                        );
                         match action {
                             UiAction::Interrupt => {
                                 if let Some(tx) = cancel_tx.take() {
@@ -3833,8 +3895,20 @@ async fn submit_route(
                             }
                             UiAction::CaretLeft => prompt.left(),
                             UiAction::CaretRight => prompt.right(),
-                            UiAction::CaretHome => prompt.home(),
-                            UiAction::CaretEnd => prompt.end(),
+                            UiAction::CaretUp => {
+                                prompt.caret_up();
+                            }
+                            UiAction::CaretDown => {
+                                prompt.caret_down();
+                            }
+                            UiAction::Newline { eat_backslash } => {
+                                prompt.newline(eat_backslash);
+                            }
+                            UiAction::CaretHome => prompt.line_home(),
+                            UiAction::CaretEnd => prompt.line_end(),
+                            UiAction::KillToLineStart => {
+                                prompt.kill_to_line_start();
+                            }
                             UiAction::DeleteForward => {
                                 prompt.delete_forward();
                             }
@@ -3859,11 +3933,16 @@ async fn submit_route(
                                 }
                                 model.apply(bang_busy_rejection());
                             }
-                            // The turn loop only runs while
-                            // running; the router already guards
-                            // CycleMode to idle presses, so it
-                            // lands here as a no-op (contract 182).
-                            UiAction::CycleMode | UiAction::None => {}
+                            // No-ops here: the turn loop only runs while
+                            // running (CycleMode is router-guarded to idle
+                            // presses, contract 182) and history recall is
+                            // an idle-only surface — this exec loop buffers
+                            // keystrokes instead (contract 141 review fix
+                            // shape).
+                            UiAction::CycleMode
+                            | UiAction::None
+                            | UiAction::HistoryPrevious
+                            | UiAction::HistoryNext => {}
                         }
                     }
                 }
@@ -4587,7 +4666,7 @@ async fn drive_turn(
                     }
                     continue;
                 }
-                let action = key_router(&event, router, true, prompt.text());
+                let action = key_router(&event, router, true, prompt.text(), prompt.cursor());
                 match action {
                     UiAction::Interrupt => {
                         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4668,6 +4747,28 @@ pub enum UiAction {
     CaretEnd,
     /// Delete the char after the edit caret (contract 152).
     DeleteForward,
+    /// Insert a newline at the caret (contract 195): `Ctrl+Enter` /
+    /// `Alt+Enter` insert verbatim; the plain-Enter backslash fallback
+    /// (`eat_backslash`) removes the `\` before the caret first — CC's
+    /// universal newline fallback for terminals that cannot distinguish a
+    /// modified Enter.
+    Newline {
+        /// Eat the `\` immediately before the caret (plain-Enter fallback).
+        eat_backslash: bool,
+    },
+    /// Move the edit caret up one hard line (contract 195; false falls
+    /// through to history in the router's decision).
+    CaretUp,
+    /// Move the edit caret down one hard line (contract 195).
+    CaretDown,
+    /// Recall the previous prompt-history entry (contract 196).
+    HistoryPrevious,
+    /// Recall the next prompt-history entry / return to the draft
+    /// (contract 196).
+    HistoryNext,
+    /// Delete from the caret back to its hard line's start (`Ctrl+U`,
+    /// contract 195 — readline unixLineDiscard).
+    KillToLineStart,
     /// Toggle the newest tool card's expanded state (Ctrl-O, contract 151).
     ToggleLatestTool,
     /// Cycle the runtime permission mode (shift+tab, contract 182).
@@ -4685,14 +4786,37 @@ pub struct RouterState {
     pub exit_pending: bool,
 }
 
-/// Routes one key event to an action (pure, contract 131). Ctrl-C
-/// interrupts a running turn and double-presses to exit when idle; ↑/↓ and
-/// PageUp/PageDown scroll; `?` toggles the help overlay; Enter submits the
-/// composed prompt; other printable keys edit it. No vim j/k or invented
-/// bindings — only the mainstream set.
+/// Routes one key event to an action (pure, contract 131). Ctrl-C (and a
+/// running turn's Esc, contract 197) interrupts; double-Ctrl-C exits when
+/// idle; ↑/↓ move the caret between hard lines and fall through to history
+/// at the first/last line (contract 195/196); PageUp/PageDown and the mouse
+/// wheel scroll the timeline; `?` toggles the help overlay; Enter submits —
+/// unless a modified Enter (or the backslash fallback) inserts a newline
+/// (contract 195); `Ctrl+A`/`Ctrl+E`/`Ctrl+U` are the readline line-editing
+/// keys (contract 195). No vim j/k or invented bindings — only the
+/// mainstream set. `caret` is the edit caret's byte offset inside `prompt`
+/// (always a char boundary by the LineEdit invariant).
+///
+/// A kitty-protocol `Release` event (REPORT_EVENT_TYPES, contract 130)
+/// produces no action — release-half events must never re-fire editing or
+/// submission; `Repeat` keeps flowing so held-key auto-repeat still edits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the router is one ordered match per contract 131: splitting arms would hide the key-surface precedence the keyboard contract pins"
+)]
 #[must_use]
-pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt: &str) -> UiAction {
+pub fn key_router(
+    event: &Event,
+    state: &mut RouterState,
+    running: bool,
+    prompt: &str,
+    caret: usize,
+) -> UiAction {
     match event {
+        Event::Key(key) if key.kind == KeyEventKind::Release => {
+            state.exit_pending = false;
+            UiAction::None
+        }
         Event::Key(_) if is_ctrl_c(event) => {
             if running {
                 UiAction::Interrupt
@@ -4702,6 +4826,17 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
                 state.exit_pending = true;
                 UiAction::None
             }
+        }
+        // Esc interrupts a running turn (contract 197, CC `chat:cancel`):
+        // the modal views (approval / question / completion / the `!` exec
+        // cancel) classify their keys BEFORE the router, so an open view
+        // keeps its own Esc semantics. Idle Esc falls through to the
+        // fallback as an inert character event.
+        Event::Key(key)
+            if running && key.kind == KeyEventKind::Press && key.code == KeyCode::Esc =>
+        {
+            state.exit_pending = false;
+            UiAction::Interrupt
         }
         // Bracketed paste (enabled by the terminal guard): Chinese IME
         // commits and clipboard pastes arrive as one `Paste` event instead
@@ -4721,10 +4856,67 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
             state.exit_pending = false;
             UiAction::CycleMode
         }
-        Event::Key(key) if key.code == KeyCode::Up => UiAction::Scroll(-1),
-        Event::Key(key) if key.code == KeyCode::Down => UiAction::Scroll(1),
+        // The mouse wheel scrolls the timeline (contract 195): scroll
+        // deltas only, every other mouse event ignored — the wheel never
+        // touches the input bar or history.
+        Event::Mouse(mouse) => match mouse.kind {
+            crossterm::event::MouseEventKind::ScrollUp => UiAction::Scroll(-1),
+            crossterm::event::MouseEventKind::ScrollDown => UiAction::Scroll(1),
+            _ => UiAction::None,
+        },
+        // ↑/↓ move the caret between hard lines; at the first/last line
+        // they fall through to prompt-history navigation (contract 195).
+        Event::Key(key) if key.code == KeyCode::Up => {
+            if prompt[..caret].contains('\n') {
+                UiAction::CaretUp
+            } else {
+                UiAction::HistoryPrevious
+            }
+        }
+        Event::Key(key) if key.code == KeyCode::Down => {
+            if prompt[caret..].contains('\n') {
+                UiAction::CaretDown
+            } else {
+                UiAction::HistoryNext
+            }
+        }
         Event::Key(key) if key.code == KeyCode::PageUp => UiAction::Scroll(-5),
         Event::Key(key) if key.code == KeyCode::PageDown => UiAction::Scroll(5),
+        // Readline line-editing keys (contract 195): Ctrl+A / Ctrl+E jump
+        // to the caret's hard line start / end (Home/End aliases), Ctrl+U
+        // kills back to the line start (unixLineDiscard).
+        Event::Key(key)
+            if key.code == KeyCode::Char('a') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::CaretHome
+        }
+        Event::Key(key)
+            if key.code == KeyCode::Char('e') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::CaretEnd
+        }
+        Event::Key(key)
+            if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::KillToLineStart
+        }
+        // Ctrl+J is the legacy newline alias (contract 195): terminals
+        // whose Ctrl+Enter degrades to a bare LF (`\x0a`) arrive here, and
+        // CC's historical binding makes it a newline rather than a literal
+        // `j`.
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('j')
+                && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::Newline {
+                eat_backslash: false,
+            }
+        }
         // Ctrl-O cycles the newest tool card's expanded state (contract
         // 151): the 135 keyboard-protocol key, wired to `toggle_tool`.
         Event::Key(key)
@@ -4741,7 +4933,25 @@ pub fn key_router(event: &Event, state: &mut RouterState, running: bool, prompt:
         }
         Event::Key(key) if key.code == KeyCode::Enter => {
             state.exit_pending = false;
-            UiAction::Submit(prompt.to_owned())
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                // A modified Enter inserts a newline (contract 195); only a
+                // kitty-protocol terminal (contract 130) can deliver the
+                // distinction — elsewhere the backslash fallback covers it.
+                UiAction::Newline {
+                    eat_backslash: false,
+                }
+            } else if prompt[..caret].ends_with('\\') {
+                // The universal newline fallback (contract 195): a `\`
+                // before the caret turns the submission into a newline,
+                // eating the backslash (CC's mechanism).
+                UiAction::Newline {
+                    eat_backslash: true,
+                }
+            } else {
+                UiAction::Submit(prompt.to_owned())
+            }
         }
         Event::Key(key) if key.code == KeyCode::Backspace => {
             state.exit_pending = false;
@@ -6216,29 +6426,247 @@ mod tests {
     }
 
     #[test]
-    fn test_key_router_arrow_up_down_scroll() {
-        // Contract 131: ↑/↓ and PageUp/PageDown scroll; no vim j/k.
+    fn test_key_router_page_keys_still_scroll() {
+        // Contract 195 revision of the 131 arrow scenario: the page keys
+        // (and only they, on the keyboard side) scroll the timeline; j/k
+        // stay ordinary characters.
         let mut state = RouterState::default();
         assert_eq!(
-            key_router(&press(KeyCode::Up), &mut state, false, ""),
-            UiAction::Scroll(-1)
-        );
-        assert_eq!(
-            key_router(&press(KeyCode::Down), &mut state, false, ""),
-            UiAction::Scroll(1)
-        );
-        assert_eq!(
-            key_router(&press(KeyCode::PageUp), &mut state, false, ""),
+            key_router(&press(KeyCode::PageUp), &mut state, false, "", 0),
             UiAction::Scroll(-5)
         );
         assert_eq!(
-            key_router(&press(KeyCode::PageDown), &mut state, false, ""),
+            key_router(&press(KeyCode::PageDown), &mut state, false, "", 0),
             UiAction::Scroll(5)
         );
-        // j/k produce ordinary characters, not scroll actions.
         assert_eq!(
-            key_router(&press(KeyCode::Char('j')), &mut state, false, ""),
+            key_router(&press(KeyCode::Char('j')), &mut state, false, "", 0),
             UiAction::Char('j')
+        );
+    }
+
+    #[test]
+    fn test_key_router_ctrl_enter_inserts_newline() {
+        // Contract 195: Ctrl+Enter produces a verbatim newline action (a
+        // kitty-protocol terminal delivers the modified Enter, contract
+        // 130) — never a submission.
+        let mut state = RouterState::default();
+        let ctrl_enter = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(
+            key_router(&ctrl_enter, &mut state, false, "first line", 10),
+            UiAction::Newline {
+                eat_backslash: false
+            }
+        );
+    }
+
+    #[test]
+    fn test_key_router_alt_enter_inserts_newline() {
+        // Contract 195: Alt+Enter is the second modified-Enter newline key.
+        let mut state = RouterState::default();
+        let alt_enter = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::Enter,
+            KeyModifiers::ALT,
+        );
+        assert_eq!(
+            key_router(&alt_enter, &mut state, false, "text", 4),
+            UiAction::Newline {
+                eat_backslash: false
+            }
+        );
+    }
+
+    #[test]
+    fn test_key_router_ctrl_j_inserts_newline() {
+        // Contract 195: a legacy terminal's Ctrl+Enter arrives as a bare
+        // LF (`Ctrl+J`); it must insert a newline, never a literal `j`.
+        let mut state = RouterState::default();
+        let ctrl_j = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::Char('j'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(
+            key_router(&ctrl_j, &mut state, false, "text", 4),
+            UiAction::Newline {
+                eat_backslash: false
+            }
+        );
+        // Plain `j` stays an ordinary character (no vim mode).
+        assert_eq!(
+            key_router(&press(KeyCode::Char('j')), &mut state, false, "", 0),
+            UiAction::Char('j')
+        );
+    }
+
+    #[test]
+    fn test_enter_after_backslash_eats_backslash_inserts_newline() {
+        // Contract 195: a `\` immediately before the caret turns the plain
+        // Enter into the newline fallback (the backslash is eaten) — the
+        // universal mechanism for terminals without modified-Enter keys.
+        let mut state = RouterState::default();
+        let prompt = r"first\";
+        assert_eq!(
+            key_router(
+                &press(KeyCode::Enter),
+                &mut state,
+                false,
+                prompt,
+                prompt.len()
+            ),
+            UiAction::Newline {
+                eat_backslash: true
+            }
+        );
+        // Without the trailing backslash the same key submits.
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, "first", 5),
+            UiAction::Submit("first".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_key_router_enter_submits_multiline() {
+        // Contract 195: Enter submits the whole multi-line buffer when the
+        // caret does not sit behind a backslash.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, "a\nb", 3),
+            UiAction::Submit("a\nb".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_key_router_top_line_up_yields_history_previous() {
+        // Contract 195: Up on the first hard line falls through to history.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, "top\nbottom", 1),
+            UiAction::HistoryPrevious
+        );
+        // A single-line buffer is always on the first line.
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, "solo", 4),
+            UiAction::HistoryPrevious
+        );
+    }
+
+    #[test]
+    fn test_key_router_bottom_line_down_yields_history_next() {
+        // Contract 195: Down on the last hard line falls through to
+        // history; mid-buffer Down moves the caret instead.
+        let mut state = RouterState::default();
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, "top\nbottom", 8),
+            UiAction::HistoryNext
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, "top\nbottom", 1),
+            UiAction::CaretDown
+        );
+    }
+
+    #[test]
+    fn test_wheel_scroll_scrolls_timeline() {
+        // Contract 195: the wheel scrolls the timeline one row per notch;
+        // other mouse events are inert. The wheel never touches the input
+        // bar or history.
+        let mut state = RouterState::default();
+        let up = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let down = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let drag = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            key_router(&up, &mut state, false, "", 0),
+            UiAction::Scroll(-1)
+        );
+        assert_eq!(
+            key_router(&down, &mut state, false, "", 0),
+            UiAction::Scroll(1)
+        );
+        assert_eq!(key_router(&drag, &mut state, false, "", 0), UiAction::None);
+    }
+
+    #[test]
+    fn test_key_router_release_event_inert() {
+        // Contract 195: a kitty-protocol Release half (REPORT_EVENT_TYPES,
+        // contract 130) never re-fires editing or submission; Repeat keeps
+        // flowing so held-key auto-repeat still edits.
+        let mut state = RouterState::default();
+        let release_enter = key(
+            crossterm::event::KeyEventKind::Release,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            key_router(&release_enter, &mut state, false, "text", 4),
+            UiAction::None,
+            "a released Enter must not submit"
+        );
+        let release_char = key(
+            crossterm::event::KeyEventKind::Release,
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            key_router(&release_char, &mut state, false, "", 0),
+            UiAction::None,
+            "a released char must not insert"
+        );
+        let repeat_char = key(
+            crossterm::event::KeyEventKind::Repeat,
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            key_router(&repeat_char, &mut state, false, "", 0),
+            UiAction::Char('a'),
+            "auto-repeat keeps editing"
+        );
+    }
+
+    #[test]
+    fn test_key_router_ctrl_a_ctrl_e_ctrl_u_actions() {
+        // Contract 195: the readline line-editing keys route to their
+        // caret/kill actions.
+        let mut state = RouterState::default();
+        let ctrl = |code: KeyCode| {
+            key(
+                crossterm::event::KeyEventKind::Press,
+                code,
+                KeyModifiers::CONTROL,
+            )
+        };
+        assert_eq!(
+            key_router(&ctrl(KeyCode::Char('a')), &mut state, false, "ab\ncd", 4),
+            UiAction::CaretHome
+        );
+        assert_eq!(
+            key_router(&ctrl(KeyCode::Char('e')), &mut state, false, "ab\ncd", 4),
+            UiAction::CaretEnd
+        );
+        assert_eq!(
+            key_router(&ctrl(KeyCode::Char('u')), &mut state, false, "ab\ncd", 4),
+            UiAction::KillToLineStart
         );
     }
 
@@ -6252,6 +6680,7 @@ mod tests {
             &mut state,
             false,
             "",
+            0,
         );
         assert_eq!(first, UiAction::None, "first press only arms");
         assert!(state.exit_pending, "confirmation armed");
@@ -6260,8 +6689,49 @@ mod tests {
             &mut state,
             false,
             "",
+            0,
         );
         assert_eq!(second, UiAction::Exit, "second press exits");
+    }
+
+    #[test]
+    fn test_key_router_esc_interrupts_running() {
+        // Contract 197 (CC `chat:cancel`): Esc while a turn runs produces
+        // the interrupt action and never arms the exit confirmation.
+        let mut state = RouterState::default();
+        let action = key_router(&press(KeyCode::Esc), &mut state, true, "", 0);
+        assert_eq!(action, UiAction::Interrupt);
+        assert!(!state.exit_pending, "no exit arming while running");
+    }
+
+    #[test]
+    fn test_key_router_esc_idle_noop() {
+        // Contract 197: idle Esc is inert — the buffer and the exit
+        // confirmation stay untouched.
+        let mut state = RouterState::default();
+        let action = key_router(&press(KeyCode::Esc), &mut state, false, "prompt", 6);
+        assert_eq!(action, UiAction::None);
+        assert!(!state.exit_pending, "Esc must not arm the exit");
+        // A pre-armed confirmation is not armed FURTHER by an idle Esc.
+        let mut armed = RouterState { exit_pending: true };
+        let action = key_router(&press(KeyCode::Esc), &mut armed, false, "", 0);
+        assert_eq!(action, UiAction::None);
+        assert!(!armed.exit_pending, "the fallback disarms, never exits");
+    }
+
+    #[test]
+    fn test_approval_esc_still_denies() {
+        // Contract 197: the approval view classifies Esc BEFORE the router,
+        // so an open dialog keeps its deny-on-Esc semantics (contract 153).
+        let esc = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            approval_view_key(&esc, true),
+            Some(ApprovalKey::Deny),
+            "the open view consumes Esc as the refusal"
+        );
     }
 
     #[test]
@@ -6274,6 +6744,7 @@ mod tests {
             &mut state,
             false,
             "",
+            0,
         );
         assert!(state.exit_pending);
         // The loop observed the 3s timeout and disarmed.
@@ -6283,6 +6754,7 @@ mod tests {
             &mut state,
             false,
             "",
+            0,
         );
         assert_eq!(again, UiAction::None, "a fresh press arms, not exits");
         assert!(state.exit_pending);
@@ -6298,6 +6770,7 @@ mod tests {
             &mut state,
             true,
             "",
+            0,
         );
         assert_eq!(action, UiAction::Interrupt);
         assert!(!state.exit_pending, "no exit arming while running");
@@ -6453,11 +6926,11 @@ mod tests {
         // character.
         let mut state = RouterState::default();
         assert_eq!(
-            key_router(&press(KeyCode::Char('?')), &mut state, false, ""),
+            key_router(&press(KeyCode::Char('?')), &mut state, false, "", 0),
             UiAction::HelpToggle
         );
         assert_eq!(
-            key_router(&press(KeyCode::Char('?')), &mut state, false, "/"),
+            key_router(&press(KeyCode::Char('?')), &mut state, false, "/", 1),
             UiAction::Char('?'),
             "`?` inside a prompt is a plain character"
         );
@@ -6468,7 +6941,7 @@ mod tests {
         // Contract 131: Enter submits the composed prompt.
         let mut state = RouterState::default();
         assert_eq!(
-            key_router(&press(KeyCode::Enter), &mut state, false, "git diff"),
+            key_router(&press(KeyCode::Enter), &mut state, false, "git diff", 8),
             UiAction::Submit("git diff".to_owned())
         );
     }
@@ -6482,7 +6955,7 @@ mod tests {
         let mut state = RouterState::default();
         let chinese = Event::Paste("列出目录里的文件".to_owned());
         assert_eq!(
-            key_router(&chinese, &mut state, false, ""),
+            key_router(&chinese, &mut state, false, "", 0),
             UiAction::Insert("列出目录里的文件".to_owned())
         );
         assert!(!state.exit_pending, "paste disarms the exit confirmation");
@@ -6490,7 +6963,7 @@ mod tests {
         // as spaces and Enter submits the full text.
         let multi = Event::Paste("第一行\n第二行".to_owned());
         assert_eq!(
-            key_router(&multi, &mut state, false, ""),
+            key_router(&multi, &mut state, false, "", 0),
             UiAction::Insert("第一行\n第二行".to_owned())
         );
     }
@@ -6559,11 +7032,18 @@ mod tests {
             production.contains("key_router("),
             "key routing goes through the reducer"
         );
+        // No unmodified vim bindings: j/k/q never act as movement/quit keys.
+        // The single sanctioned `j` literal is the Ctrl+J legacy-newline
+        // alias (contract 195), always under CONTROL.
+        let j_literals = production.matches("KeyCode::Char('j')").count();
         assert!(
-            !production.contains("KeyCode::Char('j')")
-                && !production.contains("KeyCode::Char('k')")
+            !production.contains("KeyCode::Char('k')")
                 && !production.contains("KeyCode::Char('q')"),
             "no invented vim bindings remain"
+        );
+        assert!(
+            j_literals == 1 && production.contains("Ctrl+J is the legacy newline alias"),
+            "the only sanctioned `j` is the Ctrl+J newline alias, never vim movement"
         );
     }
 
@@ -9325,7 +9805,7 @@ mod tests {
         let mut model = Model::new();
         let paste = Event::Paste("你好世界".to_owned());
         let mut router = RouterState::default();
-        let action = key_router(&paste, &mut router, false, prompt.text());
+        let action = key_router(&paste, &mut router, false, prompt.text(), prompt.cursor());
         match action {
             UiAction::Insert(text) => prompt.insert(&text),
             other => panic!("paste maps to Insert, got {other:?}"),
@@ -9339,24 +9819,34 @@ mod tests {
 
     #[test]
     fn test_arrow_keys_owned_by_completion_menu() {
-        // With the menu open, Up/Down drive the selection (contract 142
-        // priority preserved); Left/Right map to caret actions regardless
+        // With the menu open, Up/Down drive the selection: the loop checks
+        // `nav_key` BEFORE the router (contract 142 priority preserved over
+        // the 195 caret/history dispatch) — the two composing facts are
+        // pinned here. Left/Right map to caret actions regardless
         // (contract 152 — menu nav never used horizontal arrows).
         let mut router = RouterState::default();
         let up = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Up,
             KeyModifiers::NONE,
         ));
-        assert!(matches!(
-            key_router(&up, &mut router, false, ""),
-            UiAction::Scroll(_)
-        ));
+        assert_eq!(
+            crate::completion::nav_key(&up),
+            Some(crate::completion::KeyNav::Up),
+            "an open menu consumes the arrow before the router"
+        );
+        assert!(
+            matches!(
+                key_router(&up, &mut router, false, "", 0),
+                UiAction::HistoryPrevious
+            ),
+            "without the menu the same key is history nav, never scroll"
+        );
         let left = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Left,
             KeyModifiers::NONE,
         ));
         assert!(matches!(
-            key_router(&left, &mut router, false, ""),
+            key_router(&left, &mut router, false, "", 0),
             UiAction::CaretLeft
         ));
     }
@@ -9387,23 +9877,26 @@ mod tests {
             KeyModifiers::NONE,
         ));
         assert!(matches!(
-            key_router(&right, &mut router, false, ""),
+            key_router(&right, &mut router, false, "", 0),
             UiAction::CaretRight
         ));
+        assert!(
+            matches!(
+                key_router(&up, &mut router, false, "", 0),
+                UiAction::HistoryPrevious
+            ),
+            "single-line input: Up is history nav (contract 195), not scroll"
+        );
         assert!(matches!(
-            key_router(&up, &mut router, false, ""),
-            UiAction::Scroll(_)
-        ));
-        assert!(matches!(
-            key_router(&home, &mut router, false, ""),
+            key_router(&home, &mut router, false, "", 0),
             UiAction::CaretHome
         ));
         assert!(matches!(
-            key_router(&end, &mut router, false, ""),
+            key_router(&end, &mut router, false, "", 0),
             UiAction::CaretEnd
         ));
         assert!(matches!(
-            key_router(&del, &mut router, false, ""),
+            key_router(&del, &mut router, false, "", 0),
             UiAction::DeleteForward
         ));
     }
@@ -9755,7 +10248,7 @@ mod tests {
         ));
         // The interrupt path is untouched when no dialog is open.
         let mut router = RouterState::default();
-        match key_router(&ctrl_c, &mut router, true, "") {
+        match key_router(&ctrl_c, &mut router, true, "", 0) {
             UiAction::Interrupt => {}
             other => panic!("ctrl-c stays interrupt without a dialog, got {other:?}"),
         }
@@ -11720,10 +12213,10 @@ mod tests {
             KeyCode::BackTab,
             KeyModifiers::SHIFT,
         );
-        assert_eq!(key_router(&event, &mut state, true, ""), UiAction::None);
+        assert_eq!(key_router(&event, &mut state, true, "", 0), UiAction::None);
         // Idle presses route to the cycle.
         assert_eq!(
-            key_router(&event, &mut state, false, ""),
+            key_router(&event, &mut state, false, "", 0),
             UiAction::CycleMode
         );
     }

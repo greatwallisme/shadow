@@ -3379,8 +3379,9 @@ const MODE_FLOOR_WIDTH: u16 = 25;
 /// The `?` help overlay rows (contract 131; `/clear` added by the contract
 /// 027 revision round): the full binding list, dim. The rows double as the
 /// help pane height source.
-const HELP_ROWS: [&str; 4] = [
-    "↑/↓  scroll · PageUp/PageDown  page",
+const HELP_ROWS: [&str; 5] = [
+    "↑/↓  history · PageUp/PageDown  page · wheel  scroll",
+    "Ctrl+Enter / Alt+Enter / \\+Enter  newline · Ctrl+A/E/U  line edit",
     "Ctrl+C  interrupt · double to exit",
     "/quit · /exit  quit · /compact  compact · /clear  new session",
     "?  close this help",
@@ -5155,7 +5156,7 @@ impl Renderer {
         let full_hint = if model.exit_pending {
             Some("press ctrl+c again to exit")
         } else if model.activity.running {
-            Some("ctrl+c to interrupt")
+            Some("esc to interrupt")
         } else {
             None
         };
@@ -8646,10 +8647,10 @@ mod tests {
 
     #[test]
     fn test_footer_hint_yields_to_hard_floor() {
-        // Contract 182 review fix: at width 39 with a running turn, the
-        // interrupt hint must never squeeze the model+ctx hard floor — the
-        // trailing `%` stays inside the width (contract 154), the hint
-        // collapses to `!` or vanishes instead.
+        // Contract 182 review fix, esc wording per contract 197: at width
+        // 33 with a running turn, the interrupt hint must never squeeze the
+        // model+ctx hard floor — the trailing `%` stays inside the width
+        // (contract 154), the hint collapses to `!` or vanishes instead.
         let mut model = Model::new();
         model.apply(turn_started());
         model.activity.running = true;
@@ -8658,7 +8659,7 @@ mod tests {
             ctx_window: 967_000,
             ..super::UiStats::default()
         };
-        let lines = render_lines(&mut model, 39, 8);
+        let lines = render_lines(&mut model, 33, 8);
         let footer = lines.last().expect("footer row");
         assert!(footer.contains("ctx 100%"), "floor intact: {footer:?}");
         assert!(
@@ -8666,7 +8667,7 @@ mod tests {
             "percent sign intact: {footer:?}"
         );
         assert!(
-            !footer.contains("ctrl+c to interrupt"),
+            !footer.contains("esc to interrupt"),
             "full hint must yield at this width: {footer:?}"
         );
     }
@@ -8698,6 +8699,26 @@ mod tests {
     }
 
     #[test]
+    fn test_footer_interrupt_hint_names_esc() {
+        // Contract 197 (CC wording): the running hint names `esc` as the
+        // interrupt key; Ctrl+C remains a silent parallel interrupt, so the
+        // old ctrl+c wording must not survive.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        model.activity.running = true;
+        let lines = render_lines(&mut model, 100, 8);
+        let footer = lines.last().expect("footer row");
+        assert!(
+            footer.contains("esc to interrupt"),
+            "the running hint names esc: {footer:?}"
+        );
+        assert!(
+            !footer.contains("ctrl+c to interrupt"),
+            "the ctrl+c wording is retired: {footer:?}"
+        );
+    }
+
+    #[test]
     fn test_footer_hint_full_text_fits_at_wide() {
         // The degradation ladder is width-driven, not a blanket removal: at
         // standard width the full running hint still renders.
@@ -8712,7 +8733,7 @@ mod tests {
         let lines = render_lines(&mut model, 100, 8);
         let footer = lines.last().expect("footer row");
         assert!(
-            footer.contains("ctrl+c to interrupt"),
+            footer.contains("esc to interrupt"),
             "full hint at wide width: {footer:?}"
         );
     }

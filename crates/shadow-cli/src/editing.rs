@@ -114,14 +114,96 @@ impl LineEdit {
         self.cursor = next;
     }
 
-    /// Moves the caret to the buffer start (Home).
-    pub fn home(&mut self) {
-        self.cursor = 0;
+    /// Moves the caret to the start of the caret's hard line (Home /
+    /// Ctrl+A, contract 195). On a single-line buffer this is the buffer
+    /// start — the historical Home semantics.
+    pub fn line_home(&mut self) {
+        self.cursor = self.hard_line_bounds(self.cursor).0;
     }
 
-    /// Moves the caret to the buffer end (End).
-    pub fn end(&mut self) {
-        self.cursor = self.buffer.len();
+    /// Moves the caret to the end of the caret's hard line, before its
+    /// newline (End / Ctrl+E, contract 195). On a single-line buffer this
+    /// is the buffer end — the historical End semantics.
+    pub fn line_end(&mut self) {
+        self.cursor = self.hard_line_bounds(self.cursor).1;
+    }
+
+    /// Deletes from the caret back to its hard line's start (Ctrl+U,
+    /// contract 195 — readline unixLineDiscard). At a line start this is a
+    /// no-op; the caret sits on the line start afterwards.
+    pub fn kill_to_line_start(&mut self) {
+        let (start, _) = self.hard_line_bounds(self.cursor);
+        if start == self.cursor {
+            return;
+        }
+        self.buffer.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    /// Inserts a newline at the caret (contract 195). With
+    /// `eat_backslash` (the plain-Enter fallback) the `\` immediately
+    /// before the caret is removed first, so `text\` + Enter becomes the
+    /// two-line `text` — CC's universal newline fallback for terminals
+    /// that cannot distinguish a modified Enter.
+    pub fn newline(&mut self, eat_backslash: bool) {
+        if eat_backslash && self.buffer[..self.cursor].ends_with('\\') {
+            self.buffer.replace_range(self.cursor - 1..self.cursor, "");
+            self.cursor -= 1;
+        }
+        self.insert("\n");
+    }
+
+    /// Moves the caret up one hard line, preserving the byte column within
+    /// the line (clamped to the target line's width and back onto a char
+    /// boundary). Returns `false` when the caret is already on the first
+    /// line — the router's cue to fall through to history (contract 195).
+    pub fn caret_up(&mut self) -> bool {
+        let (start, _) = self.hard_line_bounds(self.cursor);
+        if start == 0 {
+            return false;
+        }
+        let column = self.cursor - start;
+        let prev_start = self.buffer[..start - 1].rfind('\n').map_or(0, |i| i + 1);
+        self.cursor = self.clamp_column(prev_start, column);
+        true
+    }
+
+    /// Moves the caret down one hard line, the mirror of
+    /// [`LineEdit::caret_up`]. Returns `false` when the caret is already on
+    /// the last line.
+    pub fn caret_down(&mut self) -> bool {
+        let (start, end) = self.hard_line_bounds(self.cursor);
+        if end == self.buffer.len() {
+            return false;
+        }
+        let column = self.cursor - start;
+        self.cursor = self.clamp_column(end + 1, column);
+        true
+    }
+
+    /// The byte range `(start, end)` of the hard line containing `offset`:
+    /// start is just after the previous `\n` (or 0), end is at the next
+    /// `\n` (or the buffer end). Both bounds exclude the newline itself.
+    fn hard_line_bounds(&self, offset: usize) -> (usize, usize) {
+        let start = self.buffer[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.buffer[offset..]
+            .find('\n')
+            .map_or(self.buffer.len(), |i| offset + i);
+        (start, end)
+    }
+
+    /// The `line_start + column` offset clamped into the line that starts
+    /// at `line_start` and back onto a char boundary (a preserved column
+    /// can land mid-codepoint in a wider target line).
+    fn clamp_column(&self, line_start: usize, column: usize) -> usize {
+        let line_end = self.buffer[line_start..]
+            .find('\n')
+            .map_or(self.buffer.len(), |i| line_start + i);
+        let mut target = line_start.saturating_add(column).min(line_end);
+        while target > line_start && !self.buffer.is_char_boundary(target) {
+            target -= 1;
+        }
+        target
     }
 
     /// The byte offset where the char before the caret starts, if any.
@@ -131,6 +213,13 @@ impl LineEdit {
             .rev()
             .find(|(i, _)| *i < self.cursor)
             .map(|(i, _)| i)
+    }
+
+    /// Moves the caret to an exact byte offset (tests only; production
+    /// callers reach positions through the move/kill vocabulary above).
+    #[cfg(test)]
+    fn set_cursor(&mut self, offset: usize) {
+        self.cursor = offset;
     }
 }
 
@@ -146,7 +235,7 @@ mod tests {
         edit.left();
         edit.left();
         edit.left();
-        edit.home();
+        edit.line_home();
         edit.right();
         edit.right();
         edit.right();
@@ -159,7 +248,7 @@ mod tests {
         // Insert 'b' mid-buffer then Backspace: both the char and the caret
         // return to where they were (contract 152).
         let mut edit = LineEdit::from_text("ac");
-        edit.home();
+        edit.line_home();
         edit.right();
         assert_eq!(edit.cursor(), 1);
         edit.insert("b");
@@ -204,13 +293,118 @@ mod tests {
         }
         edit.delete_forward();
         edit.right();
-        edit.home();
+        edit.line_home();
         edit.insert("😀");
         edit.backspace();
-        edit.end();
+        edit.line_end();
         edit.left();
         // Any boundary assertion: slicing at the caret never panics.
         let _prefix = &edit.text()[..edit.cursor()];
         let _suffix = &edit.text()[edit.cursor()..];
+    }
+
+    #[test]
+    fn test_line_edit_ctrl_a_ctrl_e_move_caret() {
+        // Contract 195: Ctrl+A / Ctrl+E jump to the caret's hard line
+        // start / end. Mid-buffer on line two, Ctrl+A lands on the second
+        // line's first byte and Ctrl+E at the buffer tail.
+        let mut edit = LineEdit::from_text("ab\ncd");
+        edit.set_cursor(4);
+        edit.line_home();
+        assert_eq!(edit.cursor(), 3);
+        edit.line_end();
+        assert_eq!(edit.cursor(), 5);
+        // Single-line buffer: the historical Home/End semantics.
+        let mut single = LineEdit::from_text("ab");
+        single.line_home();
+        assert_eq!(single.cursor(), 0);
+        single.line_end();
+        assert_eq!(single.cursor(), 2);
+    }
+
+    #[test]
+    fn test_line_edit_ctrl_u_kills_to_line_start() {
+        // Contract 195: Ctrl+U deletes from the caret back to its hard
+        // line start; the previous lines survive. Caret at the very end of
+        // line two wipes the whole second line.
+        let mut edit = LineEdit::from_text("ab\ncd");
+        edit.set_cursor(5);
+        edit.kill_to_line_start();
+        assert_eq!(edit.text(), "ab\n");
+        assert_eq!(edit.cursor(), 3);
+    }
+
+    #[test]
+    fn test_line_edit_ctrl_u_noop_at_line_start() {
+        // Contract 195: Ctrl+U at a line start (first or later) changes
+        // nothing.
+        let mut edit = LineEdit::from_text("ab\ncd");
+        edit.set_cursor(3);
+        edit.kill_to_line_start();
+        assert_eq!(edit.text(), "ab\ncd");
+        assert_eq!(edit.cursor(), 3);
+        let mut head = LineEdit::from_text("ab");
+        head.set_cursor(0);
+        head.kill_to_line_start();
+        assert_eq!(head.text(), "ab");
+        assert_eq!(head.cursor(), 0);
+    }
+
+    #[test]
+    fn test_newline_eats_backslash_only_when_asked() {
+        // Contract 195: the plain-Enter fallback eats the `\` before the
+        // caret; Ctrl/Alt+Enter (eat_backslash=false) inserts the newline
+        // verbatim.
+        let mut fallback = LineEdit::from_text("ab\\");
+        fallback.newline(true);
+        assert_eq!(fallback.text(), "ab\n");
+        let mut literal = LineEdit::from_text("ab\\");
+        literal.newline(false);
+        assert_eq!(literal.text(), "ab\\\n");
+        // No backslash before the caret: eat is a plain insert.
+        let mut plain = LineEdit::from_text("ab");
+        plain.set_cursor(1);
+        plain.newline(true);
+        assert_eq!(plain.text(), "a\nb");
+        assert_eq!(plain.cursor(), 2);
+    }
+
+    #[test]
+    fn test_line_edit_caret_up_down_between_lines() {
+        // Contract 195: Up/Down move between hard lines, preserving the
+        // byte column clamped to the target line. At the first/last line
+        // they report false — the router's history fall-through cue.
+        let mut edit = LineEdit::from_text("ab\ncdef");
+        edit.set_cursor(5);
+        assert!(edit.caret_up());
+        assert_eq!(edit.cursor(), 2);
+        assert!(!edit.caret_up(), "already on the first line");
+        assert!(edit.caret_down());
+        // The column is preserved symmetrically: offset 5 held column 2 on
+        // line two, so line one maps to offset 2 and back to offset 5.
+        assert_eq!(edit.cursor(), 5);
+        assert!(!edit.caret_down(), "already on the last line");
+    }
+
+    #[test]
+    fn test_caret_up_clamps_to_char_boundary() {
+        // A preserved column can land mid-codepoint in a wider target
+        // line; the clamp steps back onto the boundary.
+        let mut edit = LineEdit::from_text("你\nabcd");
+        // Caret on line two, column 2 (mid-「你」of line one).
+        edit.set_cursor(4);
+        assert!(edit.caret_up());
+        assert_eq!(edit.cursor(), 0, "column clamped to line one start");
+    }
+
+    #[test]
+    fn test_caret_up_down_multibyte_lines() {
+        // CJK lines keep the caret on char boundaries through up/down.
+        let mut edit = LineEdit::from_text("你好\n世界");
+        edit.set_cursor("你好".len());
+        assert!(edit.caret_down());
+        let _ = &edit.text()[..edit.cursor()];
+        assert!(edit.caret_up());
+        assert_eq!(edit.cursor(), "你好".len());
     }
 }

@@ -11,6 +11,15 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 
+/// Resolves once the given cancel flag is set (contract 197): a polling
+/// wait — the flag is a plain `AtomicBool` set from foreign threads, and a
+/// 20ms poll is imperceptible next to the chunk/tool latencies it bounds.
+async fn wait_cancelled(flag: Arc<std::sync::atomic::AtomicBool>) {
+    while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 use crate::tools::ToolCallRequest;
 use shadow_execpolicy::Decision;
 use shadow_protocol::{Event, EventKind, TurnUsageReport};
@@ -603,6 +612,7 @@ impl AgentLoop {
         // face instead of being estimated a second time in the tail.
         let mut phase_covers_reply = false;
         let mut stream = Box::pin(stream);
+        let cancel_flag = self.cancel.flag();
         loop {
             if self.is_cancelled() {
                 return Err(LoopError::Cancelled);
@@ -612,7 +622,18 @@ impl AgentLoop {
             // an adapter-configured window (Anthropic's 60s) is never clamped
             // by a shorter core default. A hung stream surfaces as the
             // provider's idle error through `Some(Err(..))` below.
-            let next = stream.next().await;
+            //
+            // Contract 197: the wait races the cancel flag, so an interrupt
+            // during a silent stretch (long reasoning, a stalled network)
+            // aborts within the poll interval instead of waiting for the
+            // next chunk to make the checkpoint fire.
+            let next = tokio::select! {
+                biased;
+                () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                    return Err(LoopError::Cancelled);
+                }
+                next = stream.next() => next,
+            };
             match next {
                 Some(Ok(ProviderChunk::Text { text })) => {
                     self.emit_event(
@@ -820,6 +841,46 @@ impl AgentLoop {
     /// false "denied by approval" here both mislabels the audit trail and
     /// blames the operator for a command failure they approved (the field
     /// report behind contract 169's follow-up).
+    /// Backfills the interrupted round's calls (contract 197): every
+    /// announced call gets a failed ToolResult event and its paired
+    /// tool_result message — the provider wire never sees an
+    /// assistant_tool_calls message with missing results, and the session
+    /// log carries the interruption as the calls' outcome.
+    async fn backfill_interrupted_tools(
+        &mut self,
+        tool_calls: &[ToolCallRequest],
+        turn_id: &str,
+        events: &mut Vec<Event>,
+    ) {
+        for call in tool_calls {
+            self.emit_event(
+                events,
+                Event {
+                    seq: next_seq(events),
+                    ts: self.clock.now(),
+                    turn_id: turn_id.to_owned(),
+                    kind: EventKind::ToolResult {
+                        call_id: call.call_id.clone(),
+                        ok: false,
+                        tool_name: Some(call.tool_name.clone()),
+                        budget_kind: Some("inline".to_owned()),
+                        reference: shadow_protocol::ToolResultRef::Inline(
+                            "interrupted by user".to_owned(),
+                        ),
+                    },
+                    origin: None,
+                },
+            )
+            .await;
+            self.messages.push(ChatMessage::tool_result(
+                call.call_id.clone(),
+                "interrupted by user",
+            ));
+        }
+        self.messages.mark_sent();
+        self.publish_ctx_snapshot();
+    }
+
     pub(super) async fn backfill_ask_decision(
         &mut self,
         asked_calls: &std::collections::HashSet<(String, String)>,
@@ -1052,7 +1113,9 @@ impl AgentLoop {
             orchestrator.execute_asked(Arc::clone(&self.context), tool_calls.clone(), &asked_ids);
         tokio::pin!(tool_future);
         let mut live = live_receiver;
-        let outcomes;
+        let cancel_flag = self.cancel.flag();
+        let interrupted;
+        let outcomes: Option<Vec<crate::tools::ToolCallOutcome>>;
         loop {
             tokio::select! {
                 biased;
@@ -1070,6 +1133,16 @@ impl AgentLoop {
                         }
                     }
                 }
+                // Contract 197: the tool segment races the cancel flag. On
+                // interrupt the future is DROPPED — a bash child dies with
+                // it (kill_on_drop) — and every announced call is backfilled
+                // below so the assistant_tool_calls message keeps its paired
+                // tool_result messages (contract 044's no-orphan rule).
+                () = wait_cancelled(Arc::clone(&cancel_flag)) => {
+                    interrupted = true;
+                    outcomes = None;
+                    break;
+                }
                 outcome = &mut tool_future => {
                     // Drain any records that raced the completion before
                     // surfacing the outcomes: they are already on the bus
@@ -1080,12 +1153,21 @@ impl AgentLoop {
                             self.forward_live_event(events, event).await;
                         }
                     }
+                    interrupted = false;
                     outcomes = Some(outcome);
                     break;
                 }
             }
         }
-        let outcomes = outcomes.expect("the loop only exits through the tools arm");
+        let Some(outcomes) = outcomes else {
+            debug_assert!(
+                interrupted,
+                "the loop only exits None through the cancel arm"
+            );
+            self.backfill_interrupted_tools(&tool_calls, turn_id, events)
+                .await;
+            return Err(LoopError::Cancelled);
+        };
         // Lazy instruction channel triggers (contract 172): every successful
         // `read` of a file in a strict subdirectory of the cwd arms the next
         // turn's tail injection. Recorded here — after the outcome knows

@@ -1,0 +1,134 @@
+spec: task
+name: "TUI prompt 历史导航（项目最近 100 条）"
+inherits: project
+tags: [tui, cli, history, input, rollout]
+depends: [shadow-195-tui-input-multiline-editing, shadow-003-session-persistence]
+estimate: 1d
+---
+
+## 意图
+
+输入栏获得 CC 同级的 prompt 历史：`Up`/`Down`（经 195 产出的 `HistoryPrevious`/`HistoryNext`
+动作）翻阅本项目最近 100 条用户提交的**原始输入行**并回填编辑，草稿保留、翻到底能回来。
+现状 shadow 无任何历史导航——`Up/Down` 让位后这是箭头的主职责。存储为项目
+`.shadow/history.jsonl` 单源（用户定夺 D3）：会话 JSONL 的 `UserPrompt` 事件携带 skill 展开
+后文本而非原始行，反推不可行；CC 取证 `MAX_HISTORY_ITEMS = 100`、会话条目优先、草稿保存
+（useArrowKeyHistory.tsx / history.ts）。
+
+## 已定决策
+
+- 载体：项目 .shadow 目录下的 history.jsonl，一行一条记录（ts / display / session 三字段）；归属 shadow-rollout（.shadow 布局单源），新增 HistoryLog 读写面
+- 写时机：TUI 提交被受理且 trim 后非空时追加——skill / slash / `!` bang 命令按原文入史（展开发生在 submit_route 内部，挂点在其之前）
+- 截断：追加后条数超过 100 时修剪最旧（整文件重写 ≤100 行，临时文件 + rename 原子替换）
+- 读序：倒序读（newest-first），`session` 等于当前会话的条目 stable-partition 到最前
+  （组内仍 newest-first，CC 同构）；读取窗口即全文件（截断保证 ≤100 条）
+- 导航态：事件循环持有 `history_index`（0 = 草稿位）；`HistoryPrevious` 使索引 +1、
+  `HistoryNext` 使索引 -1，越界停在端点
+- 草稿保留：首按 `Up` 且当前输入 trim 后非空时保存草稿；`HistoryNext` 越过最新条目时
+  恢复草稿（草稿为空则恢复空输入）
+- 回填：条目整段替换输入缓冲，光标落在文本末尾（readline 惯例；CC 的 cursorToStart 差异
+  记为已知偏差，152 光标同步纪律不变）
+- 导航中编辑：回填后编辑文本不重置索引，继续 `Up`/`Down` 从当前索引移动；提交或手动
+  清空后索引复位为草稿位、草稿丢弃
+- 提交去重不做：连续相同提交照常入史（CC Up/Down 导航不去重，仅 ctrl+r 搜索去重）
+- 损坏行跳过：坏 JSON 行跳过不致命（CC 同语义）；文件缺失时导航为 no-op
+- 零 wire 变更：history.jsonl 不入会话 wire schema，`shadow-protocol` 与 contract 快照面不动
+<!-- lint-ack: decision-coverage — 负向约束：不入 wire 由既有 contract/audit 回归守卫，无可建的历史导航自身场景 -->
+
+## 边界
+
+### Allowed Changes
+- crates/shadow-rollout/src/**
+- crates/shadow-cli/src/interactive.rs
+- crates/shadow-cli/src/run.rs
+- specs/shadow-196-tui-prompt-history.spec.md
+
+### 禁止做
+- 不做 ctrl+r 历史搜索 UI（排除范围）
+- 不把 history.jsonl 写入会话 jsonl 目录或纳入 wire/audit 面
+- 不从会话 JSONL 的 UserPrompt 事件反推历史（展开文本非原始行）
+- 不引入数据库 / 向量检索依赖
+- 不改 `run` 模式与 rpc 模式的既有行为（历史为 TUI 交互面专属；run.rs 仅限共享路径辅助）
+
+## 排除范围
+
+- 粘贴内容引用与 paste store（CC 的 pastedContents 面）
+- bash mode 过滤（CC 的 modeFilter）
+- 跨项目共享历史文件（CC 全局文件 + project 字段；shadow 用 per-project 文件天然隔离）
+
+## 完成条件
+
+场景: 提交落盘历史条目
+  测试: test_submit_appends_history_entry
+  假设 项目 .shadow 目录可写
+  当 提交 prompt "修复登录页"
+  那么 history.jsonl 追加一行且 display 为 "修复登录页"、session 为当前会话 id
+
+场景: slash 命令原文入史
+  测试: test_slash_line_recorded_verbatim
+  当 提交 "/init 补测试"
+  那么 落盘 display 为 "/init 补测试"（skill 展开前的原文）
+
+场景: bang 命令原文入史
+  测试: test_bang_line_recorded_verbatim
+  当 提交 "!cargo test -p shadow-core"
+  那么 落盘 display 为该 bang 原文
+
+场景: 超过 100 条修剪最旧
+  测试: test_history_trimmed_to_100
+  假设 history.jsonl 已有 100 条
+  当 再提交一条
+  那么 文件恰为 100 条且最旧一条被移除、最新一条在尾部
+
+场景: Up 回填最近一条
+  测试: test_up_recalls_most_recent_prompt
+  假设 历史含条目且当前输入为空
+  当 按 Up（空输入在唯一硬行，产出 HistoryPrevious）
+  那么 输入缓冲回填为最近一条且光标在文本末尾
+
+场景: 首按 Up 保存非空草稿
+  测试: test_first_up_preserves_nonempty_draft
+  假设 当前输入为 "草稿内容"
+  当 按 Up
+  那么 草稿被保存且输入回填为最近历史条目
+
+场景: Down 越过最新条目恢复草稿
+  测试: test_down_returns_to_preserved_draft
+  假设 已从草稿翻入历史
+  当 连按 Down 到索引 0 以下
+  那么 输入恢复为保存的草稿
+
+场景: 空输入进入的历史无草稿位
+  测试: test_down_past_newest_restores_empty_input
+  假设 空输入起翻且未保存草稿
+  当 连按 Down 越过最新条目
+  那么 输入恢复为空且缓冲为空串
+
+场景: 当前会话条目优先
+  测试: test_current_session_entries_first
+  假设 历史含本会话条目 A 与更早的其他会话条目 B
+  当 首按 Up
+  那么 回填 A（本会话条目先于更早的他会话条目）
+
+场景: 损坏行跳过
+  测试: test_history_reader_skips_corrupt_line
+  假设 history.jsonl 中间夹一行非法 JSON
+  当 读取历史列表
+  那么 非法行被跳过、其余条目按序可用且读取不报错
+
+场景: 文件缺失导航 no-op
+  测试: test_history_missing_file_noop
+  假设 .shadow/history.jsonl 不存在
+  当 按 Up / Down
+  那么 输入缓冲不变且无 panic
+
+场景: 回填文本可编辑再提交
+  测试: test_recalled_prompt_edits_and_resubmits
+  假设 已回填一条历史
+  当 编辑其文本后按 Enter
+  那么 提交的是编辑后文本且新条目按原文落盘
+
+场景: 连续相同提交不去重
+  测试: test_consecutive_duplicate_submits_both_recorded
+  当 连续两次提交同一文本
+  那么 history.jsonl 出现两条该文本条目

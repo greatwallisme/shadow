@@ -10,6 +10,7 @@
 
 mod completion;
 pub mod editing;
+pub mod history;
 pub mod interactive;
 pub mod mcp_cmd;
 pub mod rpc;
