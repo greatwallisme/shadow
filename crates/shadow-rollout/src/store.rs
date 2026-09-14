@@ -886,30 +886,14 @@ impl SessionStore {
         stamp: FileStamp,
     ) -> Option<SessionSummary> {
         let raw = read_header_json(path).ok()?;
-        let header = serde_json::from_value::<SessionHeader>(raw.clone()).ok()?;
+        // The fork point is probed off the raw value BEFORE the header parse
+        // consumes it, so the walk pays no per-row clone (contract 194
+        // review fix).
         let fork_point = raw.get("fork_point").and_then(Value::as_u64);
-        let oversized = stamp.len > SESSION_SIZE_LIMIT;
-        let facts = if oversized {
-            None
-        } else {
-            match self.read_facts_fresh(session_id, stamp) {
-                Some(facts) => Some(facts),
-                None => match read_list_facts(path) {
-                    Ok(scanned) => {
-                        let file = facts_file_from_facts(&scanned, fork_point, stamp);
-                        self.write_facts(session_id, &file);
-                        Some(file)
-                    }
-                    // A corrupt stream degrades its row (the content was
-                    // never read past the failing line); every other error
-                    // (I/O) keeps the file hidden — the strict `load` face
-                    // owns the operator-facing error.
-                    Err(SessionError::Corrupt { .. }) => None,
-                    Err(_) => return None,
-                },
-            }
-        };
-        if oversized {
+        let header = serde_json::from_value::<SessionHeader>(raw).ok()?;
+        // An oversized file degrades on its stamp alone: the facts faces are
+        // never consulted and the stream is never read.
+        if stamp.len > SESSION_SIZE_LIMIT {
             return Some(Self::degraded_summary(
                 session_id,
                 &header,
@@ -917,6 +901,18 @@ impl SessionStore {
                 SessionDegraded::Oversized,
             ));
         }
+        let facts = match self.read_facts_fresh(session_id, stamp) {
+            Some(facts) => Some(facts),
+            None => match self.scan_facts_writeback(session_id, path, fork_point) {
+                Ok(file) => Some(file),
+                // A corrupt stream degrades its row (the content was
+                // never read past the failing line); every other error
+                // (I/O) keeps the file hidden — the strict `load` face
+                // owns the operator-facing error.
+                Err(SessionError::Corrupt { .. }) => None,
+                Err(_) => return None,
+            },
+        };
         let Some(facts) = facts else {
             return Some(Self::degraded_summary(
                 session_id,
@@ -1082,12 +1078,8 @@ impl SessionStore {
         {
             return Ok(facts);
         }
-        let scanned = read_list_facts(path)?;
-        let stamp = Self::file_stamp(path).unwrap_or_default();
         let fork_point = self.fork_point(session_id).ok().flatten();
-        let file = facts_file_from_facts(&scanned, fork_point, stamp);
-        self.write_facts(session_id, &file);
-        Ok(file)
+        self.scan_facts_writeback(session_id, path, fork_point)
     }
 
     /// The sidecar facts path for one session id (contract 194). The
@@ -1101,11 +1093,38 @@ impl SessionStore {
 
     /// Reads the sidecar facts when present AND stamped to the jsonl's
     /// current size + mtime (contract 194): a hit is authoritative for the
-    /// list face. A missing, corrupt, unstamped or stale file reads as
-    /// `None` — the caller falls back to the full scan (and its writeback).
+    /// list face. A missing, corrupt, unstamped, stale or oversized-jilting
+    /// file reads as `None` — the caller falls back to the full scan (and
+    /// its writeback).
     fn read_facts_fresh(&self, session_id: &str, stamp: FileStamp) -> Option<FactsFile> {
+        // The size gate rides the cache lookup too (contract 194 review
+        // fix): the append that crosses the limit stamps the cache at the
+        // oversized length, so a stamp match alone would hand the strict
+        // faces an `Ok` where the strict vocabulary demands TooLarge.
+        if stamp.len > SESSION_SIZE_LIMIT {
+            return None;
+        }
         let facts = self.load_facts_any(session_id)?;
         (facts.stamp == stamp.to_facts()).then_some(facts)
+    }
+
+    /// The ONE full-scan rebuild behind every facts face (contract 194
+    /// review fix): scans the jsonl and writes the result back, stamping it
+    /// with a stat taken AFTER the scan — a concurrent append during the
+    /// scan must never leave the writeback born stale (a stale-born stamp
+    /// would miss on its very next read and pay another full scan). The
+    /// error vocabulary (`TooLarge` / `Corrupt` / I/O) stays the callers'.
+    fn scan_facts_writeback(
+        &self,
+        session_id: &str,
+        path: &Path,
+        fork_point: Option<u64>,
+    ) -> Result<FactsFile, SessionError> {
+        let scanned = read_list_facts(path)?;
+        let stamp = Self::file_stamp(path).unwrap_or_default();
+        let file = facts_file_from_facts(&scanned, fork_point, stamp);
+        self.write_facts(session_id, &file);
+        Ok(file)
     }
 
     /// Reads the sidecar facts regardless of stamp (contract 194): the
@@ -1177,11 +1196,15 @@ impl SessionStore {
                 facts
             }
             _ => {
-                let Ok(scanned) = read_list_facts(path) else {
-                    return;
-                };
                 let inherited = self.fork_point(session_id).ok().flatten();
-                facts_file_from_facts(&scanned, inherited, stamp)
+                match self.scan_facts_writeback(session_id, path, inherited) {
+                    Ok(file) => file,
+                    // A failed rebuild leaves the previous facts (or none):
+                    // the next read falls back to a scan again — the append
+                    // itself already landed and the cache must never make
+                    // it look failed.
+                    Err(_) => return,
+                }
             }
         };
         self.write_facts(session_id, &facts);
@@ -1445,9 +1468,11 @@ fn facts_title_from_file(title: FactsTitle) -> SessionTitle {
 ///
 /// The same read-side discipline as `read_session`: the size gate first, a
 /// torn trailing line (no closing newline, invalid JSON) is trimmed, and a
-/// mid-file invalid line is a genuine [`SessionError::Corrupt`] — the list
-/// face hides a corrupt FILE (the picker skips it) but never silently
-/// skips corrupt LINES inside a file it otherwise trusts.
+/// mid-file invalid line is a genuine [`SessionError::Corrupt`]. Since
+/// contract 194 the list face no longer hides a corrupt FILE — it lists it
+/// as a degraded row — but the scan still refuses to derive facts past the
+/// failing line, and mapping the error to the degraded row is the
+/// caller's.
 ///
 /// # Errors
 ///
@@ -4286,6 +4311,18 @@ mod tests {
             store.facts_path(&id).expect("facts path").exists(),
             "the facts file is written back (the lazy migration)"
         );
+        let stamp = SessionStore::file_stamp(&store.sessions_dir().join(format!("{id}.jsonl")))
+            .expect("jsonl stamp");
+        let rebuilt: FactsFile = serde_json::from_str(
+            &std::fs::read_to_string(store.facts_path(&id).expect("facts path"))
+                .expect("facts readable"),
+        )
+        .expect("facts parse");
+        assert_eq!(
+            rebuilt.stamp,
+            stamp.to_facts(),
+            "the writeback stamp is the POST-scan stat, not the walk-time one"
+        );
     }
 
     #[test]
@@ -4389,6 +4426,40 @@ mod tests {
         assert!(
             store.session_event_count(&id).is_err(),
             "the strict count face still rejects the oversized file"
+        );
+    }
+
+    #[test]
+    fn test_oversized_file_strict_faces_refuse_even_when_cache_stamped() {
+        // Contract 194 review fix: the append that CROSSES the limit leaves
+        // the cache stamped at the oversized length — the strict faces must
+        // still answer TooLarge, never an `Ok` read off that cache (the
+        // size gate rides the cache lookup, not just the scan fallback).
+        let (root, _guard) = temp_root();
+        let store = SessionStore::new(&root);
+        let id = store.create("m").expect("creates");
+        store
+            .append(&id, &prompt_event(1, "grew past the gate"))
+            .expect("prompt appends");
+        let path = store.sessions_dir().join(format!("{id}.jsonl"));
+        let mut file = OpenOptions::new().write(true).open(&path).expect("opens");
+        file.seek(std::io::SeekFrom::Start(SESSION_SIZE_LIMIT + 1))
+            .expect("seeks");
+        file.write_all(b"x").expect("writes the tail byte");
+        // Stamp the cache to the NOW-oversized jsonl: exactly the state the
+        // crossing append leaves behind.
+        write_marker_facts(&store, &id, 99);
+        assert!(
+            store.session_event_count(&id).is_err(),
+            "the strict count face refuses the stamped-oversized file"
+        );
+        assert!(
+            store.session_last_seq(&id).is_err(),
+            "the strict last-seq face refuses the stamped-oversized file"
+        );
+        assert!(
+            matches!(store.session_title(&id), Ok(None)),
+            "the title face is a display face: oversized reads untitled, not an error"
         );
     }
 

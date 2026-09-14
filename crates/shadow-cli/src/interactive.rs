@@ -1103,6 +1103,11 @@ pub(crate) fn continue_target(summaries: &[shadow_rollout::SessionSummary]) -> O
         .map(|summary| summary.session_id.clone())
 }
 
+/// The size gate in whole MB (contract 194): the unit both degraded-row
+/// annotations and the refusal notice quote — one expression, never a
+/// re-derived divisor per face.
+const SESSION_SIZE_LIMIT_MB: u64 = shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024);
+
 /// The degraded-Enter gate (contract 194): the notice refusing the
 /// selected row's resume, when it refuses — a degraded row's content is
 /// never read, so no resume action can open it. `None` means the
@@ -1119,11 +1124,12 @@ fn picker_refusal_notice(
         .and_then(|summary| summary.degraded)?;
     let id8: String = id.chars().take(8).collect();
     let detail = match reason {
-        shadow_rollout::SessionDegraded::Oversized => format!(
-            "exceeds the {} MB size limit",
-            shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024),
-        ),
-        shadow_rollout::SessionDegraded::Corrupt => "has a corrupt event line".to_owned(),
+        shadow_rollout::SessionDegraded::Oversized => {
+            format!("exceeds the {SESSION_SIZE_LIMIT_MB} MB size limit")
+        }
+        shadow_rollout::SessionDegraded::Corrupt => {
+            format!("has a {} event line", reason.reason())
+        }
     };
     Some(format!("cannot resume {id8}: the session file {detail}"))
 }
@@ -1195,7 +1201,9 @@ pub(crate) fn relative_time(now: std::time::SystemTime, then: std::time::SystemT
 /// Builds one picker row from a session summary (contract 192): the title
 /// line is resolved title, else first-prompt fallback, else `(untitled)`;
 /// the metadata line is `time · N msg · model · id8` with the fork marker
-/// `↳parent8` appended for tree children.
+/// `↳parent8` appended for tree children. A degraded row (contract 194)
+/// swaps the resumability facts for the reason annotation:
+/// `time · <reason note> · id8`.
 #[must_use]
 pub(crate) fn resume_picker_row(
     summary: &shadow_rollout::SessionSummary,
@@ -1214,11 +1222,13 @@ pub(crate) fn resume_picker_row(
         // does not carry.
         let note = match reason {
             shadow_rollout::SessionDegraded::Oversized => format!(
-                "oversized ({} MB > {} MB limit)",
+                "{} ({} MB > {SESSION_SIZE_LIMIT_MB} MB limit)",
+                reason.reason(),
                 summary.size.div_ceil(1024 * 1024),
-                shadow_rollout::store::SESSION_SIZE_LIMIT / (1024 * 1024),
             ),
-            shadow_rollout::SessionDegraded::Corrupt => "corrupt event line".to_owned(),
+            shadow_rollout::SessionDegraded::Corrupt => {
+                format!("{} event line", reason.reason())
+            }
         };
         format!("{} · {note} · {id8}", relative_time(now, summary.modified))
     } else {
@@ -14456,6 +14466,43 @@ mod tests {
             super::continue_target(&summaries).as_deref(),
             Some(older.as_str()),
             "continue skips the degraded newest for the newest resumable"
+        );
+    }
+
+    #[test]
+    fn test_continue_target_skips_corrupt_row() {
+        let (store, _dir) = temp_store();
+        let older = store.create("m").expect("creates");
+        store
+            .append_batch(&older, &[prompt_event("older"), completion_event()])
+            .expect("appends");
+        let newest = store.create("m").expect("creates");
+        store
+            .append_batch(&newest, &[prompt_event("newest"), completion_event()])
+            .expect("appends");
+        // Splice an unparseable line into the NEWEST session's stream (a
+        // mid-file corruption, not a torn tail): the row degrades and
+        // `--continue` must fall through to the newest RESUMABLE session
+        // (contract 194 review fix — the headless face rides the same
+        // single-source target the TUI does).
+        let path = store.sessions_dir().join(format!("{newest}.jsonl"));
+        let content = std::fs::read_to_string(&path).expect("reads");
+        let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+        lines.insert(2, "not an event line".to_owned());
+        std::fs::write(&path, lines.join("\n") + "\n").expect("writes the corrupted file");
+        let summaries = store.session_summaries();
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|summary| summary.session_id == newest)
+                .and_then(|summary| summary.degraded),
+            Some(shadow_rollout::SessionDegraded::Corrupt),
+            "the newest session lists degraded"
+        );
+        assert_eq!(
+            super::continue_target(&summaries).as_deref(),
+            Some(older.as_str()),
+            "continue skips the corrupt newest for the newest resumable"
         );
     }
 

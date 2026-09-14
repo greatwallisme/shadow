@@ -2691,12 +2691,16 @@ pub async fn run(
     // picker, so an empty store is a classified startup error.
     let resume = match &selection {
         crate::ResumeSelection::Continue => {
+            // The degraded-row skip rides the SAME single-source face the
+            // interactive picker resolves through (contract 194 review fix
+            // — a degraded newest session must not own `--continue` here
+            // any more than it does in the TUI).
             let summaries = store.session_summaries();
-            let Some(latest) = summaries.first() else {
+            let Some(latest) = crate::interactive::continue_target(&summaries) else {
                 err_out("shadow: --continue found no resumable session in this project");
                 return ExitCode::from(2);
             };
-            Some(latest.session_id.clone())
+            Some(latest)
         }
         other => other.session_id().map(str::to_owned),
     };
