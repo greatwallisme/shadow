@@ -1,0 +1,28 @@
+//! LSP client (contract 202).
+//!
+//! Speaks the Language Server Protocol to servers such as rust-analyzer or
+//! gopls over stdio with `Content-Length` header framing (deliberately NOT
+//! shadow-mcp's newline framing — the protocols frame differently).
+//!
+//! Layers: [`frame`] (codec) → [`connection`] (read loop, id routing, death
+//! detection) → [`client`] (handshake, 9-operation surface, document sync).
+//! Errors classify Transport / Protocol / Handshake ([`LspError`]) and map to
+//! session error events.
+
+pub mod client;
+pub mod connection;
+pub mod error;
+pub mod frame;
+pub mod protocol;
+
+pub use client::{
+    ClientState, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
+    LspClient, LspClientConfig, MAX_CONTENT_MODIFIED_RETRIES,
+};
+pub use connection::{Connection, ConnectionState, NotificationHandler, ServerRequestHandler};
+pub use error::{LspError, LspErrorKind};
+pub use frame::{FrameDecoder, FrameError, MAX_FRAME_BYTES, encode_frame};
+pub use protocol::{
+    CallHierarchyItem, Diagnostic, DocumentSymbol, HoverResult, IncomingCall, Location,
+    OutgoingCall, Position, PublishDiagnostics, Range, Severity, WorkspaceSymbol,
+};

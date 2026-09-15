@@ -1,0 +1,544 @@
+//! LSP client (contract 202): the `initialize` handshake with the precise
+//! capability set, the 9-operation protocol surface, document
+//! synchronization with version management, `-32801` retry with exponential
+//! backoff, per-request timeouts and the publishDiagnostics subscription
+//! with stale-version dropping.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::connection::{Connection, ConnectionState};
+use crate::error::LspError;
+use crate::protocol::{
+    self, CONTENT_MODIFIED_CODE, CallHierarchyItem, DocumentSymbol, HoverResult, IncomingCall,
+    Location, METHOD_DEFINITION, METHOD_DOCUMENT_SYMBOL, METHOD_HOVER, METHOD_IMPLEMENTATION,
+    METHOD_INCOMING_CALLS, METHOD_INITIALIZE, METHOD_OUTGOING_CALLS, METHOD_PREPARE_CALL_HIERARCHY,
+    METHOD_REFERENCES, METHOD_WORKSPACE_SYMBOL, NOTIFICATION_DID_CHANGE, NOTIFICATION_DID_CLOSE,
+    NOTIFICATION_DID_OPEN, NOTIFICATION_DID_SAVE, NOTIFICATION_INITIALIZED,
+    NOTIFICATION_PUBLISH_DIAGNOSTICS, OutgoingCall, Position, PublishDiagnostics, WorkspaceSymbol,
+};
+
+/// The default per-request timeout (contract 202 已定决策: 30s, the
+/// shadow-mcp per-request precedent).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The default handshake deadline (contract 203 `startup_timeout_secs` 默认 30).
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The default graceful-stop deadline (contract 203 `shutdown_timeout_secs` 默认 10).
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default first retry delay for `-32801` (contract 202: 500ms 起指数退避).
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// The maximum number of `-32801` retries after the initial attempt
+/// (contract 202: 最多重试 3 次 → 第 4 次响应后以 Protocol 收束).
+pub const MAX_CONTENT_MODIFIED_RETRIES: u32 = 3;
+
+/// Configuration for one LSP server connection.
+#[derive(Debug, Clone)]
+pub struct LspClientConfig {
+    /// Server name used in errors and state faces.
+    pub name: String,
+    /// Server argv (program + args).
+    pub command: Vec<String>,
+    /// Extra child-process environment variables (inherited env kept,
+    /// configured names override).
+    pub env: Vec<(String, String)>,
+    /// The workspace root URI; `None` derives `file://<cwd>` (contract 202
+    /// 握手场景: rootUri cwd 推导).
+    pub root_uri: Option<String>,
+    /// Passthrough `initializationOptions` for the handshake.
+    pub initialization_options: Option<Value>,
+    /// Server settings (declares `workspace.configuration`; the 203 layer
+    /// pushes them after start and answers `workspace/configuration`).
+    pub settings: Option<Value>,
+    /// Handshake deadline.
+    pub startup_timeout: Duration,
+    /// Per-request timeout.
+    pub request_timeout: Duration,
+    /// Graceful-stop deadline.
+    pub shutdown_timeout: Duration,
+    /// First `-32801` retry delay (doubled each retry); tests shrink it.
+    pub retry_base_delay: Duration,
+}
+
+impl LspClientConfig {
+    /// A config with all contract defaults for `name` + `command`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, command: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            command,
+            env: Vec::new(),
+            root_uri: None,
+            initialization_options: None,
+            settings: None,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+        }
+    }
+}
+
+/// The client lifecycle state exposed to the manager layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientState {
+    /// The connection is live.
+    Active,
+    /// The connection died (crash判据: exit 非零或 stdio EOF) or the client
+    /// was stopped.
+    Error,
+}
+
+/// The shared diagnostics-callback slot (connection handler → registered callback).
+type DiagnosticsSlot = Arc<Mutex<Option<Box<dyn Fn(PublishDiagnostics) + Send>>>>;
+
+/// A connected, handshaken LSP client.
+pub struct LspClient {
+    conn: Connection,
+    name: String,
+    request_timeout: Duration,
+    shutdown_timeout: Duration,
+    retry_base_delay: Duration,
+    /// Open documents: URI → current version (didOpen = 1, each didChange +1).
+    documents: Arc<Mutex<HashMap<String, u64>>>,
+    diagnostics_callback: DiagnosticsSlot,
+    stale_dropped: Arc<AtomicU64>,
+    /// The server's `initialize` result (server capabilities + serverInfo),
+    /// kept for capability inspection by the manager layer.
+    initialize_result: Mutex<Option<Value>>,
+}
+
+impl std::fmt::Debug for LspClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LspClient")
+            .field("name", &self.name)
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Locks a std mutex, recovering from poisoning (codebase-wide discipline).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl LspClient {
+    /// Spawns the server and runs the handshake bounded by
+    /// `config.startup_timeout` (contract 202 握手超时场景): on exhaustion the
+    /// error classifies Handshake and the child is reaped before returning.
+    ///
+    /// # Errors
+    ///
+    /// Transport on spawn failure, Handshake on a failed/timed-out
+    /// `initialize`.
+    pub async fn connect(config: &LspClientConfig) -> Result<Self, LspError> {
+        let conn = Connection::spawn(&config.name, &config.command, &config.env)?;
+        let client = Self::over_connection(conn, config);
+        if let Err(error) = client.initialize(config).await {
+            client.conn.kill_and_reap().await;
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    /// Wraps an existing connection (the in-memory test seam and the 203
+    /// manager's spawn isolation): no handshake is performed — call
+    /// [`LspClient::initialize`] next.
+    #[must_use]
+    pub fn over_connection(conn: Connection, config: &LspClientConfig) -> Self {
+        let documents = Arc::new(Mutex::new(HashMap::new()));
+        let stale_dropped = Arc::new(AtomicU64::new(0));
+        let diagnostics_callback: DiagnosticsSlot = Arc::new(Mutex::new(None));
+        // The connection-level notification face filters the single
+        // subscription (publishDiagnostics), applies the stale-version drop
+        // rule and forwards to the registered callback.
+        let handler_documents = Arc::clone(&documents);
+        let handler_stale = Arc::clone(&stale_dropped);
+        let handler_callback = Arc::clone(&diagnostics_callback);
+        conn.set_notification_handler(Arc::new(move |method, params| {
+            if method != NOTIFICATION_PUBLISH_DIAGNOSTICS {
+                return;
+            }
+            let Some(notification) = PublishDiagnostics::from_params(params) else {
+                return;
+            };
+            if let Some(version) = notification.version {
+                let current = lock(&handler_documents).get(&notification.uri).copied();
+                if let Some(current) = current
+                    && version < current
+                {
+                    handler_stale.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+            }
+            let callback = lock(&handler_callback);
+            if let Some(callback) = callback.as_ref() {
+                callback(notification);
+            }
+        }));
+        Self {
+            conn,
+            name: config.name.clone(),
+            request_timeout: config.request_timeout,
+            shutdown_timeout: config.shutdown_timeout,
+            retry_base_delay: config.retry_base_delay,
+            documents,
+            diagnostics_callback,
+            stale_dropped,
+            initialize_result: Mutex::new(None),
+        }
+    }
+
+    /// The `initialize` request + `initialized` notification handshake,
+    /// bounded by `config.startup_timeout`; any failure maps to Handshake
+    /// (contract 202 握手场景).
+    ///
+    /// # Errors
+    ///
+    /// Handshake-classified error (timeout included).
+    pub async fn initialize(&self, config: &LspClientConfig) -> Result<(), LspError> {
+        let root_uri = config.root_uri.clone().unwrap_or_else(default_root_uri);
+        let params = protocol::initialize_params(
+            &root_uri,
+            config.initialization_options.as_ref(),
+            config.settings.is_some(),
+        );
+        let handshake = async {
+            let result = self
+                .conn
+                .request(METHOD_INITIALIZE, params, Some(config.startup_timeout))
+                .await?;
+            self.conn
+                .notify(
+                    NOTIFICATION_INITIALIZED,
+                    Value::Object(serde_json::Map::new()),
+                )
+                .await?;
+            Ok::<Value, LspError>(result)
+        };
+        handshake
+            .await
+            .map(|result| {
+                *lock(&self.initialize_result) = Some(result);
+            })
+            .map_err(|error| LspError::Handshake {
+                server: self.name.clone(),
+                message: match error {
+                    LspError::Transport { message, .. } | LspError::Handshake { message, .. } => {
+                        message
+                    }
+                    LspError::Protocol { code, message, .. } => {
+                        format!("initialize rejected (code {code}): {message}")
+                    }
+                },
+            })
+    }
+
+    /// The server's `initialize` result (`None` before the handshake).
+    #[must_use]
+    pub fn server_initialize_result(&self) -> Option<Value> {
+        lock(&self.initialize_result).clone()
+    }
+
+    /// The client lifecycle state (contract 202 崩溃场景).
+    #[must_use]
+    pub fn state(&self) -> ClientState {
+        match self.conn.state() {
+            ConnectionState::Active => ClientState::Active,
+            ConnectionState::ShuttingDown | ConnectionState::Dead => ClientState::Error,
+        }
+    }
+
+    /// Why the connection died (`None` while alive).
+    #[must_use]
+    pub fn dead_reason(&self) -> Option<String> {
+        self.conn.dead_reason()
+    }
+
+    /// The spawned child's process id (`None` for in-memory connections).
+    #[must_use]
+    pub fn child_id(&self) -> Option<u32> {
+        self.conn.child_id()
+    }
+
+    /// Whether the spawned child was reaped.
+    #[must_use]
+    pub fn child_exited(&self) -> bool {
+        self.conn.child_exited()
+    }
+
+    /// Registers the crash callback, fired exactly once on unexpected death.
+    pub fn on_crash(&self, callback: Box<dyn FnOnce(&str) + Send>) {
+        self.conn.set_crash_callback(callback);
+    }
+
+    /// Registers the diagnostics callback (the 204 layer's entry point).
+    pub fn on_diagnostics(&self, callback: Box<dyn Fn(PublishDiagnostics) + Send>) {
+        *lock(&self.diagnostics_callback) = Some(callback);
+    }
+
+    /// The stale-version diagnostics drop counter (contract 202 陈旧场景).
+    #[must_use]
+    pub fn stale_dropped_count(&self) -> u64 {
+        self.stale_dropped.load(Ordering::SeqCst)
+    }
+
+    /// The current version of an open document (`None` when not open).
+    #[must_use]
+    pub fn document_version(&self, uri: &str) -> Option<u64> {
+        lock(&self.documents).get(uri).copied()
+    }
+
+    /// Graceful stop: `shutdown` → `exit` → connection release → child kill
+    /// (contract 202 顺序场景).
+    pub async fn stop(&self) {
+        self.conn.stop(self.shutdown_timeout).await;
+    }
+
+    /// Abrupt teardown (handshake-failure cleanup path).
+    pub async fn kill_and_reap(&self) {
+        self.conn.kill_and_reap().await;
+    }
+
+    // ---- Document synchronization (contract 202 文档同步决策) ----
+
+    /// `textDocument/didOpen`: registers version 1 and sends the full text.
+    ///
+    /// # Errors
+    ///
+    /// Transport on a dead connection or write failure.
+    pub async fn did_open(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+    ) -> Result<u64, LspError> {
+        let version = {
+            let mut documents = lock(&self.documents);
+            let version = documents.get(uri).map_or(1, |current| current + 1);
+            documents.insert(uri.to_owned(), version);
+            version
+        };
+        let params = serde_json::json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": language_id,
+                "version": version,
+                "text": text,
+            }
+        });
+        self.conn.notify(NOTIFICATION_DID_OPEN, params).await?;
+        Ok(version)
+    }
+
+    /// `textDocument/didChange`: bumps the version and sends the FULL text
+    /// (`contentChanges` 单元素全量, contract 202).
+    ///
+    /// # Errors
+    ///
+    /// Protocol when the document was never opened; transport on write failure.
+    pub async fn did_change(&self, uri: &str, text: &str) -> Result<u64, LspError> {
+        let version = {
+            let mut documents = lock(&self.documents);
+            let Some(current) = documents.get_mut(uri) else {
+                return Err(LspError::Protocol {
+                    server: self.name.clone(),
+                    code: 0,
+                    message: format!("didChange for a document that was never opened: {uri}"),
+                });
+            };
+            *current += 1;
+            *current
+        };
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [{ "text": text }],
+        });
+        self.conn.notify(NOTIFICATION_DID_CHANGE, params).await?;
+        Ok(version)
+    }
+
+    /// `textDocument/didSave`.
+    ///
+    /// # Errors
+    ///
+    /// Transport on a dead connection or write failure.
+    pub async fn did_save(&self, uri: &str) -> Result<(), LspError> {
+        let params = serde_json::json!({ "textDocument": { "uri": uri } });
+        self.conn.notify(NOTIFICATION_DID_SAVE, params).await
+    }
+
+    /// `textDocument/didClose`: drops the version record.
+    ///
+    /// # Errors
+    ///
+    /// Transport on a dead connection or write failure.
+    pub async fn did_close(&self, uri: &str) -> Result<(), LspError> {
+        lock(&self.documents).remove(uri);
+        let params = serde_json::json!({ "textDocument": { "uri": uri } });
+        self.conn.notify(NOTIFICATION_DID_CLOSE, params).await
+    }
+
+    // ---- The 9-operation protocol surface (contract 202 映射决策) ----
+
+    /// `textDocument/hover` at a 1-based position.
+    pub async fn hover(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Option<HoverResult>, LspError> {
+        let params = protocol::text_document_position_params(uri, position);
+        let value = self.request(METHOD_HOVER, params).await?;
+        Ok(protocol::parse_hover(&value))
+    }
+
+    /// `textDocument/definition` at a 1-based position.
+    pub async fn definition(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<Location>, LspError> {
+        let params = protocol::text_document_position_params(uri, position);
+        let value = self.request(METHOD_DEFINITION, params).await?;
+        Ok(protocol::parse_locations(&value))
+    }
+
+    /// `textDocument/references` (`includeDeclaration: true`).
+    pub async fn references(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<Location>, LspError> {
+        let params = protocol::references_params(uri, position);
+        let value = self.request(METHOD_REFERENCES, params).await?;
+        Ok(protocol::parse_locations(&value))
+    }
+
+    /// `textDocument/documentSymbol` for one document.
+    pub async fn document_symbols(&self, uri: &str) -> Result<Vec<DocumentSymbol>, LspError> {
+        let params = serde_json::json!({ "textDocument": { "uri": uri } });
+        let value = self.request(METHOD_DOCUMENT_SYMBOL, params).await?;
+        Ok(protocol::parse_document_symbols(&value))
+    }
+
+    /// `workspace/symbol` with a query string.
+    pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<WorkspaceSymbol>, LspError> {
+        let params = serde_json::json!({ "query": query });
+        let value = self.request(METHOD_WORKSPACE_SYMBOL, params).await?;
+        Ok(protocol::parse_workspace_symbols(&value))
+    }
+
+    /// `textDocument/implementation` at a 1-based position.
+    pub async fn implementation(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<Location>, LspError> {
+        let params = protocol::text_document_position_params(uri, position);
+        let value = self.request(METHOD_IMPLEMENTATION, params).await?;
+        Ok(protocol::parse_locations(&value))
+    }
+
+    /// `textDocument/prepareCallHierarchy` at a 1-based position.
+    pub async fn prepare_call_hierarchy(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<CallHierarchyItem>, LspError> {
+        let params = protocol::text_document_position_params(uri, position);
+        let value = self.request(METHOD_PREPARE_CALL_HIERARCHY, params).await?;
+        Ok(protocol::parse_call_hierarchy_items(&value))
+    }
+
+    /// The two-phase incoming-calls operation: `prepareCallHierarchy`, take
+    /// the FIRST item (contract 202 明示的 CC 同款局限), then
+    /// `callHierarchy/incomingCalls` with the item echoed verbatim.
+    pub async fn incoming_calls(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<IncomingCall>, LspError> {
+        let item = self
+            .prepare_call_hierarchy(uri, position)
+            .await?
+            .into_iter()
+            .next();
+        let Some(item) = item else {
+            return Ok(Vec::new());
+        };
+        let params = protocol::call_hierarchy_calls_params(&item);
+        let value = self.request(METHOD_INCOMING_CALLS, params).await?;
+        Ok(protocol::parse_incoming_calls(&value))
+    }
+
+    /// The two-phase outgoing-calls operation (first item only, same
+    /// documented limitation as [`LspClient::incoming_calls`]).
+    pub async fn outgoing_calls(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Result<Vec<OutgoingCall>, LspError> {
+        let item = self
+            .prepare_call_hierarchy(uri, position)
+            .await?
+            .into_iter()
+            .next();
+        let Some(item) = item else {
+            return Ok(Vec::new());
+        };
+        let params = protocol::call_hierarchy_calls_params(&item);
+        let value = self.request(METHOD_OUTGOING_CALLS, params).await?;
+        Ok(protocol::parse_outgoing_calls(&value))
+    }
+
+    /// The request face with the contract retry discipline: `-32801`
+    /// (ContentModified) retries at most [`MAX_CONTENT_MODIFIED_RETRIES`]
+    /// times with exponential backoff from `retry_base_delay`; every other
+    /// error code is terminal immediately. The per-request timeout lives in
+    /// the connection layer (a timed-out request never disturbs the read
+    /// loop).
+    async fn request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        let mut attempt = 0_u32;
+        loop {
+            attempt += 1;
+            match self
+                .conn
+                .request(method, params.clone(), Some(self.request_timeout))
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(LspError::Protocol { code, message, .. })
+                    if code == CONTENT_MODIFIED_CODE && attempt <= MAX_CONTENT_MODIFIED_RETRIES =>
+                {
+                    let _ = message;
+                    let backoff = self.retry_base_delay.saturating_mul(1 << (attempt - 1));
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Derives the default `rootUri` from the process cwd (contract 202 握手场景).
+/// Windows drive paths are normalized to forward slashes with the extra
+/// leading slash the file URI scheme expects; percent-encoding of exotic
+/// characters is out of scope (workspace paths with spaces still parse in
+/// every server exercised against this face).
+#[must_use]
+fn default_root_uri() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let text = cwd.to_string_lossy().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
+}

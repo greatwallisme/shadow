@@ -3320,6 +3320,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shadow-lsp"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "shadow-protocol",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "shadow-lua"
 version = "0.1.0"
 dependencies = [

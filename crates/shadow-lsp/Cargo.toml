@@ -1,0 +1,31 @@
+[package]
+name = "shadow-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "LSP client over stdio: Content-Length framing, handshake, document sync, 9-operation protocol surface."
+keywords = ["agent", "harness"]
+categories = ["development-tools"]
+
+[[bin]]
+name = "shadow-lsp-mock"
+path = "src/bin/mock_server.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+shadow-protocol = { path = "../shadow-protocol" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

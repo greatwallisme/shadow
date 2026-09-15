@@ -1,0 +1,946 @@
+//! Integration tests: the shadow-lsp client over the JSON-scripted mock
+//! server binary and in-memory duplex pipes (contract 202).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use shadow_lsp::{
+    ClientState, Connection, FrameDecoder, LspClient, LspClientConfig, LspError, Position,
+    PublishDiagnostics, encode_frame,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// The mock server binary path (cargo builds it for this test target).
+fn mock_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_shadow-lsp-mock")
+}
+
+/// Writes a mock script into `dir` and returns its path.
+fn write_script(dir: &tempfile::TempDir, script: &Value) -> std::path::PathBuf {
+    let path = dir.path().join("script.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(script).expect("script serializes"),
+    )
+    .expect("script writes");
+    path
+}
+
+/// Builds a client config driving the mock binary with `script`; the method
+/// log path is appended to the script and returned alongside.
+fn mock_config(dir: &tempfile::TempDir, script: Value) -> (LspClientConfig, std::path::PathBuf) {
+    let log = dir.path().join("methods.log");
+    let mut script = script;
+    script["log"] = json!(log);
+    let script_path = write_script(dir, &script);
+    let mut config = LspClientConfig::new(
+        "mock",
+        vec![
+            mock_bin().to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        ],
+    );
+    config.startup_timeout = Duration::from_secs(5);
+    config.request_timeout = Duration::from_secs(5);
+    config.shutdown_timeout = Duration::from_secs(2);
+    config.retry_base_delay = Duration::from_millis(1);
+    (config, log)
+}
+
+/// Reads the mock's method log (one method per line).
+fn read_log(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .expect("log readable")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Polls `condition` every 10ms for up to 2s.
+async fn wait_for(condition: impl Fn() -> bool) -> bool {
+    for _ in 0..200 {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// The server end of an in-memory pipe pair (the test plays the server).
+/// The decoder persists across reads so coalesced frames are never lost.
+struct ServerEnd {
+    reader: DuplexStream,
+    writer: DuplexStream,
+    decoder: FrameDecoder,
+}
+
+impl ServerEnd {
+    /// Reads one inbound frame body as JSON.
+    async fn read_message(&mut self) -> Value {
+        if let Ok(Some(body)) = self.decoder.next_frame() {
+            return serde_json::from_slice(&body).expect("client frame is json");
+        }
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = self.reader.read(&mut chunk).await.expect("pipe readable");
+            assert!(read > 0, "client closed the stream unexpectedly");
+            self.decoder.feed(&chunk[..read]);
+            if let Ok(Some(body)) = self.decoder.next_frame() {
+                return serde_json::from_slice(&body).expect("client frame is json");
+            }
+        }
+    }
+
+    /// Writes one outbound frame.
+    async fn write_message(&mut self, value: Value) {
+        let body = serde_json::to_vec(&value).expect("serializes");
+        self.writer
+            .write_all(&encode_frame(&body))
+            .await
+            .expect("pipe writable");
+        self.writer.flush().await.expect("pipe flushable");
+    }
+
+    /// Answers the pending request `id` with a result.
+    async fn respond(&mut self, id: u64, result: Value) {
+        self.write_message(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .await;
+    }
+
+    /// Pushes a server-to-client notification.
+    async fn push_notification(&mut self, method: &str, params: Value) {
+        self.write_message(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await;
+    }
+}
+
+/// Builds a client over an in-memory pipe pair; no handshake is performed.
+fn in_memory_client_with_timeout(request_timeout: Duration) -> (Arc<LspClient>, ServerEnd) {
+    let (client_writer, server_reader) = tokio::io::duplex(65_536);
+    let (server_writer, client_reader) = tokio::io::duplex(65_536);
+    let conn = Connection::from_io("mem", client_reader, client_writer);
+    let mut config = LspClientConfig::new("mem", Vec::new());
+    config.request_timeout = request_timeout;
+    config.retry_base_delay = Duration::from_millis(1);
+    let client = Arc::new(LspClient::over_connection(conn, &config));
+    let server = ServerEnd {
+        reader: server_reader,
+        writer: server_writer,
+        decoder: FrameDecoder::new(),
+    };
+    (client, server)
+}
+
+/// The default in-memory pair (500ms per-request budget).
+fn in_memory_client() -> (Arc<LspClient>, ServerEnd) {
+    in_memory_client_with_timeout(Duration::from_millis(500))
+}
+
+/// A diagnostics-callback capture channel (async receiver: a blocking recv
+/// would stall the single-threaded runtime and starve the read loop).
+fn diagnostics_capture() -> (
+    UnboundedReceiver<PublishDiagnostics>,
+    Box<dyn Fn(PublishDiagnostics) + Send>,
+) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let callback: Box<dyn Fn(PublishDiagnostics) + Send> = Box::new(move |notification| {
+        let _ = sender.send(notification);
+    });
+    (receiver, callback)
+}
+
+const DOC_URI: &str = "file:///tmp/crate/src/main.rs";
+
+fn range_json(line: u32, start: u32, end: u32) -> Value {
+    json!({
+        "start": {"line": line, "character": start},
+        "end": {"line": line, "character": end}
+    })
+}
+
+// ---------- mock-server process tests ----------
+
+#[tokio::test]
+async fn test_lsp_initialize_handshake_declares_capabilities() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut config, log) = mock_config(&dir, json!({"echo_initialize_params": true}));
+    config.initialization_options = Some(json!({"customOption": {"depth": 3}}));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let result = client
+        .server_initialize_result()
+        .expect("initialize result kept");
+    let params = &result["params"];
+    assert_eq!(params["clientInfo"]["name"], "shadow");
+    assert_eq!(
+        params["processId"].as_u64(),
+        Some(u64::from(std::process::id()))
+    );
+    let expected_root = format!(
+        "file://{}",
+        std::env::current_dir().expect("cwd").to_string_lossy()
+    );
+    assert_eq!(params["rootUri"], json!(expected_root));
+    assert_eq!(
+        params["initializationOptions"],
+        json!({"customOption": {"depth": 3}})
+    );
+    assert_eq!(
+        params["capabilities"]["general"]["positionEncodings"],
+        json!(["utf-16"])
+    );
+    assert!(
+        params["capabilities"].get("workspace").is_none(),
+        "workspace.configuration stays undeclared without settings"
+    );
+    client.stop().await;
+    assert_eq!(
+        read_log(&log),
+        ["initialize", "initialized", "shutdown", "exit"]
+    );
+
+    // With settings configured, workspace.configuration IS declared.
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let (mut config2, _log2) = mock_config(&dir2, json!({"echo_initialize_params": true}));
+    config2.settings = Some(json!({"rust-analyzer": {"check": {"command": "clippy"}}}));
+    let client2 = LspClient::connect(&config2)
+        .await
+        .expect("handshake succeeds");
+    let result2 = client2
+        .server_initialize_result()
+        .expect("initialize result kept");
+    assert_eq!(
+        result2["params"]["capabilities"]["workspace"]["configuration"],
+        json!(true)
+    );
+    client2.stop().await;
+}
+
+#[tokio::test]
+async fn test_lsp_handshake_timeout_is_handshake_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut config, _log) = mock_config(&dir, json!({"silent": true}));
+    config.startup_timeout = Duration::from_millis(150);
+    let conn = Connection::spawn(&config.name, &config.command, &config.env).expect("mock spawns");
+    let client = LspClient::over_connection(conn, &config);
+    let error = client
+        .initialize(&config)
+        .await
+        .expect_err("handshake times out");
+    assert!(
+        matches!(error, LspError::Handshake { .. }),
+        "timeout classifies as Handshake: {error}"
+    );
+    assert!(error.to_string().contains("timed out"), "{error}");
+    client.kill_and_reap().await;
+    assert!(client.child_exited(), "the unresponsive child was reaped");
+}
+
+#[tokio::test]
+async fn test_lsp_nine_operations_map_to_methods() {
+    let item_range = range_json(0, 0, 9);
+    let item = json!({
+        "name": "target_fn",
+        "kind": 12,
+        "uri": DOC_URI,
+        "range": item_range,
+        "selectionRange": item_range
+    });
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/prepareCallHierarchy", "result": [item]},
+            {"method": "callHierarchy/incomingCalls", "result": []},
+            {"method": "callHierarchy/outgoingCalls", "result": []}
+        ]
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, script);
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    client
+        .definition(DOC_URI, position)
+        .await
+        .expect("definition");
+    client
+        .references(DOC_URI, position)
+        .await
+        .expect("references");
+    client.hover(DOC_URI, position).await.expect("hover");
+    client
+        .document_symbols(DOC_URI)
+        .await
+        .expect("documentSymbol");
+    client
+        .workspace_symbols("target")
+        .await
+        .expect("workspaceSymbol");
+    client
+        .implementation(DOC_URI, position)
+        .await
+        .expect("implementation");
+    client
+        .prepare_call_hierarchy(DOC_URI, position)
+        .await
+        .expect("prepareCallHierarchy");
+    client
+        .incoming_calls(DOC_URI, position)
+        .await
+        .expect("incomingCalls");
+    client
+        .outgoing_calls(DOC_URI, position)
+        .await
+        .expect("outgoingCalls");
+    client.stop().await;
+    assert_eq!(
+        read_log(&log),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/definition",
+            "textDocument/references",
+            "textDocument/hover",
+            "textDocument/documentSymbol",
+            "workspace/symbol",
+            "textDocument/implementation",
+            "textDocument/prepareCallHierarchy",
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/incomingCalls",
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/outgoingCalls",
+            "shutdown",
+            "exit",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_content_modified_retry_succeeds() {
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/definition", "times_error": {"code": -32801, "count": 2}}
+        ]
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, script);
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    let result = client.definition(DOC_URI, position).await;
+    assert!(
+        result.is_ok(),
+        "third attempt succeeds: {}",
+        result
+            .err()
+            .map_or(String::new(), |error| error.to_string())
+    );
+    let attempts = read_log(&log)
+        .into_iter()
+        .filter(|method| method == "textDocument/definition")
+        .count();
+    assert_eq!(attempts, 3, "two -32801 replies then one success");
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_lsp_content_modified_retry_exhausted_is_protocol_error() {
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/definition", "times_error": {"code": -32801, "count": 99}}
+        ]
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, script);
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    let error = client
+        .definition(DOC_URI, position)
+        .await
+        .expect_err("retries exhaust");
+    assert!(
+        matches!(error, LspError::Protocol { code: -32801, .. }),
+        "exhausted retries classify as Protocol -32801: {error}"
+    );
+    let attempts = read_log(&log)
+        .into_iter()
+        .filter(|method| method == "textDocument/definition")
+        .count();
+    assert_eq!(
+        attempts, 4,
+        "initial attempt plus three retries, then terminal"
+    );
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_lsp_server_pushed_diagnostics_are_received() {
+    let diagnostic = json!({
+        "range": range_json(0, 1, 5),
+        "severity": 1,
+        "message": "boom from the server"
+    });
+    let script = json!({
+        "push": [{
+            "after": "initialized",
+            "delay_ms": 30,
+            "notification": {
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": DOC_URI,
+                    "version": 1,
+                    "diagnostics": [diagnostic]
+                }
+            }
+        }]
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, _log) = mock_config(&dir, script);
+    let conn = Connection::spawn(&config.name, &config.command, &config.env).expect("mock spawns");
+    let client = LspClient::over_connection(conn, &config);
+    let (mut receiver, callback) = diagnostics_capture();
+    client.on_diagnostics(callback);
+    client
+        .initialize(&config)
+        .await
+        .expect("handshake succeeds");
+    client
+        .did_open(DOC_URI, "rust", "fn main() {}\n")
+        .await
+        .expect("didOpen");
+    // A concurrent request must route its response undisturbed by the push.
+    let position = Position::one_based(1, 2).expect("valid position");
+    let hover = client
+        .hover(DOC_URI, position)
+        .await
+        .expect("hover resolves");
+    assert!(hover.is_none(), "the mock echo carries no hover contents");
+    let notification = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("pushed diagnostics arrive in time")
+        .expect("channel stays open");
+    assert_eq!(notification.uri, DOC_URI);
+    assert_eq!(notification.version, Some(1));
+    assert_eq!(notification.diagnostics.len(), 1);
+    assert_eq!(notification.diagnostics[0].message, "boom from the server");
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_lsp_child_crash_sets_error_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, _log) = mock_config(&dir, json!({"exit_after_initialized": 1}));
+    let crash_count = Arc::new(AtomicUsize::new(0));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let counter = Arc::clone(&crash_count);
+    client.on_crash(Box::new(move |_reason| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert!(
+        wait_for(|| client.state() == ClientState::Error).await,
+        "a non-zero child exit flips the client to the error state"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        crash_count.load(Ordering::SeqCst),
+        1,
+        "the crash callback fired exactly once"
+    );
+    client.kill_and_reap().await;
+}
+
+#[tokio::test]
+async fn test_lsp_stop_follows_shutdown_exit_kill_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, json!({}));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    client.stop().await;
+    assert_eq!(
+        read_log(&log),
+        ["initialize", "initialized", "shutdown", "exit"]
+    );
+    assert!(client.child_exited(), "the child was reaped by stop");
+    assert_eq!(client.state(), ClientState::Error);
+}
+
+#[tokio::test]
+async fn test_lsp_no_requests_beyond_surface() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, json!({}));
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    client.hover(DOC_URI, position).await.expect("hover");
+    client
+        .references(DOC_URI, position)
+        .await
+        .expect("references");
+    client.stop().await;
+    assert_eq!(
+        read_log(&log),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/hover",
+            "textDocument/references",
+            "shutdown",
+            "exit",
+        ],
+        "nothing beyond the declared surface (no completion/codeAction/rename/formatting/$ methods)"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_jsonrpc_error_not_retried() {
+    let script = json!({
+        "request_rules": [
+            {"method": "textDocument/hover", "times_error": {"code": -32600, "count": 99}}
+        ]
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, log) = mock_config(&dir, script);
+    let client = LspClient::connect(&config)
+        .await
+        .expect("handshake succeeds");
+    let position = Position::one_based(1, 1).expect("valid position");
+    let error = client
+        .hover(DOC_URI, position)
+        .await
+        .expect_err("terminal protocol error");
+    assert!(
+        matches!(error, LspError::Protocol { code: -32600, .. }),
+        "non-ContentModified errors classify as Protocol with their code: {error}"
+    );
+    let attempts = read_log(&log)
+        .into_iter()
+        .filter(|method| method == "textDocument/hover")
+        .count();
+    assert_eq!(attempts, 1, "no retry for non--32801 codes");
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_lsp_spawn_failure_is_transport_error() {
+    let config = LspClientConfig::new("ghost", vec!["/nonexistent/shadow-lsp-nowhere".to_owned()]);
+    let error = LspClient::connect(&config).await.expect_err("spawn fails");
+    assert!(
+        matches!(error, LspError::Transport { .. }),
+        "spawn failure classifies as Transport: {error}"
+    );
+    let event = error.event_kind();
+    assert!(
+        matches!(&event, shadow_protocol::EventKind::Error { kind, .. } if kind == "lsp_transport"),
+        "spawn failure maps to a session lsp_transport error event: {event:?}"
+    );
+}
+
+// ---------- in-memory pipe tests (the test plays the server) ----------
+
+#[tokio::test]
+async fn test_lsp_stale_diagnostics_are_dropped() {
+    let (client, mut server) = in_memory_client();
+    let (mut receiver, callback) = diagnostics_capture();
+    client.on_diagnostics(callback);
+    client
+        .did_open(DOC_URI, "rust", "fn a() {}\n")
+        .await
+        .expect("didOpen");
+    let _open = server.read_message().await;
+    client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\n")
+        .await
+        .expect("didChange 2");
+    let _change2 = server.read_message().await;
+    client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\nfn c() {}\n")
+        .await
+        .expect("didChange 3");
+    let _change3 = server.read_message().await;
+    assert_eq!(client.document_version(DOC_URI), Some(3));
+
+    let stale = json!({
+        "uri": DOC_URI,
+        "version": 2,
+        "diagnostics": [{"range": range_json(0, 0, 1), "severity": 2, "message": "stale note"}]
+    });
+    server
+        .push_notification("textDocument/publishDiagnostics", stale)
+        .await;
+    assert!(
+        wait_for(|| client.stale_dropped_count() == 1).await,
+        "the version-2 notification was dropped against local version 3"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), receiver.recv())
+            .await
+            .is_err(),
+        "a stale notification never reaches the callback"
+    );
+
+    let fresh = json!({
+        "uri": DOC_URI,
+        "version": 3,
+        "diagnostics": [{"range": range_json(1, 0, 1), "severity": 1, "message": "fresh note"}]
+    });
+    server
+        .push_notification("textDocument/publishDiagnostics", fresh)
+        .await;
+    let notification = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("the current-version notification is delivered in time")
+        .expect("channel stays open");
+    assert_eq!(notification.version, Some(3));
+}
+
+#[tokio::test]
+async fn test_lsp_diagnostics_without_version_kept() {
+    let (client, mut server) = in_memory_client();
+    let (mut receiver, callback) = diagnostics_capture();
+    client.on_diagnostics(callback);
+    client
+        .did_open(DOC_URI, "rust", "fn a() {}\n")
+        .await
+        .expect("didOpen");
+    let _open = server.read_message().await;
+    client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\n")
+        .await
+        .expect("didChange 2");
+    let _change2 = server.read_message().await;
+    client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\nfn c() {}\n")
+        .await
+        .expect("didChange 3");
+    let _change3 = server.read_message().await;
+    assert_eq!(client.document_version(DOC_URI), Some(3));
+
+    let no_version = json!({
+        "uri": DOC_URI,
+        "diagnostics": [{"range": range_json(2, 0, 1), "severity": 3, "message": "unversioned note"}]
+    });
+    server
+        .push_notification("textDocument/publishDiagnostics", no_version)
+        .await;
+    let notification = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("a version-less notification is treated as current")
+        .expect("channel stays open");
+    assert_eq!(notification.version, None);
+    assert_eq!(notification.diagnostics[0].message, "unversioned note");
+    assert_eq!(client.stale_dropped_count(), 0);
+}
+
+#[tokio::test]
+async fn test_lsp_document_sync_versions_increment() {
+    let (client, mut server) = in_memory_client();
+    let version = client
+        .did_open(DOC_URI, "rust", "fn a() {}\n")
+        .await
+        .expect("didOpen");
+    assert_eq!(version, 1);
+    let open = server.read_message().await;
+    assert_eq!(open["method"], "textDocument/didOpen");
+    assert_eq!(open["params"]["textDocument"]["version"], json!(1));
+    assert_eq!(open["params"]["textDocument"]["languageId"], "rust");
+
+    let version = client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\n")
+        .await
+        .expect("didChange 2");
+    assert_eq!(version, 2);
+    let change2 = server.read_message().await;
+    assert_eq!(change2["method"], "textDocument/didChange");
+    assert_eq!(change2["params"]["textDocument"]["version"], json!(2));
+    let edits = change2["params"]["contentChanges"].as_array().expect("array");
+    assert_eq!(edits.len(), 1, "full-text single-element contentChanges");
+    assert_eq!(edits[0]["text"], "fn a() {}\nfn b() {}\n");
+    assert!(edits[0].get("range").is_none(), "no range = full document");
+
+    let version = client
+        .did_change(DOC_URI, "fn a() {}\nfn b() {}\nfn c() {}\n")
+        .await
+        .expect("didChange 3");
+    assert_eq!(version, 3);
+    let change3 = server.read_message().await;
+    assert_eq!(change3["params"]["textDocument"]["version"], json!(3));
+
+    client.did_save(DOC_URI).await.expect("didSave");
+    let save = server.read_message().await;
+    assert_eq!(save["method"], "textDocument/didSave");
+
+    client.did_close(DOC_URI).await.expect("didClose");
+    let close = server.read_message().await;
+    assert_eq!(close["method"], "textDocument/didClose");
+    assert_eq!(client.document_version(DOC_URI), None);
+
+    let error = client
+        .did_change(DOC_URI, "fn d() {}\n")
+        .await
+        .expect_err("unopened didChange");
+    assert!(matches!(error, LspError::Protocol { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn test_lsp_request_timeout_is_transport_error() {
+    let (client, mut server) = in_memory_client_with_timeout(Duration::from_millis(100));
+    let (mut receiver, callback) = diagnostics_capture();
+    client.on_diagnostics(callback);
+    let position = Position::one_based(4, 2).expect("valid position");
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.hover(DOC_URI, position).await }
+    });
+    let request = server.read_message().await;
+    assert_eq!(request["method"], "textDocument/hover");
+    // The server never answers: the per-request timeout must fire.
+    let result = handle.await.expect("hover task joins");
+    let error = result.expect_err("the request times out");
+    assert!(
+        matches!(&error, LspError::Transport { message, .. } if message.contains("timed out")),
+        "request timeout classifies as Transport with a timeout message: {error}"
+    );
+    assert_eq!(
+        client.state(),
+        ClientState::Active,
+        "the read loop survived"
+    );
+    // The server-push face is still functional after the timeout.
+    server
+        .push_notification(
+            "textDocument/publishDiagnostics",
+            json!({"uri": DOC_URI, "diagnostics": [{"range": range_json(0, 0, 1), "message": "later"}]}),
+        )
+        .await;
+    let notification = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("notifications keep flowing after a request timeout")
+        .expect("channel stays open");
+    assert_eq!(notification.diagnostics[0].message, "later");
+}
+
+#[tokio::test]
+async fn test_lsp_position_one_based_conversion() {
+    let (client, mut server) = in_memory_client();
+    let position = Position::one_based(10, 5).expect("valid position");
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.hover(DOC_URI, position).await }
+    });
+    let request = server.read_message().await;
+    assert_eq!(
+        request["params"]["position"],
+        json!({"line": 9, "character": 4}),
+        "the wire position is 0-based"
+    );
+    let id = request["id"].as_u64().expect("numeric id");
+    server
+        .respond(
+            id,
+            json!({"contents": {"kind": "markdown", "value": "docs at point"}}),
+        )
+        .await;
+    let result = handle.await.expect("hover task joins");
+    let hover = result.expect("hover resolves").expect("hover contents");
+    assert_eq!(hover.contents, "docs at point");
+
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.definition(DOC_URI, position).await }
+    });
+    let request = server.read_message().await;
+    let id = request["id"].as_u64().expect("numeric id");
+    server
+        .respond(id, json!([{"uri": DOC_URI, "range": range_json(0, 0, 5)}]))
+        .await;
+    let result = handle.await.expect("definition task joins");
+    let locations = result.expect("definition resolves");
+    assert_eq!(locations.len(), 1);
+    assert_eq!(
+        locations[0].range.start,
+        Position {
+            line: 1,
+            character: 1
+        },
+        "results display 1-based"
+    );
+    assert_eq!(
+        locations[0].range.end,
+        Position {
+            line: 1,
+            character: 6
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_call_hierarchy_two_phase_first_item() {
+    let (client, mut server) = in_memory_client();
+    let item_range = range_json(2, 0, 8);
+    let item_a = json!({
+        "name": "caller_a",
+        "kind": 12,
+        "uri": DOC_URI,
+        "range": item_range,
+        "selectionRange": item_range
+    });
+    let item_b = json!({
+        "name": "caller_b",
+        "kind": 12,
+        "uri": DOC_URI,
+        "range": item_range,
+        "selectionRange": item_range
+    });
+    let position = Position::one_based(3, 1).expect("valid position");
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.incoming_calls(DOC_URI, position).await }
+    });
+    let prepare = server.read_message().await;
+    assert_eq!(prepare["method"], "textDocument/prepareCallHierarchy");
+    let id = prepare["id"].as_u64().expect("numeric id");
+    server.respond(id, json!([item_a.clone(), item_b])).await;
+    let calls = server.read_message().await;
+    assert_eq!(calls["method"], "callHierarchy/incomingCalls");
+    assert_eq!(
+        calls["params"]["item"], item_a,
+        "the FIRST prepare item is echoed verbatim into the follow-up request"
+    );
+    let id = calls["id"].as_u64().expect("numeric id");
+    server.respond(id, json!([])).await;
+    let result = handle.await.expect("incoming-calls task joins");
+    let calls = result.expect("incoming calls resolve");
+    assert!(calls.is_empty());
+}
+
+#[tokio::test]
+async fn test_lsp_concurrent_responses_routed_by_id() {
+    let (client, mut server) = in_memory_client();
+    let position = Position::one_based(7, 3).expect("valid position");
+    let hover_handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.hover(DOC_URI, position).await }
+    });
+    let definition_handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.definition(DOC_URI, position).await }
+    });
+    let first = server.read_message().await;
+    let second = server.read_message().await;
+    let (hover_request, definition_request) = if first["method"] == "textDocument/hover" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(hover_request["method"], "textDocument/hover");
+    assert_eq!(definition_request["method"], "textDocument/definition");
+    // Answer the SECOND request first (out of order).
+    let definition_id = definition_request["id"].as_u64().expect("numeric id");
+    server
+        .respond(
+            definition_id,
+            json!([{"uri": DOC_URI, "range": range_json(6, 2, 9)}]),
+        )
+        .await;
+    let hover_id = hover_request["id"].as_u64().expect("numeric id");
+    server
+        .respond(
+            hover_id,
+            json!({"contents": {"kind": "plaintext", "value": "hover doc"}}),
+        )
+        .await;
+    let hover_result = hover_handle.await.expect("hover task joins");
+    let definition_result = definition_handle.await.expect("definition task joins");
+    let hover = hover_result
+        .expect("hover resolves")
+        .expect("hover contents");
+    assert_eq!(hover.contents, "hover doc");
+    let locations = definition_result.expect("definition resolves");
+    assert_eq!(locations.len(), 1);
+    assert_eq!(
+        locations[0].range.start,
+        Position {
+            line: 7,
+            character: 3
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_unknown_notifications_ignored() {
+    let (client, mut server) = in_memory_client();
+    server
+        .push_notification("window/logMessage", json!({"type": 3, "message": "noise"}))
+        .await;
+    server
+        .push_notification(
+            "$/progress",
+            json!({"token": "t", "value": {"kind": "begin"}}),
+        )
+        .await;
+    // An unknown server-to-client REQUEST: answered MethodNotFound per protocol.
+    server
+        .write_message(
+            json!({"jsonrpc": "2.0", "id": 77, "method": "custom/unknownThing", "params": {}}),
+        )
+        .await;
+    let reply = server.read_message().await;
+    assert_eq!(reply["id"], json!(77));
+    assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+
+    // In-flight routing is undisturbed by the unknown traffic.
+    let position = Position::one_based(1, 1).expect("valid position");
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.hover(DOC_URI, position).await }
+    });
+    let request = server.read_message().await;
+    assert_eq!(request["method"], "textDocument/hover");
+    let id = request["id"].as_u64().expect("numeric id");
+    server
+        .respond(
+            id,
+            json!({"contents": {"kind": "plaintext", "value": "fine"}}),
+        )
+        .await;
+    let result = handle.await.expect("hover task joins");
+    let hover = result.expect("hover resolves").expect("hover contents");
+    assert_eq!(hover.contents, "fine");
+    assert_eq!(client.state(), ClientState::Active);
+}
+
+#[tokio::test]
+async fn test_lsp_stdin_eof_fails_pending_requests() {
+    let (client, mut server) = in_memory_client();
+    let position = Position::one_based(2, 2).expect("valid position");
+    let handle = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.hover(DOC_URI, position).await }
+    });
+    let request = server.read_message().await;
+    assert_eq!(request["method"], "textDocument/hover");
+    // The server vanishes without answering (no exit signal, just EOF).
+    drop(server);
+    let result = handle.await.expect("hover task joins");
+    let error = result.expect_err("EOF fails the in-flight request");
+    assert!(
+        matches!(&error, LspError::Transport { message, .. } if message.contains("in flight")),
+        "stdio EOF classifies as Transport mentioning the in-flight request: {error}"
+    );
+    assert!(
+        wait_for(|| client.state() == ClientState::Error).await,
+        "EOF flips the client to the error state"
+    );
+}
