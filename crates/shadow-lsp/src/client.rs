@@ -284,6 +284,55 @@ impl LspClient {
         *lock(&self.diagnostics_callback) = Some(callback);
     }
 
+    /// `workspace/didChangeConfiguration`: pushes the server settings after a
+    /// successful start (contract 203 settings 下发决策).
+    ///
+    /// # Errors
+    ///
+    /// Transport on a dead connection or write failure.
+    pub async fn did_change_configuration(&self, settings: &Value) -> Result<(), LspError> {
+        let params = serde_json::json!({ "settings": settings });
+        self.conn
+            .notify(
+                crate::protocol::NOTIFICATION_DID_CHANGE_CONFIGURATION,
+                params,
+            )
+            .await
+    }
+
+    /// Answers the server's `workspace/configuration` requests from the
+    /// configured settings: each requested item resolves its `section` by
+    /// dotted-path lookup (no section = the whole settings object), mirroring
+    /// the CC handler shape (contract 203 configuration 应答决策).
+    pub fn install_configuration_handler(&self, settings: Value) {
+        self.conn.set_server_request_handler(Arc::new(move |method, params| {
+            let settings = settings.clone();
+            Box::pin(async move {
+                if method != crate::protocol::REQUEST_WORKSPACE_CONFIGURATION {
+                    return None;
+                }
+                let items = params
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let resolved: Vec<Value> = items
+                    .iter()
+                    .map(|item| match item.get("section").and_then(Value::as_str) {
+                        Some(section) => section
+                            .split('.')
+                            .fold(&settings, |node, key| {
+                                node.get(key).unwrap_or(&Value::Null)
+                            })
+                            .clone(),
+                        None => settings.clone(),
+                    })
+                    .collect();
+                Some(Ok(Value::Array(resolved)))
+            })
+        }));
+    }
+
     /// The stale-version diagnostics drop counter (contract 202 陈旧场景).
     #[must_use]
     pub fn stale_dropped_count(&self) -> u64 {

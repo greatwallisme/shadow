@@ -1059,6 +1059,80 @@ pub(crate) fn declared_mcp_servers(
     (!servers.is_empty()).then_some(servers)
 }
 
+/// Resolves `[lsp.servers]` declarations into `shadow-lsp` manager configs
+/// (contract 203). Per-server misdeclarations arrive as classified errors in
+/// the config layer's error list — each prints one stderr line while the
+/// well-formed servers still resolve (degradation, not abort).
+pub(crate) fn resolve_lsp_servers(
+    config: Option<&shadow_config::Config>,
+) -> Result<(Vec<shadow_lsp::LspServerConfig>, usize), String> {
+    let resolved = shadow_config::lsp_servers_from_config(config)
+        .map_err(|error| format!("shadow: lsp config error — {error}"))?;
+    for error in &resolved.errors {
+        err_out(format!("shadow: lsp config error — {error}"));
+    }
+    let servers = resolved
+        .servers
+        .into_iter()
+        .map(|entry| {
+            let mut server = shadow_lsp::LspServerConfig::new(
+                entry.name,
+                entry.command,
+                entry.extension_to_language.into_iter().collect(),
+            );
+            server.env = entry.env.into_iter().collect();
+            server.diagnostics = entry.diagnostics;
+            server.startup_timeout = std::time::Duration::from_secs(entry.startup_timeout_secs);
+            server.shutdown_timeout = std::time::Duration::from_secs(entry.shutdown_timeout_secs);
+            server.restart_on_crash = entry.restart_on_crash;
+            server.max_restarts = entry.max_restarts;
+            server.initialization_options = entry.initialization_options;
+            server.settings = entry.settings;
+            server
+        })
+        .collect();
+    Ok((servers, resolved.max_open_documents))
+}
+
+/// Resolves the declared LSP wiring servers (contract 203 split face):
+/// `None` when nothing is declared or every declaration is unusable — the
+/// unusable entries already emitted their config-error lines (the session
+/// keeps building without the lsp tool).
+pub(crate) fn declared_lsp_servers(
+    config: Option<&shadow_config::Config>,
+) -> Option<(Vec<shadow_lsp::LspServerConfig>, usize)> {
+    let (servers, max_open_documents) = match resolve_lsp_servers(config) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            err_out(error);
+            return None;
+        }
+    };
+    (!servers.is_empty()).then_some((servers, max_open_documents))
+}
+
+/// Builds the LSP manager over the declared servers and registers the `lsp`
+/// tool (contract 203 装配决策): building the manager only builds the route
+/// table — NO server process spawns here (lazy spawn on the first file
+/// access). `None` config or zero well-formed servers register nothing and
+/// print nothing (the zero-surface face). Returns the manager so the caller
+/// can wire the 204 faces (diagnostics listener, session-exit reaping).
+pub(crate) fn wire_lsp_into_registry(
+    registry: &shadow_core::tools::ToolRegistry,
+    config: Option<&shadow_config::Config>,
+) -> Option<std::sync::Arc<shadow_lsp::LspManager>> {
+    let (servers, max_open_documents) = declared_lsp_servers(config)?;
+    let manager = std::sync::Arc::new(shadow_lsp::LspManager::new(servers, max_open_documents));
+    for warning in manager.conflict_warnings() {
+        err_out(format!("shadow: warning: {warning}"));
+    }
+    registry.register(std::sync::Arc::new(shadow_lsp::LspTool::new(
+        std::sync::Arc::clone(&manager),
+    )));
+    Some(manager)
+}
+
+
 /// Runs every declared handshake concurrently (contract 186) — the half a
 /// background task owns. Registration never happens here: it lands in the
 /// caller ([`land_mcp_wiring`]) so the interactive entry can keep the
@@ -2679,6 +2753,10 @@ pub async fn run(
     // (registration order 内建 → 扩展 → MCP); per-server failures degrade
     // that server only.
     wire_mcp_into_registry(&registry, config.as_ref()).await;
+    // Contract 203: the LSP manager registers the `lsp` tool next (route
+    // table only — no server process at startup, lazy spawn on first file
+    // access); zero `[lsp]` config registers nothing.
+    wire_lsp_into_registry(&registry, config.as_ref());
     // Contract 164: user Lua tool scripts register last — a double-gated
     // (config + flag) experimental channel behind every first-class face.
     let flags = match flag_state_from(config.as_ref()) {
@@ -4906,6 +4984,68 @@ mod tests {
             .with_project_trust(true)
             .load()
             .expect("loads")
+    }
+
+    #[tokio::test]
+    async fn test_lsp_misdeclaration_degrades_session_build() {
+        // Contract 203: one illegal `[lsp.servers.*]` section emits its
+        // classified error line and drops out; the session keeps building
+        // and the well-formed server still registers the tool.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[lsp.servers.bad]\ncommand = \"x\"\n\n\
+             [lsp.servers.good]\ncommand = \"rust-analyzer\"\n\
+             [lsp.servers.good.extension_to_language]\nrs = \"rust\"\n",
+        )
+        .expect("writes toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let registry = builtin_registry();
+        let manager = super::wire_lsp_into_registry(&registry, Some(&config));
+        let manager = manager.expect("the good server still wires a manager");
+        assert!(
+            registry.contains("lsp"),
+            "the lsp tool registered from the well-formed server"
+        );
+        assert_eq!(
+            manager.server_names(),
+            &["good".to_owned()],
+            "the misdeclared server dropped out of the route table"
+        );
+
+        // The classified error names the dropped server (the line itself
+        // rides stderr; its content is the config layer's).
+        let resolved = shadow_config::lsp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(resolved.errors.len(), 1);
+        assert!(resolved.errors[0].contains("lsp.servers.bad"), "{}", resolved.errors[0]);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_lsp_zero_config_registers_no_tool() {
+        // Contract 203: no `[lsp]` section at all — no tool, no stderr, and
+        // (because the manager only builds a route table) no process.
+        let registry = builtin_registry();
+        let before = registry.len();
+        let manager = super::wire_lsp_into_registry(&registry, None);
+        assert!(manager.is_none(), "zero config wires no manager");
+        assert_eq!(registry.len(), before, "the registry is untouched");
+        assert!(!registry.contains("lsp"));
+        // A config without the section resolves to the same zero surface.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("shadow.toml"), "[other]\nkey = 1\n").expect("writes toml");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let manager = super::wire_lsp_into_registry(&registry, Some(&config));
+        assert!(manager.is_none());
+        assert_eq!(registry.len(), before);
     }
 
     #[test]

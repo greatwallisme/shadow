@@ -52,6 +52,8 @@ struct Script {
     silent: bool,
     #[serde(default)]
     exit_after_initialized: Option<i32>,
+    #[serde(default)]
+    exit_after_notification: Option<ExitAfterNotification>,
     #[serde(default = "default_respond_shutdown")]
     respond_shutdown: bool,
     #[serde(default)]
@@ -85,6 +87,15 @@ struct TimesError {
     count: usize,
     #[serde(default)]
     message: Option<String>,
+}
+
+/// Crash trigger: exit with `code` right after a named NOTIFICATION arrives
+/// (e.g. `textDocument/didOpen`), so the client's write already landed and
+/// the death reads as a genuine mid-session crash.
+#[derive(Debug, Deserialize)]
+struct ExitAfterNotification {
+    method: String,
+    code: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,10 +170,15 @@ fn main() {
 
 fn run(script: &Script) {
     let stdout: SharedStdout = Arc::new(Mutex::new(std::io::stdout()));
-    let mut log = script
-        .log
-        .as_ref()
-        .and_then(|path| std::fs::File::create(path).ok());
+    // Append: a restarted server logs into the SAME file as its previous
+    // incarnation (the crash-restart tests count across instances).
+    let mut log = script.log.as_ref().and_then(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
     let mut rule_budgets: Vec<usize> = script
         .request_rules
         .iter()
@@ -249,7 +265,14 @@ fn dispatch_method(
         _ => {}
     }
     let Some(id) = id else {
-        return false; // A plain notification (didOpen/didChange/...): logged only.
+        // A plain notification (didOpen/didChange/...): logged only — and
+        // the scripted crash trigger fires right after it lands.
+        if let Some(trigger) = &script.exit_after_notification
+            && trigger.method == method
+        {
+            std::process::exit(trigger.code);
+        }
+        return false;
     };
     if script.silent {
         return false;

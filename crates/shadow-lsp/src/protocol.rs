@@ -44,6 +44,10 @@ pub const METHOD_OUTGOING_CALLS: &str = "callHierarchy/outgoingCalls";
 // The single server-to-client notification the client subscribes to.
 pub const NOTIFICATION_PUBLISH_DIAGNOSTICS: &str = "textDocument/publishDiagnostics";
 
+// The settings push + pull pair (contract 203 settings 决策).
+pub const NOTIFICATION_DID_CHANGE_CONFIGURATION: &str = "workspace/didChangeConfiguration";
+pub const REQUEST_WORKSPACE_CONFIGURATION: &str = "workspace/configuration";
+
 /// A 1-based position at the tool/API boundary. Convert with
 /// [`Position::to_wire`] when building a request and [`Position::from_wire`]
 /// when parsing a response — the single conversion source (contract 202).

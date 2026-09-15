@@ -838,6 +838,12 @@ fn read_toml_file(path: &Path) -> Result<Table, ConfigError> {
 /// the lowercase-named value keeps its keys, and the case-variant value fills
 /// the gaps — no data is silently dropped (contract 052).
 fn lowercase_keys(table: &mut Table) {
+    lowercase_keys_at(table, &[]);
+}
+
+/// The recursive worker, tracking the dotted path so verbatim-passthrough
+/// subtrees can skip the normalization.
+fn lowercase_keys_at(table: &mut Table, path: &[String]) {
     let keys: Vec<String> = table.keys().cloned().collect();
     for key in keys {
         let Some(value) = table.remove(&key) else {
@@ -857,21 +863,39 @@ fn lowercase_keys(table: &mut Table) {
                 }
                 (_case_variant, lowercase) => lowercase,
             };
-            insert_lowercased(table, lower, merged);
+            insert_lowercased(table, lower, merged, path);
         } else {
-            insert_lowercased(table, lower, value);
+            insert_lowercased(table, lower, value, path);
         }
     }
 }
 
-/// Inserts a value under its lowercased key, recursing into nested tables.
-fn insert_lowercased(table: &mut Table, lower: String, value: Value) {
+/// Inserts a value under its lowercased key, recursing into nested tables —
+/// EXCEPT verbatim-passthrough subtrees: `lsp.servers.<name>.settings` and
+/// `lsp.servers.<name>.initialization_options` are forwarded to the LSP
+/// server byte-identically, and server settings are case-sensitive
+/// (rust-analyzer uses camelCase), so the contract-047 normalization must
+/// not touch them (contract 203).
+fn insert_lowercased(table: &mut Table, lower: String, value: Value, path: &[String]) {
     if let Value::Table(mut nested) = value {
-        lowercase_keys(&mut nested);
+        let mut full_path = path.to_vec();
+        full_path.push(lower.clone());
+        if !is_lsp_passthrough_path(&full_path) {
+            lowercase_keys_at(&mut nested, &full_path);
+        }
         table.insert(lower, Value::Table(nested));
     } else {
         table.insert(lower, value);
     }
+}
+
+/// Whether a dotted path is an LSP verbatim-passthrough subtree
+/// (`lsp.servers.<name>.settings` / `...initialization_options`, contract 203).
+fn is_lsp_passthrough_path(path: &[String]) -> bool {
+    path.len() == 4
+        && path[0] == "lsp"
+        && path[1] == "servers"
+        && (path[3] == "settings" || path[3] == "initialization_options")
 }
 
 /// Reads a TOML file when it exists, returning `None` otherwise.
@@ -1905,6 +1929,317 @@ fn resolve_mcp_connect_timeout(name: &str, value: &toml::Value) -> Result<u64, S
             Err(format!("{key} must be a positive integer, got {secs}"))
         }
         Some(other) => Err(format!("{key} must be a positive integer, got `{other}`")),
+    }
+}
+
+// --- LSP servers (contract 203) ------------------------------------------------
+
+/// The `[lsp]` top-level default for the document LRU (contract 203 已定决策).
+pub const LSP_DEFAULT_MAX_OPEN_DOCUMENTS: usize = 50;
+/// The default handshake deadline per server (contract 203 `startup_timeout_secs`).
+pub const LSP_DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
+/// The default graceful-stop deadline per server (contract 203 `shutdown_timeout_secs`).
+pub const LSP_DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+/// The default crash-restart budget per server (contract 203 `max_restarts`).
+pub const LSP_DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// One resolved `[lsp.servers.<name>]` entry (contract 203).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspServerEntry {
+    /// The server name (as it appears in `[lsp.servers.<name>]`).
+    pub name: String,
+    /// argv: `command` (required, non-blank) plus `args`.
+    pub command: Vec<String>,
+    /// Extra child-process environment (`KEY=VALUE` array; case preserved).
+    pub env: BTreeMap<String, String>,
+    /// Extension → languageId map (required, at least one entry). Extension
+    /// keys are normalized: lowercased, leading `.` stripped.
+    pub extension_to_language: BTreeMap<String, String>,
+    /// Whether this server's diagnostics flow into the model context (default true).
+    pub diagnostics: bool,
+    /// Handshake deadline in seconds (default 30, strictly positive).
+    pub startup_timeout_secs: u64,
+    /// Whether a crashed server restarts (default true).
+    pub restart_on_crash: bool,
+    /// Crash-restart budget (default 3, non-negative).
+    pub max_restarts: u32,
+    /// Graceful-stop deadline in seconds before a force kill (default 10, strictly positive).
+    pub shutdown_timeout_secs: u64,
+    /// Verbatim `initializationOptions` for the handshake (table passthrough,
+    /// key case preserved — see `is_lsp_passthrough_path`).
+    pub initialization_options: Option<serde_json::Value>,
+    /// Verbatim server settings pushed via `workspace/didChangeConfiguration`
+    /// after start (same verbatim passthrough discipline).
+    pub settings: Option<serde_json::Value>,
+}
+
+/// The resolved `[lsp]` section: the document LRU cap, every well-formed
+/// server entry, and per-server classified errors for the misdeclared ones
+/// (contract 203 误声明降级: a bad server drops with a named error line, the
+/// good servers still resolve — the session never aborts on LSP config).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspConfig {
+    /// `[lsp].max_open_documents` (default 50).
+    pub max_open_documents: usize,
+    /// Well-formed `[lsp.servers.<name>]` entries, in declaration order.
+    pub servers: Vec<LspServerEntry>,
+    /// Classified per-server (and top-level) errors, already named by key.
+    pub errors: Vec<String>,
+}
+
+/// The single read of the `[lsp]` section (contract 203 配置唯一源). `None`
+/// config or an absent section yields an empty `LspConfig` (no servers, no
+/// errors) — the zero-surface face.
+///
+/// # Errors
+///
+/// Never fails at the top level: per-server misdeclarations land in
+/// [`LspConfig::errors`] with the offending server dropped (degradation,
+/// not abort). The `Result` shape mirrors `mcp_servers_from_config` so the
+/// CLI wiring face handles both resolvers alike.
+pub fn lsp_servers_from_config(config: Option<&Config>) -> Result<LspConfig, String> {
+    let mut resolved = LspConfig {
+        max_open_documents: LSP_DEFAULT_MAX_OPEN_DOCUMENTS,
+        servers: Vec::new(),
+        errors: Vec::new(),
+    };
+    let Some(config) = config else {
+        return Ok(resolved);
+    };
+    if let Some(value) = config.get("lsp.max_open_documents") {
+        match value {
+            Value::Integer(limit) if *limit > 0 => {
+                match usize::try_from(*limit) {
+                    Ok(limit) => resolved.max_open_documents = limit,
+                    Err(source) => resolved
+                        .errors
+                        .push(format!("lsp.max_open_documents out of range: {source}")),
+                }
+            }
+            other => resolved.errors.push(format!(
+                "lsp.max_open_documents must be a positive integer, got `{other}`"
+            )),
+        }
+    }
+    let Some(servers) = config.get_table("lsp.servers") else {
+        return Ok(resolved);
+    };
+    for (name, value) in servers {
+        match resolve_lsp_server(name, value) {
+            Ok(entry) => resolved.servers.push(entry),
+            Err(error) => resolved.errors.push(error),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolves one `[lsp.servers.<name>]` entry; every violation names the
+/// server and the offending key.
+fn resolve_lsp_server(name: &str, value: &Value) -> Result<LspServerEntry, String> {
+    let Some(table) = value.as_table() else {
+        return Err(format!(
+            "lsp.servers.{name}: the section must be a table, got `{value}`"
+        ));
+    };
+    let mut command = Vec::new();
+    match table.get("command") {
+        Some(command_value) => {
+            let program = command_value.as_str().ok_or_else(|| {
+                format!("lsp.servers.{name}.command must be a string, got `{command_value}`")
+            })?;
+            if program.trim().is_empty() {
+                return Err(format!("lsp.servers.{name}.command must not be blank"));
+            }
+            command.push(program.to_owned());
+        }
+        None => {
+            return Err(format!(
+                "lsp.servers.{name}: `command` is required (the server argv[0])"
+            ));
+        }
+    }
+    command.extend(resolve_lsp_args(name, table)?);
+    Ok(LspServerEntry {
+        name: name.to_owned(),
+        command,
+        env: resolve_lsp_env(name, table)?,
+        extension_to_language: resolve_lsp_extension_map(name, table)?,
+        diagnostics: resolve_lsp_bool(name, table, "diagnostics", true)?,
+        startup_timeout_secs: resolve_lsp_positive_int(
+            name,
+            table,
+            "startup_timeout_secs",
+            LSP_DEFAULT_STARTUP_TIMEOUT_SECS,
+        )?,
+        restart_on_crash: resolve_lsp_bool(name, table, "restart_on_crash", true)?,
+        max_restarts: resolve_lsp_nonnegative_int(name, table, "max_restarts")?,
+        shutdown_timeout_secs: resolve_lsp_positive_int(
+            name,
+            table,
+            "shutdown_timeout_secs",
+            LSP_DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        )?,
+        initialization_options: resolve_lsp_passthrough(name, table, "initialization_options")?,
+        settings: resolve_lsp_passthrough(name, table, "settings")?,
+    })
+}
+
+/// Reads one server's `args` array; absent is empty, non-string elements are
+/// classified errors.
+fn resolve_lsp_args(name: &str, table: &Table) -> Result<Vec<String>, String> {
+    let key = format!("lsp.servers.{name}.args");
+    let Some(Value::Array(items)) = table.get("args") else {
+        if table.contains_key("args") {
+            return Err(format!("{key} must be an array of strings"));
+        }
+        return Ok(Vec::new());
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key} must contain only strings, got `{item}`"))
+        })
+        .collect()
+}
+
+/// Reads one server's `env` as `KEY=VALUE` strings (the mcp 161 shape: array
+/// elements keep their case — a variable like `NODE_OPTIONS` survives).
+fn resolve_lsp_env(name: &str, table: &Table) -> Result<BTreeMap<String, String>, String> {
+    let key = format!("lsp.servers.{name}.env");
+    let Some(Value::Array(items)) = table.get("env") else {
+        if table.contains_key("env") {
+            return Err(format!("{key} must be an array of \"KEY=VALUE\" strings"));
+        }
+        return Ok(BTreeMap::new());
+    };
+    let mut env = BTreeMap::new();
+    for item in items {
+        let Some(pair) = item.as_str() else {
+            return Err(format!(
+                "{key} must contain only \"KEY=VALUE\" strings, got `{item}`"
+            ));
+        };
+        let Some((variable, value)) = pair.split_once('=') else {
+            return Err(format!(
+                "{key} entries must be \"KEY=VALUE\", got `{pair}` (no `=`)"
+            ));
+        };
+        if variable.trim().is_empty() {
+            return Err(format!("{key} entries must name a variable, got `{pair}`"));
+        }
+        env.insert(variable.to_owned(), value.to_owned());
+    }
+    Ok(env)
+}
+
+/// Reads the required `extension_to_language` table: at least one mapping,
+/// extension keys normalized (lowercased by the contract-047 pass already;
+/// the leading `.` is stripped here), language ids non-blank strings.
+fn resolve_lsp_extension_map(
+    name: &str,
+    table: &Table,
+) -> Result<BTreeMap<String, String>, String> {
+    let key = format!("lsp.servers.{name}.extension_to_language");
+    let Some(value) = table.get("extension_to_language") else {
+        return Err(format!(
+            "{key} is required: at least one extension → languageId mapping"
+        ));
+    };
+    let Some(map) = value.as_table() else {
+        return Err(format!("{key} must be a table, got `{value}`"));
+    };
+    if map.is_empty() {
+        return Err(format!("{key} must declare at least one mapping"));
+    }
+    let mut resolved = BTreeMap::new();
+    for (extension, language) in map {
+        let extension = extension.trim_start_matches('.').to_owned();
+        if extension.is_empty() {
+            return Err(format!("{key} extension keys must not be blank"));
+        }
+        let Some(language) = language.as_str() else {
+            return Err(format!("{key}.{extension} must be a string, got `{language}`"));
+        };
+        if language.trim().is_empty() {
+            return Err(format!("{key}.{extension} must not be blank"));
+        }
+        resolved.insert(extension, language.to_owned());
+    }
+    Ok(resolved)
+}
+
+/// Reads a boolean key with a default; unknown types are classified errors.
+fn resolve_lsp_bool(
+    name: &str,
+    table: &Table,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match table.get(key) {
+        None => Ok(default),
+        Some(Value::Boolean(value)) => Ok(*value),
+        Some(other) => Err(format!(
+            "lsp.servers.{name}.{key} must be a boolean, got `{other}`"
+        )),
+    }
+}
+
+/// Reads a strictly positive integer key with a default.
+fn resolve_lsp_positive_int(
+    name: &str,
+    table: &Table,
+    key: &str,
+    default: u64,
+) -> Result<u64, String> {
+    let full_key = format!("lsp.servers.{name}.{key}");
+    match table.get(key) {
+        None => Ok(default),
+        Some(Value::Integer(value)) if *value > 0 => {
+            u64::try_from(*value).map_err(|source| format!("{full_key} out of range: {source}"))
+        }
+        Some(Value::Integer(value)) => {
+            Err(format!("{full_key} must be a positive integer, got {value}"))
+        }
+        Some(other) => Err(format!("{full_key} must be a positive integer, got `{other}`")),
+    }
+}
+
+/// Reads `max_restarts` (default 3, non-negative integer).
+fn resolve_lsp_nonnegative_int(name: &str, table: &Table, key: &str) -> Result<u32, String> {
+    let full_key = format!("lsp.servers.{name}.{key}");
+    match table.get(key) {
+        None => Ok(LSP_DEFAULT_MAX_RESTARTS),
+        Some(Value::Integer(value)) if *value >= 0 => {
+            u32::try_from(*value).map_err(|source| format!("{full_key} out of range: {source}"))
+        }
+        Some(Value::Integer(value)) => {
+            Err(format!("{full_key} must be a non-negative integer, got {value}"))
+        }
+        Some(other) => Err(format!("{full_key} must be a non-negative integer, got `{other}`")),
+    }
+}
+
+/// Reads a verbatim-passthrough table (`initialization_options` /
+/// `settings`): the TOML table converts to JSON untouched (the contract-047
+/// lowercasing already exempted this subtree), non-table values are
+/// classified errors.
+fn resolve_lsp_passthrough(
+    name: &str,
+    table: &Table,
+    key: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value @ Value::Table(_)) => {
+            let json = serde_json::to_value(value)
+                .map_err(|source| format!("lsp.servers.{name}.{key} is not JSON-shaped: {source}"))?;
+            Ok(Some(json))
+        }
+        Some(other) => Err(format!(
+            "lsp.servers.{name}.{key} must be a table, got `{other}`"
+        )),
     }
 }
 
@@ -4144,6 +4479,107 @@ mod tests {
                 "error names the timeout key: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_lsp_config_full_fields_and_defaults() {
+        // Contract 203: every declared field resolves by type, and a
+        // command-only minimal entry receives every default. The settings
+        // passthrough keeps camelCase keys verbatim (the contract-047
+        // normalization exempts the subtree).
+        let config = mcp_config(
+            "[lsp]\nmax_open_documents = 7\n\n\
+             [lsp.servers.demo]\ncommand = \"rust-analyzer\"\nargs = [\"--log-level\", \"warn\"]\n\
+             env = [\"RA_LOG=info\"]\n\
+             diagnostics = false\nstartup_timeout_secs = 45\nrestart_on_crash = false\n\
+             max_restarts = 5\nshutdown_timeout_secs = 4\n\
+             [lsp.servers.demo.extension_to_language]\nrs = \"rust\"\n\".toml\" = \"toml\"\n\
+             [lsp.servers.demo.initialization_options]\ndiagnostics.experimental = true\n\
+             [lsp.servers.demo.settings]\n\"rust-analyzer\" = { checkOnSave = { command = \"clippy\" } }\n\n\
+             [lsp.servers.mini]\ncommand = \"gopls\"\n\
+             [lsp.servers.mini.extension_to_language]\ngo = \"go\"\n",
+        );
+        let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(resolved.max_open_documents, 7, "top-level override applies");
+        assert!(resolved.errors.is_empty(), "no errors: {:?}", resolved.errors);
+        assert_eq!(resolved.servers.len(), 2);
+        let demo = &resolved.servers[0];
+        assert_eq!(demo.name, "demo");
+        assert_eq!(
+            demo.command,
+            vec!["rust-analyzer".to_owned(), "--log-level".to_owned(), "warn".to_owned()]
+        );
+        assert_eq!(demo.env.get("RA_LOG"), Some(&"info".to_owned()));
+        assert_eq!(
+            demo.extension_to_language,
+            BTreeMap::from([
+                ("rs".to_owned(), "rust".to_owned()),
+                ("toml".to_owned(), "toml".to_owned()),
+            ]),
+            "extensions normalize (lowercase, leading dot stripped)"
+        );
+        assert!(!demo.diagnostics);
+        assert_eq!(demo.startup_timeout_secs, 45);
+        assert!(!demo.restart_on_crash);
+        assert_eq!(demo.max_restarts, 5);
+        assert_eq!(demo.shutdown_timeout_secs, 4);
+        assert_eq!(
+            demo.initialization_options,
+            Some(serde_json::json!({"diagnostics": {"experimental": true}}))
+        );
+        let settings = demo.settings.as_ref().expect("settings passthrough");
+        assert_eq!(
+            settings["rust-analyzer"]["checkOnSave"]["command"],
+            serde_json::json!("clippy"),
+            "camelCase keys survive the verbatim passthrough: {settings}"
+        );
+        let mini = &resolved.servers[1];
+        assert_eq!(mini.command, vec!["gopls".to_owned()]);
+        assert!(mini.diagnostics, "diagnostics default true");
+        assert_eq!(mini.startup_timeout_secs, super::LSP_DEFAULT_STARTUP_TIMEOUT_SECS);
+        assert!(mini.restart_on_crash, "restart_on_crash default true");
+        assert_eq!(mini.max_restarts, super::LSP_DEFAULT_MAX_RESTARTS);
+        assert_eq!(mini.shutdown_timeout_secs, super::LSP_DEFAULT_SHUTDOWN_TIMEOUT_SECS);
+        assert!(mini.initialization_options.is_none());
+        assert!(mini.settings.is_none());
+
+        // Defaults for the top level too: no [lsp] at all.
+        let config = mcp_config("[other]\nkey = 1\n");
+        let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(resolved.max_open_documents, super::LSP_DEFAULT_MAX_OPEN_DOCUMENTS);
+        assert!(resolved.servers.is_empty());
+        assert!(resolved.errors.is_empty());
+    }
+
+    #[test]
+    fn test_lsp_config_missing_extension_map_is_classified_error() {
+        // Contract 203: a server without `extension_to_language` drops with a
+        // classified error naming the server; the well-formed sibling still
+        // resolves (per-server degradation, never a wholesale failure).
+        let config = mcp_config(
+            "[lsp.servers.bad]\ncommand = \"x\"\n\n\
+             [lsp.servers.good]\ncommand = \"rust-analyzer\"\n\
+             [lsp.servers.good.extension_to_language]\nrs = \"rust\"\n",
+        );
+        let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
+        assert_eq!(resolved.servers.len(), 1, "only the good server resolves");
+        assert_eq!(resolved.servers[0].name, "good");
+        assert_eq!(resolved.errors.len(), 1);
+        assert!(
+            resolved.errors[0].contains("lsp.servers.bad")
+                && resolved.errors[0].contains("extension_to_language"),
+            "the classified error names the server and the key: {}",
+            resolved.errors[0]
+        );
+
+        // An empty map is the same violation class.
+        let config = mcp_config(
+            "[lsp.servers.bad]\ncommand = \"x\"\n[lsp.servers.bad.extension_to_language]\n",
+        );
+        let resolved = super::lsp_servers_from_config(Some(&config)).expect("resolves");
+        assert!(resolved.servers.is_empty());
+        assert_eq!(resolved.errors.len(), 1);
+        assert!(resolved.errors[0].contains("lsp.servers.bad"), "{}", resolved.errors[0]);
     }
 
     #[test]

@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 shadow-protocol = { path = "../shadow-protocol" }
+shadow-core = { path = "../shadow-core" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -50,6 +50,10 @@ shadow-config = { path = "../shadow-config" }
 # `[mcp.servers]` config into `shadow-mcp` wiring servers and register
 # their tools through the shared registry assembly.
 shadow-mcp = { path = "../shadow-mcp" }
+# Contract 203: the LSP wiring face — `[lsp.servers]` declarations resolve
+# into `shadow-lsp` manager servers; the `lsp` tool registers through the
+# same registry assembly (lazy spawn: no process at startup).
+shadow-lsp = { path = "../shadow-lsp" }
 # Contract 165: the `shadow audit` export command projects a stored session
 # through the audit crate's single projection (no second redaction surface).
 shadow-audit = { path = "../shadow-audit" }

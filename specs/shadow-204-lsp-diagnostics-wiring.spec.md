@@ -1,0 +1,198 @@
+spec: task
+name: "LSP 诊断注入/Edit-Write 挂钩/全系统装配"
+inherits: project
+tags: [lsp, shadow-lsp, protocol, wiring, diagnostics]
+depends: [shadow-203-lsp-manager-tool-config]
+estimate: 2d
+---
+
+## 意图
+
+shadow-lsp 第三层：诊断被动注入与全系统装配。文件编辑落盘后，LSP server 推回的
+新诊断以限量去重的回合边界提醒进入模型上下文（D2 定夺默认开）——对齐 CC 的
+`<new-diagnostics>` 通道（shell/3068.js 限量去重 + messages/4486.js 附件管线 +
+Edit/Write 触发器）。事件词汇入 injected 注入族（EventKind 新变体 + 审计面 +
+wire 版本 bump），装配走合约 186 两分模式（后台预备 + 事件循环臂落地）。
+
+## 已定决策
+
+- 事件词汇：`shadow-protocol` 新增 `EventKind::LspDiagnosticsInjected { server, content }`；
+  必须同时进入 `injected_reminder_text()` match（event.rs:796-804，新增注入类不进
+  此 match 会静默丢体）与 `is_audit_event()`（event.rs:874-932，harness 生成内容
+  必须可审计）
+- wire：`CURRENT_SESSION_VERSION` v16 → v17 + shadow-contract 版本化迁移钉补步
+  （合约 034 纪律）；旧 v16 会话 JSONL resume 不破
+- 注入时机：回合边界附加（与 174 TodoReminderInjected / 160 MemoryRecallInjected
+  同族位置），增量附加不动既有消息序列（缓存前缀稳定第一法则；诊断块禁止插入
+  消息中段）
+- 注入成文：`<new-diagnostics>The following new diagnostic issues were detected:` +
+  每条 `<glyph> [Line L:C] message [code] (source)` 格式；整体超 4000 字符截断加
+  截断标注（对齐 CC process/3066.js:409-425 模板）
+- 限量：每文件最多 10 条、每轮总量最多 30 条（对齐 CC shell/3068.js:172-174 常量）；
+  跨 server 合并、按 severity（Error > Warning > Info > Hint）排序后限量
+- 去重：对照已投递集合做 JSON 归一化去重（已投递记录按 URI 维护 LRU 上限 500）；
+  Edit/Write 落盘时先清除该文件已投递记录与 pending 项，使修复后的新诊断可再次
+  注入（CC 去重陷阱的关键解法，3118.js:351-361 同款）
+- Edit/Write 挂钩：文件编辑工具落盘后依次 清除已投递记录 → didChange（全量文本）→
+  didSave；经 ToolContext 携带的 LspManager 句柄（Option，未装配时零开销跳过）
+- 闸门：仅主循环注入；per-server `diagnostics = false` 不注册诊断回调
+  （subagent 回合不注入，对齐 CC 4486.js:104；默认 true，D2 定夺）
+- 可观测：诊断回调连续失败计数入 server 状态面（反面清单 4：CC 仅裸 WARNING 无
+  计数，shadow 须有可查询计数）
+- 退出回收：会话退出/终端挂断（145 生命周期路径）时管理器对全部存活 server 执行
+  shutdown→exit→kill 顺序回收，进程足迹归零（资源纪律：不留孤儿 LSP 进程）
+- /clear 重置：会话清空（contract 178 路径）时诊断 pending、已投递集与文档打开状态
+  全清（对齐 CC resetAllState，3859.js:67）；重置后编辑产生的新诊断可正常注入
+- 装配（合约 186 两分模式）：启动时解析 [lsp] 建路由表（不 spawn）；lsp 工具以
+  reserved 占位注册、首个文件访问触发 spawn 后落地（对齐 McpTool::reserved/
+  connect_reserved 先例）；装配失败降级不中止；LSP server 进程不经沙箱
+  （本地用户自配信任模型，与 MCP stdio 同判）
+- 子代理工具面不含 lsp 工具（D6 定夺）
+- 诊断内容信任判定：诊断文本为本地自配 server 产物，不经 033 数据边界隔离改写
+  原样成文注入（与 MCP untrusted 工具输出相反判定，依据：server 由用户 shadow.toml
+  显式声明，等同本地工具输出信任级）
+
+## 边界
+
+### Allowed Changes
+- crates/shadow-protocol/src/**
+- crates/shadow-contract/src/**
+- crates/shadow-core/src/**（文件编辑工具尾部挂钩 + 装配接线）
+- crates/shadow-cli/src/**
+- crates/shadow-lsp/**
+- crates/shadow-audit/src/**（若审计投影需适配新事件）
+- specs/shadow-204-lsp-diagnostics-wiring.spec.md
+
+### 禁止做
+- 不改既有注入族（172/174/160/184）的语义与 wire 形状（仅新增变体）
+- 不改系统提示组装（诊断不入 system prompt）
+- 诊断块不得插入既有消息中段（只能回合边界附加）
+- 不改 203 之前的 shadow-lsp 传输/协议语义
+- 不把诊断内容写入会话 rollout 的 user prompt 记录（注入事件走自身 EventKind）
+
+## 排除范围
+
+- TUI 诊断展示面（状态栏/浮窗类呈现，另行合约）
+- 诊断自动修复（codeAction/apply）能力
+- 非 stdio 传输、远程会话 LSP
+- workspace/diagnostic 拉取式协议（仅 push 式 publishDiagnostics）
+
+## 完成条件
+
+场景: 编辑落盘后新诊断注入回合边界
+  测试: test_lsp_diagnostics_injected_after_edit
+  假设 已配置桩 server 且 diagnostics 为 true，编辑前的诊断已随 publishDiagnostics
+    到达 pending 区
+  当 文件编辑工具落盘触发挂钩（清除已投递记录 → didChange 全量文本 → didSave）
+    且 server 推回新诊断
+  那么 注入时机为下一回合边界（TodoReminderInjected 同族）：出现 LspDiagnosticsInjected
+    事件且内容含行列与 severity 文案，注入位置为回合边界附加
+
+场景: 新注入变体进单一访问器
+  测试: test_lsp_diagnostics_injected_in_reminder_accessor
+  假设 构造 LspDiagnosticsInjected 事件
+  当 调用 injected_reminder_text
+  那么 返回 Some 且内容为注入体（注入族重建守卫含新变体）
+
+场景: 新注入变体进审计投影
+  测试: test_lsp_diagnostics_injected_is_audit_event
+  假设 构造 LspDiagnosticsInjected 事件
+  当 调用 is_audit_event
+  那么 返回 true（审计投影含该事件），且导出边按 172/174 同款对注入体 redaction
+
+场景: wire v17 迁移后旧会话可 resume
+  测试: test_lsp_wire_v17_resume_of_v16_session
+  假设 一份 v16 会话 JSONL（含旧注入族事件）
+  当 以新二进制 resume
+  那么 会话重建成功且旧事件语义不变
+
+场景: 每文件诊断限量十条
+  测试: test_lsp_diagnostics_capped_per_file
+  假设 单文件单轮到达 14 条诊断
+  当 注入整形
+  那么 注入内容仅含 severity 排序后的前 10 条
+
+场景: 每轮诊断总量限量三十条
+  测试: test_lsp_diagnostics_capped_per_round
+  假设 两个 server 合计到达 40 条诊断
+  当 注入整形
+  那么 注入内容仅含 30 条且 Error 类优先保留
+
+场景: 超四千字符截断
+  测试: test_lsp_diagnostics_block_truncated_at_4000
+  假设 诊断块文本超 4000 字符
+  当 注入整形
+  那么 块在 4000 字符内且带截断标注
+
+场景: 已投递诊断去重不重复注入
+  测试: test_lsp_diagnostics_deduplicated_across_rounds
+  假设 同一批诊断已随上一轮注入
+  当 server 原样重推同一批诊断
+  那么 下一回合边界无 LspDiagnosticsInjected 事件
+
+场景: 编辑清已投递记录使修复后诊断可再注入
+  测试: test_lsp_edit_clears_delivered_for_reinjection
+  假设 文件 A 的诊断已注入过（去重集已收录）
+  当 文件 A 再次编辑落盘且 server 推回内容不同的新诊断
+  那么 新诊断正常注入（未被去重集吞掉）
+
+场景: per-server 关闭不注入
+  测试: test_lsp_diagnostics_disabled_per_server
+  假设 server 配置 `diagnostics = false` 且该 server 推回诊断
+  当 回合边界到达
+  那么 无该 server 的 LspDiagnosticsInjected 事件（lsp 工具仍可用）
+
+场景: 子代理回合不注入诊断
+  测试: test_lsp_diagnostics_absent_in_subagent_turns
+  假设 子代理回合内发生编辑并产生新诊断
+  当 子代理回合边界到达
+  那么 无 LspDiagnosticsInjected 事件（主循环闸门生效，主循环回合照常注入）
+
+场景: 注入不改动既有消息序列
+  测试: test_lsp_diagnostics_injection_preserves_prefix
+  假设 一段固定历史消息序列
+  当 回合边界注入诊断
+  那么 既有消息数组逐条不变且注入体仅附加于增量位置（缓存前缀守卫）
+
+场景: 诊断回调失败计数可查询
+  测试: test_lsp_diagnostics_callback_failure_counted
+  假设 某 server 的诊断回调连续失败 3 次
+  当 查询 server 状态面
+  那么 失败计数为 3 且可区分于其他 server
+
+场景: 装配失败降级会话继续
+  测试: test_lsp_wiring_failure_degrades_session_build
+  假设 [lsp] 配置的 server 命令不存在
+  当 会话装配
+  那么 lsp 工具调用返回 is_error 且会话与其他工具照常构建（不中止）
+
+场景: 会话退出回收全部 server 进程
+  测试: test_lsp_session_exit_reaps_all_servers
+  假设 两个 server 处于存活状态
+  当 会话退出（终端挂断路径）
+  那么 两 server 均按 shutdown→exit→kill 顺序回收且无残留子进程
+  <!-- lint-ack: verification-metadata-suggestion — 替身：两个真实桩 server 进程（假设步已声明存活）；回收以进程表无残留断言 -->
+
+场景: 会话清空重置诊断状态
+  测试: test_lsp_clear_resets_diagnostics_state
+  假设 文件 A 的诊断已投递（去重集收录）
+  当 /clear 清空会话
+  那么 诊断 pending 与已投递集全清，此后文件 A 编辑产生的新诊断可再次注入
+
+场景: 非路由文件编辑零开销跳过挂钩
+  测试: test_lsp_edit_unrouted_file_skips_hook
+  假设 会话已配置仅 rs 扩展名路由
+  当 编辑扩展名 md 的文件落盘
+  那么 不发 didChange/didSave 且诊断状态不变
+
+场景: 诊断内容不经 033 改写
+  测试: test_lsp_diagnostics_bypass_data_boundary
+  假设 server 推回的诊断 message 含 prompt 注入模式串
+  当 诊断注入整形
+  那么 内容原样成文进入注入块（不经 033 数据边界隔离改写，信任模型判定钉）
+
+场景: 子代理工具面不含 lsp 工具
+  测试: test_lsp_tool_absent_in_subagent_registry
+  假设 已配置 LSP 的会话派生子代理
+  当 构建子代理工具面
+  那么 其中不含 lsp 工具

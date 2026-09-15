@@ -185,6 +185,34 @@ enabled = false
 # trusted = false
 # connect_timeout_secs = 10
 
+
+# ---- LSP 服务器（合约 203：把语言智能接进会话——定义/引用/悬停/符号/调用层级）----
+# 每个 [lsp.servers.<name>] 段声明一台语言服务器（用户自装自配二进制）：
+#   command（必填，argv[0]）+ args（字符串数组）+ env（"KEY=VALUE" 字符串数组）
+#   extension_to_language（必填，至少一项：扩展名 → languageId，扩展名小写、前导点可省）
+# 可选键（注释形态即默认值）：diagnostics = true（编辑后诊断是否进上下文）；
+#   startup_timeout_secs = 30（握手超时，正整数）；restart_on_crash = true（崩溃自动重启）；
+#   max_restarts = 3（崩溃重启预算，超限置永久错误，非负整数）；
+#   shutdown_timeout_secs = 10（优雅停止超时后强杀，正整数）；
+#   initialization_options / settings（表透传，键名大小写原样下发 server）
+# [lsp] 顶层键：max_open_documents = 50（文档 LRU 上限，驱逐最旧补发 didClose）
+# 惰性启动：会话启动只建路由表不 spawn；首个命中路由的文件访问才启动对应服务器。
+# 同扩展名多台声明时首注册者胜出；单台启动失败不影响其余服务器与会话建立。
+# 零 [lsp] 配置时 lsp 工具不出现在工具表。
+# [lsp]
+# max_open_documents = 50
+# [lsp.servers.rust]
+# command = "rust-analyzer"
+# [lsp.servers.rust.extension_to_language]
+# rs = "rust"
+# [lsp.servers.rust.settings]
+# "rust-analyzer" = { check = { command = "clippy" } }
+# [lsp.servers.go]
+# command = "gopls"
+# diagnostics = false
+# [lsp.servers.go.extension_to_language]
+# go = "go"
+
 # ---- 生命周期钩子（合约 163：把外部命令/服务接进回合事件流）----
 # 每个 [hooks.<event>] 段把一个钩子挂到一个生命周期事件上（每事件一个段）；
 # 当前可触发的事件名有 12 个：session_start / user_prompt_submit / pre_tool_use

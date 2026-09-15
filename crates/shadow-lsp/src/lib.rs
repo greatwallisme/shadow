@@ -13,7 +13,9 @@ pub mod client;
 pub mod connection;
 pub mod error;
 pub mod frame;
+pub mod manager;
 pub mod protocol;
+pub mod tool;
 
 pub use client::{
     ClientState, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
@@ -22,7 +24,12 @@ pub use client::{
 pub use connection::{Connection, ConnectionState, NotificationHandler, ServerRequestHandler};
 pub use error::{LspError, LspErrorKind};
 pub use frame::{FrameDecoder, FrameError, MAX_FRAME_BYTES, encode_frame};
+pub use manager::{
+    DiagnosticsListener, LspManager, LspServerConfig, LspServerState, MAX_FILE_BYTES,
+    OpenDocument, ServerStatus, extension_of, path_for_uri, uri_for_path,
+};
 pub use protocol::{
     CallHierarchyItem, Diagnostic, DocumentSymbol, HoverResult, IncomingCall, Location,
     OutgoingCall, Position, PublishDiagnostics, Range, Severity, WorkspaceSymbol,
 };
+pub use tool::{LspTool, MAX_TOOL_OUTPUT_CHARS};
